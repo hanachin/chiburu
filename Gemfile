@@ -1,0 +1,6 @@
+source "https://rubygems.org"
+ruby "4.0.7"
+gem "rake", "~> 13.1"
+gem "logger", "~> 1.7"
+gem "minitest", "~> 6.0"
+gem "rbs", "~> 3.4"
