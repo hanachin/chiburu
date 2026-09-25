@@ -1,0 +1,12 @@
+import assert from 'node:assert/strict';
+import {dynamicRegexpHost} from '../regexp-dynamic-host.mjs';
+const host=dynamicRegexpHost();
+const id=host.pattern(new TextEncoder().encode('あ(b+)'),1);
+assert.equal(host.pattern('あ(b+)',1),id);
+assert.equal(host.test(id,'前あBB後'),true);
+assert.deepEqual(host(id,'前あBB後',0),[[3,8],[6,8]]);
+assert.throws(()=>host.pattern('[',0));
+assert.throws(()=>host.pattern('a',8));
+assert.equal(host.entries.length,1);
+const fresh=host.forRequest();assert.equal(fresh.entries.length,0);
+console.log('dynamic Regexp: registration, dedup, UTF-8 spans, errors and request isolation passed');

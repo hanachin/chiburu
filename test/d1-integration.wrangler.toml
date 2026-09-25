@@ -1,0 +1,8 @@
+name = "chiburu-d1-integration"
+main = "d1-integration-worker.mjs"
+compatibility_date = "2026-09-25"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "chiburu-d1-integration"
+database_id = "00000000-0000-0000-0000-000000000001"

@@ -1,0 +1,3894 @@
+{
+  "source": "mruby 4.1.0-rc2 supplied source",
+  "scope": "assert blocks; mixed blocks are excluded as a whole; no upstream pass claim",
+  "sha256": {
+    "ascii_case.rb": "ed9b61b698af9f5e7aa8bc07ebdd2c5a475e45822ced0d257a664af9be15ca85",
+    "ascii_ctype.rb": "981a7ae349ad8073acdb285ee469ce36593a4078e060d2bfd5faf71f23a74dc5",
+    "backref_scope.rb": "63ec94224d4fec109267811028c13b9d0f64af34e22bc8093483d4f107418edb",
+    "backtracking_stack.rb": "6b9e8efcfa47e728d192f31eb49b4963209b0146215ecf0c1dc844be63eef784",
+    "match_data.rb": "e4c41c0195ea08c674cb84112a2d03762420d3701a34d075f980c257811c8a91",
+    "regexp.rb": "cf1203cd990c8c88e80cf2d985451d04d9950b60311dedf698362a5a24251d6b",
+    "regexp_call.rb": "ddf77210189ba8619e9d687eb620473c1626c055a84d04d21f2f6845a866d1c0",
+    "regexp_syntax.rb": "bab799b6880c5d8a8f4924335ff0d6d19ca9a32fbc08e2e5be3049e53bf0dcdc",
+    "regexp_utf8.rb": "464f6b362a2c4e01c1f7af238daf3c6201168fc7a207ca91643b0a869c0ba89a",
+    "string_index.rb": "b2990c907221a5cd38f1a2bffcaebd7a62cf341c7d75b4fddf35b698d9d31e96",
+    "string_regexp.rb": "e1bb9e719cd2c072ce50025bcf2f1866ce96b3d2a6e74ad636345b1c44d3f63b",
+    "symbol_regexp.rb": "e00059f4a72c60d2ed8bf1aee6fb491e52627fb6d0f52a89d1206b1e95f64806",
+    "unicode_case.rb": "12f03467f8801b50dccb1ae4b622d2a6504a37d7ac47016c17caf8479d547693",
+    "unicode_ctype.rb": "280f5843832fc1d211d654b4b81974a2d24ee610155f04a4e3446e5cc7cb32be"
+  },
+  "tests": [
+    {
+      "file": "ascii_case.rb",
+      "line": 5,
+      "name": "\"Regexp - /i refuses what ASCII folding cannot answer\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "ascii_case.rb",
+      "line": 55,
+      "name": "\"Regexp - /i leaves alone what it can answer\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "ascii_case.rb",
+      "line": 92,
+      "name": "\"Regexp - /i over a complement that reaches above ASCII needs the tables\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "ascii_ctype.rb",
+      "line": 5,
+      "name": "\"Regexp - POSIX brackets hold ASCII and nothing above it\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "ascii_ctype.rb",
+      "line": 29,
+      "name": "\"Regexp - a negated nested bracket is ASCII here\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 145,
+      "name": "\"$~ - a match inside a method is invisible to its caller\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 151,
+      "name": "\"$~ - a failed match inside a method does not clear the caller\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 157,
+      "name": "\"$~ - a method reads its own scope, not its caller's\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 162,
+      "name": "\"$~ - a method sees its own match, and the derived names follow\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 166,
+      "name": "\"$~ - a failed match in the same scope publishes nil\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 172,
+      "name": "\"$~ - match? neither publishes nor clears\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 179,
+      "name": "\"$~ - String#sub publishes into its caller\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 187,
+      "name": "\"$~ - Kernel#!~ publishes into its caller\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 198,
+      "name": "\"$~ - a block shares its defining method's slot\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 202,
+      "name": "\"$~ - a method called from a block leaves the block's scope alone\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 212,
+      "name": "\"$~ - a gsub block reads the match being replaced\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 219,
+      "name": "\"$~ - a proc called elsewhere writes its defining scope, not its caller\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 228,
+      "name": "\"$~ - a proc outliving its scope still reads its match\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 235,
+      "name": "\"$~ - two procs from one dead scope share its slot\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 242,
+      "name": "\"$~ - a proc born in a block of a dead scope reads the method's match\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 252,
+      "name": "\"$~ - block-born procs of one dead scope share the method's slot\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 259,
+      "name": "\"$~ - a match made in a block survives the method's escape\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 265,
+      "name": "\"$~ - accepts a MatchData and nil, refuses the rest\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 276,
+      "name": "\"$~ - stays a global name\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 280,
+      "name": "\"Regexp.last_match reads the calling scope\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 290,
+      "name": "\"$~ - a match on a Symbol publishes into the caller\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 296,
+      "name": "\"$~ - a slice of a Symbol publishes into the caller\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 309,
+      "name": "\"$~ - fibers do not share the slot\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 319,
+      "name": "\"$~ - a proc sharing the fiber root scope is redirected to the fiber\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 328,
+      "name": "\"$~ - a proc born in a dead fiber reads its lexical method scope\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 336,
+      "name": "\"$~ - procs born in a dead fiber share the method's escaped slot\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 344,
+      "name": "\"$~ - a fiber's own matches are unreachable once it dies\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 355,
+      "name": "\"$~ - a scope escaping a collected fiber keeps its match\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 367,
+      "name": "\"$~ - procs from a collected fiber share the escaped slot\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 378,
+      "name": "\"$~ - a collected fiber's own matches die with it\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 395,
+      "name": "\"$~ - a write can collect the fiber it resolves into\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 418,
+      "name": "\"$~ - the container allocation itself can collect the owner's fiber\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 428,
+      "name": "\"$~ - a proc escaping a live fiber reads its dead method scope\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 435,
+      "name": "\"$~ - a fiber-born proc reads its live method scope from outside\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 440,
+      "name": "\"$~ - a carried proc reads its defining scope from inside a fiber\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 448,
+      "name": "\"$~ - a carried proc writes its defining scope from inside a fiber\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 457,
+      "name": "\"$~ - a proc reaches a scope suspended on another fiber\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 479,
+      "name": "\"$~ - a nested load is transparent to the scope below\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 487,
+      "name": "\"$~ - consecutive nested loads share the scope below\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 501,
+      "name": "\"$~ - a block inside a nested load shares the scope below too\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 508,
+      "name": "\"$~ - a block inside a nested load reaches the loads that follow\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 521,
+      "name": "\"$~ - a proc escaping a nested load still reads the caller scope\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 533,
+      "name": "\"$~ - a proc escaping a nested load sees a match made after it\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 546,
+      "name": "\"$~ - a proc escaping a nested load writes the caller scope\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 558,
+      "name": "\"$~ - a proc from a live nested load writes the scope below from a fiber\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 573,
+      "name": "\"$~ - a proc escaping a nested load writes the caller scope from a fiber\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 585,
+      "name": "\"$~ - a nested load marked mid-run stays transparent after it returns\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 602,
+      "name": "\"$~ - a proc escaping a marked nested load writes the scope below\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 613,
+      "name": "\"$~ - eval shares the scope it is called from\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 626,
+      "name": "\"$~ - eval reads the match its caller already made\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 637,
+      "name": "\"$~ - a failed match inside eval clears the calling scope\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 650,
+      "name": "\"$~ - eval called inside a block reaches the method's scope\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 663,
+      "name": "\"$~ - eval nested in eval reaches the same scope\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 674,
+      "name": "\"$~ - instance_eval on a string shares the calling scope\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 691,
+      "name": "\"$~ - Binding#eval writes the bound scope, not the calling one\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 703,
+      "name": "\"$~ - Binding#eval reads the bound scope after it has returned\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 726,
+      "name": "\"svar - two keys coexist in one scope\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 737,
+      "name": "\"svar - writing one key leaves the other key's value\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 753,
+      "name": "\"svar - a method's container is invisible to its caller\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 763,
+      "name": "\"svar - an escaped proc reads both keys of its dead scope\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 777,
+      "name": "\"svar - a slot holds immediates, and nil clears it\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 791,
+      "name": "\"svar - a nil write into an empty scope allocates no container\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 807,
+      "name": "\"svar - a fiber's container stays its own, both keys\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "backref_scope.rb",
+      "line": 819,
+      "name": "\"svar - a terminated fiber's root env carries no slot until needed\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 1,
+      "name": "\"MatchData cannot be constructed\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 17,
+      "name": "\"MatchData#captures\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "match_data.rb",
+      "line": 23,
+      "name": "\"MatchData captures across alternation branches\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 37,
+      "name": "\"MatchData#pre_match / #post_match\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "match_data.rb",
+      "line": 44,
+      "name": "\"MatchData#string\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "match_data.rb",
+      "line": 49,
+      "name": "\"MatchData - subject is snapshotted at match time\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 68,
+      "name": "\"MatchData - the match a gsub block leaves behind is a fresh search\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 107,
+      "name": "\"MatchData#regexp\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "match_data.rb",
+      "line": 113,
+      "name": "\"MatchData#to_s\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "match_data.rb",
+      "line": 118,
+      "name": "\"MatchData#inspect\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 128,
+      "name": "\"MatchData#inspect - named groups\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 136,
+      "name": "\"MatchData#inspect - a match a literal String pattern made\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 161,
+      "name": "\"MatchData#inspect - a copy without match data\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 167,
+      "name": "\"MatchData#begin / #end\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "match_data.rb",
+      "line": 174,
+      "name": "\"MatchData#begin / #end - group name\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 192,
+      "name": "\"MatchData#begin / #end - index out of matches\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 206,
+      "name": "\"MatchData#offset\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 217,
+      "name": "\"MatchData#offset - a group that took no part in the match\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 224,
+      "name": "\"MatchData#offset - an argument that reaches no group\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 234,
+      "name": "\"$~ global variable\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 241,
+      "name": "\"$~ is nil on no match\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 246,
+      "name": "\"Regexp.last_match\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 252,
+      "name": "\"Regexp.last_match reads one group, never a slice\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 263,
+      "name": "\"Regexp.last_match - an explicit nil is not an omitted argument\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 271,
+      "name": "\"MatchData#[] - negative index\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 284,
+      "name": "\"MatchData#[] - undefined group name\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 293,
+      "name": "\"MatchData#[] - a name given to several groups\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 301,
+      "name": "\"MatchData#[] - group name longer than a uint16 length\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 311,
+      "name": "\"MatchData#[] - start and length\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 331,
+      "name": "\"MatchData#[] - Range\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 349,
+      "name": "\"MatchData#[] - a length argument forces integer conversion\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 359,
+      "name": "\"MatchData#values_at\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 388,
+      "name": "\"MatchData#values_at - group name\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 406,
+      "name": "\"MatchData#values_at - range\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 431,
+      "name": "\"MatchData#values_at - a bad argument\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 438,
+      "name": "\"MatchData#begin / #end - group name longer than a stored name\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 448,
+      "name": "\"MatchData#named_captures\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 455,
+      "name": "\"MatchData#named_captures - a name given to several groups\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 465,
+      "name": "\"MatchData#names\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 470,
+      "name": "\"$1-$9 global variables\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 477,
+      "name": "\"$1-$9 cleared on no match\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 484,
+      "name": "\"$&, $`, $' and $+ global variables\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 501,
+      "name": "\"$&, $`, $' and $+ cleared on no match\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 511,
+      "name": "\"$&, $`, $', $+ and $1 onward read $~ as it stands\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 536,
+      "name": "\"$10 and beyond read the group of that number\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 543,
+      "name": "\"the five names stand wherever a read of a global stands\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 556,
+      "name": "\"MatchData#__group reads the group of that number\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 570,
+      "name": "\"MatchData answers the private readings the compiler sends\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 583,
+      "name": "\"the five names read the match, not the methods that read it\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 624,
+      "name": "\"the five names read whatever answers the private names\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 640,
+      "name": "\"$& and $1 onward cannot see a $~ that is not a MatchData\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 651,
+      "name": "\"a piece cut from a subject is its own string\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "match_data.rb",
+      "line": 690,
+      "name": "\"a piece cut from a frozen subject is writable\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp.rb",
+      "line": 1,
+      "name": "\"Regexp.new with string\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp.rb",
+      "line": 6,
+      "name": "\"Regexp.new with regexp\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp.rb",
+      "line": 21,
+      "name": "\"Regexp#initialize - second call\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp.rb",
+      "line": 25,
+      "name": "\"Regexp#match - simple\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp.rb",
+      "line": 32,
+      "name": "\"Regexp#match - no match\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp.rb",
+      "line": 37,
+      "name": "\"Regexp#match - nil argument\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp.rb",
+      "line": 43,
+      "name": "\"Regexp#match - block\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp.rb",
+      "line": 49,
+      "name": "\"Regexp#match - break out of the block\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp.rb",
+      "line": 53,
+      "name": "\"Regexp#match?\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp.rb",
+      "line": 60,
+      "name": "\"Regexp#match? - does not update last match\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp.rb",
+      "line": 68,
+      "name": "\"Regexp#=~\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp.rb",
+      "line": 75,
+      "name": "\"Regexp#=~ - nil argument clears last match\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp.rb",
+      "line": 81,
+      "name": "\"Regexp#===\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp.rb",
+      "line": 90,
+      "name": "\"Regexp#match - Symbol argument\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp.rb",
+      "line": 103,
+      "name": "\"Regexp#match - Symbol argument with pos\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp.rb",
+      "line": 108,
+      "name": "\"Regexp#match - multibyte Symbol argument\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp.rb",
+      "line": 118,
+      "name": "\"Regexp#match - Symbol argument does not alias the symbol table\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp.rb",
+      "line": 128,
+      "name": "\"Regexp#match? - Symbol argument\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp.rb",
+      "line": 135,
+      "name": "\"Regexp#=~ - Symbol argument\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp.rb",
+      "line": 142,
+      "name": "\"Regexp#=== - Symbol argument\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp.rb",
+      "line": 155,
+      "name": "\"Regexp - match operand rejects other types\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp.rb",
+      "line": 165,
+      "name": "\"backward search - the match the globals describe is the answered one\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp.rb",
+      "line": 173,
+      "name": "\"Regexp.escape\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp.rb",
+      "line": 201,
+      "name": "\"Regexp.union\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp.rb",
+      "line": 242,
+      "name": "\"Regexp#inspect\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp.rb",
+      "line": 251,
+      "name": "\"Regexp#to_s\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope",
+        "dynamic pattern generation is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp.rb",
+      "line": 274,
+      "name": "\"Regexp#to_s - a leading option group folds into the printed flags\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp.rb",
+      "line": 317,
+      "name": "\"Regexp#to_s - a folded form matches what it was folded from\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope",
+        "dynamic pattern generation is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp.rb",
+      "line": 330,
+      "name": "\"Regexp#to_s - interpolation\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope",
+        "dynamic pattern generation is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp.rb",
+      "line": 339,
+      "name": "\"Regexp#== and Regexp#eql?\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp.rb",
+      "line": 351,
+      "name": "\"Regexp#hash\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp.rb",
+      "line": 359,
+      "name": "\"Regexp readers on an uninitialized regexp\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp.rb",
+      "line": 390,
+      "name": "\"Regexp readers on a regexp whose compile raised\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp.rb",
+      "line": 409,
+      "name": "\"Regexp#dup and Regexp#clone\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp.rb",
+      "line": 452,
+      "name": "\"Regexp readers on a copy that never reached initialize_copy\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp.rb",
+      "line": 495,
+      "name": "\"Regexp#initialize_copy\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp.rb",
+      "line": 507,
+      "name": "\"Regexp#options\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp.rb",
+      "line": 518,
+      "name": "\"Regexp#casefold?\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp.rb",
+      "line": 523,
+      "name": "\"Regexp literal /regex/\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp.rb",
+      "line": 529,
+      "name": "'Regexp - a literal is found wherever the scan on its ends leaves it'",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_call.rb",
+      "line": 8,
+      "name": "\"Regexp - a call runs the group's sub-pattern again\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_call.rb",
+      "line": 36,
+      "name": "\"Regexp - recursion matches balanced text\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_call.rb",
+      "line": 50,
+      "name": "\"Regexp - the invocation that completes last names the capture\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_call.rb",
+      "line": 84,
+      "name": "\"Regexp - what a backreference reads while an invocation is open\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_call.rb",
+      "line": 101,
+      "name": "\"Regexp - calls under quantifiers and copies of the body\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_call.rb",
+      "line": 127,
+      "name": "\"Regexp - {0} erases the inline occurrence and keeps the group\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_call.rb",
+      "line": 134,
+      "name": "\"Regexp - {0} erases a call's code but not its reference checks\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_call.rb",
+      "line": 159,
+      "name": "\"Regexp - {0} keeps a group \\\\k reads as never matched\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_call.rb",
+      "line": 165,
+      "name": "\"Regexp - calls and lookarounds\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_call.rb",
+      "line": 180,
+      "name": "\"Regexp - a call in a lookbehind must measure fixed\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_call.rb",
+      "line": 206,
+      "name": "\"Regexp - the group numbering calls use\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_call.rb",
+      "line": 228,
+      "name": "\"Regexp - the references a call refuses\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_call.rb",
+      "line": 287,
+      "name": "\"Regexp - a recursion no input could end is refused\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_call.rb",
+      "line": 317,
+      "name": "\"Regexp - the recursions an input can end compile\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_call.rb",
+      "line": 350,
+      "name": "\"Regexp - recursion depth is bounded by the stack limit\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1,
+      "name": "\"Regexp - character class\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 7,
+      "name": "\"Regexp - a class the pattern ends inside says which it was\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 19,
+      "name": "\"Regexp - reversed character class range\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 37,
+      "name": "\"Regexp - POSIX bracket classes\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 72,
+      "name": "\"Regexp - \\\\b inside character class is backspace\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 80,
+      "name": "\"Regexp - dot\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 87,
+      "name": "\"Regexp - alternation\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 93,
+      "name": "\"Regexp - alternation is leftmost-first\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 111,
+      "name": "\"Regexp - quantifiers\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 118,
+      "name": "\"Regexp - a repetition stops on an empty iteration\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 130,
+      "name": "\"Regexp - a repetition keeps its last, empty iteration's capture\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 150,
+      "name": "\"Regexp - both engines keep the last, empty iteration's capture\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 159,
+      "name": "\"Regexp - a repetition whose body always consumes is unaffected\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 167,
+      "name": "\"String#split and String#scan see the empty iteration's capture\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 172,
+      "name": "\"Regexp - the backtracking engine stops a repetition on an empty iteration\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 216,
+      "name": "\"Regexp - a repetition of a lookaround or a backreference stops the same way\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 244,
+      "name": "\"Regexp - a backreference reads no group the running iteration reopened\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 290,
+      "name": "\"Regexp - a pattern nested past the parse depth limit raises\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 323,
+      "name": "\"Regexp - an alternation holds as many branches as the pattern writes\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 353,
+      "name": "\"Regexp - the backtracking engine raises at a limit rather than answer short\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 416,
+      "name": "\"Regexp - a search that runs too long raises at the step limit\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 441,
+      "name": "\"Regexp - the two limits say where they stand\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 450,
+      "name": "\"Regexp - a greedy repetition costs the backtracking engine no C stack\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 472,
+      "name": "\"Regexp - a capture costs the backtracking engine no C stack\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 492,
+      "name": "\"Regexp - what the undo log puts back is what the branch found\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 499,
+      "name": "\"Regexp - what a start position records is not read by the next one\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 528,
+      "name": "\"Regexp - an atomic group costs the backtracking engine no C stack\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 560,
+      "name": "\"Regexp - a lookaround costs the backtracking engine no C stack\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 594,
+      "name": "\"Regexp - quantified first alternative does not leak into the next\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 605,
+      "name": "\"Regexp - captures\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 613,
+      "name": "\"Regexp - \\\\d \\\\w \\\\s\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 620,
+      "name": "\"Regexp - negated shorthands \\\\D \\\\W \\\\S\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 633,
+      "name": "\"Regexp - anchors\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 640,
+      "name": "\"Regexp - ^ and $ always match at line boundaries\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 658,
+      "name": "\"Regexp - \\\\Z matches before a trailing newline\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 666,
+      "name": "\"Regexp - \\\\Z matches before a trailing newline under the backtracking engine too\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 678,
+      "name": "\"Regexp - case insensitive\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 684,
+      "name": "\"Regexp - /i literals share one class per letter\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 704,
+      "name": "\"Regexp - case insensitive character class\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 722,
+      "name": "\"Regexp - /i folds an ASCII letter's class whole\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 753,
+      "name": "\"Regexp - /i keeps the word class inside ASCII\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 809,
+      "name": "\"Regexp - repetition {n,m}\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 815,
+      "name": "\"Regexp - a repeat count above what the engine takes\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 831,
+      "name": "\"Regexp - an upper bound below the lower one is an error\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 861,
+      "name": "\"Regexp - repeated group keeps each iteration self-contained\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 873,
+      "name": "\"Regexp - repetition with a zero lower bound\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 886,
+      "name": "\"Regexp - a curly brace that is not a quantifier is a literal\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 899,
+      "name": "\"Regexp - a quantifier after a quantifier repeats the repeat\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 941,
+      "name": "\"Regexp - the non-greedy and possessive markers are read where the quantifier is\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 971,
+      "name": "\"Regexp - a backreference names a group the pattern has\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 989,
+      "name": "\"Regexp - a backreference reaches a group written after it\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1018,
+      "name": "\"Regexp - patterns that used to hang the compiler now raise (A1)\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1038,
+      "name": "\"Regexp - inline options (?i) / (?i:...)\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1144,
+      "name": "\"Regexp - an inline option reaches a lookaround and a backreference\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1159,
+      "name": "\"Regexp - comment groups (?#...)\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1195,
+      "name": "\"Regexp extended mode (x flag)\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1297,
+      "name": "\"Regexp extended mode keeps a digit escape apart from what follows it\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1308,
+      "name": "\"Regexp - free-spacing whitespace stands between tokens only\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1417,
+      "name": "\"Regexp - free-spacing whitespace stands between the tokens the backtracking engine runs\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1451,
+      "name": "\"Regexp - a removed comment does not reach into an escape\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1512,
+      "name": "\"Regexp - empty pattern\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1517,
+      "name": "\"Regexp - more capture groups than the engine holds\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1529,
+      "name": "\"Regexp - nested captures\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1537,
+      "name": "\"Regexp - non-greedy quantifiers\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1544,
+      "name": "\"Regexp - word boundary\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1549,
+      "name": "\"Regexp - a group the pattern ends inside says which it was\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1563,
+      "name": "\"Regexp - a ')' that closes no group says which it was\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1575,
+      "name": "\"Regexp - a (?...) prefix the pattern ends inside says which it was\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1601,
+      "name": "\"Regexp - non-capturing group\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1608,
+      "name": "\"Regexp - an empty group takes a quantifier\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1638,
+      "name": "\"Regexp - atomic group (?>...)\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1711,
+      "name": "\"Regexp - an atomic group the parser refuses\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1718,
+      "name": "\"Regexp - absent repeater (?~...)\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1777,
+      "name": "\"Regexp - an absent repeater the parser refuses\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1784,
+      "name": "\"Regexp - conditional (?(cond)yes|no)\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1858,
+      "name": "\"Regexp - a conditional the parser refuses\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1912,
+      "name": "\"Regexp - a lookbehind body of no fixed width says which it was\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1925,
+      "name": "\"Regexp - a named group makes plain groups non-capturing\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1976,
+      "name": "\"Regexp - a lookbehind opener is no named group\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 1984,
+      "name": "\"Regexp - the comment pass, the named-group scan and the parser skip the same constructs\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2064,
+      "name": "\"Regexp - case in when\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2072,
+      "name": "\"Regexp - backreference \\\\1\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2080,
+      "name": "\"Regexp - backreference no match\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2085,
+      "name": "\"Regexp - backreference under /i\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2094,
+      "name": "\"Regexp - named captures\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2102,
+      "name": "\"Regexp - a named group can be written (?'name'...)\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2133,
+      "name": "\"Regexp - either spelling of \\\\k reaches either spelling of a name\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2142,
+      "name": "\"Regexp - a (?'name'...) group demotes plain groups too\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2172,
+      "name": "\"Regexp#named_captures\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2193,
+      "name": "\"Regexp#names\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2202,
+      "name": "\"Regexp - empty group name\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2212,
+      "name": "\"Regexp - a lookbehind is no named group with an empty name\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2220,
+      "name": "\"Regexp - group name longer than a uint16 length\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2243,
+      "name": "\"Regexp - \\\\k binds to the group a long name was written on\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2253,
+      "name": "\"Regexp - named backreference \\\\k\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2267,
+      "name": "\"Regexp - a \\\\k reference names a group the pattern has\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2292,
+      "name": "\"Regexp - numeric \\\\k backreference out of int range\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2307,
+      "name": "\"Regexp - \\\\k group reference errors say which failure it was\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2429,
+      "name": "\"Regexp - a \\\\k reference reads leading zeros as digits\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2438,
+      "name": "\"Regexp - a nest level on a \\\\k reference is refused\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2511,
+      "name": "\"Regexp - a name the pattern ends inside says which it was\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2532,
+      "name": "\"Regexp - a group name may not be a number\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2564,
+      "name": "\"Regexp - a group name may not hold a ')'\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2596,
+      "name": "\"Regexp - a name a group carries is a name a reference reaches\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2606,
+      "name": "\"Regexp - named captures survive /x preprocessing\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2616,
+      "name": "\"Regexp - named captures survive source string mutation\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2625,
+      "name": "\"Regexp - positive lookahead (?=...)\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2631,
+      "name": "\"Regexp - negative lookahead (?!...)\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2637,
+      "name": "\"Regexp - lookahead does not consume\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2644,
+      "name": "\"Regexp - positive lookbehind (?<=...)\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2651,
+      "name": "\"Regexp - negative lookbehind (?<!...)\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2661,
+      "name": "\"Regexp - lookbehind with literal string\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2668,
+      "name": "\"Regexp - lookbehind at string start\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2677,
+      "name": "\"Regexp - negative lookbehind at string start\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2684,
+      "name": "\"Regexp - each branch of a lookbehind looks back its own way\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2710,
+      "name": "\"Regexp - a lookbehind branch has to land where it was entered\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2725,
+      "name": "\"Regexp - the branches of a lookbehind are tried in order\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2737,
+      "name": "\"Regexp - an alternation a lookbehind body only holds must measure one width\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2776,
+      "name": "\"Regexp - a lookbehind body of many forks is measured once per fork\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2788,
+      "name": "\"Regexp - a capture inside a lookaround is undone with the lookaround\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2846,
+      "name": "\"Regexp - lookbehind over a class that can match a multibyte character\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2879,
+      "name": "\"Regexp - lookbehind against a binary subject rewinds by bytes\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2893,
+      "name": "\"Regexp - lookbehind measures bytes that spell no character\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2929,
+      "name": "\"Regexp - lookbehind over a class holding a byte that spells no character\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2959,
+      "name": "\"Regexp - lookbehind measures an ASCII-only class\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2971,
+      "name": "\"Regexp - consecutive optional quantifiers (#6853)\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 2986,
+      "name": "\"Regexp - a relocated lookaround keeps the end of its sub-pattern\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 3013,
+      "name": "\"Regexp - empty-matchable patterns find earliest match position\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 3027,
+      "name": "\"Regexp - octal and hex escapes\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 3045,
+      "name": "\"Regexp - a backslash the pattern ends after says which it was\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 3057,
+      "name": "\"Regexp - a hex escape needs at least one digit\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 3086,
+      "name": "\"Regexp - a digit escape no group answers to is an octal escape\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 3125,
+      "name": "\"Regexp - a digit escape is a backreference or an octal escape by the group count\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 3149,
+      "name": "\"Regexp - \\\\h and \\\\H hex-digit shorthands\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 3159,
+      "name": "\"Regexp - pattern too large for its jump targets is refused\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 3181,
+      "name": "\"Regexp - a character property escape is refused, not read as letters\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 3206,
+      "name": "\"Regexp - `&&` narrows a character class to what both sides hold\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 3254,
+      "name": "\"Regexp - a nested class carries its own intersection into the union\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 3270,
+      "name": "\"Regexp - an intersection meets an ASCII-only set as the set it holds\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 3281,
+      "name": "\"Regexp - the escapes this engine does not carry are refused\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 3302,
+      "name": "\"Regexp - \\\\k<name> is the group reference this engine does carry\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 3308,
+      "name": "\"Regexp - a '[' inside a class opens something\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 3341,
+      "name": "\"Regexp - a nested character class is the union it is written as\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 3371,
+      "name": "\"Regexp - a negated nested class holds everything it leaves out\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 3397,
+      "name": "\"Regexp - a '-' after a nested class is a member\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 3419,
+      "name": "\"Regexp - free-spacing mode reads a nested class as members\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 3430,
+      "name": "\"Regexp - a control escape names the same character however it is written\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_syntax.rb",
+      "line": 3470,
+      "name": "\"Regexp - a set cannot be an end of a range in a class\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 9,
+      "name": "\"Regexp - dot advances by string mode\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 30,
+      "name": "\"Regexp - character class range across the ASCII boundary\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 64,
+      "name": "\"Regexp - /i does not read a byte above 127 as a character\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 88,
+      "name": "\"Regexp - /i has no character to fold in a byte-indexed pattern\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 107,
+      "name": "\"Regexp - a backreference under /i folds a byte-indexed subject by ASCII\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 129,
+      "name": "\"Regexp - quantifier on a multibyte literal\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 151,
+      "name": "\"Regexp - quantifier on an escaped multibyte literal\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 182,
+      "name": "\"Regexp - quantifier on an invalid multibyte literal\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 211,
+      "name": "\"Regexp - a byte that belongs to no character is a match position\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 236,
+      "name": "\"Regexp - an attempt in flight opens no match position inside a character\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 259,
+      "name": "\"Regexp - a byte-indexed subject is reported in bytes\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 277,
+      "name": "\"Regexp - a subject whose bytes are not UTF-8 is refused whatever is known about it\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 319,
+      "name": "\"Regexp - a byte that spells no character matches only a byte\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 364,
+      "name": "\"Regexp - a capture spans whole characters\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 408,
+      "name": "\"Regexp - a lookbehind branch counts its own width in both units\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 427,
+      "name": "\"Regexp - a lookaround holds where its sub-pattern matches\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 462,
+      "name": "\"Regexp - multibyte (UTF-8) match extraction\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 494,
+      "name": "\"MatchData#inspect spells the groups by string mode\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 501,
+      "name": "\"Regexp - UTF-8 codepoints in character class\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 515,
+      "name": "\"Regexp - a class holds the union of its ranges however they are written\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 539,
+      "name": "\"Regexp - quantifier over multi-byte char class\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 544,
+      "name": "\"Regexp - \\\\u escapes\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 574,
+      "name": "\"Regexp - \\\\u escapes in a character class\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 590,
+      "name": "\"Regexp - a \\\\u list closing a character class range\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 610,
+      "name": "\"Regexp - reversed character class range through \\\\u\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 634,
+      "name": "\"Regexp - a \\\\u escape in a class names what spelling it out names\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 657,
+      "name": "\"Regexp - malformed \\\\u escapes\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 682,
+      "name": "\"Regexp - invalid UTF-8 byte near pattern end\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 693,
+      "name": "\"Regexp - truncated UTF-8 at subject end\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 703,
+      "name": "\"Regexp - overlong UTF-8 is not the character it spells\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 743,
+      "name": "\"Regexp - a pattern byte that starts no character is a byte in a class\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 790,
+      "name": "\"Regexp - /i over a class of bytes asks for no case data\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 806,
+      "name": "\"Regexp - large non-ASCII character class does not overflow\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 845,
+      "name": "\"Regexp - a subject whose bytes are not UTF-8 is refused\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 928,
+      "name": "\"Regexp - a broken subject is refused before the pattern is read\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 964,
+      "name": "\"Regexp - a piece of a byte-read subject is byte-read\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 980,
+      "name": "\"Regexp - what sub and gsub build out of a byte-read subject\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 1004,
+      "name": "\"Regexp - the match a gsub block leaves behind reads as the receiver does\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 1033,
+      "name": "'Regexp - a word boundary sits beside any script'",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "regexp_utf8.rb",
+      "line": 1077,
+      "name": "\"Regexp - an absent repeater's run stops on a character boundary\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "string_index.rb",
+      "line": 1,
+      "name": "\"String#[] with regexp\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 13,
+      "name": "\"String#[] with regexp and capture\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 45,
+      "name": "\"String#[] with regexp sets the match globals\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 59,
+      "name": "\"String#[] delegates every non-regexp argument\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 86,
+      "name": "\"String#[] reads the real type of its argument\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 99,
+      "name": "\"String#[]= with regexp\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 121,
+      "name": "\"String#[]= with regexp and capture\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 156,
+      "name": "\"String#[]= with regexp sets the match globals\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 173,
+      "name": "\"String#[]= with regexp searches before it checks the receiver\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 186,
+      "name": "\"String#[]= delegates every non-regexp argument\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 218,
+      "name": "\"String#slice! with regexp\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 242,
+      "name": "\"String#slice! with regexp and capture\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 276,
+      "name": "\"String#slice! with regexp checks the receiver before it searches\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 287,
+      "name": "\"String#slice! delegates every non-regexp argument\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 309,
+      "name": "\"String#index with regexp\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 327,
+      "name": "\"String#rindex with regexp\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 354,
+      "name": "\"String#rindex bounds the match start in characters\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 395,
+      "name": "\"a backward search bounds where a match starts, not how far it reads\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 409,
+      "name": "\"a backward search answers a match far from the end of the subject\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 446,
+      "name": "\"a backward search answers a long multibyte subject\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 479,
+      "name": "\"a backward search raises where one of its searches hits a limit\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 519,
+      "name": "\"String#index and String#rindex with regexp set the match globals\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 552,
+      "name": "\"String#index and String#rindex delegate every non-regexp argument\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 587,
+      "name": "\"String#byteindex and String#byterindex with regexp\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 615,
+      "name": "\"String#byteindex and String#byterindex take an offset inside a character\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 665,
+      "name": "\"String#byteindex and String#byterindex with regexp set the match globals\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 688,
+      "name": "\"String#byteindex and String#byterindex delegate every non-regexp argument\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 717,
+      "name": "\"String#partition and String#rpartition with regexp\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 752,
+      "name": "\"String#partition and String#rpartition with regexp set the match globals\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 769,
+      "name": "\"a backward search publishes every global of the match it settled on\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 812,
+      "name": "\"String#partition and String#rpartition delegate every non-regexp argument\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 837,
+      "name": "\"String#start_with? with regexp\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 863,
+      "name": "\"String#start_with? with regexp sets the match globals\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 891,
+      "name": "\"String#start_with? delegates every non-regexp argument\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 910,
+      "name": "\"String overrides search a pattern whose `match` was rewritten\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 943,
+      "name": "\"String overrides search a pattern whose `__byte_match` was rewritten\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 952,
+      "name": "\"String#match? and String#=~ search a real pattern without asking it\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 967,
+      "name": "\"String overrides run a pattern whose operation cores were rewritten\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 984,
+      "name": "\"String overrides run a String pattern whose operation cores were rewritten\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 1001,
+      "name": "\"String#[] answers the same through the opcode and through a send\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_index.rb",
+      "line": 1031,
+      "name": "\"String#[]= answers the same through the opcode and through a send\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 1,
+      "name": "\"String#scan return shape\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 16,
+      "name": "\"String#scan hands its block the globals of the match it is given\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 41,
+      "name": "\"String#scan of a multibyte subject reports byte-correct globals\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 48,
+      "name": "\"String#scan with a block that changes the receiver\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 101,
+      "name": "\"String#gsub - regexp search position is byte-based internally\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 106,
+      "name": "\"String#split - regexp search position is byte-based internally\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 112,
+      "name": "\"String#split - a byte-indexed subject is split by byte\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 127,
+      "name": "\"String#match\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 133,
+      "name": "\"String#match - block\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 154,
+      "name": "\"String#match - break out of the block\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 158,
+      "name": "\"String#match - block sees the match globals\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 163,
+      "name": "\"String#=~\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 168,
+      "name": "\"String#=~ with a String argument raises TypeError\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 173,
+      "name": "\"String#=~ dispatches to the argument\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 222,
+      "name": "\"String#match / #match? with a non-Regexp argument raise TypeError\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 311,
+      "name": "\"String#sub\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 315,
+      "name": "\"String#gsub\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 319,
+      "name": "\"String#sub/#gsub - replacement string takes precedence over the block\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 327,
+      "name": "\"String#sub/#gsub with a Hash replacement\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 360,
+      "name": "\"String#sub - wrong number of arguments\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 376,
+      "name": "\"String#gsub - wrong number of arguments\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 388,
+      "name": "\"String#gsub without a block returns an enumerator\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 396,
+      "name": "\"String#sub! / #gsub! with a Regexp pattern\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 428,
+      "name": "\"String#sub! / #gsub! rewrite the receiver's character reading\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 448,
+      "name": "\"String#sub! / #gsub! with a Hash replacement\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 483,
+      "name": "\"String#sub / #sub! / #gsub! with a Hash default proc that reaches the receiver\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 504,
+      "name": "\"String#sub! / #gsub! return nil only when nothing matched\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 522,
+      "name": "\"String#sub! / #gsub! quote a String pattern\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 540,
+      "name": "\"String#sub! / #gsub! - wrong number of arguments\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 561,
+      "name": "\"String#gsub! without a block returns an enumerator\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 576,
+      "name": "\"String#sub! / #gsub! on a frozen string\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 596,
+      "name": "\"String#sub! / #gsub! leave the match behind\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 630,
+      "name": "\"String#sub / #gsub / #scan / #split with a non-Regexp pattern raise TypeError\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 674,
+      "name": "\"String#sub / #gsub / #scan / #split accept a Regexp subclass, and quote a String\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 693,
+      "name": "\"String#=~ reads the real type of a String argument\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 706,
+      "name": "\"String#gsub / #split examine the pattern only where CRuby does\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 721,
+      "name": "\"String#sub with \\\\& \\\\` \\\\' specials\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 736,
+      "name": "\"String#sub \\\\' post-match uses byte length, not strlen (issue #6892)\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 749,
+      "name": "\"String#gsub with \\\\& special\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 753,
+      "name": "\"String#sub / #gsub expand \\\\k<name> in the replacement\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 778,
+      "name": "\"String#sub / #gsub raise for a replacement that names no group\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 801,
+      "name": "\"String#sub / #gsub raise for a replacement whose \\\\k< is unclosed\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 810,
+      "name": "\"String#sub / #gsub turn \\\\1-\\\\9 off where the pattern names a group\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 842,
+      "name": "\"String#scan\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 846,
+      "name": "\"String#sub with block\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 850,
+      "name": "\"String#gsub with block\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 854,
+      "name": "\"String#gsub with block and zero-width match\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 869,
+      "name": "\"String#gsub with a zero-width lookahead\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 883,
+      "name": "\"String#gsub and #scan finish after repeated zero-width assertions\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 892,
+      "name": "\"String#gsub date reformat\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 897,
+      "name": "\"String#scan with captures\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 901,
+      "name": "\"String#split with regexp\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 905,
+      "name": "\"String#split delegates non-regexp patterns\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 914,
+      "name": "\"String#split with regexp limit\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 959,
+      "name": "\"String#split limit cannot pose as an Integer\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 973,
+      "name": "\"String#split with a Bigint limit\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 989,
+      "name": "\"String#split with empty regexp\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 1012,
+      "name": "\"String#split with invalid regexp pattern type\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 1017,
+      "name": "\"String#split with regexp captures\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 1027,
+      "name": "\"String#split at a zero-width anchor\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 1032,
+      "name": "\"String#split with zero-width regexp\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 1045,
+      "name": "\"String#split with multibyte regexp\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 1050,
+      "name": "\"String#split with a multibyte zero-width regexp\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 1057,
+      "name": "\"String#gsub with block leaves the last match behind\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 1098,
+      "name": "\"String#sub / #gsub search a String pattern without compiling one\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 1131,
+      "name": "\"String#sub / #gsub with a String pattern leave the subject unread\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 1147,
+      "name": "\"String#gsub with an empty String pattern steps one character\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 1159,
+      "name": "\"String#sub / #gsub expand the replacement of a String pattern\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 1172,
+      "name": "\"String#sub! / #gsub! with a String pattern answer the one search they make\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 1195,
+      "name": "\"String#gsub with a block that changes the receiver\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 1270,
+      "name": "\"String#gsub reads the receiver again after a block that moved it\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 1283,
+      "name": "\"String#sub! with a block that changes the receiver\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 1312,
+      "name": "\"MatchData#regexp compiles a literal pattern only when asked for one\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "string_regexp.rb",
+      "line": 1365,
+      "name": "\"String#sub / #gsub / #scan / #split raise where a search hits a limit\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "symbol_regexp.rb",
+      "line": 1,
+      "name": "\"Symbol#match\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "symbol_regexp.rb",
+      "line": 21,
+      "name": "\"Symbol#match - empty symbol\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "symbol_regexp.rb",
+      "line": 28,
+      "name": "\"Symbol#match - block\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "symbol_regexp.rb",
+      "line": 37,
+      "name": "\"Symbol#match sets the match globals\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "symbol_regexp.rb",
+      "line": 44,
+      "name": "\"Symbol#match?\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "symbol_regexp.rb",
+      "line": 56,
+      "name": "\"Symbol#match? - does not update last match\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "symbol_regexp.rb",
+      "line": 64,
+      "name": "\"Symbol#=~\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "symbol_regexp.rb",
+      "line": 74,
+      "name": "\"Symbol#=~ sets the match globals\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "symbol_regexp.rb",
+      "line": 84,
+      "name": "\"Symbol#!~\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "symbol_regexp.rb",
+      "line": 90,
+      "name": "\"Symbol - multibyte (UTF-8) name\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "symbol_regexp.rb",
+      "line": 103,
+      "name": "\"Symbol#[] with regexp\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "unicode_case.rb",
+      "line": 5,
+      "name": "\"Regexp - Unicode case folding under /i\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "unicode_case.rb",
+      "line": 70,
+      "name": "\"Regexp - /i literals share one class per codepoint\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "unicode_case.rb",
+      "line": 112,
+      "name": "\"Regexp - /i closes the union a nested class makes, not its parts\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "unicode_case.rb",
+      "line": 128,
+      "name": "\"Regexp - /i closes an intersection, not the operands it was taken of\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "unicode_ctype.rb",
+      "line": 5,
+      "name": "\"Regexp - POSIX brackets classify by Unicode above ASCII\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "unicode_ctype.rb",
+      "line": 79,
+      "name": "\"Regexp - POSIX brackets combine above ASCII\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "unicode_ctype.rb",
+      "line": 98,
+      "name": "\"Regexp - POSIX brackets fold above ASCII under /i\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "unicode_ctype.rb",
+      "line": 136,
+      "name": "\"Regexp - POSIX brackets read a byte above 127 as no character\"",
+      "status": "not_run",
+      "reasons": []
+    },
+    {
+      "file": "unicode_ctype.rb",
+      "line": 148,
+      "name": "\"Regexp - a negated nested class carries one bracket type and no more\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    },
+    {
+      "file": "unicode_ctype.rb",
+      "line": 176,
+      "name": "\"Regexp - `&&` puts the brackets either side of it as one question\"",
+      "status": "unsupported",
+      "reasons": [
+        "Regexp.new is outside the static scope"
+      ]
+    }
+  ]
+}

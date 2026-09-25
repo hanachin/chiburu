@@ -1,0 +1,15 @@
+[
+  "ENTER",
+  "JMP",
+  "JMPIF",
+  "JMPNOT",
+  "LOADI_0",
+  "LOADI_1",
+  "LOADNIL",
+  "LOADSELF",
+  "MOVE",
+  "NOP",
+  "RETURN",
+  "SSEND",
+  "SSEND0"
+]
