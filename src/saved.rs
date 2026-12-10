@@ -1,0 +1,579 @@
+//! Lazy request-local materialization preserves aliases and cycles from the initialization image.
+use crate::{
+    builtins::Failure,
+    expr::{self, Encoding, PureOp, Types},
+    machine::{Machine, Step},
+    state::Instance,
+    value::Value,
+};
+use indexmap::IndexMap;
+use std::{borrow::Cow, collections::BTreeSet, rc::Rc};
+
+fn empty_plain_array(world: &crate::world::World, id: u64) -> bool {
+    world.objects.get(&id).is_some_and(|object| {
+        object["kind"] == "Array" && object["frozen"] == false
+            && object.get("class").is_none_or(|class| class == "Array")
+            && object["singleton_class"].is_null()
+            && (object["ivars"].is_null() || object["ivars"].as_object().is_some_and(|fields| fields.is_empty()))
+            && object["elements"].as_array().is_some_and(Vec::is_empty)
+    })
+}
+
+/// A native allocation of initialized storage would give aliases in other
+/// activations a different header. Restart with a request-owned header at
+/// every use of that snapshot ID, including uses before the first escape.
+pub(crate) fn require_shared_array(m: &Machine, value: &Value) -> Result<(), Failure> {
+    let Value::Local(id) = value else { return Ok(()) };
+    if m.state.heap.get(id).is_some_and(|object| object.kind == "Array") {
+        for (saved, alias) in m.state.aliases.iter() {
+            if alias != value { continue; }
+            let Value::Saved(id) = saved else { continue };
+            if empty_plain_array(&m.world, *id) && !m.native_admission.borrow().shared_saved_arrays_disabled {
+                return Err(Failure::NeedSharedSavedArray(*id));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn bind_shared_arrays(m: &mut Machine, ids: &BTreeSet<u64>) {
+    let mut arena = m.expressions.borrow_mut();
+    m.shared_saved_arrays = Rc::new(ids.iter().map(|&id| {
+        debug_assert!(empty_plain_array(&m.world, id));
+        let array = arena.intern(expr::Expr::SavedArray(id), Types::ARRAY);
+        arena.set_heap_regions(&array, crate::heap_regions::Regions::shared_scalar_array());
+        m.array_facts.set_shape(&array, crate::array_facts::Shape::default());
+        (id, array)
+    }).collect());
+}
+
+#[derive(Debug, Eq, Hash, PartialEq)]
+enum Key {
+    Symbol(Rc<str>),
+    Ascii(Vec<u8>),
+}
+
+#[derive(Debug)]
+pub(crate) struct HashIndex {
+    entries: std::collections::HashMap<Key, Value>,
+    default: Value,
+    string_keys: Vec<u64>,
+}
+
+impl HashIndex {
+    fn from_snapshot(world: &crate::world::World, hash: &serde_json::Value) -> Option<Self> {
+        let entries = hash["entries"].as_array()?;
+        let hashes = match hash.get("key_hashes") {
+            Some(value) if !value.is_null() => Some(value.as_array()?),
+            _ => None,
+        };
+        if entries.len() > 1024 || hashes.is_some_and(|hashes| hashes.len() != entries.len()) {
+            return None;
+        }
+        let mut index = std::collections::HashMap::with_capacity(entries.len());
+        let mut string_keys = Vec::new();
+        for (position, row) in entries.iter().enumerate() {
+            let [key, value] = row.as_array()?.as_slice() else { return None };
+            let (key, hash) = match world.decode(key).ok()? {
+                Value::Symbol(name) => (Key::Symbol(name), (key["symbol"].as_u64()? << 3) | 3),
+                Value::Saved(id) => {
+                    let object = world.objects.get(&id)?;
+                    if object["kind"] != "String" || object["frozen"] != true
+                        || object.get("class").is_some_and(|class| class != "String")
+                        || !object["singleton_class"].is_null()
+                    {
+                        return None;
+                    }
+                    let bytes = crate::value::unhex(object["bytes"].as_str()?).ok()?;
+                    if bytes.len() > 256 || !bytes.is_ascii() { return None; }
+                    // GuestVM's cached String insertion hash, reduced to int60.
+                    let hash = bytes.iter().fold(2_166_136_261u64, |hash, byte| {
+                        (hash ^ u64::from(*byte)).wrapping_mul(16_777_619)
+                    });
+                    string_keys.push(id);
+                    (Key::Ascii(bytes), hash)
+                }
+                _ => return None,
+            };
+            if hashes.is_some_and(|hashes| hashes[position].as_u64() != Some(hash & ((1 << 60) - 1))) {
+                return None;
+            }
+            let value = world.decode(value).ok()?;
+            index.entry(key).or_insert(value);
+        }
+        Some(Self { entries: index, default: world.decode(&hash["default"]).ok()?, string_keys })
+    }
+}
+
+impl Machine {
+    /// Keep the initialized values (which may include Ruby blocks or
+    /// classes), and branch only on the finite set of Integer keys.
+    pub(crate) fn finite_integer_hash_lookup(
+        &mut self, receiver: &Value, key: &Value, implicit: bool, destination: usize,
+    ) -> Result<Option<Step>, Failure> {
+        let key = self.resolve(key);
+        let Value::Dynamic { types, .. } = key else { return Ok(None) };
+        if !types.contains(Types::INT) || !types.subset(Types::INT.union(Types::NIL)) {
+            return Ok(None);
+        }
+        let receiver = self.resolve(receiver);
+        if let Value::Saved(id) = receiver {
+            let saved = &self.world.objects[&id];
+            if !saved["singleton_class"].is_null()
+                || saved.get("default_mode").is_some_and(|mode| mode != "value")
+                || self.state.world_ivars.contains_key(&Value::Saved(id))
+            {
+                return Ok(None);
+            }
+        }
+        let mutable_saved = self.native_frame.as_ref().is_none_or(|frame| frame.environment);
+        let Ok(table) = activation_collection(&self.state, &self.world, &receiver, "Hash", mutable_saved) else {
+            return Ok(None);
+        };
+        if table.class != "Hash" || crate::hash_defaults::callback(&table.default).is_some()
+            || table.pairs.len() > 128
+            || table.pairs.iter().any(|(candidate, _)| !matches!(
+                candidate, Value::Integer(_) | Value::Class(_) | Value::Symbol(_) | Value::Nil | Value::Bool(_)
+            ) || matches!(candidate, Value::Integer(value) if value < &crate::integer_limits::MINIMUM.into()
+                || value > &crate::integer_limits::MAXIMUM.into()))
+        {
+            return Ok(None);
+        }
+        if let Value::Saved(id) = receiver {
+            if let Some(hashes) = self.world.objects[&id]["key_hashes"].as_array() {
+                if hashes.len() != table.pairs.len() || table.pairs.iter().zip(hashes).any(|((key, _), hash)| {
+                    matches!(key, Value::Integer(_)) && key.small().is_ok_and(|key| {
+                        let encoded = ((key as u64).wrapping_shl(3) | 1) & ((1_u64 << 60) - 1);
+                        hash.as_u64() != Some(encoded)
+                    })
+                }) {
+                    return Ok(None);
+                }
+            }
+        }
+        let default = table.default.clone();
+        let owners = table.pairs.iter().map(|(candidate, _)| self.world.owner(candidate, &self.state))
+            .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+        let pairs = table.pairs.iter().filter(|(candidate, _)| expr::types(candidate) == Some(Types::INT))
+            .cloned().collect::<Vec<_>>();
+        for (owner, selector, internal) in [
+            ("Hash", "[]", implicit), ("Hash", "default", false),
+            ("Integer", "hash", false), ("Integer", "eql?", false),
+        ] {
+            if crate::dynamic::verify(self, owner, selector, internal).is_err() {
+                return Ok(None);
+            }
+        }
+        for owner in owners {
+            if crate::dynamic::verify(self, &owner, "eql?", false).is_err() {
+                return Ok(None);
+            }
+        }
+        if types.contains(Types::NIL) {
+            return Ok(Some(Step::Refine { value: key, nil_test: true }));
+        }
+        for (candidate, value) in pairs {
+            let test = self.expressions.borrow_mut().apply(
+                PureOp::Equal, vec![key.clone(), candidate], Types::BOOL,
+            );
+            match crate::branch_facts::known(self, &test) {
+                Some(true) => return crate::arrays::returning(self, value, destination),
+                Some(false) => {}
+                None => return Ok(Some(Step::Refine { value: test, nil_test: false })),
+            }
+        }
+        crate::arrays::returning(self, default, destination)
+    }
+
+    /// Read the original table only while the branch has no local replacement.
+    pub(crate) fn saved_hash_lookup(
+        &mut self,
+        receiver: &Value,
+        key: &Value,
+        implicit: bool,
+    ) -> Result<Option<Value>, String> {
+        let Value::Saved(id) = self.resolve(receiver) else { return Ok(None) };
+        let reference = Value::Saved(id);
+        if self.contracts.is_none() || self.state.forbidden_saved_reads.contains(&reference)
+            || self.state.world_ivars.contains_key(&reference)
+        {
+            return Ok(None);
+        }
+        let hash = &self.world.objects[&id];
+        if hash["kind"] != "Hash"
+            || hash.get("class").is_some_and(|class| class != "Hash")
+            || !hash["singleton_class"].is_null() || !hash["default_proc"].is_null()
+            || hash.get("default_mode").is_some_and(|mode| mode != "value")
+            || hash["compare_by_identity"] == true
+            || hash["frozen"] != true && self.native_frame.as_ref().is_some_and(|frame| {
+                !frame.environment && !frame.string_producer && !frame.value_producer
+            })
+        {
+            return Ok(None);
+        }
+        let key = match key {
+            Value::Symbol(name) => Key::Symbol(name.clone()),
+            _ => {
+                let value = self.resolve(key);
+                let Some(bytes) = self.expressions.borrow().literal_bytes(&value)
+                    .filter(|bytes| bytes.len() <= 256 && bytes.is_ascii()) else { return Ok(None) };
+                Key::Ascii(bytes)
+            }
+        };
+        let (value, miss, string_key) = {
+            let mut cache = self.pure_summaries.borrow_mut();
+            if cache.saved_hashes.len() >= 128 && !cache.saved_hashes.contains_key(&id) {
+                return Ok(None);
+            }
+            let Some(index) = cache.saved_hashes.entry(id)
+                .or_insert_with(|| HashIndex::from_snapshot(&self.world, hash)) else { return Ok(None) };
+            if index.string_keys.iter().any(|&id| {
+                let key = Value::Saved(id);
+                self.state.forbidden_saved_reads.contains(&key)
+                    || self.state.world_ivars.contains_key(&key)
+                    // A frozen key may also be a value returned by the table.
+                    // Reading that value materializes it without changing its hash.
+                    || (self.resolve(&key) != key && !self.saved_unchanged(id))
+            }) {
+                return Ok(None);
+            }
+            let (value, miss) = match index.entries.get(&key) {
+                Some(value) => (value.clone(), false),
+                None => (index.default.clone(), true),
+            };
+            (value, miss, matches!(key, Key::Ascii(_)))
+        };
+        let contracts = self.contracts.as_mut().unwrap();
+        if contracts.intrinsic(&mut self.world, "Hash", "[]", implicit).is_err()
+            || miss && contracts.intrinsic(&mut self.world, "Hash", "default", false).is_err()
+            || string_key && (contracts.intrinsic(&mut self.world, "String", "hash", false).is_err()
+                || contracts.intrinsic(&mut self.world, "String", "eql?", false).is_err())
+        {
+            return Ok(None);
+        }
+        Ok(Some(value))
+    }
+
+    pub(crate) fn materialize(&mut self, value: &Value) -> Result<Value, String> {
+        self.materialize_value(value, false)
+    }
+
+    pub(crate) fn materialize_encoding_name(&mut self, value: &Value) -> Result<Value, String> {
+        self.materialize_value(value, true)
+    }
+
+    fn materialize_value(&mut self, value: &Value, encoding_name: bool) -> Result<Value, String> {
+        let value = self.resolve(value);
+        let Value::Saved(id) = value else {
+            return Ok(value);
+        };
+        if self.state.forbidden_saved_reads.contains(&value) {
+            return Err("recursive saved value needs an argument or state contract".into());
+        }
+        let object = self
+            .world
+            .objects
+            .get(&id)
+            .ok_or("saved object missing")?
+            .clone();
+        let kind = object["kind"].as_str().ok_or("saved kind")?;
+        if !matches!(kind, "Array" | "Hash" | "String") {
+            return Ok(value);
+        }
+        if self.native_frame.as_ref().is_some_and(|frame| !frame.environment && !frame.string_producer && !frame.value_producer)
+            && object["frozen"] != true && !(encoding_name && kind == "String")
+        {
+            return Err("recursive mutable saved collection needs a shared state contract".into());
+        }
+        if object.get("singleton_class").is_some_and(|x| !x.is_null()) {
+            return Ok(value);
+        }
+        if kind == "String" {
+            if object.get("class").is_some_and(|c| c != "String") {
+                return Ok(value);
+            }
+            let bytes = crate::value::unhex(object["bytes"].as_str().ok_or("saved String bytes")?)?;
+            // The snapshot's encoding field describes its byte transport.
+            // Guest String character semantics use string_mode, defaulting to UTF-8.
+            let mode = object["string_mode"].as_str().unwrap_or("utf8");
+            let encoding = match mode {
+                "utf8" => Encoding::Utf8,
+                "binary" => Encoding::Binary,
+                "us_ascii" | "usascii" | "ascii" => Encoding::Ascii,
+                _ => return Err(format!("saved String mode: {mode}")),
+            };
+            let mut arena = self.expressions.borrow_mut();
+            let mut v = arena.fresh_copy(Value::Bytes(Rc::new(bytes)));
+            if let Value::Dynamic { id, .. } = &v {
+                arena.saved_strings.insert(*id);
+            }
+            if encoding != Encoding::Utf8 {
+                v = arena.encoded(v, encoding, Types::BYTES);
+            }
+            drop(arena);
+            self.state.aliases.insert(value, v.clone());
+            if object["frozen"] == true {
+                crate::string_mutability::intrinsically_frozen(self, &v);
+            }
+            crate::return_region::record_materialization(self, id, &v, object["frozen"] == true);
+            return Ok(v);
+        }
+        if kind == "Hash"
+            && (object["compare_by_identity"] == true || !object["default_proc"].is_null())
+        {
+            return Err("saved Hash identity/default proc requires specialized dispatch".into());
+        }
+        let initial = saved_collection(&self.world, &object, kind)?;
+        let (v, state) = self.state.allocate(&initial.class, kind, IndexMap::new(), vec![]);
+        self.state = state;
+        self.state.aliases.insert(value, v.clone());
+        self.state = self.state.update(&v, |o| *o = initial)?;
+        if object["frozen"] == true {
+            self.state = self.state.freeze(&v)?
+        }
+        crate::return_region::record_materialization(self, id, &v, object["frozen"] == true);
+        Ok(v)
+    }
+    pub(crate) fn saved_unchanged(&self, id: u64) -> bool {
+        let saved = &self.world.objects[&id];
+        let resolved = self.resolve(&Value::Saved(id));
+        let frozen = saved["frozen"] == true;
+        match saved["kind"].as_str() {
+            Some("String") => {
+                let arena = self.expressions.borrow();
+                let Some((bytes, mode)) = arena.literal_content(&resolved) else { return false };
+                let mode_matches = match saved["string_mode"].as_str().unwrap_or("utf8") {
+                    "utf8" => mode == Encoding::Utf8,
+                    "binary" => mode == Encoding::Binary,
+                    "us_ascii" | "usascii" | "ascii" => mode == Encoding::Ascii,
+                    _ => false,
+                };
+                mode_matches
+                    && saved["bytes"].as_str().and_then(|hex| crate::value::unhex(hex).ok()) == Some(bytes)
+                    && self.state.frozen_bytes.contains(&resolved) == frozen
+            }
+            Some(kind @ ("Array" | "Hash")) => {
+                let Ok(id) = resolved.local() else { return false };
+                let Ok(current) = self.state.object(&resolved) else { return false };
+                !self.state.escaped_arrays.contains(&id)
+                    && self.state.frozen.contains(&id) == frozen
+                    && saved_collection(&self.world, saved, kind).as_ref() == Ok(current)
+            }
+            _ => false,
+        }
+    }
+
+}
+
+/// Lower a String lookup across a fixed set of keys and frozen results.
+pub(crate) fn finite_string_lookup(m: &mut Machine, key: &Value, pairs: &[(Value, Value)]) -> Option<Value> {
+    if !(8..=1024).contains(&pairs.len()) { return None; }
+    let mut probe = m.clone();
+    let mut entries = Vec::with_capacity(pairs.len());
+    let mut keys = std::collections::HashSet::new();
+    let mut encoding = None;
+    for (candidate, value) in pairs {
+        let candidate = probe.materialize(candidate).ok()?;
+        let bytes = probe.expressions.borrow().literal_bytes(&candidate)?;
+        if !bytes.is_ascii() || !keys.insert(bytes.clone()) { return None; }
+        let value = probe.materialize(value).ok()?;
+        if expr::types(&value) != Some(Types::BYTES) || !crate::string_mutability::frozen(&probe, &value) {
+            return None;
+        }
+        let mode = probe.expressions.borrow().encoding(&value)?;
+        if encoding.is_some_and(|prior| prior != mode) { return None; }
+        encoding = Some(mode);
+        entries.push((bytes, value));
+    }
+    let candidates = crate::native_postconditions::Key::candidates(&probe.expressions.borrow(), key);
+    let mut types = Types::OPTIONAL_BYTES;
+    if let Some(candidates) = candidates {
+        entries.retain(|(bytes, _)| candidates.contains(&crate::native_postconditions::Key::Bytes(bytes.clone())));
+        if entries.is_empty() {
+            *m = probe;
+            return Some(Value::Nil);
+        }
+        if entries.len() == candidates.len() { types = Types::BYTES; }
+    }
+    let result = probe.expressions.borrow_mut().intern(expr::Expr::FiniteStringLookup {
+        key: key.clone(), entries: Rc::new(entries), encoding,
+    }, types);
+    // All of the table's values are already frozen. The lookup observes
+    // that property without mutating the caller's String state.
+    *m = probe;
+    Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escaped_snapshot_array_has_one_header_across_activations() {
+        let world = crate::world::World::new(serde_json::json!({
+            "classes": {}, "methods": {}, "ireps": [], "objects": [
+                {"id": 1, "kind": "Array", "frozen": false, "elements": []},
+                {"id": 2, "kind": "Array", "frozen": false, "elements": []},
+                {"id": 3, "kind": "Array", "frozen": true, "elements": []},
+                {"id": 4, "kind": "Array", "frozen": false, "elements": [null]}
+            ]
+        })).unwrap();
+        let mut first_pass = Machine::new(world.clone()).unwrap();
+        let local = first_pass.materialize(&Value::Saved(1)).unwrap();
+        assert!(matches!(crate::request_environment::represented(&mut first_pass, &local),
+            Err(Failure::NeedSharedSavedArray(1))));
+        for id in [3, 4] {
+            let local = first_pass.materialize(&Value::Saved(id)).unwrap();
+            assert!(require_shared_array(&first_pass, &local).is_ok());
+        }
+
+        let mut caller = Machine::new(world).unwrap();
+        bind_shared_arrays(&mut caller, &BTreeSet::from([1, 2]));
+        let mut callee = caller.clone();
+        callee.state = Default::default();
+        let caller_array = caller.materialize(&Value::Saved(1)).unwrap();
+        let callee_array = callee.materialize(&Value::Saved(1)).unwrap();
+        assert_eq!(caller_array, callee_array);
+        assert_ne!(caller_array, callee.materialize(&Value::Saved(2)).unwrap());
+        assert!(callee.state.aliases.is_empty());
+        let (represented, allocations) = crate::request_environment::represented(&mut callee, &callee_array).unwrap();
+        assert_eq!(represented, caller_array);
+        assert!(allocations.is_empty());
+    }
+
+    #[test]
+    fn indexed_lookup_accepts_an_unchanged_materialized_string_key() {
+        let world = crate::world::World::new(serde_json::json!({
+            "classes": {"String": {"id": 1}, "Hash": {"id": 2}}, "methods": {}, "ireps": [],
+            "objects": [
+                {"id": 10, "kind": "Hash", "entries": [[{"ref": 11}, {"ref": 11}]], "default": 3},
+                {"id": 11, "kind": "String", "frozen": true, "bytes": "6162", "string_mode": "utf8"}
+            ]
+        })).unwrap();
+        let mut m = Machine::new(world.clone()).unwrap();
+        m.contracts = Some(crate::admission::Contracts::new(world));
+        let hash = Value::Saved(10);
+        let key = Value::Saved(11);
+        let get = |m: &mut Machine| m.saved_hash_lookup(&hash, &Value::text("ab"), false).unwrap();
+        let original = get(&mut m).unwrap();
+        assert_eq!(original, key);
+        let local = m.materialize(&original).unwrap();
+        assert_ne!(local, key);
+        assert_eq!(get(&mut m), Some(key.clone()));
+        assert_eq!(m.saved_hash_lookup(&hash, &Value::text("absent"), false).unwrap(), Some(Value::int(3)));
+
+        let mut forbidden = m.clone();
+        forbidden.state.forbidden_saved_reads.insert(key.clone());
+        assert_eq!(get(&mut forbidden), None);
+        let mut shadowed = m.clone();
+        shadowed.state.world_ivars.insert(key.clone(), IndexMap::new());
+        assert_eq!(get(&mut shadowed), None);
+        let mut thawed = m.clone();
+        thawed.state.frozen_bytes.remove(&local);
+        assert_eq!(get(&mut thawed), None);
+        let mut changed = m.clone();
+        let different = Value::text("ac");
+        changed.state.aliases.insert(key.clone(), different.clone());
+        changed.state.frozen_bytes.insert(different);
+        assert_eq!(get(&mut changed), None);
+        let mut retagged = m.clone();
+        let binary = retagged.expressions.borrow_mut().encoded(local, Encoding::Binary, Types::BYTES);
+        retagged.state.aliases.insert(key, binary.clone());
+        retagged.state.frozen_bytes.insert(binary);
+        assert_eq!(get(&mut retagged), None);
+        m.materialize(&hash).unwrap();
+        assert_eq!(get(&mut m), None);
+    }
+
+    #[test]
+    fn lookup_observes_frozen_values_without_changing_state() {
+        let world = crate::world::World::new(serde_json::json!({
+            "classes": {}, "methods": {}, "objects": [], "ireps": []
+        })).unwrap();
+        let mut machine = Machine::new(world).unwrap();
+        let key = machine.expressions.borrow_mut().fresh(expr::Expr::Field(b"X".to_vec()), Types::BYTES);
+        let pairs = (0..8).map(|index| {
+            let value = Value::text(&format!("value{index}"));
+            machine.state.frozen_bytes.insert(value.clone());
+            (Value::text(&format!("key{index}")), value)
+        }).collect::<Vec<_>>();
+        let before = machine.state.clone();
+        let result = finite_string_lookup(&mut machine, &key, &pairs).unwrap();
+        assert!(machine.state == before);
+        assert!(crate::string_mutability::frozen(&machine, &result));
+        assert!(crate::return_region::frozen_result(&machine.expressions.borrow(), &result, &machine.state));
+    }
+}
+
+/// Read packed operands without changing their reference or materializing their children.
+pub(crate) fn activation_collection<'a>(
+    state: &'a crate::state::State,
+    world: &crate::world::World,
+    value: &Value,
+    kind: &str,
+    accepts_mutable_saved: bool,
+) -> Result<Cow<'a, Instance>, String> {
+    if let Value::Saved(id) = value {
+        let object = world.objects.get(id).ok_or("saved collection missing")?;
+        if object["kind"] != kind {
+            return Err(format!("packed operand needs {kind}"));
+        }
+        if state.forbidden_saved_reads.contains(value)
+            || (!accepts_mutable_saved && object["frozen"] != true)
+        {
+            return Err("recursive saved collection needs a shared state contract".into());
+        }
+        if kind == "Hash" && (object["compare_by_identity"] == true || !object["default_proc"].is_null()) {
+            return Err("saved Hash identity/default proc requires specialized dispatch".into());
+        }
+        return Ok(Cow::Owned(saved_collection(world, object, kind)?));
+    }
+    let object = state.object(value)?;
+    if object.kind != kind {
+        return Err(format!("packed operand needs {kind}"));
+    }
+    Ok(Cow::Borrowed(object))
+}
+
+fn saved_collection(
+    world: &crate::world::World,
+    object: &serde_json::Value,
+    kind: &str,
+) -> Result<Instance, String> {
+    let data = if kind == "Array" {
+        object["elements"]
+            .as_array()
+            .ok_or("saved Array elements")?
+            .iter()
+            .map(|x| world.decode(x))
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        vec![]
+    };
+    let pairs = if kind == "Hash" {
+        object["entries"]
+            .as_array()
+            .ok_or("saved Hash entries")?
+            .iter()
+            .map(|p| Ok((world.decode(&p[0])?, world.decode(&p[1])?)))
+            .collect::<Result<Vec<_>, String>>()?
+    } else {
+        vec![]
+    };
+    let ivars = object["ivars"]
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .map(|(k, v)| Ok((k.clone(), world.decode(v)?)))
+                .collect::<Result<IndexMap<_, _>, String>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let default = world.decode(&object["default"])?;
+    Ok(Instance {
+        class: object["class"].as_str().unwrap_or(kind).to_owned(),
+        kind: kind.to_owned(), ivars, data, pairs, default, site: IndexMap::new(),
+        hash_indexed: kind == "Hash",
+        hash_index: None,
+    })
+}

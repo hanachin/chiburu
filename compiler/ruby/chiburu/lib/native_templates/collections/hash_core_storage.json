@@ -1,0 +1,5876 @@
+{
+  "schema": "chiburu.native-template-ir",
+  "version": 1,
+  "functions": [
+    {
+      "id": "vm_core_try_conversion",
+      "params": [
+        "i64",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ],
+      "locals": [
+        "i32",
+        "i64",
+        "i64"
+      ],
+      "param_names": [
+        "value",
+        "name",
+        "kind",
+        "parent"
+      ],
+      "local_names": [
+        "s",
+        "v",
+        "t"
+      ],
+      "body": [
+        {
+          "op": "i32_eq"
+        },
+        {
+          "op": "call",
+          "arguments": [
+            {
+              "kind": "function",
+              "id": "vm_kind"
+            }
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            2
+          ]
+        },
+        {
+          "op": "if",
+          "bodies": [
+            [
+              {
+                "op": "return"
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  0
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  0
+                ]
+              },
+              {
+                "op": "i64_const",
+                "arguments": [
+                  0
+                ]
+              }
+            ],
+            [
+
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i32_lt_s"
+        },
+        {
+          "op": "call",
+          "arguments": [
+            {
+              "kind": "function",
+              "id": "vm_lookup"
+            }
+          ]
+        },
+        {
+          "op": "call",
+          "arguments": [
+            {
+              "kind": "function",
+              "id": "vm_class"
+            }
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            1
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "if",
+          "bodies": [
+            [
+              {
+                "op": "return"
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  0
+                ]
+              },
+              {
+                "op": "i64_const",
+                "arguments": [
+                  0
+                ]
+              },
+              {
+                "op": "i64_const",
+                "arguments": [
+                  0
+                ]
+              }
+            ],
+            [
+
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "call",
+          "arguments": [
+            {
+              "kind": "function",
+              "id": "vm_send"
+            }
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            1
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            3
+          ]
+        },
+        {
+          "op": "i64_const",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            6
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            5
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            4
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            4
+          ]
+        },
+        {
+          "op": "if",
+          "bodies": [
+            [
+              {
+                "op": "return"
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  4
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  5
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  6
+                ]
+              }
+            ],
+            [
+
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i32_and"
+        },
+        {
+          "op": "i64_ne"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            5
+          ]
+        },
+        {
+          "op": "i64_const",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "i32_ne"
+        },
+        {
+          "op": "call",
+          "arguments": [
+            {
+              "kind": "function",
+              "id": "vm_kind"
+            }
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            5
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            2
+          ]
+        },
+        {
+          "op": "if",
+          "bodies": [
+            [
+              {
+                "op": "return"
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  1
+                ]
+              },
+              {
+                "op": "call",
+                "arguments": [
+                  {
+                    "kind": "function",
+                    "id": "vm_error"
+                  }
+                ]
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  {
+                    "binding": "type_error_class",
+                    "type": "i32_const"
+                  }
+                ]
+              },
+              {
+                "op": "i64_const",
+                "arguments": [
+                  0
+                ]
+              }
+            ],
+            [
+
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            5
+          ]
+        },
+        {
+          "op": "i64_const",
+          "arguments": [
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "id": "vm_core_hash_create",
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ],
+      "locals": [
+        "i64",
+        "i64",
+        "i64",
+        "i64",
+        "i64",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i64",
+        "i32",
+        "i64",
+        "i64"
+      ],
+      "param_names": [
+        "class",
+        "argv",
+        "argc",
+        "parent"
+      ],
+      "local_names": [
+        "out",
+        "source",
+        "pair",
+        "key",
+        "value",
+        "i",
+        "n",
+        "data",
+        "mode",
+        "s",
+        "t",
+        "kw",
+        "packed",
+        "kwargs"
+      ],
+      "body": [
+        {
+          "op": "i32_lt_s"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            2
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "if",
+          "bodies": [
+            [
+              {
+                "op": "local_set",
+                "arguments": [
+                  2
+                ]
+              },
+              {
+                "op": "call",
+                "arguments": [
+                  {
+                    "kind": "function",
+                    "id": "vm_positional_count"
+                  }
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  2
+                ]
+              }
+            ],
+            [
+              {
+                "op": "i32_and"
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  2
+                ]
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  240
+                ]
+              },
+              {
+                "op": "if",
+                "bodies": [
+                  [
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        15
+                      ]
+                    },
+                    {
+                      "op": "i32_and"
+                    },
+                    {
+                      "op": "i32_shr_u"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        2
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        4
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        15
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        10
+                      ]
+                    },
+                    {
+                      "op": "i32_and"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        2
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        15
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        17
+                      ]
+                    },
+                    {
+                      "op": "call",
+                      "arguments": [
+                        {
+                          "kind": "function",
+                          "id": "new_hash"
+                        }
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        0
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        11
+                      ]
+                    },
+                    {
+                      "op": "i32_add"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        1
+                      ]
+                    },
+                    {
+                      "op": "i32_mul"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        10
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        8
+                      ]
+                    },
+                    {
+                      "op": "loop",
+                      "bodies": [
+                        [
+                          {
+                            "op": "i32_lt_u"
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              9
+                            ]
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              15
+                            ]
+                          },
+                          {
+                            "op": "if",
+                            "bodies": [
+                              [
+                                {
+                                  "op": "call",
+                                  "arguments": [
+                                    {
+                                      "kind": "function",
+                                      "id": "vm_hash_set"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "op": "local_get",
+                                  "arguments": [
+                                    17
+                                  ]
+                                },
+                                {
+                                  "op": "i64_load",
+                                  "arguments": [
+                                    {
+                                      "kind": "memory",
+                                      "id": "linear_memory"
+                                    },
+                                    0,
+                                    8
+                                  ]
+                                },
+                                {
+                                  "op": "i32_add"
+                                },
+                                {
+                                  "op": "local_get",
+                                  "arguments": [
+                                    11
+                                  ]
+                                },
+                                {
+                                  "op": "i32_mul"
+                                },
+                                {
+                                  "op": "local_get",
+                                  "arguments": [
+                                    9
+                                  ]
+                                },
+                                {
+                                  "op": "i32_const",
+                                  "arguments": [
+                                    16
+                                  ]
+                                },
+                                {
+                                  "op": "i64_load",
+                                  "arguments": [
+                                    {
+                                      "kind": "memory",
+                                      "id": "linear_memory"
+                                    },
+                                    8,
+                                    8
+                                  ]
+                                },
+                                {
+                                  "op": "i32_add"
+                                },
+                                {
+                                  "op": "local_get",
+                                  "arguments": [
+                                    11
+                                  ]
+                                },
+                                {
+                                  "op": "i32_mul"
+                                },
+                                {
+                                  "op": "local_get",
+                                  "arguments": [
+                                    9
+                                  ]
+                                },
+                                {
+                                  "op": "i32_const",
+                                  "arguments": [
+                                    16
+                                  ]
+                                },
+                                {
+                                  "op": "local_set",
+                                  "arguments": [
+                                    14
+                                  ]
+                                },
+                                {
+                                  "op": "local_set",
+                                  "arguments": [
+                                    8
+                                  ]
+                                },
+                                {
+                                  "op": "local_set",
+                                  "arguments": [
+                                    13
+                                  ]
+                                },
+                                {
+                                  "op": "local_get",
+                                  "arguments": [
+                                    13
+                                  ]
+                                },
+                                {
+                                  "op": "if",
+                                  "bodies": [
+                                    [
+                                      {
+                                        "op": "return"
+                                      },
+                                      {
+                                        "op": "local_get",
+                                        "arguments": [
+                                          13
+                                        ]
+                                      },
+                                      {
+                                        "op": "local_get",
+                                        "arguments": [
+                                          8
+                                        ]
+                                      },
+                                      {
+                                        "op": "local_get",
+                                        "arguments": [
+                                          14
+                                        ]
+                                      }
+                                    ],
+                                    [
+
+                                    ]
+                                  ],
+                                  "results": [
+
+                                  ]
+                                },
+                                {
+                                  "op": "local_set",
+                                  "arguments": [
+                                    9
+                                  ]
+                                },
+                                {
+                                  "op": "i32_add"
+                                },
+                                {
+                                  "op": "local_get",
+                                  "arguments": [
+                                    9
+                                  ]
+                                },
+                                {
+                                  "op": "i32_const",
+                                  "arguments": [
+                                    1
+                                  ]
+                                },
+                                {
+                                  "op": "br",
+                                  "arguments": [
+                                    1
+                                  ]
+                                }
+                              ],
+                              [
+
+                              ]
+                            ],
+                            "results": [
+
+                            ]
+                          }
+                        ]
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        9
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        0
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        16
+                      ]
+                    },
+                    {
+                      "op": "call",
+                      "arguments": [
+                        {
+                          "kind": "function",
+                          "id": "new_array"
+                        }
+                      ]
+                    },
+                    {
+                      "op": "i32_add"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        10
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        1
+                      ]
+                    },
+                    {
+                      "op": "memory_copy",
+                      "arguments": [
+                        {
+                          "kind": "memory",
+                          "id": "linear_memory"
+                        },
+                        {
+                          "kind": "memory",
+                          "id": "linear_memory"
+                        }
+                      ]
+                    },
+                    {
+                      "op": "call",
+                      "arguments": [
+                        {
+                          "kind": "function",
+                          "id": "vm_array_data"
+                        }
+                      ]
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        16
+                      ]
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        1
+                      ]
+                    },
+                    {
+                      "op": "i32_mul"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        10
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        8
+                      ]
+                    },
+                    {
+                      "op": "i64_store",
+                      "arguments": [
+                        {
+                          "kind": "memory",
+                          "id": "linear_memory"
+                        },
+                        0,
+                        8
+                      ]
+                    },
+                    {
+                      "op": "i32_add"
+                    },
+                    {
+                      "op": "call",
+                      "arguments": [
+                        {
+                          "kind": "function",
+                          "id": "vm_array_data"
+                        }
+                      ]
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        16
+                      ]
+                    },
+                    {
+                      "op": "i32_mul"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        10
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        8
+                      ]
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        17
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        2
+                      ]
+                    },
+                    {
+                      "op": "i32_add"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        10
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        1
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        1
+                      ]
+                    },
+                    {
+                      "op": "call",
+                      "arguments": [
+                        {
+                          "kind": "function",
+                          "id": "vm_array_data"
+                        }
+                      ]
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        16
+                      ]
+                    }
+                  ],
+                  [
+
+                  ]
+                ],
+                "results": [
+
+                ]
+              }
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            4
+          ]
+        },
+        {
+          "op": "call",
+          "arguments": [
+            {
+              "kind": "function",
+              "id": "new_hash"
+            }
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "i32_store",
+          "arguments": [
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            },
+            8,
+            4
+          ]
+        },
+        {
+          "op": "i32_wrap_i64"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            4
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "i32_eq"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            2
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            1
+          ]
+        },
+        {
+          "op": "if",
+          "bodies": [
+            [
+              {
+                "op": "local_set",
+                "arguments": [
+                  5
+                ]
+              },
+              {
+                "op": "i64_load",
+                "arguments": [
+                  {
+                    "kind": "memory",
+                    "id": "linear_memory"
+                  },
+                  0,
+                  8
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  1
+                ]
+              },
+              {
+                "op": "call",
+                "arguments": [
+                  {
+                    "kind": "function",
+                    "id": "vm_core_try_conversion"
+                  }
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  5
+                ]
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  {
+                    "binding": "to_hash",
+                    "type": "i32_const"
+                  }
+                ]
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  3
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  3
+                ]
+              },
+              {
+                "op": "local_set",
+                "arguments": [
+                  14
+                ]
+              },
+              {
+                "op": "local_set",
+                "arguments": [
+                  8
+                ]
+              },
+              {
+                "op": "local_set",
+                "arguments": [
+                  13
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  13
+                ]
+              },
+              {
+                "op": "if",
+                "bodies": [
+                  [
+                    {
+                      "op": "return"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        13
+                      ]
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        8
+                      ]
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        14
+                      ]
+                    }
+                  ],
+                  [
+
+                  ]
+                ],
+                "results": [
+
+                ]
+              },
+              {
+                "op": "i64_ne"
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  8
+                ]
+              },
+              {
+                "op": "i64_const",
+                "arguments": [
+                  0
+                ]
+              },
+              {
+                "op": "if",
+                "bodies": [
+                  [
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        5
+                      ]
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        8
+                      ]
+                    }
+                  ],
+                  [
+                    {
+                      "op": "call",
+                      "arguments": [
+                        {
+                          "kind": "function",
+                          "id": "vm_core_try_conversion"
+                        }
+                      ]
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        5
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        {
+                          "binding": "to_ary",
+                          "type": "i32_const"
+                        }
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        2
+                      ]
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        3
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        14
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        8
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        13
+                      ]
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        13
+                      ]
+                    },
+                    {
+                      "op": "if",
+                      "bodies": [
+                        [
+                          {
+                            "op": "return"
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              13
+                            ]
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              8
+                            ]
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              14
+                            ]
+                          }
+                        ],
+                        [
+
+                        ]
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "i64_ne"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        8
+                      ]
+                    },
+                    {
+                      "op": "i64_const",
+                      "arguments": [
+                        0
+                      ]
+                    },
+                    {
+                      "op": "if",
+                      "bodies": [
+                        [
+                          {
+                            "op": "local_set",
+                            "arguments": [
+                              5
+                            ]
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              8
+                            ]
+                          }
+                        ],
+                        [
+
+                        ]
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ]
+                ],
+                "results": [
+
+                ]
+              },
+              {
+                "op": "i32_eq"
+              },
+              {
+                "op": "call",
+                "arguments": [
+                  {
+                    "kind": "function",
+                    "id": "vm_kind"
+                  }
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  5
+                ]
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  3
+                ]
+              },
+              {
+                "op": "if",
+                "bodies": [
+                  [
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        12
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        1
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        10
+                      ]
+                    },
+                    {
+                      "op": "i32_load",
+                      "arguments": [
+                        {
+                          "kind": "memory",
+                          "id": "linear_memory"
+                        },
+                        32,
+                        4
+                      ]
+                    },
+                    {
+                      "op": "i32_wrap_i64"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        5
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        11
+                      ]
+                    },
+                    {
+                      "op": "call",
+                      "arguments": [
+                        {
+                          "kind": "function",
+                          "id": "vm_hash_data"
+                        }
+                      ]
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        5
+                      ]
+                    }
+                  ],
+                  [
+                    {
+                      "op": "i32_eq"
+                    },
+                    {
+                      "op": "call",
+                      "arguments": [
+                        {
+                          "kind": "function",
+                          "id": "vm_kind"
+                        }
+                      ]
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        5
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        2
+                      ]
+                    },
+                    {
+                      "op": "if",
+                      "bodies": [
+                        [
+                          {
+                            "op": "local_set",
+                            "arguments": [
+                              12
+                            ]
+                          },
+                          {
+                            "op": "i32_const",
+                            "arguments": [
+                              2
+                            ]
+                          },
+                          {
+                            "op": "local_set",
+                            "arguments": [
+                              10
+                            ]
+                          },
+                          {
+                            "op": "i32_load",
+                            "arguments": [
+                              {
+                                "kind": "memory",
+                                "id": "linear_memory"
+                              },
+                              32,
+                              4
+                            ]
+                          },
+                          {
+                            "op": "i32_wrap_i64"
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              5
+                            ]
+                          },
+                          {
+                            "op": "local_set",
+                            "arguments": [
+                              11
+                            ]
+                          },
+                          {
+                            "op": "call",
+                            "arguments": [
+                              {
+                                "kind": "function",
+                                "id": "vm_array_data"
+                              }
+                            ]
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              5
+                            ]
+                          }
+                        ],
+                        [
+
+                        ]
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ]
+                ],
+                "results": [
+
+                ]
+              }
+            ],
+            [
+
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i32_eqz"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            12
+          ]
+        },
+        {
+          "op": "if",
+          "bodies": [
+            [
+              {
+                "op": "i32_and"
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  2
+                ]
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  1
+                ]
+              },
+              {
+                "op": "if",
+                "bodies": [
+                  [
+                    {
+                      "op": "return"
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        1
+                      ]
+                    },
+                    {
+                      "op": "call",
+                      "arguments": [
+                        {
+                          "kind": "function",
+                          "id": "vm_error"
+                        }
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        {
+                          "binding": "argument_error_class",
+                          "type": "i32_const"
+                        }
+                      ]
+                    },
+                    {
+                      "op": "i64_const",
+                      "arguments": [
+                        0
+                      ]
+                    }
+                  ],
+                  [
+
+                  ]
+                ],
+                "results": [
+
+                ]
+              },
+              {
+                "op": "local_set",
+                "arguments": [
+                  10
+                ]
+              },
+              {
+                "op": "i32_div_u"
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  2
+                ]
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  2
+                ]
+              },
+              {
+                "op": "local_set",
+                "arguments": [
+                  11
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  1
+                ]
+              }
+            ],
+            [
+
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "loop",
+          "bodies": [
+            [
+              {
+                "op": "i32_lt_u"
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  9
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  10
+                ]
+              },
+              {
+                "op": "if",
+                "bodies": [
+                  [
+                    {
+                      "op": "i32_eq"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        12
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        2
+                      ]
+                    },
+                    {
+                      "op": "if",
+                      "bodies": [
+                        [
+                          {
+                            "op": "local_set",
+                            "arguments": [
+                              6
+                            ]
+                          },
+                          {
+                            "op": "i64_load",
+                            "arguments": [
+                              {
+                                "kind": "memory",
+                                "id": "linear_memory"
+                              },
+                              0,
+                              8
+                            ]
+                          },
+                          {
+                            "op": "i32_add"
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              11
+                            ]
+                          },
+                          {
+                            "op": "i32_mul"
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              9
+                            ]
+                          },
+                          {
+                            "op": "i32_const",
+                            "arguments": [
+                              8
+                            ]
+                          },
+                          {
+                            "op": "call",
+                            "arguments": [
+                              {
+                                "kind": "function",
+                                "id": "vm_core_try_conversion"
+                              }
+                            ]
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              6
+                            ]
+                          },
+                          {
+                            "op": "i32_const",
+                            "arguments": [
+                              {
+                                "binding": "to_ary",
+                                "type": "i32_const"
+                              }
+                            ]
+                          },
+                          {
+                            "op": "i32_const",
+                            "arguments": [
+                              2
+                            ]
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              3
+                            ]
+                          },
+                          {
+                            "op": "local_set",
+                            "arguments": [
+                              14
+                            ]
+                          },
+                          {
+                            "op": "local_set",
+                            "arguments": [
+                              6
+                            ]
+                          },
+                          {
+                            "op": "local_set",
+                            "arguments": [
+                              13
+                            ]
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              13
+                            ]
+                          },
+                          {
+                            "op": "if",
+                            "bodies": [
+                              [
+                                {
+                                  "op": "return"
+                                },
+                                {
+                                  "op": "local_get",
+                                  "arguments": [
+                                    13
+                                  ]
+                                },
+                                {
+                                  "op": "local_get",
+                                  "arguments": [
+                                    6
+                                  ]
+                                },
+                                {
+                                  "op": "local_get",
+                                  "arguments": [
+                                    14
+                                  ]
+                                }
+                              ],
+                              [
+
+                              ]
+                            ],
+                            "results": [
+
+                            ]
+                          },
+                          {
+                            "op": "i64_eqz"
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              6
+                            ]
+                          },
+                          {
+                            "op": "if",
+                            "bodies": [
+                              [
+                                {
+                                  "op": "return"
+                                },
+                                {
+                                  "op": "i32_const",
+                                  "arguments": [
+                                    1
+                                  ]
+                                },
+                                {
+                                  "op": "call",
+                                  "arguments": [
+                                    {
+                                      "kind": "function",
+                                      "id": "vm_error"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "op": "i32_const",
+                                  "arguments": [
+                                    {
+                                      "binding": "argument_error_class",
+                                      "type": "i32_const"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "op": "i64_const",
+                                  "arguments": [
+                                    0
+                                  ]
+                                }
+                              ],
+                              [
+
+                              ]
+                            ],
+                            "results": [
+
+                            ]
+                          },
+                          {
+                            "op": "i32_or"
+                          },
+                          {
+                            "op": "i32_eqz"
+                          },
+                          {
+                            "op": "i32_load",
+                            "arguments": [
+                              {
+                                "kind": "memory",
+                                "id": "linear_memory"
+                              },
+                              32,
+                              4
+                            ]
+                          },
+                          {
+                            "op": "i32_wrap_i64"
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              6
+                            ]
+                          },
+                          {
+                            "op": "i32_gt_u"
+                          },
+                          {
+                            "op": "i32_load",
+                            "arguments": [
+                              {
+                                "kind": "memory",
+                                "id": "linear_memory"
+                              },
+                              32,
+                              4
+                            ]
+                          },
+                          {
+                            "op": "i32_wrap_i64"
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              6
+                            ]
+                          },
+                          {
+                            "op": "i32_const",
+                            "arguments": [
+                              2
+                            ]
+                          },
+                          {
+                            "op": "if",
+                            "bodies": [
+                              [
+                                {
+                                  "op": "return"
+                                },
+                                {
+                                  "op": "i32_const",
+                                  "arguments": [
+                                    1
+                                  ]
+                                },
+                                {
+                                  "op": "call",
+                                  "arguments": [
+                                    {
+                                      "kind": "function",
+                                      "id": "vm_error"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "op": "i32_const",
+                                  "arguments": [
+                                    {
+                                      "binding": "argument_error_class",
+                                      "type": "i32_const"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "op": "i64_const",
+                                  "arguments": [
+                                    0
+                                  ]
+                                }
+                              ],
+                              [
+
+                              ]
+                            ],
+                            "results": [
+
+                            ]
+                          },
+                          {
+                            "op": "local_set",
+                            "arguments": [
+                              7
+                            ]
+                          },
+                          {
+                            "op": "i64_load",
+                            "arguments": [
+                              {
+                                "kind": "memory",
+                                "id": "linear_memory"
+                              },
+                              0,
+                              8
+                            ]
+                          },
+                          {
+                            "op": "call",
+                            "arguments": [
+                              {
+                                "kind": "function",
+                                "id": "vm_array_data"
+                              }
+                            ]
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              6
+                            ]
+                          },
+                          {
+                            "op": "local_set",
+                            "arguments": [
+                              8
+                            ]
+                          },
+                          {
+                            "op": "if",
+                            "bodies": [
+                              [
+                                {
+                                  "op": "i64_load",
+                                  "arguments": [
+                                    {
+                                      "kind": "memory",
+                                      "id": "linear_memory"
+                                    },
+                                    8,
+                                    8
+                                  ]
+                                },
+                                {
+                                  "op": "call",
+                                  "arguments": [
+                                    {
+                                      "kind": "function",
+                                      "id": "vm_array_data"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "op": "local_get",
+                                  "arguments": [
+                                    6
+                                  ]
+                                }
+                              ],
+                              [
+                                {
+                                  "op": "i64_const",
+                                  "arguments": [
+                                    0
+                                  ]
+                                }
+                              ]
+                            ],
+                            "results": [
+                              "i64"
+                            ]
+                          }
+                        ],
+                        [
+                          {
+                            "op": "local_set",
+                            "arguments": [
+                              7
+                            ]
+                          },
+                          {
+                            "op": "i64_load",
+                            "arguments": [
+                              {
+                                "kind": "memory",
+                                "id": "linear_memory"
+                              },
+                              0,
+                              8
+                            ]
+                          },
+                          {
+                            "op": "i32_add"
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              11
+                            ]
+                          },
+                          {
+                            "op": "i32_mul"
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              9
+                            ]
+                          },
+                          {
+                            "op": "i32_const",
+                            "arguments": [
+                              16
+                            ]
+                          },
+                          {
+                            "op": "local_set",
+                            "arguments": [
+                              8
+                            ]
+                          },
+                          {
+                            "op": "i64_load",
+                            "arguments": [
+                              {
+                                "kind": "memory",
+                                "id": "linear_memory"
+                              },
+                              8,
+                              8
+                            ]
+                          },
+                          {
+                            "op": "i32_add"
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              11
+                            ]
+                          },
+                          {
+                            "op": "i32_mul"
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              9
+                            ]
+                          },
+                          {
+                            "op": "i32_const",
+                            "arguments": [
+                              16
+                            ]
+                          }
+                        ]
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "call",
+                      "arguments": [
+                        {
+                          "kind": "function",
+                          "id": "vm_hash_set"
+                        }
+                      ]
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        4
+                      ]
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        7
+                      ]
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        8
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        14
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        8
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        13
+                      ]
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        13
+                      ]
+                    },
+                    {
+                      "op": "if",
+                      "bodies": [
+                        [
+                          {
+                            "op": "return"
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              13
+                            ]
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              8
+                            ]
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              14
+                            ]
+                          }
+                        ],
+                        [
+
+                        ]
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        9
+                      ]
+                    },
+                    {
+                      "op": "i32_add"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        9
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        1
+                      ]
+                    },
+                    {
+                      "op": "br",
+                      "arguments": [
+                        1
+                      ]
+                    }
+                  ],
+                  [
+
+                  ]
+                ],
+                "results": [
+
+                ]
+              }
+            ]
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            4
+          ]
+        },
+        {
+          "op": "i64_const",
+          "arguments": [
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "id": "vm_core_hash_delete",
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ],
+      "locals": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i64",
+        "i32",
+        "i64"
+      ],
+      "param_names": [
+        "self",
+        "key"
+      ],
+      "local_names": [
+        "p",
+        "i",
+        "n",
+        "data",
+        "v",
+        "s",
+        "t"
+      ],
+      "body": [
+        {
+          "op": "local_set",
+          "arguments": [
+            2
+          ]
+        },
+        {
+          "op": "i32_wrap_i64"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "i32_and"
+        },
+        {
+          "op": "i32_load",
+          "arguments": [
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            },
+            4,
+            4
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            2
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            1
+          ]
+        },
+        {
+          "op": "if",
+          "bodies": [
+            [
+              {
+                "op": "return"
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  1
+                ]
+              },
+              {
+                "op": "call",
+                "arguments": [
+                  {
+                    "kind": "function",
+                    "id": "vm_error"
+                  }
+                ]
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  {
+                    "binding": "frozen_error_class",
+                    "type": "i32_const"
+                  }
+                ]
+              },
+              {
+                "op": "i64_const",
+                "arguments": [
+                  0
+                ]
+              }
+            ],
+            [
+
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "call",
+          "arguments": [
+            {
+              "kind": "function",
+              "id": "vm_key_find"
+            }
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            1
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            8
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            6
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            3
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            7
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            7
+          ]
+        },
+        {
+          "op": "if",
+          "bodies": [
+            [
+              {
+                "op": "return"
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  7
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  6
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  8
+                ]
+              }
+            ],
+            [
+
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i32_lt_s"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            3
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "if",
+          "bodies": [
+            [
+              {
+                "op": "return"
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  0
+                ]
+              },
+              {
+                "op": "i64_const",
+                "arguments": [
+                  0
+                ]
+              },
+              {
+                "op": "i64_const",
+                "arguments": [
+                  0
+                ]
+              }
+            ],
+            [
+
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            3
+          ]
+        },
+        {
+          "op": "call",
+          "arguments": [
+            {
+              "kind": "function",
+              "id": "vm_hash_identity_index"
+            }
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            8
+          ]
+        },
+        {
+          "op": "i32_lt_s"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            3
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "if",
+          "bodies": [
+            [
+              {
+                "op": "return"
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  0
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  6
+                ]
+              },
+              {
+                "op": "i64_const",
+                "arguments": [
+                  0
+                ]
+              }
+            ],
+            [
+
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            4
+          ]
+        },
+        {
+          "op": "i32_load",
+          "arguments": [
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            },
+            32,
+            4
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            2
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            5
+          ]
+        },
+        {
+          "op": "call",
+          "arguments": [
+            {
+              "kind": "function",
+              "id": "vm_hash_data"
+            }
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "memory_copy",
+          "arguments": [
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            },
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            }
+          ]
+        },
+        {
+          "op": "i32_add"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            5
+          ]
+        },
+        {
+          "op": "i32_mul"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            3
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            16
+          ]
+        },
+        {
+          "op": "i32_add"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            5
+          ]
+        },
+        {
+          "op": "i32_mul"
+        },
+        {
+          "op": "i32_add"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            3
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            1
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            16
+          ]
+        },
+        {
+          "op": "i32_mul"
+        },
+        {
+          "op": "i32_sub"
+        },
+        {
+          "op": "i32_sub"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            4
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            3
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            1
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            16
+          ]
+        },
+        {
+          "op": "memory_copy",
+          "arguments": [
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            },
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            }
+          ]
+        },
+        {
+          "op": "i32_add"
+        },
+        {
+          "op": "i32_load",
+          "arguments": [
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            },
+            44,
+            4
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            2
+          ]
+        },
+        {
+          "op": "i32_mul"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            3
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            8
+          ]
+        },
+        {
+          "op": "i32_add"
+        },
+        {
+          "op": "i32_load",
+          "arguments": [
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            },
+            44,
+            4
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            2
+          ]
+        },
+        {
+          "op": "i32_mul"
+        },
+        {
+          "op": "i32_add"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            3
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            1
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            8
+          ]
+        },
+        {
+          "op": "i32_mul"
+        },
+        {
+          "op": "i32_sub"
+        },
+        {
+          "op": "i32_sub"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            4
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            3
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            1
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            8
+          ]
+        },
+        {
+          "op": "i32_store",
+          "arguments": [
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            },
+            32,
+            4
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            2
+          ]
+        },
+        {
+          "op": "i32_sub"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            4
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            1
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            6
+          ]
+        },
+        {
+          "op": "i64_const",
+          "arguments": [
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "id": "vm_core_hash_replace",
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ],
+      "locals": [
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "param_names": [
+        "self",
+        "other"
+      ],
+      "local_names": [
+        "p",
+        "n",
+        "codes",
+        "keyword_marker"
+      ],
+      "body": [
+        {
+          "op": "local_set",
+          "arguments": [
+            2
+          ]
+        },
+        {
+          "op": "i32_wrap_i64"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "i32_and"
+        },
+        {
+          "op": "i32_load",
+          "arguments": [
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            },
+            4,
+            4
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            2
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            1
+          ]
+        },
+        {
+          "op": "if",
+          "bodies": [
+            [
+              {
+                "op": "return"
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  1
+                ]
+              },
+              {
+                "op": "call",
+                "arguments": [
+                  {
+                    "kind": "function",
+                    "id": "vm_error"
+                  }
+                ]
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  {
+                    "binding": "frozen_error_class",
+                    "type": "i32_const"
+                  }
+                ]
+              },
+              {
+                "op": "i64_const",
+                "arguments": [
+                  0
+                ]
+              }
+            ],
+            [
+
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i32_ne"
+        },
+        {
+          "op": "call",
+          "arguments": [
+            {
+              "kind": "function",
+              "id": "vm_kind"
+            }
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            1
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            3
+          ]
+        },
+        {
+          "op": "if",
+          "bodies": [
+            [
+              {
+                "op": "return"
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  1
+                ]
+              },
+              {
+                "op": "call",
+                "arguments": [
+                  {
+                    "kind": "function",
+                    "id": "vm_error"
+                  }
+                ]
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  {
+                    "binding": "type_error_class",
+                    "type": "i32_const"
+                  }
+                ]
+              },
+              {
+                "op": "i64_const",
+                "arguments": [
+                  0
+                ]
+              }
+            ],
+            [
+
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i64_ne"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            1
+          ]
+        },
+        {
+          "op": "if",
+          "bodies": [
+            [
+              {
+                "op": "local_set",
+                "arguments": [
+                  5
+                ]
+              },
+              {
+                "op": "i32_and"
+              },
+              {
+                "op": "i32_load",
+                "arguments": [
+                  {
+                    "kind": "memory",
+                    "id": "linear_memory"
+                  },
+                  68,
+                  4
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  2
+                ]
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  2
+                ]
+              },
+              {
+                "op": "call",
+                "arguments": [
+                  {
+                    "kind": "function",
+                    "id": "vm_hash_equal_inserting"
+                  }
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  0
+                ]
+              },
+              {
+                "op": "if",
+                "bodies": [
+                  [
+                    {
+                      "op": "return"
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        1
+                      ]
+                    },
+                    {
+                      "op": "call",
+                      "arguments": [
+                        {
+                          "kind": "function",
+                          "id": "vm_error"
+                        }
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        {
+                          "binding": "runtime_error_class",
+                          "type": "i32_const"
+                        }
+                      ]
+                    },
+                    {
+                      "op": "i64_const",
+                      "arguments": [
+                        0
+                      ]
+                    }
+                  ],
+                  [
+
+                  ]
+                ],
+                "results": [
+
+                ]
+              },
+              {
+                "op": "local_set",
+                "arguments": [
+                  3
+                ]
+              },
+              {
+                "op": "i32_load",
+                "arguments": [
+                  {
+                    "kind": "memory",
+                    "id": "linear_memory"
+                  },
+                  32,
+                  4
+                ]
+              },
+              {
+                "op": "i32_wrap_i64"
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  1
+                ]
+              },
+              {
+                "op": "call",
+                "arguments": [
+                  {
+                    "kind": "function",
+                    "id": "app_collection_reserve"
+                  }
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  2
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  3
+                ]
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  16
+                ]
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  65000
+                ]
+              },
+              {
+                "op": "memory_copy",
+                "arguments": [
+                  {
+                    "kind": "memory",
+                    "id": "linear_memory"
+                  },
+                  {
+                    "kind": "memory",
+                    "id": "linear_memory"
+                  }
+                ]
+              },
+              {
+                "op": "call",
+                "arguments": [
+                  {
+                    "kind": "function",
+                    "id": "vm_hash_data"
+                  }
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  0
+                ]
+              },
+              {
+                "op": "call",
+                "arguments": [
+                  {
+                    "kind": "function",
+                    "id": "vm_hash_data"
+                  }
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  1
+                ]
+              },
+              {
+                "op": "i32_mul"
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  3
+                ]
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  16
+                ]
+              },
+              {
+                "op": "i32_store",
+                "arguments": [
+                  {
+                    "kind": "memory",
+                    "id": "linear_memory"
+                  },
+                  32,
+                  4
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  2
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  3
+                ]
+              },
+              {
+                "op": "local_set",
+                "arguments": [
+                  4
+                ]
+              },
+              {
+                "op": "call",
+                "arguments": [
+                  {
+                    "kind": "function",
+                    "id": "alloc"
+                  }
+                ]
+              },
+              {
+                "op": "i32_mul"
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  3
+                ]
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  8
+                ]
+              },
+              {
+                "op": "memory_copy",
+                "arguments": [
+                  {
+                    "kind": "memory",
+                    "id": "linear_memory"
+                  },
+                  {
+                    "kind": "memory",
+                    "id": "linear_memory"
+                  }
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  4
+                ]
+              },
+              {
+                "op": "i32_load",
+                "arguments": [
+                  {
+                    "kind": "memory",
+                    "id": "linear_memory"
+                  },
+                  44,
+                  4
+                ]
+              },
+              {
+                "op": "i32_wrap_i64"
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  1
+                ]
+              },
+              {
+                "op": "i32_mul"
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  3
+                ]
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  8
+                ]
+              },
+              {
+                "op": "i32_store",
+                "arguments": [
+                  {
+                    "kind": "memory",
+                    "id": "linear_memory"
+                  },
+                  44,
+                  4
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  2
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  4
+                ]
+              },
+              {
+                "op": "memory_copy",
+                "arguments": [
+                  {
+                    "kind": "memory",
+                    "id": "linear_memory"
+                  },
+                  {
+                    "kind": "memory",
+                    "id": "linear_memory"
+                  }
+                ]
+              },
+              {
+                "op": "i32_add"
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  2
+                ]
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  48
+                ]
+              },
+              {
+                "op": "i32_add"
+              },
+              {
+                "op": "i32_wrap_i64"
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  1
+                ]
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  48
+                ]
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  24
+                ]
+              },
+              {
+                "op": "i32_store",
+                "arguments": [
+                  {
+                    "kind": "memory",
+                    "id": "linear_memory"
+                  },
+                  68,
+                  4
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  2
+                ]
+              },
+              {
+                "op": "i32_or"
+              },
+              {
+                "op": "i32_and"
+              },
+              {
+                "op": "i32_load",
+                "arguments": [
+                  {
+                    "kind": "memory",
+                    "id": "linear_memory"
+                  },
+                  68,
+                  4
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  2
+                ]
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  1
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  5
+                ]
+              }
+            ],
+            [
+
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "i64_const",
+          "arguments": [
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "id": "vm_core_hash_copy",
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ],
+      "locals": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "param_names": [
+        "self",
+        "clone"
+      ],
+      "local_names": [
+        "v",
+        "n",
+        "codes"
+      ],
+      "body": [
+        {
+          "op": "local_set",
+          "arguments": [
+            3
+          ]
+        },
+        {
+          "op": "i32_load",
+          "arguments": [
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            },
+            32,
+            4
+          ]
+        },
+        {
+          "op": "i32_wrap_i64"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            2
+          ]
+        },
+        {
+          "op": "call",
+          "arguments": [
+            {
+              "kind": "function",
+              "id": "new_hash"
+            }
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            3
+          ]
+        },
+        {
+          "op": "i32_store",
+          "arguments": [
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            },
+            8,
+            4
+          ]
+        },
+        {
+          "op": "i32_wrap_i64"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            2
+          ]
+        },
+        {
+          "op": "i32_load",
+          "arguments": [
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            },
+            8,
+            4
+          ]
+        },
+        {
+          "op": "i32_wrap_i64"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            1
+          ]
+        },
+        {
+          "op": "if",
+          "bodies": [
+            [
+              {
+                "op": "i32_store",
+                "arguments": [
+                  {
+                    "kind": "memory",
+                    "id": "linear_memory"
+                  },
+                  4,
+                  4
+                ]
+              },
+              {
+                "op": "i32_wrap_i64"
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  2
+                ]
+              },
+              {
+                "op": "i32_load",
+                "arguments": [
+                  {
+                    "kind": "memory",
+                    "id": "linear_memory"
+                  },
+                  4,
+                  4
+                ]
+              },
+              {
+                "op": "i32_wrap_i64"
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  0
+                ]
+              }
+            ],
+            [
+
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "memory_copy",
+          "arguments": [
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            },
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            }
+          ]
+        },
+        {
+          "op": "call",
+          "arguments": [
+            {
+              "kind": "function",
+              "id": "vm_hash_data"
+            }
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            2
+          ]
+        },
+        {
+          "op": "call",
+          "arguments": [
+            {
+              "kind": "function",
+              "id": "vm_hash_data"
+            }
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "i32_mul"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            3
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            16
+          ]
+        },
+        {
+          "op": "memory_copy",
+          "arguments": [
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            },
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            }
+          ]
+        },
+        {
+          "op": "i32_add"
+        },
+        {
+          "op": "i32_wrap_i64"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            2
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            48
+          ]
+        },
+        {
+          "op": "i32_add"
+        },
+        {
+          "op": "i32_wrap_i64"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            48
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            24
+          ]
+        },
+        {
+          "op": "i32_store",
+          "arguments": [
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            },
+            68,
+            4
+          ]
+        },
+        {
+          "op": "i32_wrap_i64"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            2
+          ]
+        },
+        {
+          "op": "i32_and"
+        },
+        {
+          "op": "i32_load",
+          "arguments": [
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            },
+            68,
+            4
+          ]
+        },
+        {
+          "op": "i32_wrap_i64"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            1
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            4
+          ]
+        },
+        {
+          "op": "call",
+          "arguments": [
+            {
+              "kind": "function",
+              "id": "alloc"
+            }
+          ]
+        },
+        {
+          "op": "i32_mul"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            3
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            8
+          ]
+        },
+        {
+          "op": "memory_copy",
+          "arguments": [
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            },
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            }
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            4
+          ]
+        },
+        {
+          "op": "i32_load",
+          "arguments": [
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            },
+            44,
+            4
+          ]
+        },
+        {
+          "op": "i32_wrap_i64"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "i32_mul"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            3
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            8
+          ]
+        },
+        {
+          "op": "i32_store",
+          "arguments": [
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            },
+            44,
+            4
+          ]
+        },
+        {
+          "op": "i32_wrap_i64"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            2
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            4
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            2
+          ]
+        }
+      ]
+    },
+    {
+      "id": "vm_core_hash_compact",
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ],
+      "locals": [
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "param_names": [
+        "self"
+      ],
+      "local_names": [
+        "i",
+        "j",
+        "n",
+        "data"
+      ],
+      "body": [
+        {
+          "op": "i32_and"
+        },
+        {
+          "op": "i32_load",
+          "arguments": [
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            },
+            4,
+            4
+          ]
+        },
+        {
+          "op": "i32_wrap_i64"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            1
+          ]
+        },
+        {
+          "op": "if",
+          "bodies": [
+            [
+              {
+                "op": "return"
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  1
+                ]
+              },
+              {
+                "op": "call",
+                "arguments": [
+                  {
+                    "kind": "function",
+                    "id": "vm_error"
+                  }
+                ]
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  {
+                    "binding": "frozen_error_class",
+                    "type": "i32_const"
+                  }
+                ]
+              },
+              {
+                "op": "i64_const",
+                "arguments": [
+                  0
+                ]
+              }
+            ],
+            [
+
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            3
+          ]
+        },
+        {
+          "op": "i32_load",
+          "arguments": [
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            },
+            32,
+            4
+          ]
+        },
+        {
+          "op": "i32_wrap_i64"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            4
+          ]
+        },
+        {
+          "op": "call",
+          "arguments": [
+            {
+              "kind": "function",
+              "id": "vm_hash_data"
+            }
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "loop",
+          "bodies": [
+            [
+              {
+                "op": "i32_lt_u"
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  1
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  3
+                ]
+              },
+              {
+                "op": "if",
+                "bodies": [
+                  [
+                    {
+                      "op": "i64_ne"
+                    },
+                    {
+                      "op": "i64_load",
+                      "arguments": [
+                        {
+                          "kind": "memory",
+                          "id": "linear_memory"
+                        },
+                        8,
+                        8
+                      ]
+                    },
+                    {
+                      "op": "i32_add"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        4
+                      ]
+                    },
+                    {
+                      "op": "i32_mul"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        1
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        16
+                      ]
+                    },
+                    {
+                      "op": "i64_const",
+                      "arguments": [
+                        0
+                      ]
+                    },
+                    {
+                      "op": "if",
+                      "bodies": [
+                        [
+                          {
+                            "op": "memory_copy",
+                            "arguments": [
+                              {
+                                "kind": "memory",
+                                "id": "linear_memory"
+                              },
+                              {
+                                "kind": "memory",
+                                "id": "linear_memory"
+                              }
+                            ]
+                          },
+                          {
+                            "op": "i32_add"
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              4
+                            ]
+                          },
+                          {
+                            "op": "i32_mul"
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              2
+                            ]
+                          },
+                          {
+                            "op": "i32_const",
+                            "arguments": [
+                              16
+                            ]
+                          },
+                          {
+                            "op": "i32_add"
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              4
+                            ]
+                          },
+                          {
+                            "op": "i32_mul"
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              1
+                            ]
+                          },
+                          {
+                            "op": "i32_const",
+                            "arguments": [
+                              16
+                            ]
+                          },
+                          {
+                            "op": "i32_const",
+                            "arguments": [
+                              16
+                            ]
+                          },
+                          {
+                            "op": "i64_store",
+                            "arguments": [
+                              {
+                                "kind": "memory",
+                                "id": "linear_memory"
+                              },
+                              0,
+                              8
+                            ]
+                          },
+                          {
+                            "op": "i32_add"
+                          },
+                          {
+                            "op": "i32_load",
+                            "arguments": [
+                              {
+                                "kind": "memory",
+                                "id": "linear_memory"
+                              },
+                              44,
+                              4
+                            ]
+                          },
+                          {
+                            "op": "i32_wrap_i64"
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              0
+                            ]
+                          },
+                          {
+                            "op": "i32_mul"
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              2
+                            ]
+                          },
+                          {
+                            "op": "i32_const",
+                            "arguments": [
+                              8
+                            ]
+                          },
+                          {
+                            "op": "i64_load",
+                            "arguments": [
+                              {
+                                "kind": "memory",
+                                "id": "linear_memory"
+                              },
+                              0,
+                              8
+                            ]
+                          },
+                          {
+                            "op": "i32_add"
+                          },
+                          {
+                            "op": "i32_load",
+                            "arguments": [
+                              {
+                                "kind": "memory",
+                                "id": "linear_memory"
+                              },
+                              44,
+                              4
+                            ]
+                          },
+                          {
+                            "op": "i32_wrap_i64"
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              0
+                            ]
+                          },
+                          {
+                            "op": "i32_mul"
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              1
+                            ]
+                          },
+                          {
+                            "op": "i32_const",
+                            "arguments": [
+                              8
+                            ]
+                          },
+                          {
+                            "op": "local_set",
+                            "arguments": [
+                              2
+                            ]
+                          },
+                          {
+                            "op": "i32_add"
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              2
+                            ]
+                          },
+                          {
+                            "op": "i32_const",
+                            "arguments": [
+                              1
+                            ]
+                          }
+                        ],
+                        [
+
+                        ]
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        1
+                      ]
+                    },
+                    {
+                      "op": "i32_add"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        1
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        1
+                      ]
+                    },
+                    {
+                      "op": "br",
+                      "arguments": [
+                        1
+                      ]
+                    }
+                  ],
+                  [
+
+                  ]
+                ],
+                "results": [
+
+                ]
+              }
+            ]
+          ]
+        },
+        {
+          "op": "i32_store",
+          "arguments": [
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            },
+            32,
+            4
+          ]
+        },
+        {
+          "op": "i32_wrap_i64"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            2
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "select"
+        },
+        {
+          "op": "i64_const",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "i32_eq"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            3
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            2
+          ]
+        },
+        {
+          "op": "i64_const",
+          "arguments": [
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "id": "vm_core_hash_merge",
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ],
+      "locals": [
+        "i32",
+        "i32",
+        "i64",
+        "i32",
+        "i64",
+        "i64",
+        "i32",
+        "i64"
+      ],
+      "param_names": [
+        "self",
+        "argv",
+        "argc"
+      ],
+      "local_names": [
+        "i",
+        "j",
+        "other",
+        "n",
+        "key",
+        "value",
+        "s",
+        "t"
+      ],
+      "body": [
+        {
+          "op": "i32_eqz"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            2
+          ]
+        },
+        {
+          "op": "if",
+          "bodies": [
+            [
+              {
+                "op": "return"
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  1
+                ]
+              },
+              {
+                "op": "call",
+                "arguments": [
+                  {
+                    "kind": "function",
+                    "id": "vm_error"
+                  }
+                ]
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  {
+                    "binding": "argument_error_class",
+                    "type": "i32_const"
+                  }
+                ]
+              },
+              {
+                "op": "i64_const",
+                "arguments": [
+                  0
+                ]
+              }
+            ],
+            [
+
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "loop",
+          "bodies": [
+            [
+              {
+                "op": "i32_lt_u"
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  3
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  2
+                ]
+              },
+              {
+                "op": "if",
+                "bodies": [
+                  [
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        5
+                      ]
+                    },
+                    {
+                      "op": "i64_load",
+                      "arguments": [
+                        {
+                          "kind": "memory",
+                          "id": "linear_memory"
+                        },
+                        0,
+                        8
+                      ]
+                    },
+                    {
+                      "op": "i32_add"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        1
+                      ]
+                    },
+                    {
+                      "op": "i32_mul"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        3
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        8
+                      ]
+                    },
+                    {
+                      "op": "i32_ne"
+                    },
+                    {
+                      "op": "call",
+                      "arguments": [
+                        {
+                          "kind": "function",
+                          "id": "vm_kind"
+                        }
+                      ]
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        5
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        3
+                      ]
+                    },
+                    {
+                      "op": "if",
+                      "bodies": [
+                        [
+                          {
+                            "op": "return"
+                          },
+                          {
+                            "op": "i32_const",
+                            "arguments": [
+                              1
+                            ]
+                          },
+                          {
+                            "op": "call",
+                            "arguments": [
+                              {
+                                "kind": "function",
+                                "id": "vm_error"
+                              }
+                            ]
+                          },
+                          {
+                            "op": "i32_const",
+                            "arguments": [
+                              {
+                                "binding": "type_error_class",
+                                "type": "i32_const"
+                              }
+                            ]
+                          },
+                          {
+                            "op": "i64_const",
+                            "arguments": [
+                              0
+                            ]
+                          }
+                        ],
+                        [
+
+                        ]
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "i32_and"
+                    },
+                    {
+                      "op": "i32_load",
+                      "arguments": [
+                        {
+                          "kind": "memory",
+                          "id": "linear_memory"
+                        },
+                        4,
+                        4
+                      ]
+                    },
+                    {
+                      "op": "i32_wrap_i64"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        0
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        1
+                      ]
+                    },
+                    {
+                      "op": "if",
+                      "bodies": [
+                        [
+                          {
+                            "op": "return"
+                          },
+                          {
+                            "op": "i32_const",
+                            "arguments": [
+                              1
+                            ]
+                          },
+                          {
+                            "op": "call",
+                            "arguments": [
+                              {
+                                "kind": "function",
+                                "id": "vm_error"
+                              }
+                            ]
+                          },
+                          {
+                            "op": "i32_const",
+                            "arguments": [
+                              {
+                                "binding": "frozen_error_class",
+                                "type": "i32_const"
+                              }
+                            ]
+                          },
+                          {
+                            "op": "i64_const",
+                            "arguments": [
+                              0
+                            ]
+                          }
+                        ],
+                        [
+
+                        ]
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        4
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        0
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        6
+                      ]
+                    },
+                    {
+                      "op": "i32_load",
+                      "arguments": [
+                        {
+                          "kind": "memory",
+                          "id": "linear_memory"
+                        },
+                        32,
+                        4
+                      ]
+                    },
+                    {
+                      "op": "i32_wrap_i64"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        5
+                      ]
+                    },
+                    {
+                      "op": "loop",
+                      "bodies": [
+                        [
+                          {
+                            "op": "i32_lt_u"
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              4
+                            ]
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              6
+                            ]
+                          },
+                          {
+                            "op": "if",
+                            "bodies": [
+                              [
+                                {
+                                  "op": "local_set",
+                                  "arguments": [
+                                    7
+                                  ]
+                                },
+                                {
+                                  "op": "i64_load",
+                                  "arguments": [
+                                    {
+                                      "kind": "memory",
+                                      "id": "linear_memory"
+                                    },
+                                    0,
+                                    8
+                                  ]
+                                },
+                                {
+                                  "op": "i32_add"
+                                },
+                                {
+                                  "op": "call",
+                                  "arguments": [
+                                    {
+                                      "kind": "function",
+                                      "id": "vm_hash_data"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "op": "local_get",
+                                  "arguments": [
+                                    5
+                                  ]
+                                },
+                                {
+                                  "op": "i32_mul"
+                                },
+                                {
+                                  "op": "local_get",
+                                  "arguments": [
+                                    4
+                                  ]
+                                },
+                                {
+                                  "op": "i32_const",
+                                  "arguments": [
+                                    16
+                                  ]
+                                },
+                                {
+                                  "op": "local_set",
+                                  "arguments": [
+                                    8
+                                  ]
+                                },
+                                {
+                                  "op": "i64_load",
+                                  "arguments": [
+                                    {
+                                      "kind": "memory",
+                                      "id": "linear_memory"
+                                    },
+                                    8,
+                                    8
+                                  ]
+                                },
+                                {
+                                  "op": "i32_add"
+                                },
+                                {
+                                  "op": "call",
+                                  "arguments": [
+                                    {
+                                      "kind": "function",
+                                      "id": "vm_hash_data"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "op": "local_get",
+                                  "arguments": [
+                                    5
+                                  ]
+                                },
+                                {
+                                  "op": "i32_mul"
+                                },
+                                {
+                                  "op": "local_get",
+                                  "arguments": [
+                                    4
+                                  ]
+                                },
+                                {
+                                  "op": "i32_const",
+                                  "arguments": [
+                                    16
+                                  ]
+                                },
+                                {
+                                  "op": "call",
+                                  "arguments": [
+                                    {
+                                      "kind": "function",
+                                      "id": "vm_hash_set"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "op": "local_get",
+                                  "arguments": [
+                                    0
+                                  ]
+                                },
+                                {
+                                  "op": "local_get",
+                                  "arguments": [
+                                    7
+                                  ]
+                                },
+                                {
+                                  "op": "local_get",
+                                  "arguments": [
+                                    8
+                                  ]
+                                },
+                                {
+                                  "op": "local_set",
+                                  "arguments": [
+                                    10
+                                  ]
+                                },
+                                {
+                                  "op": "local_set",
+                                  "arguments": [
+                                    8
+                                  ]
+                                },
+                                {
+                                  "op": "local_set",
+                                  "arguments": [
+                                    9
+                                  ]
+                                },
+                                {
+                                  "op": "local_get",
+                                  "arguments": [
+                                    9
+                                  ]
+                                },
+                                {
+                                  "op": "if",
+                                  "bodies": [
+                                    [
+                                      {
+                                        "op": "return"
+                                      },
+                                      {
+                                        "op": "local_get",
+                                        "arguments": [
+                                          9
+                                        ]
+                                      },
+                                      {
+                                        "op": "local_get",
+                                        "arguments": [
+                                          8
+                                        ]
+                                      },
+                                      {
+                                        "op": "local_get",
+                                        "arguments": [
+                                          10
+                                        ]
+                                      }
+                                    ],
+                                    [
+
+                                    ]
+                                  ],
+                                  "results": [
+
+                                  ]
+                                },
+                                {
+                                  "op": "local_set",
+                                  "arguments": [
+                                    4
+                                  ]
+                                },
+                                {
+                                  "op": "i32_add"
+                                },
+                                {
+                                  "op": "local_get",
+                                  "arguments": [
+                                    4
+                                  ]
+                                },
+                                {
+                                  "op": "i32_const",
+                                  "arguments": [
+                                    1
+                                  ]
+                                },
+                                {
+                                  "op": "br",
+                                  "arguments": [
+                                    1
+                                  ]
+                                }
+                              ],
+                              [
+
+                              ]
+                            ],
+                            "results": [
+
+                            ]
+                          }
+                        ]
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        3
+                      ]
+                    },
+                    {
+                      "op": "i32_add"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        3
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        1
+                      ]
+                    },
+                    {
+                      "op": "br",
+                      "arguments": [
+                        1
+                      ]
+                    }
+                  ],
+                  [
+
+                  ]
+                ],
+                "results": [
+
+                ]
+              }
+            ]
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "i64_const",
+          "arguments": [
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "id": "vm_core_hash_array",
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ],
+      "locals": [
+        "i64",
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "param_names": [
+        "self"
+      ],
+      "local_names": [
+        "v",
+        "pair",
+        "i",
+        "n"
+      ],
+      "body": [
+        {
+          "op": "local_set",
+          "arguments": [
+            4
+          ]
+        },
+        {
+          "op": "i32_load",
+          "arguments": [
+            {
+              "kind": "memory",
+              "id": "linear_memory"
+            },
+            32,
+            4
+          ]
+        },
+        {
+          "op": "i32_wrap_i64"
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            1
+          ]
+        },
+        {
+          "op": "call",
+          "arguments": [
+            {
+              "kind": "function",
+              "id": "new_array"
+            }
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            4
+          ]
+        },
+        {
+          "op": "loop",
+          "bodies": [
+            [
+              {
+                "op": "i32_lt_u"
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  3
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  4
+                ]
+              },
+              {
+                "op": "if",
+                "bodies": [
+                  [
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        2
+                      ]
+                    },
+                    {
+                      "op": "call",
+                      "arguments": [
+                        {
+                          "kind": "function",
+                          "id": "new_array"
+                        }
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        2
+                      ]
+                    },
+                    {
+                      "op": "memory_copy",
+                      "arguments": [
+                        {
+                          "kind": "memory",
+                          "id": "linear_memory"
+                        },
+                        {
+                          "kind": "memory",
+                          "id": "linear_memory"
+                        }
+                      ]
+                    },
+                    {
+                      "op": "call",
+                      "arguments": [
+                        {
+                          "kind": "function",
+                          "id": "vm_array_data"
+                        }
+                      ]
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        2
+                      ]
+                    },
+                    {
+                      "op": "i32_add"
+                    },
+                    {
+                      "op": "call",
+                      "arguments": [
+                        {
+                          "kind": "function",
+                          "id": "vm_hash_data"
+                        }
+                      ]
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        0
+                      ]
+                    },
+                    {
+                      "op": "i32_mul"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        3
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        16
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        16
+                      ]
+                    },
+                    {
+                      "op": "i64_store",
+                      "arguments": [
+                        {
+                          "kind": "memory",
+                          "id": "linear_memory"
+                        },
+                        0,
+                        8
+                      ]
+                    },
+                    {
+                      "op": "i32_add"
+                    },
+                    {
+                      "op": "call",
+                      "arguments": [
+                        {
+                          "kind": "function",
+                          "id": "vm_array_data"
+                        }
+                      ]
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        1
+                      ]
+                    },
+                    {
+                      "op": "i32_mul"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        3
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        8
+                      ]
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        2
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        3
+                      ]
+                    },
+                    {
+                      "op": "i32_add"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        3
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        1
+                      ]
+                    },
+                    {
+                      "op": "br",
+                      "arguments": [
+                        1
+                      ]
+                    }
+                  ],
+                  [
+
+                  ]
+                ],
+                "results": [
+
+                ]
+              }
+            ]
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            1
+          ]
+        },
+        {
+          "op": "i64_const",
+          "arguments": [
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "id": "vm_core_hash_values_at",
+      "params": [
+        "i64",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ],
+      "locals": [
+        "i64",
+        "i64",
+        "i32",
+        "i32",
+        "i64"
+      ],
+      "param_names": [
+        "self",
+        "argv",
+        "argc",
+        "parent"
+      ],
+      "local_names": [
+        "v",
+        "value",
+        "i",
+        "s",
+        "t"
+      ],
+      "body": [
+        {
+          "op": "local_set",
+          "arguments": [
+            4
+          ]
+        },
+        {
+          "op": "call",
+          "arguments": [
+            {
+              "kind": "function",
+              "id": "new_array"
+            }
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            2
+          ]
+        },
+        {
+          "op": "loop",
+          "bodies": [
+            [
+              {
+                "op": "i32_lt_u"
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  6
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  2
+                ]
+              },
+              {
+                "op": "if",
+                "bodies": [
+                  [
+                    {
+                      "op": "call",
+                      "arguments": [
+                        {
+                          "kind": "function",
+                          "id": "vm_native_hash_get"
+                        }
+                      ]
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        0
+                      ]
+                    },
+                    {
+                      "op": "i64_load",
+                      "arguments": [
+                        {
+                          "kind": "memory",
+                          "id": "linear_memory"
+                        },
+                        0,
+                        8
+                      ]
+                    },
+                    {
+                      "op": "i32_add"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        1
+                      ]
+                    },
+                    {
+                      "op": "i32_mul"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        6
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        8
+                      ]
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        3
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        8
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        5
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        7
+                      ]
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        7
+                      ]
+                    },
+                    {
+                      "op": "if",
+                      "bodies": [
+                        [
+                          {
+                            "op": "return"
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              7
+                            ]
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              5
+                            ]
+                          },
+                          {
+                            "op": "local_get",
+                            "arguments": [
+                              8
+                            ]
+                          }
+                        ],
+                        [
+
+                        ]
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "i64_store",
+                      "arguments": [
+                        {
+                          "kind": "memory",
+                          "id": "linear_memory"
+                        },
+                        0,
+                        8
+                      ]
+                    },
+                    {
+                      "op": "i32_add"
+                    },
+                    {
+                      "op": "call",
+                      "arguments": [
+                        {
+                          "kind": "function",
+                          "id": "vm_array_data"
+                        }
+                      ]
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        4
+                      ]
+                    },
+                    {
+                      "op": "i32_mul"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        6
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        8
+                      ]
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        5
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        6
+                      ]
+                    },
+                    {
+                      "op": "i32_add"
+                    },
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        6
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        1
+                      ]
+                    },
+                    {
+                      "op": "br",
+                      "arguments": [
+                        1
+                      ]
+                    }
+                  ],
+                  [
+
+                  ]
+                ],
+                "results": [
+
+                ]
+              }
+            ]
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            4
+          ]
+        },
+        {
+          "op": "i64_const",
+          "arguments": [
+            0
+          ]
+        }
+      ]
+    }
+  ],
+  "globals": [
+
+  ],
+  "memories": [
+
+  ],
+  "exports": {
+  }
+}

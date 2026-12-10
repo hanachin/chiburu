@@ -1,0 +1,464 @@
+//! Implications over immutable Rack request fields and encoded String literals.
+use crate::{
+    expr::{Expr, Expressions, PureOp},
+    ids::ExprId,
+    machine::Machine,
+    value::Value,
+};
+
+#[derive(PartialEq, Eq)]
+enum Test {
+    Present,
+    Equal(Vec<u8>),
+    Prefix(Vec<u8>),
+    Suffix(Vec<u8>),
+    Anchored(Anchored),
+    Index(i64),
+    Ascii,
+    Valid,
+}
+
+#[derive(PartialEq, Eq)]
+enum Anchored {
+    Literal { word: Vec<u8>, newline: bool },
+    Repeat { prefix: Vec<u8>, mask: [u8; 32], newline: bool, allow_empty: bool },
+}
+
+impl Anchored {
+    fn prefix(&self) -> &[u8] {
+        match self {
+            Self::Literal { word, .. } => word,
+            Self::Repeat { prefix, .. } => prefix,
+        }
+    }
+
+    fn matches(&self, input: &[u8]) -> bool {
+        let Some(tail) = input.strip_prefix(self.prefix()) else { return false };
+        let (tail, newline) = match self {
+            Self::Literal { newline, .. } => (tail, *newline),
+            Self::Repeat { mask, newline, allow_empty, .. } => {
+                let length = tail.iter().take_while(|&&byte| crate::regexp_binary_atoms::contains(mask, byte)).count();
+                if length == 0 && !allow_empty { return false; }
+                (&tail[length..], *newline)
+            }
+        };
+        tail.is_empty() || newline && tail == b"\n"
+    }
+
+    fn includes(&self, other: &Self) -> bool {
+        if let Self::Literal { word, newline } = other {
+            return self.matches(word) && (!newline || self.matches(&[word.as_slice(), b"\n"].concat()));
+        }
+        let Self::Repeat { prefix, mask, newline, allow_empty } = self else { return false };
+        let Self::Repeat { prefix: from, mask: accepted, newline: from_newline, allow_empty: from_empty } = other
+            else { unreachable!("covered literal") };
+        let Some(extra) = from.strip_prefix(prefix.as_slice()) else { return false };
+        let contains = |byte| crate::regexp_binary_atoms::contains(mask, byte);
+        (*allow_empty || !*from_empty || !extra.is_empty())
+            && (!*from_newline || *newline || contains(b'\n'))
+            && extra.iter().copied().all(contains)
+            && accepted.iter().zip(mask).all(|(left, right)| left & !right == 0)
+    }
+}
+
+// The finite matcher uses a length-prefixed word table for one alternative.
+fn single_word(table: &[u8]) -> Option<Vec<u8>> {
+    let [1, 0, 0, 0, a, b, c, d, tail @ ..] = table else { return None };
+    (tail.len() == u32::from_le_bytes([*a, *b, *c, *d]) as usize
+        && !tail.is_empty() && tail.is_ascii()).then(|| tail.to_vec())
+}
+
+fn anchored(arena: &Expressions, value: &Value) -> Option<(ExprId, Test)> {
+    let Value::Dynamic { id, .. } = value else { return None };
+    let (value, pattern) = match arena.nodes.get(id.0 as usize)? {
+        Expr::FiniteMatch { value, table, start: 1, end: end @ (1 | 2), spans: true } => {
+            let Value::Bytes(table) = table else { return None };
+            (value, Anchored::Literal { word: single_word(table)?, newline: *end == 2 })
+        }
+        Expr::PrefixCaptureSpans { value, table, newline, allow_empty } => {
+            let Value::Bytes(table) = table else { return None };
+            let mask = table.get(..32)?.try_into().ok()?;
+            let prefix = single_word(table.get(32..)?)?;
+            (value, Anchored::Repeat { prefix, mask, newline: *newline, allow_empty: *allow_empty })
+        }
+        Expr::DotStarSpans { value, prefix, dot_all, final_newline } => {
+            let mask = crate::regexp_binary_atoms::mask(|byte| *dot_all || byte != b'\n');
+            (value, Anchored::Repeat { prefix: prefix.clone(), mask, newline: *final_newline, allow_empty: true })
+        }
+        _ => return None,
+    };
+    if arena.mutable_string_content(value) || arena.may_alias_retagged_string(value) {
+        return None;
+    }
+    Some((field(arena, value)?, Test::Anchored(pattern)))
+}
+
+// A wire list has immutable length. Its element schema can prove that an
+// index returns nil only when it lies outside the list.
+fn list_index(arena: &Expressions, value: &Value, tests_truth: bool) -> Option<(ExprId, Test)> {
+    use crate::{expr::Types, host::{Scalar, value_type}};
+    let Value::Dynamic { id, .. } = value else { return None };
+    let Expr::Apply { op: PureOp::ArrayAt, args } = arena.nodes.get(id.0 as usize)? else { return None };
+    let [array @ Value::Dynamic { id, types: Types::ARRAY }, index] = args.as_slice() else { return None };
+    let index = index.small().ok().filter(|&index| index >= 0)?;
+    if arena.heap_regions(array).is_some() { return None; }
+    let (Expr::WireField { kind, .. } | Expr::HostSlot { kind, .. }) = arena.nodes.get(id.0 as usize)? else { return None };
+    let Scalar::List(element) = kind else { return None };
+    let types = value_type(element);
+    if types.contains(Types::NIL) || tests_truth && types.contains(Types::BOOL) { return None; }
+    Some((*id, Test::Index(index)))
+}
+
+pub(crate) fn field(arena: &Expressions, value: &Value) -> Option<ExprId> {
+    let Value::Dynamic { id, .. } = value else {
+        return None;
+    };
+    match arena.nodes.get(id.0 as usize)? {
+        Expr::Field(_) => Some(*id),
+        // An ordered observation of the field's String pointer still
+        // refers to that same request value. Copies have a new identity.
+        Expr::Encoded { value, .. } | Expr::Snapshot { value, .. } => field(arena, value),
+        _ => None,
+    }
+}
+
+// The boolean result is false for an inverted atom such as IsNil.
+fn atom(arena: &Expressions, value: &Value) -> Option<(ExprId, Test, bool)> {
+    let Value::Dynamic { id, .. } = value else {
+        return None;
+    };
+    let Expr::Apply { op, args } = arena.nodes.get(id.0 as usize)? else {
+        return None;
+    };
+    match (op, args.as_slice()) {
+        (PureOp::Not, [arg]) => {
+            let (field, test, sign) = atom(arena, arg)?;
+            Some((field, test, !sign))
+        }
+        (PureOp::Truth | PureOp::IsNil, [arg]) => {
+            let truth = *op == PureOp::Truth;
+            let (id, test) = anchored(arena, arg).or_else(|| list_index(arena, arg, truth))
+                .or_else(|| Some((field(arena, arg)?, Test::Present)))?;
+            Some((id, test, truth))
+        }
+        (PureOp::AsciiOnly | PureOp::ValidEncoding, [arg]) => {
+            // ValidEncoding depends on the exact encoding tag, so only use
+            // its implication from a known ASCII value.
+            Some((
+                field(arena, arg)?,
+                if *op == PureOp::AsciiOnly {
+                    Test::Ascii
+                } else {
+                    Test::Valid
+                },
+                true,
+            ))
+        }
+        (PureOp::Equal | PureOp::StartsWith | PureOp::EndsWith, [lhs, rhs]) => {
+            let (arg, literal) = if *op == PureOp::Equal && field(arena, lhs).is_none() {
+                (rhs, lhs)
+            } else {
+                (lhs, rhs)
+            };
+            let id = field(arena, arg)?;
+            if *op == PureOp::Equal && *literal == Value::Nil {
+                return Some((id, Test::Present, false));
+            }
+            let (bytes, encoding) = arena.literal_content(literal)?;
+            // Non-ASCII comparison is a fact about the underlying bytes only
+            // when both String headers use the same known encoding.
+            if !bytes.is_ascii() && arena.encoding(arg) != Some(encoding) {
+                return None;
+            }
+            let test = match op {
+                PureOp::Equal => Test::Equal(bytes),
+                PureOp::StartsWith => Test::Prefix(bytes),
+                _ => Test::Suffix(bytes),
+            };
+            Some((id, test, true))
+        }
+        _ => None,
+    }
+}
+
+fn implies(fact: &Test, truth: bool, query: &Test) -> Option<bool> {
+    if fact == query && !matches!(fact, Test::Valid) {
+        return Some(truth);
+    }
+    if let (Test::Index(previous), Test::Index(next)) = (fact, query) {
+        return (if truth { next <= previous } else { next >= previous }).then_some(truth);
+    }
+    if !truth {
+        if let (Test::Anchored(pattern), Test::Equal(input)) = (fact, query) {
+            return pattern.matches(input).then_some(false);
+        }
+        if let (Test::Anchored(pattern), Test::Anchored(other)) = (fact, query) {
+            return pattern.includes(other).then_some(false);
+        }
+        // Presence is required for String comparisons. Ascii and validity
+        // probes are only meaningful after the receiver was refined to String.
+        return (matches!(fact, Test::Present)
+            && matches!(query, Test::Equal(_) | Test::Prefix(_) | Test::Suffix(_)))
+        .then_some(false);
+    }
+    let result = match (fact, query) {
+        (Test::Equal(_) | Test::Prefix(_) | Test::Suffix(_) | Test::Anchored(_), Test::Present) => true,
+        (Test::Equal(bytes), Test::Ascii) => bytes.is_ascii(),
+        (Test::Equal(bytes), Test::Valid) if bytes.is_ascii() => true,
+        (Test::Equal(input), Test::Anchored(pattern)) => pattern.matches(input),
+        (Test::Prefix(prefix), Test::Anchored(pattern))
+            if !prefix.starts_with(pattern.prefix()) && !pattern.prefix().starts_with(prefix) => false,
+        (Test::Anchored(pattern), Test::Equal(input)) if !pattern.matches(input) => false,
+        (Test::Anchored(Anchored::Literal { word, newline: false }), Test::Equal(input)) => word == input,
+        (Test::Anchored(pattern), Test::Prefix(prefix)) if pattern.prefix().starts_with(prefix) => true,
+        (Test::Anchored(pattern), Test::Prefix(prefix))
+            if !prefix.starts_with(pattern.prefix()) => false,
+        (Test::Anchored(left), Test::Anchored(right)) if right.includes(left) => true,
+        (Test::Anchored(left), Test::Anchored(right))
+            if !left.prefix().starts_with(right.prefix()) && !right.prefix().starts_with(left.prefix()) => false,
+        (Test::Equal(a), Test::Equal(b)) => a == b,
+        (Test::Equal(a), Test::Prefix(b)) => a.starts_with(b),
+        (Test::Equal(a), Test::Suffix(b)) => a.ends_with(b),
+        (Test::Prefix(a), Test::Equal(b)) if !b.starts_with(a) => false,
+        (Test::Suffix(a), Test::Equal(b)) if !b.ends_with(a) => false,
+        (Test::Prefix(a), Test::Prefix(b)) if a.starts_with(b) => true,
+        (Test::Prefix(a), Test::Prefix(b)) if !b.starts_with(a) => false,
+        (Test::Suffix(a), Test::Suffix(b)) if a.ends_with(b) => true,
+        (Test::Suffix(a), Test::Suffix(b)) if !b.ends_with(a) => false,
+        _ => return None,
+    };
+    Some(result)
+}
+
+fn selection_truth(m: &Machine, arena: &Expressions, test: &Value, fuel: &mut usize) -> Option<bool> {
+    if *fuel == 0 {
+        return None;
+    }
+    *fuel -= 1;
+    if let Some(truth) = m.resolve(test).truth_known() {
+        return Some(truth);
+    }
+    let Value::Dynamic { id, .. } = test else { return None };
+    if let Expr::NativeErrorIn { status, accepted } = &arena.nodes[id.0 as usize] {
+        return native_status_truth(m, arena, status, accepted);
+    }
+    if let Expr::Select { test: guard, yes, no } = &arena.nodes[id.0 as usize] {
+        return match selection_truth(m, arena, guard, fuel) {
+            Some(true) => selection_truth(m, arena, yes, fuel),
+            Some(false) => selection_truth(m, arena, no, fuel),
+            None => {
+                let left = selection_truth(m, arena, yes, fuel)?;
+                (selection_truth(m, arena, no, fuel) == Some(left)).then_some(left)
+            }
+        };
+    }
+    None
+}
+
+fn native_status_truth(m: &Machine, arena: &Expressions, status: &Value, accepted: &[u32]) -> Option<bool> {
+    if let Ok(code) = m.resolve(status).small() {
+        return Some(u32::try_from(code).is_ok_and(|code| accepted.contains(&code)));
+    }
+    let guards = m.state.assumptions.iter().filter_map(|(test, truth)| {
+        let (Value::Dynamic { id, .. }, Value::Bool(truth)) = (test, truth) else { return None };
+        match &arena.nodes[id.0 as usize] {
+            Expr::NativeErrorIn { status: tested, accepted } if tested == status => Some((accepted, *truth)),
+            _ => None,
+        }
+    }).collect::<Vec<_>>();
+    if let Some((possible, _)) = guards.iter().find(|(_, truth)| *truth) {
+        let mut distinct = possible.iter().filter(|code| guards.iter().all(|(codes, truth)| {
+            codes.contains(code) == *truth
+        })).map(|code| accepted.contains(code));
+        let first = distinct.next()?;
+        return distinct.all(|outcome| outcome == first).then_some(first);
+    }
+    accepted.iter().all(|code| guards.iter().any(|(codes, _)| codes.contains(code))).then_some(false)
+}
+
+pub(crate) fn known(m: &Machine, test: &Value) -> Option<bool> {
+    let arena = m.expressions.borrow();
+    if let Some(truth) = selection_truth(m, &arena, test, &mut 16) {
+        return Some(truth);
+    }
+    field_implication(m, &arena, test)
+}
+
+/// Ask before taking an ordered Boolean snapshot. Its value remains valid after
+/// later mutations, while the field assumptions used here may be invalidated.
+pub(crate) fn field_implication(m: &Machine, arena: &Expressions, test: &Value) -> Option<bool> {
+    let (field, query, sign) = atom(arena, test)?;
+    let mut result = None;
+    for (value, truth) in m.state.assumptions.iter() {
+        let Value::Bool(truth) = truth else { continue };
+        let Some((id, fact, fact_sign)) = atom(arena, value) else {
+            continue;
+        };
+        if id != field {
+            continue;
+        }
+        if let Some(implied) = implies(&fact, *truth == fact_sign, &query) {
+            let implied = implied == sign;
+            // Remain deterministic even if an already unreachable branch
+            // contains conflicting inherited assumptions.
+            if result.is_some_and(|old| old != implied) {
+                return None;
+            }
+            result = Some(implied);
+        }
+    }
+    result
+}
+
+/// Source of an ASCII fact may be a substring or a private copy of the field.
+/// Expression IDs retain the original bytes even after aliases are updated.
+pub(crate) fn ascii_content(m: &Machine, value: &Value) -> bool {
+    let arena = m.expressions.borrow();
+    crate::ascii_outputs::proven(&arena, value, |id| {
+        let field_id = matches!(arena.nodes[id.0 as usize], Expr::Field(_));
+        m.state.assumptions.iter().any(|(test, truth)| {
+            let Value::Bool(truth) = truth else { return false };
+            if *truth {
+                if let Value::Dynamic { id: test_id, .. } = test {
+                    if matches!(arena.nodes.get(test_id.0 as usize),
+                                Some(Expr::Apply { op: PureOp::AsciiOnly, args })
+                                    if matches!(&args[0], Value::Dynamic { id: argument, .. } if *argument == id))
+                    {
+                        return true;
+                    }
+                }
+            }
+            field_id && matches!(atom(&arena, test), Some((field, fact, sign))
+                if field == id && implies(&fact, *truth == sign, &Test::Ascii) == Some(true))
+        })
+    })
+}
+
+pub(crate) fn compatible_strings(m: &Machine, left: &Value, right: &Value) -> bool {
+    let arena = m.expressions.borrow();
+    let left_encoding = arena.non_ascii_encoding(left);
+    let right_encoding = arena.non_ascii_encoding(right);
+    left_encoding.is_some() && left_encoding == right_encoding
+        || ascii_content(m, left)
+        || ascii_content(m, right)
+}
+
+
+/// A checked String stays valid through copies and character-boundary views.
+/// Expression operands name the checked bytes even if a later write aliases the
+/// Ruby String to a new value.
+pub(crate) fn valid_content(m: &Machine, arena: &Expressions, value: &Value) -> bool {
+    fn proven(m: &Machine, arena: &Expressions, value: &Value, fuel: &mut usize) -> bool {
+        if *fuel == 0 {
+            return false;
+        }
+        *fuel -= 1;
+        if arena.known_valid(value) {
+            return true;
+        }
+        let Value::Dynamic { id, .. } = value else { return false };
+        if m.state.assumptions.iter().any(|(test, outcome)| {
+            let (Value::Dynamic { id: test_id, .. }, Value::Bool(true)) = (test, outcome) else {
+                return false;
+            };
+            matches!(arena.nodes.get(test_id.0 as usize),
+                Some(Expr::Apply { op: PureOp::ValidEncoding, args })
+                    if matches!(args.as_slice(), [Value::Dynamic { id: checked, .. }] if checked == id))
+        }) {
+            return true;
+        }
+        if arena.mutable_string_content(value) {
+            return false;
+        }
+        match &arena.nodes[id.0 as usize] {
+            Expr::Snapshot { value, .. }
+            | Expr::Copy { value }
+            | Expr::StringRange { value, bytes: false, .. } => proven(m, arena, value, fuel),
+            Expr::Apply { op: PureOp::CharSlice | PureOp::Strip | PureOp::LStrip | PureOp::RStrip, args } => {
+                proven(m, arena, &args[0], fuel)
+            }
+            Expr::Select { yes, no, .. } => {
+                proven(m, arena, yes, fuel) && proven(m, arena, no, fuel)
+            }
+            _ => false,
+        }
+    }
+
+    proven(m, arena, value, &mut 24)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expr::Types;
+
+    #[test]
+    fn immutable_wire_lists_prove_index_presence_in_order() {
+        use crate::host::Scalar;
+        let mut arena = Expressions::default();
+        for (kind, expected_nil, expected_truth) in [
+            (Scalar::D1Row, true, true),
+            (Scalar::Bool, true, false),
+            (Scalar::Option(Box::new(Scalar::D1Row)), false, false),
+        ] {
+            let list = arena.fresh(Expr::WireField {
+                value: Value::Nil, index: 0, kind: Scalar::List(Box::new(kind)),
+            }, Types::ARRAY);
+            let item = arena.apply(PureOp::ArrayAt, vec![list, Value::int(0)], Types::HASH.union(Types::NIL));
+            assert_eq!(list_index(&arena, &item, false).is_some(), expected_nil);
+            assert_eq!(list_index(&arena, &item, true).is_some(), expected_truth);
+        }
+        assert_eq!(implies(&Test::Index(1), false, &Test::Index(2)), Some(false));
+        assert_eq!(implies(&Test::Index(1), false, &Test::Index(0)), None);
+        assert_eq!(implies(&Test::Index(1), true, &Test::Index(0)), Some(true));
+        assert_eq!(implies(&Test::Index(1), true, &Test::Index(2)), None);
+    }
+
+    #[test]
+    fn anchored_span_predicates_reuse_literals_and_disjoint_prefixes() {
+        let mut arena = Expressions::default();
+        let path = arena.fresh(Expr::Field(b"PATH_INFO".to_vec()), Types::BYTES);
+        let literal = crate::regexp_finite::parse(br"\A(?-mix:/posts)\Z", 0).unwrap();
+        let spans = arena.fresh(Expr::FiniteMatch {
+            value: path.clone(), table: Value::Bytes(literal.table().into()),
+            start: literal.start, end: literal.end, spans: true,
+        }, Types::ARRAY.union(Types::NIL));
+        let test = arena.apply(PureOp::IsNil, vec![spans], Types::BOOL);
+        let (_, literal, sign) = atom(&arena, &test).unwrap();
+        assert!(!sign);
+        assert_eq!(implies(&Test::Equal(b"/posts".to_vec()), true, &literal), Some(true));
+        assert_eq!(implies(&Test::Equal(b"/posts\n".to_vec()), true, &literal), Some(true));
+        assert_eq!(implies(&Test::Equal(b"/posts/".to_vec()), true, &literal), Some(false));
+        assert_eq!(implies(&literal, true, &Test::Equal(b"/posts".to_vec())), None);
+        assert_eq!(implies(&literal, false, &Test::Equal(b"/posts".to_vec())), Some(false));
+        let capture = crate::regexp_prefix_capture::text(br"\A/users/(?<id>[^/]+)\z", 0).unwrap();
+        let (table, newline, allow_empty) = capture.table();
+        let spans = arena.fresh(Expr::PrefixCaptureSpans { value: path.clone(), table: Value::Bytes(table.into()), newline, allow_empty },
+            Types::ARRAY.union(Types::NIL));
+        let test = arena.apply(PureOp::Truth, vec![spans], Types::BOOL);
+        let (_, capture, sign) = atom(&arena, &test).unwrap();
+        assert!(sign);
+        assert_eq!(implies(&literal, true, &capture), Some(false));
+        assert_eq!(implies(&capture, true, &Test::Prefix(b"/users/".to_vec())), Some(true));
+        for (path, matches) in [(b"/users/abc".to_vec(), true), (b"/users/".to_vec(), false), (b"/users/a/b".to_vec(), false)] {
+            assert_eq!(implies(&Test::Equal(path), true, &capture), Some(matches));
+        }
+        let spans = arena.fresh(Expr::DotStarSpans {
+            value: path.clone(), prefix: b"/posts".to_vec(), dot_all: false, final_newline: true,
+        }, Types::ARRAY.union(Types::NIL));
+        let test = arena.apply(PureOp::IsNil, vec![spans], Types::BOOL);
+        let (_, wildcard, _) = atom(&arena, &test).unwrap();
+        assert_eq!(implies(&literal, true, &wildcard), Some(true));
+        assert_eq!(implies(&wildcard, false, &literal), Some(false));
+        assert_eq!(implies(&wildcard, true, &capture), Some(false));
+        for (dot_all, final_newline, expected) in [(false, true, Some(true)), (false, false, None), (true, false, Some(true))] {
+            let spans = arena.fresh(Expr::DotStarSpans {
+                value: path.clone(), prefix: vec![], dot_all, final_newline,
+            }, Types::ARRAY.union(Types::NIL));
+            let test = arena.apply(PureOp::IsNil, vec![spans], Types::BOOL);
+            let (_, universal, _) = atom(&arena, &test).unwrap();
+            assert_eq!(implies(&wildcard, true, &universal), expected);
+            assert_eq!(implies(&universal, false, &wildcard), expected.map(|_| false));
+        }
+    }
+}

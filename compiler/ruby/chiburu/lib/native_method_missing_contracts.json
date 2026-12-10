@@ -1,0 +1,1467 @@
+{
+  "schema": "native-method-missing-contracts-v142",
+  "version": "native-method-missing-contracts-v142",
+  "source_pins": [
+    {
+      "path": "lib/array_completion_runtime.wat",
+      "sha256": "c0b0c9776233df37c87c3802899cd417445274ca07d4f08e83e4ad8fdc811531",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/array_equality_aot.wat",
+      "sha256": "5970e9aff8661fd41c3450af76908f54f38b745d8ed1fb1728a9b226e7a1d6c9",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/array_join_aot.wat",
+      "sha256": "3005b28c84bacae18b5d6ef7eb10bbae9fdfb8ca3442b662e41d3c0c7b4b213e",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/base64_kernel.wat",
+      "sha256": "e511125921567f3f1941bbfed3b4a5d63159618d303c8d69936c437e51b48001",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/binary_float_kernel.wat",
+      "sha256": "da437cb36f725b3cd74cacb43e1be2b4f307bc73b1ea2749b71f1875a6a481ed",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/binary_integer_kernel.wat",
+      "sha256": "9ad495e2be1b06919e7cc1994049a0a11d9a019dfc84a1772057271876554c6b",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/core_api_v46.wat",
+      "sha256": "ee6da974070dbd6fcaa6eb8fd4899210d88acf4b4563a06bd8768c3977eb8acc",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/enumerator_continuation.wat",
+      "sha256": "e6d90c5a08437711d3795dc68228e5599e727a4f01bb6eb1b787bbbe3cca465e",
+      "role": "complete reviewed WAT inventory; native Enumerator callback forwarding path"
+    },
+    {
+      "path": "lib/float_text_runtime.wat",
+      "sha256": "7be2565d30f068084c1694aaf84d8d213d28fb556d9dc1de935873797838f429",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/generic_generator.rb",
+      "sha256": "85aa1a880531ac785ce955ecaac4cb4eb7a9675fcdb737bf28182b0ca4fd0b60",
+      "role": "runtime template assembly and native direct-call emission"
+    },
+    {
+      "path": "lib/generic_hash_runtime.wat",
+      "sha256": "736c5d67b83e78b5290740f31217ce1428e2ea5c0c761296b01986fac16c51ba",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/generic_runtime.wat",
+      "sha256": "3c1b81662212f72e8182ac346cbb80ce37a8daad168e74da9250bd662842c42e",
+      "role": "base vm_send dispatch template and generic native method routing"
+    },
+    {
+      "path": "lib/guest_core_definitions.rb",
+      "sha256": "1c58c6ccd19eef77edb528c029615843c226b18658febe8757cf01de708f8716",
+      "role": "guest method lookup, alias/SUPER, visibility, and method_missing dispatch semantics"
+    },
+    {
+      "path": "lib/guest_method_values.rb",
+      "sha256": "376cca6fe69bb24088aaec5a20cfec22ec5de4d7629f4e5bb63829de10cf0cfb",
+      "role": "saved guest Method dispatch and explicit method_missing argument forwarding"
+    },
+    {
+      "path": "lib/hash_access_runtime.wat",
+      "sha256": "9be1f9bcb29d9329a74e06f9f95af6256e24e9ff7283cf680a211339d8ab3560",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/hash_api_runtime.wat",
+      "sha256": "65a645497287c1d0a2d0d56d289b84adab3cb8577d87fab5ad4ab09a81eec410",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/hash_core_storage.wat",
+      "sha256": "06366ef39758f0e8c17c2c00206f83c6214d36a76edc5d6fa30f5edf3633f120",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/hash_equal_runtime.wat",
+      "sha256": "1128511081d8fb296da58fd218727b45594555a6daec9543e915e3d64e2cf71b",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/hash_format_runtime.wat",
+      "sha256": "a4c72ee2bb152b3f447a41ce139b28a318f15d4afbdd70732c920962b15d2df8",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/hash_iteration_runtime.wat",
+      "sha256": "6adfde0f54a480e4c09d3bf56035019634936014a003e750f068b1cdf91b063c",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/hash_key_runtime.wat",
+      "sha256": "f6bcf812942b58df577e9e593589143d3f4d10a103c0a2187f5fc46a982f5a42",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/missing_method_aot.rb",
+      "sha256": "c4dcfb68a04a39e28a4c5afa71830ef5001a93e03381885e847edd634776db58",
+      "role": "compiler-generated missing-method specialization and conservative fallback boundaries"
+    },
+    {
+      "path": "lib/native_callback_continuation.wat",
+      "sha256": "4374b2bb0f68b0c8c22f033bca7cab5872530333ff7488cc9c1e72202d4a0107",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/native_hash_continuation.wat",
+      "sha256": "4374b2bb0f68b0c8c22f033bca7cab5872530333ff7488cc9c1e72202d4a0107",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/native_runtime_edge_audit.rb",
+      "sha256": "37b515f6c5d74802bf21ae70f1b0b5bd025fda33b0f72237046210903ebce0f3",
+      "role": "native edge extraction, method_missing metadata row classification, and in-process Result binding"
+    },
+    {
+      "path": "lib/native_value_runtime.rb",
+      "sha256": "2cadafdcb3dc5f2d3f9e5fbebda1d456e7d6f42d7df6393fb35f6a8dc64684c3",
+      "role": "native send builtin construction and selector forwarding"
+    },
+    {
+      "path": "lib/native_value_runtime.wat",
+      "sha256": "21c322d0a8cb23a5e04c23feba2be73ffdac71a2ae24f322c35ce915f9af112e",
+      "role": "NativeProc, Symbol#to_proc, Hash dispatch, and native Enumerator name forwarding"
+    },
+    {
+      "path": "lib/runtime_source_loader_boundary.rb",
+      "sha256": "1ad93caef5c94f08fbde7b11cfdf110c6ddd3dfee6e44ccd565f5916d4d0e82f",
+      "role": "strict HostCodec full-direct source and emitter boundary"
+    },
+    {
+      "path": "lib/string_case_runtime.wat",
+      "sha256": "121eb7d3540b76ce877c2db62aadb7f3a8dde64d878d717ded03de420d59ad23",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/string_runtime.wat",
+      "sha256": "92e524156edb3b458b849601a385a675b3c8e027a2f41d2071e720246ffc0589",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/string_split_aot.wat",
+      "sha256": "83e4756521e01c2c22ce47c82a15dca33741cdedec80c0c49849536d8c72ce44",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/string_web_aot.wat",
+      "sha256": "0680d44dc106b578b6920c752ba2441144f003c42748eb84187d820a9d6da637",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/super_call_lowering.rb",
+      "sha256": "ce2319f705f465d92793e45908e7114b6e6a9095fbecf121a629b45780a9e9ab",
+      "role": "SUPER lowering and method_missing-template bypass rules"
+    },
+    {
+      "path": "lib/vm_base64_codec.wat",
+      "sha256": "9ed94512bfd4ed0ae8f45de14d282e28df851654ebc7626699fbd8a1193496d5",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/vm_catch_ext.wat",
+      "sha256": "5e317967e1dff9908c03b9acb54fe10cbee0a5adc676534a42a1432f280c3a64",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/vm_collection_parity.wat",
+      "sha256": "c207ae7f9de845bccf7da8cb84210b0a12103f9e7ab4b6091c6730703f4545e2",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/vm_entry_ext.wat",
+      "sha256": "e5cb7a002d02ee7c1f7beb197aeee4d9db903ff4684970e5db738c5e35ae5a0b",
+      "role": "RITE send argument and selector entry wrappers"
+    },
+    {
+      "path": "lib/vm_enumerator_parity.wat",
+      "sha256": "cb51b1fa3d661299236b818d7e358c5fcb16dbed14afa72f06aa06268d377226",
+      "role": "Enumerator dispatch and saved method-name forwarding"
+    },
+    {
+      "path": "lib/vm_exception_ext.wat",
+      "sha256": "5e317967e1dff9908c03b9acb54fe10cbee0a5adc676534a42a1432f280c3a64",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/vm_format_decimal.wat",
+      "sha256": "4811570ad9d4ccd5d9990fa2c0fbc59e54c17d489bc721d3f03e0bc10403437b",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/vm_integer_codec.wat",
+      "sha256": "b3916a6d61f90cf876c595da28e1cc04345d1679c76900efecd554fe32abe4b8",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/vm_object_parity.rb",
+      "sha256": "ad2dad1466c84f49860fd743c47908707286e90c3ad430dfd2ffcd90c0422333",
+      "role": "generated object dispatch, vm_send missing path, reflection, and method call rewrites"
+    },
+    {
+      "path": "lib/vm_object_parity.wat",
+      "sha256": "4394c0b32b5387f5779c61d51305e7f657e4fc5112df12a3c0ede960dcffec01",
+      "role": "native missing-send lookup/prepend/execute, SUPER, reflection, and saved Method paths"
+    },
+    {
+      "path": "lib/vm_proc_ext.wat",
+      "sha256": "3c9ad21be3109387812bbf8871c1752f355d3798c6e6b6ef37c81a90a04b1969",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/vm_regexp_backrefs.wat",
+      "sha256": "76f756de93bcf1c2a444b9194f0b92b6b7106be5d02b614c5b010e6622b6586e",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/vm_scalar_parity.wat",
+      "sha256": "f570cdea0a75088c25b9e33c0259d1cf5023d25c88dff411ae9c44274657293d",
+      "role": "complete reviewed lib WAT path and content inventory for native method_missing producers"
+    },
+    {
+      "path": "lib/core_operations_runtime.rb",
+      "sha256": "9658e098bb9ffb8996516711f408e2292d0411b47e9f2420df52e863ed3c48b6",
+      "role": "generated core fixed-method direct execution helper callsite inventory"
+    },
+    {
+      "path": "lib/generic_reachability.rb",
+      "sha256": "d6478ab5e64af63c36f3d364ad2385efadf8753acd8dc3e10eca94b55fca0769",
+      "role": "native callback selector catalog; each callback selector requires its own implicit-miss obligation"
+    },
+    {
+      "path": "lib/frame_transfer_ir.rb",
+      "sha256": "940481492689318e41b954833371769dca617be4eaca361323a9507b90d233fd",
+      "role": "structural IR for reviewed frame and continuation runtime"
+    },
+    {
+      "path": "lib/coroutine_ir.rb",
+      "sha256": "3c2e4d1c0b73b91b025850896919b81f8f56ba66fc39bcc04cb7ef335ae83fe8",
+      "role": "structural IR for reviewed frame and continuation runtime"
+    },
+    {
+      "path": "lib/shared_frame_ir.rb",
+      "sha256": "bbe1ec7c14ee910ff0a6121a8fdb037885dd34ab5ee7e68a7aecfe9ec50f68b5",
+      "role": "structural IR for reviewed frame and continuation runtime"
+    },
+    {
+      "path": "lib/irep_flow_ir.rb",
+      "sha256": "eb6a4938e56eff18d9bbf6356411387c027fabb3474d0cdd918d0de5b9cba59f",
+      "role": "structural IR for reviewed frame and continuation runtime"
+    },
+    {
+      "path": "lib/module_ir.rb",
+      "sha256": "5ebc37b99ed982ddcbd3694518cb40904d18542580c4ddbae28bba8c21851796",
+      "role": "structural IR for reviewed frame and continuation runtime"
+    },
+    {
+      "path": "lib/native_continuation_ir.rb",
+      "sha256": "cf4c53581b6b76ab67d771ae5d5f30fd455f22eb57118d9a80b993fe6d75b985",
+      "role": "structural IR for reviewed native continuation bodies"
+    },
+    {
+      "path": "lib/vm_interpreter_ir.rb",
+      "sha256": "345a194a5b99c6e973d0152d863b4ee88d8b527cce059f6cc291522c096fc0f4",
+      "role": "structural IR for reviewed VM interpreter envelope"
+    },
+    {
+      "path": "lib/irep_frame_ir.rb",
+      "sha256": "005c9fca3a016f665bbd516f955af6d7b71851ce22cb5f08a281b66c63187b60",
+      "role": "structural IR for reviewed VM interpreter envelope"
+    },
+    {
+      "path": "lib/vm_dispatch_ir.rb",
+      "sha256": "332f39f6a9b035242eef5fe1a05e204166e2453256af0733ab3e20c5a94d66f6",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/irep_operand_ir.rb",
+      "sha256": "7c6aa5cea6c4803b3f70562716ad5d56aa77201a8acd9b628874a074aaf45f4a",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/irep_body_ir.rb",
+      "sha256": "eea5a19af2c9197fc1a3bf874adbf44df0f8ea1d744d90508d92c796e5c26eab",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/irep_control_ir.rb",
+      "sha256": "6f4a0e8b7ba9491307965e4df9cd654c245d5dfd90a0d1df125936b57ec2a086",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/irep_value_ir.rb",
+      "sha256": "e9d2583507092b9e82296ce9d6dc4cf4abe868bd2c9a83f1bbe8b469e1e5d94e",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/irep_enter_ir.rb",
+      "sha256": "da78d51d6ae879d00d455667fde6af1ae983c864678e1f45149e4df37415ed2d",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/irep_send_ir.rb",
+      "sha256": "f1f8274b80877a0620dc82463c92c0240ee43cd6575c96be225f8a5bf03a5318",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/irep_storage_ir.rb",
+      "sha256": "eef65f201e2327e65e2943e43c8e712c5cff00d1a872c4f31aa6c205f12aaf32",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/irep_runtime_ir.rb",
+      "sha256": "157df9e852f04e6b14820db31f71256953769cf41145cd6f385bacd089b6fb05",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/source_site_ir.rb",
+      "sha256": "f5200494ca6a93810c30896d03ec1d24a281efcba8838c19c4fa327b7d9a255e",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/irep_leaf_ir.rb",
+      "sha256": "f7909476111e9a889f4af2fde93b867b7f1a89acac6c960974362739285b977b",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/vm_call_origin_ir.rb",
+      "sha256": "326fd4fe8534df7c76e03b224225f6e024b281b2b797aef546ba838ee3ed1934",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/backref_ir.rb",
+      "sha256": "e797babfed60e99f397c9758df6ab183459c97dd41fb9a0ace2aafed322d04da",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/event_finish_ir.rb",
+      "sha256": "59603791ea1db62dfdbdc3edcbafce064fa6944d08d42665940eb854d56359eb",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/proc_runtime_ir.rb",
+      "sha256": "5a04b6bd72519110c3fc71d6ed08f958a294b09949b70ed88eeccc5466dec7a8",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/exception_runtime_ir.rb",
+      "sha256": "3573f8e02e893ad2998b99c1716c331a47a3c6a640b4c625d8ec577cde242731",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/app_instance_runtime.folded-ir.json",
+      "sha256": "98b86887b56b1aafe900df85269905d1a948bbffe35153df387df8485d0a4982",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/app_iteration_native_ir.rb",
+      "sha256": "f177a391d12b65079fd10f7177ce0210e52926ad4fcb251f45b455f745a18d6a",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/app_native_acceptance_runtime_ir.rb",
+      "sha256": "e6532ed355abd24e48f7d65a9df2650b02b184c954dd9f2a7a62cadb5d223d3c",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/app_singleton_runtime.folded-ir.json",
+      "sha256": "82c87139c261e34d911da6916d59ae117b5e8e43ba613c54834e62287c316a99",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/cell_capture_runtime_ir.rb",
+      "sha256": "aabde5fa0d7bccbc3bcb121b144c107eca7f1fc2f2ba85de1477661e71db034f",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/core_operations_runtime_ir.rb",
+      "sha256": "8c0ed32a2f1434f66a8cdd230c40f7cd442605f5f383f9906ea500a36f91fa1e",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/enumerator_continuation_runtime_ir.rb",
+      "sha256": "c86eb65b7da21d25bba91355ea693f3353c88cc115777da9a9361ddf0e763816",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/generic_builtins_ir.rb",
+      "sha256": "bb636ec9abf6cd40c2cf9fd13d044865c74e4b713ac91682ce22e13f5f5d15c7",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/generic_runtime_ir.rb",
+      "sha256": "ef05068de580d7890d833664eac781e538eb056f2709cf6b207eb52c9e7ff31b",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/generic_runtime_native_ir.rb",
+      "sha256": "75c84b39952c5820a338d7d9cd081d04b9bfd66eb9568d9797a48a9c1d9f0154",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/graph_hash_set.folded-ir.json",
+      "sha256": "9221c1efdb84da289c1be22508edfeba4359b64282aabb55dab38ded2bf0d421",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/host_codec_native_ir.rb",
+      "sha256": "c6ce185ee6d9c5e0b455996d711e2e3a88001c6d04ae4503d99d73ebc0dba7f2",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/lexical_super_native_ir.rb",
+      "sha256": "4bad4ddf38e03cafc9ea526222b09fc15a4ba85cc7a288824e5a1a4087a99f5e",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_callback_continuation_builtins_ir.rb",
+      "sha256": "aaffb266266d7ac4f24f314494645e0a412db4f708b34eeeb593d8fe8ba7dc08",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_collection_runtime_ir.rb",
+      "sha256": "2c5b84e5c1f9bee738083f1b1c1852250e0c27093567e521ffa556b1c3faa26c",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_folded_recipe_ir.rb",
+      "sha256": "90719cb21a951b82bb069efadc59e5e912830cd7ad73c1e57d21ecd76614aa3b",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_instruction_tree_adapter.rb",
+      "sha256": "617a8d1884191d3bcac70386352d3477656f008863d648bfbc8a57517f5ab1ce",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/folded/app_iteration_runtime.json",
+      "sha256": "3991e7efbab3f516ca710be52e28a1fe4dad3f2fa1eaed269278bccf472bdcc9",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/folded/array_initialize_aot_runtime.json",
+      "sha256": "99d1e7e121763b7f20e31bc1b939273e005862dfa7bfe1b40353a6d4b7c059d8",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/folded/base64_kernel.json",
+      "sha256": "e00fb0c97ccb8d6c324755c7a1434408a3efab615312081c2cf2b265c1bef634",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/folded/binary_float_kernel.json",
+      "sha256": "bab4434f420447c378d8f42c0c3a71e386a047955076965d6830d1003de2c6df",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/folded/binary_integer_kernel.json",
+      "sha256": "c0ca8fc957efa25a7767b6a598e8dd9f523bbb6fdc085dd6a68dddecf2221828",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/folded/core_operations_runtime.json",
+      "sha256": "ab111a340a65fedc2e35d039035d43e35869c1efe0e3e194538c50efb503533e",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/folded/float_text_runtime.json",
+      "sha256": "25f7b07526622e28eb1d4abbabc94db683e354ed92679f7ab7257993ae5d985d",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/folded/generic_app_call.json",
+      "sha256": "c7f5416a430926e26b2d70376a43bc55a8eb76887c5232461bec78947f671c8a",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/folded/generic_array_value.json",
+      "sha256": "ce8084f1f2c405383a1e9ecc1fb6dcb288cac63cb4c64c22e4f49314bd0a1c0d",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/folded/generic_runtime_core.json",
+      "sha256": "ce160a703dee678f46e695f9f7651eb5d7a66b797ea17a518bed744491d138c7",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/folded/generic_runtime_execution.json",
+      "sha256": "6bebbed96d08be6f3c9ed1d6df51af82095eaf72634707f8b829f08f3f560358",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/folded/generic_runtime_symbol_helpers.json",
+      "sha256": "2a9bf1e621e3b5bbbf2129954b1ba715c46f5ca6cf46e859152ad3b33a3c7128",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/folded/generic_runtime_vm_send.json",
+      "sha256": "25fad81a2507ec464db8640e97cd1e6c0bb917675bec09f155c5aaa9b50fc8ab",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/folded/native_value_runtime.json",
+      "sha256": "8cfd61c7af03f7a98575176d1cbf3e3c7c976db0123f3684276c7f0412e80516",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/folded/object_shell_saved.json",
+      "sha256": "64c1fdd2c857e55a06229e9ff9ad53a603cb499f7bfe78ff9fcda464825ed987",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/folded/vm_base64_codec.json",
+      "sha256": "acabef74d22cbbd967267a9607b1f82d3905a71e3bc49d465eb7d61491af6bf1",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/folded/vm_collection_parity.json",
+      "sha256": "aad3e80902e919cc780b28ce91f6cb9bb0d68a60870d688680fbb08779795cc1",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/folded/vm_entry_ext.json",
+      "sha256": "dafd72ebaafcdf03cd08fe60ed91c7654af5c89c00c9dacd4ba6dfd3fbb76691",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/folded/vm_enumerator_parity.json",
+      "sha256": "133ba2c48aa9030841863b196194110e7b55d451a70acdf50d602796501b9b4a",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/folded/vm_format_decimal.json",
+      "sha256": "d570208826e4acf098ff590b5b1c09ffcdbdae405f09bbd11793bfa8064cbf77",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/folded/vm_integer_codec.json",
+      "sha256": "bf21acc4cb27a3a747332ddcdbe3b40b9836e86acf6540201f6130696b6bae1d",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/folded/vm_scalar_parity.json",
+      "sha256": "86ae013a5c52eb3862c746ab90affd914855b90b1240bf48808a369a8b36a511",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/generic_runtime_shell.wat",
+      "sha256": "1dfe8437ab8a384d24acc57c8c0e403ca8fd111d4b6ede1d26c175d10ab8847b",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/host_codec_entry.json",
+      "sha256": "f45e351cedac183f9ae5821461d4a8cf626c61ee812dae49d6a18ee6961fcfe6",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/object_builtin_recipes.json",
+      "sha256": "a9d46f10ec7b36ca793aaa7ab03f930d7fd65e740749e4079df2c5eb5a36ab81",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/string_numeric/app_scalar_runtime.json",
+      "sha256": "d520a6ee210055f06e25d6ca507a7eebee11cb223937ccae6cc3ed529481145e",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/string_numeric/arithmetic_runtime.json",
+      "sha256": "df341d77c14720fed1c5cc89c565186afed0bc5838f10e2a8dfbd6d3f999b573",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/string_numeric/base64_kernel.json",
+      "sha256": "3e41daf56a2292d14fc272501f9e65d7028eb8fa219a054d4a0c50e35a20271c",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/string_numeric/binary_float_kernel.json",
+      "sha256": "9219bf6f8b9c96fc87adbe1ef400fff99fb8ca46029ceaac6236d7c1a4dcb90f",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/string_numeric/binary_integer_kernel.json",
+      "sha256": "147c38941a3b784414044935486b090e1276f489e4ab8e19efca6f51f1b1400e",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/string_numeric/core_api_v46.json",
+      "sha256": "8f98113b6959dc8d5fcfe645a59e0259141769467f3eb66d854a6a5c54fac422",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/string_numeric/float_text_runtime.json",
+      "sha256": "a06a1c809ca4bb381c9244f00cfaf6558a15e7b17ddb9e4bd69e6ce1e87808c1",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/string_numeric/folded_base64_aot_adapters.json",
+      "sha256": "0e17cc921ab493fd43ad255adb85de7dac572022e7730de7fd6b4367bd2e3764",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/string_numeric/folded_binary_float_aot_adapters.json",
+      "sha256": "682423b660804146b259b559e329dbef9aa2eba9ee5a8cbe646219272404afe1",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/string_numeric/folded_binary_integer_aot_adapters.json",
+      "sha256": "1beec4e521cadb77efd76e4794a54bc155eedc04a070426bee465ccfb83bbc3d",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/string_numeric/folded_core_api_v46.json",
+      "sha256": "90965f1491beee126ecdda29d5221f19a7f3991cb29bd283f54e67d7e818b545",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/string_numeric/folded_float_text_runtime.json",
+      "sha256": "25f7b07526622e28eb1d4abbabc94db683e354ed92679f7ab7257993ae5d985d",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/string_numeric/folded_string_case_runtime.json",
+      "sha256": "cd3e1ed05e75b790c31c795af879ec6569945e715286a351bafe606aae53e178",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/string_numeric/folded_string_encode_runtime.json",
+      "sha256": "e66293d2d2969a6e15bce2bc69fdfa1e7d182b2b10acce3792da3d4d4635646c",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/string_numeric/folded_string_runtime.json",
+      "sha256": "0699c6655404b09273c41b7606b75800ce45a92fa236710421d542d5a47f8181",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/string_numeric/folded_string_split_aot.json",
+      "sha256": "533792b56a51211a89c1d7465e27809f8b2f7364f392989cd532a49dbb3c3bb8",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/string_numeric/folded_string_web_aot.json",
+      "sha256": "5e3cf005b72ce397cc2b6fe0efa27eddec641b2130be9fdf6e69810d846fe6e5",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/string_numeric/integer_chr_encoding.json",
+      "sha256": "e78c6e003b813da93cb8db80d3061f8f1ba24cd88e68f4a95e36befd45dca91d",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/string_numeric/string_case_runtime.json",
+      "sha256": "65264b142f5b0746ed5de5a0bd52e71d1348b553b9898fae84400126022f8bb1",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/string_numeric/string_runtime.json",
+      "sha256": "43eff079563e852e62c5cc1b6ec298252062e4337bc72b8c74df84d6b11ef239",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/string_numeric/string_split_aot.json",
+      "sha256": "970adf698781895b8d4dc0a6abdcc33b462d1e85fac72ec6ecf9cd1e7f4754ee",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/string_numeric/string_web_aot.json",
+      "sha256": "9326749f17e1ecd911226b81e1bd3309fc2fff1f0582e04f7d81d4b967a537a0",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/string_numeric/vm_base64_codec.json",
+      "sha256": "3f94d1e8f3d9d1b2dee969666f9a002b01ab8b03c6d9b20d29387aaafa28cb40",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/string_numeric/vm_format_decimal.json",
+      "sha256": "c3f0cf9df4f628805829db3c1b7fe9f51608902bf4d7eb4f6ec39d3df973f22f",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/string_numeric/vm_integer_codec.json",
+      "sha256": "fbb5147ebcfc8dc4461c37b6792804a0e54b01c9419bf70e148c5001babd765e",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/string_numeric/vm_scalar_parity.json",
+      "sha256": "36b83ac1121727d5281a5037e0fa860b510e0d0c5b85bbb319376e8f6da3ed21",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_static_runtime_ir.rb",
+      "sha256": "afc19c23bb106d2480a9a6ec8bcbec6047687483b6498d9618fea700cce095d4",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_template_ir.rb",
+      "sha256": "a37e48e8508992910f47d8ff5ed8bfe5c76bc29594f0f6561b5e1d35a15ec813",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_templates/collections/array_equality_aot.json",
+      "sha256": "ff2d85b4384e4bffc8ffab90f027c51ff50643664d99f49babdab2377f6c5f44",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_templates/collections/array_join_aot.json",
+      "sha256": "c16662eaa796eb21430fceac7bb04619e51cf1eba6e03f84d92562343593d306",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_templates/collections/folded/app_collections_runtime.json",
+      "sha256": "91642a1285e04a8d4ae64260dd036a46c03e1bd868bca00e6cd51a022b8b76fd",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_templates/collections/folded/array_callback_constructors.json",
+      "sha256": "b972267d2c2e8fac4a492fb326d72bf2fa173d4a743518097ed64f096e724667",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_templates/collections/folded/array_completion_runtime.json",
+      "sha256": "b79a51cd34ea77c63745ff1bad91bb7df2aa3f68d2a254b40813ce18da1ac2b2",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_templates/collections/folded/array_equality_aot.json",
+      "sha256": "fb91d47cf7ad7940660eff750d999c1dfbfc6c576b34c6c99e0a334526c64f54",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_templates/collections/folded/array_join_aot.json",
+      "sha256": "de246de54c874607c9f067eef96089c7b2d50b81d4efdc9214c926c2b257d012",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_templates/collections/folded/generic_hash_runtime.json",
+      "sha256": "27b43790c1e9f9f47ab9065e44d7cd9be7b7f243503bcb8bb4572c7b00dbaa56",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_templates/collections/folded/hash_access_runtime.json",
+      "sha256": "39a252f3bf0c55d0f932f7fef3e4df4d511264793362f42f77d3129c1eef38bb",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_templates/collections/folded/hash_api_runtime.json",
+      "sha256": "3463728fc42169b65df362136b1aaa04d141c10c3bd0c537bcb607a6c567497e",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_templates/collections/folded/hash_core_storage.json",
+      "sha256": "169df8a45aa01259e8350520573c3a20dcdd9b3b7b708d6f0a9bd987ebd5217f",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_templates/collections/folded/hash_equal_runtime.json",
+      "sha256": "b607d7f5ed54876815a55df2d5ff4ecae8019e6ae4816aad5935cdc819471937",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_templates/collections/folded/hash_format_runtime.json",
+      "sha256": "2dcda715779b9460516b4c03361057839e6ff78ef8526df17ff04800fb103a49",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_templates/collections/folded/hash_iteration_runtime.json",
+      "sha256": "32ceb588a6a09573ad490026ae444797c2597783f29ad7ad155d87eee1f5480e",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_templates/collections/folded/hash_key_runtime.json",
+      "sha256": "54cd3430c397f6956d74ec173705520c87b590785975218cd8b6751f276816a4",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_templates/collections/hash_api_runtime.json",
+      "sha256": "18d1d9b3929e8e83afdbbbf01b1e9d2f8a4b0ca44a44406c159f76b16dac9bae",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_templates/collections/hash_core_storage.json",
+      "sha256": "da8922798138be4955f24b0540d9f83665a63e5d6000b3cdbf390ec2cc6218cb",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_templates/collections/hash_format_runtime.json",
+      "sha256": "fbbb684e073922f59f009889172092abcaad9b0c9d33e71cdb8d92856a9641de",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_templates/collections/hash_iteration_runtime.json",
+      "sha256": "3d1312401abebae730c6dfa20f186a23c52f262b3996051e109c7b187c8a51f2",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_templates/collections/hash_key_runtime.json",
+      "sha256": "ac2cb5149d5aca5aa5110189f026606707bc3094f2dc831565e453073b4cf70a",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_templates/core/app_call_wrapper.json",
+      "sha256": "7e50665532da734478cafa6839e9b2f11c771ab908c1b86f6cc41c2e515d08dc",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_templates/core/value_runtime_v3.json",
+      "sha256": "f3df036fe5272cfd274b1b510804a86ff30c7996eb8c2e3e5160f2e6a2d24866",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_templates/core/value_runtime_v4.json",
+      "sha256": "eac9e4b5efc44d1efb4fb39ba1b9f4c5e3def8b86cddd6d0d76d0fa57a05698a",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_value_builtins_ir.rb",
+      "sha256": "5e45b1324127141efd39e2f78f7a253de82fe7a31c06327d8249e6361e3eb845",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_value_runtime_ir.rb",
+      "sha256": "446a1ed0fdd54ccca9b69194049fa7ee492f9ee74c82e641f3331bcdf02e8ff2",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_value_templates_ir.rb",
+      "sha256": "a6b7745583e6e3c4a973159d65805f33fbb3da6c82d4106df47c187dd42aac22",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_value_vm_send_ir.rb",
+      "sha256": "b507631074675b14f5896f92188d5fd561c6e23695cdffcc3d5fedd636413717",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/object_builtin_native_ir.rb",
+      "sha256": "1d2efd616affbf39a8e12ff48819cdbf83908b68c20921daa32e0829eb770f1d",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/object_native_ir.rb",
+      "sha256": "30e1f4fcbf280582434359eebf02b4c2b2f5b18385c13650da289af6056f59a2",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/object_reflection_native_ir.rb",
+      "sha256": "fae5802b52f7557d89594d0391bf653f1d368271ab4d3a45266946e21f4e8d45",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/object_shell_native_ir.rb",
+      "sha256": "029e56c13ec6d08031b3c21b0a4caa94b1a3a618d19f90caeed4109716894b4f",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/object_vm_send_ir.rb",
+      "sha256": "c1e43faca283d57859c2755a1d55ec4cbb4de68b4e48a22f1fbb71b294dfcc37",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/proc_closure_runtime_ir.rb",
+      "sha256": "e0220602b2a9bb4ab225b06a43c69221d163cc213524e3c606ca5e2e25375ca4",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/proc_return_control_ir.rb",
+      "sha256": "28a736eaa13c09fbe6562f0c5f572eea16f4843b73c0aa9649a35b825056f9cc",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/return_control_ir.rb",
+      "sha256": "ce647288cf381b1db05be5bfcc732510f300b3c423bd457cb7db32be99868640",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/string_numeric_native_ir.rb",
+      "sha256": "82b7c0dde1dddb5112dfe0d63aaff648b7c212b6f2ff17657774327ec0697aeb",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/string_runtime_builtins_ir.rb",
+      "sha256": "96d89917d1d017dc7670aad3c29e1b2637615caa4d58b6c21cb83a97a16a0d33",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/vcall_wrapper.folded-ir.json",
+      "sha256": "d6781d0cf4fac65d3845f46469abe6c5e8b1761f72ea7ddff9f16dce2073b13b",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/vm_collection_parity_ir.rb",
+      "sha256": "77d5aa24ac77e52166bcb4486e2addc551659ed112df75861a683b5853db99ac",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/vm_execution_builtins_ir.rb",
+      "sha256": "2a35f8fdf354f78e6ef9550b29f6a41ed5a230018eccfe3957c672589b57598b",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/vm_execution_native_ir.rb",
+      "sha256": "f5a1b5a4007f65e02ebbf659d194a2626d3c28148c2efca8521eddfa50e2633a",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/vm_object_parity.folded-ir.json",
+      "sha256": "076745137fd42dc6c2f0b83a86138482e8006a4bc5626bc1fceb9ba388be33d5",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/vm_object_parity.native-ir.json",
+      "sha256": "d18c5df2b2898798c2fdbfcbec49d219efd43daa2d44ae1e4630efd7d51aff39",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/vm_regexp_builtins_ir.rb",
+      "sha256": "697aa147b83f36d94e1d4b44ae5a95cd41c25a490d5bf155f34911264e3b7563",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/vm_scalar_parity_native_ir.rb",
+      "sha256": "3677b52240263a8576843900a17ef09016ab6de70c1c19daa84a90ce6ca16601",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/vm_time_parity_ir.rb",
+      "sha256": "a82a840a2dbf8bf2537ac16908261cc13165113e7308ccd1305100ed6413d9c7",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/wat_app_call_wrapper_ir.rb",
+      "sha256": "b54f7f3066c447ea837a2d9c426cddc3a89421e99397c8bb890fc7e8f7efb808",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/wat_base_runtime_ir.rb",
+      "sha256": "4579516c96c408ee475ee19c38d6d6d5f988092aa4eb99d83eb0178c96fba135",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/native_function_signatures.json",
+      "sha256": "4809f9c47ea42cbe8da771c8534102425aa0060e9ec33ee9baf07e9665642086",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/module_assembly_ir.rb",
+      "sha256": "2f5e5579adffe5872b307208b1d0e2bb3221b58288e158ff5529963d56326109",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/native_ir/module_global_bridge.json",
+      "sha256": "e3b76c128dd10ed6183c3fd2352414ec032a20ec83a09c24a68fd5296c51d4ed",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/host_entry_assembly_ir.rb",
+      "sha256": "9adee6feb005fd4ef58ec66fa074ba5ab7ec7a92b01879698ca6e8945625f7ff",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/assembly_pruner_ir.rb",
+      "sha256": "8fc2c79c4c7521adc710e045aa6629e2c6456ff77ce5e2d9a044707e9800df30",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/vm_module_assembly_ir.rb",
+      "sha256": "ea2dad450dd7b9d61199e4854eaa1127e540c2fe49debc5eb4efd7a7bc424451",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/sparse_data_ir.rb",
+      "sha256": "9ed7be58936926b0fa882700c04403bb057746d29949d44085c6a3d883fff588",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/sparse_data_segments.rb",
+      "sha256": "130f25319cc0cc941995e62365100ff03a310581909c47e44a79237c46e06beb",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/i32_constant_fold_ir.rb",
+      "sha256": "9b128e55bbde7cbf6adc5ee93e4abde3086149eeb3dbc2bfbd9c271008613473",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/function_analysis_ir.rb",
+      "sha256": "a4515a1c836b14d2cbd72a6f453ae369dc39b5b3d5b8734f89b127bef9a6ba1a",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/runtime_section_emission.rb",
+      "sha256": "7de43d115ad6b5b19dc023a1eefdd41f435e69c5c3f4b1171075058e6ff52ec5",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/runtime_main_plan.rb",
+      "sha256": "7abb969c036c24845d5e0a7a2d6b5ecc3e272b7418075ae98657ed70ad5d99f4",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/continuation_site_effects_ir.rb",
+      "sha256": "d3459a6dffd3ffe71406ddf59de80900d7f99bb38c8754240b08c4aa204b1a09",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/irep_continuation_placement_ir.rb",
+      "sha256": "16b622f768bedaec6581bf4d0030ec9f1d1ba7080d38042b04955e53b792fea4",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/runtime_field_section.rb",
+      "sha256": "d5b40aa1b5cbc6176ead16a1edf4757156a4529184673ae2d11e1f6166625ff1",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/assembly_render_session.rb",
+      "sha256": "2400c5c48d9770d92a83ccc2b0c0721f8aa648797ef8f8573192cf051ced83a9",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/full_direct_assembly_audit_ir.rb",
+      "sha256": "c245c3ae1b96d03f620e804afff9bdde24dedad236cdbce4f1481618b7c17dd6",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    },
+    {
+      "path": "lib/aot_body_compatibility_report.rb",
+      "sha256": "56cccb01c8dcf288efa1a9fc4e8d9c959b7820e59383211c86bebb9c85a67b20",
+      "role": "structural IR for reviewed dynamic VM opcode dispatch"
+    }
+  ],
+  "native_method_missing_lookup": {
+    "id": "method_missing_metadata_lookup",
+    "selector": "method_missing",
+    "owner": "$vm_object_missing_send",
+    "callee": "$vm_lookup",
+    "classification": "metadata_only_lookup",
+    "selector_role": "metadata_observation",
+    "retention_rule": "preserve_lookup_and_method_metadata",
+    "expected_row_count": 1
+  },
+  "source_callsite_inventory": [
+    {
+      "id": "generated_vm_send_missing_branch",
+      "source": "lib/object_vm_send_ir.rb",
+      "target": "$vm_object_missing_send",
+      "source_sites": 2,
+      "description": "ObjectVmSendIR constructs both generated vm_send missing-send branches as typed calls; the selector remains the current vm_send name.",
+      "global_call_targets": [
+        {
+          "target": "$vm_object_missing_send",
+          "expected": 5
+        }
+      ]
+    },
+    {
+      "id": "super_missing_branch",
+      "source": "lib/vm_object_parity.wat",
+      "owner": "$vm_object_super",
+      "target": "$vm_object_missing_send",
+      "source_sites": 1,
+      "description": "Failed ancestor lookup forwards active vm_method_name and original/current argument channels; alias and SUPER facts must preserve the active name."
+    },
+    {
+      "id": "saved_method_missing_proxy",
+      "source": "lib/vm_object_parity.wat",
+      "owner": "$vm_object_method_call",
+      "target": "$vm_object_missing_send",
+      "source_sites": 1,
+      "description": "A saved virtual Method descriptor with id -7 forwards its stored selector and caller argv to missing_send."
+    },
+    {
+      "id": "native_hash_send_guarded_caller",
+      "source": "lib/native_value_runtime.rb",
+      "target": "$vm_native_hash_send",
+      "source_sites": 1,
+      "global_call_targets": [
+        {
+          "target": "$vm_native_hash_send",
+          "expected": 1
+        }
+      ],
+      "required_fragments": [
+        "%w[each each_pair each_key each_value keys values to_proc [] []=].each do |name|",
+        "native+=\"(if (i32.and (i32.eq (local.get $kind) (i32.const 3)) (i32.eq (local.get $name) #{sid(name)})) (then (return (call $vm_native_hash_send (local.get $self) (local.get $name) (local.get $argv) (local.get $argc) (local.get $parent) (local.get $block)))))\""
+      ],
+      "description": "The sole generated vm_send caller is guarded by Hash kind and the finite literal selector catalog; it forwards the exact incoming name, argv, argc, parent, and block unchanged."
+    },
+    {
+      "id": "native_hash_send_missing_branch",
+      "source": "lib/native_value_runtime.wat",
+      "owner": "$vm_native_hash_send",
+      "target": "$vm_object_missing_send",
+      "source_sites": 1,
+      "description": "Unhandled incoming native Hash selector is forwarded unchanged with its native argument vector.",
+      "required_fragments": [
+        "(if (i32.eq (local.get $name) (i32.const {{set_index_symbol}}))",
+        "(if (i32.eq (local.get $name) (i32.const {{[]}}))",
+        "(if (i32.eq (local.get $name) (i32.const {{to_proc}}))",
+        "(if (i32.eq (local.get $name) (i32.const {{keys}}))",
+        "(if (i32.eq (local.get $name) (i32.const {{values}}))",
+        "(if (i32.eq (local.get $name) (i32.const {{each_pair}}))",
+        "(if (i32.eq (local.get $name) (i32.const {{each_key}}))",
+        "(if (i32.eq (local.get $name) (i32.const {{each_value}}))",
+        "(if (i32.eqz (i32.or (i32.or (i32.eq (local.get $name) (i32.const {{each}}))",
+        "(i32.eq (local.get $name) (i32.const {{each_pair}}))",
+        "(i32.eq (local.get $name) (i32.const {{each_key}}))",
+        "(i32.eq (local.get $name) (i32.const {{each_value}}))",
+        "(call $vm_object_missing_send (local.get $self) (local.get $name) (local.get $argv) (local.get $argc) (local.get $parent) (local.get $block)"
+      ]
+    },
+    {
+      "id": "missing_send_hook_lookup_and_execution",
+      "source": "lib/vm_object_parity.wat",
+      "owner": "$vm_object_missing_send",
+      "targets": [
+        "$vm_lookup",
+        "$vm_object_exec_method"
+      ],
+      "source_sites": 1,
+      "description": "For a failed selector other than method_missing, lookup the hook and, when found, allocate argv with Symbol(name) prepended before executing the selected IREP. A failed selector equal to method_missing takes the no-recursion exception path.",
+      "required_fragments": [
+        "(if (i32.ne (local.get $name) (i32.const {{object_method_missing_symbol}})) (then",
+        "(local.set $id (call $vm_lookup (call $vm_object_dispatch_class (local.get $self)) (i32.const {{object_method_missing_symbol}})))",
+        "(i64.store (local.get $args) (i64.or (i64.shl (i64.extend_i32_u (local.get $name)) (i64.const 3)) (i64.const 3)))",
+        "(memory.copy (i32.add (local.get $args) (i32.const 8)) (local.get $argv) (i32.mul (local.get $count) (i32.const 8)))",
+        "(return (call $vm_object_exec_method (local.get $id) (local.get $self) (local.get $args) (local.get $count) (local.get $block) (global.get $vm_found_owner) (global.get $vm_found_name) (global.get $vm_found_body)))"
+      ]
+    }
+  ],
+  "execution_callsite_inventory": [
+    {
+      "owner": "$vm_send",
+      "source": "lib/object_vm_send_ir.rb",
+      "count": 3,
+      "role": "Two typed ObjectVmSendIR call sites plus the typed generic initialization rewrite in ObjectBuiltinNativeIR; actual emitted vm_send execution edges remain bound by the native audit.",
+      "global_call_targets": [
+        {
+          "target": "$vm_object_exec_method",
+          "expected": 13,
+          "scope": "physical Ruby/WAT source census, including retained legacy oracle and typed producer representations; emitted edges are independently audited"
+        }
+      ],
+      "additional_sources": [
+        "lib/object_builtin_native_ir.rb"
+      ]
+    },
+    {
+      "owner": "$core_fixed_send",
+      "source": "lib/core_operations_runtime.rb",
+      "count": 1,
+      "role": "generated fixed native-method helper direct execution call; preserve as an independent possible explicit method_missing entry",
+      "required_fragments": [
+        "(func $core_fixed_send (param $id i32) (param $self i64) (param $args i32) (param $argc i32) (param $block i64) (result i32 i64 i64)",
+        "(call $vm_object_exec_method (local.get $id) (local.get $self) (local.get $args) (local.get $argc) (local.get $block)"
+      ]
+    },
+    {
+      "owner": "$vm_object_super",
+      "source": "lib/vm_object_parity.wat",
+      "count": 1,
+      "role": "SUPER body execution; selector is active method name"
+    },
+    {
+      "owner": "$vm_object_constant_get",
+      "source": "lib/vm_object_parity.wat",
+      "count": 1,
+      "role": "const_missing callback may itself reenter ordinary method dispatch"
+    },
+    {
+      "owner": "$vm_object_respond_dispatch",
+      "source": "lib/vm_object_parity.wat",
+      "count": 1,
+      "role": "respond_to_missing? callback; not an implicit failed method selector"
+    },
+    {
+      "owner": "$vm_object_method_call",
+      "source": "lib/vm_object_parity.wat",
+      "count": 1,
+      "role": "saved Method or UnboundMethod body; descriptor receiver/name and actual argv remain separate facts"
+    },
+    {
+      "owner": "$vm_object_copy",
+      "source": "lib/vm_object_parity.wat",
+      "count": 1,
+      "role": "copy hook callback may reenter method dispatch"
+    },
+    {
+      "owner": "$vm_object_hook",
+      "source": "lib/vm_object_parity.wat",
+      "count": 1,
+      "role": "lifecycle/hook callback may reenter method dispatch"
+    },
+    {
+      "owner": "$vm_object_missing_send",
+      "source": "lib/vm_object_parity.wat",
+      "count": 1,
+      "role": "implicit miss hook execution after prepending failed selector Symbol"
+    }
+  ],
+  "producer_inventory": [
+    {
+      "id": "rite_direct_send",
+      "path": "RITE SEND/SENDB/SSEND/SSENDB and SEND0/1/2 forms enter generated vm_send; static selector may miss",
+      "coverage": "candidate source and emitted selector census only; receiver, override, and producer closure not established",
+      "closure_family": null,
+      "closure_family_status": "base dispatch route; no separate method_missing producer-family narrowing"
+    },
+    {
+      "id": "rite_dynamic_send",
+      "path": "RITE dynamic selectors, send, __send__, public_send, expanded keyword send, and forwarding helpers enter vm_send or expanded send",
+      "coverage": "finite operands may be tracked by existing NameFlow; splat, unknown selector, mutated selector, and caller forwarding remain TOP",
+      "closure_family": null,
+      "closure_family_status": "base dispatch route; no separate method_missing producer-family narrowing"
+    },
+    {
+      "id": "native_send_api",
+      "path": "native send/__send__/public_send and $vm_native_send forwarding",
+      "coverage": "source routes pinned; caller selector-to-argv relation and method ownership are not closed",
+      "closure_family": "object_send_api_dispatch",
+      "closure_family_status": "existing selector-producer family"
+    },
+    {
+      "id": "symbol_proc",
+      "path": "Symbol#to_proc NativeProc path calls vm_send with vm_name(symbol) and remaining arguments",
+      "coverage": "source route pinned; symbol producer and receiver are potentially arbitrary",
+      "closure_family": "symbol_to_proc_callback",
+      "closure_family_status": "existing selector-producer family"
+    },
+    {
+      "id": "enumerator_saved_name",
+      "path": "Enumerator and continuation dispatch call vm_send with vm_native_enum_name(saved descriptor)",
+      "coverage": "source route pinned; saved method name, receiver, and argv producer can be arbitrary",
+      "closure_family": "enumerator_method_dispatch",
+      "closure_family_status": "existing selector-producer family"
+    },
+    {
+      "id": "super_and_alias",
+      "path": "$vm_object_super uses active vm_method_name and searches ancestry after defining owner; aliases retain original-name metadata",
+      "coverage": "native path source-bound; finite active selector can propagate without lookup-winner proof, but alias mutation and original-name closure are not globally closed",
+      "closure_family": "active_method_super_dispatch",
+      "closure_family_status": "existing selector-producer family"
+    },
+    {
+      "id": "saved_method_proxy",
+      "path": "$vm_object_method_call id -7 forwards descriptor selector and actual caller argv to vm_object_missing_send",
+      "coverage": "native helper source-bound; descriptor producer, virtual method origin, and invocation coverage remain open",
+      "closure_family": "method_descriptor_call_dispatch",
+      "closure_family_status": "existing selector-producer family"
+    },
+    {
+      "id": "saved_method_or_unbound_method",
+      "path": "Method/UnboundMethod call and bind_call use saved descriptor receiver/name/body before or through vm_send",
+      "coverage": "unknown descriptor target or receiver keeps all hook candidates and TOP argv",
+      "closure_family": "method_descriptor_call_dispatch",
+      "closure_family_status": "existing selector-producer family"
+    },
+    {
+      "id": "reflection_and_respond_to_missing",
+      "path": "method, public_method, instance_method, singleton_method, respond_to?, and respond_to_missing? reflection paths",
+      "coverage": "callback behavior and virtual Method producers are only partially represented",
+      "closure_family": "method_descriptor_call_dispatch",
+      "closure_family_status": "existing selector-producer family"
+    },
+    {
+      "id": "visibility_and_public_send",
+      "path": "visibility checks, public_send, private/protected selectors, and method_missing reason handling",
+      "coverage": "lookup and visibility may change after mutations; distinguish actual miss routing from direct visibility errors",
+      "closure_family": "object_send_api_dispatch",
+      "closure_family_status": "existing selector-producer family"
+    },
+    {
+      "id": "explicit_method_missing_call",
+      "path": "ordinary successful vm_send or saved Method invocation of selector method_missing",
+      "coverage": "argv[0] is caller-supplied; never infer it from selector name",
+      "closure_family": null,
+      "closure_family_status": "base dispatch route; no separate method_missing producer-family narrowing"
+    },
+    {
+      "id": "native_hash_send",
+      "path": "$vm_send has the sole guarded call to $vm_native_hash_send; same-name forwarding is pinned and the Hash helper is modeled conservatively for the finite nine-name selector domain.",
+      "coverage": "sole direct caller, same-name/argv forwarding, and nine-name guard bound; all nine names contribute Symbol(selector) implicit-miss obligations without requiring lookup-winner identity",
+      "closure_family": null,
+      "closure_family_status": "joined to vm_send finite-selector census through the complete guarded caller relation; no separate producer family and no TOP contribution for this bounded route"
+    },
+    {
+      "id": "native_callback_selector",
+      "path": "GenericReachability::NATIVE_CALLBACKS emits ordinary callback-selector dispatches that can independently miss",
+      "coverage": "callback selector catalog source-pinned; closure must activate method_missing with Symbol(callback_selector) at argv[0], and unknown callback selector/argv facts widen to TOP",
+      "closure_family": null,
+      "closure_family_status": "callback selector producer is not one of the five native descriptor families; consume through callback source-callsite/root obligations"
+    },
+    {
+      "id": "raw_or_extension_dispatch",
+      "path": "raw app invocation, native extension, future WAT helper, or unsupported indirect/native caller",
+      "coverage": "not bounded by the HostCodec full-direct boundary; retain generic hook root and all candidates",
+      "closure_family": null,
+      "closure_family_status": "base dispatch route; no separate method_missing producer-family narrowing"
+    }
+  ],
+  "unresolved_producer_obligations": [
+    {
+      "id": "direct_missing_send_origin_selector_flow",
+      "requirement": "The complete direct helper callsite census is source-bound (5 static call sites); join each vm_send miss, SUPER miss, saved virtual Method miss, and native Hash bounded route to the closure contexts, preserving the actual failed selector and receiver facts."
+    },
+    {
+      "id": "dynamic_selector_family_join",
+      "requirement": "Join send, __send__, public_send, native send, Symbol#to_proc, Enumerator, and RITE dynamic selector operands to their producer calls and actual failed selector, widening unknown/splat/mutated operands to TOP."
+    },
+    {
+      "id": "explicit_hook_entries",
+      "requirement": "Keep ordinary explicit method_missing calls separate: first argument is the caller actual argv[0]. Finite selector value method_missing is not proof of an implicit miss."
+    },
+    {
+      "id": "saved_descriptor_entries",
+      "requirement": "Join saved Method/UnboundMethod, virtual missing Method, aliases, bind_call, and reflection descriptor producers to receiver, target, and actual argv; unknown target or args widen to TOP."
+    },
+    {
+      "id": "super_alias_and_visibility",
+      "requirement": "Propagate the active failed selector through SUPER/alias and visibility-sensitive dispatch without requiring a lookup winner; preserve alias metadata and actual visibility/miss behavior after mutations."
+    },
+    {
+      "id": "hook_callback_and_world_changes",
+      "requirement": "Account for callback selectors as implicit miss producers too: each callback selector may activate method_missing with Symbol(callback_selector) at argv[0]; widen unknown callback selector names or argv to TOP, and replay after method-world mutation."
+    },
+    {
+      "id": "native_callback_implicit_miss_activation",
+      "requirement": "For each selector in GenericReachability::NATIVE_CALLBACKS[selector], model that callback as an ordinary dispatch which may miss; activate method_missing with Symbol(callback_selector) at argv[0], preserve explicit method_missing actual argv[0], and use TOP when callback selector or argument flow is unbounded."
+    },
+    {
+      "id": "raw_and_native_extension_entries",
+      "requirement": "Raw entrypoints and native extensions outside this strict HostCodec profile remain unsupported and must retain all method_missing candidates."
+    }
+  ],
+  "failed_selector_argument_rule": {
+    "implicit_miss": "prepend the actual failed selector as a Symbol to method_missing argv[0]",
+    "explicit_method_missing": "ordinary explicit dispatch; argv[0] is the caller supplied first argument",
+    "unknown_or_unbounded": "TOP; keep the generic hook root and all candidate mappings",
+    "symbol_construction": "vm_object_missing_send encodes the incoming selector ID with the Symbol immediate tag before prepending it",
+    "selector_is_method_missing": "vm_object_missing_send skips recursive hook lookup and raises the missing exception for this selector"
+  },
+  "boundary": {
+    "coverage_claim": "the exact HostCodec Result, pinned source tree, reviewed native lookup row, and strict emitter boundary authenticate the lookup mechanism only; they do not close every producer or method_missing first-argument flow",
+    "unknown_rule": "missing, extra, stale, unrecognized, raw, extension, or malformed producer paths keep the generic method_missing root and all candidate mappings",
+    "lookup_rule": "no lookup winner is required for conservative may-call superset retention; all lookup-visible hook owners remain candidates",
+    "explicit_call_rule": "a normal explicit call whose selector is method_missing preserves the caller actual argv[0] and is not modeled as an implicit miss",
+    "activation_coverage_complete": false,
+    "producer_coverage_complete": false,
+    "argument_flow_coverage_complete": false,
+    "method_missing_root_skip_authorized": false,
+    "selection_authorized": false,
+    "retention_authorized": false,
+    "safe_gate_recommendation": "Keep the unconditional hook root until an exact HostCodec source-bound candidate proves the complete direct and forwarded producer census, joins every native origin to an existing selector-producer family or a separately closed family, propagates each actual failed selector Symbol as argv[0] on implicit misses, keeps explicit method_missing calls on their actual argv[0] (TOP when unknown), and replays after alias/visibility/method-world mutation. Lookup winners are unnecessary for conservative may-call superset retention."
+  },
+  "native_method_missing_execution": {
+    "id": "method_missing_hook_execution",
+    "owner": "$vm_object_missing_send",
+    "callee": "$vm_object_exec_method",
+    "classification": "direct_irep_reentry",
+    "subtype": "method_irep_execution",
+    "selector_role": "irep_execution",
+    "retention_rule": "retain the target execution root, its saved Closure/Method/fixed-helper/child/autoload provenance, and all unresolved IREP targets",
+    "expected_row_count": 1
+  },
+  "native_hash_send_selector_domain": {
+    "id": "native_hash_send_finite_selector_domain",
+    "caller": "$vm_send",
+    "callee": "$vm_native_hash_send",
+    "selector_guard": "Hash-kind literal selector guard in generated vm_send",
+    "selector_names": [
+      "each",
+      "each_pair",
+      "each_key",
+      "each_value",
+      "keys",
+      "values",
+      "to_proc",
+      "[]",
+      "[]="
+    ],
+    "forwarded_name": "same incoming $name",
+    "forwarded_argv": "same incoming $argv and $argc",
+    "forwarded_parent_and_block": "same incoming $parent and $block",
+    "implicit_miss_rule": "for conservative may-call retention, each guarded selector contributes Symbol(selector) at method_missing argv[0]",
+    "reachability_pruning_applied": false,
+    "joined_domain": "vm_send finite-selector census; no separate native producer family"
+  },
+  "native_hash_send_implicit_miss_obligations": [
+    {
+      "producer": "native_hash_send",
+      "selector": "each",
+      "failed_selector": "each",
+      "status": "conservative_may_call_obligation",
+      "method_missing_argv0_symbol_name": "each"
+    },
+    {
+      "producer": "native_hash_send",
+      "selector": "each_pair",
+      "failed_selector": "each_pair",
+      "status": "conservative_may_call_obligation",
+      "method_missing_argv0_symbol_name": "each_pair"
+    },
+    {
+      "producer": "native_hash_send",
+      "selector": "each_key",
+      "failed_selector": "each_key",
+      "status": "conservative_may_call_obligation",
+      "method_missing_argv0_symbol_name": "each_key"
+    },
+    {
+      "producer": "native_hash_send",
+      "selector": "each_value",
+      "failed_selector": "each_value",
+      "status": "conservative_may_call_obligation",
+      "method_missing_argv0_symbol_name": "each_value"
+    },
+    {
+      "producer": "native_hash_send",
+      "selector": "keys",
+      "failed_selector": "keys",
+      "status": "conservative_may_call_obligation",
+      "method_missing_argv0_symbol_name": "keys"
+    },
+    {
+      "producer": "native_hash_send",
+      "selector": "values",
+      "failed_selector": "values",
+      "status": "conservative_may_call_obligation",
+      "method_missing_argv0_symbol_name": "values"
+    },
+    {
+      "producer": "native_hash_send",
+      "selector": "to_proc",
+      "failed_selector": "to_proc",
+      "status": "conservative_may_call_obligation",
+      "method_missing_argv0_symbol_name": "to_proc"
+    },
+    {
+      "producer": "native_hash_send",
+      "selector": "[]",
+      "failed_selector": "[]",
+      "status": "conservative_may_call_obligation",
+      "method_missing_argv0_symbol_name": "[]"
+    },
+    {
+      "producer": "native_hash_send",
+      "selector": "[]=",
+      "failed_selector": "[]=",
+      "status": "conservative_may_call_obligation",
+      "method_missing_argv0_symbol_name": "[]="
+    }
+  ]
+}

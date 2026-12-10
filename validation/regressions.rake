@@ -1,0 +1,165 @@
+# frozen_string_literal: true
+
+require_relative 'static_core_checks'
+require_relative 'static_core_profile_checks'
+require_relative 'static_hash_checks'
+require_relative 'static_string_checks'
+require_relative 'value_joins'
+
+namespace :check do
+  task :compiler do
+    next if ENV['CHIBURU_ANALYSIS']
+
+    sh ENV.fetch('CARGO', 'cargo'), 'build', '--release', '--locked', '--bin', 'chiburu-analysis'
+    target = File.expand_path(ENV.fetch('CARGO_TARGET_DIR', 'target'), RackRelease::ROOT)
+    ENV['CHIBURU_ANALYSIS'] = File.join(target, 'release', 'chiburu-analysis')
+  end
+
+  desc 'Check reachable constant reads and selected autoloads against the Wasm release'
+  task autoload: :compiler do
+    sh RbConfig.ruby, File.join(RackRelease::ROOT, 'tests', 'autoload_reachability_test.rb')
+  end
+
+  desc 'Run the Rust compiler regression tests'
+  task :rust do
+    sh ENV.fetch('CARGO', 'cargo'), 'test', '--locked', '--all-targets'
+  end
+
+  desc 'Compare core classes, Range and collections against Ruby'
+  task core: :compiler do
+    StaticCoreChecks.run
+    StaticCoreProfileChecks.run
+  end
+
+  desc 'Compare runtime Hash operations against mruby'
+  task hash: :compiler do
+    StaticHashChecks.run
+  end
+
+  desc 'Check both key types of the WIT JSON decoder on static Wasm'
+  task json_symbol_keys: :compiler do
+    source = File.join(__dir__, 'json-symbol-keys')
+    Dir.mktmpdir('chiburu-json-symbol-keys') do |directory|
+      release = RackRelease.build(File.join(source, 'app.rb'), directory)
+      sh ENV.fetch('NODE', 'node'), File.join(source, 'check.mjs'), release
+    end
+  end
+
+  desc 'Compare String operations and encodings against mruby'
+  task string: :compiler do
+    StaticStringChecks.run
+  end
+
+  desc 'Check repeated analysis reports and guarded argument reuse'
+  task method_reanalysis: :compiler do
+    sh RbConfig.ruby, File.join(__dir__, 'method_reanalysis_checks.rb')
+    sh RbConfig.ruby, File.join(__dir__, 'branch_reanalysis_checks.rb')
+    sh RbConfig.ruby, File.join(__dir__, 'guarded_argument_checks.rb')
+    sh RbConfig.ruby, File.join(__dir__, 'hash_callback_guard_checks.rb')
+  end
+
+  desc 'Specialize a shared native body while preserving caller Hash aliases'
+  task native_call_specialization: :compiler do
+    fixture = File.join(__dir__, 'native-call-specialization')
+    Dir.mktmpdir('chiburu-native-call-specialization') do |directory|
+      release = RackRelease.build(File.join(fixture, 'app.rb'), directory, environment: {
+        'CHIBURU_PROJECTED_ARRAY_RESULTS' => 'late',
+        'CHIBURU_NATIVE_CALL_SPECIALIZATION' => '1',
+        'CHIBURU_STATIC_HASH_DIRECT_PAIRS' => '1',
+        'WASM_OPT' => '0'
+      })
+      proof = JSON.parse(File.read(File.join(directory, 'static', 'compiled', 'manifest.json')))
+      report = proof.fetch('emission_optimization').fetch('native_cfg')
+      raise 'Expected both call sites to specialize' unless report.fetch('specialized_call_sites') == 2
+
+      sh ENV.fetch('NODE', 'node'), File.join(fixture, 'check.mjs'), release
+    end
+  end
+
+  desc 'Compare capture spans between finite Regexp affixes with CRuby'
+  task regexp_affix_capture: :compiler do
+    fixture = File.join(__dir__, 'regexp-affix-capture')
+    Dir.mktmpdir('chiburu-regexp-affix') do |directory|
+      expected, errors, status = Open3.capture3(RbConfig.ruby, File.join(fixture, 'expected.rb'))
+      raise "#{expected}#{errors}" unless status.success?
+
+      oracle = File.join(directory, 'expected.json')
+      File.write(oracle, expected)
+      release = RackRelease.build(File.join(fixture, 'app.rb'), File.join(directory, 'build'))
+      sh ENV.fetch('NODE', 'node'), File.join(fixture, 'check.mjs'), release, oracle
+    end
+  end
+
+  task :contract_adapter do
+    sh ENV.fetch('CARGO', 'cargo'), 'build', '--locked', '--bin', 'contract-adapter'
+  end
+
+  desc 'Verify compiler contracts against native regressions and Ruby block behavior'
+  task contracts: :contract_adapter do
+    target = File.expand_path(ENV.fetch('CARGO_TARGET_DIR', 'target'), RackRelease::ROOT)
+    sh ENV.fetch('NODE', 'node'), File.join(RackRelease::ROOT, 'validation', 'check_contracts.mjs'),
+       File.join(target, 'debug', 'contract-adapter')
+  end
+
+  task ruby_contracts: :contracts
+
+  desc 'Check the current review-plan codec'
+  task review_plan: :compiler do
+    sh ENV.fetch('NODE', 'node'), File.join(RackRelease::ROOT, 'validation', 'check_review_plan.mjs'),
+       ENV.fetch('CHIBURU_ANALYSIS')
+  end
+
+  desc 'Verify release optimization, string storage and effectful value joins'
+  task optimizer: :compiler do
+    sh RbConfig.ruby, File.join(RackRelease::ROOT, 'tests', 'native_static_optimizer_test.rb')
+    sh ENV.fetch('CARGO', 'cargo'), 'build', '--locked', '--bin', 'test-wat-assemble'
+    target = File.expand_path(ENV.fetch('CARGO_TARGET_DIR', 'target'), RackRelease::ROOT)
+    sh ENV.fetch('NODE', 'node'), File.join(RackRelease::ROOT, 'validation', 'check_string_storage.mjs'),
+       File.join(target, 'debug', 'test-wat-assemble')
+    sh ENV.fetch('NODE', 'node'), File.join(RackRelease::ROOT, 'validation', 'check_wasm_joins.mjs'),
+       File.join(target, 'debug', 'test-wat-assemble'), ENV.fetch('CHIBURU_ANALYSIS')
+    ValueJoinChecks.run
+    ValueJoinChecks.run(ordered: false)
+  end
+
+  desc 'Check host string storage, ASCII substitution and joined string returns'
+  task host_strings: :compiler do
+    node = ENV.fetch('NODE', 'node')
+    ruby = {'RUBY' => RbConfig.ruby}
+    strings = File.join(__dir__, 'js-strings')
+    joins = File.join(__dir__, 'string-return-join')
+    Dir.mktmpdir('chiburu-host-strings-') do |directory|
+      {'1' => [], '0' => ['--byte-strings']}.each do |setting, flags|
+        release = RackRelease.build(File.join(strings, 'app.rb'), File.join(directory, "strings-#{setting}"),
+                                    environment: {'CHIBURU_JS_STRINGS' => setting, 'WASM_OPT' => '0'})
+        sh ruby, node, File.join(strings, 'check.mjs'), release, *flags
+      end
+      release = RackRelease.build(File.join(joins, 'app.rb'), File.join(directory, 'joins'), environment: {
+        'CHIBURU_JS_STRINGS' => '1', 'WASM_OPT' => '0',
+        'CHIBURU_BLOCK_VERSION_LIMIT' => '1', 'CHIBURU_BLOCK_VERSION_POLICY' => 'selective'
+      })
+      sh ruby, node, File.join(joins, 'check.mjs'), release
+    end
+  end
+
+  desc 'Run the diagnostic applications against CRuby and the WIT boundary'
+  task diagnostics: :compiler do
+    sh ENV.fetch('NODE', 'node'), File.join(RackRelease::ROOT, 'validation', 'check_diagnostics.mjs'),
+       ENV.fetch('CHIBURU_ANALYSIS')
+  end
+
+  desc 'Check application preparation stage selection, chaining and invalidation'
+  task :app_prepare do
+    sh RbConfig.ruby, File.join(RackRelease::ROOT, 'tests', 'app_preparation_test.rb')
+  end
+
+  desc 'Compare compiled ERB views with CRuby'
+  task erb_views: %i[app_prepare compiler] do
+    require_relative 'check_erb_views'
+    sh RbConfig.ruby, File.join(RackRelease::ROOT, 'tests', 'erb_views_test.rb')
+    ErbViewsChecks.run
+  end
+
+  desc 'Run the Rust, Rack, Cloudflare and optimizer regressions'
+  task regressions: %i[rust autoload core hash string json_symbol_keys cloudflare rack_http request_delegates erb_views optimizer host_strings method_reanalysis native_call_specialization regexp_affix_capture review_plan contracts diagnostics]
+end

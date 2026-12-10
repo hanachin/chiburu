@@ -1,0 +1,7 @@
+(func $wit_output_add_length (param $size i32) (param $len i32) (result i32)
+ (if (i32.gt_u (local.get $len) (i32.sub (i32.const 1048576) (local.get $size)))
+   (then (return (i32.const -1))))
+ (i32.add (local.get $size) (local.get $len)))
+(func $wit_output_copy_string (param $dest i32) (param $s i32) (param $len i32) (result i32)
+ (memory.copy (local.get $dest) (call $string_data (local.get $s)) (local.get $len))
+ (i32.add (local.get $dest) (local.get $len)))

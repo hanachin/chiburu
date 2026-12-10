@@ -1,0 +1,88 @@
+import assert from "node:assert/strict";
+import {mkdtemp, rm} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import {startArticlesAPI} from "./local.mjs";
+
+const collection = "/api/articles";
+const persistencePath = await mkdtemp(join(tmpdir(), "chiburu-articles-"));
+const serverOptions = {persistencePath, releaseDirectory: process.argv[2]};
+let server;
+let passed = 0;
+const post = (value) => ({method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(value)});
+
+async function check(path, status, expected, options = {}, headers = {}) {
+  const reply = await fetch(new URL(path, server.url), options);
+  const label = `${options.method ?? "GET"} ${path}`;
+  assert.equal(reply.status, status, label);
+  assert.match(reply.headers.get("content-type"), /^application\/json(?:;|$)/i, label);
+  for (const [name, value] of Object.entries(headers)) assert.equal(reply.headers.get(name), value, label);
+  if (options.method === "HEAD") assert.equal(await reply.text(), "", label);
+  else assert.deepEqual(await reply.json(), expected, label);
+  passed++;
+}
+
+const older = {slug: "hello-chiburu", title: "Hello, Chiburu!"};
+const newer = {slug: "island-notes", title: "Island notes"};
+const article = {slug: "spring-notes", title: '沖縄の"春"', body: "桜が咲きました。\n🍓"};
+const summary = {slug: article.slug, title: article.title};
+const detail = `${collection}/${article.slug}`;
+
+try {
+  server = await startArticlesAPI(serverOptions);
+  await check(collection, 200, [newer, older]);
+  await check(`${collection}/island-notes`, 200, {...newer, body: "A short note from Okinawa."});
+  await check(`${collection}/unknown`, 404, {error: "not_found"});
+  await check(`${collection}/bad%2Fslug`, 404, {error: "not_found"});
+  await check(`${collection}/%FF`, 404, {error: "not_found"});
+  await check("/unknown", 404, {error: "not_found"});
+
+  await check(collection, 201, article, post({...article}), {location: detail});
+  await check(detail, 200, article);
+  await check(`${collection}/%73pring-notes`, 200, article);
+  await check(collection, 200, [summary, newer, older]);
+  await check(collection, 409, {error: "slug_already_exists"}, post({...article, body: "changed"}));
+  await check(detail, 200, article);
+  await check(collection, 200, null, {method: "HEAD"});
+  await check(detail, 200, null, {method: "HEAD"});
+  await check(`${collection}/unknown`, 404, null, {method: "HEAD"});
+
+  await check(collection, 405, {error: "method_not_allowed"}, {method: "DELETE"}, {allow: "GET, HEAD, POST"});
+  await check(detail, 405, {error: "method_not_allowed"}, post(article), {allow: "GET, HEAD"});
+  await check(collection, 415, {error: "expected_application_json"}, {method: "POST", body: "{}"});
+  await check(collection, 413, {error: "payload_too_large"}, {...post(article), body: " ".repeat(32769)});
+  await check(collection, 400, {error: "invalid_json"}, {...post(article), body: "{"});
+  await check(collection, 400, {error: "invalid_json"}, {...post(article), body: new Uint8Array([123, 255])});
+  const unicode = {slug: "unicode", title: "\uFEFF題", body: "\uFEFF本文\u0000"};
+  await check(collection, 201, unicode, {...post(unicode), body: "\uFEFF" + JSON.stringify(unicode)});
+  await check(`${collection}/unicode`, 200, unicode);
+  const reordered = {...article, slug: "reverse-order"};
+  await check(collection, 201, reordered, post({body: reordered.body, title: reordered.title, slug: reordered.slug}),
+    {location: `${collection}/${reordered.slug}`});
+
+  for (const bad of [null, [], "article", {...article, extra: "x"}, {...article, slug: "Upper"},
+    {...article, title: 12}, {...article, body: {text: article.body}},
+    {...article, body: " \t\n"}, {...article, title: "題".repeat(67)}, {...article, body: "x".repeat(8001)},
+    {title: article.title, body: article.body}]) {
+    await check(collection, 422, {error: "expected_article_fields"}, post(bad));
+  }
+
+  const concurrent = {slug: "same-slug", title: "同時投稿", body: "本文"};
+  const replies = await Promise.all(Array.from({length: 2}, () => fetch(new URL(collection, server.url), post(concurrent))));
+  assert.deepEqual(replies.map(reply => reply.status).sort(), [201, 409]);
+  await Promise.all(replies.map(reply => reply.json()));
+  passed++;
+  await check(`${collection}/${concurrent.slug}`, 200, concurrent);
+
+  await server.close();
+  server = await startArticlesAPI(serverOptions);
+  await check(detail, 200, article);
+  await check(collection, 200, [
+    {slug: concurrent.slug, title: concurrent.title}, {slug: reordered.slug, title: reordered.title},
+    {slug: unicode.slug, title: unicode.title}, summary, newer, older,
+  ]);
+  console.log(`${passed} HTTP checks passed (workerd + D1, including restart)`);
+} finally {
+  await server?.close();
+  await rm(persistencePath, {recursive: true, force: true});
+}

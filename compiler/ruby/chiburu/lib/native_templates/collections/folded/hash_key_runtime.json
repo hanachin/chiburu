@@ -1,0 +1,7469 @@
+{
+  "schema": "chiburu.native-folded-ir",
+  "version": 1,
+  "fields": [
+    {
+      "kind": "function",
+      "id": "vm_hash_identity_index",
+      "params": [
+        [
+          "self",
+          "i64"
+        ],
+        [
+          "key",
+          "i64"
+        ]
+      ],
+      "locals": [
+        [
+          "i",
+          "i32"
+        ]
+      ],
+      "results": [
+        "i32"
+      ],
+      "exports": [
+
+      ],
+      "body": [
+        {
+          "op": "loop",
+          "arguments": [
+            "items"
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+            [
+              {
+                "op": "if",
+                "arguments": [
+
+                ],
+                "children": [
+                  {
+                    "op": "i32_lt_u",
+                    "arguments": [
+
+                    ],
+                    "children": [
+                      {
+                        "op": "local_get",
+                        "arguments": [
+                          "i"
+                        ],
+                        "children": [
+
+                        ],
+                        "bodies": [
+
+                        ],
+                        "results": [
+
+                        ]
+                      },
+                      {
+                        "op": "i32_load",
+                        "arguments": [
+                          32,
+                          4
+                        ],
+                        "children": [
+                          {
+                            "op": "i32_wrap_i64",
+                            "arguments": [
+
+                            ],
+                            "children": [
+                              {
+                                "op": "local_get",
+                                "arguments": [
+                                  "self"
+                                ],
+                                "children": [
+
+                                ],
+                                "bodies": [
+
+                                ],
+                                "results": [
+
+                                ]
+                              }
+                            ],
+                            "bodies": [
+
+                            ],
+                            "results": [
+
+                            ]
+                          }
+                        ],
+                        "bodies": [
+
+                        ],
+                        "results": [
+
+                        ]
+                      }
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  }
+                ],
+                "bodies": [
+                  [
+                    {
+                      "op": "if",
+                      "arguments": [
+
+                      ],
+                      "children": [
+                        {
+                          "op": "i64_eq",
+                          "arguments": [
+
+                          ],
+                          "children": [
+                            {
+                              "op": "local_get",
+                              "arguments": [
+                                "key"
+                              ],
+                              "children": [
+
+                              ],
+                              "bodies": [
+
+                              ],
+                              "results": [
+
+                              ]
+                            },
+                            {
+                              "op": "i64_load",
+                              "arguments": [
+                                0,
+                                8
+                              ],
+                              "children": [
+                                {
+                                  "op": "i32_add",
+                                  "arguments": [
+
+                                  ],
+                                  "children": [
+                                    {
+                                      "op": "call",
+                                      "arguments": [
+                                        "vm_hash_data"
+                                      ],
+                                      "children": [
+                                        {
+                                          "op": "local_get",
+                                          "arguments": [
+                                            "self"
+                                          ],
+                                          "children": [
+
+                                          ],
+                                          "bodies": [
+
+                                          ],
+                                          "results": [
+
+                                          ]
+                                        }
+                                      ],
+                                      "bodies": [
+
+                                      ],
+                                      "results": [
+
+                                      ]
+                                    },
+                                    {
+                                      "op": "i32_mul",
+                                      "arguments": [
+
+                                      ],
+                                      "children": [
+                                        {
+                                          "op": "local_get",
+                                          "arguments": [
+                                            "i"
+                                          ],
+                                          "children": [
+
+                                          ],
+                                          "bodies": [
+
+                                          ],
+                                          "results": [
+
+                                          ]
+                                        },
+                                        {
+                                          "op": "i32_const",
+                                          "arguments": [
+                                            16
+                                          ],
+                                          "children": [
+
+                                          ],
+                                          "bodies": [
+
+                                          ],
+                                          "results": [
+
+                                          ]
+                                        }
+                                      ],
+                                      "bodies": [
+
+                                      ],
+                                      "results": [
+
+                                      ]
+                                    }
+                                  ],
+                                  "bodies": [
+
+                                  ],
+                                  "results": [
+
+                                  ]
+                                }
+                              ],
+                              "bodies": [
+
+                              ],
+                              "results": [
+
+                              ]
+                            }
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        }
+                      ],
+                      "bodies": [
+                        [
+                          {
+                            "op": "return",
+                            "arguments": [
+
+                            ],
+                            "children": [
+                              {
+                                "op": "local_get",
+                                "arguments": [
+                                  "i"
+                                ],
+                                "children": [
+
+                                ],
+                                "bodies": [
+
+                                ],
+                                "results": [
+
+                                ]
+                              }
+                            ],
+                            "bodies": [
+
+                            ],
+                            "results": [
+
+                            ]
+                          }
+                        ]
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        "i"
+                      ],
+                      "children": [
+                        {
+                          "op": "i32_add",
+                          "arguments": [
+
+                          ],
+                          "children": [
+                            {
+                              "op": "local_get",
+                              "arguments": [
+                                "i"
+                              ],
+                              "children": [
+
+                              ],
+                              "bodies": [
+
+                              ],
+                              "results": [
+
+                              ]
+                            },
+                            {
+                              "op": "i32_const",
+                              "arguments": [
+                                1
+                              ],
+                              "children": [
+
+                              ],
+                              "bodies": [
+
+                              ],
+                              "results": [
+
+                              ]
+                            }
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        }
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "br",
+                      "arguments": [
+                        "items"
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ]
+                ],
+                "results": [
+
+                ]
+              }
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            -1
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "function",
+      "id": "vm_key_seed",
+      "params": [
+        [
+          "self",
+          "i64"
+        ],
+        [
+          "parent",
+          "i32"
+        ]
+      ],
+      "locals": [
+        [
+          "n",
+          "i32"
+        ],
+        [
+          "i",
+          "i32"
+        ],
+        [
+          "codes",
+          "i32"
+        ],
+        [
+          "v",
+          "i64"
+        ],
+        [
+          "s",
+          "i32"
+        ],
+        [
+          "t",
+          "i64"
+        ]
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ],
+      "exports": [
+
+      ],
+      "body": [
+        {
+          "op": "if",
+          "arguments": [
+
+          ],
+          "children": [
+            {
+              "op": "i32_load",
+              "arguments": [
+                44,
+                4
+              ],
+              "children": [
+                {
+                  "op": "i32_wrap_i64",
+                  "arguments": [
+
+                  ],
+                  "children": [
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        "self"
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+            [
+              {
+                "op": "return",
+                "arguments": [
+
+                ],
+                "children": [
+                  {
+                    "op": "i32_const",
+                    "arguments": [
+                      0
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "i64_const",
+                    "arguments": [
+                      0
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "i64_const",
+                    "arguments": [
+                      0
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  }
+                ],
+                "bodies": [
+
+                ],
+                "results": [
+
+                ]
+              }
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            "n"
+          ],
+          "children": [
+            {
+              "op": "i32_load",
+              "arguments": [
+                32,
+                4
+              ],
+              "children": [
+                {
+                  "op": "i32_wrap_i64",
+                  "arguments": [
+
+                  ],
+                  "children": [
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        "self"
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            "codes"
+          ],
+          "children": [
+            {
+              "op": "call",
+              "arguments": [
+                "alloc"
+              ],
+              "children": [
+                {
+                  "op": "i32_mul",
+                  "arguments": [
+
+                  ],
+                  "children": [
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        "n"
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        8
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "loop",
+          "arguments": [
+            "items"
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+            [
+              {
+                "op": "if",
+                "arguments": [
+
+                ],
+                "children": [
+                  {
+                    "op": "i32_lt_u",
+                    "arguments": [
+
+                    ],
+                    "children": [
+                      {
+                        "op": "local_get",
+                        "arguments": [
+                          "i"
+                        ],
+                        "children": [
+
+                        ],
+                        "bodies": [
+
+                        ],
+                        "results": [
+
+                        ]
+                      },
+                      {
+                        "op": "local_get",
+                        "arguments": [
+                          "n"
+                        ],
+                        "children": [
+
+                        ],
+                        "bodies": [
+
+                        ],
+                        "results": [
+
+                        ]
+                      }
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  }
+                ],
+                "bodies": [
+                  [
+                    {
+                      "op": "call",
+                      "arguments": [
+                        "vm_key_code"
+                      ],
+                      "children": [
+                        {
+                          "op": "i64_load",
+                          "arguments": [
+                            0,
+                            8
+                          ],
+                          "children": [
+                            {
+                              "op": "i32_add",
+                              "arguments": [
+
+                              ],
+                              "children": [
+                                {
+                                  "op": "call",
+                                  "arguments": [
+                                    "vm_hash_data"
+                                  ],
+                                  "children": [
+                                    {
+                                      "op": "local_get",
+                                      "arguments": [
+                                        "self"
+                                      ],
+                                      "children": [
+
+                                      ],
+                                      "bodies": [
+
+                                      ],
+                                      "results": [
+
+                                      ]
+                                    }
+                                  ],
+                                  "bodies": [
+
+                                  ],
+                                  "results": [
+
+                                  ]
+                                },
+                                {
+                                  "op": "i32_mul",
+                                  "arguments": [
+
+                                  ],
+                                  "children": [
+                                    {
+                                      "op": "local_get",
+                                      "arguments": [
+                                        "i"
+                                      ],
+                                      "children": [
+
+                                      ],
+                                      "bodies": [
+
+                                      ],
+                                      "results": [
+
+                                      ]
+                                    },
+                                    {
+                                      "op": "i32_const",
+                                      "arguments": [
+                                        16
+                                      ],
+                                      "children": [
+
+                                      ],
+                                      "bodies": [
+
+                                      ],
+                                      "results": [
+
+                                      ]
+                                    }
+                                  ],
+                                  "bodies": [
+
+                                  ],
+                                  "results": [
+
+                                  ]
+                                }
+                              ],
+                              "bodies": [
+
+                              ],
+                              "results": [
+
+                              ]
+                            }
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        },
+                        {
+                          "op": "local_get",
+                          "arguments": [
+                            "parent"
+                          ],
+                          "children": [
+
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        }
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        "t"
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        "v"
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        "s"
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "if",
+                      "arguments": [
+
+                      ],
+                      "children": [
+                        {
+                          "op": "local_get",
+                          "arguments": [
+                            "s"
+                          ],
+                          "children": [
+
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        }
+                      ],
+                      "bodies": [
+                        [
+                          {
+                            "op": "return",
+                            "arguments": [
+
+                            ],
+                            "children": [
+                              {
+                                "op": "local_get",
+                                "arguments": [
+                                  "s"
+                                ],
+                                "children": [
+
+                                ],
+                                "bodies": [
+
+                                ],
+                                "results": [
+
+                                ]
+                              },
+                              {
+                                "op": "local_get",
+                                "arguments": [
+                                  "v"
+                                ],
+                                "children": [
+
+                                ],
+                                "bodies": [
+
+                                ],
+                                "results": [
+
+                                ]
+                              },
+                              {
+                                "op": "local_get",
+                                "arguments": [
+                                  "t"
+                                ],
+                                "children": [
+
+                                ],
+                                "bodies": [
+
+                                ],
+                                "results": [
+
+                                ]
+                              }
+                            ],
+                            "bodies": [
+
+                            ],
+                            "results": [
+
+                            ]
+                          }
+                        ]
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "i64_store",
+                      "arguments": [
+                        0,
+                        8
+                      ],
+                      "children": [
+                        {
+                          "op": "i32_add",
+                          "arguments": [
+
+                          ],
+                          "children": [
+                            {
+                              "op": "local_get",
+                              "arguments": [
+                                "codes"
+                              ],
+                              "children": [
+
+                              ],
+                              "bodies": [
+
+                              ],
+                              "results": [
+
+                              ]
+                            },
+                            {
+                              "op": "i32_mul",
+                              "arguments": [
+
+                              ],
+                              "children": [
+                                {
+                                  "op": "local_get",
+                                  "arguments": [
+                                    "i"
+                                  ],
+                                  "children": [
+
+                                  ],
+                                  "bodies": [
+
+                                  ],
+                                  "results": [
+
+                                  ]
+                                },
+                                {
+                                  "op": "i32_const",
+                                  "arguments": [
+                                    8
+                                  ],
+                                  "children": [
+
+                                  ],
+                                  "bodies": [
+
+                                  ],
+                                  "results": [
+
+                                  ]
+                                }
+                              ],
+                              "bodies": [
+
+                              ],
+                              "results": [
+
+                              ]
+                            }
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        },
+                        {
+                          "op": "local_get",
+                          "arguments": [
+                            "v"
+                          ],
+                          "children": [
+
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        }
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        "i"
+                      ],
+                      "children": [
+                        {
+                          "op": "i32_add",
+                          "arguments": [
+
+                          ],
+                          "children": [
+                            {
+                              "op": "local_get",
+                              "arguments": [
+                                "i"
+                              ],
+                              "children": [
+
+                              ],
+                              "bodies": [
+
+                              ],
+                              "results": [
+
+                              ]
+                            },
+                            {
+                              "op": "i32_const",
+                              "arguments": [
+                                1
+                              ],
+                              "children": [
+
+                              ],
+                              "bodies": [
+
+                              ],
+                              "results": [
+
+                              ]
+                            }
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        }
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "br",
+                      "arguments": [
+                        "items"
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ]
+                ],
+                "results": [
+
+                ]
+              }
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i32_store",
+          "arguments": [
+            44,
+            4
+          ],
+          "children": [
+            {
+              "op": "i32_wrap_i64",
+              "arguments": [
+
+              ],
+              "children": [
+                {
+                  "op": "local_get",
+                  "arguments": [
+                    "self"
+                  ],
+                  "children": [
+
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "local_get",
+              "arguments": [
+                "codes"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            0
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i64_const",
+          "arguments": [
+            0
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i64_const",
+          "arguments": [
+            0
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "function",
+      "id": "vm_key_code",
+      "params": [
+        [
+          "key",
+          "i64"
+        ],
+        [
+          "parent",
+          "i32"
+        ]
+      ],
+      "locals": [
+        [
+          "s",
+          "i32"
+        ],
+        [
+          "v",
+          "i64"
+        ],
+        [
+          "t",
+          "i64"
+        ],
+        [
+          "kind",
+          "i32"
+        ]
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ],
+      "exports": [
+
+      ],
+      "body": [
+        {
+          "op": "local_set",
+          "arguments": [
+            "kind"
+          ],
+          "children": [
+            {
+              "op": "call",
+              "arguments": [
+                "vm_kind"
+              ],
+              "children": [
+                {
+                  "op": "local_get",
+                  "arguments": [
+                    "key"
+                  ],
+                  "children": [
+
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "if",
+          "arguments": [
+
+          ],
+          "children": [
+            {
+              "op": "i32_or",
+              "arguments": [
+
+              ],
+              "children": [
+                {
+                  "op": "i64_ne",
+                  "arguments": [
+
+                  ],
+                  "children": [
+                    {
+                      "op": "i64_and",
+                      "arguments": [
+
+                      ],
+                      "children": [
+                        {
+                          "op": "local_get",
+                          "arguments": [
+                            "key"
+                          ],
+                          "children": [
+
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        },
+                        {
+                          "op": "i64_const",
+                          "arguments": [
+                            7
+                          ],
+                          "children": [
+
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        }
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "i64_const",
+                      "arguments": [
+                        0
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                },
+                {
+                  "op": "i32_eq",
+                  "arguments": [
+
+                  ],
+                  "children": [
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        "kind"
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        1
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+            [
+              {
+                "op": "call",
+                "arguments": [
+                  "vm_hash"
+                ],
+                "children": [
+                  {
+                    "op": "local_get",
+                    "arguments": [
+                      "key"
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "i32_const",
+                    "arguments": [
+                      0
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  }
+                ],
+                "bodies": [
+
+                ],
+                "results": [
+
+                ]
+              }
+            ],
+            [
+              {
+                "op": "call",
+                "arguments": [
+                  "vm_send"
+                ],
+                "children": [
+                  {
+                    "op": "local_get",
+                    "arguments": [
+                      "key"
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "i32_const",
+                    "arguments": [
+                      {
+                        "binding": "hash"
+                      }
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "i32_const",
+                    "arguments": [
+                      0
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "i32_const",
+                    "arguments": [
+                      0
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "local_get",
+                    "arguments": [
+                      "parent"
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "i64_const",
+                    "arguments": [
+                      0
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  }
+                ],
+                "bodies": [
+
+                ],
+                "results": [
+
+                ]
+              }
+            ]
+          ],
+          "results": [
+            "i32",
+            "i64",
+            "i64"
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            "t"
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            "v"
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            "s"
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "if",
+          "arguments": [
+
+          ],
+          "children": [
+            {
+              "op": "local_get",
+              "arguments": [
+                "s"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+            [
+              {
+                "op": "return",
+                "arguments": [
+
+                ],
+                "children": [
+                  {
+                    "op": "local_get",
+                    "arguments": [
+                      "s"
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "local_get",
+                    "arguments": [
+                      "v"
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "local_get",
+                    "arguments": [
+                      "t"
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  }
+                ],
+                "bodies": [
+
+                ],
+                "results": [
+
+                ]
+              }
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "if",
+          "arguments": [
+
+          ],
+          "children": [
+            {
+              "op": "i64_ne",
+              "arguments": [
+
+              ],
+              "children": [
+                {
+                  "op": "i64_and",
+                  "arguments": [
+
+                  ],
+                  "children": [
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        "v"
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "i64_const",
+                      "arguments": [
+                        7
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                },
+                {
+                  "op": "i64_const",
+                  "arguments": [
+                    1
+                  ],
+                  "children": [
+
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+            [
+              {
+                "op": "call",
+                "arguments": [
+                  "vm_send"
+                ],
+                "children": [
+                  {
+                    "op": "local_get",
+                    "arguments": [
+                      "v"
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "i32_const",
+                    "arguments": [
+                      {
+                        "binding": "__to_int"
+                      }
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "i32_const",
+                    "arguments": [
+                      0
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "i32_const",
+                    "arguments": [
+                      0
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "local_get",
+                    "arguments": [
+                      "parent"
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "i64_const",
+                    "arguments": [
+                      0
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  }
+                ],
+                "bodies": [
+
+                ],
+                "results": [
+
+                ]
+              },
+              {
+                "op": "local_set",
+                "arguments": [
+                  "t"
+                ],
+                "children": [
+
+                ],
+                "bodies": [
+
+                ],
+                "results": [
+
+                ]
+              },
+              {
+                "op": "local_set",
+                "arguments": [
+                  "v"
+                ],
+                "children": [
+
+                ],
+                "bodies": [
+
+                ],
+                "results": [
+
+                ]
+              },
+              {
+                "op": "local_set",
+                "arguments": [
+                  "s"
+                ],
+                "children": [
+
+                ],
+                "bodies": [
+
+                ],
+                "results": [
+
+                ]
+              },
+              {
+                "op": "if",
+                "arguments": [
+
+                ],
+                "children": [
+                  {
+                    "op": "local_get",
+                    "arguments": [
+                      "s"
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  }
+                ],
+                "bodies": [
+                  [
+                    {
+                      "op": "return",
+                      "arguments": [
+
+                      ],
+                      "children": [
+                        {
+                          "op": "local_get",
+                          "arguments": [
+                            "s"
+                          ],
+                          "children": [
+
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        },
+                        {
+                          "op": "local_get",
+                          "arguments": [
+                            "v"
+                          ],
+                          "children": [
+
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        },
+                        {
+                          "op": "local_get",
+                          "arguments": [
+                            "t"
+                          ],
+                          "children": [
+
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        }
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ]
+                ],
+                "results": [
+
+                ]
+              }
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            0
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i64_and",
+          "arguments": [
+
+          ],
+          "children": [
+            {
+              "op": "i64_shr_s",
+              "arguments": [
+
+              ],
+              "children": [
+                {
+                  "op": "local_get",
+                  "arguments": [
+                    "v"
+                  ],
+                  "children": [
+
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                },
+                {
+                  "op": "i64_const",
+                  "arguments": [
+                    3
+                  ],
+                  "children": [
+
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "i64_const",
+              "arguments": [
+                1152921504606846975
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i64_const",
+          "arguments": [
+            0
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "function",
+      "id": "vm_key_equal",
+      "params": [
+        [
+          "a",
+          "i64"
+        ],
+        [
+          "b",
+          "i64"
+        ],
+        [
+          "parent",
+          "i32"
+        ]
+      ],
+      "locals": [
+        [
+          "args",
+          "i32"
+        ]
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ],
+      "exports": [
+
+      ],
+      "body": [
+        {
+          "op": "if",
+          "arguments": [
+
+          ],
+          "children": [
+            {
+              "op": "i64_eq",
+              "arguments": [
+
+              ],
+              "children": [
+                {
+                  "op": "local_get",
+                  "arguments": [
+                    "a"
+                  ],
+                  "children": [
+
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                },
+                {
+                  "op": "local_get",
+                  "arguments": [
+                    "b"
+                  ],
+                  "children": [
+
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+            [
+              {
+                "op": "return",
+                "arguments": [
+
+                ],
+                "children": [
+                  {
+                    "op": "i32_const",
+                    "arguments": [
+                      0
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "i64_const",
+                    "arguments": [
+                      6
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "i64_const",
+                    "arguments": [
+                      0
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  }
+                ],
+                "bodies": [
+
+                ],
+                "results": [
+
+                ]
+              }
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "if",
+          "arguments": [
+
+          ],
+          "children": [
+            {
+              "op": "i32_or",
+              "arguments": [
+
+              ],
+              "children": [
+                {
+                  "op": "i64_ne",
+                  "arguments": [
+
+                  ],
+                  "children": [
+                    {
+                      "op": "i64_and",
+                      "arguments": [
+
+                      ],
+                      "children": [
+                        {
+                          "op": "local_get",
+                          "arguments": [
+                            "a"
+                          ],
+                          "children": [
+
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        },
+                        {
+                          "op": "i64_const",
+                          "arguments": [
+                            7
+                          ],
+                          "children": [
+
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        }
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "i64_const",
+                      "arguments": [
+                        0
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                },
+                {
+                  "op": "i32_eq",
+                  "arguments": [
+
+                  ],
+                  "children": [
+                    {
+                      "op": "call",
+                      "arguments": [
+                        "vm_kind"
+                      ],
+                      "children": [
+                        {
+                          "op": "local_get",
+                          "arguments": [
+                            "a"
+                          ],
+                          "children": [
+
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        }
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        1
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+            [
+              {
+                "op": "return",
+                "arguments": [
+
+                ],
+                "children": [
+                  {
+                    "op": "call",
+                    "arguments": [
+                      "vm_eql"
+                    ],
+                    "children": [
+                      {
+                        "op": "local_get",
+                        "arguments": [
+                          "a"
+                        ],
+                        "children": [
+
+                        ],
+                        "bodies": [
+
+                        ],
+                        "results": [
+
+                        ]
+                      },
+                      {
+                        "op": "local_get",
+                        "arguments": [
+                          "b"
+                        ],
+                        "children": [
+
+                        ],
+                        "bodies": [
+
+                        ],
+                        "results": [
+
+                        ]
+                      },
+                      {
+                        "op": "i32_const",
+                        "arguments": [
+                          0
+                        ],
+                        "children": [
+
+                        ],
+                        "bodies": [
+
+                        ],
+                        "results": [
+
+                        ]
+                      }
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  }
+                ],
+                "bodies": [
+
+                ],
+                "results": [
+
+                ]
+              }
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            "args"
+          ],
+          "children": [
+            {
+              "op": "call",
+              "arguments": [
+                "alloc"
+              ],
+              "children": [
+                {
+                  "op": "i32_const",
+                  "arguments": [
+                    8
+                  ],
+                  "children": [
+
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i64_store",
+          "arguments": [
+            0,
+            8
+          ],
+          "children": [
+            {
+              "op": "local_get",
+              "arguments": [
+                "args"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "local_get",
+              "arguments": [
+                "b"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "call",
+          "arguments": [
+            "vm_send"
+          ],
+          "children": [
+            {
+              "op": "local_get",
+              "arguments": [
+                "a"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "i32_const",
+              "arguments": [
+                {
+                  "binding": "eql?"
+                }
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "local_get",
+              "arguments": [
+                "args"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "i32_const",
+              "arguments": [
+                1
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "local_get",
+              "arguments": [
+                "parent"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "i64_const",
+              "arguments": [
+                0
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "function",
+      "id": "vm_key_find_code",
+      "params": [
+        [
+          "self",
+          "i64"
+        ],
+        [
+          "key",
+          "i64"
+        ],
+        [
+          "code",
+          "i64"
+        ],
+        [
+          "parent",
+          "i32"
+        ]
+      ],
+      "locals": [
+        [
+          "i",
+          "i32"
+        ],
+        [
+          "n",
+          "i32"
+        ],
+        [
+          "data",
+          "i32"
+        ],
+        [
+          "codes",
+          "i32"
+        ],
+        [
+          "identity",
+          "i32"
+        ],
+        [
+          "stored",
+          "i64"
+        ],
+        [
+          "value",
+          "i64"
+        ],
+        [
+          "s",
+          "i32"
+        ],
+        [
+          "v",
+          "i64"
+        ],
+        [
+          "t",
+          "i64"
+        ]
+      ],
+      "results": [
+        "i32",
+        "i32",
+        "i64",
+        "i64"
+      ],
+      "exports": [
+
+      ],
+      "body": [
+        {
+          "op": "call",
+          "arguments": [
+            "vm_key_seed"
+          ],
+          "children": [
+            {
+              "op": "local_get",
+              "arguments": [
+                "self"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "local_get",
+              "arguments": [
+                "parent"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            "t"
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            "v"
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            "s"
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "if",
+          "arguments": [
+
+          ],
+          "children": [
+            {
+              "op": "local_get",
+              "arguments": [
+                "s"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+            [
+              {
+                "op": "return",
+                "arguments": [
+
+                ],
+                "children": [
+                  {
+                    "op": "local_get",
+                    "arguments": [
+                      "s"
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "i32_const",
+                    "arguments": [
+                      -1
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "local_get",
+                    "arguments": [
+                      "v"
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "local_get",
+                    "arguments": [
+                      "t"
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  }
+                ],
+                "bodies": [
+
+                ],
+                "results": [
+
+                ]
+              }
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            "n"
+          ],
+          "children": [
+            {
+              "op": "i32_load",
+              "arguments": [
+                32,
+                4
+              ],
+              "children": [
+                {
+                  "op": "i32_wrap_i64",
+                  "arguments": [
+
+                  ],
+                  "children": [
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        "self"
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            "data"
+          ],
+          "children": [
+            {
+              "op": "call",
+              "arguments": [
+                "vm_hash_data"
+              ],
+              "children": [
+                {
+                  "op": "local_get",
+                  "arguments": [
+                    "self"
+                  ],
+                  "children": [
+
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            "codes"
+          ],
+          "children": [
+            {
+              "op": "i32_load",
+              "arguments": [
+                44,
+                4
+              ],
+              "children": [
+                {
+                  "op": "i32_wrap_i64",
+                  "arguments": [
+
+                  ],
+                  "children": [
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        "self"
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            "identity"
+          ],
+          "children": [
+            {
+              "op": "i32_and",
+              "arguments": [
+
+              ],
+              "children": [
+                {
+                  "op": "i32_load",
+                  "arguments": [
+                    68,
+                    4
+                  ],
+                  "children": [
+                    {
+                      "op": "i32_wrap_i64",
+                      "arguments": [
+
+                      ],
+                      "children": [
+                        {
+                          "op": "local_get",
+                          "arguments": [
+                            "self"
+                          ],
+                          "children": [
+
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        }
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                },
+                {
+                  "op": "i32_const",
+                  "arguments": [
+                    1
+                  ],
+                  "children": [
+
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "loop",
+          "arguments": [
+            "items"
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+            [
+              {
+                "op": "if",
+                "arguments": [
+
+                ],
+                "children": [
+                  {
+                    "op": "i32_lt_u",
+                    "arguments": [
+
+                    ],
+                    "children": [
+                      {
+                        "op": "local_get",
+                        "arguments": [
+                          "i"
+                        ],
+                        "children": [
+
+                        ],
+                        "bodies": [
+
+                        ],
+                        "results": [
+
+                        ]
+                      },
+                      {
+                        "op": "local_get",
+                        "arguments": [
+                          "n"
+                        ],
+                        "children": [
+
+                        ],
+                        "bodies": [
+
+                        ],
+                        "results": [
+
+                        ]
+                      }
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  }
+                ],
+                "bodies": [
+                  [
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        "stored"
+                      ],
+                      "children": [
+                        {
+                          "op": "i64_load",
+                          "arguments": [
+                            0,
+                            8
+                          ],
+                          "children": [
+                            {
+                              "op": "i32_add",
+                              "arguments": [
+
+                              ],
+                              "children": [
+                                {
+                                  "op": "local_get",
+                                  "arguments": [
+                                    "data"
+                                  ],
+                                  "children": [
+
+                                  ],
+                                  "bodies": [
+
+                                  ],
+                                  "results": [
+
+                                  ]
+                                },
+                                {
+                                  "op": "i32_mul",
+                                  "arguments": [
+
+                                  ],
+                                  "children": [
+                                    {
+                                      "op": "local_get",
+                                      "arguments": [
+                                        "i"
+                                      ],
+                                      "children": [
+
+                                      ],
+                                      "bodies": [
+
+                                      ],
+                                      "results": [
+
+                                      ]
+                                    },
+                                    {
+                                      "op": "i32_const",
+                                      "arguments": [
+                                        16
+                                      ],
+                                      "children": [
+
+                                      ],
+                                      "bodies": [
+
+                                      ],
+                                      "results": [
+
+                                      ]
+                                    }
+                                  ],
+                                  "bodies": [
+
+                                  ],
+                                  "results": [
+
+                                  ]
+                                }
+                              ],
+                              "bodies": [
+
+                              ],
+                              "results": [
+
+                              ]
+                            }
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        }
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        "value"
+                      ],
+                      "children": [
+                        {
+                          "op": "i64_load",
+                          "arguments": [
+                            8,
+                            8
+                          ],
+                          "children": [
+                            {
+                              "op": "i32_add",
+                              "arguments": [
+
+                              ],
+                              "children": [
+                                {
+                                  "op": "local_get",
+                                  "arguments": [
+                                    "data"
+                                  ],
+                                  "children": [
+
+                                  ],
+                                  "bodies": [
+
+                                  ],
+                                  "results": [
+
+                                  ]
+                                },
+                                {
+                                  "op": "i32_mul",
+                                  "arguments": [
+
+                                  ],
+                                  "children": [
+                                    {
+                                      "op": "local_get",
+                                      "arguments": [
+                                        "i"
+                                      ],
+                                      "children": [
+
+                                      ],
+                                      "bodies": [
+
+                                      ],
+                                      "results": [
+
+                                      ]
+                                    },
+                                    {
+                                      "op": "i32_const",
+                                      "arguments": [
+                                        16
+                                      ],
+                                      "children": [
+
+                                      ],
+                                      "bodies": [
+
+                                      ],
+                                      "results": [
+
+                                      ]
+                                    }
+                                  ],
+                                  "bodies": [
+
+                                  ],
+                                  "results": [
+
+                                  ]
+                                }
+                              ],
+                              "bodies": [
+
+                              ],
+                              "results": [
+
+                              ]
+                            }
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        }
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "if",
+                      "arguments": [
+
+                      ],
+                      "children": [
+                        {
+                          "op": "local_get",
+                          "arguments": [
+                            "identity"
+                          ],
+                          "children": [
+
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        }
+                      ],
+                      "bodies": [
+                        [
+                          {
+                            "op": "if",
+                            "arguments": [
+
+                            ],
+                            "children": [
+                              {
+                                "op": "i64_eq",
+                                "arguments": [
+
+                                ],
+                                "children": [
+                                  {
+                                    "op": "local_get",
+                                    "arguments": [
+                                      "key"
+                                    ],
+                                    "children": [
+
+                                    ],
+                                    "bodies": [
+
+                                    ],
+                                    "results": [
+
+                                    ]
+                                  },
+                                  {
+                                    "op": "local_get",
+                                    "arguments": [
+                                      "stored"
+                                    ],
+                                    "children": [
+
+                                    ],
+                                    "bodies": [
+
+                                    ],
+                                    "results": [
+
+                                    ]
+                                  }
+                                ],
+                                "bodies": [
+
+                                ],
+                                "results": [
+
+                                ]
+                              }
+                            ],
+                            "bodies": [
+                              [
+                                {
+                                  "op": "return",
+                                  "arguments": [
+
+                                  ],
+                                  "children": [
+                                    {
+                                      "op": "i32_const",
+                                      "arguments": [
+                                        0
+                                      ],
+                                      "children": [
+
+                                      ],
+                                      "bodies": [
+
+                                      ],
+                                      "results": [
+
+                                      ]
+                                    },
+                                    {
+                                      "op": "local_get",
+                                      "arguments": [
+                                        "i"
+                                      ],
+                                      "children": [
+
+                                      ],
+                                      "bodies": [
+
+                                      ],
+                                      "results": [
+
+                                      ]
+                                    },
+                                    {
+                                      "op": "local_get",
+                                      "arguments": [
+                                        "value"
+                                      ],
+                                      "children": [
+
+                                      ],
+                                      "bodies": [
+
+                                      ],
+                                      "results": [
+
+                                      ]
+                                    },
+                                    {
+                                      "op": "local_get",
+                                      "arguments": [
+                                        "stored"
+                                      ],
+                                      "children": [
+
+                                      ],
+                                      "bodies": [
+
+                                      ],
+                                      "results": [
+
+                                      ]
+                                    }
+                                  ],
+                                  "bodies": [
+
+                                  ],
+                                  "results": [
+
+                                  ]
+                                }
+                              ]
+                            ],
+                            "results": [
+
+                            ]
+                          }
+                        ],
+                        [
+                          {
+                            "op": "if",
+                            "arguments": [
+
+                            ],
+                            "children": [
+                              {
+                                "op": "i64_eq",
+                                "arguments": [
+
+                                ],
+                                "children": [
+                                  {
+                                    "op": "local_get",
+                                    "arguments": [
+                                      "code"
+                                    ],
+                                    "children": [
+
+                                    ],
+                                    "bodies": [
+
+                                    ],
+                                    "results": [
+
+                                    ]
+                                  },
+                                  {
+                                    "op": "i64_load",
+                                    "arguments": [
+                                      0,
+                                      8
+                                    ],
+                                    "children": [
+                                      {
+                                        "op": "i32_add",
+                                        "arguments": [
+
+                                        ],
+                                        "children": [
+                                          {
+                                            "op": "local_get",
+                                            "arguments": [
+                                              "codes"
+                                            ],
+                                            "children": [
+
+                                            ],
+                                            "bodies": [
+
+                                            ],
+                                            "results": [
+
+                                            ]
+                                          },
+                                          {
+                                            "op": "i32_mul",
+                                            "arguments": [
+
+                                            ],
+                                            "children": [
+                                              {
+                                                "op": "local_get",
+                                                "arguments": [
+                                                  "i"
+                                                ],
+                                                "children": [
+
+                                                ],
+                                                "bodies": [
+
+                                                ],
+                                                "results": [
+
+                                                ]
+                                              },
+                                              {
+                                                "op": "i32_const",
+                                                "arguments": [
+                                                  8
+                                                ],
+                                                "children": [
+
+                                                ],
+                                                "bodies": [
+
+                                                ],
+                                                "results": [
+
+                                                ]
+                                              }
+                                            ],
+                                            "bodies": [
+
+                                            ],
+                                            "results": [
+
+                                            ]
+                                          }
+                                        ],
+                                        "bodies": [
+
+                                        ],
+                                        "results": [
+
+                                        ]
+                                      }
+                                    ],
+                                    "bodies": [
+
+                                    ],
+                                    "results": [
+
+                                    ]
+                                  }
+                                ],
+                                "bodies": [
+
+                                ],
+                                "results": [
+
+                                ]
+                              }
+                            ],
+                            "bodies": [
+                              [
+                                {
+                                  "op": "call",
+                                  "arguments": [
+                                    "vm_key_equal"
+                                  ],
+                                  "children": [
+                                    {
+                                      "op": "local_get",
+                                      "arguments": [
+                                        "key"
+                                      ],
+                                      "children": [
+
+                                      ],
+                                      "bodies": [
+
+                                      ],
+                                      "results": [
+
+                                      ]
+                                    },
+                                    {
+                                      "op": "local_get",
+                                      "arguments": [
+                                        "stored"
+                                      ],
+                                      "children": [
+
+                                      ],
+                                      "bodies": [
+
+                                      ],
+                                      "results": [
+
+                                      ]
+                                    },
+                                    {
+                                      "op": "local_get",
+                                      "arguments": [
+                                        "parent"
+                                      ],
+                                      "children": [
+
+                                      ],
+                                      "bodies": [
+
+                                      ],
+                                      "results": [
+
+                                      ]
+                                    }
+                                  ],
+                                  "bodies": [
+
+                                  ],
+                                  "results": [
+
+                                  ]
+                                },
+                                {
+                                  "op": "local_set",
+                                  "arguments": [
+                                    "t"
+                                  ],
+                                  "children": [
+
+                                  ],
+                                  "bodies": [
+
+                                  ],
+                                  "results": [
+
+                                  ]
+                                },
+                                {
+                                  "op": "local_set",
+                                  "arguments": [
+                                    "v"
+                                  ],
+                                  "children": [
+
+                                  ],
+                                  "bodies": [
+
+                                  ],
+                                  "results": [
+
+                                  ]
+                                },
+                                {
+                                  "op": "local_set",
+                                  "arguments": [
+                                    "s"
+                                  ],
+                                  "children": [
+
+                                  ],
+                                  "bodies": [
+
+                                  ],
+                                  "results": [
+
+                                  ]
+                                },
+                                {
+                                  "op": "if",
+                                  "arguments": [
+
+                                  ],
+                                  "children": [
+                                    {
+                                      "op": "local_get",
+                                      "arguments": [
+                                        "s"
+                                      ],
+                                      "children": [
+
+                                      ],
+                                      "bodies": [
+
+                                      ],
+                                      "results": [
+
+                                      ]
+                                    }
+                                  ],
+                                  "bodies": [
+                                    [
+                                      {
+                                        "op": "return",
+                                        "arguments": [
+
+                                        ],
+                                        "children": [
+                                          {
+                                            "op": "local_get",
+                                            "arguments": [
+                                              "s"
+                                            ],
+                                            "children": [
+
+                                            ],
+                                            "bodies": [
+
+                                            ],
+                                            "results": [
+
+                                            ]
+                                          },
+                                          {
+                                            "op": "i32_const",
+                                            "arguments": [
+                                              -1
+                                            ],
+                                            "children": [
+
+                                            ],
+                                            "bodies": [
+
+                                            ],
+                                            "results": [
+
+                                            ]
+                                          },
+                                          {
+                                            "op": "local_get",
+                                            "arguments": [
+                                              "v"
+                                            ],
+                                            "children": [
+
+                                            ],
+                                            "bodies": [
+
+                                            ],
+                                            "results": [
+
+                                            ]
+                                          },
+                                          {
+                                            "op": "local_get",
+                                            "arguments": [
+                                              "t"
+                                            ],
+                                            "children": [
+
+                                            ],
+                                            "bodies": [
+
+                                            ],
+                                            "results": [
+
+                                            ]
+                                          }
+                                        ],
+                                        "bodies": [
+
+                                        ],
+                                        "results": [
+
+                                        ]
+                                      }
+                                    ]
+                                  ],
+                                  "results": [
+
+                                  ]
+                                },
+                                {
+                                  "op": "if",
+                                  "arguments": [
+
+                                  ],
+                                  "children": [
+                                    {
+                                      "op": "i32_eqz",
+                                      "arguments": [
+
+                                      ],
+                                      "children": [
+                                        {
+                                          "op": "call",
+                                          "arguments": [
+                                            "false_value"
+                                          ],
+                                          "children": [
+                                            {
+                                              "op": "local_get",
+                                              "arguments": [
+                                                "v"
+                                              ],
+                                              "children": [
+
+                                              ],
+                                              "bodies": [
+
+                                              ],
+                                              "results": [
+
+                                              ]
+                                            }
+                                          ],
+                                          "bodies": [
+
+                                          ],
+                                          "results": [
+
+                                          ]
+                                        }
+                                      ],
+                                      "bodies": [
+
+                                      ],
+                                      "results": [
+
+                                      ]
+                                    }
+                                  ],
+                                  "bodies": [
+                                    [
+                                      {
+                                        "op": "return",
+                                        "arguments": [
+
+                                        ],
+                                        "children": [
+                                          {
+                                            "op": "i32_const",
+                                            "arguments": [
+                                              0
+                                            ],
+                                            "children": [
+
+                                            ],
+                                            "bodies": [
+
+                                            ],
+                                            "results": [
+
+                                            ]
+                                          },
+                                          {
+                                            "op": "local_get",
+                                            "arguments": [
+                                              "i"
+                                            ],
+                                            "children": [
+
+                                            ],
+                                            "bodies": [
+
+                                            ],
+                                            "results": [
+
+                                            ]
+                                          },
+                                          {
+                                            "op": "local_get",
+                                            "arguments": [
+                                              "value"
+                                            ],
+                                            "children": [
+
+                                            ],
+                                            "bodies": [
+
+                                            ],
+                                            "results": [
+
+                                            ]
+                                          },
+                                          {
+                                            "op": "local_get",
+                                            "arguments": [
+                                              "stored"
+                                            ],
+                                            "children": [
+
+                                            ],
+                                            "bodies": [
+
+                                            ],
+                                            "results": [
+
+                                            ]
+                                          }
+                                        ],
+                                        "bodies": [
+
+                                        ],
+                                        "results": [
+
+                                        ]
+                                      }
+                                    ]
+                                  ],
+                                  "results": [
+
+                                  ]
+                                },
+                                {
+                                  "op": "if",
+                                  "arguments": [
+
+                                  ],
+                                  "children": [
+                                    {
+                                      "op": "i32_or",
+                                      "arguments": [
+
+                                      ],
+                                      "children": [
+                                        {
+                                          "op": "i32_ne",
+                                          "arguments": [
+
+                                          ],
+                                          "children": [
+                                            {
+                                              "op": "local_get",
+                                              "arguments": [
+                                                "n"
+                                              ],
+                                              "children": [
+
+                                              ],
+                                              "bodies": [
+
+                                              ],
+                                              "results": [
+
+                                              ]
+                                            },
+                                            {
+                                              "op": "i32_load",
+                                              "arguments": [
+                                                32,
+                                                4
+                                              ],
+                                              "children": [
+                                                {
+                                                  "op": "i32_wrap_i64",
+                                                  "arguments": [
+
+                                                  ],
+                                                  "children": [
+                                                    {
+                                                      "op": "local_get",
+                                                      "arguments": [
+                                                        "self"
+                                                      ],
+                                                      "children": [
+
+                                                      ],
+                                                      "bodies": [
+
+                                                      ],
+                                                      "results": [
+
+                                                      ]
+                                                    }
+                                                  ],
+                                                  "bodies": [
+
+                                                  ],
+                                                  "results": [
+
+                                                  ]
+                                                }
+                                              ],
+                                              "bodies": [
+
+                                              ],
+                                              "results": [
+
+                                              ]
+                                            }
+                                          ],
+                                          "bodies": [
+
+                                          ],
+                                          "results": [
+
+                                          ]
+                                        },
+                                        {
+                                          "op": "i32_ne",
+                                          "arguments": [
+
+                                          ],
+                                          "children": [
+                                            {
+                                              "op": "local_get",
+                                              "arguments": [
+                                                "data"
+                                              ],
+                                              "children": [
+
+                                              ],
+                                              "bodies": [
+
+                                              ],
+                                              "results": [
+
+                                              ]
+                                            },
+                                            {
+                                              "op": "call",
+                                              "arguments": [
+                                                "vm_hash_data"
+                                              ],
+                                              "children": [
+                                                {
+                                                  "op": "local_get",
+                                                  "arguments": [
+                                                    "self"
+                                                  ],
+                                                  "children": [
+
+                                                  ],
+                                                  "bodies": [
+
+                                                  ],
+                                                  "results": [
+
+                                                  ]
+                                                }
+                                              ],
+                                              "bodies": [
+
+                                              ],
+                                              "results": [
+
+                                              ]
+                                            }
+                                          ],
+                                          "bodies": [
+
+                                          ],
+                                          "results": [
+
+                                          ]
+                                        }
+                                      ],
+                                      "bodies": [
+
+                                      ],
+                                      "results": [
+
+                                      ]
+                                    }
+                                  ],
+                                  "bodies": [
+                                    [
+                                      {
+                                        "op": "local_set",
+                                        "arguments": [
+                                          "n"
+                                        ],
+                                        "children": [
+                                          {
+                                            "op": "i32_load",
+                                            "arguments": [
+                                              32,
+                                              4
+                                            ],
+                                            "children": [
+                                              {
+                                                "op": "i32_wrap_i64",
+                                                "arguments": [
+
+                                                ],
+                                                "children": [
+                                                  {
+                                                    "op": "local_get",
+                                                    "arguments": [
+                                                      "self"
+                                                    ],
+                                                    "children": [
+
+                                                    ],
+                                                    "bodies": [
+
+                                                    ],
+                                                    "results": [
+
+                                                    ]
+                                                  }
+                                                ],
+                                                "bodies": [
+
+                                                ],
+                                                "results": [
+
+                                                ]
+                                              }
+                                            ],
+                                            "bodies": [
+
+                                            ],
+                                            "results": [
+
+                                            ]
+                                          }
+                                        ],
+                                        "bodies": [
+
+                                        ],
+                                        "results": [
+
+                                        ]
+                                      },
+                                      {
+                                        "op": "local_set",
+                                        "arguments": [
+                                          "data"
+                                        ],
+                                        "children": [
+                                          {
+                                            "op": "call",
+                                            "arguments": [
+                                              "vm_hash_data"
+                                            ],
+                                            "children": [
+                                              {
+                                                "op": "local_get",
+                                                "arguments": [
+                                                  "self"
+                                                ],
+                                                "children": [
+
+                                                ],
+                                                "bodies": [
+
+                                                ],
+                                                "results": [
+
+                                                ]
+                                              }
+                                            ],
+                                            "bodies": [
+
+                                            ],
+                                            "results": [
+
+                                            ]
+                                          }
+                                        ],
+                                        "bodies": [
+
+                                        ],
+                                        "results": [
+
+                                        ]
+                                      },
+                                      {
+                                        "op": "local_set",
+                                        "arguments": [
+                                          "codes"
+                                        ],
+                                        "children": [
+                                          {
+                                            "op": "i32_load",
+                                            "arguments": [
+                                              44,
+                                              4
+                                            ],
+                                            "children": [
+                                              {
+                                                "op": "i32_wrap_i64",
+                                                "arguments": [
+
+                                                ],
+                                                "children": [
+                                                  {
+                                                    "op": "local_get",
+                                                    "arguments": [
+                                                      "self"
+                                                    ],
+                                                    "children": [
+
+                                                    ],
+                                                    "bodies": [
+
+                                                    ],
+                                                    "results": [
+
+                                                    ]
+                                                  }
+                                                ],
+                                                "bodies": [
+
+                                                ],
+                                                "results": [
+
+                                                ]
+                                              }
+                                            ],
+                                            "bodies": [
+
+                                            ],
+                                            "results": [
+
+                                            ]
+                                          }
+                                        ],
+                                        "bodies": [
+
+                                        ],
+                                        "results": [
+
+                                        ]
+                                      },
+                                      {
+                                        "op": "local_set",
+                                        "arguments": [
+                                          "i"
+                                        ],
+                                        "children": [
+                                          {
+                                            "op": "i32_const",
+                                            "arguments": [
+                                              0
+                                            ],
+                                            "children": [
+
+                                            ],
+                                            "bodies": [
+
+                                            ],
+                                            "results": [
+
+                                            ]
+                                          }
+                                        ],
+                                        "bodies": [
+
+                                        ],
+                                        "results": [
+
+                                        ]
+                                      },
+                                      {
+                                        "op": "br",
+                                        "arguments": [
+                                          "items"
+                                        ],
+                                        "children": [
+
+                                        ],
+                                        "bodies": [
+
+                                        ],
+                                        "results": [
+
+                                        ]
+                                      }
+                                    ]
+                                  ],
+                                  "results": [
+
+                                  ]
+                                }
+                              ]
+                            ],
+                            "results": [
+
+                            ]
+                          }
+                        ]
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        "i"
+                      ],
+                      "children": [
+                        {
+                          "op": "i32_add",
+                          "arguments": [
+
+                          ],
+                          "children": [
+                            {
+                              "op": "local_get",
+                              "arguments": [
+                                "i"
+                              ],
+                              "children": [
+
+                              ],
+                              "bodies": [
+
+                              ],
+                              "results": [
+
+                              ]
+                            },
+                            {
+                              "op": "i32_const",
+                              "arguments": [
+                                1
+                              ],
+                              "children": [
+
+                              ],
+                              "bodies": [
+
+                              ],
+                              "results": [
+
+                              ]
+                            }
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        }
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "br",
+                      "arguments": [
+                        "items"
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ]
+                ],
+                "results": [
+
+                ]
+              }
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            0
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            -1
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i64_const",
+          "arguments": [
+            0
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i64_const",
+          "arguments": [
+            0
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "function",
+      "id": "vm_key_find",
+      "params": [
+        [
+          "self",
+          "i64"
+        ],
+        [
+          "key",
+          "i64"
+        ],
+        [
+          "parent",
+          "i32"
+        ]
+      ],
+      "locals": [
+        [
+          "code",
+          "i64"
+        ],
+        [
+          "s",
+          "i32"
+        ],
+        [
+          "t",
+          "i64"
+        ]
+      ],
+      "results": [
+        "i32",
+        "i32",
+        "i64",
+        "i64"
+      ],
+      "exports": [
+
+      ],
+      "body": [
+        {
+          "op": "if",
+          "arguments": [
+
+          ],
+          "children": [
+            {
+              "op": "i32_eqz",
+              "arguments": [
+
+              ],
+              "children": [
+                {
+                  "op": "i32_load",
+                  "arguments": [
+                    32,
+                    4
+                  ],
+                  "children": [
+                    {
+                      "op": "i32_wrap_i64",
+                      "arguments": [
+
+                      ],
+                      "children": [
+                        {
+                          "op": "local_get",
+                          "arguments": [
+                            "self"
+                          ],
+                          "children": [
+
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        }
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+            [
+              {
+                "op": "return",
+                "arguments": [
+
+                ],
+                "children": [
+                  {
+                    "op": "i32_const",
+                    "arguments": [
+                      0
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "i32_const",
+                    "arguments": [
+                      -1
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "i64_const",
+                    "arguments": [
+                      0
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "i64_const",
+                    "arguments": [
+                      0
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  }
+                ],
+                "bodies": [
+
+                ],
+                "results": [
+
+                ]
+              }
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "if",
+          "arguments": [
+
+          ],
+          "children": [
+            {
+              "op": "i32_eqz",
+              "arguments": [
+
+              ],
+              "children": [
+                {
+                  "op": "i32_and",
+                  "arguments": [
+
+                  ],
+                  "children": [
+                    {
+                      "op": "i32_load",
+                      "arguments": [
+                        68,
+                        4
+                      ],
+                      "children": [
+                        {
+                          "op": "i32_wrap_i64",
+                          "arguments": [
+
+                          ],
+                          "children": [
+                            {
+                              "op": "local_get",
+                              "arguments": [
+                                "self"
+                              ],
+                              "children": [
+
+                              ],
+                              "bodies": [
+
+                              ],
+                              "results": [
+
+                              ]
+                            }
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        }
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "i32_const",
+                      "arguments": [
+                        1
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+            [
+              {
+                "op": "call",
+                "arguments": [
+                  "vm_key_code"
+                ],
+                "children": [
+                  {
+                    "op": "local_get",
+                    "arguments": [
+                      "key"
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "local_get",
+                    "arguments": [
+                      "parent"
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  }
+                ],
+                "bodies": [
+
+                ],
+                "results": [
+
+                ]
+              },
+              {
+                "op": "local_set",
+                "arguments": [
+                  "t"
+                ],
+                "children": [
+
+                ],
+                "bodies": [
+
+                ],
+                "results": [
+
+                ]
+              },
+              {
+                "op": "local_set",
+                "arguments": [
+                  "code"
+                ],
+                "children": [
+
+                ],
+                "bodies": [
+
+                ],
+                "results": [
+
+                ]
+              },
+              {
+                "op": "local_set",
+                "arguments": [
+                  "s"
+                ],
+                "children": [
+
+                ],
+                "bodies": [
+
+                ],
+                "results": [
+
+                ]
+              },
+              {
+                "op": "if",
+                "arguments": [
+
+                ],
+                "children": [
+                  {
+                    "op": "local_get",
+                    "arguments": [
+                      "s"
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  }
+                ],
+                "bodies": [
+                  [
+                    {
+                      "op": "return",
+                      "arguments": [
+
+                      ],
+                      "children": [
+                        {
+                          "op": "local_get",
+                          "arguments": [
+                            "s"
+                          ],
+                          "children": [
+
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        },
+                        {
+                          "op": "i32_const",
+                          "arguments": [
+                            -1
+                          ],
+                          "children": [
+
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        },
+                        {
+                          "op": "local_get",
+                          "arguments": [
+                            "code"
+                          ],
+                          "children": [
+
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        },
+                        {
+                          "op": "local_get",
+                          "arguments": [
+                            "t"
+                          ],
+                          "children": [
+
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        }
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ]
+                ],
+                "results": [
+
+                ]
+              }
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "call",
+          "arguments": [
+            "vm_key_find_code"
+          ],
+          "children": [
+            {
+              "op": "local_get",
+              "arguments": [
+                "self"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "local_get",
+              "arguments": [
+                "key"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "local_get",
+              "arguments": [
+                "code"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "local_get",
+              "arguments": [
+                "parent"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "function",
+      "id": "vm_hash_has_key",
+      "params": [
+        [
+          "self",
+          "i64"
+        ],
+        [
+          "key",
+          "i64"
+        ],
+        [
+          "parent",
+          "i32"
+        ]
+      ],
+      "locals": [
+        [
+          "s",
+          "i32"
+        ],
+        [
+          "i",
+          "i32"
+        ],
+        [
+          "v",
+          "i64"
+        ],
+        [
+          "t",
+          "i64"
+        ]
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ],
+      "exports": [
+
+      ],
+      "body": [
+        {
+          "op": "call",
+          "arguments": [
+            "vm_key_find"
+          ],
+          "children": [
+            {
+              "op": "local_get",
+              "arguments": [
+                "self"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "local_get",
+              "arguments": [
+                "key"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "local_get",
+              "arguments": [
+                "parent"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            "t"
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            "v"
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            "i"
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            "s"
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "if",
+          "arguments": [
+
+          ],
+          "children": [
+            {
+              "op": "local_get",
+              "arguments": [
+                "s"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+            [
+              {
+                "op": "return",
+                "arguments": [
+
+                ],
+                "children": [
+                  {
+                    "op": "local_get",
+                    "arguments": [
+                      "s"
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "local_get",
+                    "arguments": [
+                      "v"
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "local_get",
+                    "arguments": [
+                      "t"
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  }
+                ],
+                "bodies": [
+
+                ],
+                "results": [
+
+                ]
+              }
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            0
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "select",
+          "arguments": [
+
+          ],
+          "children": [
+            {
+              "op": "i64_const",
+              "arguments": [
+                6
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "i64_const",
+              "arguments": [
+                2
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "i32_ge_s",
+              "arguments": [
+
+              ],
+              "children": [
+                {
+                  "op": "local_get",
+                  "arguments": [
+                    "i"
+                  ],
+                  "children": [
+
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                },
+                {
+                  "op": "i32_const",
+                  "arguments": [
+                    0
+                  ],
+                  "children": [
+
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i64_const",
+          "arguments": [
+            0
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "function",
+      "id": "vm_hash_rehash",
+      "params": [
+        [
+          "self",
+          "i64"
+        ],
+        [
+          "parent",
+          "i32"
+        ]
+      ],
+      "locals": [
+        [
+          "out",
+          "i64"
+        ],
+        [
+          "key",
+          "i64"
+        ],
+        [
+          "v",
+          "i64"
+        ],
+        [
+          "s",
+          "i32"
+        ],
+        [
+          "t",
+          "i64"
+        ],
+        [
+          "i",
+          "i32"
+        ],
+        [
+          "n",
+          "i32"
+        ],
+        [
+          "data",
+          "i32"
+        ]
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ],
+      "exports": [
+
+      ],
+      "body": [
+        {
+          "op": "if",
+          "arguments": [
+
+          ],
+          "children": [
+            {
+              "op": "i32_and",
+              "arguments": [
+
+              ],
+              "children": [
+                {
+                  "op": "i32_load",
+                  "arguments": [
+                    4,
+                    4
+                  ],
+                  "children": [
+                    {
+                      "op": "i32_wrap_i64",
+                      "arguments": [
+
+                      ],
+                      "children": [
+                        {
+                          "op": "local_get",
+                          "arguments": [
+                            "self"
+                          ],
+                          "children": [
+
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        }
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                },
+                {
+                  "op": "i32_const",
+                  "arguments": [
+                    1
+                  ],
+                  "children": [
+
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+            [
+              {
+                "op": "return",
+                "arguments": [
+
+                ],
+                "children": [
+                  {
+                    "op": "i32_const",
+                    "arguments": [
+                      1
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "call",
+                    "arguments": [
+                      "vm_error"
+                    ],
+                    "children": [
+                      {
+                        "op": "i32_const",
+                        "arguments": [
+                          {
+                            "binding": "frozen_error_class"
+                          }
+                        ],
+                        "children": [
+
+                        ],
+                        "bodies": [
+
+                        ],
+                        "results": [
+
+                        ]
+                      }
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "i64_const",
+                    "arguments": [
+                      0
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  }
+                ],
+                "bodies": [
+
+                ],
+                "results": [
+
+                ]
+              }
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "if",
+          "arguments": [
+
+          ],
+          "children": [
+            {
+              "op": "call",
+              "arguments": [
+                "vm_hash_equal_inserting"
+              ],
+              "children": [
+                {
+                  "op": "local_get",
+                  "arguments": [
+                    "self"
+                  ],
+                  "children": [
+
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+            [
+              {
+                "op": "return",
+                "arguments": [
+
+                ],
+                "children": [
+                  {
+                    "op": "i32_const",
+                    "arguments": [
+                      1
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "call",
+                    "arguments": [
+                      "vm_error"
+                    ],
+                    "children": [
+                      {
+                        "op": "i32_const",
+                        "arguments": [
+                          {
+                            "binding": "runtime_error_class"
+                          }
+                        ],
+                        "children": [
+
+                        ],
+                        "bodies": [
+
+                        ],
+                        "results": [
+
+                        ]
+                      }
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  },
+                  {
+                    "op": "i64_const",
+                    "arguments": [
+                      0
+                    ],
+                    "children": [
+
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  }
+                ],
+                "bodies": [
+
+                ],
+                "results": [
+
+                ]
+              }
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            "out"
+          ],
+          "children": [
+            {
+              "op": "call",
+              "arguments": [
+                "new_hash"
+              ],
+              "children": [
+                {
+                  "op": "i32_const",
+                  "arguments": [
+                    0
+                  ],
+                  "children": [
+
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i32_store",
+          "arguments": [
+            68,
+            4
+          ],
+          "children": [
+            {
+              "op": "i32_wrap_i64",
+              "arguments": [
+
+              ],
+              "children": [
+                {
+                  "op": "local_get",
+                  "arguments": [
+                    "out"
+                  ],
+                  "children": [
+
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "i32_load",
+              "arguments": [
+                68,
+                4
+              ],
+              "children": [
+                {
+                  "op": "i32_wrap_i64",
+                  "arguments": [
+
+                  ],
+                  "children": [
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        "self"
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            "n"
+          ],
+          "children": [
+            {
+              "op": "i32_load",
+              "arguments": [
+                32,
+                4
+              ],
+              "children": [
+                {
+                  "op": "i32_wrap_i64",
+                  "arguments": [
+
+                  ],
+                  "children": [
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        "self"
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            "data"
+          ],
+          "children": [
+            {
+              "op": "call",
+              "arguments": [
+                "vm_hash_data"
+              ],
+              "children": [
+                {
+                  "op": "local_get",
+                  "arguments": [
+                    "self"
+                  ],
+                  "children": [
+
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "loop",
+          "arguments": [
+            "items"
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+            [
+              {
+                "op": "if",
+                "arguments": [
+
+                ],
+                "children": [
+                  {
+                    "op": "i32_lt_u",
+                    "arguments": [
+
+                    ],
+                    "children": [
+                      {
+                        "op": "local_get",
+                        "arguments": [
+                          "i"
+                        ],
+                        "children": [
+
+                        ],
+                        "bodies": [
+
+                        ],
+                        "results": [
+
+                        ]
+                      },
+                      {
+                        "op": "local_get",
+                        "arguments": [
+                          "n"
+                        ],
+                        "children": [
+
+                        ],
+                        "bodies": [
+
+                        ],
+                        "results": [
+
+                        ]
+                      }
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  }
+                ],
+                "bodies": [
+                  [
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        "key"
+                      ],
+                      "children": [
+                        {
+                          "op": "i64_load",
+                          "arguments": [
+                            0,
+                            8
+                          ],
+                          "children": [
+                            {
+                              "op": "i32_add",
+                              "arguments": [
+
+                              ],
+                              "children": [
+                                {
+                                  "op": "local_get",
+                                  "arguments": [
+                                    "data"
+                                  ],
+                                  "children": [
+
+                                  ],
+                                  "bodies": [
+
+                                  ],
+                                  "results": [
+
+                                  ]
+                                },
+                                {
+                                  "op": "i32_mul",
+                                  "arguments": [
+
+                                  ],
+                                  "children": [
+                                    {
+                                      "op": "local_get",
+                                      "arguments": [
+                                        "i"
+                                      ],
+                                      "children": [
+
+                                      ],
+                                      "bodies": [
+
+                                      ],
+                                      "results": [
+
+                                      ]
+                                    },
+                                    {
+                                      "op": "i32_const",
+                                      "arguments": [
+                                        16
+                                      ],
+                                      "children": [
+
+                                      ],
+                                      "bodies": [
+
+                                      ],
+                                      "results": [
+
+                                      ]
+                                    }
+                                  ],
+                                  "bodies": [
+
+                                  ],
+                                  "results": [
+
+                                  ]
+                                }
+                              ],
+                              "bodies": [
+
+                              ],
+                              "results": [
+
+                              ]
+                            }
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        }
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        "v"
+                      ],
+                      "children": [
+                        {
+                          "op": "i64_load",
+                          "arguments": [
+                            8,
+                            8
+                          ],
+                          "children": [
+                            {
+                              "op": "i32_add",
+                              "arguments": [
+
+                              ],
+                              "children": [
+                                {
+                                  "op": "local_get",
+                                  "arguments": [
+                                    "data"
+                                  ],
+                                  "children": [
+
+                                  ],
+                                  "bodies": [
+
+                                  ],
+                                  "results": [
+
+                                  ]
+                                },
+                                {
+                                  "op": "i32_mul",
+                                  "arguments": [
+
+                                  ],
+                                  "children": [
+                                    {
+                                      "op": "local_get",
+                                      "arguments": [
+                                        "i"
+                                      ],
+                                      "children": [
+
+                                      ],
+                                      "bodies": [
+
+                                      ],
+                                      "results": [
+
+                                      ]
+                                    },
+                                    {
+                                      "op": "i32_const",
+                                      "arguments": [
+                                        16
+                                      ],
+                                      "children": [
+
+                                      ],
+                                      "bodies": [
+
+                                      ],
+                                      "results": [
+
+                                      ]
+                                    }
+                                  ],
+                                  "bodies": [
+
+                                  ],
+                                  "results": [
+
+                                  ]
+                                }
+                              ],
+                              "bodies": [
+
+                              ],
+                              "results": [
+
+                              ]
+                            }
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        }
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "call",
+                      "arguments": [
+                        "vm_hash_set_at"
+                      ],
+                      "children": [
+                        {
+                          "op": "local_get",
+                          "arguments": [
+                            "out"
+                          ],
+                          "children": [
+
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        },
+                        {
+                          "op": "local_get",
+                          "arguments": [
+                            "key"
+                          ],
+                          "children": [
+
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        },
+                        {
+                          "op": "local_get",
+                          "arguments": [
+                            "v"
+                          ],
+                          "children": [
+
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        },
+                        {
+                          "op": "local_get",
+                          "arguments": [
+                            "parent"
+                          ],
+                          "children": [
+
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        }
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        "t"
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        "v"
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        "s"
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "if",
+                      "arguments": [
+
+                      ],
+                      "children": [
+                        {
+                          "op": "local_get",
+                          "arguments": [
+                            "s"
+                          ],
+                          "children": [
+
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        }
+                      ],
+                      "bodies": [
+                        [
+                          {
+                            "op": "return",
+                            "arguments": [
+
+                            ],
+                            "children": [
+                              {
+                                "op": "local_get",
+                                "arguments": [
+                                  "s"
+                                ],
+                                "children": [
+
+                                ],
+                                "bodies": [
+
+                                ],
+                                "results": [
+
+                                ]
+                              },
+                              {
+                                "op": "local_get",
+                                "arguments": [
+                                  "v"
+                                ],
+                                "children": [
+
+                                ],
+                                "bodies": [
+
+                                ],
+                                "results": [
+
+                                ]
+                              },
+                              {
+                                "op": "local_get",
+                                "arguments": [
+                                  "t"
+                                ],
+                                "children": [
+
+                                ],
+                                "bodies": [
+
+                                ],
+                                "results": [
+
+                                ]
+                              }
+                            ],
+                            "bodies": [
+
+                            ],
+                            "results": [
+
+                            ]
+                          }
+                        ]
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "if",
+                      "arguments": [
+
+                      ],
+                      "children": [
+                        {
+                          "op": "i32_or",
+                          "arguments": [
+
+                          ],
+                          "children": [
+                            {
+                              "op": "i32_ne",
+                              "arguments": [
+
+                              ],
+                              "children": [
+                                {
+                                  "op": "local_get",
+                                  "arguments": [
+                                    "n"
+                                  ],
+                                  "children": [
+
+                                  ],
+                                  "bodies": [
+
+                                  ],
+                                  "results": [
+
+                                  ]
+                                },
+                                {
+                                  "op": "i32_load",
+                                  "arguments": [
+                                    32,
+                                    4
+                                  ],
+                                  "children": [
+                                    {
+                                      "op": "i32_wrap_i64",
+                                      "arguments": [
+
+                                      ],
+                                      "children": [
+                                        {
+                                          "op": "local_get",
+                                          "arguments": [
+                                            "self"
+                                          ],
+                                          "children": [
+
+                                          ],
+                                          "bodies": [
+
+                                          ],
+                                          "results": [
+
+                                          ]
+                                        }
+                                      ],
+                                      "bodies": [
+
+                                      ],
+                                      "results": [
+
+                                      ]
+                                    }
+                                  ],
+                                  "bodies": [
+
+                                  ],
+                                  "results": [
+
+                                  ]
+                                }
+                              ],
+                              "bodies": [
+
+                              ],
+                              "results": [
+
+                              ]
+                            },
+                            {
+                              "op": "i32_ne",
+                              "arguments": [
+
+                              ],
+                              "children": [
+                                {
+                                  "op": "local_get",
+                                  "arguments": [
+                                    "data"
+                                  ],
+                                  "children": [
+
+                                  ],
+                                  "bodies": [
+
+                                  ],
+                                  "results": [
+
+                                  ]
+                                },
+                                {
+                                  "op": "call",
+                                  "arguments": [
+                                    "vm_hash_data"
+                                  ],
+                                  "children": [
+                                    {
+                                      "op": "local_get",
+                                      "arguments": [
+                                        "self"
+                                      ],
+                                      "children": [
+
+                                      ],
+                                      "bodies": [
+
+                                      ],
+                                      "results": [
+
+                                      ]
+                                    }
+                                  ],
+                                  "bodies": [
+
+                                  ],
+                                  "results": [
+
+                                  ]
+                                }
+                              ],
+                              "bodies": [
+
+                              ],
+                              "results": [
+
+                              ]
+                            }
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        }
+                      ],
+                      "bodies": [
+                        [
+                          {
+                            "op": "return",
+                            "arguments": [
+
+                            ],
+                            "children": [
+                              {
+                                "op": "i32_const",
+                                "arguments": [
+                                  1
+                                ],
+                                "children": [
+
+                                ],
+                                "bodies": [
+
+                                ],
+                                "results": [
+
+                                ]
+                              },
+                              {
+                                "op": "call",
+                                "arguments": [
+                                  "vm_error"
+                                ],
+                                "children": [
+                                  {
+                                    "op": "i32_const",
+                                    "arguments": [
+                                      {
+                                        "binding": "runtime_error_class"
+                                      }
+                                    ],
+                                    "children": [
+
+                                    ],
+                                    "bodies": [
+
+                                    ],
+                                    "results": [
+
+                                    ]
+                                  }
+                                ],
+                                "bodies": [
+
+                                ],
+                                "results": [
+
+                                ]
+                              },
+                              {
+                                "op": "i64_const",
+                                "arguments": [
+                                  0
+                                ],
+                                "children": [
+
+                                ],
+                                "bodies": [
+
+                                ],
+                                "results": [
+
+                                ]
+                              }
+                            ],
+                            "bodies": [
+
+                            ],
+                            "results": [
+
+                            ]
+                          }
+                        ]
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "local_set",
+                      "arguments": [
+                        "i"
+                      ],
+                      "children": [
+                        {
+                          "op": "i32_add",
+                          "arguments": [
+
+                          ],
+                          "children": [
+                            {
+                              "op": "local_get",
+                              "arguments": [
+                                "i"
+                              ],
+                              "children": [
+
+                              ],
+                              "bodies": [
+
+                              ],
+                              "results": [
+
+                              ]
+                            },
+                            {
+                              "op": "i32_const",
+                              "arguments": [
+                                1
+                              ],
+                              "children": [
+
+                              ],
+                              "bodies": [
+
+                              ],
+                              "results": [
+
+                              ]
+                            }
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        }
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "br",
+                      "arguments": [
+                        "items"
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ]
+                ],
+                "results": [
+
+                ]
+              }
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i32_store",
+          "arguments": [
+            32,
+            4
+          ],
+          "children": [
+            {
+              "op": "i32_wrap_i64",
+              "arguments": [
+
+              ],
+              "children": [
+                {
+                  "op": "local_get",
+                  "arguments": [
+                    "self"
+                  ],
+                  "children": [
+
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "i32_load",
+              "arguments": [
+                32,
+                4
+              ],
+              "children": [
+                {
+                  "op": "i32_wrap_i64",
+                  "arguments": [
+
+                  ],
+                  "children": [
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        "out"
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i32_store",
+          "arguments": [
+            36,
+            4
+          ],
+          "children": [
+            {
+              "op": "i32_wrap_i64",
+              "arguments": [
+
+              ],
+              "children": [
+                {
+                  "op": "local_get",
+                  "arguments": [
+                    "self"
+                  ],
+                  "children": [
+
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "i32_load",
+              "arguments": [
+                36,
+                4
+              ],
+              "children": [
+                {
+                  "op": "i32_wrap_i64",
+                  "arguments": [
+
+                  ],
+                  "children": [
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        "out"
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i32_store",
+          "arguments": [
+            40,
+            4
+          ],
+          "children": [
+            {
+              "op": "i32_wrap_i64",
+              "arguments": [
+
+              ],
+              "children": [
+                {
+                  "op": "local_get",
+                  "arguments": [
+                    "self"
+                  ],
+                  "children": [
+
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "i32_load",
+              "arguments": [
+                40,
+                4
+              ],
+              "children": [
+                {
+                  "op": "i32_wrap_i64",
+                  "arguments": [
+
+                  ],
+                  "children": [
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        "out"
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i32_store",
+          "arguments": [
+            44,
+            4
+          ],
+          "children": [
+            {
+              "op": "i32_wrap_i64",
+              "arguments": [
+
+              ],
+              "children": [
+                {
+                  "op": "local_get",
+                  "arguments": [
+                    "self"
+                  ],
+                  "children": [
+
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "i32_load",
+              "arguments": [
+                44,
+                4
+              ],
+              "children": [
+                {
+                  "op": "i32_wrap_i64",
+                  "arguments": [
+
+                  ],
+                  "children": [
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        "out"
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            0
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            "self"
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i64_const",
+          "arguments": [
+            0
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        }
+      ]
+    }
+  ]
+}

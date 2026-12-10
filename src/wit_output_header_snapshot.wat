@@ -1,0 +1,25 @@
+;; Capture the ordered key/value references at the Rack adapter's Hash#each.
+;; Only count and head are needed by the WIT writer. The view has no Ruby tag
+;; or buckets and is never returned to Ruby code.
+(func $wit_output_snapshot_headers (param $hash i32) (result i32)
+ (local $count i32)(local $snapshot i32)(local $entry i32)(local $copy i32)
+ (local.set $count (i32.load offset=4 (local.get $hash)))
+ (local.set $snapshot (call $alloc (i32.add (i32.const 20) (i32.shl (local.get $count)(i32.const 4)))))
+ (i32.store offset=4 (local.get $snapshot)(local.get $count))
+ (local.set $entry (i32.load offset=16 (local.get $hash)))
+ (local.set $copy (i32.add (local.get $snapshot)(i32.const 20)))
+ (i32.store offset=16 (local.get $snapshot)
+  (select (local.get $copy)(i32.const 0)(local.get $entry)))
+ (block $done (loop $entries
+  (br_if $done (i32.eqz (local.get $entry)))
+  (if (i32.or (i32.eqz (i32.load offset=4 (local.get $entry)))
+              (i32.eqz (i32.load offset=8 (local.get $entry))))
+   (then (return (i32.const 0))))
+  (memory.copy (i32.add (local.get $copy)(i32.const 4))
+               (i32.add (local.get $entry)(i32.const 4))(i32.const 8))
+  (local.set $entry (i32.load offset=12 (local.get $entry)))
+  (i32.store offset=12 (local.get $copy)
+   (select (i32.add (local.get $copy)(i32.const 16))(i32.const 0)(local.get $entry)))
+  (local.set $copy (i32.add (local.get $copy)(i32.const 16)))
+  (br $entries)))
+ (local.get $snapshot))

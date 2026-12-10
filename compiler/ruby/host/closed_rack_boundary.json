@@ -1,0 +1,26 @@
+{
+  "schema": "closed-rack-data-domain-v1",
+  "sources": {
+    "application.rb": "071d94a516607a5322526c0149f67dc54071ff5394e320cf7186e891cd7d9527",
+    "generated/application.rb": "7cf496e7a069178ff8048f12cf833fe18c237c34703a9e56add13bc626ccb175",
+    "application.wit": "681159c72d277a33019b9e9beefcedfe803f383cc93038d296d46ffdfa5aaabf"
+  },
+  "methods": {
+    "Host::Rack::Application#call": {
+      "body": "2c4dacc235d0d9be3991d3900386d99c25939e00481901d11e5a1b0d57db96cc",
+      "metadata": "ac14a8155851537d96e4b0243e16415eb893acb872a2bc7d5ab35a9c1c8bf52f"
+    },
+    "Host::Rack::Input#initialize": {
+      "body": "6cb098de8d383cc5e3fc75dcad713b137095fb1d0ce037e4069d1c06ec20ea32",
+      "metadata": "fa1e81d84d4457e2259660520c46ebd1d43b369f4f4ec1779989727cbff2b91c"
+    },
+    "SingletonClass:Host::Rack::ApplicationCodec#decode": {
+      "body": "15370f2d9770e34a0a03f273bdb7ed1d9bf56e1ecc8b0509a2aec72a2ae98e3a",
+      "metadata": "6e5194f60667cdf9b445ac85488449dbd4a358529ad25ef9dffdf90cdcce70d8"
+    },
+    "SingletonClass:Host::Rack::ApplicationCodec#encode": {
+      "body": "beab15d660b4fa6ab3b510a01266e3f4934d1e4244f688d06770b00e07ee8402",
+      "metadata": "6e5194f60667cdf9b445ac85488449dbd4a358529ad25ef9dffdf90cdcce70d8"
+    }
+  }
+}

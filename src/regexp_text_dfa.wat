@@ -1,0 +1,18 @@
+;; Rows use the same byte-equivalence columns as the whole-subject DFA.
+(func $text_dfa_test (param $s i32)(param $table i32)(param $states i32)(param $columns i32) (result i32)
+ (local $size i32)(local $i i32)(local $state i32)(local $column i32)
+ (local $accept i32)(local $transitions i32)
+ (local.set $size (i32.load offset=4 (local.get $s)))
+ (local.set $accept (i32.add (local.get $table)(i32.const 256)))
+ (local.set $transitions (i32.add (local.get $accept)(local.get $states)))
+ (block $absent (loop $next
+  (br_if $absent (i32.eq (local.get $i)(local.get $size)))
+  (local.set $column (i32.load8_u (i32.add (local.get $table)
+   (i32.load8_u (i32.add (call $string_data (local.get $s))(local.get $i))))))
+  (local.set $state (i32.load8_u (i32.add (local.get $transitions)
+   (i32.add (i32.mul (local.get $state)(local.get $columns))(local.get $column)))))
+  (if (i32.load8_u (i32.add (local.get $accept)(local.get $state)))
+   (then (return (i32.const 1))))
+  (local.set $i (i32.add (local.get $i)(i32.const 1)))
+  (br $next)))
+ (i32.const 0))

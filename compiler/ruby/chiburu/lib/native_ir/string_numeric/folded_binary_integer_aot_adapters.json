@@ -1,0 +1,315 @@
+{
+  "schema": "chiburu.native-folded-ir",
+  "version": 1,
+  "fields": [
+    {
+      "kind": "function",
+      "id": "aot_pack_integer",
+      "params": [
+        [
+          "v",
+          "i64"
+        ],
+        [
+          "n",
+          "i32"
+        ],
+        [
+          "big",
+          "i64"
+        ]
+      ],
+      "locals": [
+        [
+          "p",
+          "i32"
+        ]
+      ],
+      "results": [
+        "i64"
+      ],
+      "exports": [
+
+      ],
+      "body": [
+        {
+          "op": "local_set",
+          "arguments": [
+            "p"
+          ],
+          "children": [
+            {
+              "op": "call",
+              "arguments": [
+                "alloc"
+              ],
+              "children": [
+                {
+                  "op": "local_get",
+                  "arguments": [
+                    "n"
+                  ],
+                  "children": [
+
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "call",
+          "arguments": [
+            "binary_integer_store"
+          ],
+          "children": [
+            {
+              "op": "local_get",
+              "arguments": [
+                "p"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "local_get",
+              "arguments": [
+                "n"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "i32_and",
+              "arguments": [
+
+              ],
+              "children": [
+                {
+                  "op": "i64_ne",
+                  "arguments": [
+
+                  ],
+                  "children": [
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        "big"
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "i64_const",
+                      "arguments": [
+                        0
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                },
+                {
+                  "op": "i64_ne",
+                  "arguments": [
+
+                  ],
+                  "children": [
+                    {
+                      "op": "local_get",
+                      "arguments": [
+                        "big"
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    },
+                    {
+                      "op": "i64_const",
+                      "arguments": [
+                        2
+                      ],
+                      "children": [
+
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "i64_shr_s",
+              "arguments": [
+
+              ],
+              "children": [
+                {
+                  "op": "local_get",
+                  "arguments": [
+                    "v"
+                  ],
+                  "children": [
+
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                },
+                {
+                  "op": "i64_const",
+                  "arguments": [
+                    3
+                  ],
+                  "children": [
+
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "call",
+          "arguments": [
+            "string_copy"
+          ],
+          "children": [
+            {
+              "op": "local_get",
+              "arguments": [
+                "p"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "local_get",
+              "arguments": [
+                "n"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        }
+      ]
+    }
+  ]
+}

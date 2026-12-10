@@ -1,0 +1,26 @@
+class Host
+  class Rack
+    def self.fields: () -> Array[{ "name" => String, "value" => String }]
+  end
+  class Clock
+    def self.now: () -> Integer
+  end
+  class Stdio
+    def self.read: (Integer) -> (String | nil)
+    def self.write: (String) -> Integer
+  end
+  class Regexp
+    def self.metadata: (String, Integer) -> { "options" => Integer, "encoding" => String, "fixed" => bool, "names" => Array[String], "captures" => Array[{ "name" => String, "indices" => Array[Integer] }] }
+    def self.test: (String, Integer, String, Integer) -> bool
+    def self.search: (String, Integer, String, Integer) -> (Array[({ "start" => Integer, "end" => Integer } | nil)] | nil)
+    def self.split: (String, Integer, String, Integer, Integer, Integer) -> { "fields" => Array[String], "last-match" => (Array[({ "start" => Integer, "end" => Integer } | nil)] | nil) }
+  end
+  class JSON
+    def self.parse_tokens: (String) -> Array[{ "kind" => Integer, "text" => String }]
+    def self.project_string_pair: (String, String, String) -> ({ "value" => String, "byte-length" => Integer } | nil)
+    def self.generate_tokens: (Array[{ "kind" => Integer, "text" => String }]) -> String
+  end
+  class D1
+    def self.query_values: (String, String, Array[{ "kind" => Integer, "text" => String, "bytes" => String }]) -> { "rows" => Array[{ "columns" => Array[{ "name" => String, "value" => { "kind" => Integer, "text" => String, "bytes" => String } }] }], "changes" => Integer, "last-row-id" => Integer }
+  end
+end

@@ -1,0 +1,391 @@
+use crate::value::Value;
+use indexmap::{IndexMap, IndexSet};
+use serde::{Deserialize, Serialize};
+use std::rc::Rc;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Instance {
+    pub class: String,
+    pub kind: String,
+    pub ivars: IndexMap<String, Value>,
+    pub data: Vec<Value>,
+    pub pairs: Vec<(Value, Value)>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hash_indexed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) hash_index: Option<Rc<crate::hash_index::Index>>,
+    pub default: Value,
+    pub site: IndexMap<String, Value>,
+}
+/// Branches copy trie nodes frequently. Share the Values stored in those
+/// nodes so each copy holds pointers instead of copying two full enums.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(transparent)]
+pub struct SharedValues(im_rc::HashMap<Rc<Value>, Rc<Value>>);
+
+impl SharedValues {
+    pub fn insert(&mut self, key: Value, value: Value) -> Option<Value> {
+        thread_local! {
+            static TRUE: Rc<Value> = Rc::new(Value::Bool(true));
+            static FALSE: Rc<Value> = Rc::new(Value::Bool(false));
+            static NIL: Rc<Value> = Rc::new(Value::Nil);
+        }
+        let value = match value {
+            Value::Nil => NIL.with(Clone::clone),
+            Value::Bool(true) => TRUE.with(Clone::clone),
+            Value::Bool(false) => FALSE.with(Clone::clone),
+            value => Rc::new(value),
+        };
+        self.0.insert(Rc::new(key), value).map(Rc::unwrap_or_clone)
+    }
+
+    pub fn get(&self, key: &Value) -> Option<&Value> {
+        self.0.get(key).map(Rc::as_ref)
+    }
+
+    pub fn contains_key(&self, key: &Value) -> bool {
+        self.0.contains_key(key)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Value> {
+        self.0.values().map(Rc::as_ref)
+    }
+
+    pub(crate) fn get_or_insert_with(&mut self, key: Value, value: impl FnOnce() -> Value) -> Value {
+        self.0.entry(Rc::new(key)).or_insert_with(|| Rc::new(value())).as_ref().clone()
+    }
+
+    pub fn remove(&mut self, key: &Value) -> Option<Value> {
+        self.0.remove(key).map(Rc::unwrap_or_clone)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&Value, &Value)> {
+        self.0.iter().map(|(key, value)| (key.as_ref(), value.as_ref()))
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &Value> {
+        self.0.keys().map(Rc::as_ref)
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&Value, &Value) -> bool) {
+        self.0.retain(|key, value| keep(key, value));
+    }
+}
+
+impl FromIterator<(Value, Value)> for SharedValues {
+    fn from_iter<T: IntoIterator<Item = (Value, Value)>>(items: T) -> Self {
+        let mut result = Self::default();
+        for (key, value) in items {
+            result.insert(key, value);
+        }
+        result
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct State {
+    /// Saved objects changed by the caller cannot be read from the frozen
+    /// snapshot while analyzing an isolated native function.
+    #[serde(skip)]
+    pub(crate) forbidden_saved_reads: im_rc::HashSet<Value>,
+    pub heap: im_rc::HashMap<u64, Rc<Instance>>,
+    #[serde(default)]
+    pub runtime_arrays: im_rc::HashMap<u64, Value>,
+    #[serde(default)]
+    pub runtime_hashes: im_rc::HashMap<u64, Value>,
+    pub next_id: u64,
+    pub code: im_rc::Vector<crate::sealed_code::Instruction>,
+    pub env: im_rc::HashMap<Value, Value>,
+    pub env_presence: im_rc::HashMap<Value, Value>,
+    #[serde(default)]
+    pub capture_cells: im_rc::HashMap<u64, Value>,
+    #[serde(default)]
+    pub capture_slots: im_rc::HashMap<(u64, usize), u64>,
+    #[serde(default)]
+    pub captures: im_rc::HashMap<u64, u64>,
+    #[serde(default)]
+    pub world_ivars: im_rc::HashMap<Value, IndexMap<String, Value>>,
+    pub aliases: SharedValues,
+    #[serde(skip)]
+    pub(crate) exception_pointers: im_rc::HashMap<Value, Value>,
+    #[serde(skip)]
+    pub(crate) exception_causes: im_rc::HashMap<Value, Value>,
+    pub assumptions: SharedValues,
+    pub frozen: im_rc::HashSet<u64>,
+    pub frozen_bytes: im_rc::HashSet<Value>,
+    #[serde(default)]
+    pub frozen_arrays: im_rc::HashSet<Value>,
+    pub escaped_bytes: im_rc::HashSet<Value>,
+    pub escaped_arrays: im_rc::HashSet<u64>,
+}
+impl State {
+    pub fn allocate(
+        &self,
+        class: &str,
+        kind: &str,
+        ivars: IndexMap<String, Value>,
+        data: Vec<Value>,
+    ) -> (Value, Self) {
+        let mut out = self.clone();
+        let id = out.next_id;
+        out.next_id += 1;
+        out.heap.insert(
+            id,
+            Rc::new(Instance {
+                class: class.into(),
+                kind: kind.into(),
+                ivars,
+                data,
+                pairs: vec![],
+                hash_indexed: false,
+                hash_index: None,
+                default: Value::Nil,
+                site: IndexMap::new(),
+            }),
+        );
+        (Value::Local(id), out)
+    }
+    pub fn object(&self, v: &Value) -> Result<&Instance, String> {
+        self.object_ref(v).map(Rc::as_ref)
+    }
+    pub(crate) fn object_ref(&self, v: &Value) -> Result<&Rc<Instance>, String> {
+        let id = v.local()?;
+        if self.runtime_arrays.contains_key(&id) {
+            return Err("runtime Array cannot be read as a static object".into());
+        }
+        if self.runtime_hashes.contains_key(&id) {
+            return Err("runtime Hash cannot be read as a static object".into());
+        }
+        let object = self.heap.get(&id).ok_or("unknown request object")?;
+        if object.site.contains_key(crate::hash_keys::PROBE_INTERRUPTED) {
+            return Err("operation needs an interrupted Hash index".into());
+        }
+        if object.site.contains_key(crate::hash_keys::REBUILDING) {
+            return Err("Hash access during index rebuild needs its in-place storage".into());
+        }
+        Ok(object)
+    }
+    pub fn update(&self, v: &Value, f: impl FnOnce(&mut Instance)) -> Result<Self, String> {
+        let id = v.local()?;
+        if self.runtime_arrays.contains_key(&id) {
+            return Err("runtime Array cannot be updated as a static object".into());
+        }
+        if self.runtime_hashes.contains_key(&id) {
+            return Err("runtime Hash cannot be updated as a static object".into());
+        }
+        let mut out = self.clone();
+        let object = Rc::make_mut(out.heap.get_mut(&id).ok_or("unknown request object")?);
+        f(object);
+        let previous = &self.heap[&id];
+        if previous.hash_index.as_ref().zip(object.hash_index.as_ref()).is_some_and(|(a, b)| Rc::ptr_eq(a, b))
+            && (previous.pairs.len() != object.pairs.len()
+                || previous.pairs.iter().zip(&object.pairs).any(|(left, right)| left.0 != right.0))
+        {
+            // Generic bulk edits do not preserve bucket positions.
+            object.hash_index = None;
+        }
+        if object.kind == "Hash" && object.pairs.len() > crate::hash_keys::INLINE_CAPACITY {
+            object.hash_indexed = true;
+        }
+        Ok(out)
+    }
+    pub fn write(&self, v: &Value, name: &str, value: Value) -> Result<Self, String> {
+        self.update_ivars(v, [(name, value)])
+    }
+
+    pub fn update_ivars(
+        &self,
+        v: &Value,
+        additions: impl IntoIterator<Item = (impl AsRef<str>, Value)>,
+    ) -> Result<Self, String> {
+        self.update(v, |object| {
+            for (name, value) in additions {
+                let name = name.as_ref();
+                if object.class == "Host::Rack::Input" && matches!(name, "@position" | "@bytes") {
+                    object.site.shift_remove("bounded_input_cursor");
+                    if name == "@bytes" {
+                        object.site.shift_remove("canonical_request_resource");
+                    }
+                }
+                object.ivars.insert(name.into(), value);
+            }
+        })
+    }
+
+    pub fn bind_env(&mut self, key: Value, value: Value, present: bool) {
+        self.env.insert(key.clone(), value);
+        self.env_presence.insert(key, Value::Bool(present));
+    }
+
+    pub fn assume(&mut self, test: Value, truth: bool) {
+        self.assumptions.insert(test, Value::Bool(truth));
+    }
+
+    pub fn emit(&mut self, value: Value) {
+        self.code.push_back(value.into());
+    }
+
+    /// Spill into the current path's frame. The persistent heap copies shared
+    /// nodes on write, so forks retain their own register snapshots.
+    pub(crate) fn spill_registers(&mut self, frame: &Value, registers: &[Value]) -> Result<(), String> {
+        let object = self.object_ref(frame)?;
+        if object.kind != "Frame" {
+            return Err("register spill needs a frame".into());
+        }
+        if object.data != registers {
+            let id = frame.local()?;
+            let target = Rc::make_mut(self.heap.get_mut(&id).expect("validated frame"));
+            target.data.clear();
+            target.data.extend_from_slice(registers);
+        }
+        Ok(())
+    }
+
+    pub fn replace_data(&self, v: &Value, data: Vec<Value>) -> Result<Self, String> {
+        self.update(v, |o| o.data = data)
+    }
+    pub fn freeze(&self, v: &Value) -> Result<Self, String> {
+        let mut out = self.clone();
+        out.frozen.insert(v.local()?);
+        Ok(out)
+    }
+    pub fn put_alias(&self, key: Value, value: Value) -> Result<Self, String> {
+        if self.escaped_bytes.contains(&key) {
+            return Err("mutation of escaped String".into());
+        };
+        let mut out = self.clone();
+        out.aliases.insert(key, value);
+        Ok(out)
+    }
+    pub fn project(&self, roots: &[Value], entry: &Self, handler: bool) -> Self {
+        self.project_with(roots, entry, handler, &mut Default::default())
+    }
+    pub(crate) fn project_with(
+        &self,
+        roots: &[Value],
+        entry: &Self,
+        handler: bool,
+        references: &mut crate::reference_scan::Scan,
+    ) -> Self {
+        // All caller identities are already live. With no other entries to
+        // keep or remove, walking roots cannot affect an ordinary projection.
+        if !handler
+            && self.heap.len() <= entry.heap.len()
+            && (self.heap.ptr_eq(&entry.heap) || self.heap.keys().all(|id| entry.heap.contains_key(id)))
+            && self.runtime_arrays.keys().all(|id| entry.heap.contains_key(id))
+            && self.runtime_hashes.keys().all(|id| entry.heap.contains_key(id))
+            && self.frozen.iter().all(|id| entry.heap.contains_key(id))
+        {
+            let mut out = self.clone();
+            out.next_id = out.heap.keys().copied().max().map_or(0, |id| id + 1);
+            return out;
+        }
+        let mut live = IndexSet::new();
+        let mut todo = Vec::new();
+        for r in roots {
+            references.value(r, &mut todo)
+        }
+        todo.extend(entry.heap.keys().copied());
+        todo.extend(self.captures.values().copied());
+        for v in self.capture_cells.values() {
+            references.value(v, &mut todo)
+        }
+        for (key, ivars) in &self.world_ivars {
+            references.value(key, &mut todo);
+            for value in ivars.values() {
+                references.value(value, &mut todo)
+            }
+        }
+        for (k, v) in self.env.iter().chain(self.env_presence.iter()).chain(self.aliases.iter())
+            .chain(self.exception_pointers.iter()).chain(self.exception_causes.iter()) {
+            references.value(k, &mut todo);
+            references.value(v, &mut todo)
+        }
+        for instruction in &self.code {
+            references.instruction(instruction, &mut todo);
+        }
+        for v in self.frozen_bytes.iter().chain(self.frozen_arrays.iter())
+            .chain(self.escaped_bytes.iter())
+        {
+            references.value(v, &mut todo)
+        }
+        todo.extend(self.escaped_arrays.iter().copied());
+        if !handler {
+            for (k, v) in self.assumptions.iter() {
+                references.value(k, &mut todo);
+                references.value(v, &mut todo)
+            }
+        }
+        while let Some(id) = todo.pop() {
+            if !live.insert(id) {
+                continue;
+            };
+            if let Some(o) = self.heap.get(&id) {
+                references.object(o, &mut todo);
+            }
+            for value in self.runtime_arrays.get(&id).into_iter().chain(self.runtime_hashes.get(&id)) {
+                references.value(value, &mut todo);
+            }
+        }
+        let mut out = self.clone();
+        out.heap = self
+            .heap
+            .iter()
+            .filter(|(id, _)| live.contains(*id))
+            .map(|(id, o)| (*id, o.clone()))
+            .collect();
+        out.runtime_arrays.retain(|id, _| live.contains(id));
+        out.runtime_hashes.retain(|id, _| live.contains(id));
+        out.next_id = out.heap.keys().copied().max().map_or(0, |i| i + 1);
+        out.frozen = self
+            .frozen
+            .iter()
+            .filter(|id| live.contains(*id))
+            .copied()
+            .collect();
+        if handler {
+            out.assumptions = self
+                .assumptions
+                .iter()
+                .filter(|(k, v)| {
+                    let mut refs = vec![];
+                    references.value(k, &mut refs);
+                    references.value(v, &mut refs);
+                    refs.iter().all(|n| live.contains(n))
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        }
+        out
+    }
+}
+
+
+#[cfg(test)]
+mod register_spill_tests {
+    use super::*;
+
+    #[test]
+    fn register_spills_keep_forked_frames_and_other_objects() {
+        let (frame, original) = State::default().allocate(
+            "Frame", "Frame", IndexMap::new(), vec![Value::Nil, Value::int(1)],
+        );
+        let (other, original) = original.allocate("Array", "Array", IndexMap::new(), vec![]);
+        let mut branch = original.clone();
+        let unchanged = branch.object_ref(&frame).unwrap().clone();
+        branch.spill_registers(&frame, &[Value::Nil, Value::int(1)]).unwrap();
+        assert!(Rc::ptr_eq(branch.object_ref(&frame).unwrap(), &unchanged));
+        branch.spill_registers(&frame, &[Value::Nil, Value::int(2)]).unwrap();
+        assert_eq!(original.object(&frame).unwrap().data[1], Value::int(1));
+        assert_eq!(branch.object(&frame).unwrap().data[1], Value::int(2));
+        assert!(Rc::ptr_eq(original.object_ref(&other).unwrap(), branch.object_ref(&other).unwrap()));
+    }
+}

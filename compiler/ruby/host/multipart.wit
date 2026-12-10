@@ -1,0 +1,13 @@
+package chiburu:multipart@0.1.0;
+
+interface multipart {
+  record form {
+    position: u32,
+    pairs: option<list<tuple<string, string>>>,
+  }
+
+  // Text fields in wire order. The Guest expands nested parameter names.
+  parse: func(content-type: list<u8>, content-length: option<list<u8>>, input: list<u8>, start: u32) -> result<form, string>;
+}
+
+world multipart-host { import multipart; }

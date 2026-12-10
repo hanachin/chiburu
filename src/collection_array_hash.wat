@@ -1,0 +1,15 @@
+;; Hash elements in Enumerable iteration order, using the represented domain.
+(func $collection_array_hash_{{domain}} (param $array i32) (result i32)
+ (local $position i32) (local $length i32) (local $item i32)
+ (local $hash i32) (local $part i32)
+ (local.set $hash (i32.const 12347))
+ (local.set $length (i32.load offset=4 (local.get $array)))
+ (block $done (loop $items
+  (br_if $done (i32.ge_u (local.get $position) (local.get $length)))
+  (local.set $item (call $array_at (local.get $array) (i64.extend_i32_u (local.get $position))))
+  (local.set $part {{part}})
+  (local.set $hash (i32.xor (local.get $hash)
+   (i32.shl (local.get $part) (i32.and (local.get $position) (i32.const 15)))))
+  (local.set $position (i32.add (local.get $position) (i32.const 1)))
+  (br $items)))
+ (call $integer (i64.extend_i32_u (local.get $hash))))

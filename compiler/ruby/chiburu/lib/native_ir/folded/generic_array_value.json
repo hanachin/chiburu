@@ -1,0 +1,450 @@
+{
+  "schema": "chiburu.native-folded-ir",
+  "version": 1,
+  "fields": [
+    {
+      "kind": "function",
+      "id": "new_array",
+      "params": [
+        [
+          "n",
+          "i32"
+        ]
+      ],
+      "locals": [
+        [
+          "v",
+          "i64"
+        ]
+      ],
+      "results": [
+        "i64"
+      ],
+      "exports": [
+        "new_array"
+      ],
+      "body": [
+        {
+          "op": "local_set",
+          "arguments": [
+            "v"
+          ],
+          "children": [
+            {
+              "op": "call",
+              "arguments": [
+                "app_array_new"
+              ],
+              "children": [
+                {
+                  "op": "local_get",
+                  "arguments": [
+                    "n"
+                  ],
+                  "children": [
+
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "i32_store",
+          "arguments": [
+            32,
+            4
+          ],
+          "children": [
+            {
+              "op": "i32_wrap_i64",
+              "arguments": [
+
+              ],
+              "children": [
+                {
+                  "op": "local_get",
+                  "arguments": [
+                    "v"
+                  ],
+                  "children": [
+
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "local_get",
+              "arguments": [
+                "n"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            "v"
+          ],
+          "children": [
+
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "function",
+      "id": "array_set_existing",
+      "params": [
+        [
+          "a",
+          "i64"
+        ],
+        [
+          "k",
+          "i64"
+        ],
+        [
+          "v",
+          "i64"
+        ]
+      ],
+      "locals": [
+
+      ],
+      "results": [
+        "i64"
+      ],
+      "exports": [
+
+      ],
+      "body": [
+        {
+          "op": "call",
+          "arguments": [
+            "app_array_set"
+          ],
+          "children": [
+            {
+              "op": "local_get",
+              "arguments": [
+                "a"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "local_get",
+              "arguments": [
+                "k"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "local_get",
+              "arguments": [
+                "v"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "function",
+      "id": "index_get",
+      "params": [
+        [
+          "a",
+          "i64"
+        ],
+        [
+          "k",
+          "i64"
+        ]
+      ],
+      "locals": [
+
+      ],
+      "results": [
+        "i64"
+      ],
+      "exports": [
+
+      ],
+      "body": [
+        {
+          "op": "if",
+          "arguments": [
+
+          ],
+          "children": [
+            {
+              "op": "i32_eq",
+              "arguments": [
+
+              ],
+              "children": [
+                {
+                  "op": "i32_load",
+                  "arguments": [
+                    0,
+                    4
+                  ],
+                  "children": [
+                    {
+                      "op": "i32_wrap_i64",
+                      "arguments": [
+
+                      ],
+                      "children": [
+                        {
+                          "op": "local_get",
+                          "arguments": [
+                            "a"
+                          ],
+                          "children": [
+
+                          ],
+                          "bodies": [
+
+                          ],
+                          "results": [
+
+                          ]
+                        }
+                      ],
+                      "bodies": [
+
+                      ],
+                      "results": [
+
+                      ]
+                    }
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                },
+                {
+                  "op": "i32_const",
+                  "arguments": [
+                    2
+                  ],
+                  "children": [
+
+                  ],
+                  "bodies": [
+
+                  ],
+                  "results": [
+
+                  ]
+                }
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+            [
+              {
+                "op": "return",
+                "arguments": [
+
+                ],
+                "children": [
+                  {
+                    "op": "call",
+                    "arguments": [
+                      "app_array_get"
+                    ],
+                    "children": [
+                      {
+                        "op": "local_get",
+                        "arguments": [
+                          "a"
+                        ],
+                        "children": [
+
+                        ],
+                        "bodies": [
+
+                        ],
+                        "results": [
+
+                        ]
+                      },
+                      {
+                        "op": "local_get",
+                        "arguments": [
+                          "k"
+                        ],
+                        "children": [
+
+                        ],
+                        "bodies": [
+
+                        ],
+                        "results": [
+
+                        ]
+                      }
+                    ],
+                    "bodies": [
+
+                    ],
+                    "results": [
+
+                    ]
+                  }
+                ],
+                "bodies": [
+
+                ],
+                "results": [
+
+                ]
+              }
+            ]
+          ],
+          "results": [
+
+          ]
+        },
+        {
+          "op": "call",
+          "arguments": [
+            "hash_get"
+          ],
+          "children": [
+            {
+              "op": "local_get",
+              "arguments": [
+                "a"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            },
+            {
+              "op": "local_get",
+              "arguments": [
+                "k"
+              ],
+              "children": [
+
+              ],
+              "bodies": [
+
+              ],
+              "results": [
+
+              ]
+            }
+          ],
+          "bodies": [
+
+          ],
+          "results": [
+
+          ]
+        }
+      ]
+    }
+  ]
+}

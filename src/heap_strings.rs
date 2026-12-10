@@ -1,0 +1,479 @@
+//! String header facts for values crossing shared collection and native boundaries.
+use crate::{
+    builtins::Failure,
+    expr::{self, Encoding, Expr, Expressions, PureOp, Types},
+    machine::Machine,
+    value::Value,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Slot {
+    Hash,
+    Params,
+    IndifferentHash,
+    Array,
+    Argument(u64, usize),
+    Return(u64),
+}
+
+pub(crate) fn hash_slot(arena: &Expressions, hash: &Value) -> Slot {
+    if let Value::Dynamic { id, .. } = hash {
+        if matches!(arena.nodes[id.0 as usize], Expr::EachHash { .. }) {
+            if let Some(slot) = arena.heap_strings.get(id) {
+                return *slot;
+            }
+        }
+    }
+    match expr::types(hash) {
+        Some(Types::QUERY_PARAMS) => Slot::Params,
+        Some(Types::INDIFFERENT_HASH) => Slot::IndifferentHash,
+        _ => Slot::Hash,
+    }
+}
+
+pub(crate) fn hash_class(class: &str) -> Slot {
+    match class {
+        crate::runtime_hashes::PARAMS_CLASS => Slot::Params,
+        crate::runtime_hashes::INDIFFERENT_CLASS => Slot::IndifferentHash,
+        _ => Slot::Hash,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct Modes(u8);
+
+impl Modes {
+    pub(crate) const ALL: Self = Self(7);
+    const TEXT: Self = Self(bit(Encoding::Utf8) | bit(Encoding::Ascii));
+
+    pub(crate) fn only_text(self) -> bool {
+        self != Self::default() && self.subset(Self::TEXT)
+    }
+
+    pub(crate) fn one(mode: Encoding) -> Self {
+        Self(bit(mode))
+    }
+
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub(crate) fn contains(self, mode: Encoding) -> bool {
+        self.0 & bit(mode) != 0
+    }
+
+    fn subset(self, other: Self) -> bool {
+        self.0 & !other.0 == 0
+    }
+
+    pub(crate) fn iter(self) -> impl Iterator<Item = Encoding> {
+        [Encoding::Utf8, Encoding::Binary, Encoding::Ascii]
+            .into_iter().filter(move |mode| self.contains(*mode))
+    }
+}
+
+const fn bit(mode: Encoding) -> u8 {
+    match mode {
+        Encoding::Utf8 => 1,
+        Encoding::Binary => 2,
+        Encoding::Ascii => 4,
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Facts {
+    written: BTreeMap<Slot, Modes>,
+    may_be_mutable: BTreeSet<Slot>,
+    require_frozen: BTreeSet<Slot>,
+    edges: BTreeSet<(Slot, Slot)>,
+    required: BTreeSet<(Slot, u8)>,
+    unchanged_retags: BTreeSet<(Slot, u8)>,
+    observed: BTreeSet<Slot>,
+    bounds: BTreeMap<Slot, Modes>,
+}
+
+/// Native bodies read a few heap slots but may publish facts for many more.
+/// A later unrelated store cannot change the result of a recorded query.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Query { Domain(Slot), Frozen(Slot), Bound(Slot) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Answer { Modes(Option<Modes>), Frozen(bool) }
+
+impl Query {
+    pub(crate) fn answer(self, facts: &Facts) -> Answer {
+        match self {
+            Self::Domain(slot) => Answer::Modes(facts.domains().get(&slot).copied()),
+            Self::Frozen(slot) => Answer::Frozen(facts.definitely_frozen(slot)),
+            Self::Bound(slot) => Answer::Modes(facts.domains_for_replay(&slot)),
+        }
+    }
+
+    fn observe(self, machine: &Machine, facts: &Facts) -> Answer {
+        let answer = self.answer(facts);
+        if let Some(reads) = &machine.native_dependencies {
+            reads.borrow_mut().note_heap(self, answer);
+        }
+        answer
+    }
+}
+
+impl Facts {
+    pub(crate) fn includes(&self, published: &Self) -> bool {
+        published.written.iter().all(|(slot, modes)| self.written.get(slot).is_some_and(|now| modes.subset(*now)))
+            && published.may_be_mutable.is_subset(&self.may_be_mutable)
+            && published.require_frozen.is_subset(&self.require_frozen)
+            && published.edges.is_subset(&self.edges)
+            && published.required.is_subset(&self.required)
+            && published.unchanged_retags.is_subset(&self.unchanged_retags)
+            && published.observed.is_subset(&self.observed)
+            && self.bounds == published.bounds
+    }
+
+    pub(crate) fn replay(&self) -> Option<Self> {
+        let domains = self.domains();
+        self.observed.iter().any(|slot| domains.get(slot).is_some_and(|domain| {
+            *domain != Modes::ALL && *domain != Modes::default()
+        })).then(|| Self { bounds: domains, ..Self::default() })
+    }
+
+    pub(crate) fn respects_bounds(&self) -> bool {
+        let domains = self.domains();
+        self.observed.iter().all(|slot| {
+            let Some(bound) = self.domains_for_replay(slot) else { return true };
+            domains.get(slot).is_some_and(|domain| {
+                *domain != Modes::default() && domain.subset(bound)
+            })
+        })
+    }
+
+    fn domains_for_replay(&self, slot: &Slot) -> Option<Modes> {
+        self.bounds.get(slot).copied().filter(|modes| *modes != Modes::default())
+    }
+
+    fn domains(&self) -> BTreeMap<Slot, Modes> {
+        let mut facts = self.written.clone();
+        loop {
+            let mut changed = false;
+            for &(source, target) in &self.edges {
+                let from = facts.get(&source).copied().unwrap_or_default();
+                let to = facts.entry(target).or_default();
+                let joined = to.union(from);
+                changed |= *to != joined;
+                *to = joined;
+            }
+            if !changed {
+                return facts;
+            }
+        }
+    }
+
+    fn definitely_frozen(&self, slot: Slot) -> bool {
+        let mut pending = vec![slot];
+        let mut seen = BTreeSet::new();
+        let mut written = false;
+        while let Some(slot) = pending.pop() {
+            if !seen.insert(slot) {
+                continue;
+            }
+            if self.may_be_mutable.contains(&slot) {
+                return false;
+            }
+            written |= self.written.get(&slot).is_some_and(|modes| *modes != Modes::default());
+            pending.extend(self.edges.iter().filter_map(|(source, target)| (*target == slot).then_some(*source)));
+        }
+        written
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), Failure> {
+        if self.required.is_empty() && self.unchanged_retags.is_empty()
+            && self.observed.is_empty() && self.require_frozen.is_empty()
+        {
+            return Ok(());
+        }
+        let domains = self.domains();
+        for slot in &self.observed {
+            if !domains.get(slot).is_some_and(|domain| *domain != Modes::default()) {
+                return Err(format!("shared String encoding has no proved source for {slot:?}").into());
+            }
+        }
+        if let Some(slot) = self.require_frozen.iter().find(|&&slot| !self.definitely_frozen(slot)) {
+            return Err(format!("shared String frozen state varies for {slot:?}").into());
+        }
+        for &(slot, encoding) in &self.required {
+            verify(&domains, slot, encoding)?;
+        }
+        for &(slot, encoding) in &self.unchanged_retags {
+            verify(&domains, slot, encoding).map_err(|_| Failure::NeedSharedStringRetags)?;
+        }
+        Ok(())
+    }
+}
+
+fn verify(domains: &BTreeMap<Slot, Modes>, slot: Slot, encoding: u8) -> Result<(), Failure> {
+    verify_mode(domains.get(&slot).copied(), slot, encoding)
+}
+
+fn verify_mode(domain: Option<Modes>, slot: Slot, encoding: u8) -> Result<(), Failure> {
+    let domain = domain.unwrap_or_default();
+    if domain != Modes(encoding) {
+        return Err(format!(
+            "changing a shared String encoding requires alias-aware headers ({slot:?}: {domain:?})",
+        ).into());
+    }
+    Ok(())
+}
+
+pub(crate) fn annotate(arena: &mut Expressions, value: &Value, slot: Slot) {
+    if let Value::Dynamic { id, .. } = value {
+        arena.heap_strings.insert(*id, slot);
+    }
+}
+
+pub(crate) fn copy_slot(arena: &mut Expressions, source: &Value, result: &Value) {
+    if let Some(slot) = origin(arena, source, 64) {
+        annotate(arena, result, slot);
+    }
+}
+
+fn origin(arena: &Expressions, value: &Value, depth: u8) -> Option<Slot> {
+    let Value::Dynamic { id, .. } = value else {
+        return None;
+    };
+    if depth == 0 {
+        return None;
+    }
+    if let Some(slot) = arena.heap_strings.get(id) {
+        return Some(*slot);
+    }
+    match &arena.nodes[id.0 as usize] {
+        Expr::Apply {
+            op: PureOp::ArrayAt,
+            args,
+        } => {
+            if let Some(pair) = arena.hash_api_pair(&args[0]) {
+                // The key is frozen and the value can still alias a stored String.
+                if !matches!(args[1].small(), Ok(0 | -2)) {
+                    return arena.heap_strings.get(&pair).copied();
+                }
+            }
+            if arena.hash_pair_field(value, 1) {
+                let Value::Dynamic { id, .. } = args[0] else { return None };
+                arena.heap_strings.get(&id).copied()
+            } else {
+                filtered_origin(arena, &args[0], depth - 1)
+            }
+        }
+        Expr::Snapshot { value, .. } | Expr::KnownBytes { value, .. } => origin(arena, value, depth - 1),
+        Expr::Select { yes, no, .. } => {
+            let yes_slot = origin(arena, yes, depth - 1);
+            let no_slot = origin(arena, no, depth - 1);
+            if !expr::types(yes).is_some_and(|types| types.contains(Types::BYTES)) {
+                no_slot
+            } else if !expr::types(no).is_some_and(|types| types.contains(Types::BYTES))
+                || yes_slot == no_slot
+            {
+                yes_slot
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn filtered_origin(arena: &Expressions, value: &Value, depth: u8) -> Option<Slot> {
+    if depth == 0 {
+        return None;
+    }
+    let Value::Dynamic { id, .. } = value else { return None };
+    match &arena.nodes[id.0 as usize] {
+        Expr::SharedArrayContents { .. } => Some(Slot::Array),
+        Expr::Snapshot { value, .. } | Expr::ArrayCopy { value }
+        | Expr::ArrayWindow { array: value, .. }
+        | Expr::Iterate { array: value, mode: crate::expr::Iteration::Select
+            | crate::expr::Iteration::Reject | crate::expr::Iteration::Compact, .. } =>
+            filtered_origin(arena, value, depth - 1),
+        _ => None,
+    }
+}
+
+pub(crate) fn flow(m: &Machine, source: Slot, target: Slot) {
+    if source != target {
+        m.heap_strings.borrow_mut().edges.insert((source, target));
+    }
+}
+
+pub(crate) fn store_unfrozen(m: &Machine, target: Slot, encoding: Option<Encoding>) {
+    let encodings = encoding.map_or(Modes::ALL, Modes::one);
+    let mut facts = m.heap_strings.borrow_mut();
+    facts.may_be_mutable.insert(target);
+    let entry = facts.written.entry(target).or_default();
+    *entry = entry.union(encodings);
+}
+
+pub(crate) fn store(m: &Machine, target: Slot, value: &Value) {
+    let value = m.resolve(value);
+    store_with(m, &m.state, target, &value);
+}
+
+pub(crate) fn store_with(m: &Machine, state: &crate::state::State, target: Slot, value: &Value) {
+    if !expr::types(value).is_some_and(|types| types.contains(Types::BYTES)) {
+        return;
+    }
+    let arena = m.expressions.borrow();
+    let mut facts = m.heap_strings.borrow_mut();
+    let mut pending = vec![value];
+    let mut seen = BTreeSet::new();
+    while let Some(value) = pending.pop() {
+        if !expr::types(value).is_some_and(|types| types.contains(Types::BYTES)) {
+            continue;
+        }
+        if let Value::Dynamic { id, .. } = value {
+            if !seen.insert(*id) {
+                continue;
+            }
+            if let Expr::Select { yes, no, .. } = &arena.nodes[id.0 as usize] {
+                pending.extend([yes, no]);
+                continue;
+            }
+        }
+        let source = origin(&arena, value, 32);
+        if source.is_none() && !crate::string_mutability::definitely_frozen(&arena, value, state, 64) {
+            facts.may_be_mutable.insert(target);
+        }
+        if let Some(source) = source {
+            if source != target {
+                facts.edges.insert((source, target));
+            }
+        }
+        let encodings = if source.is_none() {
+            expression_modes(&arena, value, 32)
+        } else {
+            Modes::default()
+        };
+        let previous = facts.written.entry(target).or_default();
+        *previous = previous.union(encodings);
+    }
+}
+
+/// These facts follow the pointer's producer, independent of analysis order.
+pub(crate) fn expression_modes(arena: &Expressions, value: &Value, fuel: u8) -> Modes {
+    if !expr::types(value).is_some_and(|types| types.contains(Types::BYTES)) {
+        return Modes::default();
+    }
+    if fuel == 0 || arena.shared_string_retags && arena.may_alias_retagged_string(value) {
+        return Modes::ALL;
+    }
+    if let Some(mode) = arena.encoding(value) {
+        return Modes::one(mode);
+    }
+    let Value::Dynamic { id, .. } = value else { return Modes::ALL };
+    match &arena.nodes[id.0 as usize] {
+        Expr::RegionValue { text_encoding: true, .. } => Modes::TEXT,
+        Expr::HandlerValue { modes: Some(modes), .. } => *modes,
+        Expr::Select { yes, no, .. } => {
+            expression_modes(arena, yes, fuel - 1).union(expression_modes(arena, no, fuel - 1))
+        }
+        Expr::Copy { value } | Expr::Snapshot { value, .. } => expression_modes(arena, value, fuel - 1),
+        _ => Modes::ALL,
+    }
+}
+
+pub(crate) fn modes(m: &Machine, value: &Value) -> Modes {
+    let arena = m.expressions.borrow();
+    if arena.shared_string_retags && arena.may_alias_retagged_string(value) {
+        return Modes::ALL;
+    }
+    let modes = expression_modes(&arena, value, 32);
+    if modes != Modes::ALL && modes != Modes::default() {
+        return modes;
+    }
+    let modes = Modes::ALL;
+    let Some(slot) = origin(&arena, value, 32) else { return modes };
+    let mut facts = m.heap_strings.borrow_mut();
+    facts.observed.insert(slot);
+    let Answer::Modes(bound) = Query::Bound(slot).observe(m, &facts) else { unreachable!() };
+    bound.unwrap_or(modes)
+}
+
+pub(crate) fn tracked(arena: &Expressions, value: &Value) -> bool {
+    origin(arena, value, 32).is_some()
+}
+
+pub(crate) fn collection_value(arena: &Expressions, value: &Value) -> bool {
+    matches!(origin(arena, value, 32),
+        Some(Slot::Hash | Slot::Params | Slot::IndifferentHash | Slot::Array))
+}
+
+pub(crate) fn unchanged_retag(m: &Machine, value: &Value, encoding: Encoding) -> Result<bool, Failure> {
+    let Some(slot) = origin(&m.expressions.borrow(), value, 32) else { return Ok(false) };
+    let encoding = bit(encoding);
+    let mut facts = m.heap_strings.borrow_mut();
+    let Answer::Modes(domain) = Query::Domain(slot).observe(m, &facts) else { unreachable!() };
+    if domain.is_some_and(|domain| domain != Modes::default()) {
+        verify_mode(domain, slot, encoding).map_err(|_| Failure::NeedSharedStringRetags)?;
+    }
+    facts.unchanged_retags.insert((slot, encoding));
+    Ok(true)
+}
+
+// A content mutation with no shared implementation may still be compiled if
+// the frozen guard is proved to fail for every incoming String.
+pub(crate) fn proves_frozen(m: &Machine, value: &Value) -> bool {
+    let Some(slot) = origin(&m.expressions.borrow(), value, 32) else {
+        return false;
+    };
+    let mut facts = m.heap_strings.borrow_mut();
+    if Query::Frozen(slot).observe(m, &facts) != Answer::Frozen(true) {
+        return false;
+    }
+    facts.require_frozen.insert(slot);
+    true
+}
+
+/// Read the current singleton domain and require it to stay exact after
+/// analysis has seen every path that can store into this slot.
+pub(crate) fn replacement_mode(m: &Machine, value: &Value) -> Result<Option<Encoding>, Failure> {
+    let slot = {
+        let arena = m.expressions.borrow();
+        if arena.shared_string_retags && arena.may_alias_retagged_string(value) {
+            return Ok(None);
+        }
+        if let Some(encoding) = arena.encoding(value) {
+            return Ok(Some(encoding));
+        }
+        origin(&arena, value, 32)
+    };
+    let Some(slot) = slot else { return Ok(None) };
+    let Answer::Modes(domain) = Query::Domain(slot).observe(m, &m.heap_strings.borrow()) else { unreachable!() };
+    let mode = domain.and_then(|modes| {
+        let mut choices = modes.iter();
+        choices.next().filter(|_| choices.next().is_none())
+    });
+    if let Some(mode) = mode {
+        require(m, value, mode)?;
+    }
+    Ok(mode)
+}
+
+pub(crate) fn require(
+    m: &Machine,
+    value: &Value,
+    encoding: Encoding,
+) -> Result<bool, Failure> {
+    let arena = m.expressions.borrow();
+    if arena.shared_string_retags && arena.may_alias_retagged_string(value) {
+        return Ok(false);
+    }
+    let Some(slot) = origin(&arena, value, 32) else { return Ok(false) };
+    let mut facts = m.heap_strings.borrow_mut();
+    let encoding = bit(encoding);
+    let Answer::Modes(domain) = Query::Domain(slot).observe(m, &facts) else { unreachable!() };
+    if domain.is_some_and(|domain| domain != Modes::default()) {
+        verify_mode(domain, slot, encoding)?;
+    }
+    facts.required.insert((slot, encoding));
+    Ok(true)
+}

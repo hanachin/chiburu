@@ -1,0 +1,185 @@
+[
+  {
+    "fields": [
+      {
+        "literal": "58"
+      }
+    ],
+    "steps": [],
+    "proof": {
+      "kept": true
+    },
+    "functions": [
+      {
+        "name": "fn",
+        "tree": {
+          "block": 2
+        }
+      }
+    ],
+    "tree": {
+      "block": 0
+    },
+    "blocks": [
+      {
+        "kind": "branch",
+        "steps": [],
+        "test": {
+          "predicate": "present",
+          "value": {
+            "bytes": [
+              {
+                "literal": "78"
+              }
+            ]
+          },
+          "literal": ""
+        },
+        "yes": {
+          "block": 1
+        },
+        "no": {
+          "block": 3
+        }
+      },
+      {
+        "kind": "jump",
+        "steps": [
+          {
+            "kind": "write",
+            "source": {
+              "irep": 4,
+              "pc": 5
+            },
+            "parts": [
+              {
+                "literal": "61ff"
+              },
+              {
+                "temporary": 3
+              }
+            ]
+          },
+          {
+            "kind": "write",
+            "source": {
+              "irep": 4,
+              "pc": 5
+            },
+            "parts": [
+              {
+                "literal": "61ff"
+              },
+              {
+                "temporary": 3
+              }
+            ]
+          }
+        ],
+        "resume": 1,
+        "next": {
+          "block": 2
+        }
+      },
+      {
+        "kind": "error",
+        "steps": [
+          {
+            "kind": "write",
+            "source": {
+              "irep": 4,
+              "pc": 5
+            },
+            "parts": [
+              {
+                "literal": "61ff"
+              },
+              {
+                "temporary": 3
+              }
+            ]
+          }
+        ],
+        "message": {
+          "bytes": [
+            {
+              "literal": "6d657373616765"
+            }
+          ]
+        }
+      },
+      {
+        "kind": "jump",
+        "steps": [
+          {
+            "kind": "write",
+            "source": {
+              "irep": 4,
+              "pc": 5
+            },
+            "parts": [
+              {
+                "literal": "61ff"
+              },
+              {
+                "temporary": 3
+              }
+            ]
+          },
+          {
+            "kind": "write",
+            "source": {
+              "irep": 4,
+              "pc": 5
+            },
+            "parts": [
+              {
+                "literal": "61ff"
+              },
+              {
+                "temporary": 3
+              }
+            ]
+          }
+        ],
+        "resume": 1,
+        "next": {
+          "block": 2
+        }
+      }
+    ]
+  },
+  {
+    "fields": [],
+    "steps": [],
+    "functions": [],
+    "tree": {
+      "block": 0
+    },
+    "blocks": [
+      {
+        "kind": "loop",
+        "steps": [],
+        "loop_id": 7,
+        "body": {
+          "block": 1
+        },
+        "next": {
+          "block": 1
+        }
+      },
+      {
+        "kind": "error",
+        "steps": []
+      }
+    ]
+  },
+  {
+    "tree": {
+      "kind": "error",
+      "steps": []
+    },
+    "fields": [],
+    "steps": []
+  }
+]

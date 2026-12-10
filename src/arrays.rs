@@ -1,0 +1,2508 @@
+//! Typed runtime collections. Iterator bodies are analyzed once with a formal
+//! element, and only total bodies with an invariant caller state are lowered.
+use crate::{
+    builtins::Failure,
+    dynamic::verify,
+    expr::{self, Encoding, Expr, Iteration, PairShape, PureOp, Types},
+    ids::{ExprId, NodeId},
+    machine::{Call, Completion, Machine, Step},
+    opcode::Opcode,
+    plan::{Node, Plan},
+    state::State,
+    value::Value,
+};
+use num_traits::ToPrimitive;
+use std::collections::BTreeSet;
+type R<T> = Result<T, Failure>;
+
+fn operation(m: &Machine, op: PureOp, args: Vec<Value>, types: Types) -> Value {
+    m.expressions.borrow_mut().apply(op, args, types)
+}
+
+pub(crate) fn returning(m: &mut Machine, result: Value, destination: usize) -> R<Option<Step>> {
+    if matches!(result, Value::Dynamic { types: Types::BOOL, .. }) && !m.state.assumptions.is_empty() {
+        let known = crate::branch_facts::field_implication(m, &m.expressions.borrow(), &result);
+        if let Some(truth) = known {
+            return returning_with_action(m, Value::Bool(truth), destination, None);
+        }
+    }
+    if let Some((saved, action)) = crate::predicate_values::capture(m, &result)? {
+        if let (Value::Dynamic { id, .. }, Value::Dynamic { id: saved, .. }, Some(frame)) =
+            (&result, &saved, m.stack.last_mut())
+        {
+            if let Some((split, pc)) = frame.fresh_split {
+                if split == *id {
+                    frame.fresh_split = Some((*saved, pc));
+                }
+            }
+        }
+        return returning_with_action(m, saved, destination, Some(action));
+    }
+    returning_with_action(m, result, destination, None)
+}
+
+pub(crate) fn returning_with_action(
+    m: &mut Machine, result: Value, destination: usize, action: Option<crate::runtime_hashes::Action>,
+) -> R<Option<Step>> {
+    m.reload()?;
+    let frame = m.stack.last_mut().ok_or("missing Array continuation")?;
+    frame.registers[destination] = result;
+    frame.pc += 1;
+    Ok(Some(action.map_or(Step::Continue, Step::IteratorHash)))
+}
+
+pub(crate) fn mark_fresh_split(m: &mut Machine, result: &Value, destination: usize) {
+    let (Value::Dynamic { id, .. }, Some(caller)) = (result, m.stack.last_mut()) else {
+        return;
+    };
+    let arena = m.expressions.borrow();
+    let Some(source) = arena.split_result(result) else { return };
+    let first_pc = caller.pc + 1;
+    if caller.record.instructions.get(first_pc).is_some_and(|send| {
+        let selector = match (&send.op, send.args.as_ref()) {
+            (Opcode::SendZero, [reg, selector]) | (Opcode::Send, [reg, selector, 0])
+                if *reg == destination as i64 => *selector,
+            _ => return false,
+        };
+        caller.record.symbols.get(selector as usize).is_some_and(|name| name == "first")
+    }) {
+        // The only reference is overwritten by this immediate read.
+        caller.fresh_split = Some((*id, first_pc));
+        return;
+    }
+    // Only a block load separates a small split from a mutating map!.
+    if !matches!(source, Expr::Split { limit: 1..=2, .. }) {
+        return;
+    }
+    let map_pc = caller.pc + 2;
+    let Some([load, send]) = caller.record.instructions.get(caller.pc + 1..=map_pc) else {
+        return;
+    };
+    if matches!(load.op, Opcode::Block | Opcode::GetUpvar)
+        && load.args.first() == Some(&(destination as i64 + 1))
+        && send.op == Opcode::SendBlock
+        && matches!(send.args.as_ref(), [reg, sym, 0] if *reg == destination as i64
+            && caller.record.symbols.get(*sym as usize).is_some_and(|name| name == "map!"))
+    {
+        caller.fresh_split = Some((*id, map_pc));
+    }
+}
+
+fn map_fresh_split(
+    m: &mut Machine,
+    receiver: &Value,
+    block: &Value,
+    implicit: bool,
+    destination: usize,
+) -> R<Option<Step>> {
+    let Value::Dynamic { id, .. } = receiver else {
+        return Ok(None);
+    };
+    let caller = m.stack.last().ok_or("split map continuation")?;
+    if caller.fresh_split != Some((*id, caller.pc)) {
+        return Ok(None);
+    }
+    let (limit, capture) = {
+        let arena = m.expressions.borrow();
+        match &arena.nodes[id.0 as usize] {
+            Expr::Split { limit, .. } =>
+                (*limit, arena.scopes.contains_key(id) && !m.pure_array_callback),
+            Expr::Snapshot { value: Value::Dynamic { id, .. }, .. } => {
+                let Expr::Split { limit, .. } = arena.nodes[id.0 as usize] else {
+                    return Ok(None);
+                };
+                (limit, false)
+            }
+            _ => return Ok(None),
+        }
+    };
+    verify(m, "Array", "map!", implicit)?;
+    if capture {
+        // The interval since the split only loaded the block. Save the
+        // array before refining its length and projecting each element.
+        let (value, action) = crate::predicate_values::snapshot(m, receiver.clone())?;
+        let Value::Dynamic { id, .. } = &value else { unreachable!() };
+        let caller = m.stack.last_mut().ok_or("split map continuation")?;
+        caller.fresh_split = Some((*id, caller.pc));
+        caller.registers[destination] = value;
+        m.flush()?;
+        return Ok(Some(Step::IteratorHash(action)));
+    }
+    let length = operation(m, PureOp::ByteSize, vec![receiver.clone()], Types::INT);
+    let mut items = Vec::new();
+    for index in 0..i64::from(limit) {
+        let index = Value::int(index);
+        let test = operation(
+            m,
+            PureOp::Greater,
+            vec![length.clone(), index.clone()],
+            Types::BOOL,
+        );
+        match crate::branch_facts::known(m, &test) {
+            Some(false) => break,
+            Some(true) => items.push(operation(
+                m,
+                PureOp::ArrayAt,
+                vec![receiver.clone(), index],
+                Types::BYTES,
+            )),
+            None => {
+                return Ok(Some(Step::Refine {
+                    value: test,
+                    nil_test: false,
+                }))
+            }
+        }
+    }
+    let key = "Array#map!";
+    let rid = m.world.snapshot["core_methods"][key]
+        .as_u64()
+        .ok_or("missing canonical Array map! body")?;
+    let (array, state) = m
+        .state
+        .allocate("Array", "Array", Default::default(), items);
+    m.state = state;
+    let caller = m.stack.last_mut().unwrap();
+    caller.fresh_split = None;
+    // The caller must see the same array, including on exceptional return.
+    caller.registers[destination] = array.clone();
+    m.flush()?;
+    Ok(Some(Step::Call(Call {
+        rid,
+        receiver: array,
+        args: Vec::new(),
+        closure: Value::Nil,
+        block: block.clone(),
+        entry: Some(key.into()),
+        keywords: Vec::new(),
+        destination,
+    })))
+}
+
+/// Lower a source-known String separator and return its encoding guard.
+pub(crate) fn split_literal(
+    m: &mut Machine,
+    receiver: &Value,
+    args: &[Value],
+    implicit: bool,
+) -> R<(Value, Option<Value>)> {
+    if args.len() > 2 {
+        return Err(Failure::Ruby(Value::error("ArgumentError")));
+    }
+    let (separator, limit, valid) = {
+        let arena = m.expressions.borrow();
+        let (separator, encoding) = match args.first() {
+            None | Some(Value::Nil) => (vec![b' '], Encoding::Ascii),
+            Some(value) => {
+                arena
+                    .literal_content(value)
+                    .ok_or("split separator needs a source-known String")?
+            }
+        };
+        let limit = match args.get(1) {
+            None => Some(0),
+            Some(Value::Integer(n)) => n.to_i32(),
+            Some(_) => None,
+        };
+        if !separator.is_ascii()
+            && (encoding != Encoding::Utf8 || arena.encoding(receiver) != Some(Encoding::Utf8)
+                || std::str::from_utf8(&separator).is_err())
+        {
+            return Err(
+                "non-ASCII split separator requires encoding compatibility analysis".into(),
+            );
+        }
+        if limit.is_none() && (separator.is_empty() || separator == b" "
+            || !args.get(1).and_then(|limit| arena.integer_interval(limit, 64))
+                .is_some_and(|(low, high)| low >= i128::from(i64::MIN) && high <= i128::from(i64::MAX)))
+        {
+            return Err("split needs a represented Integer and a nonempty literal separator".into());
+        }
+        (
+            Value::Bytes(separator.into()),
+            limit,
+            arena.known_valid(receiver),
+        )
+    };
+    verify(m, "String", "split", implicit)?;
+    for (owner, methods) in [
+        (
+            "String",
+            &[
+                "__core_ruby_string_split",
+                "__core_ruby_string_space",
+                "empty?",
+                "dup",
+                "__to_str",
+                "index",
+                "valid_encoding?",
+                "length",
+                "__core_string_char_slice",
+                "__core_string_codepoint",
+            ][..],
+        ),
+        ("Array", &["length", "<<", "pop", "empty?", "[]"]),
+        ("Integer", &["__to_int", "==", ">", "-", "+", "<="]),
+    ] {
+        for method in methods {
+            verify(m, owner, method, method.starts_with("__"))?;
+        }
+    }
+    let check = (!valid).then(|| {
+        operation(
+            m,
+            PureOp::ValidEncoding,
+            vec![receiver.clone()],
+            Types::BOOL,
+        )
+    });
+    let Some(limit) = limit else {
+        let array = operation(m, PureOp::StringSplitLimit,
+            vec![receiver.clone(), separator, args[1].clone()], Types::ARRAY);
+        return Ok((array, check));
+    };
+    let literal = m.expressions.borrow().literal_content(receiver);
+    if matches!(&separator, Value::Bytes(delimiter) if delimiter.is_empty()) && limit == 0 && valid {
+        if let Some((bytes, encoding)) = &literal {
+            if bytes.len() <= 256 {
+                return Ok((crate::string_units::literal_characters(m, bytes, *encoding), None));
+            }
+        }
+    }
+    if let (Value::Bytes(delimiter), Some((bytes, encoding))) = (&separator, literal) {
+        if let [delimiter] = delimiter.as_slice() {
+            if *delimiter != b' ' && !bytes.is_empty() && bytes.is_ascii() && bytes.len() <= 16384 {
+                if limit == 1 {
+                    verify(m, "String", "initialize_dup", true)?;
+                    verify(m, "String", "initialize_copy", true)?;
+                }
+                let mut pieces: Vec<&[u8]> = if limit > 0 {
+                    bytes
+                        .splitn(limit as usize, |byte| byte == delimiter)
+                        .collect()
+                } else {
+                    bytes.split(|byte| byte == delimiter).collect()
+                };
+                if limit == 0 {
+                    while pieces.last().is_some_and(|part| part.is_empty()) {
+                        pieces.pop();
+                    }
+                }
+                let mut arena = m.expressions.borrow_mut();
+                let items = pieces
+                    .into_iter()
+                    .map(|piece| {
+                        let copy = arena.fresh_copy(Value::Bytes(piece.to_vec().into()));
+                        arena.encoded(copy, encoding, Types::BYTES)
+                    })
+                    .collect();
+                drop(arena);
+                let (result, state) = m
+                    .state
+                    .allocate("Array", "Array", Default::default(), items);
+                m.state = state;
+                return Ok((result, None));
+            }
+        }
+    }
+    let result = m.expressions.borrow_mut().fresh(
+        Expr::Split {
+            value: receiver.clone(),
+            separator,
+            limit,
+            delimiter: 0,
+        },
+        Types::ARRAY,
+    );
+    Ok((result, check))
+}
+
+pub fn send(
+    m: &mut Machine,
+    receiver: &Value,
+    name: &str,
+    args: &[Value],
+    block: &Value,
+    implicit: bool,
+    destination: usize,
+) -> R<Option<Step>> {
+    if matches!((name, args, block), ("equal?", [other], Value::Nil) if receiver == other)
+        && (expr::types(receiver) == Some(Types::ARRAY)
+            || matches!(receiver, Value::Local(id) if m.state.runtime_arrays.contains_key(id)))
+    {
+        verify(m, "Array", name, implicit)?;
+        return returning(m, Value::Bool(true), destination);
+    }
+    if let Some(step) =
+        crate::runtime_hashes::array_send(m, receiver, name, args, block, implicit, destination)?
+    {
+        return Ok(Some(step));
+    }
+    if let Some(step) =
+        crate::runtime_hashes::send(m, receiver, name, args, block, implicit, destination)?
+    {
+        return Ok(Some(step));
+    }
+    if let Value::Local(id) = receiver {
+        if let Some(array) = m.state.runtime_arrays.get(id).cloned() {
+            return overlay_send(
+                m,
+                receiver,
+                *id,
+                array,
+                name,
+                args,
+                block,
+                implicit,
+                destination,
+            );
+        }
+    }
+    if *block == Value::Nil {
+        if let Some(step) = finite_methods(m, receiver, name, args, implicit, destination)? {
+            return Ok(Some(step));
+        }
+    }
+    if let ("+", [right], Value::Nil) = (name, args, block) {
+        if let Some(value) = concat(m, receiver, right, implicit)? {
+            return returning(m, value, destination);
+        }
+    }
+    if let ("join", [] | [_], Value::Nil) = (name, args, block) {
+        if let Value::Local(_) = receiver {
+            let object = m.state.object(receiver)?;
+            if object.kind == "Array" && !m.state.runtime_arrays.contains_key(&receiver.local()?) {
+                let class = object.class.clone();
+                let values = object.data.clone();
+                let default = Value::text("");
+                let separator = args.first().unwrap_or(&default);
+                if expr::types(separator) == Some(Types::BYTES) {
+                    let values = values
+                        .iter()
+                        .map(|value| m.materialize(value))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if values
+                        .iter()
+                        .all(|value| expr::types(value) == Some(Types::BYTES))
+                    {
+                        verify(m, &class, "join", implicit)?;
+                        verify(m, "String", "+", false)?;
+                        return crate::string_join::checked(m, values, separator, destination);
+                    }
+                }
+            }
+        }
+    }
+
+    if let ("[]", [index], Value::Nil) = (name, args, block) {
+        if let Some(step) =
+            crate::finite_array_index::lookup(m, receiver, index, implicit, destination)?
+        {
+            return Ok(Some(step));
+        }
+    }
+    if let Some(value) = crate::regexp::finite_match(m, receiver, name, args, block, implicit)? {
+        return returning(m, value, destination);
+    }
+    if let Some(step) =
+        crate::regexp::substitute_first(m, receiver, name, args, block, implicit, destination)?
+    {
+        return Ok(Some(step));
+    }
+    if let Some(step) =
+        crate::regexp::table_substitute(m, receiver, name, args, block, implicit, destination)?
+    {
+        return Ok(Some(step));
+    }
+    if let Some(value) = crate::regexp::substitute(m, receiver, name, args, block, implicit)? {
+        return returning(m, value, destination);
+    }
+    if let Some(step) = crate::string_substitution::send(
+        m, receiver, name, args, block, implicit, destination,
+    )? {
+        return Ok(Some(step));
+    }
+    if let Some(step) =
+        crate::hex_substitution::send(m, receiver, name, args, block, implicit, destination)?
+    {
+        return Ok(Some(step));
+    }
+    if let Some(step) =
+        crate::byte_format::send(m, receiver, name, args, block, implicit, destination)?
+    {
+        return Ok(Some(step));
+    }
+    if let Some(step) =
+        crate::regexp::named_captures(m, receiver, name, args, block, implicit, destination)?
+    {
+        return Ok(Some(step));
+    }
+    if name == "split" && expr::types(receiver) == Some(Types::BYTES) {
+        if let Some(step) = crate::regexp_split::send(m, receiver, args, block, implicit, destination)? {
+            return Ok(Some(step));
+        }
+    }
+    if name == "split" && expr::types(receiver) == Some(Types::BYTES) && *block == Value::Nil {
+        let (result, valid) = split_literal(m, receiver, args, implicit)?;
+        mark_fresh_split(m, &result, destination);
+        if let Some(test) = valid {
+            return Ok(Some(Step::Checked {
+                success_alias: None,
+                test,
+                result,
+                failure: Completion::Raise(Value::error("ArgumentError")),
+                destination,
+            }));
+        }
+        return returning(m, result, destination);
+    }
+    if name == "map!" && args.is_empty() && matches!(block, Value::Block { .. }) {
+        if let Some(step) = map_fresh_split(m, receiver, block, implicit, destination)? {
+            return Ok(Some(step));
+        }
+    }
+    if expr::types(receiver) == Some(Types::HASH) && *block == Value::Nil {
+        if let [key] = args {
+            if matches!(name, "[]" | "key?" | "has_key?" | "include?") {
+                verify(m, "Hash", name, implicit)?;
+                let arena = m.expressions.borrow();
+                let key = arena
+                    .literal_bytes(key)
+                    .ok_or("Host record key must be source-known")?;
+                let Some(crate::host::Scalar::Record(fields)) = arena.wire_shape(receiver) else {
+                    return Err("Host record shape unknown".into());
+                };
+                let found = fields
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (name, _))| name.as_bytes() == key);
+                let field = found.map(|(index, (_, kind))| (index, kind.clone()));
+                drop(arena);
+                let result = if name != "[]" {
+                    Value::Bool(field.is_some())
+                } else if let Some((index, kind)) = field {
+                    let ty = crate::host::value_type(&kind);
+                    m.expressions.borrow_mut().intern(
+                        Expr::WireField {
+                            value: receiver.clone(),
+                            index,
+                            kind,
+                        },
+                        ty,
+                    )
+                } else {
+                    Value::Nil
+                };
+                return returning(m, result, destination);
+            }
+        }
+    }
+    if let Value::Local(_) = receiver {
+        let object = m.state.object(receiver)?;
+        if object.kind == "Hash" && name == "[]" && *block == Value::Nil {
+            if let [key] = args {
+                let literal = m.expressions.borrow().literal_content(key);
+                if let Some(types) = expr::types(key).filter(|types| {
+                    types.subset(Types::OPTIONAL_BYTES)
+                        && (literal.is_some() || matches!(key, Value::Dynamic { .. }))
+                }) {
+                    let pairs = object.pairs.clone();
+                    let default = object.default.clone();
+                    let class = object.class.clone();
+                    verify(m, &class, name, implicit)?;
+                    verify(m, "String", "hash", false)?;
+                    verify(m, "String", "eql?", false)?;
+                    if types.contains(Types::NIL) {
+                        verify(m, "NilClass", "hash", false)?;
+                        verify(m, "NilClass", "eql?", false)?;
+                    }
+                    if literal.is_none() && class == "Hash" && default == Value::Nil
+                        && !m.state.runtime_hashes.contains_key(&receiver.local()?)
+                    {
+                        if let Some(value) = crate::saved::finite_string_lookup(m, key, &pairs) {
+                            return returning(m, value, destination);
+                        }
+                    }
+                    for (candidate, value) in pairs {
+                        let candidate = m.materialize(&candidate)?;
+                        match &candidate {
+                            Value::Nil if types.contains(Types::NIL) => {}
+                            Value::Nil | Value::Integer(_) | Value::Bool(_) | Value::Symbol(_) => {
+                                continue
+                            }
+                            _ if m.expressions.borrow().literal_content(&candidate).is_some() => {}
+                            _ => {
+                                return Err(
+                                    "symbolic Hash lookup requires source-known String keys".into(),
+                                )
+                            }
+                        }
+                        if let Some((bytes, mode)) = &literal {
+                            let other = m.expressions.borrow().literal_content(&candidate);
+                            if other.is_some_and(|(raw, encoding)| {
+                                raw == *bytes && (raw.is_ascii() || encoding == *mode)
+                            }) {
+                                return returning(m, value, destination);
+                            }
+                            continue;
+                        }
+                        let test =
+                            operation(m, PureOp::Equal, vec![key.clone(), candidate], Types::BOOL);
+                        match m.resolve(&test).truth_known() {
+                            Some(true) => return returning(m, value, destination),
+                            Some(false) => {}
+                            None => {
+                                return Ok(Some(Step::Refine {
+                                    value: test,
+                                    nil_test: false,
+                                }))
+                            }
+                        }
+                    }
+                    if crate::hash_defaults::callback(&default).is_some() {
+                        return m.call(receiver.clone(), "default", vec![key.clone()], Value::Nil,
+                                      false, vec![], destination).map(Some);
+                    }
+                    return returning(m, default, destination);
+                }
+            }
+        }
+        if args.is_empty()
+            && *block != Value::Nil
+            && ((name == "each" && object.kind == "Array" && object.data.is_empty())
+                || (matches!(name, "each" | "each_pair" | "each_key" | "each_value")
+                    && object.kind == "Hash"
+                    && object.pairs.is_empty()))
+        {
+            let class = object.class.clone();
+            verify(m, &class, name, implicit)?;
+            return returning(m, receiver.clone(), destination);
+        }
+    }
+    if expr::types(receiver) != Some(Types::ARRAY) {
+        return Ok(None);
+    }
+    if matches!(
+        name,
+        "class" | "is_a?" | "kind_of?" | "instance_of?" | "respond_to?" | "equal?"
+    ) {
+        return Ok(None);
+    }
+    verify(m, "Array", name, implicit)?;
+    let r = receiver.clone();
+    let no_block = *block == Value::Nil;
+    if let ("reduce" | "inject", [initial, Value::Symbol(selector)], Value::Nil) = (name, args, block) {
+        if selector.as_ref() == "+" {
+            if let Some(result) = sum_mapped_integers(m, r.clone(), initial, name)? {
+                return returning(m, result, destination);
+            }
+        }
+    }
+    if no_block {
+        if let Some(step) = crate::array_slices::send(m, receiver, name, args, destination)? {
+            return Ok(Some(step));
+        }
+        if let Some(step) = crate::array_edits::send(m, receiver, name, args, destination)? {
+            return Ok(Some(step));
+        }
+    }
+    if let (true, [], "size" | "length" | "empty?") = (no_block, args, name) {
+        let (op, types) = if name == "empty?" {
+            (PureOp::Empty, Types::BOOL)
+        } else {
+            (PureOp::ByteSize, Types::INT)
+        };
+        return returning(m, operation(m, op, vec![r], types), destination);
+    }
+    let (element, encoding) = m
+        .expressions
+        .borrow()
+        .element(receiver)
+        .ok_or("Array element domain is unknown")?;
+    if matches!(name, "map!" | "collect!") && args.is_empty() && !no_block {
+        return map_runtime(m, r, block, name, (element, encoding), destination);
+    }
+    let result = match (name, args, no_block) {
+        ("dup", [], true) => {
+            verify(m, "Array", "initialize_dup", true)?;
+            verify(m, "Array", "initialize_copy", true)?;
+            m.expressions
+                .borrow_mut()
+                .fresh(Expr::ArrayCopy { value: r }, Types::ARRAY)
+        }
+        ("to_a" | "to_ary", [], true) => r,
+        ("nil?" | "!", [], true) => Value::Bool(false),
+        ("any?" | "all?", [], true) if element == Types::BYTES => {
+            if name == "all?" {
+                Value::Bool(true)
+            } else {
+                let empty = operation(m, PureOp::Empty, vec![r], Types::BOOL);
+                operation(m, PureOp::Not, vec![empty], Types::BOOL)
+            }
+        }
+        ("first" | "last", [], true) => {
+            let index = Value::int(if name == "first" { 0 } else { -1 });
+            let types = m.expressions.borrow().span_element(&r, &index).unwrap_or(element.union(Types::NIL));
+            let item = operation(m, PureOp::ArrayAt, vec![r.clone(), index], types);
+            if let (Value::Dynamic { id, .. }, Some(frame)) = (&r, m.stack.last_mut()) {
+                if name == "first" && element == Types::BYTES && frame.fresh_split == Some((*id, frame.pc)) {
+                    frame.fresh_split = None;
+                    let copy = m.expressions.borrow_mut().fresh(Expr::Copy { value: item }, Types::OPTIONAL_BYTES);
+                    return returning(m, copy, destination);
+                }
+            }
+            item
+        }
+        ("[]" | "at" | "slice", [index], true) if expr::types(index) == Some(Types::INT) => {
+            if matches!(index, Value::Integer(n) if n.to_i64().is_none()) {
+                Value::Nil
+            } else {
+                let types = m.expressions.borrow().span_element(&r, index).unwrap_or(element.union(Types::NIL));
+                operation(m, PureOp::ArrayAt, vec![r, index.clone()], types)
+            }
+        }
+        ("include?", [needle], true)
+            if element == Types::BYTES
+                && expr::types(needle).is_some_and(|t| t.subset(Types::OPTIONAL_BYTES)) =>
+        {
+            verify(m, "String", "==", false)?;
+            operation(
+                m,
+                PureOp::ArrayInclude,
+                vec![r, needle.clone()],
+                Types::BOOL,
+            )
+        }
+        ("compact" | "compact!", [], true) => {
+            if name == "compact!" {
+                if !crate::array_edits::private_scalar(m, &r) {
+                    return Err("runtime compact! needs a private scalar Array".into());
+                }
+                crate::array_edits::mutable(m, &r)?;
+                let has_nil = if element.contains(Types::NIL) {
+                    operation(m, PureOp::ArrayInclude, vec![r.clone(), Value::Nil], Types::BOOL)
+                } else {
+                    Value::Bool(false)
+                };
+                match crate::branch_facts::known(m, &has_nil) {
+                    Some(false) => return returning(m, Value::Nil, destination),
+                    Some(true) => {}
+                    None => return Ok(Some(Step::Refine { value: has_nil, nil_test: false })),
+                }
+            }
+            let mut arena = m.expressions.borrow_mut();
+            let parameter = arena.fresh(
+                Expr::Parameter { encoding, valid: false, pair: None, private_pair: false },
+                element,
+            );
+            let Value::Dynamic { id: parameter, .. } = parameter else { unreachable!("array formal") };
+            let filtered = arena.fresh(
+                Expr::Iterate { array: r.clone(), parameter, body: Value::Nil, guard: None, mode: Iteration::Compact },
+                Types::ARRAY,
+            );
+            if name == "compact!" {
+                m.state = m.state.put_alias(r, filtered.clone())?;
+            }
+            filtered
+        }
+        ("join", [separator], true) if element == Types(0) && expr::types(separator) == Some(Types::BYTES) => {
+            m.expressions.borrow_mut().encoded(Value::text(""), Encoding::Ascii, Types::BYTES)
+        }
+        ("join", [separator], true) if element == Types::BYTES && expr::types(separator) == Some(Types::BYTES) => {
+            let arena = m.expressions.borrow();
+            let ascii = arena
+                .literal_content(separator)
+                .is_some_and(|(b, _)| b.is_ascii());
+            let compatible = encoding.is_some() && (ascii || encoding == arena.encoding(separator));
+            drop(arena);
+            if !compatible {
+                return crate::string_join::checked_dense(m, r, separator, destination);
+            }
+            operation(
+                m,
+                PureOp::ArrayJoin,
+                vec![r, separator.clone()],
+                Types::BYTES,
+            )
+        }
+        ("join", [] | [_], true) if element.subset(Types(15)) => {
+            let separator = match args {
+                [] | [Value::Nil] => Value::text(""),
+                [value] if expr::types(value) == Some(Types::BYTES) => value.clone(),
+                _ => return Ok(None),
+            };
+            for (domain, _, owner) in expr::CLASS_DOMAINS {
+                if !element.contains(domain) || domain == Types::BYTES { continue; }
+                for conversion in ["to_str", "to_ary"] {
+                    if crate::reflection::presence(&m.world, owner, conversion)?.0 {
+                        return Err("Array join needs analyzed element conversion".into());
+                    }
+                }
+                verify(m, owner, "to_s", false)?;
+            }
+            let strings = if element == Types::BYTES || element == Types(0) {
+                r
+            } else {
+                let mut arena = m.expressions.borrow_mut();
+                let argument = arena.fresh(
+                    Expr::Parameter { encoding, valid: false, pair: None, private_pair: false }, element,
+                );
+                let Value::Dynamic { id: parameter, .. } = argument else { unreachable!("array formal") };
+                let body = arena.apply(PureOp::ToString, vec![argument], Types::BYTES);
+                arena.fresh(
+                    Expr::Iterate { array: r, parameter, body, guard: None, mode: Iteration::Map }, Types::ARRAY,
+                )
+            };
+            return crate::string_join::checked_dense(m, strings, &separator, destination);
+        }
+        ("reduce" | "inject", [initial], false) if matches!(block, Value::Block { .. }) => {
+            verify(m, "Array", "each", false)?;
+            let (result, early_return) = fold(m, r, initial, block, element, encoding)?;
+            if let Some(home) = early_return {
+                let stopped = operation(
+                    m,
+                    PureOp::Equal,
+                    vec![result.clone(), Value::Bool(false)],
+                    Types::BOOL,
+                );
+                let test = operation(m, PureOp::Not, vec![stopped], Types::BOOL);
+                let Value::Dynamic { id, types } = result else {
+                    return Err("checked reduce result is missing".into());
+                };
+                return Ok(Some(Step::Checked {
+                    success_alias: None,
+                    test,
+                    result: Value::Dynamic {
+                        id,
+                        types: Types(types.0 & !Types::BOOL.0),
+                    },
+                    destination,
+                    failure: Completion::Control(Value::Transfer {
+                        kind: "nonlocal_return".into(),
+                        target: Box::new(home),
+                        value: Box::new(Value::Bool(false)),
+                    }),
+                }));
+            }
+            result
+        }
+        ("reduce" | "inject", [initial, operation @ Value::Symbol(_)], true)
+            if element.subset(Types::BYTES) && expr::types(initial) == Some(Types::BYTES)
+                && matches!(operation, Value::Symbol(name) if name.as_ref() == "+") =>
+        {
+            crate::array_symbol::verify_reduce(m, name, "String")?;
+            if element == Types(0) {
+                initial.clone()
+            } else {
+                let result = string_fold(m, r, initial, encoding, false)?;
+                if m.rack_resources && !m.pure_array_callback {
+                    return ordered_fold(m, result, destination);
+                }
+                result
+            }
+        }
+        ("reverse_each", [], false) if m.rack_resources
+            && crate::rack_forwarded::scheme_block(m, block) =>
+        {
+            return reverse_return(m, r, block, element, encoding, destination);
+        }
+        (
+            "map" | "collect" | "select" | "filter" | "reject" | "any?" | "all?" | "each",
+            [],
+            false,
+        ) => {
+            let mode = match name {
+                "map" | "collect" => Iteration::Map,
+                "select" | "filter" => Iteration::Select,
+                "reject" => Iteration::Reject,
+                "any?" => Iteration::Any,
+                "all?" => Iteration::All,
+                _ => Iteration::Map,
+            };
+            for helper in ["each", "length", "[]"] {
+                verify(m, "Array", helper, false)?;
+            }
+            let valid = m.expressions.borrow().element_valid(receiver);
+            if matches!(name, "map" | "collect")
+                && m.rack_resources
+                && (m.array_callback_depth == 0 || crate::return_region::native_body(m))
+                && crate::rack_forwarded::authority_port_block(m, block)
+            {
+                return crate::host_each::analyze_block_map(
+                    m, r, block, name, (element, encoding), destination,
+                ).map(Some);
+            }
+            if name == "each"
+                && m.rack_resources
+                && matches!(block, Value::Block { rid, .. } if m.records[rid].symbols.iter()
+                    .any(|name| matches!(name.as_str(), "[]=" | "store" | "normalize_params" | "slice!" | "delete" | "__delete" | "clear")))
+            {
+                let target = captured_collection(m, block, "Hash")?;
+                return crate::host_each::analyze(
+                    m, r, block, target, element, encoding, valid, destination,
+                ).map(Some);
+            }
+            if name == "each" && m.rack_resources {
+                if let Some(target) = captured_merge_target(m, block)? {
+                    return crate::host_each::analyze(
+                        m, r, block, Some(target), element, encoding, valid, destination,
+                    ).map(Some);
+                }
+                if let Some(target) = forwarded_hash_target(m, block)? {
+                    return crate::host_each::analyze(
+                        m, r, block, Some(target), element, encoding, valid, destination,
+                    ).map(Some);
+                }
+            }
+            if name == "each" && element == Types::BYTES {
+                if m.rack_resources {
+                    if let Some(target) = crate::host_each::target(m, block)? {
+                        return crate::host_each::analyze(
+                            m,
+                            r,
+                            block,
+                            Some(target),
+                            element,
+                            encoding,
+                            valid,
+                            destination,
+                        )
+                        .map(Some);
+                    }
+                }
+                if let (Some(encoding), Some(captured)) = (encoding, captured_array(m, block)?) {
+                    carry_array(m, r.clone(), block, captured, encoding, valid)?;
+                    return returning(m, r, destination);
+                }
+            }
+            let checked_map = (name == "map" || name == "collect"
+                && matches!(block, Value::Symbol(name) if name.as_ref() == "bytesize"))
+                && m.array_callback_depth == 0 && m.rack_resources;
+            if checked_map {
+                verify(m, "Array", "<<", false)?;
+                verify(m, "Array", "block_given?", true)?;
+                verify(m, "Integer", "<", false)?;
+                verify(m, "Integer", "+", false)?;
+            }
+            let arena = m.expressions.borrow();
+            let (pair, private_pair) =
+                (arena.element_pair(receiver), arena.private_pairs(receiver));
+            let d1_rows = matches!(arena.wire_shape(receiver), Some(crate::host::Scalar::List(rows))
+                if **rows == crate::host::Scalar::D1Row);
+            drop(arena);
+            let (parameter, argument) = if d1_rows {
+                let argument = m.expressions.borrow_mut().fresh(
+                    Expr::HeapParameter { values: crate::host::D1_COLUMN_TYPES }, Types::HASH,
+                );
+                let Value::Dynamic { id, .. } = argument else { unreachable!("D1 row formal") };
+                (id, argument)
+            } else {
+                formal_with_pair(m, element, encoding, valid, pair, private_pair)
+            };
+            let callback_mode = if matches!(name, "map" | "collect") {
+                CallbackMode::Map { checked: checked_map }
+            } else {
+                CallbackMode::Total
+            };
+            let body = summarize(m, block, vec![argument], parameter, None, callback_mode)?;
+            if name == "each" {
+                // This body is total and cannot modify state or emit an effect.
+                return returning(m, r, destination);
+            }
+            let result_type = if matches!(mode, Iteration::Any | Iteration::All) {
+                Types::BOOL
+            } else {
+                Types::ARRAY
+            };
+            let lowered_type = if body.failure.is_some() {
+                result_type.union(Types::NIL)
+            } else {
+                result_type
+            };
+            let result = m.expressions.borrow_mut().fresh(
+                Expr::Iterate {
+                    array: r,
+                    parameter,
+                    body: body.value,
+                    guard: body.failure.as_ref().map(|_| body.valid.into()),
+                    mode,
+                },
+                lowered_type,
+            );
+            if let Some(failure) = body.failure {
+                return checked_map_result(m, result, failure, name, destination, !m.pure_array_callback);
+            }
+            if mode == Iteration::Map && m.rack_resources && !m.pure_array_callback
+                && matches!(block, Value::Symbol(name) if name.as_ref() == "bytesize")
+            {
+                return ordered_fold(m, result, destination);
+            }
+            result
+        }
+        _ => return Ok(None),
+    };
+    returning(m, result, destination)
+}
+
+/// Evaluate a total callback over the shared Array's current items at the send.
+pub(crate) fn scan_shared(
+    m: &mut Machine, array: Value, name: &str, args: &[Value], block: &Value,
+    implicit: bool, destination: usize,
+) -> R<Option<Step>> {
+    if let ("reduce" | "inject", [initial, Value::Symbol(selector)], Value::Nil) = (name, args, block) {
+        let element = crate::runtime_hashes::array_domain(m, &array);
+        if selector.as_ref() == "+" && expr::types(initial) == Some(Types::BYTES)
+            && element.contains(Types::BYTES) && element.subset(Types::OPTIONAL_BYTES)
+        {
+            verify(m, "Array", name, implicit)?;
+            crate::array_symbol::verify_reduce(m, name, "String")?;
+            let contents = m.expressions.borrow_mut().fresh(
+                Expr::SharedArrayContents { array, element }, Types::ARRAY,
+            );
+            let (_, item) = formal(m, Types::BYTES, None, false);
+            crate::heap_strings::annotate(&mut m.expressions.borrow_mut(), &item, crate::heap_strings::Slot::Array);
+            let encoding = crate::heap_strings::replacement_mode(m, &item)?;
+            let failure = if element.contains(Types::NIL) {
+                match crate::native_error_messages::nil_string_add::<()>(m, false) {
+                    Err(Failure::Ruby(error)) => Some(Completion::Raise(error)),
+                    Err(error) => return Err(error),
+                    Ok(()) => unreachable!("nil String operand was accepted"),
+                }
+            } else {
+                None
+            };
+            let result = string_fold(m, contents, initial, encoding, failure.is_some())?;
+            if let Some(failure) = failure {
+                let (value, action) = crate::predicate_values::snapshot(m, result)?;
+                let is_nil = operation(m, PureOp::IsNil, vec![value.clone()], Types::BOOL);
+                let test = operation(m, PureOp::Not, vec![is_nil], Types::BOOL);
+                let Value::Dynamic { id, .. } = value else { unreachable!() };
+                return Ok(Some(Step::CheckedHash {
+                    action, test, result: Value::Dynamic { id, types: Types::BYTES }, failure, destination,
+                }));
+            }
+            return ordered_fold(m, result, destination);
+        }
+    }
+    let mode = match (name, args, block) {
+        ("compact", [], Value::Nil) => Some(Iteration::Compact),
+        ("map" | "collect", [], Value::Block { .. } | Value::Symbol(_)) => Some(Iteration::Map),
+        ("select" | "filter", [], Value::Block { .. }) => Some(Iteration::Select),
+        ("reject", [], Value::Block { .. }) => Some(Iteration::Reject),
+        ("any?", [], Value::Block { .. } | Value::Nil) => Some(Iteration::Any),
+        ("all?", [], Value::Block { .. } | Value::Nil) => Some(Iteration::All),
+        ("include?", [_], Value::Nil) | ("reduce" | "inject", [_], Value::Block { .. }) => None,
+        _ => return Ok(None),
+    };
+    let element = crate::runtime_hashes::array_domain(m, &array);
+    let include = name == "include?";
+    if include && (!element.subset(Types::OPTIONAL_BYTES)
+        || !expr::types(&args[0]).is_some_and(|types| types.subset(Types::OPTIONAL_BYTES)))
+    {
+        return Err("shared Array include? needs String or nil operands".into());
+    }
+    verify(m, "Array", name, implicit)?;
+    for helper in ["each", "length", "[]"] {
+        verify(m, "Array", helper, false)?;
+    }
+    if mode == Some(Iteration::Map) {
+        for helper in ["__core_block_given", "__core_array_length", "__core_array_get", "__core_array_push"] {
+            verify(m, "Array", helper, true)?;
+        }
+        for helper in ["<", "+"] {
+            verify(m, "Integer", helper, false)?;
+        }
+    }
+    if matches!(mode, Some(Iteration::Compact | Iteration::Select | Iteration::Reject)) {
+        verify(m, "Array", "<<", false)?;
+    }
+    if include {
+        for (types, _, class) in expr::CLASS_DOMAINS {
+            if element.contains(types) {
+                verify(m, class, "==", false)?;
+            }
+        }
+    } else if mode.is_none() {
+        let scalar = Types::OPTIONAL_BYTES.union(Types::BOOL).union(Types::INT);
+        if !expr::types(&args[0]).is_some_and(|types| types.subset(scalar)) {
+            return Err("shared Array reduce needs a scalar accumulator".into());
+        }
+    }
+    let contents = m.expressions.borrow_mut().fresh(
+        Expr::SharedArrayContents { array, element }, Types::ARRAY,
+    );
+    let result = match mode {
+        Some(mode) => {
+            let (parameter, argument) = formal(m, element, None, false);
+            crate::heap_strings::annotate(&mut m.expressions.borrow_mut(), &argument,
+                crate::heap_strings::Slot::Array);
+            let callback = if *block == Value::Nil {
+                CallbackBody::total(argument)
+            } else {
+                let checked_bytesize = mode == Iteration::Map && !m.pure_array_callback
+                    && matches!(block, Value::Symbol(name) if name.as_ref() == "bytesize");
+                let callback = if checked_bytesize { CallbackMode::Map { checked: true } }
+                    else { CallbackMode::Total };
+                summarize(m, block, vec![argument], parameter, None, callback)?
+            };
+            if mode == Iteration::Map && !expr::types(&callback.value).is_some_and(|types|
+                types.subset(Types::OPTIONAL_BYTES.union(Types::BOOL).union(Types::INT)))
+            {
+                return Err("shared Array map needs a scalar result".into());
+            }
+            let result_type = if matches!(mode, Iteration::Any | Iteration::All) {
+                Types::BOOL
+            } else {
+                Types::ARRAY
+            };
+            let guard = callback.failure.as_ref().map(|_| callback.valid);
+            let types = if guard.is_some() { result_type.union(Types::NIL) } else { result_type };
+            let result = m.expressions.borrow_mut().fresh(Expr::Iterate {
+                array: contents, parameter, body: callback.value, guard: guard.map(Into::into), mode,
+            }, types);
+            if let Some(failure) = callback.failure {
+                return checked_map_result(m, result, failure, name, destination, true);
+            }
+            result
+        }
+        None if include => operation(m, PureOp::ArrayInclude, vec![contents, args[0].clone()], Types::BOOL),
+        None => {
+            let (value, early_return) = fold(m, contents, &args[0], block, element, None)?;
+            let scalar = Types::OPTIONAL_BYTES.union(Types::BOOL).union(Types::INT);
+            if early_return.is_some() || !expr::types(&value).is_some_and(|types| types.subset(scalar)) {
+                return Err("shared Array reduce needs a scalar accumulator".into());
+            }
+            value
+        }
+    };
+    ordered_fold(m, result, destination)
+}
+
+// Capture the accumulator at the Ruby send before a later write can change
+// the array or a shared String read by the callback.
+fn ordered_fold(m: &mut Machine, result: Value, destination: usize) -> R<Option<Step>> {
+    let (value, action) = crate::predicate_values::snapshot(m, result)?;
+    returning(m, value, destination)?;
+    Ok(Some(Step::IteratorHash(action)))
+}
+
+fn map_runtime(
+    m: &mut Machine,
+    array: Value,
+    block: &Value,
+    name: &str,
+    (element, encoding): (Types, Option<Encoding>),
+    destination: usize,
+) -> R<Option<Step>> {
+    if m.array_callback_depth != 0 || !crate::array_edits::private_scalar(m, &array) {
+        return Err("runtime map! needs a private scalar Array".into());
+    }
+    crate::array_edits::mutable(m, &array)?;
+    let valid = m.expressions.borrow().element_valid(&array);
+    for (owner, helper, implicit) in [
+        ("Array", "block_given?", true), ("Array", "frozen?", true),
+        ("Array", "length", false), ("Array", "[]", false), ("Array", "[]=", false),
+        ("Integer", "<", false), ("Integer", "+", false),
+    ] {
+        verify(m, owner, helper, implicit)?;
+    }
+    let (parameter, item) = formal(m, element, encoding, valid);
+    let (body, mode) = summarize_live_map(m, &array, block, item, parameter, (element, encoding), valid)?;
+    let mut arena = m.expressions.borrow_mut();
+    let mapped = arena.fresh(
+        Expr::Iterate {
+            array: array.clone(),
+            parameter,
+            body: body.value,
+            guard: body.failure.as_ref().map(|_| body.valid.into()),
+            mode,
+        },
+        Types::ARRAY,
+    );
+    let Some(failure) = body.failure else {
+        drop(arena);
+        m.state = m.state.put_alias(array, mapped.clone())?;
+        return returning(m, mapped, destination);
+    };
+    let length = |arena: &mut expr::Expressions, value| {
+        arena.apply(PureOp::ByteSize, vec![value], Types::INT)
+    };
+    let expected = length(&mut arena, array.clone());
+    let written = length(&mut arena, mapped.clone());
+    let test = arena.apply(PureOp::Equal, vec![expected, written], Types::BOOL);
+    let partial = arena.fresh(
+        Expr::ArrayWithPrefix { original: array.clone(), prefix: mapped.clone() },
+        Types::ARRAY,
+    );
+    drop(arena);
+    let failure = map_failure(m, failure, name)?;
+    m.state = m.state.put_alias(array.clone(), partial)?;
+    Ok(Some(Step::Checked {
+        test,
+        result: mapped,
+        failure,
+        destination,
+        success_alias: Some(array),
+    }))
+}
+
+fn summarize_live_map(
+    m: &mut Machine,
+    array: &Value,
+    block: &Value,
+    item: Value,
+    parameter: ExprId,
+    mut domain: (Types, Option<Encoding>),
+    mut valid: bool,
+) -> R<(CallbackBody, Iteration)> {
+    loop {
+        let live = m.expressions.borrow_mut().fresh(
+            Expr::ArrayParameter { element: domain.0, encoding: domain.1, valid },
+            Types::ARRAY,
+        );
+        let prior = m.state.aliases.insert(array.clone(), live.clone());
+        let analysis = summarize(
+            m, block, vec![item.clone()], parameter, None, CallbackMode::Map { checked: true },
+        );
+        if let Some(prior) = prior {
+            m.state.aliases.insert(array.clone(), prior);
+        } else {
+            m.state.aliases.remove(array);
+        }
+        let body = analysis?;
+        let arena = m.expressions.borrow();
+        let mapped = expr::types(&body.value).ok_or("map! needs scalar elements")?;
+        let next = expr::join_element_types(domain, (mapped, arena.encoding(&body.value)));
+        let next_valid = valid && (!mapped.contains(Types::BYTES) || arena.known_valid(&body.value));
+        // During a callback the alias may expose both original and converted
+        // elements. Type alternatives only grow and encoding facts only weaken.
+        if (next, next_valid) != (domain, valid) {
+            (domain, valid) = (next, next_valid);
+            continue;
+        }
+        let Value::Dynamic { id, .. } = live else { unreachable!("array formal") };
+        let mut pending = vec![body.value.clone(), body.valid.clone()];
+        let mut visited = BTreeSet::new();
+        while let Some(value) = pending.pop() {
+            let Value::Dynamic { id: source, .. } = value else { continue };
+            if source == id {
+                return Ok((body, Iteration::MapLive(id)));
+            }
+            if visited.insert(source) {
+                arena.nodes[source.0 as usize].visit_inputs(|value| pending.push(value.clone()));
+            }
+        }
+        return Ok((body, Iteration::MapPrefix));
+    }
+}
+
+pub(crate) fn flatten(
+    m: &mut Machine,
+    value: &Value,
+    depth: i64,
+    path: &mut Vec<u64>,
+    result: &mut Vec<Value>,
+) -> R<bool> {
+    let id = value.local()?;
+    if path.len() >= 256 {
+        return Err("Array flatten depth exceeds static budget".into());
+    }
+    if depth < 0 && path.contains(&id) {
+        return Err(Failure::Ruby(Value::error("ArgumentError")));
+    }
+    path.push(id);
+    let items = m.state.object(value)?.data.clone();
+    let mut changed = false;
+    for item in items {
+        if result.len() >= 4096 {
+            return Err("Array flatten result exceeds static budget".into());
+        }
+        if depth == 0 {
+            result.push(item);
+            continue;
+        }
+        let item = m.materialize(&item)?;
+        if matches!(&item, Value::Dynamic { types, .. } if types.contains(Types::ARRAY) && *types != Types::ARRAY)
+            || matches!(&item, Value::Pointer { .. } | Value::Record(_, _))
+        {
+            return Err("Array flatten requires a known nested value type".into());
+        }
+        let owner = m.world.owner(&item, &m.state)?;
+        if owner == "Array" {
+            if !matches!(&item, Value::Local(id) if !m.state.runtime_arrays.contains_key(id)) {
+                return Err("Array flatten needs a source-known nested Array".into());
+            }
+            changed = true;
+            flatten(
+                m,
+                &item,
+                if depth < 0 { -1 } else { depth - 1 },
+                path,
+                result,
+            )?;
+        } else {
+            verify(m, &owner, "__array_try_to_ary", true)?;
+            if m.world
+                .ancestors(&owner)?
+                .iter()
+                .any(|name| name == "Array")
+                || crate::reflection::presence(&m.world, &owner, "to_ary")?.0
+            {
+                return Err("Array flatten needs analyzed to_ary dispatch".into());
+            }
+            result.push(item);
+        }
+    }
+    path.pop();
+    Ok(changed)
+}
+
+/// These operations know the Array layout even when its elements come from the request.
+fn finite_methods(
+    m: &mut Machine, receiver: &Value, name: &str, args: &[Value], implicit: bool,
+    destination: usize,
+) -> R<Option<Step>> {
+    if !matches!((name, args),
+        ("first" | "last" | "delete_at" | "shift" | "rotate" | "rotate!", [Value::Integer(_)])
+        | ("reverse" | "reverse!" | "compact" | "compact!" | "rotate" | "rotate!" | "shift", [])
+        | ("concat" | "unshift", _)
+        | ("index" | "rindex", [_]))
+        || crate::collection_equality::known_kind(m, receiver)? != Some("Array")
+    {
+        return Ok(None);
+    }
+    let object = m.state.object(receiver)?;
+    let owner = object.class.clone();
+    let mut items = object.data.clone();
+    verify(m, &owner, name, implicit)?;
+    let result = match (name, args) {
+        ("first" | "last", [Value::Integer(count)]) => {
+            if count.sign() == num_bigint::Sign::Minus {
+                return Err(crate::array_edits::error("ArgumentError", Value::text("negative array size")));
+            }
+            let count = count.to_usize().unwrap_or(items.len()).min(items.len());
+            if name == "last" { items.drain(..items.len() - count); }
+            else { items.truncate(count); }
+            let (array, state) = m.state.allocate("Array", "Array", Default::default(), items);
+            m.state = state;
+            array
+        }
+        ("reverse", []) => {
+            items.reverse();
+            let (array, state) = m.state.allocate("Array", "Array", Default::default(), items);
+            m.state = state;
+            array
+        }
+        ("reverse!", []) => {
+            if items.len() > 1 {
+                crate::array_edits::mutable(m, receiver)?;
+                items.reverse();
+                m.state = m.state.replace_data(receiver, items)?;
+            }
+            receiver.clone()
+        }
+        ("compact" | "compact!", []) => {
+            if name == "compact!" {
+                crate::array_edits::mutable(m, receiver)?;
+            }
+            let before = items.len();
+            let mut kept = Vec::with_capacity(before);
+            for item in items {
+                let is_nil = operation(m, PureOp::IsNil, vec![item.clone()], Types::BOOL);
+                match crate::branch_facts::known(m, &is_nil) {
+                    Some(true) => {}
+                    Some(false) => kept.push(item),
+                    None => return Ok(Some(Step::Refine { value: is_nil, nil_test: false })),
+                }
+            }
+            if name == "compact!" {
+                if kept.len() == before {
+                    Value::Nil
+                } else {
+                    m.state = m.state.replace_data(receiver, kept)?;
+                    receiver.clone()
+                }
+            } else {
+                let (array, state) = m.state.allocate("Array", "Array", Default::default(), kept);
+                m.state = state;
+                array
+            }
+        }
+        ("rotate" | "rotate!", _) => {
+            let count = crate::array_edits::rotation_count(m, args)?;
+            let count = count.small().map_err(|_| "finite Array rotation needs a known Integer count")?;
+            if name == "rotate!" {
+                crate::array_edits::mutable(m, receiver)?;
+            }
+            if !items.is_empty() {
+                let offset = count.rem_euclid(items.len() as i64) as usize;
+                items.rotate_left(offset);
+            }
+            if name == "rotate!" {
+                m.state = m.state.replace_data(receiver, items)?;
+                receiver.clone()
+            } else {
+                let (array, state) = m.state.allocate("Array", "Array", Default::default(), items);
+                m.state = state;
+                array
+            }
+        }
+        ("shift", []) => {
+            crate::array_edits::mutable(m, receiver)?;
+            if items.is_empty() {
+                Value::Nil
+            } else {
+                let item = items.remove(0);
+                m.state = m.state.replace_data(receiver, items)?;
+                item
+            }
+        }
+        ("shift", [Value::Integer(count)]) => {
+            let count = count.to_i64().ok_or("Array shift count outside i64")?;
+            crate::array_edits::mutable(m, receiver)?;
+            if count < 0 && !items.is_empty() {
+                return Err(crate::array_edits::error("ArgumentError", Value::text("negative array shift")));
+            }
+            let count = usize::try_from(count).unwrap_or(0).min(items.len());
+            let taken = items.drain(..count).collect();
+            let (array, state) = m.state.allocate("Array", "Array", Default::default(), taken);
+            m.state = state.replace_data(receiver, items)?;
+            array
+        }
+        ("unshift", _) => {
+            crate::array_edits::mutable(m, receiver)?;
+            items.splice(0..0, args.iter().cloned());
+            m.state = m.state.replace_data(receiver, items)?;
+            receiver.clone()
+        }
+        ("delete_at", [Value::Integer(index)]) => {
+            let length = items.len() as i64;
+            let Some(index) = index.to_i64().map(|i| if i < 0 { length + i } else { i })
+                .filter(|i| (0..length).contains(i))
+            else { return returning(m, Value::Nil, destination); };
+            crate::array_edits::mutable(m, receiver)?;
+            let item = items.remove(index as usize);
+            m.state = m.state.replace_data(receiver, items)?;
+            item
+        }
+        ("concat", [source]) => {
+            let source = m.materialize(source)?;
+            if crate::collection_equality::known_kind(m, &source)? != Some("Array") {
+                return Err("Array concat needs a known Array operand".into());
+            }
+            crate::array_edits::mutable(m, receiver)?;
+            items.extend_from_slice(&m.state.object(&source)?.data);
+            m.state = m.state.replace_data(receiver, items)?;
+            receiver.clone()
+        }
+        ("concat", _) => return Err(Failure::Ruby(Value::error("ArgumentError"))),
+        ("index" | "rindex", [needle]) => {
+            let mut tests = Vec::new();
+            let mut result = Value::Nil;
+            let reverse = name == "rindex";
+            let mut cursor = if reverse { items.len() } else { 0 };
+            let mut comparisons = 0;
+            loop {
+                let current = &m.state.object(receiver)?.data;
+                let index = if reverse {
+                    let Some(index) = cursor.min(current.len()).checked_sub(1) else { break };
+                    index
+                } else { cursor };
+                let Some(item) = current.get(index).cloned() else { break };
+                if comparisons >= 65536 { return Err("Array index comparison exceeds static budget".into()); }
+                comparisons += 1;
+                if !tests.is_empty() && matches!(item, Value::Local(_) | Value::Saved(_)) {
+                    return Err("conditional Array index lookup needs an ordered callback".into());
+                }
+                let equal = crate::collection_equality::known(m, &item, needle, "==")?;
+                cursor = if reverse { index } else { index + 1 };
+                let index = Value::int(index as i64);
+                match equal {
+                    Value::Bool(false) => continue,
+                    Value::Bool(true) => { result = index; break; }
+                    _ => tests.push((equal, index)),
+                }
+            }
+            let mut arena = m.expressions.borrow_mut();
+            for (equal, index) in tests.into_iter().rev() {
+                result = arena.select(equal, index, result)?;
+            }
+            result
+        }
+        _ => unreachable!("checked finite Array method"),
+    };
+    returning(m, result, destination)
+}
+
+pub(crate) fn concat(m: &mut Machine, left: &Value, right: &Value, implicit: bool) -> R<Option<Value>> {
+    let dynamic = |value: &Value| expr::types(value) == Some(Types::ARRAY);
+    if !dynamic(left) && !dynamic(right) {
+        return Ok(None);
+    }
+    for array in [left, right] {
+        if !dynamic(array)
+            && !matches!(array, Value::Local(id) if m.state.heap[id].kind == "Array" && m.state.heap[id].class == "Array")
+        {
+            return Ok(None);
+        }
+    }
+    verify(m, "Array", "+", implicit)?;
+    verify(m, "Array", "to_ary", false)?;
+    let left = scalar_array(m, left)?;
+    let right = scalar_array(m, right)?;
+    Ok(Some(
+        m.expressions
+            .borrow_mut()
+            .fresh(Expr::ArrayConcat { left, right }, Types::ARRAY),
+    ))
+}
+
+pub(crate) fn scalar_array(m: &mut Machine, array: &Value) -> R<Value> {
+    if expr::types(array) == Some(Types::ARRAY) {
+        return Ok(array.clone());
+    }
+    if let Some(value) = m.state.runtime_arrays.get(&array.local()?) {
+        return Ok(value.clone());
+    }
+    let source = m.state.object(array)?;
+    if source.kind != "Array" || source.class != "Array" {
+        return Err("runtime Array operation requires an exact Array source".into());
+    }
+    let items = source.data.clone();
+    let items = items
+        .iter()
+        .map(|value| m.materialize(value))
+        .collect::<Result<Vec<_>, _>>()?;
+    if items
+        .iter()
+        .any(|value| !expr::types(value).is_some_and(|types| types.subset(Types(15))))
+    {
+        return Err("Array requires represented scalar elements".into());
+    }
+    Ok(m.expressions
+        .borrow_mut()
+        .intern(Expr::ArrayLiteral { items }, Types::ARRAY))
+}
+
+/// Keep the local Array identity when ARYCAT appends a native exception trace.
+pub(crate) fn append_backtrace(m: &mut Machine, target: &Value, tail: &Value) -> R<()> {
+    let Value::Dynamic { id: tail_id, types: Types::ARRAY } = tail else {
+        return Err("splat needs a native exception backtrace".into());
+    };
+    let arena = m.expressions.borrow();
+    if !arena.backtraces.contains(tail_id)
+        || !arena.element(tail).is_some_and(|(types, _)| types == Types::BYTES)
+    {
+        return Err("splat needs a represented exception backtrace".into());
+    }
+    drop(arena);
+    let id = target.local()?;
+    if m.state.frozen.contains(&id) {
+        return Err(crate::array_edits::error("FrozenError", Value::text("can't modify frozen Array")));
+    }
+    if m.iterator_append_target == Some(id) || m.state.runtime_arrays.contains_key(&id) {
+        return Err("splat into a carried Array needs loop state lowering".into());
+    }
+    let prefix = scalar_array(m, target)?;
+    let arena = m.expressions.borrow();
+    let Value::Dynamic { id: prefix_id, .. } = &prefix else { unreachable!("scalar Array view") };
+    let Expr::ArrayLiteral { items } = &arena.nodes[prefix_id.0 as usize] else {
+        return Err("splat target needs a private Array prefix".into());
+    };
+    let items = items.clone();
+    drop(arena);
+    for item in &items {
+        crate::array_edits::retain(m, item)?;
+    }
+    let value = m.expressions.borrow_mut().fresh(
+        Expr::ArrayConcat { left: prefix, right: tail.clone() }, Types::ARRAY,
+    );
+    m.state.runtime_arrays.insert(id, value);
+    Ok(())
+}
+
+#[derive(PartialEq, Eq)]
+struct CallbackFailure {
+    class: std::rc::Rc<str>,
+    message: Value,
+    frames: Vec<String>,
+    cause: Option<Value>,
+}
+
+struct CallbackBody {
+    value: Value,
+    valid: Value,
+    failure: Option<CallbackFailure>,
+    early_return: bool,
+}
+
+enum CallbackMode {
+    Total,
+    Map { checked: bool },
+    Returning(Value),
+    ReverseReturn(Value),
+}
+
+impl CallbackBody {
+    fn returned(arena: &expr::SharedExpressions, value: Value, mode: &CallbackMode) -> Self {
+        if matches!(mode, CallbackMode::Map { .. }) {
+            let converted = crate::decimal_integer::materialize(&mut arena.borrow_mut(), &value);
+            if let Some((value, test)) = converted {
+                let mut body = Self::total(value);
+                if let Some(test) = test {
+                    let Value::Error { class, message, .. } = crate::integer_limits::range_error()
+                    else { unreachable!("RangeError value") };
+                    body.valid = test;
+                    body.failure = Some(CallbackFailure { class, message: *message, frames: vec![], cause: None });
+                }
+                return body;
+            }
+        }
+        Self::total(value)
+    }
+
+    fn total(value: Value) -> Self {
+        Self {
+            value,
+            valid: Value::Bool(true),
+            failure: None,
+            early_return: false,
+        }
+    }
+}
+
+fn checked_map_result(
+    m: &mut Machine,
+    result: Value,
+    failure: CallbackFailure,
+    name: &str,
+    destination: usize,
+    ordered: bool,
+) -> R<Option<Step>> {
+    let failure = map_failure(m, failure, name)?;
+    let (result, action) = if ordered {
+        let (value, action) = crate::predicate_values::snapshot(m, result)?;
+        (value, Some(action))
+    } else {
+        (result, None)
+    };
+    let nil = operation(m, PureOp::IsNil, vec![result.clone()], Types::BOOL);
+    let test = operation(m, PureOp::Not, vec![nil], Types::BOOL);
+    let Value::Dynamic { id, .. } = result else {
+        return Err("checked iterator needs a runtime result".into());
+    };
+    let result = Value::Dynamic { id, types: Types::ARRAY };
+    Ok(Some(match action {
+        Some(action) => Step::CheckedHash { action, test, result, failure, destination },
+        None => Step::Checked { success_alias: None, test, result, failure, destination },
+    }))
+}
+
+fn map_failure(m: &mut Machine, failure: CallbackFailure, name: &str) -> R<Completion> {
+    let entry = format!("Array#{name}");
+    let id = m.world.snapshot["core_methods"][&entry]
+        .as_u64()
+        .ok_or("canonical Array#map missing")?;
+    let record = m.records.get(&id).ok_or("Array#map record")?;
+    let mut sites = record
+        .instructions
+        .iter()
+        .filter(|ins| ins.op == crate::opcode::Opcode::BlockCall);
+    let pc = sites
+        .next()
+        .filter(|_| sites.next().is_none())
+        .ok_or("Array#map yield site")?
+        .pc;
+    let mut frames = failure.frames;
+    frames.push(crate::backtrace_values::frame_text(
+        m,
+        id,
+        pc,
+        Some(&entry),
+    )?);
+    frames.extend(crate::backtrace_values::frames(m)?);
+    let message = match failure.message {
+        message @ Value::Bytes(_) => m.expressions.borrow_mut().fresh_copy(message),
+        message => message,
+    };
+    let trace = if let Some(caller) = m.native_frame.as_ref().map(|frame| frame.trace.clone()) {
+        crate::backtrace_values::prepend(m, frames, Some(caller))
+    } else {
+        crate::backtrace_values::allocate(m, frames)?
+    };
+    let error = Value::Error {
+        class: failure.class,
+        message: Box::new(message),
+        identity: Box::new(Value::Nil),
+        cause_explicit: failure.cause.is_some(),
+        cause: Box::new(failure.cause.unwrap_or(Value::Nil)),
+        backtrace: Box::new(trace),
+    };
+    Ok(Completion::Raise(error))
+}
+
+pub(crate) fn formal(
+    m: &Machine,
+    ty: Types,
+    encoding: Option<Encoding>,
+    valid: bool,
+) -> (ExprId, Value) {
+    formal_with_pair(m, ty, encoding, valid, None, false)
+}
+
+pub(crate) fn formal_with_pair(
+    m: &Machine,
+    ty: Types,
+    encoding: Option<Encoding>,
+    valid: bool,
+    pair: Option<PairShape>,
+    private_pair: bool,
+) -> (ExprId, Value) {
+    let value = m.expressions.borrow_mut().fresh(
+        Expr::Parameter {
+            encoding,
+            valid,
+            pair,
+            private_pair,
+        },
+        ty,
+    );
+    let Value::Dynamic { id, .. } = &value else {
+        unreachable!("formal allocation")
+    };
+    (*id, value)
+}
+
+fn reverse_return(
+    m: &mut Machine, array: Value, block: &Value, element: Types,
+    encoding: Option<Encoding>, destination: usize,
+) -> R<Option<Step>> {
+    let Value::Block { frame, .. } = block else {
+        return Err("reverse_each requires a lexical block".into());
+    };
+    let home = m.state.object(&Value::Local(*frame))?.ivars.get("return_home")
+        .filter(|home| m.stack.iter().any(|frame| &frame.frame == *home))
+        .cloned().ok_or("reverse_each requires an active lexical return target")?;
+    for (owner, name, implicit) in [
+        ("Array", "block_given?", true), ("Array", "length", true), ("Array", "[]", true),
+        ("Integer", "-", false), ("Integer", ">=", false),
+    ] {
+        verify(m, owner, name, implicit)?;
+    }
+    let valid = m.expressions.borrow().element_valid(&array);
+    let (parameter, argument) = formal(m, element, encoding, valid);
+    let body = summarize(m, block, vec![argument], parameter, None, CallbackMode::ReverseReturn(home.clone()))?;
+    if !body.early_return {
+        return returning(m, array, destination);
+    }
+    let found = m.expressions.borrow_mut().fresh(Expr::Iterate {
+        array: array.clone(), parameter, body: body.value, guard: None, mode: Iteration::ReverseReturn,
+    }, Types::OPTIONAL_BYTES);
+    let test = operation(m, PureOp::IsNil, vec![found.clone()], Types::BOOL);
+    let Value::Dynamic { id, .. } = found else { unreachable!() };
+    Ok(Some(Step::Checked {
+        success_alias: None,
+        test,
+        result: array,
+        destination,
+        failure: Completion::Control(Value::Transfer {
+            kind: "nonlocal_return".into(),
+            target: Box::new(home),
+            value: Box::new(Value::Dynamic { id, types: Types::BYTES }),
+        }),
+    }))
+}
+
+/// Sum a private mapped Array when the item and every partial total fit int61.
+fn sum_mapped_integers(
+    m: &mut Machine, array: Value, initial: &Value, selector: &str,
+) -> R<Option<Value>> {
+    let bounds = {
+        let arena = m.expressions.borrow();
+        arena.mapped_integer_sum_bounds(&array, initial)
+    };
+    let Some(bounds) = bounds else { return Ok(None) };
+    let (low, high) = bounds.total;
+    crate::array_symbol::verify_reduce(m, selector, "Integer")?;
+    let (parameter, item) = formal(m, Types::INT, None, false);
+    let (accumulator, carried) = formal(m, Types::INT, None, false);
+    let mut arena = m.expressions.borrow_mut();
+    let carried = arena.apply(PureOp::BoundedInteger { low, high }, vec![carried], Types::INT);
+    let item = arena.apply(PureOp::BoundedInteger {
+        low: bounds.item.0, high: bounds.item.1,
+    }, vec![item], Types::INT);
+    let body = arena.apply(PureOp::Add, vec![carried, item], Types::INT);
+    let value = arena.fresh(Expr::Fold {
+        array, initial: initial.clone(), parameter, accumulator, body: body.into(),
+        halt_on_false: false, halt_on_nil: false,
+    }, Types::INT);
+    Ok(Some(arena.apply(PureOp::BoundedInteger { low, high }, vec![value], Types::INT)))
+}
+
+fn string_fold(
+    m: &mut Machine,
+    array: Value,
+    initial: &Value,
+    element_encoding: Option<Encoding>,
+    nullable_item: bool,
+) -> R<Value> {
+    let (encoding, valid) = {
+        let arena = m.expressions.borrow();
+        let encoding = arena.encoding(initial).filter(|mode| Some(*mode) == element_encoding)
+            .ok_or("runtime String reduce with :+ needs a single common encoding")?;
+        (encoding, arena.known_valid(initial) && arena.element_valid(&array))
+    };
+    verify(m, "String", "__to_str", false)?;
+    verify(m, "String", "__core_string_add", true)?;
+    let (accumulator, carried) = formal(m, Types::BYTES, Some(encoding), valid);
+    let result_types = if nullable_item { Types::OPTIONAL_BYTES } else { Types::BYTES };
+    let (parameter, item) = formal(m, result_types, Some(encoding), valid);
+    let mut arena = m.expressions.borrow_mut();
+    let joined = arena.apply(PureOp::Concat, vec![carried, item.clone()], Types::BYTES);
+    let body = if nullable_item {
+        let nil = arena.apply(PureOp::IsNil, vec![item], Types::BOOL);
+        arena.select(nil, Value::Nil, joined)?
+    } else {
+        joined
+    };
+    Ok(arena.fresh(Expr::Fold {
+        array, initial: initial.clone(), parameter, accumulator, body: body.into(), halt_on_false: false, halt_on_nil: nullable_item,
+    }, result_types))
+}
+
+fn fold(
+    m: &mut Machine,
+    array: Value,
+    initial: &Value,
+    block: &Value,
+    element: Types,
+    element_encoding: Option<Encoding>,
+) -> R<(Value, Option<Value>)> {
+    let boxed = crate::runtime_hashes::typed_params(m, initial);
+    let initial = boxed.as_ref().unwrap_or(initial);
+    let mut domain = expr::types(initial).ok_or("reduce requires a scalar accumulator")?;
+    let params = domain == Types::QUERY_PARAMS && (m.iterator_append_target.is_some() || m.native_frame.is_some());
+    let (mut encoding, mut valid, element_valid) = {
+        let arena = m.expressions.borrow();
+        (
+            arena.encoding(initial),
+            arena.known_valid(initial),
+            arena.element_valid(&array),
+        )
+    };
+    loop {
+        if !params && domain.contains(Types::ARRAY.union(Types::HASH)) {
+            return Err("reduce requires a scalar accumulator".into());
+        }
+        let (accumulator, carried) = formal(m, domain, encoding, valid);
+        let (parameter, item) = formal(m, element, element_encoding, element_valid);
+        if matches!(&array, Value::Dynamic { id, .. }
+            if matches!(m.expressions.borrow().nodes[id.0 as usize], Expr::SharedArrayContents { .. }))
+        {
+            crate::heap_strings::annotate(&mut m.expressions.borrow_mut(), &item, crate::heap_strings::Slot::Array);
+        }
+        let mode = if params {
+            CallbackMode::Returning(m.stack.last().ok_or("reduce caller missing")?.frame.clone())
+        } else {
+            CallbackMode::Total
+        };
+        let body = summarize(m, block, vec![carried, item], parameter, None, mode)?;
+        let types = expr::types(&body.value).ok_or("reduce result type unknown")?;
+        let next = domain.union(if body.early_return {
+            Types(types.0 & !Types::BOOL.0)
+        } else {
+            types
+        });
+        let (next_encoding, next_valid) = {
+            let arena = m.expressions.borrow();
+            (
+                encoding.filter(|mode| arena.encoding(&body.value) == Some(*mode)),
+                valid && arena.known_valid(&body.value),
+            )
+        };
+        if (next, next_encoding, next_valid) == (domain, encoding, valid) {
+            let result = m.expressions.borrow_mut().fresh(
+                Expr::Fold {
+                    array,
+                    initial: initial.clone(),
+                    parameter,
+                    accumulator,
+                    body: body.value.into(),
+                    halt_on_false: body.early_return,
+                    halt_on_nil: false,
+                },
+                if body.early_return {
+                    domain.union(Types::BOOL)
+                } else {
+                    domain
+                },
+            );
+            let early_return = body
+                .early_return
+                .then(|| m.stack.last().unwrap().frame.clone());
+            return Ok((result, early_return));
+        }
+        // Finite ascending type union. The two ancillary proofs only weaken.
+        (domain, encoding, valid) = (next, next_encoding, next_valid);
+    }
+}
+
+fn summarize(
+    m: &mut Machine,
+    block: &Value,
+    args: Vec<Value>,
+    parameter: ExprId,
+    carry: Option<u64>,
+    mode: CallbackMode,
+) -> R<CallbackBody> {
+    if m.array_callback_depth >= 32 {
+        return Err("runtime iterator analysis depth limit".into());
+    }
+    let mut entry = m.state.clone();
+    let mut visits = 0u64;
+    loop {
+        let (body, work, widened) =
+            summarize_entry(m, block, &args, parameter, carry, &mode, &entry)?;
+        visits = visits.saturating_add(work);
+        if widened.is_empty() {
+            if carry.is_none() {
+                let ty = expr::types(&body.value).ok_or("iterator returns an unsupported object")?;
+                if !matches!(mode, CallbackMode::Returning(_))
+                    && ty.contains(Types::ARRAY.union(Types::HASH))
+                {
+                    return Err("iterator returning nested Arrays needs aggregate lowering".into());
+                }
+            }
+            m.state = entry;
+            m.nested_analysis_visits = m.nested_analysis_visits.saturating_add(visits);
+            return Ok(body);
+        }
+        // Recheck the body with an unreadable match because the next
+        // iteration can see either the incoming match or an earlier write.
+        for id in widened {
+            entry = entry.write(&Value::Local(id), "backref", crate::loop_backref::unknown())?;
+        }
+    }
+}
+
+fn summarize_entry(
+    m: &Machine,
+    block: &Value,
+    args: &[Value],
+    parameter: ExprId,
+    carry: Option<u64>,
+    mode: &CallbackMode,
+    entry: &State,
+) -> R<(CallbackBody, u64, BTreeSet<u64>)> {
+    let mut child = m.clone();
+    child.state = entry.clone();
+    child.stack.clear();
+    child.effects.clear();
+    child.node_budget = 4096;
+    child.nested_analysis_visits = 0;
+    child.array_callback_depth += 1;
+    child.pure_array_callback = true;
+    child.capture_iterator_backtrace = matches!(mode, CallbackMode::Map { checked: true });
+    if let CallbackMode::Returning(home) | CallbackMode::ReverseReturn(home) = mode {
+        child.outer_homes.push(home.clone());
+        child.iterator_append_target = None;
+    }
+    if matches!(mode, CallbackMode::ReverseReturn(_)) {
+        child.region_materializations = Some(Default::default());
+    }
+    let outer = m.expressions.borrow_mut().scope.replace(parameter);
+    let mut widened = BTreeSet::new();
+    let result = (|| {
+        let plan = match block {
+            Value::Block { rid, receiver, .. } => {
+                child.enter(Call {
+                    rid: *rid,
+                    receiver: receiver.as_ref().clone(),
+                    args: args.to_vec(),
+                    closure: block.clone(),
+                    block: Value::Nil,
+                    entry: None,
+                    keywords: vec![],
+                    destination: 0,
+                })?;
+                let activation = child.stack.last_mut().ok_or("callback activation missing")?;
+                crate::native_ambient::bind(activation, &m.stack);
+                crate::symbolic::analyze(child)?
+            }
+            Value::Symbol(name) if args.len() == 1 => {
+                // Reuse ordinary dispatch, including overrides, with a fresh
+                // dummy frame for the return destination of Symbol#to_proc.
+                verify(&mut child, "Symbol", "to_proc", false)?;
+                if name.as_ref() == "bytesize" {
+                    let types = expr::types(&args[0]);
+                    let checked = matches!(mode, CallbackMode::Map { checked: true });
+                    if types == Some(Types::BYTES) || checked && types.is_some_and(|ty| ty.subset(Types::OPTIONAL_BYTES)) {
+                        // The iterator checks the type and reads the current
+                        // String before any following effect can mutate it.
+                        verify(&mut child, "String", "bytesize", false)?;
+                        verify(&mut child, "String", "__core_string_bytesize", true)?;
+                        let size = operation(m, PureOp::ByteSize, vec![args[0].clone()], Types::INT);
+                        let mut body = CallbackBody::total(size);
+                        if types != Some(Types::BYTES) {
+                            let missing = crate::native_error_messages::missing::<()>(
+                                &mut child, Value::Nil, "NilClass", "bytesize",
+                            );
+                            let error = match missing {
+                                Err(Failure::Ruby(Value::Error { class, message, .. })) =>
+                                    CallbackFailure { class, message: *message, frames: vec![], cause: None },
+                                Err(error) => return Err(error),
+                                Ok(()) => unreachable!("nil has no bytesize"),
+                            };
+                            let nil = operation(m, PureOp::IsNil, vec![args[0].clone()], Types::BOOL);
+                            body.valid = operation(m, PureOp::Not, vec![nil], Types::BOOL);
+                            body.failure = Some(error);
+                        }
+                        return Ok((body, 1));
+                    }
+                }
+                let caller = m.stack.last().ok_or("symbol callback has no caller")?;
+                let mut frame = caller.clone();
+                frame.registers.fill(Value::Nil);
+                frame.pc = 0;
+                frame.handled.clear();
+                frame.exception_contexts.clear();
+                crate::native_ambient::bind(&mut frame, &m.stack);
+                frame.visits.clear();
+                // The dummy frame is never executed. A direct scalar result
+                // uses its destination. A Ruby override runs in a child stack.
+                let (frame_ref, state) = child.state.allocate(
+                    "Object",
+                    "Frame",
+                    Default::default(),
+                    frame.registers.clone(),
+                );
+                child.state = state;
+                frame.frame = frame_ref;
+                child.stack.push(frame);
+                let step =
+                    child.call(args[0].clone(), name, vec![], Value::Nil, false, vec![], 0)?;
+                match step {
+                    Step::Continue => {
+                        let result = child.stack.pop().unwrap().registers[0].clone();
+                        if !invariant(entry, &child.state, &mut Default::default()) || !child.effects.is_empty() {
+                            return Err("symbol iterator changes caller state".into());
+                        }
+                        return Ok((CallbackBody::returned(&m.expressions, result, mode), 1));
+                    }
+                    Step::Call(call) => {
+                        child.stack.clear();
+                        child.enter(call)?;
+                        let activation = child.stack.last_mut().ok_or("symbol activation missing")?;
+                        crate::native_ambient::bind(activation, &m.stack);
+                        crate::symbolic::analyze(child)?
+                    }
+                    _ => return Err(format!("symbol iterator needs a total unary method: {name} on {:?}", expr::types(&args[0])).into()),
+                }
+            }
+            _ => return Err("runtime iterator needs a source block or Symbol".into()),
+        };
+        Ok((
+            pure_result(
+                &plan,
+                plan.root.ok_or("iterator root")?,
+                entry,
+                carry,
+                mode,
+                &crate::control_context::active(&m.stack),
+                &mut widened,
+                &mut Default::default(),
+            )?,
+            plan.instruction_visits,
+        ))
+    })();
+    m.expressions.borrow_mut().scope = outer;
+    result.map(|(body, work)| (body, work, widened))
+}
+
+fn invariant(entry: &State, exit: &State, scan: &mut crate::reference_scan::Scan) -> bool {
+    project_caller(entry, exit, scan) == *entry
+}
+
+pub(crate) fn project_caller(entry: &State, exit: &State, scan: &mut crate::reference_scan::Scan) -> State {
+    // Branch refinement may narrow a value or record a truth observation.
+    // Actual aliases to a new object and writes to an existing object are effects.
+    let mut projected = exit.project_with(&[], entry, false, scan);
+    projected.assumptions = entry.assumptions.clone();
+    projected.aliases.retain(|key, value| {
+        if entry.aliases.contains_key(key) {
+            return true;
+        }
+        let Value::Dynamic { id, .. } = key else {
+            return true;
+        };
+        !matches!(value, Value::Nil | Value::Bool(_))
+            && !matches!(value, Value::Dynamic { id: other, .. } if id == other)
+    });
+    projected.next_id = entry.next_id;
+    projected
+}
+
+fn pure_result(
+    plan: &Plan,
+    id: NodeId,
+    entry: &State,
+    carry: Option<u64>,
+    mode: &CallbackMode,
+    ambient: &Value,
+    widened: &mut BTreeSet<u64>,
+    scan: &mut crate::reference_scan::Scan,
+) -> R<CallbackBody> {
+    match plan.get(id) {
+        Node::Exit(exit) if exit.effects.is_empty() => {
+            if let CallbackMode::ReverseReturn(home) = mode {
+                let value = match &exit.completion {
+                    Completion::Return(_) => Value::Nil,
+                    Completion::Control(Value::Transfer { kind, target, value })
+                        if kind.as_ref() == "nonlocal_return" && target.as_ref() == home
+                            && expr::types(value) == Some(Types::BYTES) => value.as_ref().clone(),
+                    _ => return Err("reverse_each needs an optional String return without effects".into()),
+                };
+                let mut state = exit.state.clone();
+                let saved = plan.iterator_materializations.get(&(id.0 as usize)).cloned().unwrap_or_default();
+                let public = crate::return_region::discard_materializations(entry, &mut state, &saved)
+                    .ok_or("reverse_each modifies a saved object")?;
+                if public.contains(&value) || !invariant(entry, &state, scan) {
+                    return Err("reverse_each modifies or exposes caller state".into());
+                }
+                let mut result = CallbackBody::total(value);
+                result.early_return = result.value != Value::Nil;
+                return Ok(result);
+            }
+            if let Completion::Return(value) = &exit.completion {
+                let mut state = exit.state.clone();
+                let value = if let Some(id) = carry {
+                    let value = state
+                        .runtime_arrays
+                        .get(&id)
+                        .ok_or("missing iterator carry")?
+                        .clone();
+                    state
+                        .runtime_arrays
+                        .insert(id, entry.runtime_arrays[&id].clone());
+                    value
+                } else {
+                    value.clone()
+                };
+                let arena = plan.expressions.borrow();
+                if matches!(mode, CallbackMode::Returning(_)) {
+                    if expr::types(&value)
+                        .is_none_or(|types| !types.subset(crate::runtime_hashes::PARAMS_VALUE))
+                    {
+                        return Err("Params reduce needs a represented result distinct from its early return".into());
+                    }
+                }
+                // A lookup in a callback can annotate a String from the heap.
+                // The expression retains that provenance without modifying caller state.
+                discard_read_guards(&mut state, entry, &arena);
+                prune_private_frozen_copies(&mut state, entry, &value, &arena, arena.scope);
+                let mut projected = project_caller(entry, &state, scan);
+                if projected.heap != entry.heap {
+                    crate::loop_backref::restore_for_projection(entry, &mut state, widened)?;
+                    projected = project_caller(entry, &state, scan);
+                }
+                if projected == *entry {
+                    drop(arena);
+                    return Ok(CallbackBody::returned(&plan.expressions, value, mode));
+                }
+                let fields = [
+                    ("heap", projected.heap != entry.heap),
+                    ("aliases", projected.aliases != entry.aliases),
+                    (
+                        "frozen strings",
+                        projected.frozen_bytes != entry.frozen_bytes,
+                    ),
+                    (
+                        "captured cells",
+                        projected.capture_cells != entry.capture_cells,
+                    ),
+                    (
+                        "runtime arrays",
+                        projected.runtime_arrays != entry.runtime_arrays,
+                    ),
+                    (
+                        "environment",
+                        projected.env != entry.env || projected.env_presence != entry.env_presence,
+                    ),
+                ]
+                .into_iter()
+                .filter_map(|(name, changed)| changed.then_some(name))
+                .collect::<Vec<_>>();
+                return Err(format!(
+                    "runtime iterator writes caller state ({})",
+                    fields.join(", ")
+                )
+                .into());
+            }
+            if let Completion::Raise(Value::Error {
+                class,
+                message,
+                identity,
+                cause,
+                backtrace,
+                ..
+            }) = &exit.completion
+            {
+                if matches!(mode, CallbackMode::Map { checked: true })
+                    && **identity == Value::Nil
+                    && (**cause == Value::Nil || cause.as_ref() == ambient)
+                    && invariant(entry, &exit.state, scan)
+                {
+                    let trace = &exit.state.object(backtrace)?.data;
+                    let arena = plan.expressions.borrow();
+                    // Capturing a Ruby exception gives a literal message a fresh
+                    // identity in the callback. Recreate it in the caller.
+                    let message = match message.as_ref() {
+                        value @ (Value::Bytes(_) | Value::Nil) => Some(value.clone()),
+                        Value::Dynamic { id, .. } => match &arena.nodes[id.0 as usize] {
+                            Expr::Copy { value: value @ Value::Bytes(_) } => Some(value.clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    }.ok_or("checked iterator needs a literal exception message")?;
+                    let frames = trace
+                        .iter()
+                        .map(|frame| {
+                            let bytes = arena
+                                .literal_bytes(frame)
+                                .ok_or("iterator backtrace must be static")?;
+                            String::from_utf8(bytes).map_err(|_| "iterator backtrace must be UTF-8")
+                        })
+                        .collect::<Result<_, _>>()?;
+                    return Ok(CallbackBody {
+                        value: Value::Nil,
+                        valid: Value::Bool(false),
+                        failure: Some(CallbackFailure {
+                            class: class.clone(),
+                            message,
+                            frames,
+                            cause: Some(*cause.clone()),
+                        }),
+                        early_return: false,
+                    });
+                }
+                return Err(format!("runtime iterator can raise {class}").into());
+            }
+            if let (
+                CallbackMode::Returning(home),
+                Completion::Control(Value::Transfer {
+                    kind,
+                    target,
+                    value,
+                }),
+            ) = (mode, &exit.completion)
+            {
+                if kind.as_ref() == "nonlocal_return"
+                    && target.as_ref() == home
+                    && **value == Value::Bool(false)
+                {
+                    let mut state = exit.state.clone();
+                    discard_read_guards(&mut state, entry, &plan.expressions.borrow());
+                    if invariant(entry, &state, scan) {
+                        let mut body = CallbackBody::total(Value::Bool(false));
+                        body.early_return = true;
+                        return Ok(body);
+                    }
+                }
+            }
+        }
+        Node::Branch { test, yes, no } => {
+            let yes = pure_result(plan, *yes, entry, carry, mode, ambient, widened, scan)?;
+            let no = pure_result(plan, *no, entry, carry, mode, ambient, widened, scan)?;
+            if yes
+                .failure
+                .as_ref()
+                .zip(no.failure.as_ref())
+                .is_some_and(|(a, b)| a != b)
+            {
+                return Err("runtime iterator has distinct exceptional exits".into());
+            }
+            let mut arena = plan.expressions.borrow_mut();
+            let value = if yes.valid == Value::Bool(false) {
+                no.value
+            } else if no.valid == Value::Bool(false) {
+                yes.value
+            } else {
+                arena.select(test.clone(), yes.value, no.value)?
+            };
+            return Ok(CallbackBody {
+                value,
+                valid: arena.select(test.clone(), yes.valid, no.valid)?,
+                failure: yes.failure.or(no.failure),
+                early_return: yes.early_return || no.early_return,
+            });
+        }
+        _ => {}
+    }
+    Err("runtime iterator has a write, effect or exceptional exit".into())
+}
+
+fn discard_read_guards(state: &mut State, entry: &State, arena: &expr::Expressions) {
+    state.escaped_bytes.retain(|value| entry.escaped_bytes.contains(value) ||
+        !matches!(value, Value::Dynamic { id, .. } if matches!(arena.nodes[id.0 as usize], Expr::HashLookup { .. })));
+}
+
+pub(crate) fn prune_private_frozen_copies(
+    state: &mut State,
+    entry: &State,
+    result: &Value,
+    arena: &expr::Expressions,
+    scope: Option<ExprId>,
+) {
+    if state.frozen_bytes.len() == entry.frozen_bytes.len() || expr::types(result).is_none() {
+        return;
+    }
+    // The rest of the caller state is still compared by invariant(). Keep
+    // allocations on which the returned value can depend, including choices.
+    let mut reachable = std::collections::HashSet::new();
+    let mut pending = Vec::new();
+    let push = |pending: &mut Vec<ExprId>, value: &Value| {
+        if let Value::Dynamic { id, .. } = value {
+            pending.push(*id);
+        }
+    };
+    push(&mut pending, result);
+    while let Some(id) = pending.pop() {
+        if reachable.insert(id) {
+            arena.nodes[id.0 as usize].visit_inputs(|value| push(&mut pending, value));
+        }
+    }
+    state.frozen_bytes.retain(|value| {
+        let Value::Dynamic { id, .. } = value else {
+            return true;
+        };
+        entry.frozen_bytes.contains(value)
+            || reachable.contains(id)
+            || arena.scopes.get(id) != scope.as_ref()
+            || !matches!(arena.nodes[id.0 as usize], Expr::Copy { .. })
+    });
+}
+
+fn overlay_send(
+    m: &mut Machine,
+    receiver: &Value,
+    id: u64,
+    array: Value,
+    name: &str,
+    args: &[Value],
+    block: &Value,
+    implicit: bool,
+    destination: usize,
+) -> R<Option<Step>> {
+    if *block == Value::Nil {
+        match (name, args) {
+            ("freeze" | "frozen?" | "clear" | "[]=" | "replace" | "compact!" | "reverse!" | "rotate!" |
+             "shift" | "unshift" | "prepend" | "insert" | "slice!" | "delete_at", _)
+            | ("pop", [_]) => {
+                return Err("mutation of a carried Array needs loop state lowering".into());
+            }
+            ("push" | "<<", [item]) => {
+                verify(m, "Array", name, implicit)?;
+                let mut arena = m.expressions.borrow_mut();
+                let element = arena
+                    .element(&array)
+                    .ok_or("unknown carried array domain")?;
+                if expr::types(item) != Some(element.0) || arena.encoding(item) != element.1 {
+                    return Err("Array push widens the carried element domain".into());
+                }
+                let next = arena.fresh(
+                    Expr::StackPush {
+                        stack: array,
+                        item: item.clone(),
+                    },
+                    Types::ARRAY,
+                );
+                drop(arena);
+                m.state.runtime_arrays.insert(id, next);
+                return returning(m, receiver.clone(), destination);
+            }
+            ("pop", []) => {
+                verify(m, "Array", name, implicit)?;
+                let (element, _) = m
+                    .expressions
+                    .borrow()
+                    .element(&array)
+                    .ok_or("unknown carried array domain")?;
+                let item = operation(
+                    m,
+                    PureOp::ArrayAt,
+                    vec![array.clone(), Value::int(-1)],
+                    element.union(Types::NIL),
+                );
+                let next = m
+                    .expressions
+                    .borrow_mut()
+                    .fresh(Expr::StackPop { stack: array }, Types::ARRAY);
+                m.state.runtime_arrays.insert(id, next);
+                return returning(m, item, destination);
+            }
+            ("to_a" | "to_ary", []) => {
+                verify(m, "Array", name, implicit)?;
+                return returning(m, receiver.clone(), destination);
+            }
+            _ => {}
+        }
+    }
+    send(m, &array, name, args, block, implicit, destination)?
+        .ok_or_else(|| format!("runtime captured Array operation not lowered: {name}").into())
+        .map(Some)
+}
+
+pub(crate) fn captured_array(m: &Machine, block: &Value) -> R<Option<u64>> {
+    captured_collection(m, block, "Array")
+}
+
+/// Recognize a collector reached through a lexically forwarded block.
+fn forwarded_hash_target(m: &Machine, block: &Value) -> R<Option<u64>> {
+    let Value::Block { rid, frame, .. } = block else { return Ok(None) };
+    let mut result = None;
+    for instruction in &m.records[rid].instructions {
+        if instruction.op != crate::opcode::Opcode::BlockPush || instruction.args[1] & 15 == 0 {
+            continue;
+        }
+        let Ok(block @ Value::Block { .. }) = Machine::outer_block(&m.state, *frame, instruction.args[1]) else {
+            continue;
+        };
+        if let Some(target) = captured_collection(m, &block, "Hash")? {
+            if result.is_some_and(|previous| previous != target) {
+                return Ok(None);
+            }
+            result = Some(target);
+        }
+    }
+    Ok(result)
+}
+
+// A variable trip count requires loop-carried storage for this outer Hash.
+// Follow the captured receiver to the first send. A preceding branch or call
+// keeps the ordinary path, as does a per-iteration allocation of the receiver.
+fn captured_merge_target(m: &mut Machine, block: &Value) -> R<Option<u64>> {
+    // Reuse the representation retry. A later unsupported use can still
+    // replay the original program without promoting the collector.
+    let Some((_, counter)) = m.native_admission.borrow().hash_merge_budget.clone() else { return Ok(None) };
+    let Value::Block { rid, frame, .. } = block else { return Ok(None) };
+    let record = &m.records[rid];
+    let mut code = record.instructions.iter();
+    if !code.next().is_some_and(|ins| ins.op == Opcode::Enter) { return Ok(None); }
+    let Some(load) = code.next().filter(|ins| ins.op == Opcode::GetUpvar) else { return Ok(None) };
+    let [reg, outer, 0] = load.args.as_ref() else { return Ok(None) };
+    let Some(value) = m.state.object(&Value::Local(*frame))?.data.get(*outer as usize) else { return Ok(None) };
+    let Value::Local(id) = m.resolve(value) else { return Ok(None) };
+    let object = &m.state.heap[&id];
+    if object.class != "Hash" || object.kind != "Hash" || !object.ivars.is_empty()
+        || object.default != Value::Nil || m.state.frozen.contains(&id) { return Ok(None); }
+    for ins in code {
+        if ins.op == Opcode::Send {
+            let [receiver, selector, 1] = ins.args.as_ref() else { break };
+            let Some(name) = record.symbols.get(*selector as usize) else { break };
+            if receiver == reg && matches!(name.as_str(), "merge!" | "update")
+                && captured_collection(m, block, "Hash")? == Some(id) {
+                let name = name.clone();
+                if verify(m, "Hash", &name, false).is_err() { break; }
+                counter.set(counter.get().saturating_add(1));
+                return Ok(Some(id));
+            }
+            break;
+        }
+        if !matches!(ins.op, Opcode::Move | Opcode::StringLiteral | Opcode::LoadNil | Opcode::Hash)
+            || ins.args.first().is_none_or(|dest| dest <= reg) { break; }
+    }
+    Ok(None)
+}
+
+fn captured_collection(m: &Machine, block: &Value, kind: &str) -> R<Option<u64>> {
+    let Value::Block { rid, frame, .. } = block else {
+        return Ok(None);
+    };
+    let record = m.records.get(rid).ok_or("iterator block body missing")?;
+    let mut candidate = None;
+    for ins in &record.instructions {
+        if ins.op != crate::opcode::Opcode::GetUpvar {
+            continue;
+        }
+        let mut parent = Value::Local(*frame);
+        for _ in 0..ins.args[2] {
+            parent = m
+                .state
+                .object(&parent)?
+                .ivars
+                .get("parent")
+                .ok_or("iterator capture parent")?
+                .clone();
+        }
+        let Some(value) = m.state.object(&parent)?.data.get(ins.args[1] as usize) else {
+            continue;
+        };
+        let Value::Local(id) = m.resolve(value) else {
+            continue;
+        };
+        let object = m.state.heap.get(&id).ok_or("iterator capture object")?;
+        if object.kind != kind || (kind == "Array" && object.class != kind) {
+            continue;
+        }
+        if !object.data.is_empty()
+            || (kind != "Hash" && !object.pairs.is_empty())
+            || object.default != Value::Nil
+            || m.state.runtime_arrays.contains_key(&id)
+            || m.state.frozen.contains(&id)
+            || m.state.escaped_arrays.contains(&id)
+            || candidate.is_some_and(|previous| previous != id)
+        {
+            return Ok(None);
+        }
+        candidate = Some(id);
+    }
+    Ok(candidate)
+}
+
+fn carry_array(
+    m: &mut Machine,
+    array: Value,
+    block: &Value,
+    captured: u64,
+    encoding: Encoding,
+    valid: bool,
+) -> R<()> {
+    let accumulator = m
+        .expressions
+        .borrow_mut()
+        .fresh(Expr::StackParameter { encoding }, Types::ARRAY);
+    let Value::Dynamic {
+        id: accumulator_id, ..
+    } = accumulator
+    else {
+        unreachable!("formal allocation")
+    };
+    let (parameter, element) = formal(m, Types::BYTES, Some(encoding), valid);
+    m.state.runtime_arrays.insert(captured, accumulator);
+    let result = summarize(
+        m,
+        block,
+        vec![element],
+        parameter,
+        Some(captured),
+        CallbackMode::Total,
+    );
+    m.state.runtime_arrays.remove(&captured);
+    let body = result?.value;
+    let mut arena = m.expressions.borrow_mut();
+    let initial = arena.fresh(Expr::StackEmpty { encoding }, Types::ARRAY);
+    let value = arena.fresh(
+        Expr::Fold {
+            array,
+            initial,
+            parameter,
+            accumulator: accumulator_id,
+            body: body.into(),
+            halt_on_false: false,
+            halt_on_nil: false,
+        },
+        Types::ARRAY,
+    );
+    m.state.runtime_arrays.insert(captured, value);
+    Ok(())
+}

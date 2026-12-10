@@ -1,0 +1,11 @@
+package chiburu:cloudflare-access@0.1.0;
+
+interface access {
+  // The request's authenticated identity, encoded as a bounded value tree.
+  // A null tree denotes an unauthenticated request.
+  get-identity: func() -> result<list<u8>, string>;
+}
+
+world host {
+  import access;
+}

@@ -1,0 +1,53 @@
+;; One 256-bit mask per byte position. The scan chooses the first full match.
+(func $byte_mask_spans (param $s i32)(param $masks i32)(param $width i32)(param $capture i32) (result i32)
+ (local $size i32)(local $start i32)(local $i i32)(local $byte i32)(local $mask i32)
+ (local $span i32)(local $result i32)
+ (local.set $size (i32.load offset=4 (local.get $s)))
+ (if (i32.lt_u (local.get $size)(local.get $width))(then (return (i32.const 0))))
+ (block $missing (loop $scan
+  (br_if $missing (i32.gt_u (local.get $start)(i32.sub (local.get $size)(local.get $width))))
+  (local.set $i (i32.const 0))
+  (block $next (loop $match
+   (if (i32.eq (local.get $i)(local.get $width))(then
+    (local.set $result (call $single_span (local.get $start)(i32.add (local.get $start)(local.get $width))))
+    (if (local.get $capture)(then
+     (local.set $span (call $array_item (local.get $result)(i32.const 0)))
+     (local.set $result (call $array_new (i32.const 2)))
+     (i32.store offset=4 (local.get $result)(i32.const 2))
+     (call $array_put (local.get $result)(i32.const 0)(local.get $span))
+     (call $array_put (local.get $result)(i32.const 1)(local.get $span))))
+    (return (local.get $result))))
+   (local.set $byte (i32.load8_u (i32.add (call $string_data (local.get $s))(i32.add (local.get $start)(local.get $i)))))
+   (local.set $mask (i32.load8_u (i32.add (local.get $masks)
+    (i32.add (i32.shl (local.get $i)(i32.const 5))(i32.shr_u (local.get $byte)(i32.const 3))))))
+   (br_if $next (i32.eqz (i32.and (local.get $mask)(i32.shl (i32.const 1)(i32.and (local.get $byte)(i32.const 7))))))
+   (local.set $i (i32.add (local.get $i)(i32.const 1)))
+   (br $match)))
+  (local.set $start (i32.add (local.get $start)(i32.const 1)))
+  (br $scan)))
+ (i32.const 0))
+
+;; Search from a Ruby character index. The validated mask treats all
+;; non-ASCII codepoints alike, while the cursor advances by their full width.
+(func $char_class_index (param $s i32)(param $mask i32)(param $position i64)(result i32)
+ (local $index i32)(local $at i32)(local $length i32)(local $source i32)(local $byte i32)
+ (local.set $length (i32.load offset=4 (local.get $s)))
+ (if (i64.lt_s (local.get $position)(i64.const 0))
+  (then (local.set $position (i64.add (local.get $position)
+     (i64.extend_i32_u (call $characters (local.get $s)))))))
+ (if (i64.ge_u (local.get $position)(i64.extend_i32_u (local.get $length)))
+  (then (return (i32.const 0))))
+ (local.set $index (i32.wrap_i64 (local.get $position)))
+ (local.set $at (i32.wrap_i64 (call $character_offset (local.get $s)(local.get $position))))
+ (local.set $source (call $string_data (local.get $s)))
+ (local.set $mask (call $string_data (local.get $mask)))
+ (block $done (loop $scan
+  (br_if $done (i32.ge_u (local.get $at)(local.get $length)))
+  (local.set $byte (i32.load8_u (i32.add (local.get $source)(local.get $at))))
+  (if (i32.and (i32.load8_u (i32.add (local.get $mask)(i32.shr_u (local.get $byte)(i32.const 3))))
+      (i32.shl (i32.const 1)(i32.and (local.get $byte)(i32.const 7))))
+    (then (return (call $integer (i64.extend_i32_u (local.get $index))))))
+  (local.set $at (i32.add (local.get $at)(call $char_width (local.get $s)(local.get $byte))))
+  (local.set $index (i32.add (local.get $index)(i32.const 1)))
+  (br $scan)))
+ (i32.const 0))

@@ -1,0 +1,18 @@
+# Trusted field invariant. This declaration supplies no callback/effect contract.
+class Tempfile
+  @finalizer_manager: ::Tempfile::FinalizerManager
+  # DelegateClass(File) stores the wrapped file here. The declaration applies
+  # to Tempfile instances; it does not type every instance of its anonymous
+  # superclass or authorize rebinding that superclass's generated methods.
+  @delegate_dc_obj: ::File
+
+  # The inherited getter yields only when the delegation field is absent.
+  # Keep that fallback in the block overload instead of claiming purity or
+  # unconditional File results for arbitrary block invocations.
+  def __getobj__: () -> ::File
+               | [U] () { () -> U } -> (::File | U)
+end
+
+class Tempfile::FinalizerManager
+  @open_files: ::Hash[::Integer, ::File]
+end

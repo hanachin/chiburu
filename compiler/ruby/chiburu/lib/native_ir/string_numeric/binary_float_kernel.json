@@ -1,0 +1,242 @@
+{
+  "schema": "chiburu.native-template-ir",
+  "version": 1,
+  "functions": [
+    {
+      "id": "binary_float_store",
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "f64"
+      ],
+      "results": [
+
+      ],
+      "locals": [
+
+      ],
+      "param_names": [
+        "p",
+        "n",
+        "big",
+        "value"
+      ],
+      "local_names": [
+
+      ],
+      "body": [
+        {
+          "op": "local_get",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            1
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            2
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            1
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            4
+          ]
+        },
+        {
+          "op": "i32_eq"
+        },
+        {
+          "op": "if",
+          "bodies": [
+            [
+              {
+                "op": "local_get",
+                "arguments": [
+                  3
+                ]
+              },
+              {
+                "op": "f32_demote_f64"
+              },
+              {
+                "op": "i32_reinterpret_f32"
+              },
+              {
+                "op": "i64_extend_i32_u"
+              }
+            ],
+            [
+              {
+                "op": "local_get",
+                "arguments": [
+                  3
+                ]
+              },
+              {
+                "op": "i64_reinterpret_f64"
+              }
+            ]
+          ],
+          "results": [
+            "i64"
+          ]
+        },
+        {
+          "op": "call",
+          "arguments": [
+            {
+              "kind": "function",
+              "id": "binary_integer_store"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "binary_float_load",
+      "params": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "f64"
+      ],
+      "locals": [
+        "i64"
+      ],
+      "param_names": [
+        "p",
+        "n",
+        "big"
+      ],
+      "local_names": [
+        "bits"
+      ],
+      "body": [
+        {
+          "op": "local_get",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            1
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            2
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            0
+          ]
+        },
+        {
+          "op": "call",
+          "arguments": [
+            {
+              "kind": "function",
+              "id": "binary_integer_load"
+            }
+          ]
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            3
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            1
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            4
+          ]
+        },
+        {
+          "op": "i32_eq"
+        },
+        {
+          "op": "if",
+          "bodies": [
+            [
+              {
+                "op": "local_get",
+                "arguments": [
+                  3
+                ]
+              },
+              {
+                "op": "i32_wrap_i64"
+              },
+              {
+                "op": "f32_reinterpret_i32"
+              },
+              {
+                "op": "f64_promote_f32"
+              }
+            ],
+            [
+              {
+                "op": "local_get",
+                "arguments": [
+                  3
+                ]
+              },
+              {
+                "op": "f64_reinterpret_i64"
+              }
+            ]
+          ],
+          "results": [
+            "f64"
+          ]
+        }
+      ]
+    }
+  ],
+  "globals": [
+
+  ],
+  "memories": [
+
+  ],
+  "exports": {
+  },
+  "definition_order": [
+    {
+      "kind": "function",
+      "id": "binary_float_store"
+    },
+    {
+      "kind": "function",
+      "id": "binary_float_load"
+    }
+  ]
+}

@@ -1,0 +1,148 @@
+[日本語](README.ja.md)
+
+# Sinatra blog
+
+The blog publishes articles stored in D1. Editors authenticate with Cloudflare Access to create posts. The Rack entry point is `config.ru`, and `Gemfile.lock` pins Sinatra and its dependencies.
+
+For admin POST requests, the Worker accepts up to 32 KiB of URL-encoded or multipart form data. A multipart Content-Type must include the boundary. The host parses UTF-8 text fields on Rack's first request for the multipart form. Rack receives field order and duplicates, expands the form, and caches it.
+
+Rack parses search queries and form data. The app reads them from Sinatra's `params`. For example, `/?q=沖縄` returns the three newest articles containing “沖縄” in the title or body. An empty query returns the latest three articles. For repeated scalar fields, the last value wins. Form fields take precedence over query parameters. Malformed percent encoding returns 400. Blank required fields or invalid UTF-8 return 422.
+
+`app.rb` declares four routes in the Sinatra class. Sinatra matches the HTTP method and path, and Mustermann extracts named parameters.
+
+The `before "/admin/*"` filter runs before admin routes. For example, `/admin/missing` returns 403 for an unauthenticated request and 404 for an authenticated request. `/administrator/missing` lies outside the filter.
+
+| URL | Result |
+| --- | --- |
+| `/` | The three newest articles |
+| `/articles/hello-chiburu` | Article body |
+| `/articles/missing` | HTTP 404 |
+| `GET /admin/posts/new` | Editor's post form |
+| `POST /admin/posts` | Saves the article. Returns 303 on success or 409 for a duplicate slug. |
+
+Static AOT can build the whole blog. Its listing, search, and publishing routes are checked with workerd and local D1. The build configuration includes `Rack::Multipart` in `capture.preload_constants`.
+
+After installing the gems and JavaScript dependencies, run the following from the repository root to check posting, search, and input errors from CRuby against a temporary local D1 database.
+
+```sh
+BUNDLE_GEMFILE="$PWD/examples/sinatra-blog/Gemfile" bundle exec ruby validation/check_sinatra_blog_access.rb --local-d1
+```
+
+## Inspect preprocessing
+
+Run from the repository root to prepare the ERB views and Rack entry point.
+
+```sh
+APP="$PWD/examples/sinatra-blog/config.ru" BUILD_DIR="$PWD/examples/sinatra-blog/build/prepare" \
+  CHIBURU_BUILD_OPTIONS='{"capture":{"erb_views":{"app.rb":"views"}}}' rake app:prepare
+cat examples/sinatra-blog/build/prepare/app-prepare/manifest.json
+```
+
+The manifest lists `sinatra` and `rack_builder` under `stages`. Look for `app.rb` in `sources` to see the Ruby generated from ERB and `entry_source` to find the Rack entry point.
+
+The article route uses the standard Sinatra DSL. `params["slug"]` contains the decoded slug, so `/articles/%68ello` supplies `hello`. The literal `/articles/` prefix matches the spelling in the URL.
+
+```ruby
+get "/articles/:slug" do
+  article(env, params["slug"])
+end
+```
+
+At build time, `Chiburu::Sinatra.resolve_lazy_route_states(Blog)` and `resolve_lazy_filter_states(Blog)` prepare Mustermann's parameter conversion tables. Chiburu captures Sinatra's registered patterns and tables in the initialized state.
+
+## ERB views
+
+Calling `erb :post, locals: {title: post["title"], post: post}` in `app.rb` renders `views/post.erb` into `<%= yield %>` in `views/layout.erb`. Use `<%= escape_html(value) %>` when inserting values such as article text or email addresses into HTML.
+
+The blog calls `Rack::Utils.escape_html`. For text that meets its ASCII replacement conditions, Rack's `.b.gsub!` can operate on a JavaScript string. The Worker receives the rendered response as UTF-8 bytes. See [Host strings](../../docs/development.md#host-strings).
+
+On CRuby, Sinatra renders the views. With Chiburu, set `capture.erb_views` to `{"app.rb":"views"}`. At build time, standard ERB turns templates into Ruby methods and the Rust compiler incorporates them into Wasm. Rebuild after editing a view.
+
+- UTF-8 `.erb` files support expression tags, Ruby code tags, and comment tags. Embedded Ruby is subject to Chiburu's Ruby support.
+- Use a literal symbol for the view name. The `locals:` hash can have fixed keys with values that vary per request.
+- The default is `layout.erb`. You can choose a named layout with `layout: :name` or disable it with `layout: false`. Partial renders inside a view skip the default layout. Runtime-generated template names, inline template strings, and custom Tilt options are outside the supported scope.
+
+`rake check:erb_views` compiles the views with a small Rack app and compares the Wasm response body byte for byte against CRuby's standard ERB.
+
+### Preview views in Wasm
+
+Run from the repository root. `preview.rb` renders the same views with in-memory sample posts.
+
+```sh
+APP="$PWD/examples/sinatra-blog/preview.rb" BUILD_DIR="$PWD/examples/sinatra-blog/build/preview" \
+  CHIBURU_BUILD_OPTIONS='{"capture":{"erb_views":{"preview.rb":"views"}}}' rake static:release
+
+node --input-type=module <<'JS'
+import {readFile} from "node:fs/promises";
+import {instantiate} from "./examples/sinatra-blog/build/preview/static/release/app.mjs";
+const app = await instantiate(await readFile("examples/sinatra-blog/build/preview/static/release/app.wasm"));
+const {body} = await app.call({REQUEST_METHOD: "GET", PATH_INFO: "/articles/one"});
+console.log(new TextDecoder().decode(body));
+JS
+```
+
+## Configure Access
+
+1. Create a [Cloudflare Access application](https://developers.cloudflare.com/cloudflare-one/access-controls/policies/app-paths/) for `/admin/*` on the blog's hostname and allow your editors.
+2. Set the build environment variable `ACCESS_AUD` to that application's audience tag. Set `ADMIN_ORIGIN` to the browser-facing origin, such as `https://blog.example.com`. Omit the path and trailing slash. `cloudflare.config.ts` passes both values to the Worker.
+
+The Worker checks `ctx.access.aud` and the origin and passes the identity from `ctx.access.getIdentity()` through WIT. `use Cloudflare::Access` exposes it as a hash with string keys in `env["cloudflare.identity"]`. Read the address with `env["cloudflare.identity"]["email"]`. Other fields and nested arrays and objects are preserved. Unauthenticated requests receive `nil`. See [Access in Workers](https://developers.cloudflare.com/workers/configuration/cloudflare-access/).
+
+Browser POST requests must have an `Origin` that exactly matches `ADMIN_ORIGIN`. The form limit is 32 KiB. Post data goes to D1 as bound parameters.
+
+## Build
+
+With Nix flakes enabled, run `nix develop` from the repository root on Linux (x86_64 or aarch64) or Apple Silicon macOS. The shell provides the build and local validation tools and sets `MRBC`, `WAT2WASM`, and `NODE`.
+
+Outside Nix, install CRuby 4.0, Rake, Cargo, mruby 4.0.0's `mrbc`, WABT's `wat2wasm`, and Node.js 24.22 or newer. Set `MRBC`, `WAT2WASM`, and `NODE` to their absolute paths.
+
+Run from the repository root. Bundler installs gems in the app's `vendor/bundle`.
+
+```sh
+cargo build --release --locked --bin chiburu-analysis
+pnpm install --frozen-lockfile
+BUNDLE_GEMFILE="$PWD/examples/sinatra-blog/Gemfile" bundle config set --local path vendor/bundle
+```
+
+In the same directory, run the following.
+
+```sh
+BUNDLE_GEMFILE="$PWD/examples/sinatra-blog/Gemfile" BUNDLE_FROZEN=true bundle install
+CHIBURU_STATIC_SHARE_EXCEPTION_ARGUMENTS=0 rake check:sinatra_blog
+```
+
+This command disables optional exception-argument sharing. The task runs CRuby request checks and builds `app.wasm` and `app.mjs` from the same `config.ru` into `examples/sinatra-blog/build/static/release/`. It applies the included migration to SQLite and checks authentication, posting, redisplay, duplicates, and invalid input. See [Web applications](../../docs/app.md#switch-between-apps) for the build command without checks.
+
+Run the following from the repository root to check the built Worker with workerd.
+
+```sh
+rake check:sinatra_blog_workerd
+```
+
+The task uses the bundle from `cf build --mode local-access` and checks responses with local D1 and simulated Access authentication. It checks unauthenticated admin requests with the simulated identity disabled. Each run uses a fresh database.
+
+## Check local D1 with cf
+
+`pnpm install --frozen-lockfile` installs `cf` and Vite. You can run migrations and SQL before building the Wasm. Use `--local` to select local D1. See the [cf project guide](https://developers.cloudflare.com/cf/projects/).
+
+```sh
+cd examples/sinatra-blog
+pnpm install --frozen-lockfile
+db_id=00000000-0000-4000-8000-000000000001
+cf d1 migrations apply "$db_id" --local --mode local-access
+cf d1 raw "$db_id" --local --mode local-access --sql 'SELECT slug, title FROM posts ORDER BY id'
+```
+
+The query returns `hello-chiburu` and `island-notes`. Outside Nix, prefix each `cf` command with `pnpm exec`. Local state is in `.cloudflare/state`. Older samples stored it in `.wrangler/state`.
+
+## Run the Worker with cf
+
+After building the Wasm, run this from the app directory.
+
+```sh
+cf dev --mode local-access
+```
+
+Open `http://127.0.0.1:8787/admin/posts/new` to try simulated Access authentication. Run `cf dev` to check unauthenticated responses. `cf build` writes the Worker and Wasm to `.cloudflare/output/v1/`.
+
+For a remote environment, set `CHIBURU_D1_DATABASE_ID` to the target database ID. See [Use Cloudflare D1 from Chiburu](../../docs/cloudflare-d1.md).

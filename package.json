@@ -1,12 +1,5 @@
 {
   "name": "chiburu",
   "private": true,
-  "packageManager": "pnpm@12.3.4",
-  "scripts": {
-    "wrangler": "wrangler"
-  },
-  "devDependencies": {
-    "oniguruma-to-es": "4.3.6",
-    "wrangler": "4.139.0"
-  }
+  "packageManager": "pnpm@12.28.0"
 }

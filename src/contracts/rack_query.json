@@ -1,0 +1,90 @@
+{
+  "operations": [
+    {
+      "class": "Host::Query",
+      "ruby_name": "parse",
+      "module": "chiburu:query/query@0.1.0+typed-buffer-core-v2",
+      "interface": "query",
+      "name": "parse",
+      "params": {
+        "input": {
+          "kind": "list",
+          "args": [
+            {
+              "kind": "u8"
+            }
+          ]
+        },
+        "encoding": {
+          "kind": "u8"
+        },
+        "bytesize-limit": {
+          "kind": "u32"
+        },
+        "params-limit": {
+          "kind": "u32"
+        }
+      },
+      "result": {
+        "kind": "result",
+        "args": [
+          {
+            "kind": "record",
+            "fields": {
+              "pairs": {
+                "kind": "list",
+                "args": [
+                  {
+                    "kind": "tuple",
+                    "args": [
+                      {
+                        "kind": "list",
+                        "args": [
+                          {
+                            "kind": "u8"
+                          }
+                        ],
+                        "ruby_encoding": "utf8"
+                      },
+                      {
+                        "kind": "option",
+                        "args": [
+                          {
+                            "kind": "list",
+                            "args": [
+                              {
+                                "kind": "u8"
+                              }
+                            ],
+                            "ruby_encoding": "utf8"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              "invalid": {
+                "kind": "option",
+                "args": [
+                  {
+                    "kind": "list",
+                    "args": [
+                      {
+                        "kind": "u8"
+                      }
+                    ],
+                    "ruby_encoding": "utf8"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "kind": "string"
+          }
+        ]
+      }
+    }
+  ]
+}

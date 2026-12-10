@@ -1,0 +1,1521 @@
+{
+  "schema": "ruby-reentry-contract-dsl-v1",
+  "version": "ruby-reentry-contracts-v1",
+  "catalog_binding": {
+    "module": "ChiburuPrototype::CoreOperations::CATALOG",
+    "version": "core-operations-v1",
+    "coverage": "explicit operation declarations; missing/new/mismatched row is unknown"
+  },
+  "semantics": {
+    "none": "expected no Ruby reentry anywhere in the compiler-owned core operation call path, including its native internal helpers; this does not claim no exception, heap, world, control, or purity effects",
+    "possible": "one or more possible Ruby callback boundaries during the compiler-owned core operation call path are declared; callback receiver/value role or condition may remain unknown",
+    "unknown": "unannotated, stale, mismatched, or unauthenticated operation; retain all Ruby callback targets",
+    "receiver_role": "unknown means the callback receiver/value source has not been validated; never infer role from the flat legacy selector list",
+    "callback_body_effects": "callback bodies are followed by ordinary Ruby selector analysis; their effects are not encoded in this operation contract"
+  },
+  "declarations": {
+    "__core_all_symbols": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Object",
+        "dispatch": "instance",
+        "method": "__all_symbols",
+        "arity": 0
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_array_get": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Array",
+        "dispatch": "instance",
+        "method": "[]",
+        "arity": 1
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_array_join": {
+      "reentry": {
+        "state": "possible",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [
+          "to_str",
+          "to_ary",
+          "to_s"
+        ],
+        "targets": [
+          {
+            "selector": "to_str",
+            "source": "CoreOperations::CATALOG.callbacks",
+            "receiver_role": "unknown",
+            "value_source": "unknown",
+            "condition": "unknown",
+            "completeness": "catalog_declared",
+            "selector_source": "literal"
+          },
+          {
+            "selector": "to_ary",
+            "source": "CoreOperations::CATALOG.callbacks",
+            "receiver_role": "unknown",
+            "value_source": "unknown",
+            "condition": "unknown",
+            "completeness": "catalog_declared",
+            "selector_source": "literal"
+          },
+          {
+            "selector": "to_s",
+            "source": "CoreOperations::CATALOG.callbacks",
+            "receiver_role": "unknown",
+            "value_source": "unknown",
+            "condition": "unknown",
+            "completeness": "catalog_declared",
+            "selector_source": "literal"
+          },
+          {
+            "selector": "inspect",
+            "source": "GenericReachability::NATIVE_CALLBACKS selector fallback",
+            "receiver_role": "unknown",
+            "value_source": "unknown",
+            "condition": "unknown",
+            "completeness": "legacy_selector_fallback",
+            "selector_source": "literal"
+          }
+        ],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Array",
+        "dispatch": "instance",
+        "method": "join",
+        "arity": 1
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_array_length": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Array",
+        "dispatch": "instance",
+        "method": "length",
+        "arity": 0
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_array_push": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Array",
+        "dispatch": "instance",
+        "method": "<<",
+        "arity": 1
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_array_replace": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Array",
+        "dispatch": "instance",
+        "method": "replace",
+        "arity": 1
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_array_set": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Array",
+        "dispatch": "instance",
+        "method": "[]=",
+        "arity": 2
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_block_given": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Object",
+        "dispatch": "instance",
+        "method": "block_given?",
+        "arity": 0
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_frozen": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Object",
+        "dispatch": "instance",
+        "method": "frozen?",
+        "arity": 0
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_hash_delete": {
+      "reentry": {
+        "state": "possible",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [
+          "hash",
+          "eql?"
+        ],
+        "targets": [
+          {
+            "selector": "hash",
+            "source": "CoreOperations::CATALOG.callbacks",
+            "receiver_role": "unknown",
+            "value_source": "unknown",
+            "condition": "unknown",
+            "completeness": "catalog_declared",
+            "selector_source": "literal"
+          },
+          {
+            "selector": "eql?",
+            "source": "CoreOperations::CATALOG.callbacks",
+            "receiver_role": "unknown",
+            "value_source": "unknown",
+            "condition": "unknown",
+            "completeness": "catalog_declared",
+            "selector_source": "literal"
+          },
+          {
+            "selector": "to_int",
+            "source": "GenericReachability::NATIVE_CALLBACKS selector fallback",
+            "receiver_role": "unknown",
+            "value_source": "unknown",
+            "condition": "unknown",
+            "completeness": "legacy_selector_fallback",
+            "selector_source": "literal"
+          }
+        ],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Hash",
+        "dispatch": "instance",
+        "method": "__delete",
+        "arity": 1
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_hash_get": {
+      "reentry": {
+        "state": "possible",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [
+          "hash",
+          "eql?",
+          "default"
+        ],
+        "targets": [
+          {
+            "selector": "hash",
+            "source": "CoreOperations::CATALOG.callbacks",
+            "receiver_role": "unknown",
+            "value_source": "unknown",
+            "condition": "unknown",
+            "completeness": "catalog_declared",
+            "selector_source": "literal"
+          },
+          {
+            "selector": "eql?",
+            "source": "CoreOperations::CATALOG.callbacks",
+            "receiver_role": "unknown",
+            "value_source": "unknown",
+            "condition": "unknown",
+            "completeness": "catalog_declared",
+            "selector_source": "literal"
+          },
+          {
+            "selector": "default",
+            "source": "CoreOperations::CATALOG.callbacks",
+            "receiver_role": "unknown",
+            "value_source": "unknown",
+            "condition": "unknown",
+            "completeness": "catalog_declared",
+            "selector_source": "literal"
+          },
+          {
+            "selector": "to_hash",
+            "source": "GenericReachability::NATIVE_CALLBACKS selector fallback",
+            "receiver_role": "unknown",
+            "value_source": "unknown",
+            "condition": "unknown",
+            "completeness": "legacy_selector_fallback",
+            "selector_source": "literal"
+          },
+          {
+            "selector": "to_ary",
+            "source": "GenericReachability::NATIVE_CALLBACKS selector fallback",
+            "receiver_role": "unknown",
+            "value_source": "unknown",
+            "condition": "unknown",
+            "completeness": "legacy_selector_fallback",
+            "selector_source": "literal"
+          },
+          {
+            "selector": "to_int",
+            "source": "GenericReachability::NATIVE_CALLBACKS selector fallback",
+            "receiver_role": "unknown",
+            "value_source": "unknown",
+            "condition": "unknown",
+            "completeness": "legacy_selector_fallback",
+            "selector_source": "literal"
+          },
+          {
+            "selector": "call",
+            "source": "Hash#default default_proc path",
+            "receiver_role": "unknown",
+            "value_source": "unknown",
+            "condition": "unknown",
+            "completeness": "conditional_nested_boundary",
+            "selector_source": "literal"
+          }
+        ],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Hash",
+        "dispatch": "instance",
+        "method": "[]",
+        "arity": 1
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_hash_has_key": {
+      "reentry": {
+        "state": "possible",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [
+          "hash",
+          "eql?"
+        ],
+        "targets": [
+          {
+            "selector": "hash",
+            "source": "CoreOperations::CATALOG.callbacks",
+            "receiver_role": "unknown",
+            "value_source": "unknown",
+            "condition": "unknown",
+            "completeness": "catalog_declared",
+            "selector_source": "literal"
+          },
+          {
+            "selector": "eql?",
+            "source": "CoreOperations::CATALOG.callbacks",
+            "receiver_role": "unknown",
+            "value_source": "unknown",
+            "condition": "unknown",
+            "completeness": "catalog_declared",
+            "selector_source": "literal"
+          },
+          {
+            "selector": "to_int",
+            "source": "GenericReachability::NATIVE_CALLBACKS selector fallback",
+            "receiver_role": "unknown",
+            "value_source": "unknown",
+            "condition": "unknown",
+            "completeness": "legacy_selector_fallback",
+            "selector_source": "literal"
+          }
+        ],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Hash",
+        "dispatch": "instance",
+        "method": "has_key?",
+        "arity": 1
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_hash_keys": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Hash",
+        "dispatch": "instance",
+        "method": "keys",
+        "arity": 0
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_hash_set": {
+      "reentry": {
+        "state": "possible",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [
+          "hash",
+          "eql?"
+        ],
+        "targets": [
+          {
+            "selector": "hash",
+            "source": "CoreOperations::CATALOG.callbacks",
+            "receiver_role": "unknown",
+            "value_source": "unknown",
+            "condition": "unknown",
+            "completeness": "catalog_declared",
+            "selector_source": "literal"
+          },
+          {
+            "selector": "eql?",
+            "source": "CoreOperations::CATALOG.callbacks",
+            "receiver_role": "unknown",
+            "value_source": "unknown",
+            "condition": "unknown",
+            "completeness": "catalog_declared",
+            "selector_source": "literal"
+          },
+          {
+            "selector": "to_int",
+            "source": "GenericReachability::NATIVE_CALLBACKS selector fallback",
+            "receiver_role": "unknown",
+            "value_source": "unknown",
+            "condition": "unknown",
+            "completeness": "legacy_selector_fallback",
+            "selector_source": "literal"
+          }
+        ],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Hash",
+        "dispatch": "instance",
+        "method": "[]=",
+        "arity": 2
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_hash_size": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Hash",
+        "dispatch": "instance",
+        "method": "size",
+        "arity": 0
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_identity": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Object",
+        "dispatch": "instance",
+        "method": "equal?",
+        "arity": 1
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_mutex_lock": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Mutex",
+        "dispatch": "instance",
+        "method": "lock",
+        "arity": 0
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_mutex_locked": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Mutex",
+        "dispatch": "instance",
+        "method": "locked?",
+        "arity": 0
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_mutex_owned": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Mutex",
+        "dispatch": "instance",
+        "method": "owned?",
+        "arity": 0
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_mutex_try_lock": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Mutex",
+        "dispatch": "instance",
+        "method": "try_lock",
+        "arity": 0
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_mutex_unlock": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Mutex",
+        "dispatch": "instance",
+        "method": "unlock",
+        "arity": 0
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_mutex_validate_yield": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Mutex",
+        "dispatch": "instance",
+        "method": "__mutex_validate_yield",
+        "arity": 0
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_nil": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Object",
+        "dispatch": "instance",
+        "method": "nil?",
+        "arity": 0
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_range_begin": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Range",
+        "dispatch": "instance",
+        "method": "begin",
+        "arity": 0
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_range_end": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Range",
+        "dispatch": "instance",
+        "method": "end",
+        "arity": 0
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_range_exclude": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Range",
+        "dispatch": "instance",
+        "method": "exclude_end?",
+        "arity": 0
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_range_initialize": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Range",
+        "dispatch": "instance",
+        "method": "__range_initialize",
+        "arity": 3
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_regexp_options": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "String",
+        "dispatch": "instance",
+        "method": "__regexp_options",
+        "arity": 0
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_string_add": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "String",
+        "dispatch": "instance",
+        "method": "__string_add",
+        "arity": 1
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_string_ascii?": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "String",
+        "dispatch": "instance",
+        "method": "__string_ascii?",
+        "arity": 0
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_string_binary?": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "String",
+        "dispatch": "instance",
+        "method": "__string_binary?",
+        "arity": 0
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_string_binary_copy": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "String",
+        "dispatch": "instance",
+        "method": "__string_binary_copy",
+        "arity": 0
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_string_byte": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "String",
+        "dispatch": "instance",
+        "method": "__string_byte",
+        "arity": 1
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_string_bytesize": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "String",
+        "dispatch": "instance",
+        "method": "__string_bytesize",
+        "arity": 0
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_string_char_slice": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "String",
+        "dispatch": "instance",
+        "method": "__string_char_slice",
+        "arity": 2
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_string_chr": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "String",
+        "dispatch": "instance",
+        "method": "__string_chr",
+        "arity": 1
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_string_codepoint": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "String",
+        "dispatch": "instance",
+        "method": "__string_codepoint",
+        "arity": 1
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_string_decode": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "String",
+        "dispatch": "instance",
+        "method": "__string_decode",
+        "arity": 1
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_string_empty": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "String",
+        "dispatch": "instance",
+        "method": "__string_empty",
+        "arity": 0
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_string_encode": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "String",
+        "dispatch": "instance",
+        "method": "__string_encode",
+        "arity": 2
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_string_float": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "String",
+        "dispatch": "instance",
+        "method": "__string_float",
+        "arity": 0
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_string_force_encoding": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "String",
+        "dispatch": "instance",
+        "method": "__string_force_encoding",
+        "arity": 1
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_string_intern": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "String",
+        "dispatch": "instance",
+        "method": "__string_intern",
+        "arity": 0
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_string_length": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "String",
+        "dispatch": "instance",
+        "method": "__string_length",
+        "arity": 0
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_string_mutable": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "String",
+        "dispatch": "instance",
+        "method": "__string_mutable",
+        "arity": 0
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_string_replace": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "String",
+        "dispatch": "instance",
+        "method": "__string_replace",
+        "arity": 1
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_string_setbyte": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "String",
+        "dispatch": "instance",
+        "method": "__string_setbyte",
+        "arity": 2
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_string_slice": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "String",
+        "dispatch": "instance",
+        "method": "__string_slice",
+        "arity": 2
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_string_split_regexp": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "String",
+        "dispatch": "instance",
+        "method": "__string_split_regexp",
+        "arity": 2
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_string_succ_info": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "String",
+        "dispatch": "instance",
+        "method": "__string_succ_info",
+        "arity": 1
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_string_unicode_case": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "String",
+        "dispatch": "instance",
+        "method": "__string_unicode_case",
+        "arity": 1
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_string_utf8_chr": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "String",
+        "dispatch": "instance",
+        "method": "__string_utf8_chr",
+        "arity": 1
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_symbol_text": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Object",
+        "dispatch": "instance",
+        "method": "__symbol_text",
+        "arity": 0
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    },
+    "__core_type": {
+      "reentry": {
+        "state": "none",
+        "scope": "operation_intrinsic",
+        "catalog_direct_selectors": [],
+        "targets": [],
+        "callback_body_effects": "ordinary_selector_analysis"
+      },
+      "conformance": {
+        "state": "unverified",
+        "ledger": "record implementation conformance independently; this declaration alone is not deletion authority"
+      },
+      "core_operation": {
+        "owner": "Object",
+        "dispatch": "instance",
+        "method": "is_a?",
+        "arity": 1
+      },
+      "public_api_binding": {
+        "state": "unknown",
+        "reason": "CoreOperations catalog selector is an internal primitive binding, not an RBS/public API identity"
+      }
+    }
+  },
+  "native_only_dispatch": {
+    "statement": "CoreOperation emits CORECALL/CORESELF; core_internal_send sets the one-shot native-only flag immediately before vm_send; vm_send consumes it before ordinary method lookup. The flag does not erase separately declared Ruby callbacks.",
+    "sources": {
+      "core_operations.rb": "854cd1fc6ccdbdcb3b068603fbfdf37e11d7b06a93561f884e3cdcdcc973e992",
+      "core_operations_runtime.rb": "9658e098bb9ffb8996516711f408e2292d0411b47e9f2420df52e863ed3c48b6",
+      "generic_generator.rb": "85aa1a880531ac785ce955ecaac4cb4eb7a9675fcdb737bf28182b0ca4fd0b60",
+      "generic_runtime.wat": "3c1b81662212f72e8182ac346cbb80ce37a8daad168e74da9250bd662842c42e",
+      "vm_object_parity.rb": "ad2dad1466c84f49860fd743c47908707286e90c3ad430dfd2ffcd90c0422333",
+      "vm_object_parity.wat": "4394c0b32b5387f5779c61d51305e7f657e4fc5112df12a3c0ede960dcffec01",
+      "lexical_super_runtime.rb": "1a704f98469de8cf81679316bef73acd66be79668d809b02baa78d2e6784aad1"
+    }
+  },
+  "target_schema": {
+    "shape": "targets declare an expected Ruby reentry boundary at the operation intrinsic scope; the target describes only that callback selector/value source and condition",
+    "receiver_role": {
+      "allowed": [
+        "unknown",
+        "self",
+        "argument",
+        "element",
+        "block"
+      ],
+      "optional_fields": [
+        "index",
+        "source",
+        "element_of"
+      ],
+      "form": "string kind or object with kind and optional index/source/element_of"
+    },
+    "value_source": {
+      "allowed": [
+        "unknown",
+        "self",
+        "argument",
+        "element",
+        "block",
+        "dynamic"
+      ],
+      "optional_fields": [
+        "index",
+        "source",
+        "element_of"
+      ],
+      "form": "string kind or object with kind and optional index/source/element_of"
+    },
+    "selector": {
+      "forms": [
+        "literal string with selector_source=literal",
+        "object {kind: dynamic, source: ...} with selector_source=dynamic or the same source label"
+      ]
+    },
+    "condition": {
+      "forms": [
+        "unknown",
+        "object {kind: description, source: ...}",
+        "object {kind: expression, expression: ...}"
+      ]
+    }
+  }
+}

@@ -1,0 +1,11 @@
+# Trusted normal-return contracts for the captured Sinatra 4.1.1 deployment.
+# AcceptEntry initializes @type from String#[] followed by String#delete.
+# This declaration constrains normal values; it does not suppress body effects.
+module Sinatra
+  class Request
+    class AcceptEntry
+      @type: ::String
+      def to_str: () -> ::String
+    end
+  end
+end

@@ -9,95 +9,58 @@
 
 **Focus on the edge, and let Ruby shine.**
 
-Chiburu optimizes Ruby using application state and type information after initialization.
-It removes unused methods, IREPs, and runtime features to make Ruby shine at the edge.
+Chiburu compiles Ruby Rack apps to WebAssembly (Wasm) for Cloudflare Workers. It initializes your app at build time and generates the code needed to handle requests, to make Ruby shine at the edge.
 
-> Chiburu is under development. Public APIs and artifact formats can change.
+Chiburu takes its name from *chiburuu*, the Okinawan word for “head.”
 
-## Features
-
-- **Application shaped**: Select methods, IREPs, VM features, and Host handlers for each application.
-- **Focus**: Save initialized state and retain only the work needed at run time.
-- **Explicit boundary**: Separate Ruby processing from external resources with a small Host API.
-- **Request-local execution**: Use a no-GC VM and do not share VM state between requests.
-
-```mermaid
-flowchart LR
-  A["Ruby application"] --> B["Initialize to focus"]
-  B --> C["Analyze types and reachability"]
-  C --> D["Application VM"]
-  D --> E["Worker or CLI"]
-```
-
-The VM is implemented in Rust `no_std` and runs mruby 4.0 RITE. It does not compile Ruby directly to Wasm instructions.
-
-The name Chiburu comes from the Okinawan word *chiburuu* (tʃiburu), meaning “head.”
+> Chiburu is under development. Supported Ruby features and build commands may change.
 
 ## What you can build
 
-- Worker web applications with a small route DSL, Rack-style calls, JSON, Regexp, and Time
-- Linux/macOS CLIs that need no Ruby, Node.js, or Wasm runtime
+- Small web apps with Rack.
+- JSON APIs and pages rendered with ERB in Sinatra.
+- Apps that store data in Cloudflare D1 and read Cloudflare Access identity data from Ruby.
 
-## First web application
+## Your first Rack app
 
-Save this as `app.rb`:
-
-```ruby
-class App < Chiburu::App
-  get "/hello/:name" do
-    render "Hello, #{request.params["name"]}!\n",
-      content_type: "text/plain; charset=utf-8"
-  end
-end
-
-Chiburu.run(App.new)
-```
+Use Nix with flakes enabled on Linux or Apple Silicon macOS. Start at the repository root. Each example writes its build output to its own `build/` directory.
 
 ```sh
 nix develop
 pnpm install --frozen-lockfile
-rake build
-rake dev
+cargo build --release --locked --bin chiburu-analysis
+
+app_dir="$PWD/examples/hello"
+APP="$app_dir/app.rb" BUILD_DIR="$app_dir/build" rake static:release
 ```
 
-Open `http://127.0.0.1:3000/hello/Ada`. Use `pnpm exec wrangler deploy` to deploy to Cloudflare Workers. See [Web applications](docs/app.md) for details.
-
-You can also provide a Rack-style `call(env)`:
-
-```ruby
-class App
-  def call(env)
-    [200, {"content-type" => "text/plain"}, ["Hello, Chiburu!\n"]]
-  end
-end
-
-
-app = App.new
-Chiburu.focus
-Chiburu.run(app)
-```
-
-## First CLI
+The build produces `app.wasm` and `app.mjs` in `examples/hello/build/static/release/`. Call the app from Node.js.
 
 ```sh
-CHIBURU_APP=examples/cli/echo.rb rake build:cli
-printf 'hello\n' | ./dist/cli/app
+node --input-type=module - <<'JS'
+import { readFile } from "node:fs/promises";
+import { instantiate } from "./examples/hello/build/static/release/app.mjs";
+
+const wasm = await readFile("./examples/hello/build/static/release/app.wasm");
+const app = await instantiate(wasm);
+const response = await app.call({ REQUEST_METHOD: "GET", PATH_INFO: "/" });
+console.log(response.status, new TextDecoder().decode(response.body).trim());
+JS
 ```
 
-The output is `dist/cli/app`. CI can produce Intel, Apple Silicon, and Universal macOS binaries. See [CLI](docs/cli.md) for details.
+You should see `200 Hello, Chiburu!`. The entry point is in the [Hello Ruby source](examples/hello/app.rb).
 
-## Documentation
+To run this sample on Cloudflare Workers, follow the [Hello deployment guide](examples/hello/README.md).
+
+## More guides
 
 | Goal | Guide |
-|---|---|
-| Check use cases and limits | [User guide](docs/usage.md) |
-| Write routes, parameters, and responses | [Web applications](docs/app.md) |
-| Use JSON, Regexp, Time, and Host resources | [Host resources](docs/host-backends.md) |
-| Build a standalone CLI | [CLI](docs/cli.md) |
-| Build, test, and deploy | [Development](docs/development.md) |
-| Check the public API | [API](docs/api.md) |
-| Place the focus boundary | [Focus](docs/focus.md) |
-| Understand the runtime | [Architecture](docs/architecture.md) |
-| Set memory limits | [VM configuration](docs/vm-configuration.md) |
-| Check Ruby compatibility | [Compatibility](docs/whole-coverage.md) |
-| Check licenses | [Notices](docs/notices.md) |
+| --- | --- |
+| Build your own Rack app | [Web applications](docs/app.md) |
+| Accept JSON in Sinatra and store data in D1 | [Articles API](examples/articles-api/README.md) |
+| Render ERB pages and protect publishing with Access | [Sinatra blog](examples/sinatra-blog/README.md) |
+| Connect a Worker to D1 | [Cloudflare D1](docs/cloudflare-d1.md) |
+| Check Ruby and gem support | [Ruby compatibility](docs/ruby-compatibility.md) |
+| Understand builds and request handling | [Architecture](docs/architecture.md) |
+| Check license terms and notices | [Licenses and third-party software](docs/notices.md) |
+| Develop and validate the compiler | [Development and validation](docs/development.md) |

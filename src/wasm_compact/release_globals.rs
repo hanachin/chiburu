@@ -1,0 +1,195 @@
+//! Keep the identity of the runtime globals across optimizer renumbering.
+use std::collections::BTreeMap;
+use wasmparser::{BinaryReader, Encoding, ExternalKind, Parser, Payload, TypeRef, ValType};
+use wast::core::{GlobalKind, ModuleField};
+
+use super::{binary::{push_leb, push_vec, Result}, validate};
+
+const PREFIX: &str = "__chiburu_global:";
+pub(super) const REQUEST_GUARD_MARKER: &str = "__chiburu_global:used";
+const ROLES: [&str; 4] = ["heap", "string_view_next", "string_view_end", "used"];
+const MARKERS: [&str; 4] = [
+    "__chiburu_global:heap",
+    "__chiburu_global:string_view_next",
+    "__chiburu_global:string_view_end",
+    REQUEST_GUARD_MARKER,
+];
+
+pub(crate) fn mark(fields: &mut [ModuleField<'_>]) -> Result<()> {
+    for field in fields {
+        let ModuleField::Global(global) = field else { continue };
+        let Some(id) = global.id else { continue };
+        let Some(role) = ROLES.iter().position(|&role| role == id.name()) else { continue };
+        if !matches!(global.kind, GlobalKind::Inline(_))
+            || !global.ty.mutable || global.ty.shared || global.ty.ty != wast::core::ValType::I32
+        {
+            return Err(format!("invalid Chiburu runtime global: ${}", id.name()));
+        }
+        global.exports.names.push(MARKERS[role]);
+    }
+    Ok(())
+}
+
+fn read<T>(value: wasmparser::Result<T>) -> Result<T> {
+    value.map_err(|error| error.to_string())
+}
+
+fn inspect(input: &[u8]) -> Result<(Vec<&'static str>, Vec<&[u8]>)> {
+    validate(input)?;
+    let mut types = Vec::new();
+    let mut marked = BTreeMap::new();
+    let mut public_globals = Vec::new();
+    let mut retained_exports = Vec::new();
+    for payload in Parser::new(0).parse_all(input) {
+        match read(payload)? {
+            Payload::Version { encoding: Encoding::Component, .. } =>
+                return Err("expected a core Wasm module for global validation".into()),
+            Payload::ImportSection(imports) => {
+                for entry in imports.into_imports() {
+                    let entry = read(entry)?;
+                    if let TypeRef::Global(ty) = entry.ty {
+                        if ty.mutable {
+                            return Err(format!("imported mutable global {}.{}", entry.module, entry.name));
+                        }
+                        types.push(ty);
+                    }
+                }
+            }
+            Payload::GlobalSection(globals) => {
+                for global in globals {
+                    types.push(read(global)?.ty);
+                }
+            }
+            Payload::ExportSection(exports) => {
+                let end = exports.range().end;
+                let mut exports = exports.into_iter_with_offsets().peekable();
+                while let Some(entry) = exports.next() {
+                    let (start, export) = read(entry)?;
+                    if let Some(role) = export.name.strip_prefix(PREFIX) {
+                        let Some(role) = ROLES.iter().copied().find(|name| *name == role) else {
+                            return Err(format!("unknown runtime global marker: {}", export.name));
+                        };
+                        let index = export.index as usize;
+                        if export.kind != ExternalKind::Global
+                            || types.get(index).is_none_or(|ty| !ty.mutable || ty.shared || ty.content_type != ValType::I32)
+                        {
+                            return Err(format!("invalid runtime global marker: {}", export.name));
+                        }
+                        if let Some(previous) = marked.insert(index, role) {
+                            return Err(format!("runtime global markers {previous} and {role} refer to global #{index}"));
+                        }
+                    } else {
+                        if export.kind == ExternalKind::Global {
+                            public_globals.push(export.index as usize);
+                        }
+                        let next = match exports.peek() {
+                            Some(Ok((start, _))) => *start,
+                            Some(Err(error)) => return Err(error.to_string()),
+                            None => end,
+                        };
+                        retained_exports.push(&input[start as usize..next as usize]);
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    for required in ["heap", "used"] {
+        if !marked.values().any(|role| *role == required) {
+            return Err(format!("missing runtime global marker: {required}"));
+        }
+    }
+    let unexpected: Vec<_> = types.iter().enumerate()
+        .filter_map(|(index, ty)| (ty.mutable && !marked.contains_key(&index)).then_some(index))
+        .collect();
+    if !unexpected.is_empty() {
+        return Err(format!("unexpected mutable Wasm globals at indices {unexpected:?}"));
+    }
+    if let Some(index) = public_globals.into_iter().find(|&index| types[index].mutable) {
+        return Err(format!("mutable Wasm global #{index} has a public export"));
+    }
+    let roles = ROLES.into_iter().filter(|role| marked.values().any(|name| name == role)).collect();
+    Ok((roles, retained_exports))
+}
+
+/// Accept only the mutable globals identified by the emitter.
+pub fn verify(input: &[u8]) -> Result<Vec<&'static str>> {
+    inspect(input).map(|(roles, _)| roles)
+}
+
+/// Verify the layout and strip the runtime global markers.
+pub fn seal(input: &[u8]) -> Result<(Vec<u8>, Vec<&'static str>)> {
+    let (roles, retained_exports) = inspect(input)?;
+    let mut exports = Vec::new();
+    push_leb(&mut exports, retained_exports.len());
+    for entry in retained_exports {
+        exports.extend_from_slice(entry);
+    }
+    // Change only the export section. All instruction bytes and indices
+    // survive exactly as verified, including those of immutable globals.
+    let mut reader = BinaryReader::new(&input[8..], 8);
+    while !reader.eof() {
+        let start = reader.original_position() as usize;
+        let section = read(reader.read_u8())?;
+        let length = read(reader.read_var_u32())? as usize;
+        read(reader.read_bytes(length))?;
+        if section == 7 {
+            let mut output = input[..start].to_vec();
+            output.push(section);
+            push_vec(&mut output, &exports);
+            output.extend_from_slice(&input[reader.original_position() as usize..]);
+            return Ok((output, roles));
+        }
+    }
+    Err("missing Wasm export section for runtime globals".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marks_only_runtime_roles_and_strips_them_after_validation() {
+        let wat = r#"(module
+            (global $used (mut i32) (i32.const 0))
+            (global $constant (export "constant") i32 (i32.const 9))
+            (global $string_view_next (mut i32) (i32.const 100))
+            (global $heap (mut i32) (i32.const 1000))
+            (global $string_view_end (mut i32) (i32.const 0))
+            (func (export "read") (result i32 i32 i32 i32 i32)
+                (global.get $used) (global.get $constant) (global.get $string_view_next)
+                (global.get $heap) (global.get $string_view_end)))"#;
+        let (_, marked, _) = crate::function_locals::assemble(wat.to_owned(), false, true).unwrap();
+        let (_, plain, _) = crate::function_locals::assemble(wat.to_owned(), false, false).unwrap();
+        let (sealed, roles) = seal(&marked).unwrap();
+        assert_eq!(roles, ROLES);
+        assert_eq!(sealed, plain);
+        assert!(seal(&sealed).unwrap_err().contains("missing runtime global marker"));
+    }
+
+    #[test]
+    fn rejects_a_different_global_even_when_at_most_four_are_mutable() {
+        let roles = r#"
+            (global (export "__chiburu_global:used") (mut i32) (i32.const 0))
+            (global (export "__chiburu_global:heap") (mut i32) (i32.const 1000))"#;
+        let module = |extra| wat::parse_str(format!("(module {roles} {extra})")).unwrap();
+        assert_eq!(seal(&module("")).unwrap().1, ["heap", "used"]);
+        let extra = module("(global (mut i32) (i32.const 0))");
+        assert_eq!(seal(&extra).unwrap_err(), "unexpected mutable Wasm globals at indices [2]");
+        let alias = module(r#"(export "__chiburu_global:string_view_end" (global 0))"#);
+        assert!(seal(&alias).unwrap_err().contains("refer to global #0"));
+        let exposed = module(r#"(export "accidental" (global 0))"#);
+        assert!(seal(&exposed).unwrap_err().contains("has a public export"));
+        let wrong_type = module(r#"(global (export "__chiburu_global:string_view_end") i32 (i32.const 0))"#);
+        assert!(seal(&wrong_type).unwrap_err().contains("invalid runtime global marker"));
+    }
+
+    #[test]
+    fn rejects_imported_mutable_globals() {
+        let wasm = wat::parse_str(r#"(module
+            (import "host" "state" (global (mut i32)))
+            (global (export "__chiburu_global:heap") (mut i32) (i32.const 1000))
+            (global (export "__chiburu_global:used") (mut i32) (i32.const 0)))"#).unwrap();
+        assert_eq!(seal(&wasm).unwrap_err(), "imported mutable global host.state");
+    }
+}

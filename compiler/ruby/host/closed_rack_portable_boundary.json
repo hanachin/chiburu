@@ -1,0 +1,22 @@
+{
+  "schema": "closed-rack-diagnostic-paths-v1",
+  "original_policy_sha256": "6a8193f37159001cd9135a9a75fb4c1f87668fbd448f213a88de6c1c5464e480",
+  "methods": {
+    "Host::Rack::Application#call": {
+      "body": "48ad723267a2efc5d6610347cfe9985078f24bb2997fd14728f3fb8d480bdb62",
+      "metadata": "ac14a8155851537d96e4b0243e16415eb893acb872a2bc7d5ab35a9c1c8bf52f"
+    },
+    "Host::Rack::Input#initialize": {
+      "body": "35e60c23adb5ed38915462bc4ae9729548ff9a825c11a4e806b685df7421cbf4",
+      "metadata": "fa1e81d84d4457e2259660520c46ebd1d43b369f4f4ec1779989727cbff2b91c"
+    },
+    "SingletonClass:Host::Rack::ApplicationCodec#decode": {
+      "body": "b183d30840a2e803c3e2988dd46f4c9eb9f7cf3da35426eea862bf7113549031",
+      "metadata": "6e5194f60667cdf9b445ac85488449dbd4a358529ad25ef9dffdf90cdcce70d8"
+    },
+    "SingletonClass:Host::Rack::ApplicationCodec#encode": {
+      "body": "40973e62e4e8e562d5b57efab2ce68fe14d0f1f589eac8515b0970c5a5fb440e",
+      "metadata": "6e5194f60667cdf9b445ac85488449dbd4a358529ad25ef9dffdf90cdcce70d8"
+    }
+  }
+}

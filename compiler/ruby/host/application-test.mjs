@@ -1,0 +1,11 @@
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+import {instantiate} from './runtime.mjs';
+import {rackApplication} from './application.mjs';
+const {binding,interfaces}=await instantiate(fs.readFileSync(new URL('./results/application.wasm',import.meta.url)),{services:{stdio:{read:()=>({ok:null}),write:bytes=>({ok:bytes.length})}}});
+const app=rackApplication(binding),te=new TextEncoder();
+const result=await app.handle({fields:[{name:'REQUEST_METHOD',value:te.encode('POST')}],body:Uint8Array.of(0,255,65)});
+assert.equal(result.status,201);assert.deepEqual(result.body,Uint8Array.of(0,255,65));
+assert.deepEqual(result.headers.map(h=>[h.name,new TextDecoder().decode(h.value)]),[['content-type','application/octet-stream'],['x-method','POST']]);
+assert(!interfaces.includes('regexp'));assert(!interfaces.includes('json'));assert(!interfaces.includes('d1'));
+console.log(JSON.stringify({passed:true,checks:6,interfaces}));

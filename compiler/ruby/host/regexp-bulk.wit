@@ -1,0 +1,15 @@
+package chiburu:regexp-bulk@0.1.0;
+
+// Binary substitution for compiler-proven capture-free, nonempty ASCII matches.
+// Keys are literal match bytes; absent keys replace with empty bytes. No callbacks.
+// Input and replacement bytes are never decoded as UTF-8. Spans are byte offsets.
+interface regexp-bulk {
+  record span { start: s64, end: s64 }
+  // Each block is a rectangular byte table: count = keys.length / key-width.
+  // values.length must equal count * value-width. Blocks may use different widths.
+  // This preserves raw bytes without one WIT record per key or an opaque codec.
+  record replacement-block { key-width: u32, value-width: u32, keys: list<u8>, values: list<u8> }
+  record substitution { output: list<u8>, last-match: option<span> }
+  replace-ascii-map: func(source: list<u8>, options: s64, replacements: list<replacement-block>, input: list<u8>) -> result<substitution, string>;
+}
+world bulk { import regexp-bulk; }

@@ -1,0 +1,17 @@
+package chiburu:cloudflare@0.1.0;
+
+interface d1 {
+  // Parameter kinds: null, integer, float, text, blob, false and true.
+  record parameter { kind: u8, text: string, bytes: list<u8> }
+  // Result kinds: null, integer, text, blob, false and true.
+  record column { name: string, kind: u8, integer: s64, text: string, bytes: list<u8> }
+  record row { columns: list<column> }
+  record query-result { rows: list<row>, changes: s64, last-row-id: s64 }
+
+  execute: func(database: string, sql: string, params: list<parameter>, action: string)
+    -> result<query-result, string>;
+}
+
+world host {
+  import d1;
+}

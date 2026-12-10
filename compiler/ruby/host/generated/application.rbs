@@ -1,0 +1,8 @@
+class Host
+  class Rack
+    class ApplicationCodec
+      def self.decode: (String) -> { "fields" => Array[{ "name" => String, "value" => String }], "body" => String }
+      def self.encode: ({ "status" => Integer, "headers" => Array[{ "name" => String, "value" => String }], "body" => String }) -> String
+    end
+  end
+end

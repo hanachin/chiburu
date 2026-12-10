@@ -1,0 +1,14 @@
+package chiburu:query@0.1.0;
+
+interface query {
+  record parsed-query {
+    pairs: list<tuple<list<u8>, option<list<u8>>>>,
+    invalid: option<list<u8>>,
+  }
+
+  // Ordered decoded byte pairs. The Guest applies Rack's parameter rules.
+  // A malformed component retains the successfully decoded prefix.
+  parse: func(input: list<u8>, encoding: u8, bytesize-limit: u32, params-limit: u32) -> result<parsed-query, string>;
+}
+
+world query-host { import query; }

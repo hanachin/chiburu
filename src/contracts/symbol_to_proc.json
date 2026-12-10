@@ -1,0 +1,222 @@
+[
+  {
+    "nlocals": 3,
+    "nregs": 4,
+    "ilen": 14,
+    "instructions": [
+      {
+        "pc": 0,
+        "op": "ENTER",
+        "args": [
+          0
+        ]
+      },
+      {
+        "pc": 4,
+        "op": "LOADSELF",
+        "args": [
+          3
+        ]
+      },
+      {
+        "pc": 6,
+        "op": "MOVE",
+        "args": [
+          2,
+          3
+        ]
+      },
+      {
+        "pc": 9,
+        "op": "LAMBDA",
+        "args": [
+          3,
+          0
+        ]
+      },
+      {
+        "pc": 12,
+        "op": "RETURN",
+        "args": [
+          3
+        ]
+      }
+    ],
+    "pool": [],
+    "symbols": [],
+    "debug_source_maps": [
+      {
+        "start": 0,
+        "file": "mrblib/symbol.rb",
+        "points": [
+          [
+            0,
+            2
+          ],
+          [
+            4,
+            3
+          ],
+          [
+            9,
+            6
+          ]
+        ]
+      }
+    ],
+    "source_location": [
+      "mrblib/symbol.rb",
+      2
+    ],
+    "local_names": [
+      null,
+      "mid"
+    ],
+    "id": 0,
+    "children": [
+      1
+    ]
+  },
+  {
+    "nlocals": 6,
+    "nregs": 10,
+    "ilen": 39,
+    "instructions": [
+      {
+        "pc": 0,
+        "op": "ENTER",
+        "args": [
+          266243
+        ]
+      },
+      {
+        "pc": 4,
+        "op": "MOVE",
+        "args": [
+          5,
+          4
+        ]
+      },
+      {
+        "pc": 7,
+        "op": "MOVE",
+        "args": [
+          6,
+          1
+        ]
+      },
+      {
+        "pc": 10,
+        "op": "GETUPVAR",
+        "args": [
+          7,
+          2,
+          0
+        ]
+      },
+      {
+        "pc": 14,
+        "op": "ARRAY",
+        "args": [
+          7,
+          1
+        ]
+      },
+      {
+        "pc": 17,
+        "op": "MOVE",
+        "args": [
+          8,
+          2
+        ]
+      },
+      {
+        "pc": 20,
+        "op": "ARYCAT",
+        "args": [
+          7
+        ]
+      },
+      {
+        "pc": 22,
+        "op": "HASH",
+        "args": [
+          8,
+          0
+        ]
+      },
+      {
+        "pc": 25,
+        "op": "MOVE",
+        "args": [
+          9,
+          3
+        ]
+      },
+      {
+        "pc": 28,
+        "op": "HASHCAT",
+        "args": [
+          8
+        ]
+      },
+      {
+        "pc": 30,
+        "op": "MOVE",
+        "args": [
+          9,
+          5
+        ]
+      },
+      {
+        "pc": 33,
+        "op": "SENDB",
+        "args": [
+          6,
+          0,
+          255
+        ]
+      },
+      {
+        "pc": 37,
+        "op": "RETURN",
+        "args": [
+          6
+        ]
+      }
+    ],
+    "pool": [],
+    "symbols": [
+      "__send__"
+    ],
+    "debug_source_maps": [
+      {
+        "start": 0,
+        "file": "mrblib/symbol.rb",
+        "points": [
+          [
+            0,
+            6
+          ],
+          [
+            7,
+            5
+          ]
+        ]
+      }
+    ],
+    "source_location": [
+      "mrblib/symbol.rb",
+      6
+    ],
+    "local_names": [
+      "obj",
+      "args",
+      "opts",
+      null,
+      "block"
+    ],
+    "id": 1,
+    "children": []
+  }
+]

@@ -1,0 +1,5 @@
+/.bundle/
+/.wrangler/
+/.cloudflare/
+/node_modules/
+/vendor/bundle/

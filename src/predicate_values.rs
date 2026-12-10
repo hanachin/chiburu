@@ -1,0 +1,177 @@
+//! Materialize reads of mutable collections at the operation that returns them.
+use crate::{
+    builtins::Failure,
+    expr::{self, Expr, Expressions, PureOp, Types},
+    machine::Machine,
+    runtime_hashes::Action,
+    value::Value,
+};
+use std::collections::HashSet;
+
+pub(crate) fn capture(m: &mut Machine, value: &Value) -> Result<Option<(Value, Action)>, Failure> {
+    if m.pure_array_callback {
+        return Ok(None);
+    }
+    if let Some(saved) = capture_split(m, value)? {
+        return Ok(Some(saved));
+    }
+    let save_string_result = {
+        let arena = m.expressions.borrow();
+        // A scoped String operation is otherwise evaluated at every use,
+        // including in separate branches of a native method.
+        let scoped_character_operation = arena.scope.is_some()
+            && matches!(value, Value::Dynamic { id, .. } if matches!(
+                &arena.nodes[id.0 as usize], Expr::StringIndex { .. } | Expr::StringSearch { .. }
+                    | Expr::StringCharacter { .. } | Expr::StringOrdinal { .. } | Expr::StringUnits { .. }
+                    | Expr::Apply {
+                        op: PureOp::CharacterLength | PureOp::CharSlice | PureOp::CountByte(_)
+                            | PureOp::StringNeedleSlice | PureOp::StringOrder
+                            | PureOp::Base64Encode { .. } | PureOp::Base64Decode { .. }
+                            | PureOp::UnpackIntegers { .. },
+                        ..
+                    }
+            ));
+        scoped_character_operation || reads_mutable_text(&arena, value)
+    };
+    if save_string_result {
+        return snapshot(m, value.clone()).map(Some);
+    }
+    if !m.state.runtime_hashes.is_empty() && reads_current_heap(&m.expressions.borrow(), value) {
+        return snapshot(m, value.clone()).map(Some);
+    }
+    Ok(None)
+}
+
+/// A parameterized expression otherwise runs at every use. A Ruby split
+/// produces one Array in this activation, even if its length and items are
+/// read in separate continuations.
+pub(crate) fn capture_split(m: &Machine, value: &Value) -> Result<Option<(Value, Action)>, Failure> {
+    if m.pure_array_callback {
+        return Ok(None);
+    }
+    let Value::Dynamic { id, .. } = value else { return Ok(None) };
+    {
+        let arena = m.expressions.borrow();
+        if !arena.scopes.contains_key(id) || !matches!(arena.nodes[id.0 as usize], Expr::Split { .. }
+            | Expr::Apply { op: PureOp::StringSplitLimit, .. }) {
+            return Ok(None);
+        }
+    }
+    snapshot(m, value.clone()).map(Some)
+}
+
+pub(crate) fn snapshot(m: &Machine, value: Value) -> Result<(Value, Action), Failure> {
+    let mut arena = m.expressions.borrow_mut();
+    let event = arena.nodes.len() as u32;
+    let types = expr::types(&value).ok_or("ordered result needs a represented type")?;
+    let captured = arena.fresh(Expr::Snapshot { event, value: value.clone(), frozen: false }, types);
+    Ok((captured, Action::Snapshot { event, value }))
+}
+
+pub(crate) fn reads_mutable_text(arena: &Expressions, value: &Value) -> bool {
+    if !arena.mutates_strings() {
+        return false;
+    }
+    let Value::Dynamic { id, .. } = value else { return false };
+    let mut pending = vec![*id];
+    let mut seen = HashSet::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let reads_contents = match &arena.nodes[id.0 as usize] {
+            Expr::Select { test, .. } => {
+                if let Value::Dynamic { id, .. } = test.as_ref() {
+                    pending.push(*id);
+                }
+                continue;
+            }
+            Expr::Apply { op: PureOp::Truth | PureOp::IsNil | PureOp::Not, args } => {
+                if let Value::Dynamic { id, .. } = &args[0] {
+                    pending.push(*id);
+                }
+                continue;
+            }
+            Expr::Apply { op: PureOp::ArrayEqual, args }
+                if args.iter().any(|array| arena.element(array)
+                    .is_some_and(|(types, _)| types.contains(Types::BYTES))) => return true,
+            Expr::Apply { op: PureOp::ArrayJoin | PureOp::ArrayInclude
+                | PureOp::JoinEncoding | PureOp::JoinWithEncoding, args }
+                if arena.element(&args[0]).is_some_and(|(types, _)| types.contains(Types::BYTES)) =>
+            {
+                return true;
+            }
+            Expr::Apply { op: PureOp::ArrayAt | PureOp::ArrayLength, .. }
+            | Expr::Snapshot { .. } | Expr::KnownBytes { .. } | Expr::ArrayLiteral { .. }
+            | Expr::SamePointer { .. } | Expr::StringFrozen { .. }
+            | Expr::TypeTest { .. } | Expr::HashReadSlot { .. } | Expr::NativeValue { .. }
+            | Expr::NativeErrorField { .. } | Expr::Parameter { .. } | Expr::Field(_)
+            | Expr::HandlerValue { .. } | Expr::RegionValue { .. } => continue,
+            Expr::EncodingIs { .. } if !arena.shared_string_retags => continue,
+            expr => expr,
+        };
+        let mut reads = false;
+        reads_contents.visit_inputs(|input| {
+            reads |= arena.mutable_string_content(input)
+                || (arena.shared_string_retags && arena.may_alias_retagged_string(input));
+        });
+        if reads {
+            return true;
+        }
+    }
+    false
+}
+
+fn reads_current_heap(arena: &Expressions, value: &Value) -> bool {
+    let mut pending = vec![value.clone()];
+    let mut seen = HashSet::new();
+    while let Some(value) = pending.pop() {
+        let Value::Dynamic { id, .. } = value else { continue };
+        if !seen.insert(id) {
+            continue;
+        }
+        let node = &arena.nodes[id.0 as usize];
+        match node {
+            // A captured predicate has a value slot and will not read its old inputs again.
+            Expr::Snapshot { .. } => {}
+            Expr::HashLookup { .. } => return true,
+            Expr::Apply { op: PureOp::Empty | PureOp::ByteSize, args }
+                if expr::types(&args[0]).is_some_and(|types| {
+                    types.contains(Types::HASH.union(Types::QUERY_PARAMS))
+                }) => return true,
+            _ => node.visit_inputs(|input| pending.push(input.clone())),
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_ordered_array_integer_is_independent_of_string_retags() {
+        let mut arena = Expressions::default();
+        arena.shared_string_retags = true;
+        let value = arena.fresh(Expr::HashReadSlot {
+            event: 0, types: Types::INT, encoding: None, environment_string: false, owned_string: false,
+        }, Types::INT);
+        crate::heap_strings::annotate(&mut arena, &value, crate::heap_strings::Slot::Array);
+        let value = arena.apply(PureOp::KnownIntegers([201, 202, 202, 202, 202, 202]), vec![value], Types::INT);
+        assert!(!reads_mutable_text(&arena, &value));
+    }
+
+    #[test]
+    fn a_saved_comparison_does_not_read_the_collection_again() {
+        let mut arena = Expressions::default();
+        let lookup = arena.intern(
+            Expr::HashLookup { hash: Value::Nil, key: Value::text("key"), contains: true },
+            Types::BOOL,
+        );
+        let live = arena.apply(PureOp::Not, vec![lookup], Types::BOOL);
+        assert!(reads_current_heap(&arena, &live));
+        let snapshot = arena.fresh(Expr::Snapshot { event: 0, value: live, frozen: false }, Types::BOOL);
+        let saved = arena.apply(PureOp::Not, vec![snapshot], Types::BOOL);
+        assert!(!reads_current_heap(&arena, &saved));
+    }
+}

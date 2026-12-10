@@ -1,0 +1,69 @@
+package chiburu:host@0.1.0;
+
+// Prototype: request-scoped environment fields, not arbitrary Rack objects.
+interface rack {
+  record field { name: string, value: list<u8> }
+  env: func() -> result<list<field>, string>;
+}
+
+interface clock {
+  // Unix milliseconds; profile v1 permits the Ruby int61 range only.
+  now: func() -> result<s64, string>;
+}
+
+interface stdio {
+  // None means EOF. Empty bytes are a successful empty read.
+  read: func(limit: u32) -> result<option<list<u8>>, string>;
+  write: func(bytes: list<u8>) -> result<u32, string>;
+}
+
+// Existing Ruby Time native operations; primitive Core ABI retained.
+interface time {
+  now: func() -> f64;
+  local-epoch: func(year: s32, month: s32, day: s32, hour: s32, minute: s32, second: s32) -> f64;
+  local-offset: func(seconds: f64) -> s32;
+  local-dst: func(seconds: f64) -> s32;
+}
+
+
+interface regexp {
+  record span { start: s64, end: s64 }
+  record named-capture { name: string, indices: list<s64> }
+  record metadata-info { options: s64, encoding: string, fixed: bool, names: list<string>, captures: list<named-capture> }
+  record split-info { fields: list<list<u8>>, last-match: option<list<option<span>>> }
+  metadata: func(source: list<u8>, options: s64) -> result<metadata-info, string>;
+  test: func(source: list<u8>, options: s64, input: list<u8>, position: s64) -> result<bool, string>;
+  search: func(source: list<u8>, options: s64, input: list<u8>, byte-offset: s64) -> result<option<list<option<span>>>, string>;
+  split: func(source: list<u8>, options: s64, input: list<u8>, limit: s64, source-encoding: s64, input-encoding: s64) -> result<split-info, string>;
+}
+
+// The general JSON codec uses a flat token stream.
+// kind: 0 null, 1 false, 2 true, 3 integer, 4 float, 5 string,
+// 6 array-start, 7 object-start, 8 container-end. Numbers retain their text.
+interface json {
+  record token { kind: u8, text: string }
+  record string-pair-projection { value: string, byte-length: u32 }
+  parse-tokens: func(text: string) -> result<list<token>, string>;
+  // Return none unless the object has exactly these two string fields.
+  project-string-pair: func(json-bytes: list<u8>, value-key: string, length-key: string) -> result<option<string-pair-projection>, string>;
+  generate-tokens: func(tokens: list<token>) -> result<string, string>;
+}
+
+// SQL cells: 0 null, 1 integer, 2 float, 3 text, 4 blob.
+interface d1 {
+  record value { kind: u8, text: string, bytes: list<u8> }
+  record column { name: string, value: value }
+  record row { columns: list<column> }
+  record query-result { rows: list<row>, changes: s64, last-row-id: s64 }
+  query: func(database: string, sql: string, params: list<value>) -> result<query-result, string>;
+}
+
+world host {
+  import rack;
+  import clock;
+  import stdio;
+  import time;
+  import regexp;
+  import json;
+  import d1;
+}

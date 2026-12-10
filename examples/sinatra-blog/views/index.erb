@@ -1,0 +1,5 @@
+<h1>Chiburu Blog</h1>
+<ul>
+<%= latest_post_links(posts) { |post| erb :post_link, locals: {post:} } %>
+</ul>
+<a href="/admin/posts/new">New post</a>

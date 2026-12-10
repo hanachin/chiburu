@@ -1,0 +1,136 @@
+{
+  "source": "host/core-profile.rb",
+  "sha256": "a5a8329e81bec0895d36ab34979db2ad403c1acf5dcf70f1bfde9f7356d3772f",
+  "method": {
+    "nlocals": 2,
+    "nregs": 5,
+    "rlen": 0,
+    "clen": 0,
+    "instructions": [
+      {
+        "pc": 0,
+        "op": "ENTER",
+        "args": [
+          0
+        ]
+      },
+      {
+        "pc": 4,
+        "op": "SSEND0",
+        "args": [
+          2,
+          0
+        ]
+      },
+      {
+        "pc": 7,
+        "op": "STRING",
+        "args": [
+          3,
+          0
+        ]
+      },
+      {
+        "pc": 10,
+        "op": "SEND",
+        "args": [
+          2,
+          1,
+          1
+        ]
+      },
+      {
+        "pc": 14,
+        "op": "JMPIF",
+        "args": [
+          2,
+          10
+        ]
+      },
+      {
+        "pc": 18,
+        "op": "SSEND0",
+        "args": [
+          2,
+          0
+        ]
+      },
+      {
+        "pc": 21,
+        "op": "STRING",
+        "args": [
+          3,
+          1
+        ]
+      },
+      {
+        "pc": 24,
+        "op": "SEND",
+        "args": [
+          2,
+          1,
+          1
+        ]
+      },
+      {
+        "pc": 28,
+        "op": "JMPIF",
+        "args": [
+          2,
+          10
+        ]
+      },
+      {
+        "pc": 32,
+        "op": "SSEND0",
+        "args": [
+          2,
+          0
+        ]
+      },
+      {
+        "pc": 35,
+        "op": "STRING",
+        "args": [
+          3,
+          2
+        ]
+      },
+      {
+        "pc": 38,
+        "op": "SEND",
+        "args": [
+          2,
+          1,
+          1
+        ]
+      },
+      {
+        "pc": 42,
+        "op": "RETURN",
+        "args": [
+          2
+        ]
+      }
+    ],
+    "catch_handlers": [],
+    "pool": [
+      {
+        "type": 0,
+        "bytes": "5554462d38"
+      },
+      {
+        "type": 0,
+        "bytes": "55532d4153434949"
+      },
+      {
+        "type": 0,
+        "bytes": "41534349492d38424954"
+      }
+    ],
+    "symbols": [
+      "name",
+      "=="
+    ]
+  }
+}

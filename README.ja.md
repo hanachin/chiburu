@@ -9,95 +9,59 @@
 
 **キレッキレでさ、キラキラ！**
 
-Chiburuは、アプリケーションの初期化後の状態と型情報を使ってRubyを最適化します。
-不要なメソッド、IREP、ランタイム機能を削除し、Rubyをエッジで輝かせます。
+Chiburu は、Ruby で書いた Rack アプリを WebAssembly（Wasm）に変換し、Cloudflare Workers で動かすためのコンパイラです。ビルド時にアプリを初期化し、リクエストの処理に必要なコードを生成します。Rubyをエッジで輝かせます。
 
-> Chiburuは開発中です。公開APIと生成物の形式は変わることがあります。
+Chiburu の名前は、沖縄の言葉で「頭」を意味する「チブルー」に由来します。
 
-## 特徴
-
-- **Application Shaped**: メソッド、IREP、VM機能、Host処理をアプリごとに選びます。
-- **Focus**: 初期化後の状態を保存し、実行時に必要な処理だけを残します。
-- **明確な境界**: Rubyの処理と外部資源を小さなHost APIで分けます。
-- **要求ごとの実行**: GCなしのVMを要求ごとに作り、状態を要求間で共有しません。
-
-```mermaid
-flowchart LR
-  A["Rubyアプリ"] --> B["focusまで初期化"]
-  B --> C["型と到達性を解析"]
-  C --> D["アプリ専用VM"]
-  D --> E["WorkerまたはCLI"]
-```
-
-VMはRust `no_std`で実装し、mruby 4.0 RITEを実行します。RubyをWasm命令へ直接変換するコンパイラーではありません。
-
-Chiburuの名前は、沖縄の言葉で「頭」を表す「チブルー」（tʃiburu）に由来します。
+> 開発中です。使える Ruby の機能やビルド方法は変わることがあります。
 
 ## できること
 
-- 小さなroute DSL、Rack形式、JSON、Regexp、Timeを使うWorker向けWebアプリ
-- Ruby、Node.js、Wasmランタイムなしで動くLinux/macOS CLI
+- Rack で小さな Web アプリを作る。
+- Sinatra で JSON API や ERB を使ったページを書く。
+- Cloudflare D1 にデータを保存し、Cloudflare Access の認証情報を Ruby で読む。
 
-## 最初のWebアプリ
+## 最初の Rack アプリ
 
-`app.rb`へ保存します。
-
-```ruby
-class App < Chiburu::App
-  get "/hello/:name" do
-    render "Hello, #{request.params["name"]}!\n",
-      content_type: "text/plain; charset=utf-8"
-  end
-end
-
-Chiburu.run(App.new)
-```
+同梱サンプルのビルド結果は、各サンプルの `build/` に出力します。
+Linux または Apple Silicon の macOS で、Flakes を有効にした Nix を使います。リポジトリのルートから始めます。
 
 ```sh
 nix develop
 pnpm install --frozen-lockfile
-rake build
-rake dev
+cargo build --release --locked --bin chiburu-analysis
+
+app_dir="$PWD/examples/hello"
+APP="$app_dir/app.rb" BUILD_DIR="$app_dir/build" rake static:release
 ```
 
-`http://127.0.0.1:3000/hello/Ada`へアクセスします。Cloudflare Workersへ配備する場合は`pnpm exec wrangler deploy`を使います。詳しくは[Webアプリガイド](docs/app.ja.md)を参照してください。
-
-Rack形式の`call(env)`も使えます。
-
-```ruby
-class App
-  def call(env)
-    [200, {"content-type" => "text/plain"}, ["Hello, Chiburu!\n"]]
-  end
-end
-
-
-app = App.new
-Chiburu.focus
-Chiburu.run(app)
-```
-
-## 最初のCLI
+`examples/hello/build/static/release/` に `app.wasm` と `app.mjs` ができます。Node.js で呼び出してみます。
 
 ```sh
-CHIBURU_APP=examples/cli/echo.rb rake build:cli
-printf 'hello\n' | ./dist/cli/app
+node --input-type=module - <<'JS'
+import { readFile } from "node:fs/promises";
+import { instantiate } from "./examples/hello/build/static/release/app.mjs";
+
+const wasm = await readFile("./examples/hello/build/static/release/app.wasm");
+const app = await instantiate(wasm);
+const response = await app.call({ REQUEST_METHOD: "GET", PATH_INFO: "/" });
+console.log(response.status, new TextDecoder().decode(response.body).trim());
+JS
 ```
 
-成果物は`dist/cli/app`です。macOSではIntel版、Apple Silicon版、Universal版をCIから生成できます。詳しくは[CLIガイド](docs/cli.ja.md)を参照してください。
+`200 Hello, Chiburu!` と表示されます。アプリの入口は [Hello の Ruby ソース](examples/hello/app.rb) で確認できます。
 
-## 知りたいこと
+Cloudflare Workers で動かす場合は、[Hello を Cloudflare Workers に配備する](examples/hello/README.ja.md) を参照してください。
 
-| 目的 | 資料 |
-|---|---|
-| 向いている用途と制約を知る | [利用ガイド](docs/usage.ja.md) |
-| route、params、responseを書く | [Webアプリ](docs/app.ja.md) |
-| JSON、Regexp、Time、Host資源を使う | [Host資源](docs/host-backends.ja.md) |
-| 単体CLIを作る | [CLI](docs/cli.ja.md) |
-| ビルド、テスト、配備を行う | [開発手順](docs/development.ja.md) |
-| 公開APIを確認する | [API](docs/api.ja.md) |
-| focusを配置する | [Focus](docs/focus.ja.md) |
-| 実行構成を理解する | [アーキテクチャ](docs/architecture.ja.md) |
-| メモリ上限を設定する | [VM設定](docs/vm-configuration.ja.md) |
-| Rubyの対応範囲を確認する | [対応範囲](docs/whole-coverage.ja.md) |
-| ライセンスを確認する | [Notices](docs/notices.ja.md) |
+## 次に読むもの
+
+| やりたいこと | ガイド |
+| --- | --- |
+| 自分の Rack アプリをビルドする | [Web アプリの作り方](docs/app.ja.md) |
+| Sinatra で JSON を受け取り、D1 に保存する | [記事 API](examples/articles-api/README.ja.md) |
+| ERB でページを表示し、Access で投稿を保護する | [Sinatra ブログ](examples/sinatra-blog/README.ja.md) |
+| 自分の Worker から D1 を使う | [Cloudflare D1](docs/cloudflare-d1.ja.md) |
+| Ruby や Gem の対応範囲を調べる | [Ruby の対応範囲](docs/ruby-compatibility.ja.md) |
+| ビルドとリクエスト処理の流れを知る | [アーキテクチャ](docs/architecture.ja.md) |
+| ライセンスを確認する | [ライセンスと第三者ソフトウェア](docs/notices.ja.md) |
+| コンパイラの開発や検証を行う | [開発と検証](docs/development.ja.md) |

@@ -1,0 +1,80 @@
+(func $vm_keyword_slot (param $spec i32) (result i32)
+ (i32.add (i32.const 1) (i32.add (i32.add (i32.and (i32.shr_u (local.get $spec) (i32.const 18)) (i32.const 31)) (i32.and (i32.shr_u (local.get $spec) (i32.const 13)) (i32.const 31))) (i32.add (i32.and (i32.shr_u (local.get $spec) (i32.const 12)) (i32.const 1)) (i32.and (i32.shr_u (local.get $spec) (i32.const 7)) (i32.const 31))))))
+(func $vm_enter (param $desc i32) (param $regs i32) (param $args i32) (param $argc i32) (param $strict i32) (param $block i64) (result i32)
+ (local $spec i32) (local $req i32) (local $opt i32) (local $post i32) (local $rest i32)
+ (local $n i32) (local $mlen i32) (local $front i32) (local $count i32) (local $slot i32) (local $kw i32) (local $haskw i32) (local $v i64)
+ (local.set $spec (i32.load offset=28 (local.get $desc)))
+ ;; mruby's no-block formal (&nil) is encoded in aspec bit 23.
+ (if (i32.and (i32.ne (i32.and (local.get $spec) (i32.const 8388608)) (i32.const 0)) (i64.ne (local.get $block) (i64.const 0))) (then (return (i32.const 1))))
+ (local.set $req (i32.and (i32.shr_u (local.get $spec) (i32.const 18)) (i32.const 31)))
+ (local.set $opt (i32.and (i32.shr_u (local.get $spec) (i32.const 13)) (i32.const 31)))
+ (local.set $post (i32.and (i32.shr_u (local.get $spec) (i32.const 7)) (i32.const 31)))
+ (local.set $rest (i32.and (i32.shr_u (local.get $spec) (i32.const 12)) (i32.const 1)))
+ (local.set $haskw (i32.ne (i32.and (local.get $spec) (i32.const 126)) (i32.const 0)))
+ (local.set $n (call $vm_positional_count (local.get $argc)))
+ (local.set $slot (call $vm_keyword_slot (local.get $spec)))
+ ;; A loose block call without a rest formal discards excess tuple values
+ ;; before reserving post arguments, so post slots receive the right tail.
+ (if (i32.and (i32.eqz (local.get $strict)) (i32.eqz (local.get $rest))) (then
+  (local.set $count (i32.add (i32.add (local.get $req) (local.get $opt)) (local.get $post)))
+  (if (i32.gt_u (local.get $n) (local.get $count)) (then (local.set $n (local.get $count))))))
+ (if (i32.and (local.get $strict) (i32.or (i32.lt_u (local.get $n) (i32.add (local.get $req) (local.get $post))) (i32.and (i32.eqz (local.get $rest)) (i32.gt_u (local.get $n) (i32.add (i32.add (local.get $req) (local.get $opt)) (local.get $post)))))) (then (return (i32.const 1))))
+ (local.set $mlen (i32.sub (local.get $n) (local.get $req)))
+ (if (i32.lt_s (local.get $mlen) (i32.const 0)) (then (local.set $mlen (i32.const 0))))
+ (if (i32.gt_u (local.get $mlen) (local.get $post)) (then (local.set $mlen (local.get $post))))
+ (local.set $front (i32.sub (local.get $n) (local.get $mlen)))
+ (if (i32.gt_u (local.get $front) (i32.add (local.get $req) (local.get $opt))) (then (local.set $front (i32.add (local.get $req) (local.get $opt)))))
+ (memory.fill (i32.add (local.get $regs) (i32.const 8)) (i32.const 0) (i32.mul (i32.sub (local.get $slot) (i32.const 1)) (i32.const 8)))
+ (memory.copy (i32.add (local.get $regs) (i32.const 8)) (local.get $args) (i32.mul (local.get $front) (i32.const 8)))
+ (if (local.get $mlen) (then
+  (memory.copy (i32.add (local.get $regs) (i32.mul (i32.add (i32.add (i32.add (local.get $req) (local.get $opt)) (local.get $rest)) (i32.const 1)) (i32.const 8))) (i32.add (local.get $args) (i32.mul (i32.sub (local.get $n) (local.get $mlen)) (i32.const 8))) (i32.mul (local.get $mlen) (i32.const 8)))))
+ (if (local.get $rest) (then
+  (local.set $count (i32.sub (local.get $n) (i32.add (i32.add (local.get $req) (local.get $opt)) (local.get $post))))
+  (if (i32.lt_s (local.get $count) (i32.const 0)) (then (local.set $count (i32.const 0))))
+  (local.set $v (call $new_array (local.get $count)))
+  (if (local.get $count) (then (memory.copy (call $vm_array_data (local.get $v)) (i32.add (local.get $args) (i32.mul (i32.add (local.get $req) (local.get $opt)) (i32.const 8))) (i32.mul (local.get $count) (i32.const 8)))))
+  (i64.store (i32.add (local.get $regs) (i32.mul (i32.add (i32.add (local.get $req) (local.get $opt)) (i32.const 1)) (i32.const 8))) (local.get $v))))
+ (if (local.get $haskw) (then
+  (local.set $kw (if (result i32) (i32.lt_s (local.get $argc) (i32.const 0)) (then (i32.const 0)) (else (i32.and (i32.shr_u (local.get $argc) (i32.const 4)) (i32.const 15)))))
+  (if (i32.eq (local.get $kw) (i32.const 15))
+   (then
+    (local.set $v (i64.load (i32.add (local.get $args) (i32.mul (local.get $n) (i32.const 8)))))
+    ;; The packed-keyword sentinel is an existing Hash object. Validate its
+    ;; physical kind before vm_core_hash_copy reads its header or payload.
+    (if (i32.ne (call $vm_kind (local.get $v)) (i32.const 3)) (then (return (i32.const 1))))
+    (local.set $v (call $vm_core_hash_copy (local.get $v) (i32.const 0))))
+   (else
+    (local.set $v (call $new_hash (local.get $kw)))
+    (memory.copy (call $vm_hash_data (local.get $v)) (i32.add (local.get $args) (i32.mul (local.get $n) (i32.const 8))) (i32.mul (local.get $kw) (i32.const 16)))))
+  (i64.store (i32.add (local.get $regs) (i32.mul (local.get $slot) (i32.const 8))) (local.get $v))))
+ (i32.const 0))
+(func $vm_promote_keywords (param $args i32) (param $argc i32) (result i32 i32)
+ (local $kw i32) (local $n i32) (local $v i64) (local $p i32)
+ (if (i32.lt_s (local.get $argc) (i32.const 0)) (then (return (local.get $args) (local.get $argc))))
+ (local.set $kw (i32.and (i32.shr_u (local.get $argc) (i32.const 4)) (i32.const 15)))
+ (if (i32.eqz (local.get $kw)) (then (return (local.get $args) (local.get $argc))))
+ (local.set $n (call $vm_positional_count (local.get $argc)))
+ (if (i32.eq (local.get $kw) (i32.const 15))
+  (then
+   (local.set $v (i64.load (i32.add (local.get $args) (i32.mul (local.get $n) (i32.const 8)))))
+   ;; Malformed packed argv is outside the accepted ABI. Reject it before
+   ;; reading Hash length from an arbitrary VM value.
+   (if (i32.ne (call $vm_kind (local.get $v)) (i32.const 3)) (then unreachable)))
+  (else (local.set $v (call $new_hash (local.get $kw))) (memory.copy (call $vm_hash_data (local.get $v)) (i32.add (local.get $args) (i32.mul (local.get $n) (i32.const 8))) (i32.mul (local.get $kw) (i32.const 16)))))
+ (if (i32.eqz (i32.load offset=32 (i32.wrap_i64 (local.get $v)))) (then (return (local.get $args) (local.get $n))))
+ (local.set $p (call $alloc (i32.mul (i32.add (local.get $n) (i32.const 1)) (i32.const 8))))
+ (memory.copy (local.get $p) (local.get $args) (i32.mul (local.get $n) (i32.const 8)))
+ (i64.store (i32.add (local.get $p) (i32.mul (local.get $n) (i32.const 8))) (local.get $v))
+ (local.get $p) (i32.or (i32.const -2147483648) (i32.add (local.get $n) (i32.const 1))))
+
+(func $vm_expanded_keyword_send (param $self i64) (param $name i32) (param $array i64) (param $argc i32) (param $kwargs i32) (param $parent i32) (param $block i64) (result i32 i64 i64)
+ (local $n i32) (local $kw i32) (local $words i32) (local $args i32)
+ (if (i32.ne (call $vm_kind (local.get $array)) (i32.const 2)) (then (return (i32.const 1) (call $vm_error (i32.const {{type_error_class}})) (i64.const 0))))
+ (local.set $n (i32.load offset=32 (i32.wrap_i64 (local.get $array))))
+ (if (i32.ge_u (local.get $n) (i32.const 15)) (then (return (i32.const 1) (call $vm_error (i32.const {{argument_error_class}})) (i64.const 0))))
+ (local.set $kw (i32.and (local.get $argc) (i32.const 240)))
+ (local.set $words (if (result i32) (i32.eq (local.get $kw) (i32.const 240)) (then (i32.const 1)) (else (i32.mul (i32.shr_u (local.get $kw) (i32.const 4)) (i32.const 2)))))
+ (local.set $args (call $alloc (i32.mul (i32.add (local.get $n) (local.get $words)) (i32.const 8))))
+ (memory.copy (local.get $args) (call $vm_array_data (local.get $array)) (i32.mul (local.get $n) (i32.const 8)))
+ (memory.copy (i32.add (local.get $args) (i32.mul (local.get $n) (i32.const 8))) (local.get $kwargs) (i32.mul (local.get $words) (i32.const 8)))
+ (call $vm_send (local.get $self) (local.get $name) (local.get $args) (i32.or (local.get $n) (local.get $kw)) (local.get $parent) (local.get $block)))

@@ -1,0 +1,52 @@
+{
+  "setting": "CHIBURU_CHAINED_SOURCE_FOLLOWUPS",
+  "candidates": [
+    "moves",
+    "literals",
+    "references",
+    "move-before-constant"
+  ],
+  "env": {
+    "APP_ENV": "production",
+    "RACK_ENV": "production",
+    "CHIBURU_STATIC_ARGUMENT_REPLAY": "0",
+    "CHIBURU_STATIC_INLINE_INITIAL_ARRAYS": "1",
+    "CHIBURU_STATIC_SHARE_EXCEPTION_ARGUMENTS": "0",
+    "CHIBURU_STATIC_SHARE_FRAME_FILES": "1",
+    "CHIBURU_JS_STRINGS": "1",
+    "CHIBURU_BLOCK_VERSION_LIMIT": "1",
+    "CHIBURU_BLOCK_VERSION_POLICY": "selective",
+    "CHIBURU_URI_HOST": "1",
+    "CHIBURU_NATIVE_ANALYSIS_WINDOW": "2200000",
+    "CHIBURU_SOURCE_FOLLOWUPS": null,
+    "CHIBURU_ADDITIONAL_SOURCE_FOLLOWUPS": null
+  },
+  "workloads": {
+    "blog": {
+      "prepared": "../examples/sinatra-blog/build/prepared.json",
+      "checks": [
+        [
+          "node",
+          "--experimental-wasm-jspi",
+          "validation/check_sinatra_blog.mjs",
+          "{release}",
+          "{run}/http.json"
+        ]
+      ],
+      "evidence": [
+        "http.json"
+      ]
+    },
+    "api": {
+      "prepared": "../examples/articles-api/build/prepared.json",
+      "checks": [
+        [
+          "node",
+          "--experimental-wasm-jspi",
+          "examples/articles-api/check.mjs",
+          "{release}"
+        ]
+      ]
+    }
+  }
+}

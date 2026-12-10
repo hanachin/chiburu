@@ -1,0 +1,7 @@
+(func $array_with_prefix (param $original i32)(param $prefix i32)(result i32)
+ (local $out i32)
+ (local.set $out (call $array_clone (local.get $original)))
+ (memory.copy (i32.add (local.get $out)(i32.const 8))
+  (i32.add (local.get $prefix)(i32.const 8))
+  (i32.shl (i32.load offset=4 (local.get $prefix))(i32.const 2)))
+ (local.get $out))

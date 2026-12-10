@@ -1,0 +1,31 @@
+(func $int61_fits (param $value i64) (result i32)
+ (i32.and (i64.ge_s (local.get $value) (i64.const -1152921504606846976))
+  (i64.le_s (local.get $value) (i64.const 1152921504606846975))))
+
+(func $int61_abs (param $value i64) (result i64)
+ (select (i64.sub (i64.const 0) (local.get $value)) (local.get $value)
+  (i64.lt_s (local.get $value) (i64.const 0))))
+
+(func $int61_opposite_signs (param $left i64) (param $right i64) (result i32)
+ (i64.lt_s (i64.xor (local.get $left) (local.get $right)) (i64.const 0)))
+
+(func $int61_product_fits (param $left i64) (param $right i64) (result i32)
+ (local $limit i64)
+ (if (i64.eqz (local.get $right)) (then (return (i32.const 1))))
+ (local.set $limit (select (i64.const 1152921504606846976) (i64.const 1152921504606846975)
+  (call $int61_opposite_signs (local.get $left) (local.get $right))))
+ (i64.le_u (call $int61_abs (local.get $left))
+  (i64.div_u (local.get $limit) (call $int61_abs (local.get $right)))))
+
+(func $int61_divide (param $left i64) (param $right i64) (result i64)
+ (i64.sub (i64.div_s (local.get $left) (local.get $right))
+  (i64.extend_i32_u (i32.and (call $int61_opposite_signs (local.get $left) (local.get $right))
+   (i64.ne (i64.rem_s (local.get $left) (local.get $right)) (i64.const 0))))))
+
+(func $int61_modulo (param $left i64) (param $right i64) (result i64)
+ (local $remainder i64)
+ (local.set $remainder (i64.rem_s (local.get $left) (local.get $right)))
+ (i64.add (local.get $remainder)
+  (select (local.get $right) (i64.const 0)
+   (i32.and (call $int61_opposite_signs (local.get $left) (local.get $right))
+    (i64.ne (local.get $remainder) (i64.const 0))))))

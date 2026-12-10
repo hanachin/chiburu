@@ -2,19 +2,8 @@
 
 # ライセンスと第三者ソフトウェア
 
-Chiburuは、アプリに必要な機能を選ぶ小さなRuby VMです。Web Hostと単体CLIを同じVM設計で提供します。
+Chiburu 本体は MIT ライセンスです。ライセンス本文と著作権表示は [LICENSE](../LICENSE) にあります。
 
-| 対象 | 扱い |
-|---|---|
-| Chiburu | MIT License。[`LICENSE`](../LICENSE)を参照。 |
-| mruby 4.0.0 | 外部ビルドツール兼、互換性の基準。 |
-| mruby-regexp 4.1.0-rc2のテスト | mrubyライセンスとともに参照用テストを保持。 |
-| libm 0.2.16 | flakeが取得。一部の生成WASMへリンクする。 |
-| oniguruma-to-es 4.3.6と依存パッケージ | Regexpをビルド時に変換するMITライセンスのnpmパッケージ。`pnpm-lock.yaml`で固定する。Worker実行時には含めない。 |
+Chiburu は互換性の確認に mruby と mruby-regexp の参照テストを使います。ほかにも、ビルドや実行に使う第三者ソフトウェアがあります。各ソフトウェアのライセンスと通知は [THIRD_PARTY_LICENSES](../THIRD_PARTY_LICENSES) にあります。
 
-保持する通知の全文は[`THIRD_PARTY_LICENSES`](../THIRD_PARTY_LICENSES)にまとめています。
-第三者コードを含む成果物を再配布するときは、このファイルも保持してください。
-
-## 謝辞
-
-Rubyの仕様と互換性の基準にはmrubyを使用しています。RubyをCloudflare Workersで動かす展望は、udzuraさんのmruby/edgeの活動から着想を得ました。
+Chiburu のソースや生成したファイルを再配布する場合は、含めるソフトウェアに応じてライセンスを確認し、必要な著作権表示と通知を添えてください。

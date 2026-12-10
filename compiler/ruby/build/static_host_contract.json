@@ -1,0 +1,18 @@
+{
+  "schema": "static-host-operations-v1",
+  "sources": {
+    "host/host.wit": "9d651961515f63d9279b4c66aaa41f24427983e704b2a63b531d5db9bde6e688",
+    "host/generated/boundary-ir.json": "d827c70a53198cbfa1f40e952760368259b50a86eae45c8260fa79ecf3c7a7aa",
+    "host/regexp.rb": "767671e7f6e22e5b98198f724c09781193beb3a5d435de7c50be63c72a72b155",
+    "host/generated/regexp.rb": "f55394937d5215193bf2aacb8e5331a7bd9032a283daa8bef6761fc2da3cf920",
+    "host/codec.mjs": "823251cb7d996cf5218c526edcf877fe3ee81d16bbe14929ae3e8aae43254ba5",
+    "host/binding.mjs": "01b7e812f132f54770a0bcf94e063ff2e8b6aeca207c7a3a4d2c99f3fc3f1905",
+    "host/regexp-service.mjs": "4163fc94d47aa9f7ec1f6cf8e44702a8fb48e5e1010157bc8c0f19558bd87bae",
+    "host/regexp-algorithms.mjs": "667d1a1ad14a8b23d6b483269fd802ccf2aaa4ffed841a7105ceb4b3b9ec6c21",
+    "chiburu/lib/core/parity/regexp.rb": "2ab5c21aefa91d32945639e294abcd2a3da1b2d7aebd8f377e0b942996cd458e",
+    "chiburu/lib/backref_ir.rb": "e797babfed60e99f397c9758df6ab183459c97dd41fb9a0ace2aafed322d04da",
+    "chiburu/lib/hash_equal_runtime.wat": "1128511081d8fb296da58fd218727b45594555a6daec9543e915e3d64e2cf71b",
+    "host/text-storage.mjs": "7373a9a395e9ae9fea7998799b51eb68d1569078aed58a7d4f35db3006107ced"
+  },
+  "role": "Source identities for typed Host and regexp operations"
+}

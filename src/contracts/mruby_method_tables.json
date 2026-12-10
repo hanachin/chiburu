@@ -1,0 +1,1767 @@
+{
+  "ArgumentError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "Array": {
+    "private": [
+      "initialize",
+      "initialize_copy"
+    ],
+    "protected": [],
+    "public": [
+      "&",
+      "*",
+      "+",
+      "-",
+      "<<",
+      "<=>",
+      "==",
+      "[]",
+      "[]=",
+      "__combination_init",
+      "__combination_next",
+      "__fetch",
+      "__fill_exec",
+      "__fill_parse_arg",
+      "__normalize_index",
+      "__product_generate",
+      "__product_next",
+      "__repeated_combination",
+      "__svalue",
+      "__uniq",
+      "__uniq!",
+      "append",
+      "assoc",
+      "at",
+      "bsearch",
+      "bsearch_index",
+      "clear",
+      "collect!",
+      "combination",
+      "compact",
+      "compact!",
+      "concat",
+      "deconstruct",
+      "delete",
+      "delete_at",
+      "delete_if",
+      "difference",
+      "dig",
+      "each",
+      "each_index",
+      "empty?",
+      "entries",
+      "eql?",
+      "fetch",
+      "fetch_values",
+      "fill",
+      "filter!",
+      "find",
+      "first",
+      "flatten",
+      "flatten!",
+      "index",
+      "insert",
+      "inspect",
+      "intersect?",
+      "intersection",
+      "join",
+      "keep_if",
+      "last",
+      "length",
+      "map!",
+      "pack",
+      "permutation",
+      "pop",
+      "prepend",
+      "product",
+      "push",
+      "rassoc",
+      "reject!",
+      "repeated_combination",
+      "repeated_permutation",
+      "replace",
+      "reverse",
+      "reverse!",
+      "reverse_each",
+      "rfind",
+      "rindex",
+      "rotate",
+      "rotate!",
+      "select!",
+      "shift",
+      "size",
+      "slice",
+      "slice!",
+      "sort",
+      "sort!",
+      "sort_by",
+      "sort_by!",
+      "to_a",
+      "to_h",
+      "to_s",
+      "transpose",
+      "union",
+      "uniq",
+      "uniq!",
+      "unshift",
+      "values_at",
+      "|"
+    ]
+  },
+  "BasicObject": {
+    "private": [
+      "initialize",
+      "method_missing",
+      "singleton_method_added",
+      "singleton_method_removed",
+      "singleton_method_undefined"
+    ],
+    "protected": [],
+    "public": [
+      "!",
+      "!=",
+      "==",
+      "__id__",
+      "__send__",
+      "equal?",
+      "instance_eval",
+      "instance_exec"
+    ]
+  },
+  "Class": {
+    "private": [
+      "inherited",
+      "initialize"
+    ],
+    "protected": [],
+    "public": [
+      "allocate",
+      "attached_object",
+      "new",
+      "subclasses",
+      "superclass"
+    ]
+  },
+  "Comparable": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "<",
+      "<=",
+      "==",
+      ">",
+      ">=",
+      "between?",
+      "clamp"
+    ]
+  },
+  "Data": {
+    "private": [
+      "initialize",
+      "initialize_copy"
+    ],
+    "protected": [],
+    "public": [
+      "==",
+      "eql?",
+      "inspect",
+      "members",
+      "to_h",
+      "to_s"
+    ]
+  },
+  "EOFError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "Encoding": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "Enumerable": {
+    "private": [
+      "__update_hash"
+    ],
+    "protected": [],
+    "public": [
+      "all?",
+      "any?",
+      "chunk",
+      "chunk_while",
+      "collect",
+      "collect_concat",
+      "count",
+      "cycle",
+      "detect",
+      "drop",
+      "drop_while",
+      "each_cons",
+      "each_entry",
+      "each_slice",
+      "each_with_index",
+      "each_with_object",
+      "entries",
+      "filter",
+      "filter_map",
+      "find",
+      "find_all",
+      "find_index",
+      "first",
+      "flat_map",
+      "grep",
+      "grep_v",
+      "group_by",
+      "hash",
+      "include?",
+      "inject",
+      "map",
+      "max",
+      "max_by",
+      "member?",
+      "min",
+      "min_by",
+      "minmax",
+      "minmax_by",
+      "none?",
+      "one?",
+      "partition",
+      "reduce",
+      "reject",
+      "reverse_each",
+      "select",
+      "sort",
+      "sort_by",
+      "sum",
+      "take",
+      "take_while",
+      "tally",
+      "to_a",
+      "to_h",
+      "uniq",
+      "zip"
+    ]
+  },
+  "Enumerator": {
+    "private": [
+      "__enumerator_block_call",
+      "initialize",
+      "initialize_copy"
+    ],
+    "protected": [],
+    "public": [
+      "each",
+      "each_with_index",
+      "feed",
+      "inspect",
+      "next",
+      "next_values",
+      "peek",
+      "peek_values",
+      "rewind",
+      "size",
+      "with_index",
+      "with_object"
+    ]
+  },
+  "Exception": {
+    "private": [
+      "initialize"
+    ],
+    "protected": [],
+    "public": [
+      "backtrace",
+      "exception",
+      "inspect",
+      "message",
+      "set_backtrace",
+      "to_s"
+    ]
+  },
+  "FalseClass": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "&",
+      "^",
+      "inspect",
+      "to_s",
+      "|"
+    ]
+  },
+  "Fiber": {
+    "private": [
+      "initialize"
+    ],
+    "protected": [],
+    "public": [
+      "==",
+      "alive?",
+      "inspect",
+      "resume",
+      "to_s",
+      "transfer"
+    ]
+  },
+  "FiberError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "File": {
+    "private": [
+      "initialize"
+    ],
+    "protected": [],
+    "public": [
+      "_atime",
+      "_ctime",
+      "_mtime",
+      "atime",
+      "ctime",
+      "flock",
+      "inspect",
+      "mtime",
+      "path",
+      "path=",
+      "size",
+      "truncate"
+    ]
+  },
+  "FileTest": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "Fixnum": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "%",
+      "&",
+      "*",
+      "**",
+      "+",
+      "-",
+      "/",
+      "<",
+      "<<",
+      "<=",
+      "<=>",
+      "==",
+      ">",
+      ">=",
+      ">>",
+      "^",
+      "__coerce_step_counter",
+      "allbits?",
+      "anybits?",
+      "bit_length",
+      "ceil",
+      "ceildiv",
+      "chr",
+      "digits",
+      "div",
+      "divmod",
+      "downto",
+      "even?",
+      "fdiv",
+      "floor",
+      "gcd",
+      "hash",
+      "inspect",
+      "integer?",
+      "lcm",
+      "modulo",
+      "next",
+      "nobits?",
+      "odd?",
+      "pow",
+      "quo",
+      "remainder",
+      "round",
+      "size",
+      "step",
+      "succ",
+      "times",
+      "to_f",
+      "to_i",
+      "to_int",
+      "to_s",
+      "truncate",
+      "upto",
+      "|",
+      "~"
+    ]
+  },
+  "Float": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "%",
+      "*",
+      "**",
+      "+",
+      "-",
+      "/",
+      "<",
+      "<=",
+      "<=>",
+      "==",
+      ">",
+      ">=",
+      "abs",
+      "ceil",
+      "div",
+      "divmod",
+      "fdiv",
+      "finite?",
+      "floor",
+      "hash",
+      "infinite?",
+      "inspect",
+      "modulo",
+      "nan?",
+      "quo",
+      "remainder",
+      "round",
+      "step",
+      "to_f",
+      "to_i",
+      "to_s",
+      "truncate"
+    ]
+  },
+  "FloatDomainError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "FrozenError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "GC": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "Hash": {
+    "private": [
+      "initialize",
+      "initialize_copy"
+    ],
+    "protected": [],
+    "public": [
+      "<",
+      "<=",
+      "==",
+      ">",
+      ">=",
+      "[]",
+      "[]=",
+      "__compact",
+      "__delete",
+      "__except",
+      "__merge",
+      "__pat_values",
+      "assoc",
+      "clear",
+      "compact",
+      "compact!",
+      "deconstruct_keys",
+      "default",
+      "default=",
+      "default_proc",
+      "default_proc=",
+      "delete",
+      "delete_if",
+      "dig",
+      "each",
+      "each_key",
+      "each_pair",
+      "each_value",
+      "empty?",
+      "eql?",
+      "except",
+      "fetch",
+      "fetch_values",
+      "filter",
+      "filter!",
+      "flatten",
+      "has_key?",
+      "has_value?",
+      "include?",
+      "inspect",
+      "invert",
+      "keep_if",
+      "key",
+      "key?",
+      "keys",
+      "length",
+      "member?",
+      "merge",
+      "merge!",
+      "rassoc",
+      "rehash",
+      "reject",
+      "reject!",
+      "replace",
+      "select",
+      "select!",
+      "shift",
+      "size",
+      "slice",
+      "slice!",
+      "store",
+      "to_h",
+      "to_hash",
+      "to_proc",
+      "to_s",
+      "transform_keys",
+      "transform_keys!",
+      "transform_values",
+      "transform_values!",
+      "update",
+      "value?",
+      "values",
+      "values_at"
+    ]
+  },
+  "IO": {
+    "private": [
+      "initialize_copy"
+    ],
+    "protected": [],
+    "public": [
+      "<<",
+      "close",
+      "close_on_exec=",
+      "close_on_exec?",
+      "close_write",
+      "closed?",
+      "each",
+      "each_byte",
+      "each_char",
+      "each_line",
+      "eof",
+      "eof?",
+      "fileno",
+      "flush",
+      "getbyte",
+      "getc",
+      "gets",
+      "hash",
+      "initialize",
+      "isatty",
+      "pid",
+      "pos",
+      "pos=",
+      "pread",
+      "print",
+      "printf",
+      "putc",
+      "puts",
+      "pwrite",
+      "read",
+      "readbyte",
+      "readchar",
+      "readline",
+      "readlines",
+      "rewind",
+      "seek",
+      "sync",
+      "sync=",
+      "sysread",
+      "sysseek",
+      "syswrite",
+      "tell",
+      "to_i",
+      "tty?",
+      "ungetbyte",
+      "ungetc",
+      "write"
+    ]
+  },
+  "IOError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "IndexError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "Integer": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "%",
+      "&",
+      "*",
+      "**",
+      "+",
+      "-",
+      "/",
+      "<",
+      "<<",
+      "<=",
+      "<=>",
+      "==",
+      ">",
+      ">=",
+      ">>",
+      "^",
+      "__coerce_step_counter",
+      "allbits?",
+      "anybits?",
+      "bit_length",
+      "ceil",
+      "ceildiv",
+      "chr",
+      "digits",
+      "div",
+      "divmod",
+      "downto",
+      "even?",
+      "fdiv",
+      "floor",
+      "gcd",
+      "hash",
+      "inspect",
+      "integer?",
+      "lcm",
+      "modulo",
+      "next",
+      "nobits?",
+      "odd?",
+      "pow",
+      "quo",
+      "remainder",
+      "round",
+      "size",
+      "step",
+      "succ",
+      "times",
+      "to_f",
+      "to_i",
+      "to_int",
+      "to_s",
+      "truncate",
+      "upto",
+      "|",
+      "~"
+    ]
+  },
+  "Kernel": {
+    "private": [
+      "Array",
+      "Float",
+      "Hash",
+      "Integer",
+      "String",
+      "__callee__",
+      "__method__",
+      "`",
+      "block_given?",
+      "caller",
+      "catch",
+      "fail",
+      "format",
+      "gets",
+      "global_variables",
+      "initialize_copy",
+      "iterator?",
+      "lambda",
+      "local_variables",
+      "loop",
+      "open",
+      "p",
+      "print",
+      "printf",
+      "proc",
+      "putc",
+      "puts",
+      "raise",
+      "readline",
+      "readlines",
+      "respond_to_missing?",
+      "sprintf",
+      "throw"
+    ],
+    "protected": [],
+    "public": [
+      "!~",
+      "<=>",
+      "===",
+      "__ENCODING__",
+      "__case_eqq",
+      "__method_recursive?",
+      "__to_int",
+      "class",
+      "clone",
+      "define_singleton_method",
+      "dup",
+      "enum_for",
+      "eql?",
+      "extend",
+      "freeze",
+      "frozen?",
+      "hash",
+      "inspect",
+      "instance_of?",
+      "instance_variable_defined?",
+      "instance_variable_get",
+      "instance_variable_set",
+      "instance_variables",
+      "is_a?",
+      "itself",
+      "kind_of?",
+      "method",
+      "methods",
+      "nil?",
+      "object_id",
+      "private_methods",
+      "protected_methods",
+      "public_methods",
+      "public_send",
+      "remove_instance_variable",
+      "respond_to?",
+      "send",
+      "singleton_class",
+      "singleton_method",
+      "singleton_methods",
+      "tap",
+      "then",
+      "to_enum",
+      "to_s",
+      "yield_self"
+    ]
+  },
+  "KeyError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "LocalJumpError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "Method": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "<<",
+      "==",
+      ">>",
+      "[]",
+      "arity",
+      "call",
+      "eql?",
+      "inspect",
+      "name",
+      "owner",
+      "parameters",
+      "receiver",
+      "source_location",
+      "super_method",
+      "to_proc",
+      "to_s",
+      "unbind"
+    ]
+  },
+  "Module": {
+    "private": [
+      "const_added",
+      "extended",
+      "included",
+      "initialize",
+      "method_added",
+      "method_undefined",
+      "module_function",
+      "prepended",
+      "private",
+      "protected",
+      "public",
+      "remove_const"
+    ],
+    "protected": [],
+    "public": [
+      "<",
+      "<=",
+      "<=>",
+      "===",
+      ">",
+      ">=",
+      "alias_method",
+      "ancestors",
+      "attr",
+      "attr_accessor",
+      "attr_reader",
+      "attr_writer",
+      "class_eval",
+      "class_exec",
+      "class_variable_defined?",
+      "class_variable_get",
+      "class_variable_set",
+      "class_variables",
+      "const_defined?",
+      "const_get",
+      "const_missing",
+      "const_set",
+      "constants",
+      "define_method",
+      "dup",
+      "include",
+      "include?",
+      "included_modules",
+      "inspect",
+      "instance_method",
+      "instance_methods",
+      "method_defined?",
+      "method_removed",
+      "module_eval",
+      "module_exec",
+      "name",
+      "prepend",
+      "private_instance_methods",
+      "protected_instance_methods",
+      "public_instance_methods",
+      "remove_class_variable",
+      "remove_method",
+      "singleton_class?",
+      "to_s",
+      "undef_method",
+      "undefined_instance_methods"
+    ]
+  },
+  "NameError": {
+    "private": [
+      "initialize"
+    ],
+    "protected": [],
+    "public": [
+      "name",
+      "name="
+    ]
+  },
+  "NilClass": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "&",
+      "^",
+      "inspect",
+      "nil?",
+      "to_a",
+      "to_f",
+      "to_h",
+      "to_i",
+      "to_s",
+      "|"
+    ]
+  },
+  "NoMatchingPatternError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "NoMemoryError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "NoMethodError": {
+    "private": [
+      "initialize"
+    ],
+    "protected": [],
+    "public": [
+      "args"
+    ]
+  },
+  "NotImplementedError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "Numeric": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "+@",
+      "-@",
+      "abs",
+      "eql?",
+      "fdiv",
+      "finite?",
+      "infinite?",
+      "integer?",
+      "negative?",
+      "nonzero?",
+      "positive?",
+      "zero?"
+    ]
+  },
+  "Object": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "Proc": {
+    "private": [
+      "initialize_copy"
+    ],
+    "protected": [],
+    "public": [
+      "<<",
+      "==",
+      "===",
+      ">>",
+      "[]",
+      "arity",
+      "call",
+      "curry",
+      "eql?",
+      "hash",
+      "inspect",
+      "lambda?",
+      "parameters",
+      "source_location",
+      "to_proc",
+      "to_s",
+      "yield"
+    ]
+  },
+  "Range": {
+    "private": [
+      "initialize",
+      "initialize_copy"
+    ],
+    "protected": [],
+    "public": [
+      "==",
+      "===",
+      "__empty_range?",
+      "__num_to_a",
+      "begin",
+      "cover?",
+      "each",
+      "end",
+      "entries",
+      "eql?",
+      "exclude_end?",
+      "first",
+      "hash",
+      "include?",
+      "inspect",
+      "last",
+      "max",
+      "member?",
+      "min",
+      "overlap?",
+      "size",
+      "to_a",
+      "to_s"
+    ]
+  },
+  "RangeError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "RegexpError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "RuntimeError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "ScriptError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "Set": {
+    "private": [
+      "initialize",
+      "initialize_copy"
+    ],
+    "protected": [],
+    "public": [
+      "&",
+      "+",
+      "-",
+      "<",
+      "<<",
+      "<=",
+      "<=>",
+      "==",
+      "===",
+      ">",
+      ">=",
+      "^",
+      "__difference",
+      "__do_with_enum",
+      "__init",
+      "__intersection",
+      "__merge",
+      "__subtract",
+      "__union",
+      "__xor",
+      "add",
+      "add?",
+      "add_all",
+      "classify",
+      "clear",
+      "collect!",
+      "delete",
+      "delete?",
+      "delete_all",
+      "delete_if",
+      "difference",
+      "disjoint?",
+      "divide",
+      "each",
+      "empty?",
+      "eql?",
+      "filter!",
+      "flatten",
+      "flatten!",
+      "hash",
+      "include?",
+      "include_all?",
+      "include_any?",
+      "inspect",
+      "intersect?",
+      "intersection",
+      "join",
+      "keep_if",
+      "length",
+      "map!",
+      "member?",
+      "merge",
+      "proper_subset?",
+      "proper_superset?",
+      "reject!",
+      "replace",
+      "reset",
+      "select!",
+      "size",
+      "subset?",
+      "subtract",
+      "superset?",
+      "to_a",
+      "to_s",
+      "union",
+      "|"
+    ]
+  },
+  "SingletonClass:ArgumentError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:Array": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "[]"
+    ]
+  },
+  "SingletonClass:BasicObject": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:Class": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "new"
+    ]
+  },
+  "SingletonClass:Comparable": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:Data": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "define"
+    ]
+  },
+  "SingletonClass:EOFError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:Encoding": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:Enumerable": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "__update_hash"
+    ]
+  },
+  "SingletonClass:Enumerator": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "produce"
+    ]
+  },
+  "SingletonClass:Exception": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "exception"
+    ]
+  },
+  "SingletonClass:FalseClass": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:Fiber": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "current",
+      "yield"
+    ]
+  },
+  "SingletonClass:FiberError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:File": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "absolute_path",
+      "absolute_path?",
+      "basename",
+      "chmod",
+      "delete",
+      "directory?",
+      "dirname",
+      "exist?",
+      "exists?",
+      "expand_path",
+      "extname",
+      "file?",
+      "foreach",
+      "join",
+      "path",
+      "pipe?",
+      "readlink",
+      "realpath",
+      "rename",
+      "size",
+      "size?",
+      "socket?",
+      "symlink",
+      "symlink?",
+      "umask",
+      "unlink",
+      "zero?"
+    ]
+  },
+  "SingletonClass:FileTest": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "directory?",
+      "exist?",
+      "exists?",
+      "file?",
+      "pipe?",
+      "size",
+      "size?",
+      "socket?",
+      "symlink?",
+      "zero?"
+    ]
+  },
+  "SingletonClass:Fixnum": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "sqrt"
+    ]
+  },
+  "SingletonClass:Float": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:FloatDomainError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:FrozenError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:GC": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "disable",
+      "enable",
+      "generational_mode",
+      "generational_mode=",
+      "interval_ratio",
+      "interval_ratio=",
+      "start",
+      "step_ratio",
+      "step_ratio="
+    ]
+  },
+  "SingletonClass:Hash": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "[]"
+    ]
+  },
+  "SingletonClass:IO": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "_pipe",
+      "_popen",
+      "_sysclose",
+      "for_fd",
+      "open",
+      "pipe",
+      "popen",
+      "read",
+      "select",
+      "sysopen"
+    ]
+  },
+  "SingletonClass:IOError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:IndexError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:Integer": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "sqrt"
+    ]
+  },
+  "SingletonClass:Kernel": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "format",
+      "raise",
+      "sprintf"
+    ]
+  },
+  "SingletonClass:KeyError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:LocalJumpError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:Method": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:Module": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "constants",
+      "nesting"
+    ]
+  },
+  "SingletonClass:NameError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:NilClass": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:NoMatchingPatternError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:NoMemoryError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:NoMethodError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:NotImplementedError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:Numeric": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:Object": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:Proc": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "new"
+    ]
+  },
+  "SingletonClass:Range": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:RangeError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:RegexpError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:RuntimeError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:ScriptError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:Set": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "[]"
+    ]
+  },
+  "SingletonClass:StandardError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:StopIteration": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:String": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:Struct": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "new"
+    ]
+  },
+  "SingletonClass:Symbol": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:SyntaxError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:SystemStackError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:Time": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "at",
+      "gm",
+      "local",
+      "mktime",
+      "now",
+      "utc"
+    ]
+  },
+  "SingletonClass:TrueClass": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:TypeError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:UnboundMethod": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:UncaughtThrowError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SingletonClass:ZeroDivisionError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "StandardError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "StopIteration": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "result",
+      "result="
+    ]
+  },
+  "String": {
+    "private": [
+      "initialize",
+      "initialize_copy"
+    ],
+    "protected": [],
+    "public": [
+      "%",
+      "*",
+      "+",
+      "+@",
+      "-@",
+      "<<",
+      "<=>",
+      "==",
+      "[]",
+      "[]=",
+      "__chars",
+      "__codepoints",
+      "__lines",
+      "__sub_replace",
+      "__upto_endless",
+      "append_as_bytes",
+      "ascii_only?",
+      "b",
+      "byteindex",
+      "byterindex",
+      "bytes",
+      "bytesize",
+      "byteslice",
+      "bytesplice",
+      "capitalize",
+      "capitalize!",
+      "casecmp",
+      "casecmp?",
+      "center",
+      "chars",
+      "chomp",
+      "chomp!",
+      "chop",
+      "chop!",
+      "chr",
+      "clear",
+      "codepoints",
+      "concat",
+      "count",
+      "delete",
+      "delete!",
+      "delete_prefix",
+      "delete_prefix!",
+      "delete_suffix",
+      "delete_suffix!",
+      "downcase",
+      "downcase!",
+      "dump",
+      "each_byte",
+      "each_char",
+      "each_codepoint",
+      "each_line",
+      "empty?",
+      "encoding",
+      "end_with?",
+      "eql?",
+      "force_encoding",
+      "getbyte",
+      "gsub",
+      "gsub!",
+      "hash",
+      "hex",
+      "include?",
+      "index",
+      "insert",
+      "inspect",
+      "intern",
+      "length",
+      "lines",
+      "ljust",
+      "lstrip",
+      "lstrip!",
+      "next",
+      "next!",
+      "oct",
+      "ord",
+      "partition",
+      "prepend",
+      "replace",
+      "reverse",
+      "reverse!",
+      "rindex",
+      "rjust",
+      "rpartition",
+      "rstrip",
+      "rstrip!",
+      "setbyte",
+      "size",
+      "slice",
+      "slice!",
+      "split",
+      "squeeze",
+      "squeeze!",
+      "start_with?",
+      "strip",
+      "strip!",
+      "sub",
+      "sub!",
+      "succ",
+      "succ!",
+      "swapcase",
+      "swapcase!",
+      "to_f",
+      "to_i",
+      "to_s",
+      "to_str",
+      "to_sym",
+      "tr",
+      "tr!",
+      "tr_s",
+      "tr_s!",
+      "unpack",
+      "unpack1",
+      "upcase",
+      "upcase!",
+      "upto",
+      "valid_encoding?"
+    ]
+  },
+  "Struct": {
+    "private": [
+      "initialize_copy"
+    ],
+    "protected": [],
+    "public": [
+      "==",
+      "[]",
+      "[]=",
+      "dig",
+      "each",
+      "each_pair",
+      "eql?",
+      "initialize",
+      "inspect",
+      "length",
+      "members",
+      "select",
+      "size",
+      "to_a",
+      "to_h",
+      "to_s",
+      "values",
+      "values_at"
+    ]
+  },
+  "Symbol": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "<=>",
+      "==",
+      "capitalize",
+      "casecmp",
+      "casecmp?",
+      "downcase",
+      "empty?",
+      "inspect",
+      "intern",
+      "length",
+      "name",
+      "size",
+      "to_proc",
+      "to_s",
+      "to_sym",
+      "upcase"
+    ]
+  },
+  "SyntaxError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "SystemStackError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "Time": {
+    "private": [
+      "initialize",
+      "initialize_copy"
+    ],
+    "protected": [],
+    "public": [
+      "+",
+      "-",
+      "<=>",
+      "==",
+      "asctime",
+      "ctime",
+      "day",
+      "dst?",
+      "eql?",
+      "friday?",
+      "getgm",
+      "getlocal",
+      "getutc",
+      "gmt?",
+      "gmt_offset",
+      "gmtime",
+      "gmtoff",
+      "hash",
+      "hour",
+      "inspect",
+      "localtime",
+      "mday",
+      "min",
+      "mon",
+      "monday?",
+      "month",
+      "nsec",
+      "saturday?",
+      "sec",
+      "strftime",
+      "sunday?",
+      "thursday?",
+      "to_f",
+      "to_i",
+      "to_s",
+      "tuesday?",
+      "tv_nsec",
+      "usec",
+      "utc",
+      "utc?",
+      "utc_offset",
+      "wday",
+      "wednesday?",
+      "yday",
+      "year",
+      "zone"
+    ]
+  },
+  "TrueClass": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "&",
+      "^",
+      "inspect",
+      "to_s",
+      "|"
+    ]
+  },
+  "TypeError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  },
+  "UnboundMethod": {
+    "private": [],
+    "protected": [],
+    "public": [
+      "==",
+      "arity",
+      "bind",
+      "bind_call",
+      "eql?",
+      "inspect",
+      "name",
+      "owner",
+      "parameters",
+      "source_location",
+      "super_method",
+      "to_s"
+    ]
+  },
+  "UncaughtThrowError": {
+    "private": [
+      "initialize"
+    ],
+    "protected": [],
+    "public": [
+      "tag",
+      "value"
+    ]
+  },
+  "ZeroDivisionError": {
+    "private": [],
+    "protected": [],
+    "public": []
+  }
+}

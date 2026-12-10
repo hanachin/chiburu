@@ -1,0 +1,429 @@
+//! Coalesce identical continuations reached through Ruby unwinding.
+use std::rc::Rc;
+
+use crate::{
+    concrete_exception_phi as exception_phi,
+    expr::Types,
+    ids::NodeId,
+    machine::Machine,
+    plan::{Node, Plan},
+    state::State,
+    value::Value,
+};
+
+const PENDING_LIMIT: usize = 256;
+const SIBLING_SCAN_LIMIT: usize = 64;
+
+struct Point {
+    // Forks retain this token. Separate calls can reuse the same heap id.
+    owner: Rc<()>,
+    handler: usize,
+    index: usize,
+    handled: Vec<usize>,
+}
+
+impl Point {
+    fn new(machine: &Machine, handler: usize) -> Self {
+        let frame = machine.stack.last().expect("handler activation");
+        let mut handled: Vec<_> = frame.handled.iter().copied().collect();
+        handled.sort_unstable();
+        Self { owner: frame.identity.clone(), handler, index: frame.pc, handled }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.owner, &other.owner)
+            && (self.handler, self.index, &self.handled) == (other.handler, other.index, &other.handled)
+    }
+}
+
+struct Arrival {
+    slot: NodeId,
+    point: Point,
+    floor: usize,
+    machine: Machine,
+}
+
+#[derive(Default)]
+pub(crate) struct Queue(Vec<Arrival>);
+
+impl Queue {
+    pub(crate) fn suspension_floor(
+        &self,
+        machine: &Machine,
+        handler: usize,
+        work: &[(NodeId, Machine)],
+        base: usize,
+    ) -> Option<usize> {
+        if self.0.len() >= PENDING_LIMIT {
+            return None;
+        }
+        let frame = machine.stack.last().unwrap();
+        let depth = machine.stack.len();
+        let point = Point::new(machine, handler);
+        let protected = &frame.record.catch_handlers[handler];
+        let pending = self.0.iter().filter(|arrival| arrival.point.same(&point))
+            .map(|arrival| arrival.floor).min();
+        let siblings = work.iter().enumerate().rev().take(SIBLING_SCAN_LIMIT)
+            .take_while(|(index, _)| *index >= base)
+            .filter(|(_, (_, sibling))| {
+                // An error may unwind out of a callee into this activation.
+                // Its owning frame keeps the protected call-site cursor.
+                let Some(other) = sibling.stack.get(depth - 1).filter(|other| {
+                    Rc::ptr_eq(&other.identity, &frame.identity)
+                }) else {
+                    return false;
+                };
+                (sibling.stack.len() == depth && sibling.handler_arrival == Some(handler))
+                    || (!other.handled.contains(&handler)
+                        && other
+                            .record
+                            .instructions
+                            .get(other.pc)
+                            .is_some_and(|ins| (protected.begin..protected.end).contains(&ins.pc)))
+            })
+            .map(|(index, _)| index)
+            .last();
+        pending.into_iter().chain(siblings).min()
+    }
+
+    pub(crate) fn suspend(&mut self, slot: NodeId, handler: usize, floor: usize, machine: Machine) {
+        let point = Point::new(&machine, handler);
+        for arrival in self.0.iter_mut().filter(|arrival| arrival.point.same(&point)) {
+            arrival.floor = arrival.floor.min(floor);
+        }
+        self.0.push(Arrival { slot, point, floor, machine });
+    }
+
+    pub(crate) fn resume(&mut self, plan: &mut Plan, work: usize) -> Option<(NodeId, Machine)> {
+        let (index, _) = self.0.iter().enumerate().filter(|(_, arrival)| work <= arrival.floor)
+            .min_by(|(_, left), (_, right)| {
+            // A suspended callee's handler can still unwind to a caller.
+            let key = |arrival: &Arrival| (std::cmp::Reverse(arrival.machine.stack.len()),
+                arrival.point.handled.len(), arrival.point.index);
+            key(left).cmp(&key(right))
+                .then_with(|| left.point.handled.cmp(&right.point.handled))
+                .then_with(|| left.slot.0.cmp(&right.slot.0))
+        })?;
+        if let Some(merged) = self.merge_exceptions(plan, index)
+            .or_else(|| self.merge_native_exceptions(plan, index))
+        {
+            return Some(merged);
+        }
+        let mut first = self.0.swap_remove(index);
+        let mut predecessors = vec![first.slot];
+        self.0.retain(|arrival| {
+            if !arrival.point.same(&first.point) {
+                return true;
+            }
+            let Some(shared) = share(&first.machine, &arrival.machine) else {
+                return true;
+            };
+            first.machine = shared;
+            predecessors.push(arrival.slot);
+            false
+        });
+        let slot = if predecessors.len() == 1 {
+            first.slot
+        } else {
+            let next = plan.push(Node::Response);
+            plan.merged_handler_arrivals += (predecessors.len() - 1) as u64;
+            for predecessor in predecessors {
+                plan.nodes[predecessor.0 as usize] = Node::Jump(next);
+            }
+            next
+        };
+        Some((slot, first.machine))
+    }
+
+    fn merge_native_exceptions(&mut self, plan: &mut Plan, first: usize) -> Option<(NodeId, Machine)> {
+        let anchor = &self.0[first];
+        if !crate::exception_phi::candidate(&anchor.machine) {
+            return None;
+        }
+        let mut indices = vec![first];
+        indices.extend(self.0.iter().enumerate().filter_map(|(index, arrival)| {
+            (index != first && arrival.point.same(&anchor.point)
+                && crate::exception_phi::candidate(&arrival.machine)).then_some(index)
+        }));
+        if indices.len() < 2 {
+            return None;
+        }
+        let mut scan = crate::reference_scan::Scan::default();
+        let machines: Vec<_> = indices.iter().map(|&index| {
+            let original = &self.0[index].machine;
+            project_for_join(original, &mut scan).unwrap_or_else(|| original.clone())
+        }).collect();
+        let arrivals = machines.iter().collect::<Vec<_>>();
+        let (mut machine, assignments, values) = crate::exception_phi::merge(anchor.point.handler, &arrivals)?;
+        machine.state.next_id = indices.iter().map(|&i| self.0[i].machine.state.next_id).max()?;
+        let frame = machine.stack.last()?;
+        let target = plan.push(Node::Response);
+        plan.merged_handler_arrivals += (indices.len() - 1) as u64;
+        plan.continuation_boundary_diagnostics.record((frame.record.id, frame.pc),
+            crate::join_diagnostics::Status::Joined, "native_exception_phi", &[values]);
+        for (index, action) in indices.iter().zip(assignments) {
+            plan.nodes[self.0[*index].slot.0 as usize] = Node::IteratorHash { action: action.into(), next: target };
+        }
+        let mut index = 0;
+        self.0.retain(|_| {
+            let keep = !indices.contains(&index);
+            index += 1;
+            keep
+        });
+        Some((target, machine))
+    }
+
+    fn merge_exceptions(&mut self, plan: &mut Plan, first: usize) -> Option<(NodeId, Machine)> {
+        use crate::join_partition::{self, Field};
+        let anchor = &self.0[first];
+        let frame = anchor.machine.stack.last()?;
+        let handler = anchor.point.handler;
+        let class = exception_phi::class(&anchor.machine)?;
+        let mut indices = vec![first];
+        indices.extend(self.0.iter().enumerate().filter_map(|(index, arrival)| {
+            (index != first && arrival.point.same(&anchor.point)
+                && exception_phi::class(&arrival.machine).as_ref() == Some(&class)).then_some(index)
+        }));
+        if indices.len() < 2 || indices.iter().all(|&index| {
+            exception_phi::pending(&self.0[index].machine) == exception_phi::pending(&anchor.machine)
+                && self.0[index].machine.state.heap.ptr_eq(&anchor.machine.state.heap)
+        }) {
+            return None;
+        }
+        let mut scan = crate::reference_scan::Scan::default();
+        let projected = indices.iter().filter_map(|&index| {
+            project_for_join(&self.0[index].machine, &mut scan).map(|state| (index, state))
+        }).collect::<std::collections::HashMap<_, _>>();
+        let mut partitioned = false;
+        let mut tried_string_prefix = false;
+        let (mut machine, assignments) = loop {
+            let machines = indices.iter().map(|&index| {
+                projected.get(&index).unwrap_or(&self.0[index].machine)
+            }).collect::<Vec<_>>();
+            if let Some(result) = exception_phi::merge(handler, &machines) {
+                break result;
+            }
+            if machines.len() == 2 {
+                return None;
+            }
+            let prefixes = if tried_string_prefix {
+                None
+            } else {
+                tried_string_prefix = true;
+                let slots = indices.iter().map(|&index| self.0[index].slot).collect::<Vec<_>>();
+                join_partition::string_prefixes(plan, &slots).and_then(|prefixes| {
+                    // Identical states may have arrived through several paths.
+                    // Only refine when all paths in such a group agree.
+                    if (0..indices.len()).any(|i| (0..i).any(|j| {
+                        prefixes[i] != prefixes[j]
+                            && self.0[indices[i]].machine.state == self.0[indices[j]].machine.state
+                            && self.0[indices[i]].machine.same_handler_continuation(&self.0[indices[j]].machine)
+                    })) {
+                        return None;
+                    }
+                    join_partition::split(&prefixes, |prefix| *prefix)
+                })
+            };
+            let anchor_group = |groups: Vec<Vec<usize>>| {
+                groups.into_iter().next().filter(|group| group.len() > 1)
+            };
+            let selected = prefixes.and_then(anchor_group).or_else(|| {
+                let first = exception_phi::pending(&anchor.machine)?;
+                let mut tried = std::collections::HashSet::new();
+                let fields = machines.iter().skip(1).flat_map(|m| {
+                    Field::heap_differences(&anchor.machine.state, &m.state, frame.frame.local().ok())
+                }).chain(machines.iter().skip(1).filter_map(|m| exception_phi::pending(m))
+                    .flat_map(|other| Field::result_differences(first, other)));
+                fields.filter(|field| tried.insert(field.clone())).find_map(|field| {
+                    join_partition::split(&machines, |m| field.value(&m.state, exception_phi::pending(m)?))
+                        .and_then(anchor_group)
+                })
+            })?;
+            partitioned = true;
+            indices = selected.into_iter().map(|index| indices[index]).collect();
+        };
+        machine.state.next_id = indices.iter().map(|&i| self.0[i].machine.state.next_id).max()?;
+        let site = (frame.record.id, frame.pc);
+        let target = plan.push(Node::Response);
+        plan.merged_handler_arrivals += (indices.len() - 1) as u64;
+        plan.continuation_boundary_diagnostics.record(site, crate::join_diagnostics::Status::Joined,
+            "concrete_exception_phi", &[]);
+        if partitioned {
+            plan.continuation_boundary_diagnostics.record(site, crate::join_diagnostics::Status::Joined,
+                "handler_failure_partition", &[]);
+        }
+        for (index, action) in indices.iter().zip(assignments) {
+            plan.nodes[self.0[*index].slot.0 as usize] = Node::IteratorHash { action: action.into(), next: target };
+        }
+        let mut index = 0;
+        self.0.retain(|_| {
+            let keep = !indices.contains(&index);
+            index += 1;
+            keep
+        });
+        Some((target, machine))
+    }
+}
+
+pub(crate) fn common_predicates(state: &mut State, other: &State) {
+    // A Boolean alias recorded as an assumption expresses a fact about a test.
+    // Keep every other alias for comparison.
+    state.aliases.retain(|key, value| {
+        !matches!(
+            (key, value),
+            (
+                Value::Dynamic {
+                    types: Types::BOOL,
+                    ..
+                },
+                Value::Bool(_)
+            )
+        ) || state.assumptions.get(key) != Some(value)
+            || other.aliases.get(key) == Some(value)
+    });
+    state
+        .assumptions
+        .retain(|key, value| other.assumptions.get(key) == Some(value));
+}
+
+pub(crate) fn trim_dead(machine: &mut Machine) -> Option<()> {
+    let frame = machine.stack.last()?;
+    let live = machine.register_liveness(frame)?;
+    let frame = machine.stack.last_mut()?;
+    if crate::frame_liveness::clear_dead(&mut frame.registers, live.before.get(frame.pc)?) {
+        machine.flush().ok()?;
+    }
+    Some(())
+}
+
+/// Retain the handler's entry identities and everything reachable from its
+/// continuation. A probe that fails to join leaves the original arrival intact.
+fn project_for_join(machine: &Machine, scan: &mut crate::reference_scan::Scan) -> Option<Machine> {
+    if machine.native_frame.is_some() || machine.array_callback_depth != 0
+        || machine.region_materializations.is_some() || !machine.effects.is_empty()
+    {
+        return None;
+    }
+    let entry = machine.stack.last()?.handler_entry.as_ref()?;
+    let mut projected = machine.clone();
+    trim_dead(&mut projected)?;
+    let roots = continuation_roots(&projected);
+    projected.state = projected.state.project_with(&roots, entry, true, scan);
+    Some(projected)
+}
+
+pub(crate) fn continuation_roots(machine: &Machine) -> Vec<Value> {
+    let mut roots = machine.outer_homes.clone();
+    roots.extend(machine.types.keys().cloned());
+    for frame in &machine.stack {
+        roots.extend([frame.frame.clone(), frame.receiver.clone(), frame.closure.clone(), frame.block.clone()]);
+        roots.extend(frame.args.iter().chain(&frame.registers).cloned());
+        roots.extend(frame.keywords.iter().flat_map(|(key, value)| [key.clone(), value.clone()]));
+        roots.extend(crate::control_context::errors(frame).chain(&frame.inherited_exception).cloned());
+        frame.continuation_values(&mut |value| { roots.push(value.clone()); true });
+    }
+    machine.iterator_hash_reads.roots(&mut roots);
+    for (array, last) in &machine.array_facts.lasts {
+        roots.extend([array.clone(), last.clone()]);
+    }
+    roots.extend(machine.active_enumerators.iter().cloned());
+    roots.extend(machine.iterator_hash_source.iter().map(|(hash, _)| hash.clone()));
+    roots.extend(machine.iterator_append_target.map(Value::Local));
+    roots.extend(machine.iterator_return.map(|(frame, _, _)| Value::Local(frame)));
+    roots
+}
+
+fn share(left: &Machine, right: &Machine) -> Option<Machine> {
+    if !left.same_value_continuation(right) {
+        return None;
+    }
+    let mut shared = left.clone();
+    let mut candidate = right.clone();
+    trim_dead(&mut shared)?;
+    trim_dead(&mut candidate)?;
+    if shared.stack.last()?.registers != candidate.stack.last()?.registers {
+        return None;
+    }
+    if shared.state.next_id != candidate.state.next_id || shared.state.heap != candidate.state.heap {
+        let mut scan = crate::reference_scan::Scan::default();
+        shared = project_for_join(&shared, &mut scan)?;
+        candidate = project_for_join(&candidate, &mut scan)?;
+    }
+    if !shared.same_handler_continuation(&candidate) {
+        return None;
+    }
+    common_predicates(&mut shared.state, &right.state);
+    common_predicates(&mut candidate.state, &left.state);
+    if shared.state != candidate.state {
+        return None;
+    }
+    shared.state.next_id = left.state.next_id.max(right.state.next_id);
+    merge_visits(&mut shared, right);
+    Some(shared)
+}
+
+pub(crate) fn merge_visits(shared: &mut Machine, other: &Machine) {
+    for (frame, incoming) in shared.stack.iter_mut().zip(&other.stack) {
+        frame.visits.merge_max(&incoming.visits);
+    }
+    shared.counts.instructions = shared.counts.instructions.max(other.counts.instructions);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{machine::Call, world::World};
+    use serde_json::json;
+
+    fn at_protected_method() -> (Machine, impl Fn(u64) -> Call) {
+        let snapshot = json!({
+            "classes": {"Object": {"id": 1}}, "methods": {}, "objects": [],
+            "ireps": [
+                {"id": 1, "nregs": 2, "ilen": 3, "instructions": [
+                    {"pc": 0, "op": "NOP"}, {"pc": 1, "op": "RETNIL"},
+                    {"pc": 2, "op": "RETNIL"}
+                ], "catch_handlers": [{"type": 0, "begin": 0, "end": 1, "target": 2}]},
+                {"id": 2, "nregs": 2, "ilen": 1, "instructions": [{"pc": 0, "op": "RETNIL"}]}
+            ],
+        });
+        let call = |rid| Call { rid, receiver: Value::Nil, args: vec![], closure: Value::Nil,
+            block: Value::Nil, keywords: vec![], entry: None, destination: 0 };
+        let mut owner = Machine::new(World::new(snapshot).unwrap()).unwrap();
+        owner.enter(call(1)).unwrap();
+        (owner, call)
+    }
+
+    #[test]
+    fn a_callee_can_still_arrive_at_its_callers_handler() {
+        let (mut owner, call) = at_protected_method();
+        let mut sibling = owner.clone();
+        sibling.enter(call(2)).unwrap();
+        owner.stack[0].pc = 2;
+        owner.stack[0].handled.insert(0);
+        owner.handler_arrival = Some(0);
+        let queue = Queue::default();
+        assert_eq!(queue.suspension_floor(&owner, 0, &[(NodeId(0), sibling.clone())], 0), Some(0));
+        assert_eq!(queue.suspension_floor(&owner, 0, &[(NodeId(0), sibling.clone())], 1), None);
+
+        sibling.stack[0].pc = 1;
+        assert_eq!(queue.suspension_floor(&owner, 0, &[(NodeId(0), sibling)], 0), None);
+    }
+
+    #[test]
+    fn only_dead_allocations_are_removed_before_joining_handlers() {
+        let (mut left, _) = at_protected_method();
+        left.stack[0].pc = 2;
+        left.stack[0].handled.insert(0);
+        let mut right = left.clone();
+        let (temporary, expanded) = right.state.allocate("Array", "Array", Default::default(), vec![]);
+        right.state = expanded;
+        let joined = share(&left, &right).expect("dead temporary must not split the handler");
+        assert!(joined.state.object(&temporary).is_err());
+        assert_eq!(joined.state.next_id, right.state.next_id);
+
+        let frame = right.stack[0].frame.clone();
+        right.state = right.state.write(&frame, "retained", temporary).unwrap();
+        assert!(share(&left, &right).is_none());
+    }
+
+}

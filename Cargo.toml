@@ -1,0 +1,41 @@
+[package]
+name = "chiburu-analysis"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+sha2 = "0.10"
+hashbrown = { version = "0.17", default-features = false }
+indexmap = { version = "2", features = ["serde"] }
+num-bigint = { version = "0.4", features = ["serde"] }
+num-traits = "0.2"
+wat = "1"
+wast = { version = "263", default-features = false, features = ["wasm-module"] }
+wasmparser = { version = "0.263", default-features = false, features = ["std", "validate", "features", "simd", "hash-collections"] }
+
+im-rc = { version = "15", features = ["serde"] }
+
+[profile.release]
+debug = 1
+lto = "thin"
+codegen-units = 1
+
+[[bin]]
+name = "contract-adapter"
+path = "validation/adapter.rs"
+
+[profile.dev]
+incremental = false
+
+[profile.test]
+incremental = false
+
+[[bin]]
+name = "test-wat-assemble"
+path = "validation/wat_assemble.rs"
+
+[[bin]]
+name = "captured_locals"
+path = "validation/captured-locals/main.rs"

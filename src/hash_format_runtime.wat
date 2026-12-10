@@ -1,0 +1,63 @@
+;; AOT adaptation of the legacy pair collection and flatten walker.
+(func $hash_pair_array (param $hash i32)(result i32)
+ (local $entry i32)(local $array i32)(local $i i32)(local $p i32)(local $key i32)
+ (local.set $array (call $array_new (i32.load offset=4 (local.get $hash))))
+ (i32.store offset=4 (local.get $array)(i32.load offset=4 (local.get $hash)))
+ (local.set $entry (i32.load offset=16 (local.get $hash)))
+ (block $end (loop $each
+  (br_if $end (i32.eqz (local.get $entry)))
+  (local.set $key (i32.load offset=4 (local.get $entry)))
+  (if (local.get $key)(then (drop (call $freeze_string (local.get $key)))))
+  (local.set $p (call $array_new (i32.const 2)))
+  (i32.store offset=4 (local.get $p)(i32.const 2))
+  (call $array_put (local.get $p)(i32.const 0)(local.get $key))
+  (call $array_put (local.get $p)(i32.const 1)(i32.load offset=8 (local.get $entry)))
+  (call $array_put (local.get $array)(local.get $i)(local.get $p))
+  (local.set $i (i32.add (local.get $i)(i32.const 1)))
+  (local.set $entry (i32.load offset=12 (local.get $entry)))
+  (br $each)))
+ (local.get $array))
+
+(func $hash_member_array (param $hash i32)(param $offset i32)(result i32)
+ (local $entry i32)(local $array i32)(local $i i32)
+ (local.set $array (call $array_new (i32.load offset=4 (local.get $hash))))
+ (i32.store offset=4 (local.get $array)(i32.load offset=4 (local.get $hash)))
+ (local.set $entry (i32.load offset=16 (local.get $hash)))
+ (block $end (loop $each
+  (br_if $end (i32.eqz (local.get $entry)))
+  (call $array_put (local.get $array)(local.get $i)(i32.load (i32.add (local.get $entry)(local.get $offset))))
+  (local.set $i (i32.add (local.get $i)(i32.const 1)))
+  (local.set $entry (i32.load offset=12 (local.get $entry)))
+  (br $each)))
+ (local.get $array))
+
+;; Admission proves the leaves and, for nested inputs, a finite pair shape.
+;; With no destination the same walk measures the exact output length.
+(func $flatten_walk (param $source i32)(param $depth i32)(param $out i32)(param $cursor i32)(result i32)
+ (local $a i32)(local $i i32)(local $item i32)
+ (local.set $a (call $array_dense (local.get $source)))
+ (block $done (loop $walk
+  (br_if $done (i32.eq (local.get $i)(i32.load offset=4 (local.get $a))))
+  (local.set $item (call $array_item (local.get $a)(local.get $i)))
+  ;; All nested entries in the admitted shape are scalar pairs.
+  (if (if (result i32) (i32.and (i32.ne (local.get $depth)(i32.const 0))(i32.ne (local.get $item)(i32.const 0)))
+       (then (i32.eq (call $class_bit (local.get $item))(i32.const 16)))
+       (else (i32.const 0)))
+   (then
+    (local.set $cursor (call $flatten_walk (local.get $item)
+     (i32.sub (local.get $depth)(i32.const 1))(local.get $out)(local.get $cursor))))
+   (else
+    (if (local.get $out)(then (call $array_put (local.get $out)(local.get $cursor)(local.get $item))))
+    (local.set $cursor (i32.add (local.get $cursor)(i32.const 1)))))
+  (local.set $i (i32.add (local.get $i)(i32.const 1)))
+  (br $walk)))
+ (local.get $cursor))
+(func $collection_flatten (param $a i32)(param $depth i32)(result i32)
+ (local $size i32)(local $out i32)
+ (local.set $a (call $array_dense (local.get $a)))
+ (if (i32.eqz (local.get $depth))(then (return (call $array_clone (local.get $a)))))
+ (local.set $size (call $flatten_walk (local.get $a)(local.get $depth)(i32.const 0)(i32.const 0)))
+ (local.set $out (call $array_new (local.get $size)))
+ (i32.store offset=4 (local.get $out)(local.get $size))
+ (drop (call $flatten_walk (local.get $a)(local.get $depth)(local.get $out)(i32.const 0)))
+ (local.get $out))

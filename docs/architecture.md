@@ -2,85 +2,67 @@
 
 # Architecture
 
-Chiburu does not ship a general-purpose Ruby VM unchanged. It cuts the runtime to the shape needed by the application.
+Chiburu initializes the Ruby app at build time. It analyzes request handling from that state and produces Wasm and JavaScript for Cloudflare Workers.
 
-## Build
+## Build pipeline
 
-```mermaid
-flowchart TB
-    app["app.rb"]
-    rite["RITE"]
-    features["feature selection"]
-    types["type analysis"]
-    reachability["internal Ruby reachability"]
-    focus["Chiburu.focus"]
-    state["initialization state"]
-    phase2["phase 2 specialization"]
-    mrb["app/app.mrb"]
-    wasm["app/app.wasm"]
-
-    app -->|mrbc| rite
-    rite --> features
-    rite --> types
-    rite --> reachability
-    app --> focus --> state --> phase2
-    phase2 --> mrb
-    phase2 --> wasm
-```
-
-The first phase selects VM features from the application and internal Ruby code.
-When the application has a focus boundary, Chiburu runs initialization and uses that state plus the remaining RITE for a second selection pass.
-
-The build can reduce:
-
-- Ruby methods
-- IREPs
-- Rust runtime features
-- Internal Ruby code
-- Some branches whose types are known
-
-## Request execution
+Hello and the Articles API use the `static-aot` path shown below. Set `APP` and `BUILD_DIR` and run `rake static:release` from the repository root.
 
 ```mermaid
-flowchart TB
-    request["Cloudflare Request"]
-    env["rackEnvironment"]
-    vm["fresh Wasm instance"]
-    read["Host.read(&quot;rack://env&quot;)"]
-    app_call["app.call(env)"]
-    write["Host.write(&quot;rack://response&quot;, ...)"]
-    response["Cloudflare Response"]
+flowchart TD
+    Source["Ruby source, config.ru, and gems"]
+    Settings["Build settings"]
+    Capture["Preprocess, compile to bytecode, and initialize"]
+    Prepared["prepared.json"]
+    Analyze["Analyze request handling in Rust"]
+    Plan["Plan for runtime operations"]
+    Emit["Generate, shrink, and validate Wasm"]
+    Package["Package the release"]
+    Host["WIT contracts and host code"]
+    Wasm["app.wasm"]
+    JavaScript["app.mjs"]
+    Manifest["release.json"]
 
-    request --> env --> vm --> read --> app_call --> write --> response
+    Source --> Capture
+    Settings --> Capture
+    Capture -->|"Routes, constants, and initialized values"| Prepared
+    Settings -->|"Request input constraints"| Prepared
+    Prepared --> Analyze --> Plan --> Emit --> Package
+    Host --> Package
+    Package --> Wasm
+    Package --> JavaScript
+    Package --> Manifest
 ```
 
-The compiled `WebAssembly.Module` and RITE bytes can be reused at Worker module scope.
-A new `WebAssembly.Instance` is created for every request. Mutable Ruby state is therefore not shared between requests.
+The intermediate `prepared.json` records the initialized app. The analyzer accounts for inputs that arrive with each request, such as the HTTP method or path. It generates Wasm to handle those inputs.
 
-## Host boundary
+The build writes release files to `BUILD_DIR/static/release/`. `app.wasm` runs the app logic, `app.mjs` connects the Worker to Wasm, and `release.json` records the chosen execution mode and other build details.
 
-The Wasm-to-JavaScript boundary uses synchronous Host calls.
-Ruby uses `Host.read` and `Host.write`.
+See [How Chiburu uses mruby](mruby.md) for how the build brings together the Gemfile and Ruby source and passes initialized state to Rust.
 
-Composite values use a small typed frame with these value kinds:
+## Request handling in the Worker
 
-- null
-- boolean
-- integer
-- float
-- string
-- array
-- object
+```mermaid
+flowchart TD
+    Request["HTTP request"]
+    Worker["Worker and app.mjs"]
+    Wasm["Request-local app.wasm instance"]
+    Rack["Ruby Rack app"]
+    D1["Cloudflare D1"]
+    Response["HTTP response"]
 
-The VM does not need a JSON parser for Host communication, which keeps the Wasm-side bridge small.
+    Request --> Worker
+    Worker -->|"Rack input"| Wasm
+    Wasm --> Rack
+    Rack -->|"Response and any D1 calls"| Wasm
+    Wasm <-->|"D1 calls and results via WIT"| Worker
+    Worker <-->|"SQL and results"| D1
+    Wasm -->|"Status, headers, and body"| Worker
+    Worker --> Response
+```
 
-## Memory
+JavaScript reuses the compiled Wasm module and creates an instance for each request. The app receives input through `call(env)` and returns a Rack response. When the app uses D1, JavaScript makes the database call and passes the result back to Wasm.
 
-The VM has no GC. Each request gets a fresh VM. String and collection storage grows from small inline buffers into a request-lifetime bump area. Wasm memory grows in 64KiB pages, with a default total limit of 32MiB. Frames, stack, and some object tables retain fixed limits. See [Memory](memory.md) for allocation and failure behavior.
-
-This makes size and execution resources explicit for each application.
-
-## Core design
-
-Chiburu removes implementation that the application does not use while preserving the Ruby behavior that it does use.
-Static RITE analysis, type information, and the state at the focus boundary work together to shape Ruby for the application.
+- [Web applications](app.md)
+- [Cloudflare D1](cloudflare-d1.md)
+- [Inspect build stages](development.md#inspect-build-stages)

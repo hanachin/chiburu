@@ -1,0 +1,45 @@
+class Host
+  class Rack
+    def self.env: () -> Hash[String, String]
+  end
+  class Regexp
+    type span = [Integer, Integer]
+    def self.metadata_tuple: (String, Integer) -> [Integer, String, bool, Array[String], Hash[String, Array[Integer]]]
+    def self.search_spans: (String, Integer, String, Integer) -> Array[span?]?
+    def self.split_state: (String, Integer, String, Integer, Integer, Integer) -> [Array[String], Array[span?]?]
+  end
+  class JSON
+    type value = nil | bool | Integer | Float | String | Array[value] | Hash[String, value]
+    def self.parse: (String) -> value
+    def self.generate: (value) -> String
+  end
+  class D1
+    class Blob
+      def bytes: () -> String
+      def initialize: (String) -> void
+    end
+    type parameter = nil | Integer | Float | String | Blob
+    type cell = nil | Integer | Float | String
+    type query_result = { "rows" => Array[Hash[String, cell]], "changes" => Integer, "last_row_id" => Integer }
+    def self.query: (String, String, ?Array[parameter]) -> query_result
+  end
+end
+class Host::Rack
+  class Input
+    def initialize: (String) -> void
+    def read: (?Integer?, ?String?) -> String?
+    def gets: () -> String?
+    def each: () { (String) -> untyped } -> self
+    def rewind: () -> Integer
+    def close: () -> nil
+  end
+  class Errors
+    def write: (String) -> Integer
+    def puts: (String) -> nil
+    def flush: () -> nil
+  end
+  class Application
+    def initialize: (untyped) -> void
+    def call: (String) -> String
+  end
+end

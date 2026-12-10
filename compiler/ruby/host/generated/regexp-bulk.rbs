@@ -1,0 +1,5 @@
+class Host
+  class RegexpBulk
+    def self.replace_ascii_map: (String, Integer, Array[{ "key-width" => Integer, "value-width" => Integer, "keys" => String, "values" => String }], String) -> { "output" => String, "last-match" => ({ "start" => Integer, "end" => Integer } | nil) }
+  end
+end

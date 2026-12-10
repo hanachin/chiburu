@@ -1,0 +1,23 @@
+(func $ascii_fold_byte (param $byte i32) (result i32)
+ (i32.add (local.get $byte)
+  (select (i32.const 32) (i32.const 0)
+   (i32.le_u (i32.sub (local.get $byte) (i32.const 65)) (i32.const 25)))))
+(func $byte_casecmp (param $left i32) (param $right i32) (result i32)
+ (local $left_size i32) (local $right_size i32) (local $i i32)
+ (local $a i32) (local $b i32)
+ (if (i32.eqz (local.get $right)) (then (return (i32.const 0))))
+ (local.set $left_size (i32.load offset=4 (local.get $left)))
+ (local.set $right_size (i32.load offset=4 (local.get $right)))
+ (block $done
+  (loop $scan
+   (br_if $done (i32.or (i32.eq (local.get $i) (local.get $left_size))
+    (i32.eq (local.get $i) (local.get $right_size))))
+   (local.set $a (call $ascii_fold_byte (i32.load8_u (i32.add (call $string_data (local.get $left)) (local.get $i)))))
+   (local.set $b (call $ascii_fold_byte (i32.load8_u (i32.add (call $string_data (local.get $right)) (local.get $i)))))
+   (if (i32.ne (local.get $a) (local.get $b))
+    (then (return (call $integer (select (i64.const -1) (i64.const 1) (i32.lt_u (local.get $a) (local.get $b)))))))
+   (local.set $i (i32.add (local.get $i) (i32.const 1)))
+   (br $scan)))
+ (call $integer (i64.extend_i32_s
+  (i32.sub (i32.gt_u (local.get $left_size) (local.get $right_size))
+   (i32.lt_u (local.get $left_size) (local.get $right_size))))))

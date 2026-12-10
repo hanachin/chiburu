@@ -1,0 +1,491 @@
+{
+  "decode_www_form_component": {
+    "nlocals": 4,
+    "nregs": 10,
+    "rlen": 0,
+    "clen": 0,
+    "instructions": [
+      {
+        "pc": 0,
+        "op": "ENTER",
+        "args": [
+          270336
+        ]
+      },
+      {
+        "pc": 4,
+        "op": "JMP",
+        "args": [
+          3
+        ]
+      },
+      {
+        "pc": 7,
+        "op": "JMP",
+        "args": [
+          9
+        ]
+      },
+      {
+        "pc": 10,
+        "op": "GETCONST",
+        "args": [
+          4,
+          1
+        ]
+      },
+      {
+        "pc": 13,
+        "op": "GETMCNST",
+        "args": [
+          4,
+          0
+        ]
+      },
+      {
+        "pc": 16,
+        "op": "MOVE",
+        "args": [
+          2,
+          4
+        ]
+      },
+      {
+        "pc": 19,
+        "op": "STRING",
+        "args": [
+          6,
+          0
+        ]
+      },
+      {
+        "pc": 22,
+        "op": "LOADI_0",
+        "args": [
+          7
+        ]
+      },
+      {
+        "pc": 24,
+        "op": "STRING",
+        "args": [
+          8,
+          1
+        ]
+      },
+      {
+        "pc": 27,
+        "op": "SSEND",
+        "args": [
+          5,
+          2,
+          3
+        ]
+      },
+      {
+        "pc": 31,
+        "op": "MOVE",
+        "args": [
+          6,
+          1
+        ]
+      },
+      {
+        "pc": 34,
+        "op": "MOVE",
+        "args": [
+          7,
+          2
+        ]
+      },
+      {
+        "pc": 37,
+        "op": "SSEND",
+        "args": [
+          4,
+          3,
+          3
+        ]
+      },
+      {
+        "pc": 41,
+        "op": "RETURN",
+        "args": [
+          4
+        ]
+      }
+    ],
+    "catch_handlers": [],
+    "pool": [
+      {
+        "type": 0,
+        "bytes": "5c2b7c255c685c68"
+      },
+      {
+        "type": 0,
+        "bytes": "5f5f76657269666965645f736f757263655f746f6b656e5f5f"
+      }
+    ],
+    "symbols": [
+      "UTF_8",
+      "Encoding",
+      "__verified_regexp_literal__",
+      "_decode_uri_component"
+    ]
+  },
+  "decode_uri_component": {
+    "nlocals": 4,
+    "nregs": 10,
+    "rlen": 0,
+    "clen": 0,
+    "instructions": [
+      {
+        "pc": 0,
+        "op": "ENTER",
+        "args": [
+          270336
+        ]
+      },
+      {
+        "pc": 4,
+        "op": "JMP",
+        "args": [
+          3
+        ]
+      },
+      {
+        "pc": 7,
+        "op": "JMP",
+        "args": [
+          9
+        ]
+      },
+      {
+        "pc": 10,
+        "op": "GETCONST",
+        "args": [
+          4,
+          1
+        ]
+      },
+      {
+        "pc": 13,
+        "op": "GETMCNST",
+        "args": [
+          4,
+          0
+        ]
+      },
+      {
+        "pc": 16,
+        "op": "MOVE",
+        "args": [
+          2,
+          4
+        ]
+      },
+      {
+        "pc": 19,
+        "op": "STRING",
+        "args": [
+          6,
+          0
+        ]
+      },
+      {
+        "pc": 22,
+        "op": "LOADI_0",
+        "args": [
+          7
+        ]
+      },
+      {
+        "pc": 24,
+        "op": "STRING",
+        "args": [
+          8,
+          1
+        ]
+      },
+      {
+        "pc": 27,
+        "op": "SSEND",
+        "args": [
+          5,
+          2,
+          3
+        ]
+      },
+      {
+        "pc": 31,
+        "op": "MOVE",
+        "args": [
+          6,
+          1
+        ]
+      },
+      {
+        "pc": 34,
+        "op": "MOVE",
+        "args": [
+          7,
+          2
+        ]
+      },
+      {
+        "pc": 37,
+        "op": "SSEND",
+        "args": [
+          4,
+          3,
+          3
+        ]
+      },
+      {
+        "pc": 41,
+        "op": "RETURN",
+        "args": [
+          4
+        ]
+      }
+    ],
+    "catch_handlers": [],
+    "pool": [
+      {
+        "type": 0,
+        "bytes": "255c685c68"
+      },
+      {
+        "type": 0,
+        "bytes": "5f5f76657269666965645f736f757263655f746f6b656e5f5f"
+      }
+    ],
+    "symbols": [
+      "UTF_8",
+      "Encoding",
+      "__verified_regexp_literal__",
+      "_decode_uri_component"
+    ]
+  },
+  "_decode_uri_component": {
+    "nlocals": 5,
+    "nregs": 10,
+    "rlen": 0,
+    "clen": 0,
+    "instructions": [
+      {
+        "pc": 0,
+        "op": "ENTER",
+        "args": [
+          786432
+        ]
+      },
+      {
+        "pc": 4,
+        "op": "STRING",
+        "args": [
+          6,
+          0
+        ]
+      },
+      {
+        "pc": 7,
+        "op": "LOADI_0",
+        "args": [
+          7
+        ]
+      },
+      {
+        "pc": 9,
+        "op": "STRING",
+        "args": [
+          8,
+          1
+        ]
+      },
+      {
+        "pc": 12,
+        "op": "SSEND",
+        "args": [
+          5,
+          0,
+          3
+        ]
+      },
+      {
+        "pc": 16,
+        "op": "MOVE",
+        "args": [
+          6,
+          2
+        ]
+      },
+      {
+        "pc": 19,
+        "op": "SEND",
+        "args": [
+          5,
+          1,
+          1
+        ]
+      },
+      {
+        "pc": 23,
+        "op": "JMPNOT",
+        "args": [
+          5,
+          20
+        ]
+      },
+      {
+        "pc": 27,
+        "op": "GETCONST",
+        "args": [
+          6,
+          2
+        ]
+      },
+      {
+        "pc": 30,
+        "op": "STRING",
+        "args": [
+          7,
+          2
+        ]
+      },
+      {
+        "pc": 33,
+        "op": "MOVE",
+        "args": [
+          8,
+          2
+        ]
+      },
+      {
+        "pc": 36,
+        "op": "STRCAT",
+        "args": [
+          7
+        ]
+      },
+      {
+        "pc": 38,
+        "op": "STRING",
+        "args": [
+          8,
+          3
+        ]
+      },
+      {
+        "pc": 41,
+        "op": "STRCAT",
+        "args": [
+          7
+        ]
+      },
+      {
+        "pc": 43,
+        "op": "SSEND",
+        "args": [
+          5,
+          3,
+          2
+        ]
+      },
+      {
+        "pc": 47,
+        "op": "MOVE",
+        "args": [
+          5,
+          2
+        ]
+      },
+      {
+        "pc": 50,
+        "op": "SEND0",
+        "args": [
+          5,
+          4
+        ]
+      },
+      {
+        "pc": 53,
+        "op": "MOVE",
+        "args": [
+          6,
+          1
+        ]
+      },
+      {
+        "pc": 56,
+        "op": "GETCONST",
+        "args": [
+          7,
+          5
+        ]
+      },
+      {
+        "pc": 59,
+        "op": "SEND",
+        "args": [
+          5,
+          6,
+          2
+        ]
+      },
+      {
+        "pc": 63,
+        "op": "MOVE",
+        "args": [
+          6,
+          3
+        ]
+      },
+      {
+        "pc": 66,
+        "op": "SEND",
+        "args": [
+          5,
+          7,
+          1
+        ]
+      },
+      {
+        "pc": 70,
+        "op": "RETURN",
+        "args": [
+          5
+        ]
+      }
+    ],
+    "catch_handlers": [],
+    "pool": [
+      {
+        "type": 0,
+        "bytes": "25283f215c685c6829"
+      },
+      {
+        "type": 0,
+        "bytes": "5f5f76657269666965645f736f757263655f746f6b656e5f5f"
+      },
+      {
+        "type": 0,
+        "bytes": "696e76616c696420252d656e636f64696e672028"
+      },
+      {
+        "type": 0,
+        "bytes": "29"
+      }
+    ],
+    "symbols": [
+      "__verified_regexp_literal__",
+      "match?",
+      "ArgumentError",
+      "raise",
+      "b",
+      "TBLDECWWWCOMP_",
+      "gsub",
+      "force_encoding"
+    ]
+  }
+}

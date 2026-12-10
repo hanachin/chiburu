@@ -1,0 +1,85 @@
+[English](ruby-compatibility.md)
+
+# Ruby の対応範囲
+
+Chiburu では、Array、Hash、String、ブロック、例外など、mruby 4.0.0 の基本機能を使えます。Gem や標準ライブラリを使う場合は、アプリをビルドして必要な動作を確認してください。
+
+リクエスト中の GC 操作、C API、外部コマンドを実行するバッククオートには制約があります。以下は対象と判定の詳細です。
+
+2026年11月26日時点の静的AOTの結果です。mruby 4.0.0の標準コアと25拡張から抽出した1,133件のうち、生成したWasmがmrubyの期待値を満たしたのは1,118件です。Rangeの2件はCRuby 4.0.0で別途確認しました。**CRuby互換性の指標に使う `ruby/spec` は未測定です。**
+
+## 測定した範囲
+
+| テスト群 | 収録ケース | mrubyと一致 | CRubyを採用し一致 | 設計上の対象外 | 参照ビルドで未実行 |
+|---|---:|---:|---:|---:|---:|
+| 標準コア | 612 | 603 | 1 | 8 | 0 |
+| コア拡張25種 | 521 | 515 | 1 | 1 | 4 |
+| **合計** | **1,133** | **1,118** | **2** | **9** | **4** |
+
+1件は上流の `assert` ブロック1個です。ブロック内に複数の照合式がある場合も1件と数えます。元のRubyコードを比較用mrubyと生成Wasmで検証し、トップレベルのレシーバーやソース位置が結果に影響するケースは、その文脈を保って判定しました。標準コアの採用判定は604件です。
+
+標準コアには基本構文、ブロック、例外、Array、Hash、String、数値、Range、Enumerable、Class、Module、Procなどを含みます。表の分母は収録したケース数です。表にない拡張、標準ライブラリ全体、実VMとAOTが連携する経路には、この数値を適用できません。
+
+## コア拡張の内訳
+
+| 拡張 | mrubyと一致 / 収録 | 残りの内訳 |
+|---|---:|---|
+| `mruby-array-ext` | 44 / 44 | 全件一致 |
+| `mruby-catch` | 8 / 8 | 全件一致 |
+| `mruby-class-ext` | 8 / 8 | 全件一致 |
+| `mruby-compar-ext` | 1 / 1 | 全件一致 |
+| `mruby-data` | 11 / 11 | 全件一致 |
+| `mruby-encoding` | 3 / 3 | 全件一致 |
+| `mruby-enum-ext` | 29 / 29 | 全件一致 |
+| `mruby-enumerator` | 51 / 52 | GC 1件 |
+| `mruby-hash-ext` | 26 / 26 | 全件一致 |
+| `mruby-kernel-ext` | 9 / 9 | 全件一致 |
+| `mruby-metaprog` | 31 / 31 | 全件一致 |
+| `mruby-method` | 30 / 30 | 全件一致 |
+| `mruby-numeric-ext` | 13 / 13 | 全件一致 |
+| `mruby-object-ext` | 8 / 9 | Cテスト補助 1件 |
+| `mruby-pack` | 16 / 16 | 全件一致 |
+| `mruby-proc-ext` | 10 / 12 | Cテスト補助 2件 |
+| `mruby-range-ext` | 8 / 9 | CRubyと一致 1件 |
+| `mruby-set` | 40 / 40 | 全件一致 |
+| `mruby-sprintf` | 8 / 8 | 全件一致 |
+| `mruby-strftime` | 17 / 17 | 全件一致 |
+| `mruby-string-ext` | 65 / 65 | 全件一致 |
+| `mruby-struct` | 28 / 28 | 全件一致 |
+| `mruby-symbol-ext` | 7 / 8 | 参照側の任意機能 1件 |
+| `mruby-time` | 43 / 43 | 全件一致 |
+| `mruby-toplevel-ext` | 1 / 1 | 全件一致 |
+
+## 別判定・対象外・未実行の理由
+
+IDは第4回検証記録のケース番号です。
+
+| テスト群・ID | 対象 | 判定と理由 |
+|---|---|---|
+| 標準 #461 | `Range#last` | CRuby準拠。`(1..10).last` は `10`、`(1..).last` は `RangeError`。mrubyのテストは後者に `nil` を期待する。 |
+| 拡張 #949 | `Range#cover?` | CRuby準拠。引数にRangeを含む19式すべてがCRubyと一致し、うち3式がmrubyと異なる。例として `("a".."c").cover?("b".."d")` はWasmとCRubyで `false`。 |
+| 標準 #222、#253〜257、拡張 #1048 | rescue中のGC、GC制御、EnumeratorとGC | 対象外の7件。Chiburuはリクエスト終了時にメモリをまとめて解放する。リクエスト中のGC起動や調整を前提とする試験は対象外。 |
+| 標準 #160 | 呼び出し時のレジスタ割り当て | 対象外。mruby VMのレジスタ窓に関する回帰試験で、AOTは処理をWasm命令に変換する。 |
+| 標準 #611 | `mrb_vformat` | 対象外。比較用mrubyに `TestVFormat` を組み込んで参照側は実行済み。試験の対象はmrubyのC API。 |
+| 拡張 #818 | C経由の `instance_exec` の引数転送 | 未実行。比較用mrubyに試験用関数 `instance_exec_from_c` がない。Rubyからの呼び出しは別ケースで検証する。 |
+| 拡張 #845、#846 | `mrb_proc_new_cfunc_with_env`、`mrb_cfunc_env_get` | 未実行。比較用mrubyにCテスト用クラス `ProcExtTest` がない。 |
+| 拡張 #958 | `Symbol.all_symbols` | 未実行。比較用mrubyで `MRB_USE_ALL_SYMBOLS` が無効のため、上流テストの実行条件を満たさない。 |
+
+## アプリで結果を使うとき
+
+- **入力が実行時に決まる場合。** 今回の `String#succ` と浮動小数点書式化の追加対応は、値が解析時に確定する場合を扱う。`String#dump` とトリムは、NULや不正なUTF-8を含む実行時入力でも別途照合した。
+- **既存クラスを変更する場合。** AOTが扱う変更はコンパイル時に確定できる範囲。たとえば `Integer#to_s` は、別名の作成、削除、復元と、変更前に取得したMethodの呼び出しを確認した。
+- **CRubyと結果が異なる場合。** `"る".dump` は現在のWasmとmrubyで `"\xe3\x82\x8b"`、CRuby 4.0.0で `"\u308B"`。今後は対象CRubyと `ruby/spec` で合否を判定し、意図したmrubyとの差をケースごとに記録する。
+
+## 測定記録と更新方法
+
+第4回検証記録の `evidence/mruby-4.0.0/official-core-after.json` と `evidence/mruby-4.0.0/combined-extensions-after.json` には、ケースID、上流ファイル・行番号、参照側とAOT側の結果がある。`evidence/mruby-4.0.0/range-last-cruby.json` と `evidence/mruby-4.0.0/range-cover-cruby.json` にRangeの別照合を収録した。更新時は同じIDを一度ずつ集計し、期待値が異なるケースには採用した処理系と理由を残す。
+
+
+公開版はRust VMでRITEを実行し、公開版の対象ケースを集計している。版ごとの件数を比較するときは、実行方式と対象ケースを確認する。[hanachin/chiburuのRuby対応範囲](https://github.com/hanachin/chiburu/blob/7a42405a191e164747a5310eaa7d28652dda73dd/docs/whole-coverage.ja.md)
+
+## strscan の静的AOT対応
+
+`require 'strscan'` の後、リクエスト中に作った `StringScanner` は、元の文字列への参照、バイト位置、キャプチャ範囲をWasm内に保持する。`scan` と `skip` は成功時に位置を進め、`check` と `match?` は位置を保つ。いずれも直前の照合結果を更新する。`scan_until`、`[]` による番号付きキャプチャ、`pos`、`pos=`、`peek`、`getch`、`get_byte`、`reset`、`string=` にも対応する。
+
+文字列パターンはバイト列を照合する。正規表現はリテラルから表を生成し、文字クラス、先頭バイトで選べる選択肢と反復、最大8組の番号付きキャプチャを処理する。名前付きキャプチャ、後方参照、バックトラックが必要な式は対応外。非ASCIIバイトや英字の大小を区別しないバイト照合では、入力がバイナリかASCIIだけであることをコンパイラが確認する。

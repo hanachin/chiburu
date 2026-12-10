@@ -1,0 +1,26 @@
+# frozen_string_literal: true
+require_relative 'build/pipeline'
+require_relative '../../build/native_static_pipeline'
+
+directory = File.expand_path(ENV.fetch('BUILD_DIR', 'build/output'), __dir__)
+if ENV['APP'] && !ENV['APP'].empty? && !ENV['PREPARED']
+  build_pipeline = ChiburuBuild::Pipeline.new(root: __dir__, environment: ENV.to_h.merge('BUILD_DIR' => directory))
+  build_pipeline.install
+end
+ChiburuBuild::NativeStaticPipeline.install(
+  root: __dir__, directory: directory,
+  prepared: ENV['PREPARED'] || build_pipeline&.paths&.fetch('prepared') || File.join(directory, 'prepared.json'),
+  core: ENV['CHIBURU_CORE'] || build_pipeline&.paths&.fetch('core'), provider_sources: build_pipeline&.source_files || []
+)
+
+if build_pipeline
+  branch_report = File.join(build_pipeline.directory, 'ruby-branch-demand.json')
+  branch_analyzer = File.join(__dir__, 'build/ruby_branch_report.rb')
+  file branch_report => [build_pipeline.paths.fetch('prepared'), build_pipeline.paths.fetch('core'),
+    branch_analyzer, __FILE__, *build_pipeline.source_files,
+    File.join(build_pipeline.directory, 'dependencies/ruby.json')] do
+    ruby branch_analyzer, build_pipeline.paths.fetch('prepared'), build_pipeline.paths.fetch('core'), branch_report
+  end
+  desc 'Measure Ruby branch deletion candidates without granting deletion authority'
+  task 'diagnostics:branches' => branch_report
+end

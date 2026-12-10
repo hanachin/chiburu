@@ -1,0 +1,614 @@
+//! Admit a new boundary only with a closed proof for its source and callees.
+//! Projections learned during a pass are committed only after a stable pass.
+use crate::{
+    builtins::Failure, flow::Record, machine::Completion,
+    plan::{EachNode, Node, Plan}, projection_reads::Contracts,
+    runtime_hashes::Action, value::Value,
+};
+use std::{cell::Cell, collections::{BTreeMap, BTreeSet}, rc::{Rc, Weak}};
+
+/// A Ruby send instruction and the method it actually dispatched to.
+pub(crate) type ProducerSite = (u64, usize, u64);
+
+#[derive(Clone, Default, Debug)]
+pub(crate) struct Pass {
+    // Discovery can inline a wider set of short methods. A completed graph
+    // must be checked with the normal native boundaries before publication.
+    pub(crate) compact_request_methods: bool,
+    pub(crate) used_discovery_inlining: bool,
+    pub(crate) shared_recursive_headers_used: bool,
+    pub(crate) fields: Contracts,
+    pub(crate) callback_input_hints: Option<Rc<Cell<usize>>>,
+    pub(crate) producer_site_hints: Option<Rc<Cell<usize>>>,
+    pub(crate) inlined_producer_sites: BTreeSet<ProducerSite>,
+    observed_recursive_inputs: BTreeSet<ProducerSite>,
+    pub(crate) hash_merge_budget: Option<(usize, Rc<Cell<usize>>)>,
+    pub(crate) hash_copy_domains: BTreeMap<crate::runtime_hashes::CopySite, crate::expr::Types>,
+    pub(crate) shared_saved_arrays: BTreeSet<u64>,
+    pub(crate) shared_saved_arrays_disabled: bool,
+    pub(crate) mixed_reference_attempts: Option<Rc<Cell<usize>>>,
+    pub(crate) extended_continuation_joins: Option<Rc<Cell<usize>>>,
+    // The domains carried between passes use these same exception tag indices.
+    pub(crate) binding_error_shapes: Vec<crate::native_arguments::Shape>,
+    pub(crate) environment: std::collections::BTreeMap<u64, crate::request_environment::Keys>,
+    environment_callers: BTreeMap<u64, BTreeSet<u64>>,
+    pub(crate) declined_wide_environment: BTreeSet<u64>,
+    pub(crate) request_arguments: crate::recursive_methods::RequestArgumentSharing,
+    pub(crate) early_exception_arguments: crate::recursive_methods::ExceptionGroups,
+    pub(crate) early_exception_sharing_used: bool,
+    pub(crate) early_exception_sharing_disabled: bool,
+    early_discovery_restart: bool,
+    pub(crate) field_domains: std::collections::BTreeMap<u64, std::collections::BTreeMap<
+        crate::projection_reads::Path, Option<crate::request_environment::Domain>,
+    >>,
+    selected: BTreeSet<u64>,
+    pub(crate) dirty: bool,
+    pub(crate) value_producers_used: bool,
+    pub(crate) environment_projections_used: bool,
+    pub(crate) recursive_byte_sharing_used: bool,
+    pub(crate) recursive_byte_sharing_disabled: bool,
+    recursive_saved_exclusions: BTreeMap<u64, im_rc::HashSet<Value>>,
+    recursive_saved_sharing_disabled: bool,
+    pub(crate) preflights: u64,
+    pub(crate) environment_batches: usize,
+    pub(crate) environment_observations: usize,
+    admitted: BTreeSet<u64>,
+    pub(crate) local_admissions: u64,
+    pub(crate) projection_retries: u64,
+    pub(crate) revision: u64,
+}
+
+impl Pass {
+    /// Forward requested source field paths and candidate write domains.
+    /// prepare_fields reads the actual receiver, unions its initial domain,
+    /// and write_cell rechecks every store. No values or proofs are imported.
+    pub(crate) fn include_projection_hints(&mut self, candidate: &Self) {
+        // The path sets only grow within a pass.
+        let mut changed = self.fields != candidate.fields;
+        self.fields.clone_from(&candidate.fields);
+        // Error masks refer to indices in the originating pass's shape table.
+        if self.binding_error_shapes == candidate.binding_error_shapes {
+            for (&record, paths) in &candidate.field_domains {
+                for (path, observed) in paths {
+                    let Some(observed) = *observed else { continue };
+                    let prior = self.field_domains.entry(record).or_default().entry(path.clone()).or_default();
+                    let joined = prior.map_or(observed, |prior| prior.union(observed));
+                    changed |= *prior != Some(joined);
+                    *prior = Some(joined);
+                }
+            }
+        }
+        if changed {
+            self.revision += 1;
+            self.dirty = true;
+        }
+    }
+
+    pub(crate) fn same_inputs(&self, other: &Self) -> bool {
+        self.compact_request_methods == other.compact_request_methods
+            && self.hash_copy_domains == other.hash_copy_domains
+            && self.shared_saved_arrays == other.shared_saved_arrays
+            && self.shared_saved_arrays_disabled == other.shared_saved_arrays_disabled
+            && self.inlined_producer_sites == other.inlined_producer_sites
+            && self.fields == other.fields
+            && self.binding_error_shapes == other.binding_error_shapes
+            && self.environment == other.environment
+            && self.environment_callers == other.environment_callers
+            && self.declined_wide_environment == other.declined_wide_environment
+            && self.request_arguments == other.request_arguments
+            && self.early_exception_arguments == other.early_exception_arguments
+            && self.early_exception_sharing_disabled == other.early_exception_sharing_disabled
+            && self.recursive_byte_sharing_disabled == other.recursive_byte_sharing_disabled
+            && self.recursive_saved_sharing_disabled == other.recursive_saved_sharing_disabled
+            && self.recursive_saved_exclusions == other.recursive_saved_exclusions
+            && self.field_domains == other.field_domains
+            && self.selected == other.selected
+            && self.admitted == other.admitted
+    }
+
+    pub(crate) fn satisfies_reads(&self, recorded: &Self, records: &BTreeSet<u64>) -> bool {
+        // Previously installed forwarding edges make the same calls no-ops.
+        // A new edge elsewhere does not change a recorded method's input.
+        self.hash_copy_domains == recorded.hash_copy_domains
+            && self.shared_saved_arrays == recorded.shared_saved_arrays
+            && self.shared_saved_arrays_disabled == recorded.shared_saved_arrays_disabled
+            && self.binding_error_shapes == recorded.binding_error_shapes
+            && self.recursive_byte_sharing_disabled == recorded.recursive_byte_sharing_disabled
+            && self.recursive_saved_sharing_disabled == recorded.recursive_saved_sharing_disabled
+            && recorded.environment_callers.iter().all(|(callee, callers)| {
+                self.environment_callers.get(callee).is_some_and(|actual| callers.is_subset(actual))
+            })
+            && records.iter().all(|&id| {
+                self.inlines_producer_in(id) == recorded.inlines_producer_in(id)
+                    && self.fields.same_record(&recorded.fields, id)
+                    && self.environment.get(&id) == recorded.environment.get(&id)
+                    && self.recursive_saved_exclusions.get(&id) == recorded.recursive_saved_exclusions.get(&id)
+                    && self.declined_wide_environment.contains(&id) == recorded.declined_wide_environment.contains(&id)
+                    && self.request_arguments.headers.get(&id) == recorded.request_arguments.headers.get(&id)
+                    && self.request_arguments.strings.get(&id) == recorded.request_arguments.strings.get(&id)
+                    && self.request_arguments.exceptions.get(&id) == recorded.request_arguments.exceptions.get(&id)
+                    && self.early_exception_arguments.get(&id) == recorded.early_exception_arguments.get(&id)
+                    && self.field_domains.get(&id) == recorded.field_domains.get(&id)
+                    && self.selected.contains(&id) == recorded.selected.contains(&id)
+                    && self.admitted.contains(&id) == recorded.admitted.contains(&id)
+            })
+    }
+
+    pub(crate) fn observe_recursive_input(&mut self, site: ProducerSite) {
+        if self.producer_site_hints.is_some() && self.dirty {
+            self.observed_recursive_inputs.insert(site);
+        }
+    }
+
+    /// Only change call policy between passes. All code from the sampled
+    /// entry is discarded, and every inlined body goes through ordinary proof.
+    pub(crate) fn inline_observed_producers(&mut self) {
+        let previous = self.inlined_producer_sites.len();
+        self.inlined_producer_sites.append(&mut self.observed_recursive_inputs);
+        let added = self.inlined_producer_sites.len() - previous;
+        if added > 0 {
+            self.revision += 1;
+            if let Some(count) = &self.producer_site_hints { count.update(|n| n + added); }
+        }
+    }
+
+    pub(crate) fn inlines_producer_in(&self, record: u64) -> bool {
+        self.inlined_producer_sites.range((record, 0, 0)..=(record, usize::MAX, u64::MAX)).next().is_some()
+    }
+
+    pub(crate) fn begin(&mut self) {
+        self.observed_recursive_inputs.clear();
+        self.shared_recursive_headers_used = false;
+        self.dirty = false;
+        self.value_producers_used = false;
+        self.environment_projections_used = false;
+        self.recursive_byte_sharing_used = false;
+        self.early_exception_sharing_used = false;
+    }
+
+    pub(crate) fn retry_without_early_exception_sharing(&mut self, error: &Failure) -> bool {
+        if !self.early_exception_sharing_used || self.early_exception_sharing_disabled
+            || !matches!(error, Failure::Refusal(_) | Failure::Budget(_))
+        {
+            return false;
+        }
+        self.early_exception_arguments.clear();
+        self.early_exception_sharing_disabled = true;
+        self.revision += 1;
+        true
+    }
+
+    pub(crate) fn disable_shared_saved_arrays(&mut self) -> bool {
+        if self.shared_saved_arrays.is_empty() {
+            return false;
+        }
+        *self = Self {
+            shared_saved_arrays_disabled: true,
+            callback_input_hints: self.callback_input_hints.clone(),
+            producer_site_hints: self.producer_site_hints.clone(),
+            hash_merge_budget: self.hash_merge_budget.clone(),
+            mixed_reference_attempts: self.mixed_reference_attempts.clone(),
+            extended_continuation_joins: self.extended_continuation_joins.clone(),
+            early_discovery_restart: self.early_discovery_restart,
+            ..Self::default()
+        };
+        true
+    }
+
+    pub(crate) fn widen_hash_copy(&mut self, site: crate::runtime_hashes::CopySite, incoming: crate::expr::Types) -> bool {
+        let values = self.hash_copy_domains.entry(site).or_insert(crate::expr::Types(0));
+        if incoming.subset(*values) {
+            return false;
+        }
+        *values = values.union(incoming);
+        self.revision += 1;
+        self.dirty = true;
+        true
+    }
+
+    pub(crate) fn retry_without_recursive_byte_sharing(&mut self, error: &Failure) -> bool {
+        if self.recursive_byte_sharing_disabled || !self.recursive_byte_sharing_used
+            || !matches!(error, Failure::Refusal(_) | Failure::Budget(_))
+        {
+            return false;
+        }
+        self.recursive_byte_sharing_disabled = true;
+        self.revision += 1;
+        true
+    }
+
+    pub(crate) fn recursive_saved_exclusions(&self, record: u64) -> Option<&im_rc::HashSet<Value>> {
+        self.recursive_saved_exclusions.get(&record)
+    }
+
+    pub(crate) fn share_recursive_saved_exclusions(
+        &mut self, record: u64, previous: &im_rc::HashSet<Value>, current: &mut im_rc::HashSet<Value>,
+    ) {
+        if self.recursive_saved_sharing_disabled {
+            return;
+        }
+        // Only snapshot identities are meaningful in the next analysis pass.
+        if !previous.iter().chain(current.iter()).all(|value|
+            matches!(value, Value::Saved(_) | Value::Class(_)))
+        {
+            return;
+        }
+        current.extend(previous.iter().cloned());
+        let recorded = self.recursive_saved_exclusions.entry(record).or_default();
+        if *recorded != *current {
+            *recorded = current.clone();
+            self.revision += 1;
+            self.dirty = true;
+        }
+    }
+
+    pub(crate) fn retry_without_recursive_saved_sharing(&mut self, error: &Failure) -> bool {
+        if self.recursive_saved_exclusions.is_empty()
+            || !matches!(error, Failure::Refusal(_) | Failure::Budget(_))
+        {
+            return false;
+        }
+        self.recursive_saved_exclusions.clear();
+        self.recursive_saved_sharing_disabled = true;
+        self.revision += 1;
+        true
+    }
+
+    pub(crate) fn decline_wide_environment(&mut self, record: u64) {
+        if self.declined_wide_environment.insert(record) {
+            self.revision += 1;
+            self.dirty = true;
+        }
+    }
+
+    /// A nested native call forwards the same request environment. Remember
+    /// the edge even if a later projection demand rolls back this call.
+    pub(crate) fn forward_environment(&mut self, owner: u64, callee: u64) {
+        if owner != callee && self.environment_callers.entry(callee).or_default().insert(owner) {
+            if let Some(keys) = self.environment.get(&callee).cloned() {
+                self.expand_environment(owner, &keys);
+            }
+        }
+    }
+
+    /// Requirements grow monotonically. Propagate the whole changed contract
+    /// before retrying any caller, including when callers form a cycle.
+    pub(crate) fn expand_environment(&mut self, record: u64, keys: &crate::request_environment::Keys) {
+        let mut pending = vec![record];
+        let mut visited = BTreeSet::new();
+        let mut changed = false;
+        while let Some(owner) = pending.pop() {
+            if !visited.insert(owner) { continue; }
+            let current = self.environment.entry(owner).or_default();
+            for (key, &(write, domain)) in keys {
+                let before = current.get(key).copied();
+                let (prior_write, prior_domain) = before.unwrap_or_default();
+                let joined = match (prior_domain, domain) {
+                    (Some(a), Some(b)) => Some(a.union(b)),
+                    (a, b) => a.or(b),
+                };
+                let after = (prior_write || write, joined);
+                if before != Some(after) {
+                    current.insert(key.clone(), after);
+                    changed = true;
+                }
+            }
+            pending.extend(self.environment_callers.get(&owner).into_iter().flatten().copied());
+        }
+        if changed {
+            self.revision += 1;
+            self.dirty = true;
+        }
+    }
+
+    pub(crate) fn learn(&mut self, demand: &crate::projection_reads::Demand) -> Result<(), Failure> {
+        self.fields.learn(demand)?;
+        self.projection_retries += 1;
+        self.revision += 1;
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub(crate) fn observe_writes(&mut self, record: u64, writes: &BTreeSet<crate::projection_reads::Path>) {
+        if self.fields.observe_writes(record, writes) {
+            self.revision += 1;
+        }
+    }
+
+    pub(crate) fn selected(&self, record: u64) -> bool {
+        self.selected.contains(&record)
+    }
+
+    pub(crate) fn select(&mut self, record: u64) {
+        if self.selected.insert(record) {
+            self.revision += 1;
+            self.dirty = true;
+        }
+    }
+
+    pub(crate) fn budget(&self, error: &Failure) -> bool {
+        self.dirty && matches!(error, Failure::Budget(_))
+    }
+
+    pub(crate) fn can_restart_discovery_early(&self) -> bool {
+        self.dirty && !self.early_discovery_restart
+    }
+
+    /// A fallback pass already using compact boundaries can replay once after
+    /// learning new inputs. This is only called on a discarded entry edge.
+    pub(crate) fn defer_entry_branch(&mut self, after_fallback: bool) -> bool {
+        let restart = after_fallback && self.compact_request_methods && self.can_restart_discovery_early();
+        self.compact_request_methods = true;
+        if restart { self.mark_early_discovery_restart(); }
+        restart
+    }
+
+    pub(crate) fn mark_early_discovery_restart(&mut self) {
+        self.early_discovery_restart = true;
+    }
+
+    pub(crate) fn report(&self, passes: u32) -> serde_json::Value {
+        serde_json::json!({"passes": passes, "preflights": self.preflights,
+            "local_admissions": self.local_admissions, "projection_retries": self.projection_retries,
+            "environment_batches": self.environment_batches,
+            "environment_observations": self.environment_observations,
+            "shared_saved_arrays": self.shared_saved_arrays,
+            "shared_saved_arrays_disabled": self.shared_saved_arrays_disabled,
+            "declined_wide_environment": self.declined_wide_environment,
+            "recursive_byte_sharing_used": self.recursive_byte_sharing_used,
+            "recursive_byte_sharing_disabled": self.recursive_byte_sharing_disabled,
+            "early_exception_sharing_used": self.early_exception_sharing_used,
+            "early_exception_sharing_disabled": self.early_exception_sharing_disabled,
+            "early_discovery_restart": self.early_discovery_restart,
+            "recursive_saved_exclusions": self.recursive_saved_exclusions.iter()
+                .map(|(&record, values)| (record, values.len())).collect::<BTreeMap<_, _>>(),
+            "recursive_saved_sharing_disabled": self.recursive_saved_sharing_disabled,
+            "inlined_producer_sites": self.inlined_producer_sites,
+            "fields": self.fields.report()})
+    }
+
+    pub(crate) fn admit(&mut self, record: u64) {
+        if self.admitted.insert(record) {
+            self.revision += 1;
+            self.local_admissions += 1;
+            self.dirty = true;
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Proof {
+    record: Rc<Record>,
+    body: Weak<Plan>,
+    calls: Vec<usize>,
+    exits: bool,
+}
+
+pub(crate) fn calls(plan: &Plan) -> Vec<usize> {
+    let mut calls = BTreeSet::new();
+    let mut action = |action: &Action| {
+        if let Action::NativeCall { function, .. } = action {
+            calls.insert(*function);
+        }
+    };
+    for node in &plan.nodes {
+        match node {
+            Node::IteratorHash { action: operation, .. } => action(operation),
+            Node::ArrayEach { iteration, .. } => iteration.walk_nodes(&mut |node| {
+                if let EachNode::Hash { action: operation, .. } = node {
+                    action(operation);
+                }
+            }),
+            _ => {}
+        }
+    }
+    calls.into_iter().collect()
+}
+
+impl Proof {
+    pub(crate) fn new(plan: &Rc<Plan>, record: Rc<Record>) -> Self {
+        let mut exits = false;
+        let valid = plan.nodes.iter().all(|node| match node {
+            Node::Exit(exit) => {
+                exits = true;
+                match &exit.completion {
+                    Completion::Return(_) | Completion::Raise(_) => true,
+                    Completion::Control(value) => crate::native_transfers::known_throw(value),
+                }
+            }
+            _ => true,
+        });
+        Self { record, body: Rc::downgrade(plan), calls: calls(plan), exits: exits && valid }
+    }
+}
+
+pub(crate) fn proven(
+    first: usize, records: &im_rc::HashMap<u64, Rc<Record>>, functions: &[crate::recursive_methods::Function],
+    needs_exit: bool,
+) -> bool {
+    let mut pending = vec![first];
+    let mut seen = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(function) = functions.get(id) else { return false };
+        let Some(proof) = &function.proof else { return false };
+        if function.id != id
+            || !function.body.as_ref().is_some_and(|body| proof.body.as_ptr() == Rc::as_ptr(body))
+            || (needs_exit && id == first && !proof.exits)
+            || !records.get(&function.rid).is_some_and(|record| Rc::ptr_eq(record, &proof.record))
+        {
+            return false;
+        }
+        pending.extend(&proof.calls);
+    }
+    true
+}
+
+/// The final plan and its bodies share one immutable source world.
+pub(crate) fn verify(plan: &Plan, records: &im_rc::HashMap<u64, Rc<Record>>) -> Result<(), Failure> {
+    if calls(plan).into_iter().all(|id| proven(id, records, &plan.native_functions, false)) {
+        Ok(())
+    } else {
+        Err("native call tree has an unpublished or changed source dependency".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ids::NodeId, plan::Exit, value::Value};
+
+    #[test]
+    fn only_promoted_producer_sites_change_the_next_pass() {
+        let mut pass = Pass::default();
+        let site = (11, 3, 42);
+        pass.dirty = true;
+        pass.observe_recursive_input(site);
+        assert!(pass.observed_recursive_inputs.is_empty());
+
+        let count = Rc::new(Cell::new(0));
+        pass.producer_site_hints = Some(count.clone());
+        pass.begin();
+        pass.observe_recursive_input(site);
+        assert!(pass.observed_recursive_inputs.is_empty());
+        pass.dirty = true;
+        pass.observe_recursive_input((12, 1, 6));
+        pass.begin();
+        pass.dirty = true;
+        let original = pass.clone();
+        pass.observe_recursive_input(site);
+        assert!(!pass.inlines_producer_in(11));
+        pass.inline_observed_producers();
+        assert_eq!(pass.inlined_producer_sites, BTreeSet::from([site]));
+        assert!(pass.inlines_producer_in(11));
+        assert!(!pass.inlines_producer_in(12));
+        assert!(!pass.satisfies_reads(&original, &BTreeSet::from([11])));
+        assert!(pass.satisfies_reads(&original, &BTreeSet::from([12])));
+        pass.observe_recursive_input(site);
+        pass.inline_observed_producers();
+        assert_eq!(count.get(), 1);
+    }
+
+    #[test]
+    fn two_recursive_callers_share_a_proof_under_both_saved_exclusions() {
+        let before = Pass::default();
+        let mut admission = before.clone();
+        let previous = [Value::Saved(1)].into_iter().collect();
+        let mut current = [Value::Saved(2)].into_iter().collect();
+        admission.share_recursive_saved_exclusions(17, &previous, &mut current);
+        assert_eq!(current, [Value::Saved(1), Value::Saved(2)].into_iter().collect());
+        assert_eq!(admission.recursive_saved_exclusions(17), Some(&current));
+        assert!(admission.dirty);
+        assert!(!admission.satisfies_reads(&before, &BTreeSet::from([17])));
+        assert!(admission.satisfies_reads(&before, &BTreeSet::from([18])));
+
+        assert!(admission.retry_without_recursive_saved_sharing(&"saved read".into()));
+        let mut original = [Value::Saved(2)].into_iter().collect();
+        admission.share_recursive_saved_exclusions(17, &previous, &mut original);
+        assert_eq!(original, [Value::Saved(2)].into_iter().collect());
+        assert!(admission.recursive_saved_exclusions(17).is_none());
+        assert!(!admission.recursive_byte_sharing_disabled);
+    }
+
+    #[test]
+    fn an_unread_method_can_gain_facts_without_invalidating_a_native_body() {
+        let original = Pass::default();
+        let mut current = original.clone();
+        let observed = BTreeSet::from([12]);
+        let fields = BTreeMap::from([(Rc::<str>::from("HTTP_HOST"), (false, None))]);
+        current.expand_environment(20, &fields);
+        assert!(current.satisfies_reads(&original, &observed));
+        current.expand_environment(12, &fields);
+        assert!(!current.satisfies_reads(&original, &observed));
+    }
+
+    #[test]
+    fn environment_contracts_propagate_through_previous_callers_and_cycles() {
+        use crate::{expr::Encoding, request_environment::Domain};
+        let mut pass = Pass::default();
+        pass.forward_environment(12, 20);
+        pass.forward_environment(10, 12);
+        pass.forward_environment(20, 10);
+        let key: Rc<str> = "item".into();
+        pass.expand_environment(20, &BTreeMap::from([(key.clone(), (false, None))]));
+        let domain = Some(Domain::from(Encoding::Utf8));
+        pass.expand_environment(12, &BTreeMap::from([(key.clone(), (true, domain))]));
+        pass.forward_environment(99, 12);
+        for record in [10, 12, 20, 99] {
+            assert_eq!(pass.environment[&record][&key], (true, domain));
+        }
+        let revision = pass.revision;
+        pass.begin();
+        pass.expand_environment(20, &BTreeMap::from([(key, (false, None))]));
+        assert_eq!(pass.revision, revision);
+        assert!(!pass.dirty);
+    }
+
+    #[test]
+    fn calls_inside_runtime_loops_are_part_of_the_boundary_proof() {
+        let plan = Plan {
+            nodes: vec![
+                Node::ArrayEach {
+                    iteration: Rc::new(crate::plan::ArrayEach {
+                        array: Value::Nil, hash_input: false, shared_array_input: false, reverse: false,
+                        map_in_place: false,
+                        input_start: None, hash: None, collect: false,
+                        shared_output: false, parameter: crate::ids::ExprId(0), root: NodeId(0),
+                        nodes: vec![EachNode::Hash {
+                            action: (Action::NativeCall {
+                                event: 0, function: 3, receiver: None, writes_receiver: false,
+                                args: vec![], trace: Value::Nil, allocations: vec![],
+                            }).into(), next: NodeId(1),
+                        }],
+                    }),
+                    next: NodeId(1), failures: vec![],
+                },
+                Node::Exit(Rc::new(Exit {
+                    completion: Completion::Return(Value::Nil), state: Default::default(), effects: vec![],
+                })),
+            ],
+            ..Plan::default()
+        };
+        assert_eq!(calls(&plan), [3]);
+        assert!(verify(&plan, &Default::default()).is_err());
+    }
+
+    #[test]
+    fn a_budget_restarts_only_after_learning() {
+        let mut pass = Pass::default();
+        let budget = Failure::Budget("limit".into());
+        assert!(!pass.budget(&budget));
+        pass.select(7);
+        assert!(pass.budget(&budget));
+        pass.begin();
+        assert!(!pass.budget(&budget));
+        pass.admit(7);
+        assert!(pass.budget(&budget));
+        pass.begin();
+        pass.admit(7);
+        assert!(!pass.budget(&budget));
+    }
+}
+
+#[cfg(test)]
+mod discovery_restart_tests {
+    use super::Pass;
+
+    #[test]
+    fn only_a_dirty_compact_fallback_can_shorten_discovery_once() {
+        let mut pass = Pass::default();
+        pass.dirty = true;
+        assert!(!pass.defer_entry_branch(true));
+        assert!(pass.compact_request_methods);
+        assert!(!pass.defer_entry_branch(false));
+        pass.begin();
+        assert!(!pass.defer_entry_branch(true));
+        pass.dirty = true;
+        assert!(pass.defer_entry_branch(true));
+        pass.begin();
+        pass.dirty = true;
+        assert!(!pass.defer_entry_branch(true));
+    }
+}

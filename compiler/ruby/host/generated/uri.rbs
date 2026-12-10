@@ -1,0 +1,5 @@
+class Host
+  class Uri
+    def self.decode_component: (String, bool) -> { "valid" => bool, "output" => String }
+  end
+end

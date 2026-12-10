@@ -1,0 +1,682 @@
+{
+  "schema": "native-reentry-activation-contract-dsl-v1",
+  "version": "native-reentry-activation-contracts-v1",
+  "audit_binding": {
+    "audit_version": "native-runtime-edge-audit-v1",
+    "row_fields": [
+      "site_id",
+      "owner",
+      "callee",
+      "owner_function_sha256",
+      "selector_expression"
+    ],
+    "coverage": "every producer-dependent selector row must match exactly one declaration and its expected owner counts; mismatch remains unresolved"
+  },
+  "contracts": [
+    {
+      "id": "symbol_to_proc_callback",
+      "matches": {
+        "owners": [
+          "$vm_native_send",
+          "$vm_send"
+        ],
+        "callee": "$vm_send",
+        "selector_expression": "(call $vm_name (i64.load offset=32 (local.get $p)))",
+        "expected_owner_counts": {
+          "$vm_native_send": 1,
+          "$vm_send": 2
+        }
+      },
+      "selector_from": "native_proc.symbol",
+      "selector_transform": "vm_name",
+      "receiver_from": "callback.arg[0]",
+      "arguments_from": "callback.args[1..]",
+      "callback_from": "Symbol#to_proc NativeProc descriptor",
+      "activation_requires": [
+        "a reached Symbol#to_proc producer creates the Symbol NativeProc descriptor",
+        "a reached consumer invokes that descriptor; Proc#call/#[] are explicit examples, and block/yield adapters remain in scope"
+      ],
+      "unresolved_when": "descriptor producer-to-consumer selector or receiver flow is unavailable",
+      "helper_functions": [
+        "$vm_name"
+      ],
+      "conformance": {
+        "state": "unverified",
+        "basis": "emitted selector operand expression only; no runtime conformance claim"
+      },
+      "retention_selector_domain": {
+        "producer_apis": [
+          "to_proc"
+        ],
+        "saved_kind": "NativeProc",
+        "saved_selector": "receiver.symbol resolved through snapshot symbols",
+        "finite_operand": "producer receiver",
+        "additional_native_producer": "native to_proc block conversions must be joined or remain unknown"
+      }
+    },
+    {
+      "id": "enumerator_method_dispatch",
+      "matches": {
+        "owners": [
+          "$vm_native_send",
+          "$vm_coroutine_next",
+          "$vm_collection_enum_each"
+        ],
+        "callee": "$vm_send",
+        "selector_expression": "(call $vm_native_enum_name (i32.load offset=40 (local.get $p)))",
+        "expected_owner_counts": {
+          "$vm_native_send": 2,
+          "$vm_coroutine_next": 1,
+          "$vm_collection_enum_each": 1
+        }
+      },
+      "selector_from": "enumerator.descriptor.method_symbol via emitted vm_native_enum_name",
+      "selector_transform": "emitted vm_native_enum_name",
+      "receiver_from": "enumerator.descriptor.target",
+      "arguments_from": "consumer-specific; saved args are forwarded by each/to_a/entries/next/peek, while each may append consumer args; transformations are not normalized here",
+      "callback_from": "Enumerator#each consumer block or next/peek continuation collector",
+      "activation_requires": [
+        "a reached to_enum/enum_for or native enumerator producer creates the descriptor",
+        "a reached Enumerator#each, #to_a/#entries, #next/#next_values, #peek/#peek_values, or continuation consumer uses that descriptor"
+      ],
+      "unresolved_when": "descriptor producer-to-consumer selector, target, consumer-specific argument transformation, or callback flow is unavailable",
+      "helper_functions": [
+        "$vm_native_enum_name"
+      ],
+      "conformance": {
+        "state": "unverified",
+        "basis": "emitted selector operand expression only; no runtime conformance claim or fixed selector enumeration"
+      },
+      "retention_selector_domain": {
+        "producer_apis": [
+          "to_enum",
+          "enum_for"
+        ],
+        "saved_kind": "Enumerator",
+        "saved_selector": "method",
+        "finite_operand": "producer argument[0], default each",
+        "additional_native_producer": "implicit native Enumerator producers use NativeValues::ENUM_METHODS; retain the complete catalog"
+      },
+      "producer_execution_projection": {
+        "version": "native-enumerator-self-producer-v1",
+        "api_selectors": [
+          "to_enum",
+          "enum_for"
+        ],
+        "send_opcodes": [
+          "SSEND",
+          "SSEND0"
+        ],
+        "receiver_from": "current_method.self",
+        "selector_from": {
+          "argument_index": 0,
+          "default_when_no_arguments": "each"
+        },
+        "argument_layout": "unpacked_positional_without_keywords",
+        "execution_scope": "eager_producer_may_call_candidates_only",
+        "consumer_receiver_fact": "not_supplied",
+        "unknown_policy": "retain_all_selector_owners",
+        "world_policy": "current_unchanged_lookup_world_only"
+      }
+    },
+    {
+      "id": "object_send_api_dispatch",
+      "matches": {
+        "owners": [
+          "$vm_send"
+        ],
+        "callee": "$vm_send",
+        "selector_expression": "(call $vm_name (i64.load (local.get $argv)))",
+        "expected_owner_counts": {
+          "$vm_send": 6
+        }
+      },
+      "api_selectors": [
+        "send",
+        "public_send",
+        "__send__"
+      ],
+      "selector_from": "api.argument[0]",
+      "selector_transform": "vm_name",
+      "receiver_from": "api.receiver self",
+      "arguments_from": "api.args[1..]",
+      "callback_from": null,
+      "activation_requires": [
+        "a reached SEND/SENDB/SSEND/SSENDB whose selector is send, public_send, or __send__",
+        "receiver dispatch resolves to the emitted native Object API arm"
+      ],
+      "unresolved_when": "selector operand is not finite or receiver dispatch target is not proven",
+      "helper_functions": [
+        "$vm_name"
+      ],
+      "conformance": {
+        "state": "unverified",
+        "basis": "emitted selector operand expression only; no runtime conformance claim"
+      },
+      "retention_selector_domain": {
+        "producer_apis": [
+          "send",
+          "public_send",
+          "__send__"
+        ],
+        "saved_kind": null,
+        "saved_selector": null,
+        "finite_operand": "API argument[0]",
+        "additional_native_producer": "native calls to these APIs need their own finite operand proof"
+      },
+      "invocation_projection": {
+        "version": "native-invocation-projection-v1",
+        "send_opcodes": [
+          "SEND",
+          "SSEND",
+          "SENDB",
+          "SSENDB"
+        ],
+        "receiver_from": {
+          "register": "call.receiver"
+        },
+        "selector_from": {
+          "positional_index": 0
+        },
+        "arguments_from": {
+          "drop_positional": 1,
+          "preserve_keywords": true
+        },
+        "block_from": "call.block",
+        "argument_layout": "fixed_positional_with_packed_keyword_count",
+        "unknown_policy": "retain_all_candidates",
+        "selection_authorized": false,
+        "retention_authorized": false
+      }
+    },
+    {
+      "id": "active_method_super_dispatch",
+      "matches": {
+        "owners": [
+          "$vm_object_super"
+        ],
+        "callee": "$vm_send",
+        "selector_expression": "(global.get $vm_found_name)",
+        "expected_owner_counts": {
+          "$vm_object_super": 1
+        }
+      },
+      "selector_from": "active_method.original_name or verified alias origin",
+      "selector_transform": "vm_object_super found-name state",
+      "receiver_from": "active method self",
+      "arguments_from": "active SUPER operands",
+      "callback_from": null,
+      "activation_requires": [
+        "a reached SUPER IREP with its active mapped method and alias context"
+      ],
+      "unresolved_when": "active method mapping or original/alias selector cannot be recovered",
+      "helper_functions": [],
+      "conformance": {
+        "state": "unverified",
+        "basis": "emitted found-name operand expression only; no runtime conformance claim"
+      },
+      "retention_selector_domain": {
+        "producer_apis": [],
+        "saved_kind": null,
+        "saved_selector": null,
+        "finite_operand": "all active mapping names and alias original names",
+        "additional_native_producer": "SUPER contexts with unrecoverable active names remain unknown"
+      }
+    },
+    {
+      "id": "method_descriptor_call_dispatch",
+      "matches": {
+        "owners": [
+          "$vm_object_method_call"
+        ],
+        "callee": "$vm_send",
+        "selector_expression": "(if (result i32) (i64.eqz (i64.load offset=56 (local.get $p))) (then (i32.load offset=52 (local.get $p))) (else (i32.wrap_i64 (i64.shr_u (i64.load offset=56 (local.get $p)) (i64.const 3)))))",
+        "expected_owner_counts": {
+          "$vm_object_method_call": 1
+        }
+      },
+      "selector_from": "Method descriptor saved target/original_name",
+      "selector_transform": "descriptor field decoding in emitted vm_object_method_call",
+      "receiver_from": "bound Method receiver or explicit bind_call receiver",
+      "arguments_from": "Method#call or #bind_call arguments",
+      "callback_from": null,
+      "activation_requires": [
+        "a reached Method#call, Method#[], Method#bind_call, or Method#to_proc consumer",
+        "the consumer is joined to its exact Method descriptor producer"
+      ],
+      "unresolved_when": "descriptor producer-to-consumer selector or receiver flow is unavailable",
+      "helper_functions": [],
+      "conformance": {
+        "state": "unverified",
+        "basis": "emitted descriptor operand expression only; no runtime conformance claim"
+      },
+      "retention_selector_domain": {
+        "producer_apis": [
+          "method",
+          "public_method",
+          "singleton_method",
+          "instance_method"
+        ],
+        "saved_kind": "Instance.method_value",
+        "saved_selector": "selector, native_target and original_name",
+        "finite_operand": "producer argument[0] plus alias original names",
+        "additional_native_producer": "super_method, bind, unbind, to_proc, dup and clone preserve the selector domain; retain all saved targets"
+      }
+    }
+  ],
+  "authority": {
+    "projection": "symbolic native operand and activation obligation only",
+    "normal_return_contract": "not supplied by this DSL",
+    "conformance_verified": false,
+    "purity_effect_or_world_claim": false,
+    "selection_authorized": false,
+    "retention_authorized": false,
+    "changes_existing_retention_rule": false,
+    "activation_coverage_complete": false
+  },
+  "retention_protocol": {
+    "scope": "selector mapping may-call overapproximation only",
+    "descriptor_rule": "retain every finite produced selector across app and core mappings, even without a proven consumer; callback and argument analysis remain independent",
+    "unknown_rule": "any reachable unknown producer or unjoined native producer requires all method mappings",
+    "native_census_rule": "a producer row describes a possible native branch, not an activated execution root",
+    "entry_rule": "only exact authenticated HostCodec entry with reviewed semantic source pins may use producer closure"
+  },
+  "incoming_selector_forwarding": [
+    {
+      "id": "expanded_keyword_incoming_selector",
+      "owner": "$vm_expanded_keyword_send",
+      "callee": "$vm_send",
+      "selector_expression": "(local.get $name)",
+      "maximum_row_count": 1,
+      "source_template": "lib/vm_entry_ext.wat",
+      "selector_origin": "unchanged incoming RITE selector; positional/keyword argument copying does not generate a selector",
+      "closure_obligation": "retain every reached SEND/SSEND/BLKCALL selector and its producer-domain targets"
+    },
+    {
+      "id": "bare_vcall_incoming_selector",
+      "owner": "$vm_send_vcall",
+      "callee": "$vm_send",
+      "selector_expression": "(local.get $name)",
+      "maximum_row_count": 1,
+      "source_template": "lib/vm_object_parity.rb",
+      "selector_origin": "unchanged incoming RITE selector; only missing-method reason changes",
+      "closure_obligation": "retain every reached bare-vcall SEND/SSEND selector and its producer-domain targets"
+    }
+  ],
+  "constant_table_effects": {
+    "version": "native-constant-table-effects-v1",
+    "selectors": [
+      "const_set",
+      "remove_const"
+    ],
+    "opcodes": [
+      "SETCONST",
+      "SETMCNST"
+    ],
+    "invalidates": [
+      "constant_lookup",
+      "class_display_name",
+      "lexical_constant_owner",
+      "class_allocation_metadata",
+      "constructor_receiver_facts"
+    ],
+    "preserves": [
+      "method_table",
+      "lookup_ancestry",
+      "mapped_self_identity"
+    ],
+    "native_ruby_reentry": "none_in_intrinsic_constant_update",
+    "ruby_override_policy": "ordinary_body_reachability",
+    "unknown_policy": "full_world_invalidation",
+    "authority": "candidate_classification_only"
+  },
+  "typed_enumerator_flow": {
+    "version": "typed-enumerator-flow-v1",
+    "implicit_producer": {
+      "native_function": "$vm_native_hash_send",
+      "receiver_type": "Hash",
+      "selector_type": {
+        "enum": [
+          "each",
+          "each_pair",
+          "each_key",
+          "each_value"
+        ]
+      },
+      "argument_types": [],
+      "block_type": "NilClass",
+      "returns": {
+        "type": "Enumerator",
+        "target": {
+          "from": "receiver"
+        },
+        "selector": {
+          "from": "selector"
+        },
+        "arguments": {
+          "literal": []
+        }
+      }
+    },
+    "explicit_producer": {
+      "native_api": "to_enum",
+      "receiver_type": "Object",
+      "selector_type": "Symbol",
+      "selector_from": {
+        "argument": 0,
+        "default": "each"
+      },
+      "argument_types": {
+        "rest": "Object"
+      },
+      "returns": {
+        "type": "Enumerator",
+        "target": {
+          "from": "receiver"
+        },
+        "selector": {
+          "from": "argument[0]",
+          "default": "each"
+        },
+        "arguments": {
+          "tail": 1
+        }
+      }
+    },
+    "preserving_producers": [
+      {
+        "native_function": "$vm_native_enum_args",
+        "rule": "forward_target_selector_capture_arguments"
+      },
+      {
+        "native_function": "$vm_native_send",
+        "apis": [
+          "dup",
+          "clone"
+        ],
+        "rule": "copy_target_selector_arguments"
+      },
+      {
+        "native_function": "$vm_collection_enum_each",
+        "rule": "copy_target_selector_append_arguments"
+      }
+    ],
+    "consumer": {
+      "native_function": "$vm_collection_enum_each",
+      "receiver_type": "Enumerator",
+      "argument_types": {
+        "rest": "Object"
+      },
+      "dispatch": {
+        "receiver": {
+          "field": "target"
+        },
+        "selector": {
+          "field": "selector"
+        },
+        "arguments": {
+          "concat": [
+            {
+              "field": "arguments"
+            },
+            {
+              "from": "consumer.arguments"
+            }
+          ]
+        },
+        "block": {
+          "from": "consumer.block"
+        },
+        "lookup": "current"
+      }
+    },
+    "coverage": {
+      "descriptor_allocation": "$vm_native_enum",
+      "sources": [
+        "implicit_producer",
+        "explicit_producer",
+        "preserving_producers",
+        "snapshot"
+      ],
+      "unknown": "retain_complete_catalog"
+    },
+    "scope": "selector_superset_only_no_consumer_receiver_or_argument_narrowing"
+  },
+  "opcode_symbol_effects": {
+    "version": "opcode-symbol-effects-v1",
+    "opcodes": [
+      "ADD"
+    ],
+    "native_selector": "+",
+    "operand_types": [
+      "Object",
+      "Object"
+    ],
+    "normal_result_type": "Object",
+    "normal_write": "destination",
+    "may_callback": true,
+    "may_raise": true,
+    "may_mutate_world": true,
+    "preserve": {
+      "type": "SymbolLiteral",
+      "registers": "below_destination",
+      "requires": "complete_captured_slot_inventory_without_write"
+    },
+    "exceptional_policy": "discard_facts",
+    "authority": "name_flow_only"
+  },
+  "call_frame_effects": {
+    "version": "native-call-frame-effects-v1",
+    "opcodes": [
+      "SEND",
+      "SEND0",
+      "SENDB",
+      "SSEND",
+      "SSEND0",
+      "SSENDB",
+      "ARYCAT",
+      "LT",
+      "EQ",
+      "GETIDX",
+      "GETIDX0",
+      "ADD",
+      "ADDI",
+      "ADDILV",
+      "SUB",
+      "SUBI",
+      "SUBILV",
+      "MUL",
+      "DIV",
+      "LE",
+      "GT",
+      "GE",
+      "STRCAT",
+      "HASH"
+    ],
+    "normal_write": "destination_and_argument_area",
+    "preserve": {
+      "types": [
+        "NilClass",
+        "Proc"
+      ],
+      "registers": "locals_below_destination",
+      "requires": [
+        "complete_captured_slot_inventory_without_write",
+        "no_published_frame"
+      ]
+    },
+    "may_callback": true,
+    "may_raise": true,
+    "may_mutate_world": true,
+    "exceptional_policy": "discard_facts",
+    "authority": "physical_block_kind_only",
+    "handler_free_unwind": {
+      "opcode": "JMPUW",
+      "target": "encoded_branch",
+      "facts": "discard"
+    }
+  },
+  "self_class_result": {
+    "version": "native-self-class-result-v1",
+    "selector": "class",
+    "opcodes": [
+      "SSEND0"
+    ],
+    "receiver": "mapped_owner_ancestry",
+    "returns": "ClassRef(receiver.nominal_class)",
+    "requires": [
+      "unchanged_lookup_world",
+      "complete_class_graph",
+      "no_ruby_or_alias_class_override",
+      "no_matching_singleton_lookup_root"
+    ],
+    "authority": "constructor_receiver_candidates_only",
+    "mapped_singleton_self": "ClassRef(named_class_or_subclass_with_matching_singleton_ancestry)",
+    "normal_callback_preservation": {
+      "type": "ClassRef|finite_immutable_Symbol_or_nil",
+      "opcodes": [
+        "SEND",
+        "SEND0",
+        "SENDB",
+        "SSEND",
+        "SSEND0",
+        "SSENDB",
+        "ARYCAT",
+        "LT",
+        "EQ",
+        "GETIDX",
+        "GETIDX0",
+        "ADD",
+        "ADDI",
+        "ADDILV",
+        "SUB",
+        "SUBI",
+        "SUBILV",
+        "MUL",
+        "DIV",
+        "LE",
+        "GT",
+        "GE",
+        "STRCAT",
+        "HASH"
+      ],
+      "registers": "below_destination",
+      "requires": [
+        "complete_captured_slot_inventory_without_write",
+        "no_published_frame",
+        "unchanged_lookup_world"
+      ]
+    }
+  },
+  "native_block_conversion": {
+    "version": "native-block-conversion-v1",
+    "site": {
+      "owner": "$vm_send",
+      "callee": "$vm_send",
+      "selector": "to_proc"
+    },
+    "input": "explicit guest block operand or forwarded normalized block",
+    "cases": {
+      "NilClass|Proc": "no Symbol descriptor producer",
+      "Symbol<S>": "symbol_to_proc_callback<S>",
+      "unknown": "retain complete selector catalog"
+    },
+    "native_block_sources": [
+      "nil",
+      "constructed Closure or NativeProc",
+      "normalized incoming block",
+      "saved normalized continuation block"
+    ],
+    "guest_block_sources": [
+      "SENDB",
+      "SSENDB"
+    ],
+    "super_block": "normalized incoming block",
+    "requires": [
+      "current Host entry ABI",
+      "complete native callsite inventory",
+      "reviewed runtime sources",
+      "all reached explicit block operands joined"
+    ],
+    "authority": "implicit native block conversion selector contribution only"
+  },
+  "captured_method_context_union": {
+    "version": "captured-method-context-union-v1",
+    "source": "stable names in closed saved method Closure environments",
+    "partition": [
+      "target_irep",
+      "known_capture_slot_keys"
+    ],
+    "max_distinct_contexts_per_group": 16,
+    "slot_join": "finite_name_union",
+    "missing_or_invalid": "preserve original context",
+    "self_arguments_block_and_world": "remain independent work-context dimensions",
+    "authority": "may-call overapproximation only; no new fact or runtime permission",
+    "isolate_names": [
+      "send",
+      "__send__",
+      "public_send",
+      "to_proc",
+      "to_enum",
+      "enum_for",
+      "method",
+      "public_method",
+      "instance_method",
+      "public_instance_method",
+      "new",
+      "exception",
+      "method_missing",
+      "define_method",
+      "define_singleton_method",
+      "instance_eval",
+      "class_eval",
+      "module_eval",
+      "eval"
+    ]
+  },
+  "receiver_argument_context_union": {
+    "version": "receiver-argument-context-union-v1",
+    "minimum_shared_mapping_count": 16,
+    "partition": [
+      "irep",
+      "captured_names",
+      "argument_presence_and_kind",
+      "block_presence",
+      "world_epoch"
+    ],
+    "receiver_join": "union of validated owner-ancestry domains; TOP absorbs",
+    "argument_join": "same-kind finite names union in first-fit buckets of at most max_names; unknown inputs remain in their own partition",
+    "max_names": 16,
+    "queue": "superseded pending groups skipped; grown groups reprocessed",
+    "authority": "may-call overapproximation only",
+    "observed_context_threshold": 16
+  },
+  "saved_native_method_dispatch": {
+    "version": 1,
+    "scope": "saved Kernel#respond_to? native Method/UnboundMethod descriptors only",
+    "descriptor": {
+      "owner": "Kernel",
+      "selector": "respond_to?",
+      "native_target": "respond_to?",
+      "original_name": "respond_to?",
+      "irep": -3,
+      "native": true,
+      "body": null
+    },
+    "dispatch": "native_only; same-name Ruby override is not a target",
+    "requires": [
+      "current Host runtime audit",
+      "complete native callsite inventory",
+      "reviewed runtime source identity",
+      "normalized nil/Closure/NativeProc block at Method consumers"
+    ],
+    "preserve": [
+      "selector metadata",
+      "respond_to_missing? callbacks",
+      "ordinary sends and other descriptor producers",
+      "unknown descriptor fallback"
+    ],
+    "selection_authorized": false,
+    "missing_selector": "fixed Kernel#respond_to? resolves intrinsically; preserve its respond_to_missing? callback, not a fictitious missing respond_to? send"
+  }
+}

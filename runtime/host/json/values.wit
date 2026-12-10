@@ -1,0 +1,13 @@
+package chiburu:json-values@0.1.0;
+
+interface json {
+  // The byte list carries Chiburu's bounded tree of Ruby scalar and collection values.
+  parse-value: func(text: string) -> result<list<u8>, string>;
+  // The guest decodes object keys as Symbols using the same wire format.
+  parse-symbolized-value: func(text: string) -> result<list<u8>, string>;
+  generate-value: func(value: list<u8>) -> result<string, string>;
+}
+
+world host {
+  import json;
+}

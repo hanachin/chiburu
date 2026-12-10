@@ -1,0 +1,68 @@
+[English](cloudflare-d1.md)
+
+# ChiburuからCloudflare D1を使う
+
+構成全体は [Sinatraブログ](../examples/sinatra-blog/README.ja.md) で確認できます。アプリのビルド方法とD1のマイグレーションを含みます。
+
+アプリの `config.ru` に `Cloudflare::Rack` を追加し、使うD1バインディング名を登録します。Chiburuは `require "chiburu/cloudflare"` で同梱ライブラリを読み込みます。登録した名前はリクエストごとの `env["cloudflare.env"]` から参照できます。下の例を単体でビルドする場合はGemfileに `rack` を指定します。
+
+```ruby
+# config.ru
+require "chiburu/cloudflare"
+
+class Notes
+  def call(env)
+    db = env["cloudflare.env"].DB
+    sql = "SELECT title FROM notes WHERE id = ?"
+    note = db.prepare(sql).bind(env["QUERY_STRING"].to_s).first
+    if note
+      [200, {"content-type" => "text/plain"}, [note["title"].to_s]]
+    else
+      [404, {}, ["not found"]]
+    end
+  end
+end
+
+use Cloudflare::Rack, d1: ["DB"]
+run Notes.new
+```
+
+名前を文字列やSymbolで指定するときは `env["cloudflare.env"]["DB"]` も使えます。
+
+| Ruby API | 戻り値または効果 |
+|---|---|
+| `db.prepare(sql)` | まだ実行していない文を作る |
+| `stmt.bind(*values)` | 値を束縛した新しい文を返す。元の文は再利用できる |
+| `stmt.first` | 先頭の行を文字列キーのHashで返す。該当なしは `nil` |
+| `stmt.run`、`stmt.all` | `Cloudflare::D1::Result` を返す。`rows`、`changes`、`last_row_id` で結果を取得する |
+
+`prepare` と `bind` はRuby側で文を組み立てます。実行メソッドごとにWasmからJSを一度だけ呼び、Host側でD1の `prepare`、`bind`、実行を行います。既存の型付きWIT境界でSQL・引数・結果を渡し、JSPIでPromiseを待ちます。
+
+## Workerとの接続
+
+`cloudflare.config.ts` の `worker.env` に、Ruby側で登録した名前で `bindings.d1(...)` を設定します。Workersが読み込んだコンパイル済みWasmとリクエストのバインディングを、次のように生成済みJSへ渡します。
+
+```js
+import wasm from "./build/static/release/app.wasm";
+import { instantiate } from "./build/static/release/app.mjs";
+
+export default {
+  async fetch(request, env) {
+    const app = await instantiate(wasm, { databases: { DB: env.DB } });
+    return app.fetch(request);
+  },
+};
+```
+
+静的AOTの生成JSはコンパイル済みモジュールを再利用し、リクエストごとにWasmインスタンスとHostのバインディングを作ります。D1の処理を待つ間も、Wasmメモリと文字列参照の表はリクエストごとに独立します。
+
+D1の文字列は、Wasmが参照付きの応答を要求したときに、リクエスト内のJS文字列として保持します。参照を使わない型付き応答はUTF-8で符号化します。BLOBはバイト列として渡します。[ホスト文字列の扱い](development.ja.md#ホスト文字列)
+
+## 現時点の範囲
+
+- 引数は `nil`、文字列、JSの精度範囲内の整数、有限浮動小数点数、真偽値、`Cloudflare::D1::Blob`。生成Wasmでの引数の型や個数は静的AOTの制約を受けます。
+- 行の値は `nil`、文字列、精度範囲内の整数、真偽値、バイナリ文字列。浮動小数点数の結果はエラーになります。D1の失敗はRuby側の `RuntimeError` になります。
+- 固定SQLも、実行に必要な引数と一緒にHostへ渡します。ステートメントのキャッシュや、固定SQLを生成JSへ移す最適化は今後の検討事項です。
+- ローカル検証はNode.jsのJSPIとSQLiteアダプターで行います。有効な接続設定を持つ実D1での検証は別途必要です。
+
+`rake check:cloudflare` で、通常の `static:release` を通してD1とAccessの動作を確かめられます。[ビルド環境の準備](../README.ja.md#最初の-rack-アプリ)

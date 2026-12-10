@@ -1,0 +1,36 @@
+;; Adapt the old Hash API loops to the bucket table's insertion-order links.
+(func $runtime_hash_search_ordered (param $hash i32)(param $query i32)(param $field i32)(result i32)
+ (local $entry i32)
+ (local.set $entry (i32.load offset=16 (local.get $hash)))
+ (block $done (loop $search
+  (br_if $done (i32.eqz (local.get $entry)))
+  (if (call $eq (local.get $query)(i32.load (i32.add (local.get $entry)(local.get $field))))
+   (then (return (local.get $entry))))
+  (local.set $entry (i32.load offset=12 (local.get $entry)))
+  (br $search)))
+ (i32.const 0))
+
+(func $runtime_hash_entry_key (param $entry i32)(result i32)
+ (local $key i32)
+ (if (i32.eqz (local.get $entry))(then (return (i32.const 0))))
+ (local.set $key (i32.load offset=4 (local.get $entry)))
+ ;; Publish the same frozen String key rather than its mutable caller argument.
+ (if (local.get $key)(then (i32.store8 offset=3 (local.get $key)(i32.const 1))))
+ (local.get $key))
+
+(func $runtime_hash_entry_pair (param $entry i32)(result i32)
+ (local $pair i32)
+ (if (i32.eqz (local.get $entry))(then (return (i32.const 0))))
+ (local.set $pair (call $array_new (i32.const 2)))
+ (i32.store offset=4 (local.get $pair)(i32.const 2))
+ (call $array_put (local.get $pair)(i32.const 0)(call $runtime_hash_entry_key (local.get $entry)))
+ (call $array_put (local.get $pair)(i32.const 1)(i32.load offset=8 (local.get $entry)))
+ (local.get $pair))
+
+(func $runtime_hash_shift (param $hash i32)(result i32)
+ (local $entry i32)(local $pair i32)
+ (local.set $entry (i32.load offset=16 (local.get $hash)))
+ (if (i32.eqz (local.get $entry))(then (return (i32.const 0))))
+ (local.set $pair (call $runtime_hash_entry_pair (local.get $entry)))
+ (drop (call $runtime_hash_delete (local.get $hash)(i32.load offset=4 (local.get $entry))))
+ (local.get $pair))

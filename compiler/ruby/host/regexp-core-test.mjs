@@ -1,0 +1,11 @@
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+import {bindHost} from './generated/binding.mjs';
+import {createRegexpService} from './regexp-service.mjs';
+import {createJSONService} from './json-service.mjs';
+const module=await WebAssembly.compile(fs.readFileSync(new URL('./results/regexp-core.wasm',import.meta.url)));
+const binding=bindHost(module,{time:{now:()=>0,'local-epoch':()=>0,'local-offset':()=>0,'local-dst':()=>0},regexp:createRegexpService(),json:createJSONService()});
+binding.attach(await WebAssembly.instantiate(module,binding.imports));
+const output=JSON.parse(new TextDecoder().decode(await binding.callBytes(new Uint8Array())));
+assert.deepEqual(output,{names:['word'],match:'aa',offset:1,test:true});
+console.log(JSON.stringify({passed:true,output}));

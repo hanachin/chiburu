@@ -1,0 +1,10 @@
+package chiburu:application@0.1.0;
+interface application {
+  record field { name: string, value: list<u8> }
+  record request { fields: list<field>, body: list<u8> }
+  record response { status: u32, headers: list<field>, body: list<u8> }
+  handle: func(request: request) -> result<response, string>;
+}
+world rack-application {
+  export application;
+}

@@ -1,0 +1,139 @@
+# frozen_string_literal: true
+
+require 'open3'
+require 'tmpdir'
+require_relative 'rack_release'
+
+namespace :check do
+  desc 'Build and verify the Cloudflare D1 and Access Rack samples'
+  task cloudflare: :compiler do
+    node = ENV.fetch('NODE', 'node')
+
+    Dir.mktmpdir('chiburu-cloudflare-') do |directory|
+      %w[d1 access].each do |service|
+        source = File.join(__dir__, "cloudflare_#{service}_app.rb")
+        release = RackRelease.build(source, File.join(directory, service))
+        sh node, File.join(__dir__, "check_cloudflare_#{service}.mjs"), release
+      end
+    end
+  end
+
+  desc 'Run unmodified Rack query and form parsing on the reference Wasm VM'
+  task :rack_params_vm do
+    root = RackRelease::ROOT
+    build = File.expand_path(File.join(ENV.fetch('BUILD_DIR', 'build'), 'rack-params'), root)
+    entry = File.join(__dir__, 'rack-params/app.rb')
+    gemfile = File.join(root, 'examples/sinatra-blog/Gemfile')
+    capture = {gemfile: gemfile, preload_constants: %w[Rack::Multipart Rack::MediaType]}
+    rake = [RbConfig.ruby, '-rrake', '-e', 'Rake.application.run', '--']
+    prepared = File.join(build, 'prepared.json')
+    sh({'APP' => entry, 'BUILD_DIR' => build, 'PREPARED' => nil,
+        'CHIBURU_BUILD_OPTIONS' => JSON.generate(capture: capture)}, *rake, prepared)
+    sh({'APP' => nil, 'BUILD_DIR' => build, 'PREPARED' => prepared,
+        'CHIBURU_CORE' => File.join(build, 'core.json')}, *rake, 'static:reference')
+    sh ENV.fetch('NODE', 'node'), File.join(__dir__, 'rack-params/check.mjs'), File.join(build, 'static/reference')
+  end
+
+  desc 'Build and verify Rack query and form parsing as static Wasm'
+  task rack_params: :compiler do
+    entry = File.join(__dir__, 'rack-params/static_app.rb')
+    gemfile = File.join(RackRelease::ROOT, 'examples/sinatra-blog/Gemfile')
+    capture = {gemfile: gemfile, preload_constants: %w[Rack::Multipart Rack::MediaType]}
+    fields = JSON.parse(File.read(File.join(File.dirname(gemfile), 'worker-fields.json')))
+    Dir.mktmpdir('chiburu-rack-params-') do |build|
+      release = RackRelease.build(entry, build, environment: {'CHIBURU_BUILD_OPTIONS' => JSON.generate(capture: capture, optional_request_fields: fields)})
+      sh ENV.fetch('NODE', 'node'), File.join(__dir__, 'rack-params/check.mjs'), release, '--errors'
+    end
+  end
+
+  desc 'Exercise the lazy multipart Host operation through Rack::Request'
+  task multipart_host: :compiler do
+    root = RackRelease::ROOT
+    gemfile = File.join(root, 'examples/sinatra-blog/Gemfile')
+    capture = {gemfile: gemfile, preload_constants: %w[Rack::Multipart Rack::Request Rack::MediaType]}
+    fixture = File.join(__dir__, 'multipart-host')
+    Dir.mktmpdir('chiburu-multipart-host-') do |build|
+      release = RackRelease.build(File.join(fixture, 'app.rb'), build, environment: {
+        'CHIBURU_BUILD_OPTIONS' => JSON.generate(capture: capture), 'CHIBURU_URI_HOST' => '1'
+      })
+      sh({'BUNDLE_GEMFILE' => gemfile}, ENV.fetch('NODE', 'node'), File.join(fixture, 'check.mjs'), release)
+      sh ENV.fetch('NODE', 'node'), File.join(fixture, 'worker.mjs')
+    end
+  end
+
+  desc 'Build the Sinatra blog and exercise its Worker, form and D1 routes'
+  task sinatra_blog: :compiler do
+    blog = File.join(RackRelease::ROOT, 'examples', 'sinatra-blog')
+    gemfile = File.join(blog, 'Gemfile')
+    required_fields = %w[REQUEST_METHOD SCRIPT_NAME PATH_INFO QUERY_STRING SERVER_NAME SERVER_PORT HTTP_HOST]
+    options = {capture: {gemfile: gemfile, preload_constants: ['Rack::Multipart'], erb_views: {'app.rb' => 'views'},
+                         environment: {'APP_ENV' => 'production', 'RACK_ENV' => 'production'}},
+               required_request_fields: required_fields,
+               request_field_names: required_fields + %w[CONTENT_TYPE CONTENT_LENGTH CHIBURU_URL_SCHEME],
+               request_fields_utf8: true}
+    sh({'BUNDLE_GEMFILE' => gemfile}, 'bundle', 'exec', RbConfig.ruby,
+       File.join(__dir__, 'check_sinatra_blog_access.rb'))
+    release = RackRelease.build(File.join(blog, 'config.ru'), File.join(blog, 'build'),
+                                environment: {'CHIBURU_BUILD_OPTIONS' => JSON.generate(options), 'CHIBURU_URI_HOST' => '1'})
+    sh ENV.fetch('NODE', 'node'), File.join(__dir__, 'check_sinatra_blog.mjs'), release
+  end
+
+  desc 'Run the built Sinatra Worker and local D1 in workerd'
+  task :sinatra_blog_workerd do
+    blog = File.join(RackRelease::ROOT, 'examples', 'sinatra-blog')
+    Dir.chdir(blog) do
+      sh 'pnpm', 'exec', 'cf', 'build', '--mode', 'local-access'
+      sh ENV.fetch('NODE', 'node'), File.join(__dir__, 'check_sinatra_blog.mjs'),
+         'build/static/release', '--workerd', '.cloudflare/output/v1/workers/default'
+    end
+  end
+
+  desc 'Compare a Sinatra regexp before filter on CRuby and Wasm'
+  task sinatra_regexp_filter: :compiler do
+    fixture = File.join(__dir__, 'sinatra-regexp-filter')
+    gemfile = File.join(RackRelease::ROOT, 'examples/sinatra-blog/Gemfile')
+    required = %w[REQUEST_METHOD SCRIPT_NAME PATH_INFO QUERY_STRING SERVER_NAME SERVER_PORT HTTP_HOST]
+    capture = {gemfile: gemfile, preload_constants: ['Rack::Multipart'],
+               environment: {'APP_ENV' => 'production', 'RACK_ENV' => 'production'}}
+    options = JSON.generate(capture: capture, request_fields_utf8: true,
+                            required_request_fields: required, request_field_names: required + %w[CHIBURU_ACCESS_EMAIL])
+    Dir.mktmpdir('chiburu-sinatra-filter-') do |directory|
+      expected, errors, status = Open3.capture3({'BUNDLE_GEMFILE' => gemfile},
+        'bundle', 'exec', RbConfig.ruby, File.join(fixture, 'expected.rb'))
+      raise "#{expected}#{errors}" unless status.success?
+
+      oracle = File.join(directory, 'expected.json')
+      File.write(oracle, expected)
+      release = RackRelease.build(File.join(fixture, 'config.ru'), File.join(directory, 'build'),
+                                  environment: {'CHIBURU_BUILD_OPTIONS' => options, 'CHIBURU_URI_HOST' => '1'})
+      sh ENV.fetch('NODE', 'node'), File.join(fixture, 'check.mjs'), release, oracle
+    end
+  end
+end
+
+namespace :check do
+  desc 'Exercise Rack request headers and repeated response fields in a static release'
+  task rack_http: :compiler do
+    Dir.mktmpdir('chiburu-rack-http') do |dir|
+      fixture = File.join(__dir__, 'rack-http')
+      names = %w[PATH_INFO REQUEST_METHOD HTTP_IF_NONE_MATCH HTTP_ACCEPT_LANGUAGE HTTP_X_VALUES]
+      release = RackRelease.build(File.join(fixture, 'app.rb'), File.join(dir, 'headers'),
+                                  environment: {'CHIBURU_BUILD_OPTIONS' => JSON.generate(request_field_names: names)})
+      node = ENV.fetch('NODE', 'node')
+      sh node, File.join(fixture, 'check.mjs'), release
+      if ENV['CHIBURU_TEST_WORKERD'] == '1'
+        sh node, File.join(fixture, 'workerd.mjs'), release
+        gemfile = File.join(RackRelease::ROOT, 'examples/sinatra-blog/Gemfile')
+        options = {capture: {gemfile: gemfile}, request_field_names: %w[REQUEST_METHOD HTTP_IF_NONE_MATCH]}
+        conditional = RackRelease.build(File.join(fixture, 'conditional_get.rb'), File.join(dir, 'conditional'),
+                                        environment: {'CHIBURU_BUILD_OPTIONS' => JSON.generate(options)})
+        sh node, File.join(fixture, 'workerd.mjs'), conditional, '--conditional-get'
+      end
+    end
+  end
+
+  desc 'Exercise nested request delegates, environment writes and exception unwinding'
+  task request_delegates: :compiler do
+    sh RbConfig.ruby, File.join(__dir__, 'request-delegates', 'check.rb')
+  end
+end

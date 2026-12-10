@@ -1,0 +1,72 @@
+;; The source proof makes the alternatives within each word set
+;; prefix-free, in the direction this matcher reads them.
+(func $regexp_affix_end (param $data i32)(param $position i32)(param $limit i32)
+ (param $sets i32)(param $reverse i32)(result i32)
+ (local $remaining i32)(local $end i32)(local $alternatives i32)
+ (local $word i32)(local $length i32)(local $start i32)
+ (local.set $remaining (i32.load (local.get $sets)))
+ (local.set $sets (i32.add (local.get $sets)(i32.const 4)))
+ (block $done (loop $set
+  (br_if $done (i32.eqz (local.get $remaining)))
+  (local.set $word (i32.add (local.get $sets)(i32.const 8)))
+  (local.set $end (i32.add (local.get $word)(i32.load (local.get $sets))))
+  (local.set $alternatives (i32.load offset=4 (local.get $sets)))
+  (block $matched (loop $candidate
+   (if (i32.eqz (local.get $alternatives))(then (return (i32.const -1))))
+   (local.set $length (i32.load8_u (local.get $word)))
+   (local.set $word (i32.add (local.get $word)(i32.const 1)))
+   (block $next
+    (if (local.get $reverse)
+     (then
+      (br_if $next (i32.gt_u (local.get $length)(i32.sub (local.get $position)(local.get $limit))))
+      (local.set $start (i32.sub (local.get $position)(local.get $length))))
+     (else
+      (br_if $next (i32.gt_u (local.get $length)(i32.sub (local.get $limit)(local.get $position))))
+      (local.set $start (local.get $position))))
+    (br_if $next (i32.eqz (call $equal_bytes
+     (i32.add (local.get $data)(local.get $start))(local.get $word)(local.get $length))))
+    (local.set $position (select (local.get $start)
+     (i32.add (local.get $start)(local.get $length))(local.get $reverse)))
+    (br $matched))
+   (local.set $word (i32.add (local.get $word)(local.get $length)))
+   (local.set $alternatives (i32.sub (local.get $alternatives)(i32.const 1)))
+   (br $candidate)))
+  (local.set $sets (local.get $end))
+  (local.set $remaining (i32.sub (local.get $remaining)(i32.const 1)))
+  (br $set)))
+ (local.get $position))
+
+;; A nonempty ASCII suffix never ends in LF. With \Z, a trailing LF
+;; therefore leaves exactly one possible whole-match end.
+(func $affix_capture_spans (param $subject i32)(param $table i32)
+ (param $newline i32)(param $empty i32)(result i32)
+ (local $data i32)(local $end i32)(local $from i32)(local $to i32)
+ (local $at i32)(local $byte i32)(local $out i32)
+ (local.set $data (call $string_data (local.get $subject)))
+ (local.set $end (i32.load offset=4 (local.get $subject)))
+ (if (i32.and (local.get $newline)(i32.ne (local.get $end)(i32.const 0)))(then
+  (local.set $at (i32.sub (local.get $end)(i32.const 1)))
+  (if (i32.eq (i32.load8_u (i32.add (local.get $data)(local.get $at)))(i32.const 10))
+   (then (local.set $end (local.get $at))))))
+ (local.set $from (call $regexp_affix_end (local.get $data)(i32.const 0)(local.get $end)
+  (i32.add (local.get $table)(i32.const 36))(i32.const 0)))
+ (if (i32.eq (local.get $from)(i32.const -1))(then (return (i32.const 0))))
+ (local.set $to (call $regexp_affix_end (local.get $data)(local.get $end)(local.get $from)
+  (i32.add (local.get $table)(i32.load offset=32 (local.get $table)))(i32.const 1)))
+ (if (i32.or (i32.eq (local.get $to)(i32.const -1))
+  (i32.and (i32.eqz (local.get $empty))(i32.eq (local.get $from)(local.get $to))))
+  (then (return (i32.const 0))))
+ (local.set $at (local.get $from))
+ (block $scanned (loop $capture
+  (br_if $scanned (i32.eq (local.get $at)(local.get $to)))
+  (local.set $byte (i32.load8_u (i32.add (local.get $data)(local.get $at))))
+  (if (i32.eqz (i32.and (i32.load8_u (i32.add (local.get $table)(i32.shr_u (local.get $byte)(i32.const 3))))
+                       (i32.shl (i32.const 1)(i32.and (local.get $byte)(i32.const 7)))))
+   (then (return (i32.const 0))))
+  (local.set $at (i32.add (local.get $at)(i32.const 1)))
+  (br $capture)))
+ (local.set $out (call $array_new (i32.const 2)))
+ (i32.store offset=4 (local.get $out)(i32.const 2))
+ (call $array_put (local.get $out)(i32.const 0)(call $span_pair (i32.const 0)(local.get $end)))
+ (call $array_put (local.get $out)(i32.const 1)(call $span_pair (local.get $from)(local.get $to)))
+ (local.get $out))

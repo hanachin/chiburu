@@ -1,0 +1,38 @@
+(func $returning_upper (param $v i64) (result i64)
+ (local $p i32) (local $n i32) (local $out i32) (local $i i32) (local $byte i32)
+ (local.set $p (i32.wrap_i64 (local.get $v)))
+ (local.set $out (call $alloc (local.tee $n (call $returning_len (local.get $v)))))
+ (block $done (loop $next
+  (br_if $done (i32.eq (local.get $i) (local.get $n)))
+  (local.set $byte (i32.load8_u (i32.add (local.get $p) (local.get $i))))
+  (if (i32.le_u (i32.sub (local.get $byte) (i32.const 97)) (i32.const 25))
+   (then (local.set $byte (i32.xor (local.get $byte) (i32.const 32)))))
+  (i32.store8 (i32.add (local.get $out) (local.get $i)) (local.get $byte))
+  (local.set $i (i32.add (local.get $i) (i32.const 1)))
+  (br $next)))
+ (call $returning_pack (local.get $out) (local.get $n) @RECEIVER_MODE@))
+;; A failure stops the request. A non-String value remains a marker.
+(func $returning_send (param $site i32) (param $v i64) (param $selector i64) (param $missing_mode i32) (result i64)
+ (local $p i32) (local $n i32) (local $mode i32) (local $status i32)
+ (local $selector_len i32) (local $out i32)
+ (local.set $selector_len (call $returning_len (local.get $selector)))
+ (if (i32.eq (local.get $selector_len) (i32.const 6))
+  (then
+   (if (i32.and (call $equal_bytes (i32.wrap_i64 (local.get $selector)) (i32.const @UPCASE@) (i32.const 6))
+                @FAST_RECEIVER@)
+    (then (return (call $returning_upper (local.get $v)))))))
+ (call $invoke (local.get $site)
+  (i32.wrap_i64 (local.get $v)) (call $returning_len (local.get $v)) @RECEIVER_MODE@
+  (i32.wrap_i64 (local.get $selector)) (local.get $selector_len) @SELECTOR_MODE@)
+ (local.set $mode) (local.set $n) (local.set $p) (local.set $status)
+ (if (i32.eq (local.get $status) (i32.const 2)) (then (return (i64.const 0))))
+ (if (i32.or (local.get $status) (i32.gt_u (local.get $n) (i32.const 1048576))) (then (return (i64.const -1))))
+ (if (i32.or (i32.eqz (call $returning_slice (local.get $p) (local.get $n)))
+             (i32.ne (i32.and (local.get $mode) (i32.const -13)) (i32.const 0)))
+  (then (return (i64.const -1))))
+ (if (i32.eq (local.get $mode) (i32.const 12)) (then (return (i64.const -1))))
+ ;; The import may return a slice of an existing buffer. Own the bytes
+ ;; before executing any following operation.
+ (local.set $out (call $alloc (local.get $n)))
+ (memory.copy (local.get $out) (local.get $p) (local.get $n))
+ (call $returning_pack (local.get $out) (local.get $n) @RESULT_MODE@))

@@ -1,0 +1,446 @@
+{
+  "schema": "chiburu.native-template-ir",
+  "version": 1,
+  "functions": [
+    {
+      "id": "binary_integer_store",
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i64"
+      ],
+      "results": [
+
+      ],
+      "locals": [
+        "i32"
+      ],
+      "param_names": [
+        "p",
+        "n",
+        "big",
+        "bits"
+      ],
+      "local_names": [
+        "i"
+      ],
+      "body": [
+        {
+          "op": "loop",
+          "bodies": [
+            [
+              {
+                "op": "local_get",
+                "arguments": [
+                  0
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  4
+                ]
+              },
+              {
+                "op": "i32_add"
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  3
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  1
+                ]
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  1
+                ]
+              },
+              {
+                "op": "i32_sub"
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  4
+                ]
+              },
+              {
+                "op": "i32_sub"
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  4
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  2
+                ]
+              },
+              {
+                "op": "select"
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  8
+                ]
+              },
+              {
+                "op": "i32_mul"
+              },
+              {
+                "op": "i64_extend_i32_u"
+              },
+              {
+                "op": "i64_shr_u"
+              },
+              {
+                "op": "i32_wrap_i64"
+              },
+              {
+                "op": "i32_store8",
+                "arguments": [
+                  {
+                    "kind": "memory",
+                    "id": "linear_memory"
+                  },
+                  0,
+                  1
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  4
+                ]
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  1
+                ]
+              },
+              {
+                "op": "i32_add"
+              },
+              {
+                "op": "local_set",
+                "arguments": [
+                  4
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  4
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  1
+                ]
+              },
+              {
+                "op": "i32_lt_u"
+              },
+              {
+                "op": "br_if",
+                "arguments": [
+                  0
+                ]
+              }
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "binary_integer_load",
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ],
+      "locals": [
+        "i32",
+        "i64",
+        "i64"
+      ],
+      "param_names": [
+        "p",
+        "n",
+        "big",
+        "signed"
+      ],
+      "local_names": [
+        "i",
+        "bits",
+        "shift"
+      ],
+      "body": [
+        {
+          "op": "loop",
+          "bodies": [
+            [
+              {
+                "op": "local_get",
+                "arguments": [
+                  5
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  0
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  4
+                ]
+              },
+              {
+                "op": "i32_add"
+              },
+              {
+                "op": "i32_load8_u",
+                "arguments": [
+                  {
+                    "kind": "memory",
+                    "id": "linear_memory"
+                  },
+                  0,
+                  1
+                ]
+              },
+              {
+                "op": "i64_extend_i32_u"
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  1
+                ]
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  1
+                ]
+              },
+              {
+                "op": "i32_sub"
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  4
+                ]
+              },
+              {
+                "op": "i32_sub"
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  4
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  2
+                ]
+              },
+              {
+                "op": "select"
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  8
+                ]
+              },
+              {
+                "op": "i32_mul"
+              },
+              {
+                "op": "i64_extend_i32_u"
+              },
+              {
+                "op": "i64_shl"
+              },
+              {
+                "op": "i64_or"
+              },
+              {
+                "op": "local_set",
+                "arguments": [
+                  5
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  4
+                ]
+              },
+              {
+                "op": "i32_const",
+                "arguments": [
+                  1
+                ]
+              },
+              {
+                "op": "i32_add"
+              },
+              {
+                "op": "local_set",
+                "arguments": [
+                  4
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  4
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  1
+                ]
+              },
+              {
+                "op": "i32_lt_u"
+              },
+              {
+                "op": "br_if",
+                "arguments": [
+                  0
+                ]
+              }
+            ]
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            64
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            1
+          ]
+        },
+        {
+          "op": "i32_const",
+          "arguments": [
+            8
+          ]
+        },
+        {
+          "op": "i32_mul"
+        },
+        {
+          "op": "i32_sub"
+        },
+        {
+          "op": "i64_extend_i32_u"
+        },
+        {
+          "op": "local_set",
+          "arguments": [
+            6
+          ]
+        },
+        {
+          "op": "local_get",
+          "arguments": [
+            3
+          ]
+        },
+        {
+          "op": "if",
+          "bodies": [
+            [
+              {
+                "op": "local_get",
+                "arguments": [
+                  5
+                ]
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  6
+                ]
+              },
+              {
+                "op": "i64_shl"
+              },
+              {
+                "op": "local_get",
+                "arguments": [
+                  6
+                ]
+              },
+              {
+                "op": "i64_shr_s"
+              }
+            ],
+            [
+              {
+                "op": "local_get",
+                "arguments": [
+                  5
+                ]
+              }
+            ]
+          ],
+          "results": [
+            "i64"
+          ]
+        }
+      ]
+    }
+  ],
+  "globals": [
+
+  ],
+  "memories": [
+
+  ],
+  "exports": {
+  },
+  "definition_order": [
+    {
+      "kind": "function",
+      "id": "binary_integer_store"
+    },
+    {
+      "kind": "function",
+      "id": "binary_integer_load"
+    }
+  ]
+}

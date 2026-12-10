@@ -1,0 +1,65 @@
+# Type information lives here; transfer identity, escape and effects stay in analysis.
+class Rack::BodyProxy[T]
+  @body: T
+  def initialize: (T body) ?{ () -> void } -> void
+end
+
+# The core Set implementation stores membership in a Hash, including after
+# initialize_copy. This type does not assert purity of key hashing/equality.
+class Set[Elem]
+  @__set_hash: ::Hash[Elem, bool]
+end
+
+class Array[Elem]
+  def size: () -> ::Integer
+  def length: () -> ::Integer
+  def empty?: () -> bool
+  def collect: [U] () { (Elem item) -> U } -> ::Array[U]
+  alias map collect
+end
+
+class Integer
+  def ==: (untyped other) -> bool
+  def <: (untyped other) -> bool
+  def <=: (untyped other) -> bool
+  def >: (untyped other) -> bool
+  def >=: (untyped other) -> bool
+end
+class Proc
+  def !: () -> bool
+end
+class NilClass
+  def !: () -> bool
+end
+
+interface _ToStr
+  def to_str: () -> ::String
+end
+interface _ToInt
+  def to_int: () -> ::Integer
+end
+interface _ToAry[A]
+  def to_ary: () -> ::Array[A]
+end
+interface _ToHash[K, V]
+  def to_hash: () -> ::Hash[K, V]
+end
+
+# Interface members contribute conservative possible-call edges.
+class String
+  def concat: (*(::Integer | ::_ToStr)) -> self
+  def replace: (::_ToStr) -> self
+end
+class Array[Elem]
+  def concat: (*::_ToAry[Elem]) -> self
+  def replace: (::_ToAry[Elem]) -> self
+end
+class Hash[K, V]
+  def replace: (::_ToHash[K, V]) -> self
+end
+# Both zero-argument yield and key-yielding fetch APIs accept this callback.
+# Invocation/escape behavior is checked from implementations, not this type.
+interface _FetchCache[K, V]
+  def fetch: (K key) { (?K key) -> V } -> V
+end
+

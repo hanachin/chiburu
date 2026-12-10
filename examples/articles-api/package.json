@@ -1,0 +1,12 @@
+{
+  "name": "chiburu-articles-api",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node serve.mjs",
+    "test": "node check.mjs"
+  },
+  "dependencies": {
+    "miniflare": "5.20261123.1-beta"
+  }
+}

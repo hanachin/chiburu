@@ -1,0 +1,582 @@
+# frozen_string_literal: true
+
+require_relative 'static_rack_checks'
+
+module StaticCoreChecks
+  def self.run
+    responses = [['', ''], ['x', 'text', nil, 'yes']]
+    StaticRackChecks.compare('core-class-guards-and-arguments', responses, oracle: :cruby, body: <<~'RUBY')
+      class ParentMatcher
+        def self.===(value); value.nil? ? 'missing' : 'present'; end
+      end
+      class ChildMatcher < ParentMatcher; end
+
+      class CustomKind
+        def is_a?(target); target == String ? 'overridden' : false; end
+      end
+
+      def matching_kind(value)
+        value.is_a?(String) ? 'string' : 'other'
+      end
+
+      def describe(value)
+        case value
+        when String then 'text'
+        when Array then 'array'
+        when FalseClass then 'false'
+        when TrueClass then 'true'
+        when NilClass then 'nil'
+        else 'other'
+        end
+      end
+
+      def optional(value = (@default = 'ran'), &callback)
+        block_given? ? callback.call(value) : value
+      end
+
+      def call(env)
+        value = env['HTTP_X_ALT']
+        @default = 'skipped'
+        supplied = optional('given') { |v| v + '!' }
+        after_supplied = @default
+        omitted = optional
+        any = value.nil? ? false : value
+        [200, {}, [describe(value), '/', describe(value.nil?), '/', describe([value]), '/',
+          ChildMatcher.===(value), '/', supplied, '/', after_supplied, '/', omitted, '/', @default,
+          '/', matching_kind(value), '/', matching_kind(value.to_s), '/', CustomKind.new.is_a?(String), '/',
+          any ? 'truthy' : 'falsey']]
+      end
+    RUBY
+
+    StaticRackChecks.compare('core-hash-delegate-table', [['known', ''], ['MiSs', ''], ['mixed', '', nil, 'runtime']], oracle: :cruby, body: <<~'RUBY')
+      class MappedHash < Hash
+        KEYS = {'KNOWN' => 'known', 'known' => 'known'}
+
+        def [](key)
+          super(mapped(key))
+        end
+
+        def []=(key, value)
+          super(KEYS[key] || key.downcase, value)
+        end
+        alias store []=
+
+        private
+
+        def mapped(key)
+          key.is_a?(String) ? KEYS[key] || key.downcase : key
+        end
+      end
+
+      class OtherMapping < MappedHash
+        def mapped(key)
+          key.upcase
+        end
+      end
+
+      def call(env)
+        h = MappedHash.new
+        h.store('KNOWN', 'hit')
+        h['MiSs'] = env['PATH_INFO']
+        h['MIXED'] = env['HTTP_X_ALT']
+        other = OtherMapping.new
+        other.store('KNOWN', 'lowercase only')
+        known = env['PATH_INFO'] == 'known'
+        supplied = !env['HTTP_X_ALT'].nil?
+        [200, {}, [h['KNOWN'], '/', h['known'], '/', h['MISS'].to_s, '/', h['mixed'].to_s,
+          '/', h[42].nil?.to_s, '/', other['known'].nil?.to_s, '/', (known == supplied).to_s,
+          '/', (known == false).to_s, '/', (supplied == nil).to_s]]
+      end
+    RUBY
+
+    StaticRackChecks.compare('scalar-respond-to', responses, oracle: :cruby, body: <<~'RUBY')
+      def call(env)
+        value = env['HTTP_X_ALT']
+        [200, {}, [value.respond_to?(:nil?).to_s, ":", value.respond_to?(:unknown_name).to_s,
+                   ":", value.respond_to?(:bytesize).to_s]]
+      end
+    RUBY
+
+    StaticRackChecks.compare('scalar-respond-hook', responses, oracle: :cruby, body: <<~'RUBY')
+      class ::NilClass
+        def respond_to_missing?(selector, include_private = false)
+          selector == :extra_name && include_private
+        end
+      end
+
+      def call(env)
+        value = env['HTTP_X_ALT']
+        [200, {}, [value.respond_to?(:extra_name).to_s, ":", value.respond_to?(:extra_name, true).to_s]]
+      end
+    RUBY
+
+    StaticRackChecks.compare('literal-protocol-guards', [['/known', ''], ['/missing', '']], oracle: :cruby, body: <<~'APP')
+      class StandardQuery
+        def self.label; 'known'; end
+        def label; 'instance'; end
+      end
+      class HookQuery
+        def self.respond_to_missing?(name, all = false)
+          name == :virtual || all
+        end
+      end
+      class OverrideQuery
+        def self.respond_to?(name)
+          name == :unlisted
+        end
+      end
+      class MaskedQuery < StandardQuery
+        class << self
+          undef_method :label
+        end
+      end
+      def answer(receiver)
+        receiver.respond_to?(:label) ? 'yes' : 'no'
+      end
+      def call(env)
+        name = env['PATH_INFO']
+        @standard, @masked = StandardQuery, MaskedQuery
+        result = if name == '/known'
+          @standard.respond_to?(:label) ? 'yes' : 'no'
+        else
+          @masked.respond_to?(:label) ? 'yes' : 'no'
+        end
+        [200, {}, [result, '/', answer(StandardQuery.new), '/',
+                   HookQuery.respond_to?(:virtual) ? 'hook' : 'wrong', '/',
+                   HookQuery.respond_to?(:label) ? 'wrong' : 'missing', '/',
+                   OverrideQuery.respond_to?(:unlisted) ? 'override' : 'wrong', '/',
+                   answer(OverrideQuery)]]
+      end
+    APP
+
+    StaticRackChecks.compare('class-reader-after-transfer', [['/value', ''], ['/沖縄', '']], oracle: :cruby, body: <<~'APP')
+      class ReaderParent; end
+      class ReaderChild < ReaderParent
+        @label = 'initial'
+        class << self
+          attr_accessor :label
+        end
+      end
+      class ReaderOverride < ReaderParent
+        def self.superclass
+          String
+        end
+      end
+
+      def call(env)
+        @type = ReaderChild
+        @override = ReaderOverride
+        ReaderChild.label = "initial"
+        before = @type.label
+        ReaderChild.label = env['PATH_INFO']
+        after = @type.label
+        same_parent = @type.superclass == ReaderParent
+        overridden = @override.superclass == String
+        [200, {}, [before, '/', after, '/', same_parent.to_s, '/', overridden.to_s]]
+      end
+    APP
+
+    StaticRackChecks.compare('local-collection-reads-and-backedges', [['/array', ''], ['/override', '']], oracle: :cruby, body: <<~'APP')
+      class ReadOverride < Array
+        def length
+          1
+        end
+
+        def [](position)
+          position == 0 ? 'override' : nil
+        end
+      end
+
+      def collect(input)
+        result = []
+        index = 0
+        while index < input.length
+          result << input[index]
+          input << 'added' if index == 0
+          index += 1
+        end
+        result << input[-1]
+        result << input[20].nil?.to_s
+        result.join('/')
+      end
+
+      def call(env)
+        path = env['PATH_INFO']
+        array = path == '/array' ? [path, 'tail'] : ReadOverride[path, 'tail']
+        [200, {}, [collect(array)]]
+      end
+    APP
+
+    StaticRackChecks.compare('small-hash-class-keys', [['/present', ''], ['/missing', '']], oracle: :cruby, body: <<~'APP')
+      class PresentKey; end
+      class MissingKey; end
+      LOOKUP = {PresentKey => 'found'}
+
+      def call(env)
+        @table = LOOKUP
+        key = env['PATH_INFO'] == '/present' ? PresentKey : MissingKey
+        value = @table[key]
+        callback = Hash.new { |_hash, _key| 'callback' }
+        [200, {}, [value || 'missing', '/', callback[key]]]
+      end
+    APP
+
+    batch = ['', 'nonempty', "\x00\xff", '日本語'].map { |text| [text, '', ''] }
+    classes = ['', 'go', '沖縄'].map { |text| [text, '', ''] }
+    ranges = [['', ''], ['', 'aaaaa'], ['aaaa', 'aaa'], ['aaaa', 'aaaa'],
+              ['aaaaa', 'aaa'], ['aaaaa', 'aaaaaaa'], ['海', '山']]
+    hash_rows = ['', 'a=1', 'a', 'z=0&a=1&z=4&b=', '=blank&b=two',
+                 '海=🍎&山=林&海=船', 'x=&y&z=3', "a=\0&x=y", '&a=1']
+    hash_rows << 74.times.map { |index| "k#{index}=v#{index}" }.join('&')
+    comparisons = ['', 'a', 'a=1', 'a=1&b=2', 'b=2&a=1', 'a=1&b', 'a=9&b=2',
+                   'a=2&a=1&b=2', 'b', 'c=0', '&a=1', '海=空&海=林']
+
+    StaticRackChecks.compare('core-methods', [],
+                             refusal: 'existing class method change depends on runtime execution', body: <<~'RUBY')
+
+        LABEL = 'scope'
+        def call(env)
+          text = env['PATH_INFO'].to_s
+          if text.empty?
+            def example(value); yield('empty:' + value + ':' + LABEL); end
+          else
+            def example(value); yield('full:' + value + ':' + LABEL); end
+          end
+          alias original example
+          def example(value); 'replacement:' + value; end
+          first = original(text) { |value| value }
+          current = example(text)
+          undef original
+          begin
+            original('missing')
+          rescue NoMethodError => error
+            removed = error.name.to_s + ':' + error.args.first
+          end
+          [200, {}, [first, ':', current, ':', respond_to?(:original).to_s, ':', removed]]
+        end
+    RUBY
+
+    StaticRackChecks.compare('core-procs', batch, body: <<~'RUBY')
+
+        def forward(&block)
+          begin
+            yield
+          ensure
+            @ensured = 'ensure'
+          end
+        end
+
+        def lexical
+          -> { -> { block_given? }.call }.call
+        end
+
+        def escaped_lexical
+          -> { block_given? }
+        end
+
+        def call(env)
+          text = env['PATH_INFO'].to_s
+          captured = []
+          pr = Proc.new { |first, *middle, tail| captured << first; [tail, middle.size] }
+          value = pr.call([text, 'a', 'b', 'expected'])
+          fixed = ->(first, last='!') { first + last }
+          duplicate = Proc.new(&fixed)
+          begin
+            Proc.new { break 'escaped' }.call
+          rescue LocalJumpError
+            escaped = 'jump error'
+          end
+          stopped = forward { break 'returned' }
+          [200, {}, [captured.first, ':', value[0], ':', value[1].to_s,
+            ':', pr.arity.to_s, ':', fixed.arity.to_s, ':', duplicate.call('x'),
+            ':', duplicate.lambda?.to_s, ':', (duplicate == fixed).to_s, ':',
+            duplicate.equal?(fixed).to_s, ':', escaped, ':', stopped, ':', @ensured,
+            ':', lexical.to_s, ':', lexical {}.to_s, ':', escaped_lexical {}.call.to_s]]
+        end
+    RUBY
+
+    StaticRackChecks.compare('core-booleans', batch, body: <<~'RUBY')
+
+        def call(env)
+          text = env['PATH_INFO'].to_s
+          empty = text.empty?
+          evaluations = 0
+          ignored = false & (evaluations += 1)
+          definite = true | (evaluations += 1)
+          [200, {}, [(nil & text).to_s, ':', (nil | text).to_s, ':',
+            (false ^ text).to_s, ':', (true ^ empty).to_s, ':', (empty & nil).to_s,
+            ':', (empty | false).to_s, ':', (empty ^ true).to_s,
+            ':', ignored.to_s, ':', definite.to_s, ':', evaluations.to_s]]
+        end
+    RUBY
+
+    StaticRackChecks.compare('core-exceptions', batch, body: <<~'RUBY')
+
+        def call(env)
+          text = env['PATH_INFO'].to_s
+          error = Exception.exception
+          alias_ref = error
+          error.__send__(:initialize, text)
+          duplicate = error.exception('copy')
+          named = NameError.new('named', :specific)
+          missing = NoMethodError.new('custom', :method, [1, 2])
+          begin
+            missing_from_fixture(text, 'arg')
+          rescue NoMethodError => caught
+            recovered = caught.name.to_s + ':' + caught.args[1]
+          end
+          begin
+            raise error
+          rescue Exception => raised
+            same_error = raised.equal?(error)
+            raised_text = raised.message
+          end
+          [200, {}, [alias_ref.message, ':', error.inspect, ':', duplicate.to_s,
+            ':', error.exception.equal?(error).to_s, ':', named.message, ':', named.name.to_s,
+            ':', missing.args[1].to_s, ':', recovered, ':', same_error.to_s, ':', raised_text]]
+        end
+    RUBY
+
+    StaticRackChecks.compare('core-super-dispatch', classes, body: <<~'RUBY')
+
+        class Parent
+          def label(head, prefix = 'default', *rest, tail)
+            [head, prefix, *rest, tail].join('/')
+          end
+          def marked(value, mark:)
+            [value, mark, yield(value)].join('/')
+          end
+          def deferred(first, *more)
+            [first, *more].join('/')
+          end
+        end
+        class Child < Parent
+          def label(head, prefix = 'default', *rest, tail)
+            [nil].each { return super }
+          end
+          def marked(value, mark:)
+            super(value, mark: mark) { |text| text }
+          end
+          def deferred(first, *more)
+            proc { super }
+          end
+        end
+        DEFERRED = Child.new.deferred('saved', 'argument')
+        class FallbackParent
+          def method_missing(selector, value, mark:)
+            [selector.to_s, value, mark, yield(value)].join('/')
+          end
+        end
+        class FallbackChild < FallbackParent
+          def unknown(value, mark:)
+            super(value, mark: mark) { |text| text }
+          end
+        end
+        class Missing
+          def unknown(value, mark:)
+            super(value, mark: mark)
+          end
+        end
+
+        def call(env)
+          input = env['PATH_INFO'].to_s
+          child = Child.new
+          begin
+            Missing.new.unknown(input, mark: 'keyword')
+          rescue NoMethodError => error
+            missing = [error.message, error.name.to_s, error.args.join('/')].join('/')
+          end
+          [200, {}, [child.label(input, 'end'), ':', child.label(input, 'pre', 'middle', 'end'), ':',
+            child.marked(input, mark: 'keyword'), ':', DEFERRED.call, ':',
+            FallbackChild.new.unknown(input, mark: 'keyword'), ':', missing]]
+        end
+    RUBY
+
+    StaticRackChecks.compare('core-unwind', classes, body: <<~'RUBY')
+
+        def call(env)
+          input = env['PATH_INFO'].to_s
+          seen = 'before'
+          marker = 'unreached'
+          begin
+            [1].each do
+              [2].each do
+                seen = input
+                raise 'interrupted'
+              end
+            end
+          rescue RuntimeError => error
+            [3].each { marker = error.message }
+          end
+          [200, {}, [seen, ':', marker]]
+        end
+    RUBY
+
+    StaticRackChecks.compare('core-yield-control', [['/normal', ''], ['/next', ''], ['/break', ''], ['/return', '']], oracle: :cruby, body: <<~'RUBY')
+        VALUES = [1, 2, 3].freeze
+
+        def total(path)
+          sum = 0
+          yielded = VALUES.each do |number|
+            next if path == '/next' && number == 2
+            break 7 if path == '/break' && number == 2
+            return 11 if path == '/return' && number == 2
+            sum += number
+          end
+          if yielded == 7
+            sum + 100
+          else
+            sum
+          end
+        end
+
+        def call(env)
+          [200, {}, [total(env['PATH_INFO']).to_s]]
+        end
+    RUBY
+
+    StaticRackChecks.compare('core-block-parameters', classes, body: <<~'RUBY')
+
+        def plain(value, &nil); value; end
+        def keyword(value, flag:, &nil); [value, flag].join('/'); end
+        def call(env)
+          input = env['PATH_INFO'].to_s
+          messages = []
+          begin
+            plain(input) { |value| raise 'unexpected callback' }
+          rescue ArgumentError => error
+            messages << error.message
+          end
+          begin
+            keyword(input, flag: 'flag') { nil }
+          rescue ArgumentError => error
+            messages << error.message
+          end
+          runner = ->(value, &nil) { value }
+          begin
+            runner.call(input) { nil }
+          rescue ArgumentError => error
+            messages << error.message
+          end
+          [200, {}, [plain(input, &nil), ':', keyword(input, flag: 'flag'), ':', runner.call(input), ':',
+            :same.eql?(:same) && !:same.eql?(input) ? '&nil' : 'wrong', ':', messages.join('/')]]
+        end
+    RUBY
+
+    StaticRackChecks.compare('core-range-numeric', ranges, oracle: :cruby, body: <<~'RUBY')
+
+        def call(env)
+          lower = env['PATH_INFO'].to_s.bytesize - 4
+          upper = env['QUERY_STRING'].to_s.bytesize - 3
+          interval = Range.new(lower, upper, true)
+          copy = interval.dup
+          literal = (lower...upper)
+          tail = (lower..)
+          ordered = lower <=> upper
+          included = interval.include?(0)
+          steps = []
+          (1..3).each { |n| steps << n.to_s }
+          [200, {}, [copy.begin.to_s, ':', copy.end.to_s, ':', copy.exclude_end?.to_s,
+            ':', copy.eql?(literal).to_s, ':', ordered.to_s, ':', included.to_s,
+            ':', (tail === 0).to_s, ':', lower.succ.to_s, ':', steps.join(',')]]
+        end
+    RUBY
+
+    StaticRackChecks.compare('core-hash-flatten', hash_rows.product(['', 'x', 'xxx']), oracle: :cruby, includes: %w[hash_pair_array collection_flatten], excludes: %w[hash_compare], body: <<~'RUBY')
+
+        def call(env)
+          source = env['PATH_INFO'].to_s
+          h = {}
+          source.split('&').each do |item|
+            pair = item.split('=', 2)
+            value = pair[1]
+            h[pair[0]] = value.nil? ? nil : value.dup
+          end
+          pair_rows = h.to_a
+          first = pair_rows.first
+          second = pair_rows.last
+          values = h.flatten
+          depth = env['QUERY_STRING'].to_s.bytesize
+          selected = h.flatten(depth)
+          flattened = pair_rows.flatten(2)
+          h.clear
+          [200, {}, [values.length.to_s, ':', values[0].to_s, ':', values[1].to_s, ':', values[-1].to_s,
+            ':', pair_rows.length.to_s, ':', first.nil? ? '-' : first[0].to_s,
+            ':', second.nil? ? '-' : second[1].to_s,
+            ':', selected.length.to_s, ':', flattened.length.to_s, ':', flattened[-2].to_s,
+            ':', first.nil? ? '-' : first[0].frozen?.to_s, ':', h.empty?.to_s]]
+        end
+    RUBY
+
+    StaticRackChecks.compare('core-hash-pairs', [['', ''], ['a::b::a', '']], oracle: :cruby, includes: %w[hash_pair_array], excludes: %w[collection_flatten flatten_walk hash_compare], body: <<~'RUBY')
+
+        def call(env)
+          hash = {}
+          env['PATH_INFO'].to_s.split('::').each { |key| hash[key] = nil }
+          rows = hash.to_a
+          first = rows.first
+          [200, {}, [rows.length.to_s, ':', first.nil? ? '-' : first[0].to_s]]
+        end
+    RUBY
+
+    StaticRackChecks.compare('core-hash-compare', comparisons.product(comparisons), oracle: :cruby, includes: %w[hash_compare], excludes: %w[hash_pair_array collection_flatten], body: <<~'RUBY')
+
+        def call(env)
+          a = {}
+          env['PATH_INFO'].to_s.split('&').each do |item|
+            pair = item.split('=', 2)
+            value = pair[1]
+            a[pair[0]] = value.nil? ? nil : value.dup
+          end
+          b = {}
+          env['QUERY_STRING'].to_s.split('&').each do |item|
+            pair = item.split('=', 2)
+            value = pair[1]
+            b[pair[0]] = value.nil? ? nil : value.dup
+          end
+          known = {'a' => '1'}
+          results = [a == b, a.eql?(b), a != b, a <= b, a < b, a >= b, a > b,
+            a == known, known <= b, known.eql?(a), b > known]
+          a.clear
+          [200, {}, [results[0].to_s, '|', results[1].to_s, '|', results[2].to_s, '|',
+            results[3].to_s, '|', results[4].to_s, '|', results[5].to_s, '|', results[6].to_s,
+            '|', results[7].to_s, '|', results[8].to_s, '|', results[9].to_s, '|', results[10].to_s]]
+        end
+    RUBY
+
+    StaticRackChecks.compare('core-local-flatten', ['', 'x', 'z', '海'].product(['']), oracle: :cruby, body: <<~'RUBY')
+
+        def call(env)
+          text = env['PATH_INFO'].to_s
+          source = [text, ['a', ['b']], []]
+          alias_value = source
+          copy = source.flatten(1)
+          original_length = source.length
+          changed = source.flatten!
+          changed_again = source.flatten!
+          hash = {tag: [text, ['end']], name: 'value'}
+          probe = {'a' => [1, text]} <= {'a' => [1, 'x'], 'b' => 'x'}
+          cycle = []
+          cycle << cycle
+          recursive = begin
+            cycle.flatten
+            false
+          rescue ArgumentError
+            true
+          end
+          frozen = begin
+            [1].freeze.flatten!
+            false
+          rescue FrozenError
+            true
+          end
+          [200, {}, [
+            copy.length.to_s, ':', original_length.to_s, ':', alias_value.join('|'), ':',
+            changed.nil?.to_s, ':', changed_again.nil?.to_s, ':',
+            hash.flatten(2)[4].to_s, ':', hash.flatten(-1)[2], ':', probe.to_s,
+            ':', recursive.to_s, ':', frozen.to_s
+          ]]
+        end
+    RUBY
+  end
+end

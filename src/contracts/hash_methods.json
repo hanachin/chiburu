@@ -1,0 +1,4125 @@
+{
+  "Hash#merge!": [
+    {
+      "id": 0,
+      "nlocals": 7,
+      "nregs": 12,
+      "rlen": 1,
+      "clen": 0,
+      "ilen": 133,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            4097
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "MOVE",
+          "args": [
+            3,
+            2
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "LOADI_0",
+          "args": [
+            7
+          ]
+        },
+        {
+          "pc": 9,
+          "op": "MOVE",
+          "args": [
+            4,
+            7
+          ]
+        },
+        {
+          "pc": 12,
+          "op": "MOVE",
+          "args": [
+            7,
+            1
+          ]
+        },
+        {
+          "pc": 15,
+          "op": "SEND0",
+          "args": [
+            7,
+            0
+          ]
+        },
+        {
+          "pc": 18,
+          "op": "MOVE",
+          "args": [
+            5,
+            7
+          ]
+        },
+        {
+          "pc": 21,
+          "op": "MOVE",
+          "args": [
+            7,
+            3
+          ]
+        },
+        {
+          "pc": 24,
+          "op": "JMPIF",
+          "args": [
+            7,
+            13
+          ]
+        },
+        {
+          "pc": 28,
+          "op": "LOADNIL",
+          "args": [
+            8
+          ]
+        },
+        {
+          "pc": 30,
+          "op": "MOVE",
+          "args": [
+            9,
+            1
+          ]
+        },
+        {
+          "pc": 33,
+          "op": "ARYCAT",
+          "args": [
+            8
+          ]
+        },
+        {
+          "pc": 35,
+          "op": "SSEND",
+          "args": [
+            7,
+            1,
+            15
+          ]
+        },
+        {
+          "pc": 39,
+          "op": "RETURN",
+          "args": [
+            7
+          ]
+        },
+        {
+          "pc": 41,
+          "op": "MOVE",
+          "args": [
+            7,
+            4
+          ]
+        },
+        {
+          "pc": 44,
+          "op": "MOVE",
+          "args": [
+            8,
+            5
+          ]
+        },
+        {
+          "pc": 47,
+          "op": "SEND",
+          "args": [
+            7,
+            2,
+            1
+          ]
+        },
+        {
+          "pc": 51,
+          "op": "JMPNOT",
+          "args": [
+            7,
+            74
+          ]
+        },
+        {
+          "pc": 55,
+          "op": "NOP",
+          "args": []
+        },
+        {
+          "pc": 56,
+          "op": "MOVE",
+          "args": [
+            7,
+            1
+          ]
+        },
+        {
+          "pc": 59,
+          "op": "MOVE",
+          "args": [
+            8,
+            4
+          ]
+        },
+        {
+          "pc": 62,
+          "op": "SEND",
+          "args": [
+            7,
+            3,
+            1
+          ]
+        },
+        {
+          "pc": 66,
+          "op": "MOVE",
+          "args": [
+            6,
+            7
+          ]
+        },
+        {
+          "pc": 69,
+          "op": "MOVE",
+          "args": [
+            7,
+            4
+          ]
+        },
+        {
+          "pc": 72,
+          "op": "LOADI_1",
+          "args": [
+            8
+          ]
+        },
+        {
+          "pc": 74,
+          "op": "ADD",
+          "args": [
+            7
+          ]
+        },
+        {
+          "pc": 76,
+          "op": "MOVE",
+          "args": [
+            4,
+            7
+          ]
+        },
+        {
+          "pc": 79,
+          "op": "GETCONST",
+          "args": [
+            7,
+            4
+          ]
+        },
+        {
+          "pc": 82,
+          "op": "MOVE",
+          "args": [
+            8,
+            6
+          ]
+        },
+        {
+          "pc": 85,
+          "op": "SEND",
+          "args": [
+            7,
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 89,
+          "op": "JMPIF",
+          "args": [
+            7,
+            23
+          ]
+        },
+        {
+          "pc": 93,
+          "op": "GETCONST",
+          "args": [
+            8,
+            6
+          ]
+        },
+        {
+          "pc": 96,
+          "op": "STRING",
+          "args": [
+            9,
+            0
+          ]
+        },
+        {
+          "pc": 99,
+          "op": "MOVE",
+          "args": [
+            10,
+            6
+          ]
+        },
+        {
+          "pc": 102,
+          "op": "SEND0",
+          "args": [
+            10,
+            7
+          ]
+        },
+        {
+          "pc": 105,
+          "op": "STRCAT",
+          "args": [
+            9
+          ]
+        },
+        {
+          "pc": 107,
+          "op": "STRING",
+          "args": [
+            10,
+            1
+          ]
+        },
+        {
+          "pc": 110,
+          "op": "STRCAT",
+          "args": [
+            9
+          ]
+        },
+        {
+          "pc": 112,
+          "op": "SSEND",
+          "args": [
+            7,
+            8,
+            2
+          ]
+        },
+        {
+          "pc": 116,
+          "op": "MOVE",
+          "args": [
+            7,
+            6
+          ]
+        },
+        {
+          "pc": 119,
+          "op": "BLOCK",
+          "args": [
+            8,
+            0
+          ]
+        },
+        {
+          "pc": 122,
+          "op": "SENDB",
+          "args": [
+            7,
+            9,
+            0
+          ]
+        },
+        {
+          "pc": 126,
+          "op": "JMP",
+          "args": [
+            65448
+          ]
+        },
+        {
+          "pc": 129,
+          "op": "LOADSELF",
+          "args": [
+            7
+          ]
+        },
+        {
+          "pc": 131,
+          "op": "RETURN",
+          "args": [
+            7
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [
+        {
+          "type": 0,
+          "bytes": "486173682072657175697265642028"
+        },
+        {
+          "type": 0,
+          "bytes": "20676976656e29"
+        }
+      ],
+      "symbols": [
+        "size",
+        "__merge",
+        "<",
+        "[]",
+        "Hash",
+        "===",
+        "TypeError",
+        "class",
+        "raise",
+        "each_key"
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+          "points": [
+            [
+              0,
+              28
+            ],
+            [
+              7,
+              29
+            ],
+            [
+              21,
+              30
+            ],
+            [
+              41,
+              31
+            ],
+            [
+              53,
+              35
+            ],
+            [
+              55,
+              31
+            ],
+            [
+              56,
+              32
+            ],
+            [
+              69,
+              33
+            ],
+            [
+              79,
+              34
+            ],
+            [
+              116,
+              35
+            ],
+            [
+              129,
+              39
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+        28
+      ],
+      "local_names": [
+        "others",
+        null,
+        "block",
+        "i",
+        "len",
+        "other"
+      ],
+      "children": [
+        1
+      ]
+    },
+    {
+      "id": 1,
+      "nlocals": 3,
+      "nregs": 12,
+      "rlen": 0,
+      "clen": 0,
+      "ilen": 72,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            262144
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "LOADSELF",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 6,
+          "op": "MOVE",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 9,
+          "op": "MOVE",
+          "args": [
+            7,
+            1
+          ]
+        },
+        {
+          "pc": 12,
+          "op": "SSEND",
+          "args": [
+            6,
+            0,
+            1
+          ]
+        },
+        {
+          "pc": 16,
+          "op": "JMPNOT",
+          "args": [
+            6,
+            32
+          ]
+        },
+        {
+          "pc": 20,
+          "op": "GETUPVAR",
+          "args": [
+            6,
+            3,
+            0
+          ]
+        },
+        {
+          "pc": 24,
+          "op": "MOVE",
+          "args": [
+            7,
+            1
+          ]
+        },
+        {
+          "pc": 27,
+          "op": "MOVE",
+          "args": [
+            9,
+            1
+          ]
+        },
+        {
+          "pc": 30,
+          "op": "SSEND",
+          "args": [
+            8,
+            1,
+            1
+          ]
+        },
+        {
+          "pc": 34,
+          "op": "GETUPVAR",
+          "args": [
+            9,
+            6,
+            0
+          ]
+        },
+        {
+          "pc": 38,
+          "op": "MOVE",
+          "args": [
+            10,
+            1
+          ]
+        },
+        {
+          "pc": 41,
+          "op": "SEND",
+          "args": [
+            9,
+            1,
+            1
+          ]
+        },
+        {
+          "pc": 45,
+          "op": "SEND",
+          "args": [
+            6,
+            2,
+            3
+          ]
+        },
+        {
+          "pc": 49,
+          "op": "JMP",
+          "args": [
+            11
+          ]
+        },
+        {
+          "pc": 52,
+          "op": "GETUPVAR",
+          "args": [
+            6,
+            6,
+            0
+          ]
+        },
+        {
+          "pc": 56,
+          "op": "MOVE",
+          "args": [
+            7,
+            1
+          ]
+        },
+        {
+          "pc": 59,
+          "op": "SEND",
+          "args": [
+            6,
+            1,
+            1
+          ]
+        },
+        {
+          "pc": 63,
+          "op": "MOVE",
+          "args": [
+            3,
+            6
+          ]
+        },
+        {
+          "pc": 66,
+          "op": "SEND",
+          "args": [
+            4,
+            3,
+            2
+          ]
+        },
+        {
+          "pc": 70,
+          "op": "RETURN",
+          "args": [
+            3
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "has_key?",
+        "[]",
+        "call",
+        "[]="
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+          "points": [
+            [
+              0,
+              35
+            ],
+            [
+              4,
+              36
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+        35
+      ],
+      "local_names": [
+        "k",
+        null
+      ],
+      "children": []
+    }
+  ],
+  "Hash#delete_if": [
+    {
+      "id": 0,
+      "nlocals": 3,
+      "nregs": 6,
+      "rlen": 1,
+      "clen": 0,
+      "ilen": 34,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            1
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "MOVE",
+          "args": [
+            2,
+            1
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "MOVE",
+          "args": [
+            3,
+            2
+          ]
+        },
+        {
+          "pc": 10,
+          "op": "JMPIF",
+          "args": [
+            3,
+            9
+          ]
+        },
+        {
+          "pc": 14,
+          "op": "LOADSYM",
+          "args": [
+            4,
+            0
+          ]
+        },
+        {
+          "pc": 17,
+          "op": "SSEND",
+          "args": [
+            3,
+            1,
+            1
+          ]
+        },
+        {
+          "pc": 21,
+          "op": "RETURN",
+          "args": [
+            3
+          ]
+        },
+        {
+          "pc": 23,
+          "op": "BLOCK",
+          "args": [
+            4,
+            0
+          ]
+        },
+        {
+          "pc": 26,
+          "op": "SSENDB",
+          "args": [
+            3,
+            2,
+            0
+          ]
+        },
+        {
+          "pc": 30,
+          "op": "LOADSELF",
+          "args": [
+            3
+          ]
+        },
+        {
+          "pc": 32,
+          "op": "RETURN",
+          "args": [
+            3
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "delete_if",
+        "to_enum",
+        "each"
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+          "points": [
+            [
+              0,
+              131
+            ],
+            [
+              7,
+              132
+            ],
+            [
+              23,
+              134
+            ],
+            [
+              30,
+              137
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+        131
+      ],
+      "local_names": [
+        null,
+        "block"
+      ],
+      "children": [
+        1
+      ]
+    },
+    {
+      "id": 1,
+      "nlocals": 4,
+      "nregs": 8,
+      "rlen": 0,
+      "clen": 0,
+      "ilen": 36,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            524288
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "GETUPVAR",
+          "args": [
+            4,
+            2,
+            0
+          ]
+        },
+        {
+          "pc": 8,
+          "op": "MOVE",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 11,
+          "op": "MOVE",
+          "args": [
+            6,
+            2
+          ]
+        },
+        {
+          "pc": 14,
+          "op": "SEND",
+          "args": [
+            4,
+            0,
+            2
+          ]
+        },
+        {
+          "pc": 18,
+          "op": "JMPNOT",
+          "args": [
+            4,
+            10
+          ]
+        },
+        {
+          "pc": 22,
+          "op": "MOVE",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 25,
+          "op": "SSEND",
+          "args": [
+            4,
+            1,
+            1
+          ]
+        },
+        {
+          "pc": 29,
+          "op": "JMP",
+          "args": [
+            2
+          ]
+        },
+        {
+          "pc": 32,
+          "op": "LOADNIL",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 34,
+          "op": "RETURN",
+          "args": [
+            4
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "call",
+        "delete"
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+          "points": [
+            [
+              0,
+              134
+            ],
+            [
+              4,
+              135
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+        134
+      ],
+      "local_names": [
+        "k",
+        "v",
+        null
+      ],
+      "children": []
+    }
+  ],
+  "Hash#keep_if": [
+    {
+      "id": 0,
+      "nlocals": 3,
+      "nregs": 6,
+      "rlen": 1,
+      "clen": 0,
+      "ilen": 34,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            1
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "MOVE",
+          "args": [
+            2,
+            1
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "MOVE",
+          "args": [
+            3,
+            2
+          ]
+        },
+        {
+          "pc": 10,
+          "op": "JMPIF",
+          "args": [
+            3,
+            9
+          ]
+        },
+        {
+          "pc": 14,
+          "op": "LOADSYM",
+          "args": [
+            4,
+            0
+          ]
+        },
+        {
+          "pc": 17,
+          "op": "SSEND",
+          "args": [
+            3,
+            1,
+            1
+          ]
+        },
+        {
+          "pc": 21,
+          "op": "RETURN",
+          "args": [
+            3
+          ]
+        },
+        {
+          "pc": 23,
+          "op": "BLOCK",
+          "args": [
+            4,
+            0
+          ]
+        },
+        {
+          "pc": 26,
+          "op": "SSENDB",
+          "args": [
+            3,
+            2,
+            0
+          ]
+        },
+        {
+          "pc": 30,
+          "op": "LOADSELF",
+          "args": [
+            3
+          ]
+        },
+        {
+          "pc": 32,
+          "op": "RETURN",
+          "args": [
+            3
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "keep_if",
+        "to_enum",
+        "each"
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+          "points": [
+            [
+              0,
+              188
+            ],
+            [
+              7,
+              189
+            ],
+            [
+              23,
+              191
+            ],
+            [
+              30,
+              196
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+        188
+      ],
+      "local_names": [
+        null,
+        "block"
+      ],
+      "children": [
+        1
+      ]
+    },
+    {
+      "id": 1,
+      "nlocals": 4,
+      "nregs": 7,
+      "rlen": 0,
+      "clen": 0,
+      "ilen": 39,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            524288
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "GETUPVAR",
+          "args": [
+            4,
+            2,
+            0
+          ]
+        },
+        {
+          "pc": 8,
+          "op": "MOVE",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 11,
+          "op": "MOVE",
+          "args": [
+            6,
+            2
+          ]
+        },
+        {
+          "pc": 14,
+          "op": "ARRAY",
+          "args": [
+            5,
+            2
+          ]
+        },
+        {
+          "pc": 17,
+          "op": "SEND",
+          "args": [
+            4,
+            0,
+            1
+          ]
+        },
+        {
+          "pc": 21,
+          "op": "JMPNOT",
+          "args": [
+            4,
+            5
+          ]
+        },
+        {
+          "pc": 25,
+          "op": "LOADNIL",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 27,
+          "op": "JMP",
+          "args": [
+            7
+          ]
+        },
+        {
+          "pc": 30,
+          "op": "MOVE",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 33,
+          "op": "SSEND",
+          "args": [
+            4,
+            1,
+            1
+          ]
+        },
+        {
+          "pc": 37,
+          "op": "RETURN",
+          "args": [
+            4
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "call",
+        "delete"
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+          "points": [
+            [
+              0,
+              191
+            ],
+            [
+              4,
+              192
+            ],
+            [
+              28,
+              193
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+        191
+      ],
+      "local_names": [
+        "k",
+        "v",
+        null
+      ],
+      "children": []
+    }
+  ],
+  "Hash#dig": [
+    {
+      "id": 0,
+      "nlocals": 5,
+      "nregs": 8,
+      "rlen": 0,
+      "clen": 0,
+      "ilen": 59,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            266240
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "MOVE",
+          "args": [
+            6,
+            1
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "SSEND",
+          "args": [
+            5,
+            0,
+            1
+          ]
+        },
+        {
+          "pc": 11,
+          "op": "MOVE",
+          "args": [
+            4,
+            5
+          ]
+        },
+        {
+          "pc": 14,
+          "op": "MOVE",
+          "args": [
+            5,
+            2
+          ]
+        },
+        {
+          "pc": 17,
+          "op": "SEND0",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 20,
+          "op": "LOADI_0",
+          "args": [
+            6
+          ]
+        },
+        {
+          "pc": 22,
+          "op": "SEND",
+          "args": [
+            5,
+            2,
+            1
+          ]
+        },
+        {
+          "pc": 26,
+          "op": "JMPNOT",
+          "args": [
+            5,
+            24
+          ]
+        },
+        {
+          "pc": 30,
+          "op": "MOVE",
+          "args": [
+            5,
+            4
+          ]
+        },
+        {
+          "pc": 33,
+          "op": "MOVE",
+          "args": [
+            6,
+            5
+          ]
+        },
+        {
+          "pc": 36,
+          "op": "JMPNIL",
+          "args": [
+            6,
+            11
+          ]
+        },
+        {
+          "pc": 40,
+          "op": "LOADNIL",
+          "args": [
+            6
+          ]
+        },
+        {
+          "pc": 42,
+          "op": "MOVE",
+          "args": [
+            7,
+            2
+          ]
+        },
+        {
+          "pc": 45,
+          "op": "ARYCAT",
+          "args": [
+            6
+          ]
+        },
+        {
+          "pc": 47,
+          "op": "SEND",
+          "args": [
+            5,
+            3,
+            15
+          ]
+        },
+        {
+          "pc": 51,
+          "op": "JMP",
+          "args": [
+            3
+          ]
+        },
+        {
+          "pc": 54,
+          "op": "MOVE",
+          "args": [
+            5,
+            4
+          ]
+        },
+        {
+          "pc": 57,
+          "op": "RETURN",
+          "args": [
+            5
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "[]",
+        "size",
+        ">",
+        "dig"
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+          "points": [
+            [
+              0,
+              299
+            ],
+            [
+              4,
+              300
+            ],
+            [
+              14,
+              301
+            ],
+            [
+              28,
+              302
+            ],
+            [
+              52,
+              304
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+        299
+      ],
+      "local_names": [
+        "idx",
+        "args",
+        null,
+        "n"
+      ],
+      "children": []
+    }
+  ],
+  "Hash#transform_keys": [
+    {
+      "id": 0,
+      "nlocals": 4,
+      "nregs": 7,
+      "rlen": 1,
+      "clen": 0,
+      "ilen": 44,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            1
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "MOVE",
+          "args": [
+            2,
+            1
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "MOVE",
+          "args": [
+            4,
+            2
+          ]
+        },
+        {
+          "pc": 10,
+          "op": "JMPIF",
+          "args": [
+            4,
+            9
+          ]
+        },
+        {
+          "pc": 14,
+          "op": "LOADSYM",
+          "args": [
+            5,
+            0
+          ]
+        },
+        {
+          "pc": 17,
+          "op": "SSEND",
+          "args": [
+            4,
+            1,
+            1
+          ]
+        },
+        {
+          "pc": 21,
+          "op": "RETURN",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 23,
+          "op": "HASH",
+          "args": [
+            4,
+            0
+          ]
+        },
+        {
+          "pc": 26,
+          "op": "MOVE",
+          "args": [
+            3,
+            4
+          ]
+        },
+        {
+          "pc": 29,
+          "op": "SSEND0",
+          "args": [
+            4,
+            2
+          ]
+        },
+        {
+          "pc": 32,
+          "op": "BLOCK",
+          "args": [
+            5,
+            0
+          ]
+        },
+        {
+          "pc": 35,
+          "op": "SENDB",
+          "args": [
+            4,
+            3,
+            0
+          ]
+        },
+        {
+          "pc": 39,
+          "op": "MOVE",
+          "args": [
+            4,
+            3
+          ]
+        },
+        {
+          "pc": 42,
+          "op": "RETURN",
+          "args": [
+            4
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "transform_keys",
+        "to_enum",
+        "keys",
+        "each"
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+          "points": [
+            [
+              0,
+              318
+            ],
+            [
+              7,
+              319
+            ],
+            [
+              23,
+              320
+            ],
+            [
+              29,
+              321
+            ],
+            [
+              39,
+              325
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+        318
+      ],
+      "local_names": [
+        null,
+        "block",
+        "hash"
+      ],
+      "children": [
+        1
+      ]
+    },
+    {
+      "id": 1,
+      "nlocals": 4,
+      "nregs": 10,
+      "rlen": 0,
+      "clen": 0,
+      "ilen": 41,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            262144
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "GETUPVAR",
+          "args": [
+            4,
+            2,
+            0
+          ]
+        },
+        {
+          "pc": 8,
+          "op": "MOVE",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 11,
+          "op": "SEND",
+          "args": [
+            4,
+            0,
+            1
+          ]
+        },
+        {
+          "pc": 15,
+          "op": "MOVE",
+          "args": [
+            3,
+            4
+          ]
+        },
+        {
+          "pc": 18,
+          "op": "GETUPVAR",
+          "args": [
+            5,
+            3,
+            0
+          ]
+        },
+        {
+          "pc": 22,
+          "op": "MOVE",
+          "args": [
+            6,
+            3
+          ]
+        },
+        {
+          "pc": 25,
+          "op": "MOVE",
+          "args": [
+            8,
+            1
+          ]
+        },
+        {
+          "pc": 28,
+          "op": "SSEND",
+          "args": [
+            7,
+            1,
+            1
+          ]
+        },
+        {
+          "pc": 32,
+          "op": "MOVE",
+          "args": [
+            4,
+            7
+          ]
+        },
+        {
+          "pc": 35,
+          "op": "SEND",
+          "args": [
+            5,
+            2,
+            2
+          ]
+        },
+        {
+          "pc": 39,
+          "op": "RETURN",
+          "args": [
+            4
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "call",
+        "[]",
+        "[]="
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+          "points": [
+            [
+              0,
+              321
+            ],
+            [
+              4,
+              322
+            ],
+            [
+              18,
+              323
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+        321
+      ],
+      "local_names": [
+        "k",
+        null,
+        "new_key"
+      ],
+      "children": []
+    }
+  ],
+  "Hash#transform_keys!": [
+    {
+      "id": 0,
+      "nlocals": 4,
+      "nregs": 7,
+      "rlen": 0,
+      "clen": 0,
+      "ilen": 44,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            1
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "MOVE",
+          "args": [
+            2,
+            1
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "MOVE",
+          "args": [
+            4,
+            2
+          ]
+        },
+        {
+          "pc": 10,
+          "op": "JMPIF",
+          "args": [
+            4,
+            9
+          ]
+        },
+        {
+          "pc": 14,
+          "op": "LOADSYM",
+          "args": [
+            5,
+            0
+          ]
+        },
+        {
+          "pc": 17,
+          "op": "SSEND",
+          "args": [
+            4,
+            1,
+            1
+          ]
+        },
+        {
+          "pc": 21,
+          "op": "RETURN",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 23,
+          "op": "MOVE",
+          "args": [
+            5,
+            2
+          ]
+        },
+        {
+          "pc": 26,
+          "op": "SSENDB",
+          "args": [
+            4,
+            2,
+            0
+          ]
+        },
+        {
+          "pc": 30,
+          "op": "MOVE",
+          "args": [
+            3,
+            4
+          ]
+        },
+        {
+          "pc": 33,
+          "op": "MOVE",
+          "args": [
+            5,
+            3
+          ]
+        },
+        {
+          "pc": 36,
+          "op": "SSEND",
+          "args": [
+            4,
+            3,
+            1
+          ]
+        },
+        {
+          "pc": 40,
+          "op": "LOADSELF",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 42,
+          "op": "RETURN",
+          "args": [
+            4
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "transform_keys!",
+        "to_enum",
+        "transform_keys",
+        "replace"
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+          "points": [
+            [
+              0,
+              337
+            ],
+            [
+              7,
+              338
+            ],
+            [
+              23,
+              339
+            ],
+            [
+              33,
+              340
+            ],
+            [
+              40,
+              341
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+        337
+      ],
+      "local_names": [
+        null,
+        "block",
+        "hash"
+      ],
+      "children": []
+    }
+  ],
+  "Hash#transform_values": [
+    {
+      "id": 0,
+      "nlocals": 4,
+      "nregs": 7,
+      "rlen": 1,
+      "clen": 0,
+      "ilen": 44,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            1
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "MOVE",
+          "args": [
+            2,
+            1
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "SSEND0",
+          "args": [
+            4,
+            0
+          ]
+        },
+        {
+          "pc": 10,
+          "op": "JMPIF",
+          "args": [
+            4,
+            9
+          ]
+        },
+        {
+          "pc": 14,
+          "op": "LOADSYM",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 17,
+          "op": "SSEND",
+          "args": [
+            4,
+            2,
+            1
+          ]
+        },
+        {
+          "pc": 21,
+          "op": "RETURN",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 23,
+          "op": "HASH",
+          "args": [
+            4,
+            0
+          ]
+        },
+        {
+          "pc": 26,
+          "op": "MOVE",
+          "args": [
+            3,
+            4
+          ]
+        },
+        {
+          "pc": 29,
+          "op": "SSEND0",
+          "args": [
+            4,
+            3
+          ]
+        },
+        {
+          "pc": 32,
+          "op": "BLOCK",
+          "args": [
+            5,
+            0
+          ]
+        },
+        {
+          "pc": 35,
+          "op": "SENDB",
+          "args": [
+            4,
+            4,
+            0
+          ]
+        },
+        {
+          "pc": 39,
+          "op": "MOVE",
+          "args": [
+            4,
+            3
+          ]
+        },
+        {
+          "pc": 42,
+          "op": "RETURN",
+          "args": [
+            4
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "block_given?",
+        "transform_values",
+        "to_enum",
+        "keys",
+        "each"
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+          "points": [
+            [
+              0,
+              354
+            ],
+            [
+              7,
+              355
+            ],
+            [
+              23,
+              356
+            ],
+            [
+              29,
+              357
+            ],
+            [
+              39,
+              360
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+        354
+      ],
+      "local_names": [
+        null,
+        "b",
+        "hash"
+      ],
+      "children": [
+        1
+      ]
+    },
+    {
+      "id": 1,
+      "nlocals": 3,
+      "nregs": 10,
+      "rlen": 0,
+      "clen": 0,
+      "ilen": 34,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            262144
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "GETUPVAR",
+          "args": [
+            4,
+            3,
+            0
+          ]
+        },
+        {
+          "pc": 8,
+          "op": "MOVE",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 11,
+          "op": "MOVE",
+          "args": [
+            8,
+            1
+          ]
+        },
+        {
+          "pc": 14,
+          "op": "SSEND",
+          "args": [
+            7,
+            0,
+            1
+          ]
+        },
+        {
+          "pc": 18,
+          "op": "BLKPUSH",
+          "args": [
+            6,
+            1
+          ]
+        },
+        {
+          "pc": 22,
+          "op": "BLKCALL",
+          "args": [
+            6,
+            1
+          ]
+        },
+        {
+          "pc": 25,
+          "op": "MOVE",
+          "args": [
+            3,
+            6
+          ]
+        },
+        {
+          "pc": 28,
+          "op": "SEND",
+          "args": [
+            4,
+            1,
+            2
+          ]
+        },
+        {
+          "pc": 32,
+          "op": "RETURN",
+          "args": [
+            3
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "[]",
+        "[]="
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+          "points": [
+            [
+              0,
+              357
+            ],
+            [
+              4,
+              358
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+        357
+      ],
+      "local_names": [
+        "k",
+        null
+      ],
+      "children": []
+    }
+  ],
+  "Hash#transform_values!": [
+    {
+      "id": 0,
+      "nlocals": 3,
+      "nregs": 6,
+      "rlen": 1,
+      "clen": 0,
+      "ilen": 37,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            1
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "MOVE",
+          "args": [
+            2,
+            1
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "SSEND0",
+          "args": [
+            3,
+            0
+          ]
+        },
+        {
+          "pc": 10,
+          "op": "JMPIF",
+          "args": [
+            3,
+            9
+          ]
+        },
+        {
+          "pc": 14,
+          "op": "LOADSYM",
+          "args": [
+            4,
+            1
+          ]
+        },
+        {
+          "pc": 17,
+          "op": "SSEND",
+          "args": [
+            3,
+            2,
+            1
+          ]
+        },
+        {
+          "pc": 21,
+          "op": "RETURN",
+          "args": [
+            3
+          ]
+        },
+        {
+          "pc": 23,
+          "op": "SSEND0",
+          "args": [
+            3,
+            3
+          ]
+        },
+        {
+          "pc": 26,
+          "op": "BLOCK",
+          "args": [
+            4,
+            0
+          ]
+        },
+        {
+          "pc": 29,
+          "op": "SENDB",
+          "args": [
+            3,
+            4,
+            0
+          ]
+        },
+        {
+          "pc": 33,
+          "op": "LOADSELF",
+          "args": [
+            3
+          ]
+        },
+        {
+          "pc": 35,
+          "op": "RETURN",
+          "args": [
+            3
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "block_given?",
+        "transform_values!",
+        "to_enum",
+        "keys",
+        "each"
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+          "points": [
+            [
+              0,
+              373
+            ],
+            [
+              7,
+              374
+            ],
+            [
+              23,
+              375
+            ],
+            [
+              33,
+              378
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+        373
+      ],
+      "local_names": [
+        null,
+        "b"
+      ],
+      "children": [
+        1
+      ]
+    },
+    {
+      "id": 1,
+      "nlocals": 3,
+      "nregs": 10,
+      "rlen": 0,
+      "clen": 0,
+      "ilen": 32,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            262144
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "LOADSELF",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 6,
+          "op": "MOVE",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 9,
+          "op": "MOVE",
+          "args": [
+            8,
+            1
+          ]
+        },
+        {
+          "pc": 12,
+          "op": "SSEND",
+          "args": [
+            7,
+            0,
+            1
+          ]
+        },
+        {
+          "pc": 16,
+          "op": "BLKPUSH",
+          "args": [
+            6,
+            1
+          ]
+        },
+        {
+          "pc": 20,
+          "op": "BLKCALL",
+          "args": [
+            6,
+            1
+          ]
+        },
+        {
+          "pc": 23,
+          "op": "MOVE",
+          "args": [
+            3,
+            6
+          ]
+        },
+        {
+          "pc": 26,
+          "op": "SEND",
+          "args": [
+            4,
+            1,
+            2
+          ]
+        },
+        {
+          "pc": 30,
+          "op": "RETURN",
+          "args": [
+            3
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "[]",
+        "[]="
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+          "points": [
+            [
+              0,
+              375
+            ],
+            [
+              4,
+              376
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-hash-ext/mrblib/hash.rb",
+        375
+      ],
+      "local_names": [
+        "k",
+        null
+      ],
+      "children": []
+    }
+  ],
+  "Hash#select!": [
+    {
+      "id": 0,
+      "nlocals": 4,
+      "nregs": 7,
+      "rlen": 2,
+      "clen": 0,
+      "ilen": 70,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            1
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "MOVE",
+          "args": [
+            2,
+            1
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "MOVE",
+          "args": [
+            4,
+            2
+          ]
+        },
+        {
+          "pc": 10,
+          "op": "JMPIF",
+          "args": [
+            4,
+            9
+          ]
+        },
+        {
+          "pc": 14,
+          "op": "LOADSYM",
+          "args": [
+            5,
+            0
+          ]
+        },
+        {
+          "pc": 17,
+          "op": "SSEND",
+          "args": [
+            4,
+            1,
+            1
+          ]
+        },
+        {
+          "pc": 21,
+          "op": "RETURN",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 23,
+          "op": "ARRAY",
+          "args": [
+            4,
+            0
+          ]
+        },
+        {
+          "pc": 26,
+          "op": "MOVE",
+          "args": [
+            3,
+            4
+          ]
+        },
+        {
+          "pc": 29,
+          "op": "BLOCK",
+          "args": [
+            5,
+            0
+          ]
+        },
+        {
+          "pc": 32,
+          "op": "SSENDB",
+          "args": [
+            4,
+            2,
+            0
+          ]
+        },
+        {
+          "pc": 36,
+          "op": "MOVE",
+          "args": [
+            4,
+            3
+          ]
+        },
+        {
+          "pc": 39,
+          "op": "SEND0",
+          "args": [
+            4,
+            3
+          ]
+        },
+        {
+          "pc": 42,
+          "op": "LOADI_0",
+          "args": [
+            5
+          ]
+        },
+        {
+          "pc": 44,
+          "op": "SEND",
+          "args": [
+            4,
+            4,
+            1
+          ]
+        },
+        {
+          "pc": 48,
+          "op": "JMPNOT",
+          "args": [
+            4,
+            4
+          ]
+        },
+        {
+          "pc": 52,
+          "op": "LOADNIL",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 54,
+          "op": "RETURN",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 56,
+          "op": "MOVE",
+          "args": [
+            4,
+            3
+          ]
+        },
+        {
+          "pc": 59,
+          "op": "BLOCK",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 62,
+          "op": "SENDB",
+          "args": [
+            4,
+            2,
+            0
+          ]
+        },
+        {
+          "pc": 66,
+          "op": "LOADSELF",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 68,
+          "op": "RETURN",
+          "args": [
+            4
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "select!",
+        "to_enum",
+        "each",
+        "size",
+        "=="
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrblib/hash.rb",
+          "points": [
+            [
+              0,
+              220
+            ],
+            [
+              7,
+              221
+            ],
+            [
+              23,
+              223
+            ],
+            [
+              29,
+              224
+            ],
+            [
+              36,
+              229
+            ],
+            [
+              56,
+              230
+            ],
+            [
+              66,
+              233
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrblib/hash.rb",
+        220
+      ],
+      "local_names": [
+        null,
+        "block",
+        "keys"
+      ],
+      "children": [
+        1,
+        2
+      ]
+    },
+    {
+      "id": 1,
+      "nlocals": 4,
+      "nregs": 7,
+      "rlen": 0,
+      "clen": 0,
+      "ilen": 43,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            524288
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "GETUPVAR",
+          "args": [
+            4,
+            2,
+            0
+          ]
+        },
+        {
+          "pc": 8,
+          "op": "MOVE",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 11,
+          "op": "MOVE",
+          "args": [
+            6,
+            2
+          ]
+        },
+        {
+          "pc": 14,
+          "op": "ARRAY",
+          "args": [
+            5,
+            2
+          ]
+        },
+        {
+          "pc": 17,
+          "op": "SEND",
+          "args": [
+            4,
+            0,
+            1
+          ]
+        },
+        {
+          "pc": 21,
+          "op": "JMPNOT",
+          "args": [
+            4,
+            5
+          ]
+        },
+        {
+          "pc": 25,
+          "op": "LOADNIL",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 27,
+          "op": "JMP",
+          "args": [
+            11
+          ]
+        },
+        {
+          "pc": 30,
+          "op": "GETUPVAR",
+          "args": [
+            4,
+            3,
+            0
+          ]
+        },
+        {
+          "pc": 34,
+          "op": "MOVE",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 37,
+          "op": "SEND",
+          "args": [
+            4,
+            1,
+            1
+          ]
+        },
+        {
+          "pc": 41,
+          "op": "RETURN",
+          "args": [
+            4
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "call",
+        "push"
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrblib/hash.rb",
+          "points": [
+            [
+              0,
+              224
+            ],
+            [
+              4,
+              225
+            ],
+            [
+              28,
+              226
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrblib/hash.rb",
+        224
+      ],
+      "local_names": [
+        "k",
+        "v",
+        null
+      ],
+      "children": []
+    },
+    {
+      "id": 2,
+      "nlocals": 3,
+      "nregs": 6,
+      "rlen": 0,
+      "clen": 0,
+      "ilen": 13,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            262144
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "MOVE",
+          "args": [
+            4,
+            1
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "SSEND",
+          "args": [
+            3,
+            0,
+            1
+          ]
+        },
+        {
+          "pc": 11,
+          "op": "RETURN",
+          "args": [
+            3
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "delete"
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrblib/hash.rb",
+          "points": [
+            [
+              0,
+              230
+            ],
+            [
+              4,
+              231
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrblib/hash.rb",
+        230
+      ],
+      "local_names": [
+        "k",
+        null
+      ],
+      "children": []
+    }
+  ],
+  "Hash#reject!": [
+    {
+      "id": 0,
+      "nlocals": 4,
+      "nregs": 7,
+      "rlen": 2,
+      "clen": 0,
+      "ilen": 70,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            1
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "MOVE",
+          "args": [
+            2,
+            1
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "MOVE",
+          "args": [
+            4,
+            2
+          ]
+        },
+        {
+          "pc": 10,
+          "op": "JMPIF",
+          "args": [
+            4,
+            9
+          ]
+        },
+        {
+          "pc": 14,
+          "op": "LOADSYM",
+          "args": [
+            5,
+            0
+          ]
+        },
+        {
+          "pc": 17,
+          "op": "SSEND",
+          "args": [
+            4,
+            1,
+            1
+          ]
+        },
+        {
+          "pc": 21,
+          "op": "RETURN",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 23,
+          "op": "ARRAY",
+          "args": [
+            4,
+            0
+          ]
+        },
+        {
+          "pc": 26,
+          "op": "MOVE",
+          "args": [
+            3,
+            4
+          ]
+        },
+        {
+          "pc": 29,
+          "op": "BLOCK",
+          "args": [
+            5,
+            0
+          ]
+        },
+        {
+          "pc": 32,
+          "op": "SSENDB",
+          "args": [
+            4,
+            2,
+            0
+          ]
+        },
+        {
+          "pc": 36,
+          "op": "MOVE",
+          "args": [
+            4,
+            3
+          ]
+        },
+        {
+          "pc": 39,
+          "op": "SEND0",
+          "args": [
+            4,
+            3
+          ]
+        },
+        {
+          "pc": 42,
+          "op": "LOADI_0",
+          "args": [
+            5
+          ]
+        },
+        {
+          "pc": 44,
+          "op": "SEND",
+          "args": [
+            4,
+            4,
+            1
+          ]
+        },
+        {
+          "pc": 48,
+          "op": "JMPNOT",
+          "args": [
+            4,
+            4
+          ]
+        },
+        {
+          "pc": 52,
+          "op": "LOADNIL",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 54,
+          "op": "RETURN",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 56,
+          "op": "MOVE",
+          "args": [
+            4,
+            3
+          ]
+        },
+        {
+          "pc": 59,
+          "op": "BLOCK",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 62,
+          "op": "SENDB",
+          "args": [
+            4,
+            2,
+            0
+          ]
+        },
+        {
+          "pc": 66,
+          "op": "LOADSELF",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 68,
+          "op": "RETURN",
+          "args": [
+            4
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "reject!",
+        "to_enum",
+        "each",
+        "size",
+        "=="
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrblib/hash.rb",
+          "points": [
+            [
+              0,
+              167
+            ],
+            [
+              7,
+              168
+            ],
+            [
+              23,
+              170
+            ],
+            [
+              29,
+              171
+            ],
+            [
+              36,
+              176
+            ],
+            [
+              56,
+              177
+            ],
+            [
+              66,
+              180
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrblib/hash.rb",
+        167
+      ],
+      "local_names": [
+        null,
+        "block",
+        "keys"
+      ],
+      "children": [
+        1,
+        2
+      ]
+    },
+    {
+      "id": 1,
+      "nlocals": 4,
+      "nregs": 7,
+      "rlen": 0,
+      "clen": 0,
+      "ilen": 43,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            524288
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "GETUPVAR",
+          "args": [
+            4,
+            2,
+            0
+          ]
+        },
+        {
+          "pc": 8,
+          "op": "MOVE",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 11,
+          "op": "MOVE",
+          "args": [
+            6,
+            2
+          ]
+        },
+        {
+          "pc": 14,
+          "op": "ARRAY",
+          "args": [
+            5,
+            2
+          ]
+        },
+        {
+          "pc": 17,
+          "op": "SEND",
+          "args": [
+            4,
+            0,
+            1
+          ]
+        },
+        {
+          "pc": 21,
+          "op": "JMPNOT",
+          "args": [
+            4,
+            14
+          ]
+        },
+        {
+          "pc": 25,
+          "op": "GETUPVAR",
+          "args": [
+            4,
+            3,
+            0
+          ]
+        },
+        {
+          "pc": 29,
+          "op": "MOVE",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 32,
+          "op": "SEND",
+          "args": [
+            4,
+            1,
+            1
+          ]
+        },
+        {
+          "pc": 36,
+          "op": "JMP",
+          "args": [
+            2
+          ]
+        },
+        {
+          "pc": 39,
+          "op": "LOADNIL",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 41,
+          "op": "RETURN",
+          "args": [
+            4
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "call",
+        "push"
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrblib/hash.rb",
+          "points": [
+            [
+              0,
+              171
+            ],
+            [
+              4,
+              172
+            ],
+            [
+              23,
+              173
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrblib/hash.rb",
+        171
+      ],
+      "local_names": [
+        "k",
+        "v",
+        null
+      ],
+      "children": []
+    },
+    {
+      "id": 2,
+      "nlocals": 3,
+      "nregs": 6,
+      "rlen": 0,
+      "clen": 0,
+      "ilen": 13,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            262144
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "MOVE",
+          "args": [
+            4,
+            1
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "SSEND",
+          "args": [
+            3,
+            0,
+            1
+          ]
+        },
+        {
+          "pc": 11,
+          "op": "RETURN",
+          "args": [
+            3
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "delete"
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrblib/hash.rb",
+          "points": [
+            [
+              0,
+              177
+            ],
+            [
+              4,
+              178
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrblib/hash.rb",
+        177
+      ],
+      "local_names": [
+        "k",
+        null
+      ],
+      "children": []
+    }
+  ],
+  "Hash#merge": [
+    {
+      "id": 0,
+      "nlocals": 8,
+      "nregs": 13,
+      "rlen": 1,
+      "clen": 0,
+      "ilen": 143,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            4097
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "MOVE",
+          "args": [
+            3,
+            2
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "SSEND0",
+          "args": [
+            8,
+            0
+          ]
+        },
+        {
+          "pc": 10,
+          "op": "MOVE",
+          "args": [
+            4,
+            8
+          ]
+        },
+        {
+          "pc": 13,
+          "op": "MOVE",
+          "args": [
+            8,
+            3
+          ]
+        },
+        {
+          "pc": 16,
+          "op": "JMPIF",
+          "args": [
+            8,
+            16
+          ]
+        },
+        {
+          "pc": 20,
+          "op": "MOVE",
+          "args": [
+            8,
+            4
+          ]
+        },
+        {
+          "pc": 23,
+          "op": "LOADNIL",
+          "args": [
+            9
+          ]
+        },
+        {
+          "pc": 25,
+          "op": "MOVE",
+          "args": [
+            10,
+            1
+          ]
+        },
+        {
+          "pc": 28,
+          "op": "ARYCAT",
+          "args": [
+            9
+          ]
+        },
+        {
+          "pc": 30,
+          "op": "SEND",
+          "args": [
+            8,
+            1,
+            15
+          ]
+        },
+        {
+          "pc": 34,
+          "op": "RETURN",
+          "args": [
+            8
+          ]
+        },
+        {
+          "pc": 36,
+          "op": "LOADI_0",
+          "args": [
+            8
+          ]
+        },
+        {
+          "pc": 38,
+          "op": "MOVE",
+          "args": [
+            5,
+            8
+          ]
+        },
+        {
+          "pc": 41,
+          "op": "MOVE",
+          "args": [
+            8,
+            1
+          ]
+        },
+        {
+          "pc": 44,
+          "op": "SEND0",
+          "args": [
+            8,
+            2
+          ]
+        },
+        {
+          "pc": 47,
+          "op": "MOVE",
+          "args": [
+            6,
+            8
+          ]
+        },
+        {
+          "pc": 50,
+          "op": "MOVE",
+          "args": [
+            8,
+            5
+          ]
+        },
+        {
+          "pc": 53,
+          "op": "MOVE",
+          "args": [
+            9,
+            6
+          ]
+        },
+        {
+          "pc": 56,
+          "op": "SEND",
+          "args": [
+            8,
+            3,
+            1
+          ]
+        },
+        {
+          "pc": 60,
+          "op": "JMPNOT",
+          "args": [
+            8,
+            74
+          ]
+        },
+        {
+          "pc": 64,
+          "op": "NOP",
+          "args": []
+        },
+        {
+          "pc": 65,
+          "op": "MOVE",
+          "args": [
+            8,
+            1
+          ]
+        },
+        {
+          "pc": 68,
+          "op": "MOVE",
+          "args": [
+            9,
+            5
+          ]
+        },
+        {
+          "pc": 71,
+          "op": "SEND",
+          "args": [
+            8,
+            4,
+            1
+          ]
+        },
+        {
+          "pc": 75,
+          "op": "MOVE",
+          "args": [
+            7,
+            8
+          ]
+        },
+        {
+          "pc": 78,
+          "op": "MOVE",
+          "args": [
+            8,
+            5
+          ]
+        },
+        {
+          "pc": 81,
+          "op": "LOADI_1",
+          "args": [
+            9
+          ]
+        },
+        {
+          "pc": 83,
+          "op": "ADD",
+          "args": [
+            8
+          ]
+        },
+        {
+          "pc": 85,
+          "op": "MOVE",
+          "args": [
+            5,
+            8
+          ]
+        },
+        {
+          "pc": 88,
+          "op": "GETCONST",
+          "args": [
+            8,
+            5
+          ]
+        },
+        {
+          "pc": 91,
+          "op": "MOVE",
+          "args": [
+            9,
+            7
+          ]
+        },
+        {
+          "pc": 94,
+          "op": "SEND",
+          "args": [
+            8,
+            6,
+            1
+          ]
+        },
+        {
+          "pc": 98,
+          "op": "JMPIF",
+          "args": [
+            8,
+            23
+          ]
+        },
+        {
+          "pc": 102,
+          "op": "GETCONST",
+          "args": [
+            9,
+            7
+          ]
+        },
+        {
+          "pc": 105,
+          "op": "STRING",
+          "args": [
+            10,
+            0
+          ]
+        },
+        {
+          "pc": 108,
+          "op": "MOVE",
+          "args": [
+            11,
+            7
+          ]
+        },
+        {
+          "pc": 111,
+          "op": "SEND0",
+          "args": [
+            11,
+            8
+          ]
+        },
+        {
+          "pc": 114,
+          "op": "STRCAT",
+          "args": [
+            10
+          ]
+        },
+        {
+          "pc": 116,
+          "op": "STRING",
+          "args": [
+            11,
+            1
+          ]
+        },
+        {
+          "pc": 119,
+          "op": "STRCAT",
+          "args": [
+            10
+          ]
+        },
+        {
+          "pc": 121,
+          "op": "SSEND",
+          "args": [
+            8,
+            9,
+            2
+          ]
+        },
+        {
+          "pc": 125,
+          "op": "MOVE",
+          "args": [
+            8,
+            7
+          ]
+        },
+        {
+          "pc": 128,
+          "op": "BLOCK",
+          "args": [
+            9,
+            0
+          ]
+        },
+        {
+          "pc": 131,
+          "op": "SENDB",
+          "args": [
+            8,
+            10,
+            0
+          ]
+        },
+        {
+          "pc": 135,
+          "op": "JMP",
+          "args": [
+            65448
+          ]
+        },
+        {
+          "pc": 138,
+          "op": "MOVE",
+          "args": [
+            8,
+            4
+          ]
+        },
+        {
+          "pc": 141,
+          "op": "RETURN",
+          "args": [
+            8
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [
+        {
+          "type": 0,
+          "bytes": "486173682072657175697265642028"
+        },
+        {
+          "type": 0,
+          "bytes": "20676976656e29"
+        }
+      ],
+      "symbols": [
+        "dup",
+        "__merge",
+        "size",
+        "<",
+        "[]",
+        "Hash",
+        "===",
+        "TypeError",
+        "class",
+        "raise",
+        "each_key"
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrblib/hash.rb",
+          "points": [
+            [
+              0,
+              142
+            ],
+            [
+              7,
+              143
+            ],
+            [
+              13,
+              144
+            ],
+            [
+              36,
+              145
+            ],
+            [
+              50,
+              146
+            ],
+            [
+              62,
+              150
+            ],
+            [
+              64,
+              146
+            ],
+            [
+              65,
+              147
+            ],
+            [
+              78,
+              148
+            ],
+            [
+              88,
+              149
+            ],
+            [
+              125,
+              150
+            ],
+            [
+              138,
+              154
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrblib/hash.rb",
+        142
+      ],
+      "local_names": [
+        "others",
+        null,
+        "block",
+        "h",
+        "i",
+        "len",
+        "other"
+      ],
+      "children": [
+        1
+      ]
+    },
+    {
+      "id": 1,
+      "nlocals": 3,
+      "nregs": 12,
+      "rlen": 0,
+      "clen": 0,
+      "ilen": 74,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            262144
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "GETUPVAR",
+          "args": [
+            4,
+            4,
+            0
+          ]
+        },
+        {
+          "pc": 8,
+          "op": "MOVE",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 11,
+          "op": "MOVE",
+          "args": [
+            7,
+            1
+          ]
+        },
+        {
+          "pc": 14,
+          "op": "SSEND",
+          "args": [
+            6,
+            0,
+            1
+          ]
+        },
+        {
+          "pc": 18,
+          "op": "JMPNOT",
+          "args": [
+            6,
+            32
+          ]
+        },
+        {
+          "pc": 22,
+          "op": "GETUPVAR",
+          "args": [
+            6,
+            3,
+            0
+          ]
+        },
+        {
+          "pc": 26,
+          "op": "MOVE",
+          "args": [
+            7,
+            1
+          ]
+        },
+        {
+          "pc": 29,
+          "op": "MOVE",
+          "args": [
+            9,
+            1
+          ]
+        },
+        {
+          "pc": 32,
+          "op": "SSEND",
+          "args": [
+            8,
+            1,
+            1
+          ]
+        },
+        {
+          "pc": 36,
+          "op": "GETUPVAR",
+          "args": [
+            9,
+            7,
+            0
+          ]
+        },
+        {
+          "pc": 40,
+          "op": "MOVE",
+          "args": [
+            10,
+            1
+          ]
+        },
+        {
+          "pc": 43,
+          "op": "SEND",
+          "args": [
+            9,
+            1,
+            1
+          ]
+        },
+        {
+          "pc": 47,
+          "op": "SEND",
+          "args": [
+            6,
+            2,
+            3
+          ]
+        },
+        {
+          "pc": 51,
+          "op": "JMP",
+          "args": [
+            11
+          ]
+        },
+        {
+          "pc": 54,
+          "op": "GETUPVAR",
+          "args": [
+            6,
+            7,
+            0
+          ]
+        },
+        {
+          "pc": 58,
+          "op": "MOVE",
+          "args": [
+            7,
+            1
+          ]
+        },
+        {
+          "pc": 61,
+          "op": "SEND",
+          "args": [
+            6,
+            1,
+            1
+          ]
+        },
+        {
+          "pc": 65,
+          "op": "MOVE",
+          "args": [
+            3,
+            6
+          ]
+        },
+        {
+          "pc": 68,
+          "op": "SEND",
+          "args": [
+            4,
+            3,
+            2
+          ]
+        },
+        {
+          "pc": 72,
+          "op": "RETURN",
+          "args": [
+            3
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "has_key?",
+        "[]",
+        "call",
+        "[]="
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrblib/hash.rb",
+          "points": [
+            [
+              0,
+              150
+            ],
+            [
+              4,
+              151
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrblib/hash.rb",
+        150
+      ],
+      "local_names": [
+        "k",
+        null
+      ],
+      "children": []
+    }
+  ]
+}

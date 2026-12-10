@@ -1,0 +1,1452 @@
+[
+  {
+    "id": "heap",
+    "type": "i32",
+    "mutable": true,
+    "value": 336192,
+    "exports": [
+
+    ],
+    "literal": "(global $heap (mut i32) (i32.const 336192))"
+  },
+  {
+    "id": "next_object_id",
+    "type": "i64",
+    "mutable": true,
+    "value": 258,
+    "exports": [
+
+    ],
+    "literal": "(global $next_object_id (mut i64) (i64.const 258))"
+  },
+  {
+    "id": "__assembly_global_2",
+    "type": "i32",
+    "mutable": false,
+    "value": 1,
+    "exports": [
+      "_vm_array_abi"
+    ],
+    "literal": "(global (export \"_vm_array_abi\") i32 (i32.const 1))"
+  },
+  {
+    "id": "vm_equal_path",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_equal_path (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "__assembly_global_4",
+    "type": "i32",
+    "mutable": false,
+    "value": 1,
+    "exports": [
+      "_vm_string_abi"
+    ],
+    "literal": "(global (export \"_vm_string_abi\") i32 (i32.const 1))"
+  },
+  {
+    "id": "vm_resume_frame",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_resume_frame (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_replay",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_replay (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_resume_status",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_resume_status (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_resume_value",
+    "type": "i64",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_resume_value (mut i64) (i64.const 0))"
+  },
+  {
+    "id": "vm_resume_target",
+    "type": "i64",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_resume_target (mut i64) (i64.const 0))"
+  },
+  {
+    "id": "vm_collection_enum_states",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_collection_enum_states (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_collection_feed_value",
+    "type": "i64",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_collection_feed_value (mut i64) (i64.const 0))"
+  },
+  {
+    "id": "vm_steps",
+    "type": "i64",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+      "_vm_steps"
+    ],
+    "literal": "(global $vm_steps (export \"_vm_steps\") (mut i64) (i64.const 0))"
+  },
+  {
+    "id": "vm_aot_calls",
+    "type": "i64",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+      "_vm_aot_calls"
+    ],
+    "literal": "(global $vm_aot_calls (export \"_vm_aot_calls\") (mut i64) (i64.const 0))"
+  },
+  {
+    "id": "vm_fallback_steps",
+    "type": "i64",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+      "_vm_fallback_steps"
+    ],
+    "literal": "(global $vm_fallback_steps (export \"_vm_fallback_steps\") (mut i64) (i64.const 0))"
+  },
+  {
+    "id": "vm_depth",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+      "_vm_depth"
+    ],
+    "literal": "(global $vm_depth (export \"_vm_depth\") (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_inspect_path",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_inspect_path (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_float_workspace",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_float_workspace (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_hash_abi",
+    "type": "i32",
+    "mutable": false,
+    "value": 1,
+    "exports": [
+      "_vm_hash_abi"
+    ],
+    "literal": "(global $vm_hash_abi (export \"_vm_hash_abi\") i32 (i32.const 1))"
+  },
+  {
+    "id": "vm_catch_stack",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_catch_stack (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "__assembly_global_20",
+    "type": "i32",
+    "mutable": false,
+    "value": 1,
+    "exports": [
+      "_guest_class_Object"
+    ],
+    "literal": "(global (export \"_guest_class_Object\") i32 (i32.const 1))"
+  },
+  {
+    "id": "__assembly_global_21",
+    "type": "i32",
+    "mutable": false,
+    "value": 2,
+    "exports": [
+      "_guest_class_Class"
+    ],
+    "literal": "(global (export \"_guest_class_Class\") i32 (i32.const 2))"
+  },
+  {
+    "id": "__assembly_global_22",
+    "type": "i32",
+    "mutable": false,
+    "value": 3,
+    "exports": [
+      "_guest_class_Chiburu"
+    ],
+    "literal": "(global (export \"_guest_class_Chiburu\") i32 (i32.const 3))"
+  },
+  {
+    "id": "__assembly_global_23",
+    "type": "i32",
+    "mutable": false,
+    "value": 4,
+    "exports": [
+      "_guest_class_Host"
+    ],
+    "literal": "(global (export \"_guest_class_Host\") i32 (i32.const 4))"
+  },
+  {
+    "id": "__assembly_global_24",
+    "type": "i32",
+    "mutable": false,
+    "value": 5,
+    "exports": [
+      "_guest_class_Integer"
+    ],
+    "literal": "(global (export \"_guest_class_Integer\") i32 (i32.const 5))"
+  },
+  {
+    "id": "__assembly_global_25",
+    "type": "i32",
+    "mutable": false,
+    "value": 6,
+    "exports": [
+      "_guest_class_String"
+    ],
+    "literal": "(global (export \"_guest_class_String\") i32 (i32.const 6))"
+  },
+  {
+    "id": "__assembly_global_26",
+    "type": "i32",
+    "mutable": false,
+    "value": 7,
+    "exports": [
+      "_guest_class_Numeric"
+    ],
+    "literal": "(global (export \"_guest_class_Numeric\") i32 (i32.const 7))"
+  },
+  {
+    "id": "__assembly_global_27",
+    "type": "i32",
+    "mutable": false,
+    "value": 11,
+    "exports": [
+      "_guest_class_Array"
+    ],
+    "literal": "(global (export \"_guest_class_Array\") i32 (i32.const 11))"
+  },
+  {
+    "id": "__assembly_global_28",
+    "type": "i32",
+    "mutable": false,
+    "value": 12,
+    "exports": [
+      "_guest_class_Hash"
+    ],
+    "literal": "(global (export \"_guest_class_Hash\") i32 (i32.const 12))"
+  },
+  {
+    "id": "__assembly_global_29",
+    "type": "i32",
+    "mutable": false,
+    "value": 70,
+    "exports": [
+      "_guest_class_Symbol"
+    ],
+    "literal": "(global (export \"_guest_class_Symbol\") i32 (i32.const 70))"
+  },
+  {
+    "id": "__assembly_global_30",
+    "type": "i32",
+    "mutable": false,
+    "value": 71,
+    "exports": [
+      "_guest_class_NilClass"
+    ],
+    "literal": "(global (export \"_guest_class_NilClass\") i32 (i32.const 71))"
+  },
+  {
+    "id": "__assembly_global_31",
+    "type": "i32",
+    "mutable": false,
+    "value": 72,
+    "exports": [
+      "_guest_class_TrueClass"
+    ],
+    "literal": "(global (export \"_guest_class_TrueClass\") i32 (i32.const 72))"
+  },
+  {
+    "id": "__assembly_global_32",
+    "type": "i32",
+    "mutable": false,
+    "value": 73,
+    "exports": [
+      "_guest_class_FalseClass"
+    ],
+    "literal": "(global (export \"_guest_class_FalseClass\") i32 (i32.const 73))"
+  },
+  {
+    "id": "__assembly_global_33",
+    "type": "i32",
+    "mutable": false,
+    "value": 68,
+    "exports": [
+      "_guest_class_Kernel"
+    ],
+    "literal": "(global (export \"_guest_class_Kernel\") i32 (i32.const 68))"
+  },
+  {
+    "id": "__assembly_global_34",
+    "type": "i32",
+    "mutable": false,
+    "value": 74,
+    "exports": [
+      "_guest_class_IO"
+    ],
+    "literal": "(global (export \"_guest_class_IO\") i32 (i32.const 74))"
+  },
+  {
+    "id": "__assembly_global_35",
+    "type": "i32",
+    "mutable": false,
+    "value": 75,
+    "exports": [
+      "_guest_class_File"
+    ],
+    "literal": "(global (export \"_guest_class_File\") i32 (i32.const 75))"
+  },
+  {
+    "id": "__assembly_global_36",
+    "type": "i32",
+    "mutable": false,
+    "value": 76,
+    "exports": [
+      "_guest_class_Method"
+    ],
+    "literal": "(global (export \"_guest_class_Method\") i32 (i32.const 76))"
+  },
+  {
+    "id": "__assembly_global_37",
+    "type": "i32",
+    "mutable": false,
+    "value": 77,
+    "exports": [
+      "_guest_class_UnboundMethod"
+    ],
+    "literal": "(global (export \"_guest_class_UnboundMethod\") i32 (i32.const 77))"
+  },
+  {
+    "id": "__assembly_global_38",
+    "type": "i32",
+    "mutable": false,
+    "value": 64,
+    "exports": [
+      "_guest_class_Proc"
+    ],
+    "literal": "(global (export \"_guest_class_Proc\") i32 (i32.const 64))"
+  },
+  {
+    "id": "__assembly_global_39",
+    "type": "i32",
+    "mutable": false,
+    "value": 65,
+    "exports": [
+      "_guest_class_StandardError"
+    ],
+    "literal": "(global (export \"_guest_class_StandardError\") i32 (i32.const 65))"
+  },
+  {
+    "id": "__assembly_global_40",
+    "type": "i32",
+    "mutable": false,
+    "value": 66,
+    "exports": [
+      "_guest_class_ArgumentError"
+    ],
+    "literal": "(global (export \"_guest_class_ArgumentError\") i32 (i32.const 66))"
+  },
+  {
+    "id": "__assembly_global_41",
+    "type": "i32",
+    "mutable": false,
+    "value": 67,
+    "exports": [
+      "_guest_class_LocalJumpError"
+    ],
+    "literal": "(global (export \"_guest_class_LocalJumpError\") i32 (i32.const 67))"
+  },
+  {
+    "id": "__assembly_global_42",
+    "type": "i32",
+    "mutable": false,
+    "value": 69,
+    "exports": [
+      "_guest_class_Exception"
+    ],
+    "literal": "(global (export \"_guest_class_Exception\") i32 (i32.const 69))"
+  },
+  {
+    "id": "__assembly_global_43",
+    "type": "i32",
+    "mutable": false,
+    "value": 10,
+    "exports": [
+      "_guest_class_RuntimeError"
+    ],
+    "literal": "(global (export \"_guest_class_RuntimeError\") i32 (i32.const 10))"
+  },
+  {
+    "id": "__assembly_global_44",
+    "type": "i32",
+    "mutable": false,
+    "value": 78,
+    "exports": [
+      "_guest_class_UncaughtThrowError"
+    ],
+    "literal": "(global (export \"_guest_class_UncaughtThrowError\") i32 (i32.const 78))"
+  },
+  {
+    "id": "__assembly_global_45",
+    "type": "i32",
+    "mutable": false,
+    "value": 79,
+    "exports": [
+      "_guest_class_Float"
+    ],
+    "literal": "(global (export \"_guest_class_Float\") i32 (i32.const 79))"
+  },
+  {
+    "id": "__assembly_global_46",
+    "type": "i32",
+    "mutable": false,
+    "value": 80,
+    "exports": [
+      "_guest_class_Range"
+    ],
+    "literal": "(global (export \"_guest_class_Range\") i32 (i32.const 80))"
+  },
+  {
+    "id": "__assembly_global_47",
+    "type": "i32",
+    "mutable": false,
+    "value": 81,
+    "exports": [
+      "_guest_class_Enumerable"
+    ],
+    "literal": "(global (export \"_guest_class_Enumerable\") i32 (i32.const 81))"
+  },
+  {
+    "id": "__assembly_global_48",
+    "type": "i32",
+    "mutable": false,
+    "value": 82,
+    "exports": [
+      "_guest_class_Comparable"
+    ],
+    "literal": "(global (export \"_guest_class_Comparable\") i32 (i32.const 82))"
+  },
+  {
+    "id": "__assembly_global_49",
+    "type": "i32",
+    "mutable": false,
+    "value": 83,
+    "exports": [
+      "_guest_class_Module"
+    ],
+    "literal": "(global (export \"_guest_class_Module\") i32 (i32.const 83))"
+  },
+  {
+    "id": "__assembly_global_50",
+    "type": "i32",
+    "mutable": false,
+    "value": 84,
+    "exports": [
+      "_guest_class_Enumerator"
+    ],
+    "literal": "(global (export \"_guest_class_Enumerator\") i32 (i32.const 84))"
+  },
+  {
+    "id": "__assembly_global_51",
+    "type": "i32",
+    "mutable": false,
+    "value": 85,
+    "exports": [
+      "_guest_class_TypeError"
+    ],
+    "literal": "(global (export \"_guest_class_TypeError\") i32 (i32.const 85))"
+  },
+  {
+    "id": "__assembly_global_52",
+    "type": "i32",
+    "mutable": false,
+    "value": 86,
+    "exports": [
+      "_guest_class_RangeError"
+    ],
+    "literal": "(global (export \"_guest_class_RangeError\") i32 (i32.const 86))"
+  },
+  {
+    "id": "__assembly_global_53",
+    "type": "i32",
+    "mutable": false,
+    "value": 87,
+    "exports": [
+      "_guest_class_ZeroDivisionError"
+    ],
+    "literal": "(global (export \"_guest_class_ZeroDivisionError\") i32 (i32.const 87))"
+  },
+  {
+    "id": "__assembly_global_54",
+    "type": "i32",
+    "mutable": false,
+    "value": 88,
+    "exports": [
+      "_guest_class_IndexError"
+    ],
+    "literal": "(global (export \"_guest_class_IndexError\") i32 (i32.const 88))"
+  },
+  {
+    "id": "__assembly_global_55",
+    "type": "i32",
+    "mutable": false,
+    "value": 89,
+    "exports": [
+      "_guest_class_NameError"
+    ],
+    "literal": "(global (export \"_guest_class_NameError\") i32 (i32.const 89))"
+  },
+  {
+    "id": "__assembly_global_56",
+    "type": "i32",
+    "mutable": false,
+    "value": 90,
+    "exports": [
+      "_guest_class_NoMethodError"
+    ],
+    "literal": "(global (export \"_guest_class_NoMethodError\") i32 (i32.const 90))"
+  },
+  {
+    "id": "__assembly_global_57",
+    "type": "i32",
+    "mutable": false,
+    "value": 91,
+    "exports": [
+      "_guest_class_RegexpError"
+    ],
+    "literal": "(global (export \"_guest_class_RegexpError\") i32 (i32.const 91))"
+  },
+  {
+    "id": "__assembly_global_58",
+    "type": "i32",
+    "mutable": false,
+    "value": 92,
+    "exports": [
+      "_guest_class_ScriptError"
+    ],
+    "literal": "(global (export \"_guest_class_ScriptError\") i32 (i32.const 92))"
+  },
+  {
+    "id": "__assembly_global_59",
+    "type": "i32",
+    "mutable": false,
+    "value": 93,
+    "exports": [
+      "_guest_class_SyntaxError"
+    ],
+    "literal": "(global (export \"_guest_class_SyntaxError\") i32 (i32.const 93))"
+  },
+  {
+    "id": "__assembly_global_60",
+    "type": "i32",
+    "mutable": false,
+    "value": 94,
+    "exports": [
+      "_guest_class_LoadError"
+    ],
+    "literal": "(global (export \"_guest_class_LoadError\") i32 (i32.const 94))"
+  },
+  {
+    "id": "__assembly_global_61",
+    "type": "i32",
+    "mutable": false,
+    "value": 95,
+    "exports": [
+      "_guest_class_NotImplementedError"
+    ],
+    "literal": "(global (export \"_guest_class_NotImplementedError\") i32 (i32.const 95))"
+  },
+  {
+    "id": "__assembly_global_62",
+    "type": "i32",
+    "mutable": false,
+    "value": 96,
+    "exports": [
+      "_guest_class_ThreadError"
+    ],
+    "literal": "(global (export \"_guest_class_ThreadError\") i32 (i32.const 96))"
+  },
+  {
+    "id": "__assembly_global_63",
+    "type": "i32",
+    "mutable": false,
+    "value": 97,
+    "exports": [
+      "_guest_class_EncodingError"
+    ],
+    "literal": "(global (export \"_guest_class_EncodingError\") i32 (i32.const 97))"
+  },
+  {
+    "id": "__assembly_global_64",
+    "type": "i32",
+    "mutable": false,
+    "value": 98,
+    "exports": [
+      "_guest_class_Encoding::UndefinedConversionError"
+    ],
+    "literal": "(global (export \"_guest_class_Encoding::UndefinedConversionError\") i32 (i32.const 98))"
+  },
+  {
+    "id": "__assembly_global_65",
+    "type": "i32",
+    "mutable": false,
+    "value": 99,
+    "exports": [
+      "_guest_class_Encoding::InvalidByteSequenceError"
+    ],
+    "literal": "(global (export \"_guest_class_Encoding::InvalidByteSequenceError\") i32 (i32.const 99))"
+  },
+  {
+    "id": "__assembly_global_66",
+    "type": "i32",
+    "mutable": false,
+    "value": 100,
+    "exports": [
+      "_guest_class_Math"
+    ],
+    "literal": "(global (export \"_guest_class_Math\") i32 (i32.const 100))"
+  },
+  {
+    "id": "__assembly_global_67",
+    "type": "i32",
+    "mutable": false,
+    "value": 101,
+    "exports": [
+      "_guest_class_Math::DomainError"
+    ],
+    "literal": "(global (export \"_guest_class_Math::DomainError\") i32 (i32.const 101))"
+  },
+  {
+    "id": "__assembly_global_68",
+    "type": "i32",
+    "mutable": false,
+    "value": 102,
+    "exports": [
+      "_guest_class_SingletonClass:Object"
+    ],
+    "literal": "(global (export \"_guest_class_SingletonClass:Object\") i32 (i32.const 102))"
+  },
+  {
+    "id": "__assembly_global_69",
+    "type": "i32",
+    "mutable": false,
+    "value": 103,
+    "exports": [
+      "_guest_class_SingletonClass:Exception"
+    ],
+    "literal": "(global (export \"_guest_class_SingletonClass:Exception\") i32 (i32.const 103))"
+  },
+  {
+    "id": "__assembly_global_70",
+    "type": "i32",
+    "mutable": false,
+    "value": 104,
+    "exports": [
+      "_guest_class_SingletonClass:StandardError"
+    ],
+    "literal": "(global (export \"_guest_class_SingletonClass:StandardError\") i32 (i32.const 104))"
+  },
+  {
+    "id": "__assembly_global_71",
+    "type": "i32",
+    "mutable": false,
+    "value": 105,
+    "exports": [
+      "_guest_class_SingletonClass:ArgumentError"
+    ],
+    "literal": "(global (export \"_guest_class_SingletonClass:ArgumentError\") i32 (i32.const 105))"
+  },
+  {
+    "id": "__assembly_global_72",
+    "type": "i32",
+    "mutable": false,
+    "value": 106,
+    "exports": [
+      "_guest_class_SingletonClass:Numeric"
+    ],
+    "literal": "(global (export \"_guest_class_SingletonClass:Numeric\") i32 (i32.const 106))"
+  },
+  {
+    "id": "__assembly_global_73",
+    "type": "i32",
+    "mutable": false,
+    "value": 107,
+    "exports": [
+      "_guest_class_SingletonClass:Integer"
+    ],
+    "literal": "(global (export \"_guest_class_SingletonClass:Integer\") i32 (i32.const 107))"
+  },
+  {
+    "id": "__assembly_global_74",
+    "type": "i32",
+    "mutable": false,
+    "value": 108,
+    "exports": [
+      "_guest_class_SingletonClass:Symbol"
+    ],
+    "literal": "(global (export \"_guest_class_SingletonClass:Symbol\") i32 (i32.const 108))"
+  },
+  {
+    "id": "__assembly_global_75",
+    "type": "i32",
+    "mutable": false,
+    "value": 109,
+    "exports": [
+      "_guest_class_SingletonClass:Enumerator"
+    ],
+    "literal": "(global (export \"_guest_class_SingletonClass:Enumerator\") i32 (i32.const 109))"
+  },
+  {
+    "id": "__assembly_global_76",
+    "type": "i32",
+    "mutable": false,
+    "value": 110,
+    "exports": [
+      "_guest_class_Enumerator::Generator"
+    ],
+    "literal": "(global (export \"_guest_class_Enumerator::Generator\") i32 (i32.const 110))"
+  },
+  {
+    "id": "__assembly_global_77",
+    "type": "i32",
+    "mutable": false,
+    "value": 111,
+    "exports": [
+      "_guest_class_Enumerator::Yielder"
+    ],
+    "literal": "(global (export \"_guest_class_Enumerator::Yielder\") i32 (i32.const 111))"
+  },
+  {
+    "id": "__assembly_global_78",
+    "type": "i32",
+    "mutable": false,
+    "value": 112,
+    "exports": [
+      "_guest_class_Enumerator::Lazy"
+    ],
+    "literal": "(global (export \"_guest_class_Enumerator::Lazy\") i32 (i32.const 112))"
+  },
+  {
+    "id": "__assembly_global_79",
+    "type": "i32",
+    "mutable": false,
+    "value": 113,
+    "exports": [
+      "_guest_class_Enumerator::Lazy::TraversalFinished"
+    ],
+    "literal": "(global (export \"_guest_class_Enumerator::Lazy::TraversalFinished\") i32 (i32.const 113))"
+  },
+  {
+    "id": "__assembly_global_80",
+    "type": "i32",
+    "mutable": false,
+    "value": 114,
+    "exports": [
+      "_guest_class_SingletonClass:Enumerator::Lazy"
+    ],
+    "literal": "(global (export \"_guest_class_SingletonClass:Enumerator::Lazy\") i32 (i32.const 114))"
+  },
+  {
+    "id": "__assembly_global_81",
+    "type": "i32",
+    "mutable": false,
+    "value": 115,
+    "exports": [
+      "_guest_class_Enumerator::Chain"
+    ],
+    "literal": "(global (export \"_guest_class_Enumerator::Chain\") i32 (i32.const 115))"
+  },
+  {
+    "id": "__assembly_global_82",
+    "type": "i32",
+    "mutable": false,
+    "value": 116,
+    "exports": [
+      "_guest_class_SingletonClass:Enumerator::Chain"
+    ],
+    "literal": "(global (export \"_guest_class_SingletonClass:Enumerator::Chain\") i32 (i32.const 116))"
+  },
+  {
+    "id": "__assembly_global_83",
+    "type": "i32",
+    "mutable": false,
+    "value": 117,
+    "exports": [
+      "_guest_class_StopIteration"
+    ],
+    "literal": "(global (export \"_guest_class_StopIteration\") i32 (i32.const 117))"
+  },
+  {
+    "id": "__assembly_global_84",
+    "type": "i32",
+    "mutable": false,
+    "value": 118,
+    "exports": [
+      "_guest_class_Mutex"
+    ],
+    "literal": "(global (export \"_guest_class_Mutex\") i32 (i32.const 118))"
+  },
+  {
+    "id": "__assembly_global_85",
+    "type": "i32",
+    "mutable": false,
+    "value": 119,
+    "exports": [
+      "_guest_class_Set"
+    ],
+    "literal": "(global (export \"_guest_class_Set\") i32 (i32.const 119))"
+  },
+  {
+    "id": "__assembly_global_86",
+    "type": "i32",
+    "mutable": false,
+    "value": 120,
+    "exports": [
+      "_guest_class_SingletonClass:Set"
+    ],
+    "literal": "(global (export \"_guest_class_SingletonClass:Set\") i32 (i32.const 120))"
+  },
+  {
+    "id": "__assembly_global_87",
+    "type": "i32",
+    "mutable": false,
+    "value": 121,
+    "exports": [
+      "_guest_class_Struct"
+    ],
+    "literal": "(global (export \"_guest_class_Struct\") i32 (i32.const 121))"
+  },
+  {
+    "id": "__assembly_global_88",
+    "type": "i32",
+    "mutable": false,
+    "value": 122,
+    "exports": [
+      "_guest_class_SingletonClass:Struct"
+    ],
+    "literal": "(global (export \"_guest_class_SingletonClass:Struct\") i32 (i32.const 122))"
+  },
+  {
+    "id": "__assembly_global_89",
+    "type": "i32",
+    "mutable": false,
+    "value": 123,
+    "exports": [
+      "_guest_class_Data"
+    ],
+    "literal": "(global (export \"_guest_class_Data\") i32 (i32.const 123))"
+  },
+  {
+    "id": "__assembly_global_90",
+    "type": "i32",
+    "mutable": false,
+    "value": 124,
+    "exports": [
+      "_guest_class_SingletonClass:Data"
+    ],
+    "literal": "(global (export \"_guest_class_SingletonClass:Data\") i32 (i32.const 124))"
+  },
+  {
+    "id": "__assembly_global_91",
+    "type": "i32",
+    "mutable": false,
+    "value": 125,
+    "exports": [
+      "_guest_class_Base64"
+    ],
+    "literal": "(global (export \"_guest_class_Base64\") i32 (i32.const 125))"
+  },
+  {
+    "id": "__assembly_global_92",
+    "type": "i32",
+    "mutable": false,
+    "value": 126,
+    "exports": [
+      "_guest_class_SingletonClass:Base64"
+    ],
+    "literal": "(global (export \"_guest_class_SingletonClass:Base64\") i32 (i32.const 126))"
+  },
+  {
+    "id": "__assembly_global_93",
+    "type": "i32",
+    "mutable": false,
+    "value": 127,
+    "exports": [
+      "_guest_class_Time"
+    ],
+    "literal": "(global (export \"_guest_class_Time\") i32 (i32.const 127))"
+  },
+  {
+    "id": "__assembly_global_94",
+    "type": "i32",
+    "mutable": false,
+    "value": 128,
+    "exports": [
+      "_guest_class_SingletonClass:Time"
+    ],
+    "literal": "(global (export \"_guest_class_SingletonClass:Time\") i32 (i32.const 128))"
+  },
+  {
+    "id": "__assembly_global_95",
+    "type": "i32",
+    "mutable": false,
+    "value": 129,
+    "exports": [
+      "_guest_class_Regexp"
+    ],
+    "literal": "(global (export \"_guest_class_Regexp\") i32 (i32.const 129))"
+  },
+  {
+    "id": "__assembly_global_96",
+    "type": "i32",
+    "mutable": false,
+    "value": 130,
+    "exports": [
+      "_guest_class_SingletonClass:Regexp"
+    ],
+    "literal": "(global (export \"_guest_class_SingletonClass:Regexp\") i32 (i32.const 130))"
+  },
+  {
+    "id": "__assembly_global_97",
+    "type": "i32",
+    "mutable": false,
+    "value": 131,
+    "exports": [
+      "_guest_class_MatchData"
+    ],
+    "literal": "(global (export \"_guest_class_MatchData\") i32 (i32.const 131))"
+  },
+  {
+    "id": "__assembly_global_98",
+    "type": "i32",
+    "mutable": false,
+    "value": 132,
+    "exports": [
+      "_guest_class_Encoding"
+    ],
+    "literal": "(global (export \"_guest_class_Encoding\") i32 (i32.const 132))"
+  },
+  {
+    "id": "__assembly_global_99",
+    "type": "i32",
+    "mutable": false,
+    "value": 133,
+    "exports": [
+      "_guest_class_SingletonClass:IO"
+    ],
+    "literal": "(global (export \"_guest_class_SingletonClass:IO\") i32 (i32.const 133))"
+  },
+  {
+    "id": "__assembly_global_100",
+    "type": "i32",
+    "mutable": false,
+    "value": 134,
+    "exports": [
+      "_guest_class_SingletonClass:File"
+    ],
+    "literal": "(global (export \"_guest_class_SingletonClass:File\") i32 (i32.const 134))"
+  },
+  {
+    "id": "__assembly_global_101",
+    "type": "i32",
+    "mutable": false,
+    "value": 135,
+    "exports": [
+      "_guest_class_FloatDomainError"
+    ],
+    "literal": "(global (export \"_guest_class_FloatDomainError\") i32 (i32.const 135))"
+  },
+  {
+    "id": "__assembly_global_102",
+    "type": "i32",
+    "mutable": false,
+    "value": 136,
+    "exports": [
+      "_guest_class_IRHostFixture214"
+    ],
+    "literal": "(global (export \"_guest_class_IRHostFixture214\") i32 (i32.const 136))"
+  },
+  {
+    "id": "__assembly_global_103",
+    "type": "i32",
+    "mutable": false,
+    "value": 137,
+    "exports": [
+      "_guest_class_FrozenError"
+    ],
+    "literal": "(global (export \"_guest_class_FrozenError\") i32 (i32.const 137))"
+  },
+  {
+    "id": "__assembly_global_104",
+    "type": "i32",
+    "mutable": false,
+    "value": 138,
+    "exports": [
+      "_guest_class_KeyError"
+    ],
+    "literal": "(global (export \"_guest_class_KeyError\") i32 (i32.const 138))"
+  },
+  {
+    "id": "__assembly_global_105",
+    "type": "i32",
+    "mutable": false,
+    "value": 139,
+    "exports": [
+      "_guest_class_NoMatchingPatternError"
+    ],
+    "literal": "(global (export \"_guest_class_NoMatchingPatternError\") i32 (i32.const 139))"
+  },
+  {
+    "id": "vm_dynamic_symbols",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_dynamic_symbols (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_next_symbol",
+    "type": "i32",
+    "mutable": true,
+    "value": 1134,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_next_symbol (mut i32) (i32.const 1134))"
+  },
+  {
+    "id": "vm_visibility_scope",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_visibility_scope (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_object_classes",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_object_classes (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_object_methods",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_object_methods (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_object_constants",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_object_constants (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_object_singletons",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_object_singletons (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_object_mixins",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_object_mixins (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_object_class_cache",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_object_class_cache (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_object_next_class",
+    "type": "i32",
+    "mutable": true,
+    "value": 140,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_object_next_class (mut i32) (i32.const 140))"
+  },
+  {
+    "id": "vm_target_class",
+    "type": "i32",
+    "mutable": true,
+    "value": 1,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_target_class (mut i32) (i32.const 1))"
+  },
+  {
+    "id": "vm_lexical_class",
+    "type": "i32",
+    "mutable": true,
+    "value": 1,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_lexical_class (mut i32) (i32.const 1))"
+  },
+  {
+    "id": "vm_method_owner",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_method_owner (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_method_name",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_method_name (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_method_self",
+    "type": "i64",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_method_self (mut i64) (i64.const 0))"
+  },
+  {
+    "id": "vm_found_owner",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_found_owner (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_found_name",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_found_name (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_found_body",
+    "type": "i64",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_found_body (mut i64) (i64.const 0))"
+  },
+  {
+    "id": "vm_constant_found",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_constant_found (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_object_visibility_table",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_object_visibility_table (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_found_visibility",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_found_visibility (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_object_allow_private",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_object_allow_private (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_object_missing_reason",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_object_missing_reason (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_object_saved_method_rows",
+    "type": "i32",
+    "mutable": false,
+    "value": 274808,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_object_saved_method_rows i32 (i32.const 274808))"
+  },
+  {
+    "id": "vm_object_saved_method_directory",
+    "type": "i32",
+    "mutable": false,
+    "value": 292184,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_object_saved_method_directory i32 (i32.const 292184))"
+  },
+  {
+    "id": "vm_object_saved_method_class_count",
+    "type": "i32",
+    "mutable": false,
+    "value": 140,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_object_saved_method_class_count i32 (i32.const 140))"
+  },
+  {
+    "id": "vm_object_class_variables",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_object_class_variables (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_class_variable_found",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_class_variable_found (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_class_variable_shadow",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_class_variable_shadow (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_class_variable_conflict",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_class_variable_conflict (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_object_side_ivars",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_object_side_ivars (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_object_native_only",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_object_native_only (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_object_class_created",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_object_class_created (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_object_current_irep",
+    "type": "i32",
+    "mutable": true,
+    "value": -1,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_object_current_irep (mut i32) (i32.const -1))"
+  },
+  {
+    "id": "vm_object_nesting",
+    "type": "i64",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_object_nesting (mut i64) (i64.const 0))"
+  },
+  {
+    "id": "vm_object_nesting_table",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_object_nesting_table (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_backref_frames",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_backref_frames (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_current_frame",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_current_frame (mut i32) (i32.const 0))"
+  },
+  {
+    "id": "vm_lexical_super_entries",
+    "type": "i32",
+    "mutable": true,
+    "value": 0,
+    "exports": [
+
+    ],
+    "literal": "(global $vm_lexical_super_entries (mut i32) (i32.const 0))"
+  }
+]

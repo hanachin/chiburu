@@ -1,0 +1,88 @@
+{
+  "operations": [
+    {
+      "interface": "json",
+      "name": "parse-value",
+      "class": "Host::JSON",
+      "ruby_name": "parse_value",
+      "module": "chiburu:json-values/json@0.1.0",
+      "params": {
+        "text": {
+          "kind": "string"
+        }
+      },
+      "result": {
+        "kind": "result",
+        "args": [
+          {
+            "kind": "list",
+            "args": [
+              {
+                "kind": "u8"
+              }
+            ]
+          },
+          {
+            "kind": "string"
+          }
+        ]
+      }
+    },
+    {
+      "interface": "json",
+      "name": "parse-symbolized-value",
+      "class": "Host::JSON",
+      "ruby_name": "parse_symbolized_value",
+      "module": "chiburu:json-values/json@0.1.0",
+      "params": {
+        "text": {
+          "kind": "string"
+        }
+      },
+      "result": {
+        "kind": "result",
+        "args": [
+          {
+            "kind": "list",
+            "args": [
+              {
+                "kind": "u8"
+              }
+            ]
+          },
+          {
+            "kind": "string"
+          }
+        ]
+      }
+    },
+    {
+      "interface": "json",
+      "name": "generate-value",
+      "class": "Host::JSON",
+      "ruby_name": "generate_value",
+      "module": "chiburu:json-values/json@0.1.0",
+      "params": {
+        "value": {
+          "kind": "list",
+          "args": [
+            {
+              "kind": "u8"
+            }
+          ]
+        }
+      },
+      "result": {
+        "kind": "result",
+        "args": [
+          {
+            "kind": "string"
+          },
+          {
+            "kind": "string"
+          }
+        ]
+      }
+    }
+  ]
+}

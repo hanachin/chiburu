@@ -1,0 +1,426 @@
+//! Store branch-specific values on incoming edges before sharing a continuation.
+use crate::{
+    expr::{self, Encoding, Expr, PureOp, Types},
+    machine::Machine,
+    runtime_hashes::Action,
+    state::State,
+    value::Value,
+};
+use std::rc::Rc;
+
+const MIXED_COLLECTION: Types = Types(Types::ARRAY.0 | Types::HASH.0);
+
+struct Slot {
+    incoming: Vec<Value>,
+    types: Types,
+    encoding: Option<Encoding>,
+    shared_string: bool,
+    bounds: Option<(i64, i64)>,
+    regions: Option<crate::heap_regions::Regions>,
+    element: Option<(Types, Option<Encoding>)>,
+}
+
+/// These values name an ordered read or a call result. An edge assignment
+/// can carry the original Ruby pointer, including nil, without reading the
+/// container again or allocating a copy of the String.
+pub(crate) fn stored_string(arena: &expr::Expressions, value: &Value) -> bool {
+    matches!(value, Value::Dynamic { id, types } if types.contains(Types::BYTES)
+        && types.subset(Types::OPTIONAL_BYTES) && matches!(arena.nodes.get(id.0 as usize),
+            Some(Expr::HashReadSlot { .. } | Expr::HandlerValue { shared_heap_read: true, .. }
+                | Expr::NativeValue { field: 0, .. })))
+}
+
+pub(crate) fn represented_collection(arena: &expr::Expressions, value: &Value, types: Types)
+    -> Option<(crate::heap_regions::Regions, Option<(Types, Option<Encoding>)>)>
+{
+    let Value::Dynamic { id, types: actual } = value else { return None };
+    if *actual != types { return None; }
+    if !matches!(arena.nodes.get(id.0 as usize)?,
+        Expr::CollectionSlot { .. } | Expr::HeapParameter { .. }
+        | Expr::EachArray { shared: true, .. } | Expr::EachHash { .. }
+        | Expr::HandlerValue { .. } | Expr::RegionValue { field: None, .. }
+        | Expr::NativeValue { field: 0, .. }) {
+        return None;
+    }
+    let regions = arena.heap_regions(value)?.clone();
+    let element = if types == Types::ARRAY { Some(arena.element(value)?) } else { None };
+    Some((regions, element))
+}
+
+pub(crate) fn same_shape(left: &Machine, right: &Machine, allow_mixed: bool) -> bool {
+    let a = &left.stack.last().unwrap().registers;
+    let b = &right.stack.last().unwrap().registers;
+    a.iter().zip(b).all(|(a, b)| compatible_value(a, b, true, allow_mixed))
+        && compatible_store(&left.state, &right.state)
+}
+
+fn compatible_value(a: &Value, b: &Value, register: bool, allow_mixed: bool) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Some(a), Some(b)) = (expr::types(a), expr::types(b)) else { return false };
+    let non_nil = Types(a.union(b).0 & !Types::NIL.0);
+    matches!(non_nil, Types::BOOL | Types::INT)
+        || register && (matches!(non_nil, Types::BYTES | Types::ARRAY | Types::HASH)
+            || allow_mixed && non_nil == MIXED_COLLECTION)
+}
+
+/// Compare caller-visible topology, allowing primitive values of existing
+/// private ivars to differ. A new field or a different reference stays on
+/// its own path. This check also rejects changes to aliases and frozen state.
+pub(crate) fn compatible_store(base: &State, end: &State) -> bool {
+    if base == end {
+        return true;
+    }
+    if base.heap.len() != end.heap.len() {
+        return false;
+    }
+    let mut normalized = end.clone();
+    for (id, old) in &base.heap {
+        let Some(new) = end.heap.get(id) else { return false };
+        if Rc::ptr_eq(old, new) {
+            continue;
+        }
+        if !old.ivars.keys().eq(new.ivars.keys()) {
+            return false;
+        }
+        if old == new {
+            continue;
+        }
+        if old.kind != "Instance"
+            || !old.ivars.values().zip(new.ivars.values()).all(|(a, b)| compatible_value(a, b, false, false))
+        {
+            return false;
+        }
+        let mut shape = new.as_ref().clone();
+        shape.ivars = old.ivars.clone();
+        if &shape != old.as_ref() {
+            return false;
+        }
+        normalized.heap.insert(*id, old.clone());
+    }
+    &normalized == base
+}
+
+impl Slot {
+    fn new(incoming: Vec<Value>, machines: &[&Machine], first_expression: usize, allow_mixed: bool) -> Option<Self> {
+        let types = incoming.iter().try_fold(Types(0), |set, value| {
+            Some(set.union(expr::types(value)?))
+        })?;
+        let non_nil = Types(types.0 & !Types::NIL.0);
+        if !matches!(non_nil, Types::BOOL | Types::BYTES | Types::INT | Types::ARRAY | Types::HASH)
+            && !(allow_mixed && non_nil == MIXED_COLLECTION) {
+            return None;
+        }
+        let shared_string = non_nil == Types::BYTES && incoming.iter().zip(machines).all(|(value, m)|
+            *value == Value::Nil || stored_string(&m.expressions.borrow(), value));
+        let mut encoding = None;
+        let mut bounds: Option<(i64, i64)> = None;
+        let mut regions: Option<crate::heap_regions::Regions> = None;
+        let mut element: Option<(Types, Option<Encoding>)> = None;
+        let mut carried = Vec::with_capacity(incoming.len());
+        for (value, machine) in incoming.into_iter().zip(machines) {
+            if value == Value::Nil {
+                carried.push(value);
+                continue;
+            }
+            if non_nil == Types::INT {
+                let (value, (low, high)) = crate::instance_projection::integer_value(machine, &value)?;
+                bounds = Some(bounds.map_or((low, high), |(min, max)| (min.min(low), max.max(high))));
+                carried.push(value);
+                continue;
+            }
+            if non_nil == Types::BYTES && !shared_string {
+                let arena = machine.expressions.borrow();
+                let source = arena.encoding(&value)?;
+                if encoding.is_some_and(|mode| mode != source)
+                    || !crate::return_region::private_string(&arena, &value, first_expression, &[], 0)
+                    || crate::return_region::frozen_result(&arena, &value, &machine.state)
+                    || crate::heap_strings::tracked(&arena, &value)
+                    || crate::predicate_values::reads_mutable_text(&arena, &value)
+                {
+                    return None;
+                }
+                // Inputs sharing a source allocation with an older value
+                // cannot be copied or recomputed by a phi edge.
+                encoding = Some(source);
+            }
+            if matches!(non_nil, Types::ARRAY | Types::HASH | MIXED_COLLECTION) {
+                // Only transport an existing runtime pointer. Re-evaluating an
+                // ArrayLiteral or another allocation expression would change
+                // object identity and invalidate aliases on the incoming edge.
+                let arena = machine.expressions.borrow();
+                let actual = expr::types(&value)?;
+                if !matches!(actual, Types::ARRAY | Types::HASH) { return None; }
+                let (incoming_regions, shape) = represented_collection(&arena, &value, actual)?;
+                regions = Some(match regions {
+                    Some(prior) => prior.join(&incoming_regions),
+                    None => incoming_regions,
+                });
+                if actual == Types::ARRAY {
+                    let shape = shape?;
+                    element = Some(match element {
+                        Some(prior) => expr::join_element_types(prior, shape),
+                        None => shape,
+                    });
+                }
+            }
+            carried.push(value);
+        }
+        Some(Self { incoming: carried, types, encoding, shared_string, bounds, regions, element })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{machine::Call, world::World};
+    use serde_json::json;
+
+    #[test]
+    fn collection_join_requires_materialized_pointer_and_regions() {
+        let mut arena = expr::Expressions::default();
+        for types in [Types::ARRAY, Types::HASH] {
+            let value = arena.fresh(Expr::CollectionSlot { event: 7, values: Some(Types::INT) }, types);
+            assert!(represented_collection(&arena, &value, types).is_none());
+            arena.set_heap_regions(&value, crate::heap_regions::Regions::shared(Types::INT, Types::INT));
+            assert!(represented_collection(&arena, &value, types).is_some());
+        }
+        let literal = arena.fresh(Expr::ArrayLiteral { items: vec![Value::int(1)] }, Types::ARRAY);
+        arena.set_heap_regions(&literal, crate::heap_regions::Regions::shared(Types::INT, Types::INT));
+        assert!(represented_collection(&arena, &literal, Types::ARRAY).is_none());
+    }
+
+    #[test]
+    fn edge_assignments_carry_the_original_pointer_and_join_its_domain() {
+        let world = World::new(json!({
+            "classes": {}, "methods": {}, "objects": [],
+            "ireps": [{"id": 1, "nregs": 4, "ilen": 1,
+                      "instructions": [{"pc": 0, "op": "RETNIL"}]}]
+        })).unwrap();
+        let mut entry = Machine::new(world).unwrap();
+        entry.enter(Call {
+            rid: 1, receiver: Value::Nil, args: vec![], closure: Value::Nil,
+            block: Value::Nil, keywords: vec![], entry: None, destination: 0,
+        }).unwrap();
+        for collections in [[Types::ARRAY, Types::ARRAY], [Types::HASH, Types::HASH], [Types::ARRAY, Types::HASH]] {
+            let mixed_expected = collections[0] != collections[1];
+            let mut arena = entry.expressions.borrow_mut();
+            let inputs = [Types::INT, Types::NIL].into_iter().zip(collections).map(|(element, collection)| {
+                let event = arena.nodes.len() as u32;
+                let value = arena.fresh(
+                    Expr::CollectionSlot { event, values: Some(element) }, collection,
+                );
+                let (array, hash) = if collection == Types::ARRAY {
+                    (element, Types(0))
+                } else {
+                    (Types(0), element)
+                };
+                arena.set_heap_regions(&value, crate::heap_regions::Regions::shared(array, hash));
+                value
+            }).collect::<Vec<_>>();
+            let first_expression = arena.nodes.len();
+            drop(arena);
+            let arms = inputs.clone().into_iter().map(|value| {
+                let mut arm = entry.clone();
+                let registers = &mut arm.stack.last_mut().unwrap().registers;
+                registers[1] = value.clone();
+                registers[2] = value;
+                arm
+            }).collect::<Vec<_>>();
+            assert_eq!(same_shape(&arms[0], &arms[1], false), !mixed_expected);
+            assert!(same_shape(&arms[0], &arms[1], true));
+            if mixed_expected {
+                assert!(merge(&[&arms[0], &arms[1]], &[&arms[0], &arms[1]], first_expression, false).is_none());
+            }
+            let (joined, edges, mixed) = merge(&[&arms[0], &arms[1]], &[&arms[0], &arms[1]], first_expression, true).unwrap();
+            assert_eq!(mixed, mixed_expected);
+            let registers = &joined.stack.last().unwrap().registers;
+            assert_eq!(registers[1], registers[2]);
+            assert_eq!(expr::types(&registers[1]), Some(collections[0].union(collections[1])));
+            let arena = entry.expressions.borrow();
+            let regions = arena.heap_regions(&registers[1]).unwrap();
+            if mixed_expected {
+                assert_eq!(regions.whole.values(Types::ARRAY), Some(Types::INT));
+                assert_eq!(regions.whole.values(Types::HASH), Some(Types::NIL));
+            } else {
+                assert_eq!(regions.whole.values(collections[0]), Some(Types::INT.union(Types::NIL)));
+            }
+            for (edge, input) in edges.iter().zip(&inputs) {
+                let Action::HandlerValues { values, .. } = edge else { panic!("phi edge expected") };
+                assert_eq!(values.as_slice(), std::slice::from_ref(input));
+            }
+            drop(arena);
+            check_emission(&entry, collections, inputs, registers[1].clone(), edges);
+        }
+    }
+
+    fn check_emission(
+        entry: &Machine, collections: [Types; 2], inputs: Vec<Value>, joined: Value, edges: Vec<Action>,
+    ) {
+        use crate::{
+            application::{Application, Response, ResponseBody, ResponseHeaders},
+            ids::NodeId,
+            plan::{Node, Plan},
+            runtime_hashes::Allocation,
+        };
+        let allocations = inputs.iter().zip(collections).map(|(value, collection)| {
+            let Value::Dynamic { id, .. } = value else { unreachable!() };
+            if collection == Types::ARRAY {
+                Allocation::Array { event: id.0, items: vec![], frozen: false }
+            } else {
+                Allocation::Hash { event: id.0, pairs: vec![], types: collection, frozen: false }
+            }
+        }).collect();
+        let mut arena = entry.expressions.borrow_mut();
+        let test = arena.fresh(Expr::Field(b"X".to_vec()), Types::OPTIONAL_BYTES);
+        let same_first = arena.fresh(Expr::SamePointer { left: joined.clone(), right: inputs[0].clone() }, Types::BOOL);
+        let same_second = arena.fresh(Expr::SamePointer { left: joined.clone(), right: inputs[1].clone() }, Types::BOOL);
+        let first_type = arena.fresh(Expr::TypeTest { value: joined.clone(), accepted: if collections[0] == Types::ARRAY { 16 } else { 64 } }, Types::BOOL);
+        let second_type = arena.fresh(Expr::TypeTest { value: joined, accepted: if collections[1] == Types::ARRAY { 16 } else { 64 } }, Types::BOOL);
+        let first_status = arena.fresh(Expr::Select { test: first_type.into(), yes: Value::int(200), no: Value::int(500) }, Types::INT);
+        let second_status = arena.fresh(Expr::Select { test: second_type.into(), yes: Value::int(201), no: Value::int(500) }, Types::INT);
+        let second_checked = arena.fresh(Expr::Select { test: same_second.into(), yes: second_status, no: Value::int(500) }, Types::INT);
+        let status = arena.fresh(Expr::Select { test: same_first.into(), yes: first_status, no: second_checked }, Types::INT);
+        drop(arena);
+
+        let mut plan = Plan::default();
+        plan.expressions = entry.expressions.clone();
+        plan.root = Some(plan.push(Node::IteratorHash {
+            action: (Action::Materialize { allocations }).into(), next: NodeId(1),
+        }));
+        plan.push(Node::Branch { test, yes: NodeId(2), no: NodeId(3) });
+        for action in edges {
+            plan.push(Node::IteratorHash { action: action.into(), next: NodeId(4) });
+        }
+        plan.push(Node::Response);
+        let app = Application {
+            source_records: 0,
+            nested_shared_arrays: false,
+            plan,
+            regexp_definitions: None,
+            responses: [(4, Some(Response {
+                status, headers: ResponseHeaders::Fields(vec![]), body: ResponseBody::Chunks(vec![]),
+            }))].into_iter().collect(),
+        };
+        let wasm = crate::wasm::emit(&app).unwrap().wasm;
+        wasmparser::Validator::new().validate_all(&wasm).unwrap();
+        if let Some(directory) = std::env::var_os("CHIBURU_SCALAR_SHARING_TEST_OUTPUT") {
+            let name = if collections[0] != collections[1] { "mixed" } else if collections[0] == Types::ARRAY { "array" } else { "hash" };
+            std::fs::write(std::path::Path::new(&directory).join(format!("collection-phi-{name}.wasm")), wasm).unwrap();
+        }
+    }
+}
+
+pub(crate) fn merge(machines: &[&Machine], edges: &[&Machine], first_expression: usize, allow_mixed: bool) -> Option<(Machine, Vec<Action>, bool)> {
+    let mut merged = (*machines.first()?).clone();
+    if machines.len() < 2 {
+        return None;
+    }
+    let incoming = machines.iter().map(|m| m.stack.last().map(|frame| &frame.registers))
+        .collect::<Option<Vec<_>>>()?;
+    let mut slots: Vec<Slot> = Vec::new();
+    let mut add_slot = |values: Vec<Value>| -> Option<Option<usize>> {
+        let first = values.first()?;
+        let before_branch = |value: &Value| !matches!(value, Value::Dynamic { id, .. } if id.0 as usize >= first_expression);
+        if values.iter().all(|value| value == first) && before_branch(first) {
+            return Some(None);
+        }
+        let slot = Slot::new(values, machines, first_expression, allow_mixed)?;
+        // Reuse one edge slot for provably identical aliases. With two
+        // different byte columns an arm could reference the same object.
+        let field = if let Some(field) = slots.iter().position(|prior| prior.incoming == slot.incoming) {
+            field
+        } else {
+            if slot.types.contains(Types::BYTES) && slots.iter().any(|prior| prior.types.contains(Types::BYTES)) {
+                return None;
+            }
+            slots.push(slot);
+            slots.len() - 1
+        };
+        u8::try_from(field).ok()?;
+        Some(Some(field))
+    };
+    let mut registers = Vec::new();
+    for index in 0..incoming[0].len() {
+        let values = incoming.iter().map(|row| row[index].clone()).collect();
+        if let Some(field) = add_slot(values)? {
+            registers.push((index, field));
+        }
+    }
+    let mut ivars = Vec::new();
+    let mut objects = merged.state.heap.iter().map(|(&id, object)| (id, object)).collect::<Vec<_>>();
+    objects.sort_unstable_by_key(|&(id, _)| id);
+    for (id, object) in objects {
+        if object.kind != "Instance" || machines.iter().all(|m| Rc::ptr_eq(object, &m.state.heap[&id])) {
+            continue;
+        }
+        for (name, first) in &object.ivars {
+            let values = machines.iter().map(|m| m.state.heap[&id].ivars[name].clone())
+                .collect::<Vec<_>>();
+            if values.iter().all(|value| value == first) {
+                continue;
+            }
+            if let Some(field) = add_slot(values)? {
+                ivars.push((id, name.clone(), field));
+            }
+        }
+    }
+    if slots.is_empty() {
+        return None;
+    }
+    let mut arena = merged.expressions.borrow_mut();
+    let event = arena.nodes.len() as u32;
+    let mut values = Vec::with_capacity(slots.len());
+    for (field, slot) in slots.iter().enumerate() {
+        let raw = arena.fresh(Expr::HandlerValue {
+            event, field: field as u8, joined_string: slot.encoding.is_some() || slot.shared_string,
+            shared_heap_read: slot.regions.is_some() || slot.shared_string,
+            encoding: slot.encoding, modes: None, element: slot.element,
+        }, slot.types);
+        if let Some(regions) = &slot.regions {
+            arena.set_heap_regions(&raw, regions.clone());
+        }
+        let value = if let Some((low, high)) = slot.bounds {
+            arena.apply(PureOp::BoundedInteger { low, high }, vec![raw], slot.types)
+        } else {
+            raw
+        };
+        // Projection discards observations local to an arm. The new slot
+        // holds an actual incoming pointer, so recover only facts proved
+        // on every original edge that assigns it.
+        if slot.types == Types::ARRAY {
+            let mut summaries = edges.iter().zip(&slot.incoming).map(|(machine, source)|
+                machine.array_facts.summary(source, &machine.iterator_hash_reads));
+            let shape = summaries.next().flatten().and_then(|first|
+                summaries.try_fold(first, |left, right| left.join(&right?)));
+            if let Some(shape) = shape {
+                merged.array_facts.install_return(&value, shape, &mut merged.iterator_hash_reads);
+            }
+        }
+        if slot.types == Types::HASH {
+            let keys = edges.iter().zip(&slot.incoming).try_fold(crate::hash_read_facts::Keys::new(),
+                |keys, (machine, source)| {
+                    let keys = keys.union(machine.iterator_hash_reads.bound(source)?.clone());
+                    (keys.len() <= crate::hash_read_facts::Facts::KEY_LIMIT).then_some(keys)
+                });
+            if let Some(keys) = keys { merged.iterator_hash_reads.set_bound(value.clone(), keys); }
+        }
+        values.push(value);
+    }
+    let frame = merged.stack.last_mut()?;
+    for (index, field) in registers {
+        frame.registers[index] = values[field].clone();
+    }
+    for (id, name, field) in ivars {
+        merged.state = merged.state.update(&Value::Local(id), |object| {
+            *object.ivars.get_mut(&name).expect("existing ivar") = values[field].clone();
+        }).ok()?;
+    }
+    let assignments = machines.iter().enumerate().map(|(index, _)| Action::HandlerValues {
+        event, values: slots.iter().map(|slot| slot.incoming[index].clone()).collect(),
+    }).collect();
+    drop(arena);
+    let mixed = slots.iter().any(|slot| Types(slot.types.0 & !Types::NIL.0) == MIXED_COLLECTION);
+    Some((merged, assignments, mixed))
+}

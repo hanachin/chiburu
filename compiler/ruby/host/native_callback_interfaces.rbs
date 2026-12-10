@@ -1,0 +1,216 @@
+# Native callback receiver protocols, consumed by ClosedRackMethodClosure.
+# These internal dispatcher signatures are not guest Ruby method signatures.
+# Members bound possible calls; they do not prove execution, purity or absence.
+# Unknown argument/return types remain untyped. No receiver class is inferred.
+
+interface _NativeCallbackFamily1
+  def inspect: (*untyped) -> untyped
+  def to_s: (*untyped) -> untyped
+end
+
+interface _NativeBlockCallback
+  def call: (*untyped) -> untyped
+end
+
+interface _NativeCallbackFamily3
+  def ==: (*untyped) -> untyped
+  def eql?: (*untyped) -> untyped
+  def hash: (*untyped) -> untyped
+  def to_ary: (*untyped) -> untyped
+  def to_hash: (*untyped) -> untyped
+  def to_int: (*untyped) -> untyped
+end
+
+interface _NativeCallbackFamily4
+  def default: (*untyped) -> untyped
+  def eql?: (*untyped) -> untyped
+  def hash: (*untyped) -> untyped
+  def to_ary: (*untyped) -> untyped
+  def to_hash: (*untyped) -> untyped
+  def to_int: (*untyped) -> untyped
+end
+
+interface _NativeCallbackFamily5
+  def eql?: (*untyped) -> untyped
+  def hash: (*untyped) -> untyped
+  def to_int: (*untyped) -> untyped
+end
+
+interface _NativeCallbackFamily6
+  def to_ary: (*untyped) -> untyped
+end
+
+interface _NativeCallbackFamily7
+  def ==: (*untyped) -> untyped
+end
+
+interface _NativeCallbackFamily8
+  def to_str: (*untyped) -> untyped
+end
+
+interface _NativeCallbackFamily9
+  def to_int: (*untyped) -> untyped
+end
+
+interface _NativeCallbackFamily10
+  def eql?: (*untyped) -> untyped
+end
+
+interface _NativeCallbackFamily11
+  def initialize_clone: (*untyped) -> untyped
+  def initialize_copy: (*untyped) -> untyped
+end
+
+interface _NativeCallbackFamily12
+  def initialize_copy: (*untyped) -> untyped
+  def initialize_dup: (*untyped) -> untyped
+end
+
+interface _NativeEnumerationCallbacks
+  def __array_enum_step: (::Symbol method, ::Array[untyped]? arguments, untyped state) -> [untyped, untyped]
+  def bsearch: (*untyped) -> untyped
+  def bsearch_index: (*untyped) -> untyped
+  def call: (*untyped) -> untyped
+  def collect: (*untyped) -> untyped
+  def collect!: (*untyped) -> untyped
+  def combination: (*untyped) -> untyped
+  def default: (*untyped) -> untyped
+  def delete_if: (*untyped) -> untyped
+  def each: (*untyped) -> untyped
+  def each_byte: (*untyped) -> untyped
+  def each_char: (*untyped) -> untyped
+  def each_codepoint: (*untyped) -> untyped
+  def each_index: (*untyped) -> untyped
+  def each_key: (*untyped) -> untyped
+  def each_line: (*untyped) -> untyped
+  def each_pair: (*untyped) -> untyped
+  def each_value: (*untyped) -> untyped
+  def filter: (*untyped) -> untyped
+  def filter!: (*untyped) -> untyped
+  def find: (*untyped) -> untyped
+  def gsub: (*untyped) -> untyped
+  def gsub!: (*untyped) -> untyped
+  def keep_if: (*untyped) -> untyped
+  def keys: (*untyped) -> untyped
+  def map: (*untyped) -> untyped
+  def map!: (*untyped) -> untyped
+  def permutation: (*untyped) -> untyped
+  def reject: (*untyped) -> untyped
+  def reject!: (*untyped) -> untyped
+  def repeated_combination: (*untyped) -> untyped
+  def repeated_permutation: (*untyped) -> untyped
+  def reverse_each: (*untyped) -> untyped
+  def rfind: (*untyped) -> untyped
+  def select: (*untyped) -> untyped
+  def select!: (*untyped) -> untyped
+  def size: (*untyped) -> untyped
+  def sort_by: (*untyped) -> untyped
+  def sort_by!: (*untyped) -> untyped
+  def transform_keys: (*untyped) -> untyped
+  def transform_keys!: (*untyped) -> untyped
+  def transform_values: (*untyped) -> untyped
+  def transform_values!: (*untyped) -> untyped
+  def upto: (*untyped) -> untyped
+  def values: (*untyped) -> untyped
+end
+
+interface _NativeHashIterationCallbacks
+  def call: (*untyped) -> untyped
+  def keys: (*untyped) -> untyped
+  def size: (*untyped) -> untyped
+  def values: (*untyped) -> untyped
+end
+
+interface _NativeCallbackFamily15
+  def ==: (*untyped) -> untyped
+  def eql?: (*untyped) -> untyped
+  def hash: (*untyped) -> untyped
+  def to_hash: (*untyped) -> untyped
+  def to_int: (*untyped) -> untyped
+end
+
+interface _NativeCallbackFamily16
+  def to_ary: (*untyped) -> untyped
+  def to_int: (*untyped) -> untyped
+end
+
+interface _NativeCallbackFamily17
+  def __array_initialize_convert: (*untyped) -> untyped
+  def __array_initialize_convert_fill: (*untyped) -> untyped
+end
+
+interface _NativeCallbackFamily18
+  def __array_initialize_convert: (*untyped) -> untyped
+  def __array_initialize_convert_fill: (*untyped) -> untyped
+  def __to_str: (*untyped) -> untyped
+  def initialize: (*untyped) -> untyped
+end
+
+interface _NativeCallbackFamily19
+  def respond_to_missing?: (*untyped) -> untyped
+end
+
+interface _NativeCallbackFamily20
+  def default: (*untyped) -> untyped
+end
+
+# Each argument is the object on which this native dispatcher may call back.
+class ChiburuNativeCallbackDispatch
+  def *: (_NativeCallbackFamily1 receiver) -> void
+  def <<: (_NativeBlockCallback receiver) -> void
+  def ==: (_NativeCallbackFamily3 receiver) -> void
+  def >>: (_NativeBlockCallback receiver) -> void
+  def []: (_NativeCallbackFamily4 receiver) -> void
+  def []=: (_NativeCallbackFamily5 receiver) -> void
+  def __array_try_to_ary: (_NativeCallbackFamily6 receiver) -> void
+  def __delete: (_NativeCallbackFamily5 receiver) -> void
+  def __except: (_NativeCallbackFamily7 receiver) -> void
+  def __merge: (_NativeCallbackFamily5 receiver) -> void
+  def __string_try_to_str: (_NativeCallbackFamily8 receiver) -> void
+  def __to_int: (_NativeCallbackFamily9 receiver) -> void
+  def __to_str: (_NativeCallbackFamily8 receiver) -> void
+  def assoc: (_NativeCallbackFamily10 receiver) -> void
+  def clone: (_NativeCallbackFamily11 receiver) -> void
+  def default: (_NativeBlockCallback receiver) -> void
+  def delete: (_NativeCallbackFamily5 receiver) -> void
+  def dig: (_NativeCallbackFamily5 receiver) -> void
+  def dup: (_NativeCallbackFamily12 receiver) -> void
+  def each: (_NativeEnumerationCallbacks receiver) -> void
+  def each_key: (_NativeHashIterationCallbacks receiver) -> void
+  def each_pair: (_NativeHashIterationCallbacks receiver) -> void
+  def each_value: (_NativeHashIterationCallbacks receiver) -> void
+  def entries: (_NativeEnumerationCallbacks receiver) -> void
+  def eql?: (_NativeCallbackFamily15 receiver) -> void
+  def except: (_NativeCallbackFamily5 receiver) -> void
+  def fetch: (_NativeCallbackFamily5 receiver) -> void
+  def fetch_values: (_NativeCallbackFamily5 receiver) -> void
+  def flatten: (_NativeCallbackFamily16 receiver) -> void
+  def has_key?: (_NativeCallbackFamily5 receiver) -> void
+  def has_value?: (_NativeCallbackFamily7 receiver) -> void
+  def hash: (_NativeCallbackFamily5 receiver) -> void
+  def include?: (_NativeCallbackFamily5 receiver) -> void
+  def initialize: (_NativeCallbackFamily17 receiver) -> void
+  def initialize_copy: (_NativeCallbackFamily5 receiver) -> void
+  def inspect: (_NativeCallbackFamily1 receiver) -> void
+  def join: (_NativeCallbackFamily1 receiver) -> void
+  def key: (_NativeCallbackFamily7 receiver) -> void
+  def key?: (_NativeCallbackFamily5 receiver) -> void
+  def member?: (_NativeCallbackFamily5 receiver) -> void
+  def new: (_NativeCallbackFamily18 receiver) -> void
+  def next: (_NativeEnumerationCallbacks receiver) -> void
+  def next_values: (_NativeEnumerationCallbacks receiver) -> void
+  def peek: (_NativeEnumerationCallbacks receiver) -> void
+  def peek_values: (_NativeEnumerationCallbacks receiver) -> void
+  def rassoc: (_NativeCallbackFamily10 receiver) -> void
+  def rehash: (_NativeCallbackFamily5 receiver) -> void
+  def respond_to?: (_NativeCallbackFamily19 receiver) -> void
+  def slice: (_NativeCallbackFamily5 receiver) -> void
+  def slice!: (_NativeCallbackFamily5 receiver) -> void
+  def store: (_NativeCallbackFamily5 receiver) -> void
+  def to_a: (_NativeEnumerationCallbacks receiver) -> void
+  def to_enum: (_NativeEnumerationCallbacks receiver) -> void
+  def to_proc: (_NativeCallbackFamily20 receiver) -> void
+  def to_s: (_NativeCallbackFamily1 receiver) -> void
+  def value?: (_NativeCallbackFamily7 receiver) -> void
+  def values_at: (_NativeCallbackFamily20 receiver) -> void
+end

@@ -1,0 +1,20 @@
+;; The compiler proves that the count and product fit before the call.
+(func $string_repeat (param $source i32)(param $count i64)(result i32)
+ (local $unit i32)(local $total i32)(local $out i32)(local $data i32)(local $filled i32)
+ (local.set $unit (i32.load offset=4 (local.get $source)))
+ (local.set $total (i32.mul (local.get $unit)(i32.wrap_i64 (local.get $count))))
+ (local.set $out (call $alloc_string (i32.add (local.get $total)(i32.const 8))))
+ (i32.store (local.get $out)(i32.load16_u (local.get $source)))
+ (i32.store offset=4 (local.get $out)(local.get $total))
+ (if (local.get $total)(then
+  (local.set $data (call $owned_string_data (local.get $out)))
+  (memory.copy (local.get $data)(call $string_data (local.get $source))(local.get $unit))
+  (local.set $filled (local.get $unit))
+  (block $tail (loop $double
+   (br_if $tail (i32.gt_u (local.get $filled)(i32.shr_u (local.get $total)(i32.const 1))))
+   (memory.copy (i32.add (local.get $data)(local.get $filled))(local.get $data)(local.get $filled))
+   (local.set $filled (i32.shl (local.get $filled)(i32.const 1)))
+   (br $double)))
+  (memory.copy (i32.add (local.get $data)(local.get $filled))(local.get $data)
+   (i32.sub (local.get $total)(local.get $filled)))))
+ (local.get $out))

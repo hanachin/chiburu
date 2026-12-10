@@ -1,0 +1,7 @@
+{
+  "name": "chiburu-js-formatter",
+  "private": true,
+  "devDependencies": {
+    "@babel/core": "7.28.5"
+  }
+}

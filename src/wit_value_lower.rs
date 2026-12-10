@@ -1,0 +1,175 @@
+//! Lower a checked WIT schema to a bounded, two-pass Wasm encoder.
+use crate::host::Scalar;
+use std::{collections::HashMap, fmt::Write};
+
+const FAIL: &str = "(return (i32.const -1))";
+
+pub(crate) fn aggregate(kind: &Scalar) -> bool {
+    matches!(kind, Scalar::Record(_) | Scalar::Tuple(_) | Scalar::List(_) | Scalar::Option(_) | Scalar::JsonValue(_) | Scalar::JsonFixed(_))
+}
+
+#[derive(Default)]
+pub(crate) struct Encoders {
+    names: HashMap<Scalar, usize>,
+}
+
+impl Encoders {
+    pub(crate) fn encode(&mut self, kind: &Scalar, functions: &mut String) -> Result<usize, String> {
+        if let Some(&id) = self.names.get(kind) {
+            return Ok(id);
+        }
+        let mut locals = String::new();
+        let body = match kind {
+            Scalar::Integer { bytes, min, max, .. } => {
+                let store = match bytes {
+                    1 => "i64.store8",
+                    4 => "i64.store32",
+                    8 => "i64.store",
+                    _ => return Err("WIT integer width".into()),
+                };
+                locals.push_str("(local $number i64)");
+                format!(
+                    "{}
+                     (if (i32.lt_u (local.get $limit)(i32.const {bytes}))(then {FAIL}))
+                     (local.set $number (i64.load offset=8 (local.get $value)))
+                     (if (i32.or (i64.lt_s (local.get $number)(i64.const {min}))
+                                 (i64.gt_s (local.get $number)(i64.const {max})))(then {FAIL}))
+                     (if (local.get $p)(then ({store} (local.get $p)(local.get $number))))
+                     (i32.const {bytes})",
+                    require_tag(1)
+                )
+            }
+            Scalar::Bool => format!(
+                "{}
+                 (if (i32.eqz (local.get $limit))(then {FAIL}))
+                 (if (local.get $p)(then (i32.store8 (local.get $p)(call $truth (local.get $value)))))
+                 (i32.const 1)",
+                require_tag(2)
+            ),
+            Scalar::Bytes { .. } | Scalar::Utf8Bytes => {
+                locals.push_str("(local $length i32)");
+                let text = matches!(kind, Scalar::Bytes { utf8: true });
+                let put = if text { "$put_host_text" } else { "$put_string" };
+                let utf8 = if text {
+                    format!(
+                        "(if (i32.eqz (call $host_text_valid (local.get $value)))(then {FAIL}))"
+                    )
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{}
+                     (local.set $length (i32.load offset=4 (local.get $value)))
+                     (if (i32.lt_u (local.get $limit)(i32.const 4))(then {FAIL}))
+                     (if (i32.gt_u (local.get $length)(i32.sub (local.get $limit)(i32.const 4)))
+                       (then {FAIL}))
+                     {utf8}
+                     (if (local.get $p)(then (drop (call {put} (local.get $p)(local.get $value)))))
+                     (i32.add (local.get $length)(i32.const 4))",
+                    require_tag(3)
+                )
+            }
+            Scalar::Option(inner) => {
+                if matches!(**inner, Scalar::Option(_)) {
+                    return Err("WIT nested options need distinct presence tags".into());
+                }
+                let child = self.encode(inner, functions)?;
+                locals.push_str("(local $size i32)(local $part i32)");
+                format!(
+                    "(if (i32.eqz (local.get $limit))(then {FAIL}))
+                     (if (local.get $p)(then
+                       (i32.store8 (local.get $p)(i32.ne (local.get $value)(i32.const 0)))))
+                     (if (i32.eqz (local.get $value))(then (return (i32.const 1))))
+                     (local.set $size (i32.const 1))
+                     {}
+                     (local.get $size)",
+                    field(child, "(local.get $value)")
+                )
+            }
+            Scalar::List(inner) => {
+                let child = self.encode(inner, functions)?;
+                locals.push_str("(local $count i32)(local $index i32)(local $size i32)(local $part i32)");
+                format!(
+                    "{}
+                     (if (i32.lt_u (local.get $limit)(i32.const 4))(then {FAIL}))
+                     (local.set $count (i32.load offset=4 (local.get $value)))
+                     (if (i32.gt_u (local.get $count)(i32.const 4096))(then {FAIL}))
+                     (local.set $value (call $array_dense (local.get $value)))
+                     (if (local.get $p)(then (i32.store (local.get $p)(local.get $count))))
+                     (local.set $size (i32.const 4))
+                     (block $done (loop $items
+                       (br_if $done (i32.ge_u (local.get $index)(local.get $count)))
+                       {}
+                       (local.set $index (i32.add (local.get $index)(i32.const 1)))
+                       (br $items)))
+                     (local.get $size)",
+                    require_tag(4),
+                    field(child, "(call $array_item (local.get $value)(local.get $index))")
+                )
+            }
+            Scalar::Record(_) | Scalar::Tuple(_) => {
+                let (tag, fields): (_, Vec<_>) = match kind {
+                    Scalar::Record(fields) => (5, fields.iter().map(|(_, kind)| kind).collect()),
+                    Scalar::Tuple(fields) => (4, fields.iter().collect()),
+                    _ => unreachable!(),
+                };
+                locals.push_str("(local $size i32)(local $part i32)");
+                let mut body = require_tag(tag);
+                write!(
+                    body,
+                    "(if (i32.ne (i32.load offset=4 (local.get $value))(i32.const {}))(then {FAIL}))",
+                    fields.len()
+                )
+                .unwrap();
+                for (index, kind) in fields.into_iter().enumerate() {
+                    let child = self.encode(kind, functions)?;
+                    body.push_str(&field(
+                        child, &format!("(call $array_item (local.get $value)(i32.const {index}))")
+                    ));
+                }
+                body.push_str("(local.get $size)");
+                body
+            }
+            Scalar::JsonSymbolized => return Err("Symbolized JSON is a Host output".into()),
+            Scalar::JsonValue(depth) => format!(
+                "(call $write_json_value (local.get $value)(local.get $p)(local.get $limit)(i32.const {depth}))"
+            ),
+            Scalar::JsonFixed(bytes) => {
+                let n = bytes.len();
+                let stores = bytes.iter().enumerate().map(|(offset, byte)| {
+                    format!("(i32.store8 offset={offset} (local.get $p)(i32.const {byte}))")
+                }).collect::<String>();
+                format!("(if (i32.lt_u (local.get $limit)(i32.const {n}))(then {FAIL}))
+                    (if (local.get $p)(then {stores}))(i32.const {n})")
+            }
+            Scalar::D1Row => return Err("D1 rows are Host outputs".into()),
+        };
+        let id = self.names.len();
+        self.names.insert(kind.clone(), id);
+        writeln!(
+            functions,
+            "(func $wit_value_{id} (param $value i32)(param $p i32)(param $limit i32)(result i32)
+             {locals}{body})"
+        )
+        .unwrap();
+        Ok(id)
+    }
+}
+
+fn require_tag(tag: u8) -> String {
+    format!(
+        "(if (i32.eqz (local.get $value))(then {FAIL}))
+         (if (i32.ne (i32.and (i32.load (local.get $value))(i32.const 255))(i32.const {tag}))
+           (then {FAIL}))"
+    )
+}
+
+fn field(child: usize, value: &str) -> String {
+    format!(
+        "(local.set $part (call $wit_value_{child} {value}
+           (select (i32.add (local.get $p)(local.get $size))(i32.const 0)(local.get $p))
+           (i32.sub (local.get $limit)(local.get $size))))
+         (if (i32.lt_s (local.get $part)(i32.const 0))(then {FAIL}))
+         (local.set $size (i32.add (local.get $size)(local.get $part)))"
+    )
+}

@@ -1,0 +1,202 @@
+{
+  "Struct#each": [
+    {
+      "id": 0,
+      "nlocals": 3,
+      "nregs": 5,
+      "rlen": 1,
+      "clen": 0,
+      "ilen": 24,
+      "instructions": [
+        {"pc": 0, "op": "ENTER", "args": [1]},
+        {"pc": 4, "op": "MOVE", "args": [2, 1]},
+        {"pc": 7, "op": "SSEND0", "args": [3, 0]},
+        {"pc": 10, "op": "SEND0", "args": [3, 1]},
+        {"pc": 13, "op": "BLOCK", "args": [4, 0]},
+        {"pc": 16, "op": "SENDB", "args": [3, 2, 0]},
+        {"pc": 20, "op": "LOADSELF", "args": [3]},
+        {"pc": 22, "op": "RETURN", "args": [3]}
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": ["class", "members", "each"],
+      "debug_source_maps": [{"start": 0, "file": "mrbgems/mruby-struct/mrblib/struct.rb", "points": [[0, 13], [7, 14], [20, 17]]}],
+      "source_location": ["mrbgems/mruby-struct/mrblib/struct.rb", 13],
+      "local_names": [null, "block"],
+      "children": [1]
+    },
+    {
+      "id": 1,
+      "nlocals": 3,
+      "nregs": 7,
+      "rlen": 0,
+      "clen": 0,
+      "ilen": 21,
+      "instructions": [
+        {"pc": 0, "op": "ENTER", "args": [262144]},
+        {"pc": 4, "op": "GETUPVAR", "args": [3, 2, 0]},
+        {"pc": 8, "op": "MOVE", "args": [5, 1]},
+        {"pc": 11, "op": "SSEND", "args": [4, 0, 1]},
+        {"pc": 15, "op": "SEND", "args": [3, 1, 1]},
+        {"pc": 19, "op": "RETURN", "args": [3]}
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": ["[]", "call"],
+      "debug_source_maps": [{"start": 0, "file": "mrbgems/mruby-struct/mrblib/struct.rb", "points": [[0, 14], [4, 15]]}],
+      "source_location": ["mrbgems/mruby-struct/mrblib/struct.rb", 14],
+      "local_names": ["field", null],
+      "children": []
+    }
+  ],
+  "Struct#each_pair": [
+    {
+      "id": 0,
+      "nlocals": 3,
+      "nregs": 5,
+      "rlen": 1,
+      "clen": 0,
+      "ilen": 24,
+      "instructions": [
+        {"pc": 0, "op": "ENTER", "args": [1]},
+        {"pc": 4, "op": "MOVE", "args": [2, 1]},
+        {"pc": 7, "op": "SSEND0", "args": [3, 0]},
+        {"pc": 10, "op": "SEND0", "args": [3, 1]},
+        {"pc": 13, "op": "BLOCK", "args": [4, 0]},
+        {"pc": 16, "op": "SENDB", "args": [3, 2, 0]},
+        {"pc": 20, "op": "LOADSELF", "args": [3]},
+        {"pc": 22, "op": "RETURN", "args": [3]}
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": ["class", "members", "each"],
+      "debug_source_maps": [{"start": 0, "file": "mrbgems/mruby-struct/mrblib/struct.rb", "points": [[0, 26], [7, 27], [20, 30]]}],
+      "source_location": ["mrbgems/mruby-struct/mrblib/struct.rb", 26],
+      "local_names": [null, "block"],
+      "children": [1]
+    },
+    {
+      "id": 1,
+      "nlocals": 3,
+      "nregs": 8,
+      "rlen": 0,
+      "clen": 0,
+      "ilen": 27,
+      "instructions": [
+        {"pc": 0, "op": "ENTER", "args": [262144]},
+        {"pc": 4, "op": "GETUPVAR", "args": [3, 2, 0]},
+        {"pc": 8, "op": "MOVE", "args": [4, 1]},
+        {"pc": 11, "op": "SEND0", "args": [4, 0]},
+        {"pc": 14, "op": "MOVE", "args": [6, 1]},
+        {"pc": 17, "op": "SSEND", "args": [5, 1, 1]},
+        {"pc": 21, "op": "SEND", "args": [3, 2, 2]},
+        {"pc": 25, "op": "RETURN", "args": [3]}
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": ["to_sym", "[]", "call"],
+      "debug_source_maps": [{"start": 0, "file": "mrbgems/mruby-struct/mrblib/struct.rb", "points": [[0, 27], [4, 28]]}],
+      "source_location": ["mrbgems/mruby-struct/mrblib/struct.rb", 27],
+      "local_names": ["field", null],
+      "children": []
+    }
+  ],
+  "Struct#select": [
+    {
+      "id": 0,
+      "nlocals": 4,
+      "nregs": 6,
+      "rlen": 1,
+      "clen": 0,
+      "ilen": 31,
+      "instructions": [
+        {"pc": 0, "op": "ENTER", "args": [1]},
+        {"pc": 4, "op": "MOVE", "args": [2, 1]},
+        {"pc": 7, "op": "ARRAY", "args": [4, 0]},
+        {"pc": 10, "op": "MOVE", "args": [3, 4]},
+        {"pc": 13, "op": "SSEND0", "args": [4, 0]},
+        {"pc": 16, "op": "SEND0", "args": [4, 1]},
+        {"pc": 19, "op": "BLOCK", "args": [5, 0]},
+        {"pc": 22, "op": "SENDB", "args": [4, 2, 0]},
+        {"pc": 26, "op": "MOVE", "args": [4, 3]},
+        {"pc": 29, "op": "RETURN", "args": [4]}
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": ["class", "members", "each"],
+      "debug_source_maps": [{"start": 0, "file": "mrbgems/mruby-struct/mrblib/struct.rb", "points": [[0, 39], [7, 40], [13, 41], [26, 45]]}],
+      "source_location": ["mrbgems/mruby-struct/mrblib/struct.rb", 39],
+      "local_names": [null, "block", "ary"],
+      "children": [1]
+    },
+    {
+      "id": 1,
+      "nlocals": 4,
+      "nregs": 7,
+      "rlen": 0,
+      "clen": 0,
+      "ilen": 47,
+      "instructions": [
+        {"pc": 0, "op": "ENTER", "args": [262144]},
+        {"pc": 4, "op": "MOVE", "args": [5, 1]},
+        {"pc": 7, "op": "SSEND", "args": [4, 0, 1]},
+        {"pc": 11, "op": "MOVE", "args": [3, 4]},
+        {"pc": 14, "op": "GETUPVAR", "args": [4, 2, 0]},
+        {"pc": 18, "op": "MOVE", "args": [5, 3]},
+        {"pc": 21, "op": "SEND", "args": [4, 1, 1]},
+        {"pc": 25, "op": "JMPNOT", "args": [4, 14]},
+        {"pc": 29, "op": "GETUPVAR", "args": [4, 3, 0]},
+        {"pc": 33, "op": "MOVE", "args": [5, 3]},
+        {"pc": 36, "op": "SEND", "args": [4, 2, 1]},
+        {"pc": 40, "op": "JMP", "args": [2]},
+        {"pc": 43, "op": "LOADNIL", "args": [4]},
+        {"pc": 45, "op": "RETURN", "args": [4]}
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": ["[]", "call", "push"],
+      "debug_source_maps": [{"start": 0, "file": "mrbgems/mruby-struct/mrblib/struct.rb", "points": [[0, 41], [4, 42], [14, 43]]}],
+      "source_location": ["mrbgems/mruby-struct/mrblib/struct.rb", 41],
+      "local_names": ["field", null, "val"],
+      "children": []
+    }
+  ],
+  "Struct#dig": [
+    {
+      "id": 0,
+      "nlocals": 5,
+      "nregs": 8,
+      "rlen": 0,
+      "clen": 0,
+      "ilen": 59,
+      "instructions": [
+        {"pc": 0, "op": "ENTER", "args": [266240]},
+        {"pc": 4, "op": "MOVE", "args": [6, 1]},
+        {"pc": 7, "op": "SSEND", "args": [5, 0, 1]},
+        {"pc": 11, "op": "MOVE", "args": [4, 5]},
+        {"pc": 14, "op": "MOVE", "args": [5, 2]},
+        {"pc": 17, "op": "SEND0", "args": [5, 1]},
+        {"pc": 20, "op": "LOADI_0", "args": [6]},
+        {"pc": 22, "op": "SEND", "args": [5, 2, 1]},
+        {"pc": 26, "op": "JMPNOT", "args": [5, 24]},
+        {"pc": 30, "op": "MOVE", "args": [5, 4]},
+        {"pc": 33, "op": "MOVE", "args": [6, 5]},
+        {"pc": 36, "op": "JMPNIL", "args": [6, 11]},
+        {"pc": 40, "op": "LOADNIL", "args": [6]},
+        {"pc": 42, "op": "MOVE", "args": [7, 2]},
+        {"pc": 45, "op": "ARYCAT", "args": [6]},
+        {"pc": 47, "op": "SEND", "args": [5, 3, 15]},
+        {"pc": 51, "op": "JMP", "args": [3]},
+        {"pc": 54, "op": "MOVE", "args": [5, 4]},
+        {"pc": 57, "op": "RETURN", "args": [5]}
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": ["[]", "size", ">", "dig"],
+      "debug_source_maps": [{"start": 0, "file": "mrbgems/mruby-struct/mrblib/struct.rb", "points": [[0, 61], [4, 62], [14, 63], [28, 64], [52, 66]]}],
+      "source_location": ["mrbgems/mruby-struct/mrblib/struct.rb", 61],
+      "local_names": ["idx", "args", null, "n"],
+      "children": []
+    }
+  ]
+}

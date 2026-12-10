@@ -1,0 +1,10 @@
+import main from './release/app.wasm';
+import full from './release/full.wasm';
+import arrayAot from './array-aot.wasm';
+import arrayVM from './array-vm.wasm';
+import cases from './cases.json';
+import contract from './application.json';
+import {verify} from './check.mjs';
+import {instantiate} from './release/app.mjs';
+import {instantiate as instantiateFull} from './release/vm/d25b922b5b7b857b.mjs';
+export default {async test(){console.log(JSON.stringify(await verify({main,full,arrayAot,arrayVM,instantiate,instantiateFull,cases,contract})));}};

@@ -1,0 +1,420 @@
+{
+  "schema": "rack-byte-boundary-v1",
+  "source": "host/rack-boundary.rb",
+  "sha256": "7d61e7303d564004e1dd010b6c8112bd369bf02625063c093f654cd6eead6f1e",
+  "methods": {
+    "Host::Rack::Boundary#initialize": {
+      "nlocals": 3,
+      "nregs": 4,
+      "rlen": 0,
+      "clen": 0,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            262144
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "MOVE",
+          "args": [
+            3,
+            1
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "SETIV",
+          "args": [
+            3,
+            0
+          ]
+        },
+        {
+          "pc": 10,
+          "op": "RETURN",
+          "args": [
+            3
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "@app"
+      ],
+      "children": []
+    },
+    "Host::Rack::Boundary#call": {
+      "nlocals": 3,
+      "nregs": 9,
+      "rlen": 1,
+      "clen": 0,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            262144
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "MOVE",
+          "args": [
+            3,
+            1
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "BLOCK",
+          "args": [
+            4,
+            0
+          ]
+        },
+        {
+          "pc": 10,
+          "op": "SENDB",
+          "args": [
+            3,
+            0,
+            0
+          ]
+        },
+        {
+          "pc": 14,
+          "op": "MOVE",
+          "args": [
+            3,
+            1
+          ]
+        },
+        {
+          "pc": 17,
+          "op": "STRING",
+          "args": [
+            4,
+            0
+          ]
+        },
+        {
+          "pc": 20,
+          "op": "GETCONST",
+          "args": [
+            5,
+            3
+          ]
+        },
+        {
+          "pc": 23,
+          "op": "GETMCNST",
+          "args": [
+            5,
+            2
+          ]
+        },
+        {
+          "pc": 26,
+          "op": "GETMCNST",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 29,
+          "op": "MOVE",
+          "args": [
+            6,
+            1
+          ]
+        },
+        {
+          "pc": 32,
+          "op": "STRING",
+          "args": [
+            7,
+            0
+          ]
+        },
+        {
+          "pc": 35,
+          "op": "SEND",
+          "args": [
+            6,
+            4,
+            1
+          ]
+        },
+        {
+          "pc": 39,
+          "op": "SEND0",
+          "args": [
+            6,
+            5
+          ]
+        },
+        {
+          "pc": 42,
+          "op": "SEND0",
+          "args": [
+            6,
+            6
+          ]
+        },
+        {
+          "pc": 45,
+          "op": "SEND",
+          "args": [
+            5,
+            7,
+            1
+          ]
+        },
+        {
+          "pc": 49,
+          "op": "SEND",
+          "args": [
+            3,
+            8,
+            2
+          ]
+        },
+        {
+          "pc": 53,
+          "op": "GETIV",
+          "args": [
+            3,
+            9
+          ]
+        },
+        {
+          "pc": 56,
+          "op": "MOVE",
+          "args": [
+            4,
+            1
+          ]
+        },
+        {
+          "pc": 59,
+          "op": "SEND",
+          "args": [
+            3,
+            10,
+            1
+          ]
+        },
+        {
+          "pc": 63,
+          "op": "RETURN",
+          "args": [
+            3
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [
+        {
+          "type": 0,
+          "bytes": "7261636b2e696e707574"
+        }
+      ],
+      "symbols": [
+        "each",
+        "Input",
+        "Rack",
+        "Host",
+        "[]",
+        "read",
+        "b",
+        "new",
+        "[]=",
+        "@app",
+        "call"
+      ],
+      "children": [
+        {
+          "nlocals": 4,
+          "nregs": 9,
+          "rlen": 0,
+          "clen": 0,
+          "instructions": [
+            {
+              "pc": 0,
+              "op": "ENTER",
+              "args": [
+                524288
+              ]
+            },
+            {
+              "pc": 4,
+              "op": "MOVE",
+              "args": [
+                4,
+                1
+              ]
+            },
+            {
+              "pc": 7,
+              "op": "STRING",
+              "args": [
+                5,
+                0
+              ]
+            },
+            {
+              "pc": 10,
+              "op": "SEND",
+              "args": [
+                4,
+                0,
+                1
+              ]
+            },
+            {
+              "pc": 14,
+              "op": "SEND0",
+              "args": [
+                4,
+                1
+              ]
+            },
+            {
+              "pc": 17,
+              "op": "JMPNOT",
+              "args": [
+                4,
+                10
+              ]
+            },
+            {
+              "pc": 21,
+              "op": "MOVE",
+              "args": [
+                4,
+                2
+              ]
+            },
+            {
+              "pc": 24,
+              "op": "GETCONST",
+              "args": [
+                5,
+                2
+              ]
+            },
+            {
+              "pc": 27,
+              "op": "SEND",
+              "args": [
+                4,
+                3,
+                1
+              ]
+            },
+            {
+              "pc": 31,
+              "op": "JMPNOT",
+              "args": [
+                4,
+                23
+              ]
+            },
+            {
+              "pc": 35,
+              "op": "GETUPVAR",
+              "args": [
+                5,
+                1,
+                0
+              ]
+            },
+            {
+              "pc": 39,
+              "op": "MOVE",
+              "args": [
+                6,
+                1
+              ]
+            },
+            {
+              "pc": 42,
+              "op": "MOVE",
+              "args": [
+                7,
+                2
+              ]
+            },
+            {
+              "pc": 45,
+              "op": "SEND0",
+              "args": [
+                7,
+                4
+              ]
+            },
+            {
+              "pc": 48,
+              "op": "MOVE",
+              "args": [
+                4,
+                7
+              ]
+            },
+            {
+              "pc": 51,
+              "op": "SEND",
+              "args": [
+                5,
+                5,
+                2
+              ]
+            },
+            {
+              "pc": 55,
+              "op": "JMP",
+              "args": [
+                2
+              ]
+            },
+            {
+              "pc": 58,
+              "op": "LOADNIL",
+              "args": [
+                4
+              ]
+            },
+            {
+              "pc": 60,
+              "op": "RETURN",
+              "args": [
+                4
+              ]
+            }
+          ],
+          "catch_handlers": [],
+          "pool": [
+            {
+              "type": 0,
+              "bytes": "2e"
+            }
+          ],
+          "symbols": [
+            "include?",
+            "!",
+            "String",
+            "is_a?",
+            "b",
+            "[]="
+          ],
+          "children": []
+        }
+      ]
+    }
+  }
+}

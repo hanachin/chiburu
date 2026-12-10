@@ -1,0 +1,17 @@
+{
+  "schema": "typed-block-relations-v2",
+  "producer": "zero_arg_self_class_constant_return",
+  "array": "saved_frozen_array_of_symbols",
+  "block": "direct_non_escaping",
+  "self": "lexical",
+  "consumers": {
+    "collect": {
+      "mapping": "Array#collect",
+      "body_sha256": "0b0130d00f82203001d67556bd2358c65352d0f22d218dd1efdee025384872f2"
+    },
+    "map": {
+      "mapping": "Array#map",
+      "body_sha256": "6b1e3350382459496d7f3810bc6cc27f3d83a913248cd29a1cb80558d55fa70e"
+    }
+  }
+}

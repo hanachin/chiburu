@@ -1,0 +1,34 @@
+{
+  "schema": "chiburu.native-folded-ir",
+  "version": 1,
+  "fields": [
+    {
+      "kind": "function",
+      "id": "app_call",
+      "params": [["env", "i64"]],
+      "locals": [["argv", "i32"]],
+      "results": ["i32", "i64", "i64"],
+      "exports": ["app_call"],
+      "body": [
+        {"op": "local_set", "arguments": ["argv"], "children": [
+          {"op": "call", "arguments": ["alloc"], "children": [
+            {"op": "i32_const", "arguments": [8]}
+          ]}
+        ]},
+        {"op": "i64_store", "arguments": [0, 8], "children": [
+          {"op": "local_get", "arguments": ["argv"]},
+          {"op": "local_get", "arguments": ["env"]}
+        ]},
+        {"op": "call", "arguments": ["App_call"], "children": [
+          {"op": "i32_const", "arguments": [0]},
+          {"op": "i64_const", "arguments": [8]},
+          {"op": "local_get", "arguments": ["argv"]},
+          {"op": "i32_const", "arguments": [1]},
+          {"op": "i64_const", "arguments": [0]},
+          {"op": "i64_const", "arguments": [0]},
+          {"op": "i64_const", "arguments": [0]}
+        ]}
+      ]
+    }
+  ]
+}

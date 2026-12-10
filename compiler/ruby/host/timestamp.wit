@@ -1,0 +1,16 @@
+package chiburu:timestamp@0.2.0;
+
+// POSIX wall-clock time. Seconds are floor(epoch), nanoseconds in 0..999999999.
+// No leap-second encoding or monotonic-clock guarantee. Precision is provider-dependent.
+// The current typed-buffer profile limits s64 to Ruby int61.
+interface timestamp {
+  record instant { seconds: s64, nanoseconds: u32 }
+  now: func() -> result<instant, string>;
+  // Host local-zone rules. Offset is seconds east of UTC, in -86399..86399.
+  local-offset: func(seconds: s64) -> result<s32, string>;
+  // Interpret wall-clock fields in the host's local time zone.
+  local-epoch: func(year: s32, month: s32, day: s32, hour: s32, minute: s32, second: s32) -> result<s64, string>;
+  // 0 or 1. The JS provider uses the existing current-year standard-offset rule.
+  local-dst: func(seconds: s64) -> result<s32, string>;
+}
+world timestamp-host { import timestamp; }

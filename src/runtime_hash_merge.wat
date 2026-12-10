@@ -1,0 +1,22 @@
+;; Both inputs already own their stored keys. Keep the original key on overwrite.
+(func $runtime_hash_merge (param $target i32)(param $source i32)
+ (local $entry i32)
+ (if (i32.eq (local.get $target)(local.get $source))(then (return)))
+ (local.set $entry (i32.load offset=16 (local.get $source)))
+ (block $done (loop $entries
+  (br_if $done (i32.eqz (local.get $entry)))
+  (drop (call $runtime_hash_put (local.get $target)(i32.load offset=4 (local.get $entry))
+    (i32.load offset=8 (local.get $entry))(i32.const 1)))
+  (local.set $entry (i32.load offset=12 (local.get $entry)))
+  (br $entries))))
+(func $runtime_hash_merge_entries (param $target i32)(param $entries i32)
+ (local $i i32)(local $size i32)
+ (local.set $size (i32.load offset=4 (local.get $entries)))
+ (block $done (loop $next
+  (br_if $done (i32.ge_u (local.get $i)(local.get $size)))
+  (drop (call $runtime_hash_put (local.get $target)
+    (call $array_item (local.get $entries)(local.get $i))
+    (call $array_item (local.get $entries)(i32.add (local.get $i)(i32.const 1)))
+    (i32.const 1)))
+  (local.set $i (i32.add (local.get $i)(i32.const 2)))
+  (br $next))))

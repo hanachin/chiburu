@@ -1,0 +1,5322 @@
+{
+  "schema": "chiburu.native-function-signatures",
+  "functions": {
+    "alloc": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "app_array_concat_copy": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_array_get": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_array_index": {
+      "params": [
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_array_new": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_array_post_get": {
+      "params": [
+        "i64",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_array_push": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_array_set": {
+      "params": [
+        "i64",
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_array_size": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_array_slice_copy": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_collection_mutable": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+
+      ]
+    },
+    "app_collection_ptr": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "app_collection_reserve": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+
+      ]
+    },
+    "app_hash_assoc": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_clear": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_clone": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_compact": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_compact_mut": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_copy": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_default": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_default_proc": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_delete": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_empty?": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_equal": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_except": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_fetch": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_fetch_default": {
+      "params": [
+        "i64",
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_fetch_values": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_find": {
+      "params": [
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "app_hash_freeze": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_frozen": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_has_key": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_has_value": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_identity": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_invert": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_key": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_key_equal": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "app_hash_key_valid": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+
+      ]
+    },
+    "app_hash_keys": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_lookup": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64"
+      ]
+    },
+    "app_hash_merge": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_merge_mut": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_new": {
+      "params": [
+        "i32",
+        "i64",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_rassoc": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_rehash": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_replace": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_set": {
+      "params": [
+        "i64",
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_set_default": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_set_default_proc": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_shift": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_size": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_slice": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_slice!": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_store": {
+      "params": [
+        "i64",
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_subset": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_subset_pred": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "app_hash_subset_strict": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_superset": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_superset_strict": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_to_a": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_value_equal": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "app_hash_values": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_hash_values_at": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "app_integer_to_s": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "array_length": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "array_set_existing": {
+      "params": [
+        "i64",
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "base64_binary": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "base64_decode": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i32"
+      ]
+    },
+    "base64_digit": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "base64_encode": {
+      "params": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "base64_encode_lines": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "base64_end": {
+      "params": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "base64_value": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "binary_float_load": {
+      "params": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "f64"
+      ]
+    },
+    "binary_float_store": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "f64"
+      ],
+      "results": [
+
+      ]
+    },
+    "binary_integer_load": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "binary_integer_store": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i64"
+      ],
+      "results": [
+
+      ]
+    },
+    "bytes_equal": {
+      "params": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "core46_abs": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "core46_array_empty": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "core46_chomp": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "core46_chomp_default": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "core46_chop": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "core46_copy": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "core46_even": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "core46_hash_empty": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "core46_hash_length": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "core46_identity": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "core46_negative": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "core46_odd": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "core46_positive": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "core46_pred": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "core46_reverse": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "core46_succ": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "core46_zero": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "core_fixed_send": {
+      "params": [
+        "i32",
+        "i64",
+        "i32",
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "core_internal_send": {
+      "params": [
+        "i32",
+        "i64",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "false_value": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "hash_get": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "hash_set_existing": {
+      "params": [
+        "i64",
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "host_read": {
+      "params": [
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "index_get": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "index_set": {
+      "params": [
+        "i64",
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "init_header": {
+      "params": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+
+      ]
+    },
+    "int_add": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "int_div": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "int_equal": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "int_ge": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "int_gt": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "int_le": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "int_lt": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "int_mul": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "int_sub": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "integer_nil_equal": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "new_array": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "new_exception": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "new_hash": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "new_hash_key_error": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "new_runtime_error": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "new_zero_division_error": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "singleton_and": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "singleton_equal": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "singleton_or": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "singleton_xor": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "string_boundary": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "string_bytesize": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "string_concat": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "string_copy": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "string_empty": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "string_includes": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "string_length": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "string_prefix": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "string_suffix": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "string_utf8_decode": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i32"
+      ]
+    },
+    "symbol_equal": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "value_eq": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "value_is_integer": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "value_nil": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_add": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_all_symbols": {
+      "params": [
+
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_array_add": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_array_builtin": {
+      "params": [
+        "i32",
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_array_change": {
+      "params": [
+        "i32",
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_array_copy": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_array_data": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_array_fill": {
+      "params": [
+        "i64",
+        "i32",
+        "i64",
+        "i64",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_array_fill_store": {
+      "params": [
+        "i64",
+        "i32",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_array_initialize": {
+      "params": [
+        "i32",
+        "i32",
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_array_new": {
+      "params": [
+        "i32",
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_array_set": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_array_slice": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_array_slice_bang": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_assignment_post": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+
+      ]
+    },
+    "vm_assignment_ref": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_backref_frame_enter": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+
+      ]
+    },
+    "vm_backref_get": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_backref_parent": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_backref_record": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_backref_set": {
+      "params": [
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_backref_special": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_base64_decode": {
+      "params": [
+        "i64",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_base64_encode": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_base64_encode_lines": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_box_float": {
+      "params": [
+        "f64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_case_append": {
+      "params": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_case_table": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i32"
+      ]
+    },
+    "vm_catch": {
+      "params": [
+        "i32",
+        "i32",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_cell": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_class": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_class_descendant": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_class_eq": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_class_value": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_class_value_saved": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_closure": {
+      "params": [
+        "i32",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_cmp_float_int": {
+      "params": [
+        "f64",
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_cmp_int_float": {
+      "params": [
+        "i64",
+        "f64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_cmp_result": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_collection_array_plus": {
+      "params": [
+        "i64",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_collection_enum_each": {
+      "params": [
+        "i64",
+        "i32",
+        "i32",
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_collection_enum_feed": {
+      "params": [
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_collection_enum_reset": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+
+      ]
+    },
+    "vm_collection_enum_result": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_collection_enum_resume": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_collection_enum_state": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_collection_enum_stop": {
+      "params": [
+        "i32",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_collection_equal": {
+      "params": [
+        "i64",
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_compare": {
+      "params": [
+        "i32",
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_constant": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_constant_defined": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_constant_saved": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_core_hash_array": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_core_hash_compact": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_core_hash_copy": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_core_hash_create": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_core_hash_delete": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_core_hash_merge": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_core_hash_replace": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_core_hash_values_at": {
+      "params": [
+        "i64",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_core_try_conversion": {
+      "params": [
+        "i64",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_coroutine_next": {
+      "params": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_decimal_add": {
+      "params": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+
+      ]
+    },
+    "vm_decimal_compare": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_decimal_mul": {
+      "params": [
+        "i32",
+        "i64"
+      ],
+      "results": [
+
+      ]
+    },
+    "vm_decimal_result": {
+      "params": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_decimal_set": {
+      "params": [
+        "i32",
+        "i64"
+      ],
+      "results": [
+
+      ]
+    },
+    "vm_decimal_shift": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+
+      ]
+    },
+    "vm_decimal_sub": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+
+      ]
+    },
+    "vm_define_ivar": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+
+      ]
+    },
+    "vm_definition_visibility": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_dynamic_symbol_entry": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_enclosing_block": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_enter": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_eql": {
+      "params": [
+        "i64",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_error": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_exception_class_name": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_exception_equal": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_exception_initialize": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_exception_inspect": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_exception_new": {
+      "params": [
+        "i32",
+        "i64",
+        "i32",
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_exec": {
+      "params": [
+        "i32",
+        "i64",
+        "i32",
+        "i32",
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_exec_body": {
+      "params": [
+        "i32",
+        "i64",
+        "i32",
+        "i32",
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_exec_object_body": {
+      "params": [
+        "i32",
+        "i64",
+        "i32",
+        "i32",
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_expanded_keyword_send": {
+      "params": [
+        "i64",
+        "i32",
+        "i64",
+        "i32",
+        "i32",
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_flatten": {
+      "params": [
+        "i64",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_flatten_walk": {
+      "params": [
+        "i64",
+        "i64",
+        "i32",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_float_bits_text": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_float_copy_digits": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+
+      ]
+    },
+    "vm_float_decimal": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_float_integer": {
+      "params": [
+        "f64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_float_render": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_float_to_int": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_format_quick_half": {
+      "params": [
+        "f64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_format_small_power": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "f64"
+      ]
+    },
+    "vm_frame_enter": {
+      "params": [
+        "i32",
+        "i64",
+        "i32",
+        "i32",
+        "i32",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_frame_event": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i64",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_hash": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_hash_clear_shift": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_hash_collection": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_hash_data": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_hash_default": {
+      "params": [
+        "i64",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_hash_equal": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_hash_equal_inserting": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_hash_except_array": {
+      "params": [
+        "i64",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_hash_get": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_hash_has_key": {
+      "params": [
+        "i64",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_hash_identity_index": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_hash_iteration": {
+      "params": [
+        "i64",
+        "i64",
+        "i64",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_hash_pattern": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_hash_proc_valid": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_hash_query": {
+      "params": [
+        "i64",
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_hash_rehash": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_hash_set": {
+      "params": [
+        "i64",
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_hash_set_at": {
+      "params": [
+        "i64",
+        "i64",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_hash_set_default": {
+      "params": [
+        "i64",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_hash_subset": {
+      "params": [
+        "i64",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_hex": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_index_set_dispatch": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_inspect": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_inspect_body": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_inspect_location": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_inspect_native": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_inspect_signature": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_instance": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_int_multiply": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_integer_base_text": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_integer_bits": {
+      "params": [
+        "i32",
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_integer_chr_encoding": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_integer_chr_label": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_integer_divide": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_integer_modulo": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_integer_sqrt": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_integer_width": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_is_a": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_is_a_saved": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_is_numeric": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_join": {
+      "params": [
+        "i64",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_key_code": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_key_equal": {
+      "params": [
+        "i64",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_key_find": {
+      "params": [
+        "i64",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_key_find_code": {
+      "params": [
+        "i64",
+        "i64",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_key_seed": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_keyword": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_keyword_slot": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_keywords_left": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_kind": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_lexical": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_lexical_block_given": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_lexical_root": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_lexical_super_current": {
+      "params": [
+
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_lexical_super_enter": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_lexical_super_get": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_lexical_super_restore": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+
+      ]
+    },
+    "vm_lexical_super_save": {
+      "params": [
+        "i32",
+        "i64"
+      ],
+      "results": [
+
+      ]
+    },
+    "vm_lookup": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_lookup_saved": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_missing_exception": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_missing_exception_reason": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_multiply_dispatch": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_name": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_name_error": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_name_saved": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_native_array_enum_next": {
+      "params": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_native_array_enum_supported": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_native_enum": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_native_enum_argc": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_native_enum_args": {
+      "params": [
+        "i64",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_native_enum_argv": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_native_enum_name": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_native_frame": {
+      "params": [
+        "i32",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_native_hash_get": {
+      "params": [
+        "i64",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_native_hash_send": {
+      "params": [
+        "i64",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_native_mutex": {
+      "params": [
+
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_native_mutex_arity_error": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_native_mutex_validate_yield": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_native_post": {
+      "params": [
+        "i32",
+        "i64",
+        "i64",
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_native_post_resume": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_native_proc": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_native_projection": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_native_send": {
+      "params": [
+        "i64",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_native_sequence": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_native_split_regexp_bad_state": {
+      "params": [
+
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_native_split_regexp_limit_error": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_native_stop": {
+      "params": [
+
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_native_string_split_regexp": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_number": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "f64"
+      ]
+    },
+    "vm_numeric_binary": {
+      "params": [
+        "i32",
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_numeric_cmp": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_numeric_index": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_numeric_round": {
+      "params": [
+        "i32",
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_numeric_unary": {
+      "params": [
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_numeric_value": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "f64"
+      ]
+    },
+    "vm_object_alias": {
+      "params": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_all_constant_names": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_ancestor_mixins": {
+      "params": [
+        "i32",
+        "i64",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+
+      ]
+    },
+    "vm_object_ancestors": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_append_ancestors": {
+      "params": [
+        "i32",
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+
+      ]
+    },
+    "vm_object_argary": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+
+      ]
+    },
+    "vm_object_arity_error": {
+      "params": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_array_has": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_array_has_from": {
+      "params": [
+        "i64",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_attachment": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_attribute": {
+      "params": [
+        "i64",
+        "i64",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_attributes": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_call_closure": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_class_below": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_class_compare": {
+      "params": [
+        "i32",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_class_entry": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_class_flags": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_class_has_base": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_class_name": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_class_name_id": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_class_new": {
+      "params": [
+        "i32",
+        "i32",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_class_variable": {
+      "params": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_class_variable_checked": {
+      "params": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_class_variable_conflict": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_class_variable_local": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_class_variable_names": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_constant": {
+      "params": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_constant_checked": {
+      "params": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_constant_error": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_constant_get": {
+      "params": [
+        "i64",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_constant_local": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_constant_names": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_constant_path": {
+      "params": [
+        "i64",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_copy": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_copy_class": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_copy_singleton": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+
+      ]
+    },
+    "vm_object_default_text": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_define_class": {
+      "params": [
+        "i64",
+        "i32",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_define_class_checked": {
+      "params": [
+        "i64",
+        "i32",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_define_method": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i64"
+      ],
+      "results": [
+
+      ]
+    },
+    "vm_object_dispatch_class": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_eval": {
+      "params": [
+        "i64",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_exec_body": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_exec_method": {
+      "params": [
+        "i32",
+        "i64",
+        "i32",
+        "i32",
+        "i64",
+        "i32",
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_full_ancestors": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_global_variables": {
+      "params": [
+
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_hook": {
+      "params": [
+        "i64",
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_include": {
+      "params": [
+        "i64",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_included_modules": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_ivar": {
+      "params": [
+        "i64",
+        "i32",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_ivar_name": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_ivar_present": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_ivar_slot": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_ivars": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_lexical_constant_checked": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_lexical_owner": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_list_method": {
+      "params": [
+        "i64",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+
+      ]
+    },
+    "vm_object_local_variables": {
+      "params": [
+
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_lookup": {
+      "params": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_lookup_mixins": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_lookup_own": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_method": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_method_arity": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_method_call": {
+      "params": [
+        "i64",
+        "i64",
+        "i32",
+        "i32",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_method_copy": {
+      "params": [
+        "i64",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_method_equal": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_method_inspect": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_method_names": {
+      "params": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_method_present": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_method_selector_equal": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_method_super": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_missing_message": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_missing_send": {
+      "params": [
+        "i64",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_native_class_method_barrier": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_nesting_copy": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_nesting_for": {
+      "params": [
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_nesting_push": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_new_class": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_parameters": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_receiver_description": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_record_nesting": {
+      "params": [
+        "i32",
+        "i64"
+      ],
+      "results": [
+
+      ]
+    },
+    "vm_object_remove_class_variable": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_remove_constant": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_remove_constant_error": {
+      "params": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_remove_methods": {
+      "params": [
+        "i64",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_rename_descendants": {
+      "params": [
+        "i32",
+        "i64",
+        "i64"
+      ],
+      "results": [
+
+      ]
+    },
+    "vm_object_respond_dispatch": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_respond_to": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_saved_lexical_class_owner": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_saved_method_lookup": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_set_class_variable": {
+      "params": [
+        "i32",
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_set_constant": {
+      "params": [
+        "i32",
+        "i32",
+        "i64"
+      ],
+      "results": [
+
+      ]
+    },
+    "vm_object_set_constant_checked": {
+      "params": [
+        "i32",
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_set_visibility": {
+      "params": [
+        "i64",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_side_ivar": {
+      "params": [
+        "i64",
+        "i32",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_singleton": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_store_visibility": {
+      "params": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+
+      ]
+    },
+    "vm_object_subclasses": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_object_super": {
+      "params": [
+        "i64",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_object_undef_method": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_valid_attribute_name": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_valid_class_variable_name": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_valid_constant_name": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_valid_instance_variable_name": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_variable_owner": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_object_visibility": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_optional_count": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_original_value_eq": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_pack_float": {
+      "params": [
+        "i64",
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_pack_integer": {
+      "params": [
+        "i64",
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_parent": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_parent_saved": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_path_has": {
+      "params": [
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_path_push": {
+      "params": [
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_positional_count": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_pow10": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "f64"
+      ]
+    },
+    "vm_proc_arity": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_proc_call": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_proc_capture": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_proc_compose": {
+      "params": [
+        "i64",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_proc_curry": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_proc_curry_wrapper": {
+      "params": [
+        "i64",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_proc_inspect": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_proc_parameters": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_proc_strict_copy": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_promote_keywords": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i32"
+      ]
+    },
+    "vm_quote": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_quote_unicode": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_raise": {
+      "params": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_range_new": {
+      "params": [
+        "i64",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_regexp_options": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_resume": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_round_scalar": {
+      "params": [
+        "i32",
+        "f64"
+      ],
+      "results": [
+        "f64"
+      ]
+    },
+    "vm_scalar_compare": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_scalar_text": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_send": {
+      "params": [
+        "i64",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_send_vcall": {
+      "params": [
+        "i64",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_set_upvar": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i64"
+      ],
+      "results": [
+
+      ]
+    },
+    "vm_slice_bounds": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64",
+        "i32"
+      ]
+    },
+    "vm_splat": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_step": {
+      "params": [
+
+      ],
+      "results": [
+
+      ]
+    },
+    "vm_string": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_string_add": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_string_ascii": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_string_binary_copy": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_string_binary_quote": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_string_byte": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_string_char_length": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_string_char_offset": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_string_char_slice": {
+      "params": [
+        "i64",
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_string_chr": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_string_codepoint": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_string_compare": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_string_data": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_string_data_p": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_string_decode": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i32"
+      ]
+    },
+    "vm_string_decode_array": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_string_encode": {
+      "params": [
+        "i64",
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_string_encoding_mode": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_string_float": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_string_force_encoding": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_string_include": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_string_intern": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_string_label_equal": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_string_quote_decode": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i32"
+      ]
+    },
+    "vm_string_replace": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_string_setbyte": {
+      "params": [
+        "i64",
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_string_share": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_string_slice": {
+      "params": [
+        "i64",
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_string_succ_info": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_string_unicode_case": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_string_utf8_chr": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_string_writable_data": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_suspend_frame": {
+      "params": [
+        "i32",
+        "i32",
+        "i64",
+        "i32",
+        "i32",
+        "i64",
+        "i32",
+        "i32",
+        "i32",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_symbol_hash_label": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_symbol_needs_quotes": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_symbol_text": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_symbol_text_mode": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_tag_int": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_tag_same": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_text": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_text_concat": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_throw": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_throw_message": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_time_local_dst": {
+      "params": [
+        "f64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_time_local_epoch": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "f64"
+      ]
+    },
+    "vm_time_local_offset": {
+      "params": [
+        "f64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_time_now": {
+      "params": [
+
+      ],
+      "results": [
+        "f64"
+      ]
+    },
+    "vm_unicode_needs_escape": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_unpack_float": {
+      "params": [
+        "i64",
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_unpack_integer": {
+      "params": [
+        "i64",
+        "i64",
+        "i64",
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i32",
+        "i64",
+        "i64"
+      ]
+    },
+    "vm_unwind": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i64",
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_upvar": {
+      "params": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "vm_utf8_decode": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32",
+        "i32"
+      ]
+    },
+    "vm_utf8_write": {
+      "params": [
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "vm_visibility_scope_new": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "web_array_join": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "web_split_array_get": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "web_split_find": {
+      "params": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "web_string_data": {
+      "params": [
+        "i64"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "web_string_delete_prefix": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "web_string_delete_suffix": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "web_string_identity": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "web_string_lstrip": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "web_string_rstrip": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "web_string_slice": {
+      "params": [
+        "i64",
+        "i32",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "web_string_space": {
+      "params": [
+        "i32"
+      ],
+      "results": [
+        "i32"
+      ]
+    },
+    "web_string_split": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "web_string_split_limit": {
+      "params": [
+        "i64",
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "web_string_strip": {
+      "params": [
+        "i64",
+        "i64"
+      ],
+      "results": [
+        "i64"
+      ]
+    },
+    "web_string_trim": {
+      "params": [
+        "i64",
+        "i32"
+      ],
+      "results": [
+        "i64"
+      ]
+    }
+  }
+}

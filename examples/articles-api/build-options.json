@@ -1,0 +1,14 @@
+{
+  "capture": {
+    "gemfile": "examples/articles-api/Gemfile",
+    "preload_constants": ["Rack::Multipart", "Rack::MediaType"],
+    "environment": {"APP_ENV": "production", "RACK_ENV": "production"}
+  },
+  "required_request_fields": [
+    "REQUEST_METHOD", "SCRIPT_NAME", "PATH_INFO", "SERVER_NAME", "SERVER_PORT", "HTTP_HOST"
+  ],
+  "request_field_names": [
+    "REQUEST_METHOD", "SCRIPT_NAME", "PATH_INFO", "SERVER_NAME", "SERVER_PORT", "HTTP_HOST"
+  ],
+  "request_fields_utf8": true
+}

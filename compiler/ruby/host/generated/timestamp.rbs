@@ -1,0 +1,8 @@
+class Host
+  class Timestamp
+    def self.now: () -> { "seconds" => Integer, "nanoseconds" => Integer }
+    def self.local_offset: (Integer) -> Integer
+    def self.local_epoch: (Integer, Integer, Integer, Integer, Integer, Integer) -> Integer
+    def self.local_dst: (Integer) -> Integer
+  end
+end

@@ -1,0 +1,12 @@
+;; Shared raw IEEE-754 conversion; width/order validated by Ruby/adapters.
+(func $binary_float_store (param $p i32) (param $n i32) (param $big i32) (param $value f64)
+ (call $binary_integer_store (local.get $p) (local.get $n) (local.get $big)
+  (if (result i64) (i32.eq (local.get $n) (i32.const 4))
+   (then (i64.extend_i32_u (i32.reinterpret_f32 (f32.demote_f64 (local.get $value)))))
+   (else (i64.reinterpret_f64 (local.get $value))))))
+(func $binary_float_load (param $p i32) (param $n i32) (param $big i32) (result f64)
+ (local $bits i64)
+ (local.set $bits (call $binary_integer_load (local.get $p) (local.get $n) (local.get $big) (i32.const 0)))
+ (if (result f64) (i32.eq (local.get $n) (i32.const 4))
+  (then (f64.promote_f32 (f32.reinterpret_i32 (i32.wrap_i64 (local.get $bits)))))
+  (else (f64.reinterpret_i64 (local.get $bits)))))

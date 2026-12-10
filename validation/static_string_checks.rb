@@ -1,0 +1,506 @@
+# frozen_string_literal: true
+
+require_relative 'static_rack_checks'
+require 'tmpdir'
+
+module StaticStringChecks
+  def self.check_frozen_header_aliases
+    cases = %w[/append /replace /frozen].product(['', 'x', '沖縄', '0123456789'])
+    StaticRackChecks.compare('frozen-header-aliases', cases, oracle: :cruby, body: <<~'APP')
+      def call(env)
+        original = "a-long-header".dup.freeze
+        value = original.dup
+        alias_of_value = value
+        independent = value.dup
+        if env["PATH_INFO"] == "/append"
+          alias_of_value << env["QUERY_STRING"].to_s
+        elsif env["PATH_INFO"] == "/frozen"
+          begin
+            original.replace(env["QUERY_STRING"].to_s)
+          rescue FrozenError
+            alias_of_value.replace("frozen")
+          end
+        else
+          value.replace(env["QUERY_STRING"].to_s)
+        end
+        [200, {}, [[original, value, alias_of_value, independent,
+                     original.frozen?.to_s, value.frozen?.to_s,
+                     value.equal?(alias_of_value).to_s, value.equal?(independent).to_s].join("|")]]
+      end
+    APP
+
+    keys = %w[/first /second].product(['', 'ABC', '沖縄'])
+    StaticRackChecks.compare('frozen-key-identity', keys, oracle: :cruby, body: <<~'APP')
+      def call(env)
+        first = 'same-header-value'.dup.freeze
+        second = 'same-header-value'.dup.freeze
+        chosen = env['PATH_INFO'] == '/first' ? first : second
+        h = {chosen => env['QUERY_STRING'].to_s}
+        entry = h.shift
+        [200, {}, [entry[0].equal?(first).to_s, '|', entry[0].equal?(second).to_s, '|', entry[1]]]
+      end
+    APP
+  end
+
+  def self.check_terminal_capture
+    paths = ["/other", "/a/", "/a/one/two", "/a/沖縄", "/a/\xff".b, "/a/\n", "/a/x\n", "/a/x\ny", "/a/\n\n"]
+    StaticRackChecks.compare('terminal-wildcard-capture', paths.product(%w[binary text]),
+                             oracle: :cruby, includes: %w[prefix_capture_spans], body: <<~'RUBY')
+      def call(env)
+        path = env['PATH_INFO'].to_s.dup
+        path.force_encoding(env['QUERY_STRING'] == 'binary' ? Encoding::BINARY : Encoding::UTF_8)
+        found = /\A\/a\/(?<rest>.*?)\Z/.match(path)
+        [200, {}, found ? ['match:', found[0], '|', found[:rest]] : ['miss']]
+      rescue ArgumentError
+        [200, {}, ['invalid encoding']]
+      end
+    RUBY
+  end
+
+  def self.check_captureless_prefix
+    paths = ["/other", "/section", "/section/", "/section/a/b", "/section/沖縄",
+             "/section/\xff".b, "/section/\n", "/section/a\n", "/section/a\nb", "/section/\n\n"]
+    StaticRackChecks.compare('captureless-path-prefix', paths.product(%w[binary text]),
+                             oracle: :cruby, includes: %w[dotstar_spans], body: <<~'RUBY')
+      def call(env)
+        path = env['PATH_INFO'].to_s.dup
+        path.force_encoding(env['QUERY_STRING'] == 'binary' ? Encoding::BINARY : Encoding::UTF_8)
+        found = /\A(?-mix:(?-mix:\/section\/.*))\Z/.match(path)
+        return [200, {}, ['miss']] unless found
+
+        text = found[0]
+        [200, {}, ['match:', text, ':', found.captures.empty?.to_s, ':', text.encoding.name]]
+      rescue ArgumentError
+        [200, {}, ['invalid encoding']]
+      end
+    RUBY
+  end
+
+  def self.run
+    check_captureless_prefix
+    check_terminal_capture
+    check_frozen_header_aliases
+    case_inputs = ['ab', 'abBBaB', 'aBcDeFZZZ', '0123456789aBaB'].product(['', 'other'])
+    StaticRackChecks.compare('owned-ascii-conversion', case_inputs, oracle: :cruby, includes: %w[ascii_case], body: <<~'APP')
+      def call(env)
+        text = env['PATH_INFO'].to_s.b
+        replacement = env['QUERY_STRING'].to_s.b
+        text.replace(replacement) unless replacement.empty?
+        [200, {}, [text.downcase, '|', text.upcase, '|', text]]
+      end
+    APP
+
+    values = [['', ''], ['', '', 'form'], ['', 'replace', 'form'], ['', 'set'], ['', 'delete', 'form']]
+    StaticRackChecks.compare('optional-request-field', values, oracle: :cruby,
+      optional_request_fields: {'HTTP_X_SHIFT' => 'form'}, excludes: %w[scanner_run], body: <<~'APP')
+        require 'strscan'
+        def call(env)
+          value = env['HTTP_X_SHIFT']
+          if value && value.match?(/\Amultipart\//ni)
+            return [200, {}, [StringScanner.new(value).scan(/multipart/)]]
+          end
+          case env['QUERY_STRING']
+          when 'replace' then value.replace('multipart/mixed')
+          when 'set' then env['HTTP_X_SHIFT'] = 'different'
+          when 'delete' then env.delete('HTTP_X_SHIFT')
+          end
+          [200, {}, [env.key?('HTTP_X_SHIFT').to_s, '|', env['HTTP_X_SHIFT'].to_s, '|', value.to_s]]
+        end
+    APP
+
+    repeats = [
+      ['', 'A'], ['abc', ''], ['abc', '@'], ['abc', 'B'], ["a\0b", 'C'], ['沖縄', 'D'],
+      ["\xff\xfe", 'E'], ['x', 'Z'], ['x', "\xff"], ['xx', 'ABC']
+    ]
+    searches = [
+      ['', ''], ['', 'x'], ['abcabc', 'bc'], ['abc', 'd'], ["a\0b\0", "\0"],
+      ['abc', ''], ['ab', 'abc'], ['abc', 'abc'], ['海a海b', '海'], ['海a海b', "\xe6"],
+      ['海a海b', "\xb5"], ['🍎海🍎', "\x8d"], ["\xd1\xd1⓿a⓿", '⓿'],
+      ["\xf0☀\xf1☁", '☁'], ["\x81a\x81", "\x81"], ['a' * 512 + '海' + 'a' * 512, '海']
+    ]
+    searches = searches.product([0, 1, 2, 3, 4, 6, 10]).map { |(text, needle), width| [text, needle, 'x' * width] }
+    identity = [['ababaab', 'ab'], ['ab', 'z'], ['', ''], ["a\0b", "\0"], ['海山', '海']].map { |pair| [*pair, ''] }
+    binary_index = ['abcabc', 'a', '', "\0\xff"].product(['b', '', "\xff"], [''])
+
+    changes = %w[red blue other].product(%w[blue red])
+    StaticRackChecks.compare('ordered-field-predicates', changes, oracle: :cruby, excludes: %w[scanner_run], body: <<~'APP')
+      def call(env)
+        text = env['PATH_INFO'].to_s
+        before = text == 'red'
+        prefix = before ? text.start_with?('r') : text == 'blue'
+        text.replace(env['QUERY_STRING'].to_s)
+        [200, {}, [before.to_s, '/', prefix.to_s, '/', (text == 'red').to_s]]
+      end
+    APP
+
+    inputs = ['', 'x', 'ab', 'abc', '海ab', '海abc', 'abc!', 'b'].map { |text| [text, ''] }
+    StaticRackChecks.compare('validated-regexp-spans', inputs, oracle: :cruby, release_adapter: true, body: <<~'APP')
+      def call(env)
+        text = env['PATH_INFO'].to_s.dup.force_encoding(Encoding::UTF_8)
+        match = /(?<=a)b(c)?/.match(text)
+        return [200, {}, ['miss']] unless match
+        full = match.byteoffset(0)
+        optional = match.byteoffset(1)
+        first = text.byteslice(0, full[0]).length
+        code = begin
+          match.byteoffset(2)
+          'ok'
+        rescue IndexError
+          'range'
+        end
+        [200, {}, [full[0].to_s, ',', full[1].to_s, '/', optional[0].to_s, ',', optional[1].to_s, '/', first.to_s, '/', code]]
+      end
+    APP
+
+    StaticRackChecks.compare('literal-regexp-host-elision', [['/', ''], ['other', '']], oracle: :cruby, body: <<~'APP')
+      def call(env)
+        hit = /(?<=:)(?<word>[A-Z]+)(?<digits>[0-9]+)?/.match("海:AB", 1)
+        predicate = /(?<=day:)[a-z]{3}/i.match?("海day:Mon", -3)
+        saved = $&
+        miss = /(?<=:)[0-9]+/.match("海:AB")
+        parts = [hit[1], hit[2].nil?.to_s, saved.to_s, predicate.to_s, miss.nil?.to_s, $~.nil?.to_s]
+        [200, {}, [env['PATH_INFO'].to_s, *parts]]
+      end
+    APP
+
+    encoding_cases = ["a:b", "海:a", "\xff:a".b, ""].product(%w[utf8 ascii binary], %w[test search index past])
+    StaticRackChecks.compare('regexp-search-encoding', encoding_cases, oracle: :cruby, body: <<~'APP')
+      def call(env)
+        text = env['PATH_INFO'].to_s.dup
+        tag = env['QUERY_STRING']
+        if tag == 'utf8'
+          text.force_encoding(Encoding::UTF_8)
+        elsif tag == 'ascii'
+          text.force_encoding(Encoding::US_ASCII)
+        else
+          text.force_encoding(Encoding::BINARY)
+        end
+        operation = env['HTTP_X_SHIFT']
+        if operation == 'test'
+          result = /a/.match?(text).to_s
+        elsif operation == 'search'
+          match = /[:]/.match(text)
+          result = match ? match[0].encoding.name : 'miss'
+        elsif operation == 'index'
+          result = text.index(/[:]/).to_s
+        else
+          result = text.index(/[:]/, 99).to_s
+        end
+        [200, {}, [result]]
+      rescue ArgumentError => e
+        [200, {}, [e.message]]
+      end
+    APP
+
+    StaticRackChecks.compare('regexp-text-binding', ["x", "雪", "\xff".b].product(%w[utf8 ascii]),
+                             oracle: :cruby, body: <<~'APP')
+      def assign(text, tag)
+        @text = if tag == 'ascii'
+                  text.dup.force_encoding(Encoding::US_ASCII)
+                else
+                  text.dup.force_encoding(Encoding::UTF_8)
+                end
+      end
+
+      def call(env)
+        assign(env['PATH_INFO'].to_s, env['QUERY_STRING'])
+        [200, {}, [@text.encoding.name, '/', /x/.match?(@text).to_s]]
+      rescue ArgumentError => e
+        [200, {}, [e.message]]
+      end
+    APP
+
+    scanner_inputs = ['', "海AA12", 'xA', 'AA', "x\xff".b, "multipart/mixed; boundary=\"a\\\"b\"",
+                      "MuLtIpArT/form-data; B=\"\xff\"".b, 'multipart/text; name =x', 'multipart/text; name=""']
+    StaticRackChecks.compare('string-scanner', scanner_inputs.product(%w[header cursor anchor replace invalid literal]),
+                             oracle: :cruby, includes: %w[scanner_run byte_casecmp],
+                             source: File.join(__dir__, 'string_scanner_app.rb'))
+
+    StaticRackChecks.compare('ordered-byte-casecmp', [['Boundary', ''], ['OTHER', ''], ['', '']],
+                             oracle: :cruby, includes: %w[byte_casecmp], body: <<~'APP')
+      require 'strscan'
+
+      def call(env)
+        source = env['PATH_INFO'].to_s.b
+        scanner = StringScanner.new(source)
+        before = source.casecmp?('boundary')
+        source.replace('other'.b)
+        [200, {}, [before.to_s, '/', scanner.string.casecmp?('boundary').to_s]]
+      end
+    APP
+
+    media_types = ['', 'MULTIPART/mixed', 'text/plain', 'xmultipart/form-data', "\xff".b]
+    binary_prefixes = media_types + ["mUlTiPaRt/\xff".b, "\xffmultipart/".b, "multipart", "multi\0part/"]
+    StaticRackChecks.compare('binary-anchored-prefix', binary_prefixes.map { |type| [type, ''] },
+                             oracle: :cruby, release_adapter: true, body: <<~'APP')
+      def call(env)
+        text = env['PATH_INFO'].to_s.b
+        pattern = /\Amultipart\//ni
+        hit = pattern.match(text)
+        [200, {}, [pattern.match?(text).to_s, '|', hit ? hit[0] : 'miss']]
+      end
+    APP
+
+    StaticRackChecks.compare('string-regexp-predicate', media_types.map { |type| [type, ''] },
+                             oracle: :cruby, release_adapter: true, body: <<~'APP')
+      def call(env)
+        /keep/.match("keep")
+        first = env['PATH_INFO'].b.match?(/[Mm]/n)
+        type = first ? 'MULTIPART/mixed' : 'text/plain'
+        later = type.match?(/\Amultipart\//ni, 1)
+        [200, {}, [first ? 'hit' : 'miss', later ? 'hit' : 'miss', $&]]
+      end
+    APP
+
+    split_text = ['', 'first&  second& third', '  & &last', '&a&& b&', '海&  沖縄&  東京', "\tkeep& keep\t"]
+    StaticRackChecks.compare('split-element-mutation', split_text.map { |text| ['', text] },
+                             oracle: :cruby, release_adapter: true, body: <<~'APP')
+      def call(env)
+        parts = env['QUERY_STRING'].to_s.split('&')
+        parts.each do |part|
+          part.slice!(0, part.index(/[^ ]/) || part.length) if part.getbyte(0) == 32
+        end
+        [200, {}, [parts.join('|')]]
+      end
+    APP
+
+    slice_inputs = ['あいう', 'text', '', 'a'].product(%w[utf8 binary])
+    StaticRackChecks.compare('shared-slice-encoding', slice_inputs, oracle: :cruby, body: <<~'APP')
+      def slice(env, text)
+        env['app.text'] = text
+        text.slice!(0, 1)
+      end
+
+      def call(env)
+        text = env['PATH_INFO'].to_s.dup
+        if env['QUERY_STRING'] == 'utf8'
+          text.force_encoding(Encoding::UTF_8)
+        else
+          text.force_encoding(Encoding::BINARY)
+        end
+        original = text
+        removed = slice(env, text)
+        [200, {}, [original.bytesize.to_s, '/', removed.to_s.bytesize.to_s, '/', original.encoding.name]]
+      end
+    APP
+
+    subjects = ['', 'ab[c', '海[山🍎]', "a\xff[".b, "\0[", '字].']
+    class_offsets = subjects.product([0, 1, 2, 3, 4, 8]).map { |subject, width| [subject, 'x' * width] }
+    StaticRackChecks.compare('regexp-class-index', class_offsets, oracle: :cruby,
+                             includes: %w[char_class_index], body: <<~'APP')
+      def call(env)
+        source = env['PATH_INFO'].to_s
+        offset = env['QUERY_STRING'].to_s.bytesize - 3
+        text = source.dup.force_encoding(Encoding::UTF_8)
+        binary_position = source.b.index(/[^a-z]/, offset)
+        position = text.index(/[\[\]]/, offset)
+        text_other = text.index(/[^a-z]/, offset)
+        [200, {}, [binary_position.to_s, ':', position.to_s, ':', text_other.to_s]]
+      rescue ArgumentError => error
+        [200, {}, [error.message]]
+      end
+    APP
+
+    decimals = ['', '0000', '+0_tail', ' +123', ' -123', '1_234', '9' * 70, '-' + '9' * 70]
+    StaticRackChecks.compare('optional-decimal-comparison', %w[number nil constant].product(decimals),
+                             oracle: :cruby, body: <<~'APP')
+      def length(type, source)
+        case type
+        when 'number' then source.to_i
+        when 'nil' then nil
+        else 5
+        end
+      end
+
+      def call(env)
+        value = length(env['PATH_INFO'].to_s, env['QUERY_STRING'].to_s)
+        order = value.nil? ? 'nil' : (value < 5 ? 'low' : 'high')
+        [200, {}, [(0 == value).to_s, ':', (5 == value).to_s, ':', order]]
+      end
+    APP
+
+    sizes = [0, 1, 2, 511, 512, 16_500, 100_000]
+    StaticRackChecks.compare('loop-carried-registers', sizes.map { |n| ['', 'x' * n] }, oracle: :cruby, body: <<~'APP')
+      def count(text)
+        remaining = text.bytesize
+        total = 0
+        while remaining > 0
+          total = total + 1 if total < 100_001
+          remaining = remaining - 1
+        end
+        total
+      end
+
+      def call(env)
+        [200, {}, [count(env['QUERY_STRING'].to_s).to_s]]
+      end
+    APP
+
+    queries = ['plain', '%00', '%41', '%FF', '%C3%A9', '%INVALID', 'x%41h%C3%A9z']
+    StaticRackChecks.compare('hex-substitution-encoding', queries.map { |text| ['', text] },
+                             oracle: :cruby, release_adapter: true, body: <<~'APP')
+      def call(env)
+        raw = env['QUERY_STRING'].to_s.dup.force_encoding('US-ASCII')
+        enc = Encoding::UTF_8
+        decoded = raw.gsub(/%[a-fA-F\d]{2}/) { [$&[1, 2]].pack('H2').force_encoding(enc) }
+        [200, {}, [decoded.encoding.name, ':', decoded]]
+      end
+    APP
+
+    route_bytes = ["", "/a/", "/a/one", "/%61/two", "/a/a/b", "/a/a?", "/a/a#", "/a/沖縄", "/a/\xff", "/a/a\n", "/a/\n", "/a/\0"]
+    StaticRackChecks.compare('binary-prefix-capture', route_bytes.map { |path| [path, ''] }, oracle: :cruby, body: <<~'RUBY')
+      def call(env)
+        path = env['PATH_INFO'].b
+        found = /\A(?-mix:\/(?:a|%61)\/(?<part>[^\/\?#]+))\Z/.match(path)
+        [200, {}, [found ? found[1] : "miss"]]
+      end
+    RUBY
+
+    text_paths = route_bytes + ["\uFEFF/a/one", "/a/🍎", "/a/end\n\n", "a\ntext/foo", "海;text/x"]
+    StaticRackChecks.compare('utf8-regexp-spans', text_paths.map { |path| [path, ''] }, oracle: :cruby,
+                             includes: %w[prefix_capture_spans], body: <<~'RUBY')
+      def call(env)
+        path = env['PATH_INFO'].to_s.dup.force_encoding('UTF-8')
+        part = /\A(?-mix:\/(?:a|%61)\/(?<part>[^\/\?#]+))\Z/.match(path)
+        whole = /\A(?-mix:(?-mix:.*))\Z/.match(path)
+        root = /\A(?-mix:\/a\/)\Z/.match(path)
+        line = /^text\//.match(path)
+        separator = /[";,]/.match(path)
+        [200, {}, [part ? part[1] : '-', '|', whole ? whole[0] : '-', '|',
+                   root ? root[0] : '-', '|', line ? line[0] : '-', '|', separator ? separator[0] : '-']]
+      rescue ArgumentError => error
+        [200, {}, [error.message]]
+      end
+    RUBY
+
+    StaticRackChecks.compare('required-route-capture', text_paths.map { |path| [path, ''] }, oracle: :cruby,
+                             includes: %w[prefix_capture_spans], body: <<~'RUBY')
+      def call(env)
+        path = env['PATH_INFO'].to_s.dup.force_encoding(Encoding::UTF_8)
+        match = /\A(?-mix:\/(?:a|%61)\/(?<part>[^\/\?#]+))\Z/.match(path)
+        return [200, {}, ['no match']] unless match
+        path.replace('changed')
+        [200, {}, [match[:part], '|', match[0], '|', match[-1], '|', match[-2].nil?.to_s]]
+      rescue ArgumentError
+        [200, {}, ['invalid encoding']]
+      end
+    RUBY
+
+    StaticRackChecks.compare('private-append', ['abc', '沖縄', "\xff".b].product(['', 'abc', "\xff".b]),
+                             oracle: :cruby, body: <<~'RUBY')
+      def call(env)
+        left = env['PATH_INFO'].to_s.b
+        right = env['QUERY_STRING'].to_s.b
+        alias_of_left = left
+        result = left.concat(right)
+        alias_of_left << '!'.b
+        [200, {}, [left, ':', alias_of_left, ':', result.equal?(left).to_s, ':', right]]
+      end
+    RUBY
+
+    StaticRackChecks.compare('recursive-retag', [['ok', ''], ["\xff".b, ''], ['', '']], oracle: :cruby, body: <<~'APP')
+      def retag(value)
+        case value
+        when Array
+          value.each { |item| retag(item) }
+        when String
+          value.force_encoding(Encoding::UTF_8)
+        end
+      end
+      def call(env)
+        text = env['PATH_INFO'].b
+        retag([text, env['ABSENT']])
+        [200, {}, [text.encoding.name, ':', text.valid_encoding?.to_s]]
+      end
+    APP
+
+    inputs = %w[/discard /observe].product(['', 'plain', '&', '<a>&', "海'🍓&", "\xff&".b])
+    StaticRackChecks.compare('table-gsub-bang-result', inputs, oracle: :cruby,
+                             includes: %w[byte_substitute], body: <<~'APP')
+      def call(env)
+        text = env['QUERY_STRING'].to_s.b
+        alias_of_text = text
+        if env['PATH_INFO'] == '/discard'
+          text.gsub!(/[&<>']/, {'&'=>'&amp;', '<'=>'&lt;', '>'=>'&gt;', "'"=>'&#39;'})
+          status = 'discard'
+        else
+          returned = text.gsub!(/[&<>']/, {'&'=>'&amp;', '<'=>'&lt;', '>'=>'&gt;', "'"=>'&#39;'})
+          status = returned.nil? ? 'no-match' : 'matched'
+        end
+        [200, {}, [status, '|', text, '|', alias_of_text, '|', $&.to_s, '|', $~.nil?.to_s]]
+      end
+    APP
+
+    StaticRackChecks.compare('substitution-backref', [['xx', ''], ['yxy', ''], ['abc', '']], oracle: :cruby, body: <<~'APP')
+      def call(env)
+        input = env['PATH_INFO'].to_s.b
+        output = input.gsub(/[xy]/, {'x' => 'X', 'y' => 'Y'})
+        match = $~
+        captured = $&
+        repeated = $~
+        untouched = input.gsub(/[q]/, {'q' => 'Q'})
+        [200, {}, [output, ':', captured.to_s, ':', match.equal?(repeated).to_s, ':', $~.nil?.to_s, ':', untouched]]
+      end
+    APP
+
+    StaticRackChecks.compare('nullable-class-compare', [['/', ''], ['', '']], oracle: :cruby, body: <<~'APP')
+      def call(env)
+        by_path = env['PATH_INFO'] == self.class
+        by_header = env['HTTP_X_OPTIONAL'].eql?(self.class)
+        [200, {}, [by_path.to_s, ':', by_header.to_s]]
+      end
+    APP
+
+    StaticRackChecks.compare('string-repeat', repeats, source: File.join(__dir__, 'static_string_repeat.rb'))
+
+    bytes = (0..255).to_a
+    units = ['', *bytes.map { |byte| [byte].pack('C') }, bytes.pack('C*'), "abc\0def", 'hello world',
+             '⎛るあ🚲é⎠', 'る', "é\0🚲", "á𐀀",
+             "\xc0\xaf", "\xed\xa0\x80", "\xf4\x90\x80\x80", "\xe2\x82", "\xc3x", "a\xe2\x82\0z",
+             "\xf7\xbf\xbf\xbf", "\xe0\x80\x80", "\xf0\x80\x80\x80", "\xf8\x80\x80\x80", 'る🚲abc' * 240]
+    unit_cases = units.map { |value| [value, ''] }
+    utf8_units = File.join(__dir__, 'static_string_units.rb')
+    StaticRackChecks.compare('string-units-utf8', unit_cases, source: utf8_units)
+    Dir.mktmpdir('chiburu-string-units-') do |directory|
+      binary_units = File.join(directory, 'static_string_units_binary.rb')
+      File.write(binary_units, File.read(utf8_units).sub('.dup.force_encoding(Encoding::UTF_8)', '.b'))
+      StaticRackChecks.compare('string-units-binary', unit_cases, source: binary_units)
+    end
+
+    StaticRackChecks.compare('string-search', searches, includes: %w[string_index string_rindex string_needle_slice string_order], body: <<~'RUBY')
+
+        def call(env)
+          text = env['PATH_INFO'].to_s.dup.force_encoding('UTF-8')
+          needle = env['QUERY_STRING'].to_s.dup.force_encoding('UTF-8')
+          offset = env['HTTP_X_SHIFT'].to_s.bytesize - 3
+          first = text.index(needle, offset)
+          last = text.rindex(needle, offset)
+          tail = text.rindex(needle)
+          slice = text[needle]
+          [200, {}, [first.to_s, ':', last.to_s, ':', tail.to_s, ':',
+            (text <=> needle).to_s, ':', slice.nil?.to_s, ':', slice.to_s]]
+        end
+    RUBY
+
+    StaticRackChecks.compare('string-slice-identity', identity, includes: %w[string_needle_slice], excludes: %w[string_index string_rindex string_order], body: <<~'RUBY')
+
+        def call(env)
+          text = env['PATH_INFO'].to_s.dup
+          needle = env['QUERY_STRING'].to_s.dup
+          piece = text.slice(needle)
+          needle.replace('changed')
+          text.replace('changed')
+          [200, {}, [piece.nil?.to_s, ':', piece.to_s]]
+        end
+    RUBY
+
+    StaticRackChecks.compare('string-index-only', binary_index, includes: %w[string_index], excludes: %w[string_rindex string_needle_slice string_order], body: <<~'RUBY')
+
+        def call(env)
+          text = env['PATH_INFO'].to_s.b
+          needle = env['QUERY_STRING'].to_s.b
+          [200, {}, [text.index(needle).to_s]]
+        end
+    RUBY
+  end
+end

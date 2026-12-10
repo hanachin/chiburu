@@ -1,0 +1,48 @@
+import assert from "node:assert/strict";
+import {DatabaseSync} from "node:sqlite";
+import {readFile} from "node:fs/promises";
+import {pathToFileURL} from "node:url";
+import {join} from "node:path";
+
+const dir = process.argv[2];
+const {instantiate} = await import(pathToFileURL(join(dir, "app.mjs")));
+const wasm = await WebAssembly.compile(await readFile(join(dir, "app.wasm")));
+const db = new DatabaseSync(":memory:");
+db.exec("CREATE TABLE posts(id INTEGER PRIMARY KEY, slug TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL)");
+const DB = {
+  prepare(sql) {
+    const statement = db.prepare(sql);
+    return {
+      async run() {
+        return {success: true, results: statement.all(), meta: {changes: 0, last_row_id: 0}};
+      },
+      bind(...params) {
+        return {async first() { return statement.get(...params) ?? null; }};
+      }
+    };
+  }
+};
+const inserts = [null, "one", '沖縄<&>"\'', "three", "four"];
+const titles = [];
+for (const [index, title] of inserts.entries()) {
+  if (title !== null) {
+    db.prepare("INSERT INTO posts(slug, title, body) VALUES(?, ?, ?)").run("p" + index, title, "<本文>");
+    titles.unshift(["/articles/p" + index, index === 2 ? "沖縄&lt;&amp;&gt;&quot;&#39;" : title]);
+  }
+  const app = await instantiate(wasm, {databases: {DB}});
+  const response = await app.call({REQUEST_METHOD: "GET", PATH_INFO: "/"});
+  assert.equal(response.status, 200);
+  const html = new TextDecoder().decode(response.body);
+  const links = [...html.matchAll(/<li><a href="([^"]+)">([^<]*)<\/a><\/li>/g)].map(match => match.slice(1));
+  assert.deepEqual(links, titles.slice(0, 3));
+}
+for (const [slug, status, fragment] of [
+  ["p2", 200, "<p>&lt;本文&gt;</p>"], ["missing", 404, "<title>Post not found</title>"]
+]) {
+  const app = await instantiate(wasm, {databases: {DB}});
+  const response = await app.call({REQUEST_METHOD: "GET", PATH_INFO: "/post", QUERY_STRING: slug});
+  assert.equal(response.status, status);
+  assert.ok(new TextDecoder().decode(response.body).includes(fragment), slug);
+}
+db.close();
+console.log("7 D1-backed ERB responses matched");

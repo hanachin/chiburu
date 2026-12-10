@@ -1,0 +1,9 @@
+package chiburu:uri@0.1.0;
+
+// Ruby URI component decoding operates on bytes, including invalid UTF-8.
+// Ruby input encoding validation and result encoding labels remain in Guest.
+interface uri {
+  record decoded { valid: bool, output: list<u8> }
+  decode-component: func(input: list<u8>, form: bool) -> result<decoded, string>;
+}
+world uri-host { import uri; }

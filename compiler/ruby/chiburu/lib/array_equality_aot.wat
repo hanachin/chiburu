@@ -1,0 +1,15 @@
+(func $app_array_equal (param $a i64) (param $b i64) (result i64)
+ (local $p i32) (local $q i32) (local $i i32) (local $n i32)
+ (local.set $p (call $app_collection_ptr (local.get $a) (i32.const 2)))
+ (local.set $q (call $app_collection_ptr (local.get $b) (i32.const 2)))
+ (if (i32.eq (local.get $p) (local.get $q)) (then (return (i64.const 6))))
+ (local.set $n (i32.load offset=32 (local.get $p)))
+ (if (i32.ne (local.get $n) (i32.load offset=32 (local.get $q))) (then (return (i64.const 2))))
+ (block $done (loop $step
+  (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+  (if (i32.eqz (call $app_hash_value_equal
+   (i64.load (i32.add (i32.load offset=40 (local.get $p)) (i32.mul (local.get $i) (i32.const 8))))
+   (i64.load (i32.add (i32.load offset=40 (local.get $q)) (i32.mul (local.get $i) (i32.const 8))))))
+   (then (return (i64.const 2))))
+  (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $step)))
+ (i64.const 6))

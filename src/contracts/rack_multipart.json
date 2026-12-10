@@ -1,0 +1,82 @@
+{
+  "operations": [
+    {
+      "class": "Host::Multipart",
+      "ruby_name": "parse",
+      "module": "chiburu:multipart/multipart@0.1.0+typed-buffer-core-v2",
+      "interface": "multipart",
+      "name": "parse",
+      "params": {
+        "content-type": {
+          "kind": "list",
+          "args": [
+            {
+              "kind": "u8"
+            }
+          ]
+        },
+        "content-length": {
+          "kind": "option",
+          "args": [
+            {
+              "kind": "list",
+              "args": [
+                {
+                  "kind": "u8"
+                }
+              ]
+            }
+          ]
+        },
+        "input": {
+          "kind": "list",
+          "args": [
+            {
+              "kind": "u8"
+            }
+          ]
+        },
+        "start": {
+          "kind": "u32"
+        }
+      },
+      "result": {
+        "kind": "result",
+        "args": [
+          {
+            "kind": "record",
+            "fields": {
+              "position": {
+                "kind": "u32"
+              },
+              "pairs": {
+                "kind": "option",
+                "args": [
+                  {
+                    "kind": "list",
+                    "args": [
+                      {
+                        "kind": "tuple",
+                        "args": [
+                          {
+                            "kind": "string"
+                          },
+                          {
+                            "kind": "string"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "kind": "string"
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,4292 @@
+//! Compile the analyzed graph to native Wasm control flow and scalar functions.
+use crate::{
+    application::Application,
+    cfg_results::{self, Results as ControlResults},
+    expr::{self, Encoding, Expr, Expressions, Iteration, PureOp, Types},
+    ids::{ExprId, NodeId},
+    plan::{ArrayEach, EachNode, Node},
+    value::Value,
+};
+use num_traits::ToPrimitive;
+use std::{borrow::Cow, collections::{BTreeMap, BTreeSet, HashMap, HashSet}};
+type R<T> = Result<T, String>;
+// These are the canonical US-ASCII strings returned by the scalar runtime.
+const EMPTY_STRING_ADDRESS: usize = 40;
+const TRUE_STRING_ADDRESS: usize = 48;
+const FALSE_STRING_ADDRESS: usize = 64;
+
+include!("recursive_wasm.rs");
+pub struct Output {
+    pub wat: String,
+    pub wasm: Vec<u8>,
+    pub module_sharing_wasm: Option<Vec<u8>>,
+    pub assembly_recipe_wat_sha256: Option<String>,
+    pub live_expressions: usize,
+    pub literal_bytes: usize,
+    pub host_imports: Vec<(String, String)>,
+    pub static_regexp_patterns: crate::host_patterns::Inventory,
+    pub emission_optimization: serde_json::Value,
+    pub function_locals: crate::function_locals::Report,
+    pub emitted_control_nodes: usize,
+    pub control_layout: crate::cfg_sharing::Report,
+    pub structured_control: crate::cfg_structure::Report,
+    pub wit_outputs: crate::wit_output::Report,
+    pub host_frames: crate::host_frames::Report,
+    pub lower_presence: crate::lower_presence::Report,
+}
+
+/// WAT and small emission reports, independent of the symbolic analysis arena.
+pub struct LoweredModule {
+    wat: String,
+    details: bool,
+    projected_header_loads: usize,
+    emission_facts: serde_json::Map<String, serde_json::Value>,
+    live_expressions: usize,
+    literal_bytes: usize,
+    host_imports: Vec<(String, String)>,
+    static_regexp_patterns: crate::host_patterns::Inventory,
+    emitted_control_nodes: usize,
+    control_layout: crate::cfg_sharing::Report,
+    structured_control: crate::cfg_structure::Report,
+    wit_outputs: crate::wit_output::Report,
+    host_frames: crate::host_frames::Report,
+    lower_presence: crate::lower_presence::Report,
+}
+
+struct Assembled {
+    wat: String,
+    wasm: Vec<u8>,
+    module_sharing_wasm: Option<Vec<u8>>,
+    recipe: Option<String>,
+    locals: crate::function_locals::Report,
+    optimization: serde_json::Value,
+}
+
+fn assemble_candidate(
+    wat: String,
+    mut optimization: serde_json::Value,
+    reporter: Option<crate::analysis_log::Reporter>,
+    details: bool,
+    generated: bool,
+    capture_recipe: bool,
+    release_global_markers: bool,
+) -> R<Assembled> {
+    use crate::analysis_log::phase;
+    let recipe = capture_recipe.then(|| wat.clone());
+    let (wat, mut wasm, locals) =
+        phase(reporter, "wasm_assembly", || crate::function_locals::assemble_application(wat, details, release_global_markers))?;
+    // A smaller textual module can still encode many specialized Wasm
+    // bodies. Run the binary sharing pass when either estimate is large.
+    if generated || wasm.len() > 256 * 1024 {
+        let (compacted, report) = phase(reporter, "generated_wasm_compaction", || {
+            crate::wasm_compact::generated::optimize_for_static(wasm)
+        })?;
+        optimization["generated_wasm_compaction"] =
+            serde_json::to_value(report).map_err(|error| error.to_string())?;
+        wasm = compacted;
+        if release_global_markers {
+            crate::wasm_compact::release_globals::verify(&wasm)?;
+        }
+    }
+    Ok(Assembled { wat, wasm, module_sharing_wasm: None, recipe, locals, optimization })
+}
+
+fn assemble_large(
+    wat: &str,
+    reporter: Option<crate::analysis_log::Reporter>,
+    details: bool,
+    capture_recipe: bool,
+    release_global_markers: bool,
+) -> R<Assembled> {
+    use crate::{analysis_log::phase, emission_opt::{LargeMode, optimize_large_module}};
+    let mut best: Option<Assembled> = None;
+    let mut module_sharing_wasm = None;
+    let mut trials = Vec::new();
+    for mode in [LargeMode::Local, LargeMode::Tails, LargeMode::Shared, LargeMode::ModuleSharing] {
+        let (rewritten, report) = phase(reporter, "text_optimization", || optimize_large_module(wat, mode))?;
+        let text = rewritten.unwrap_or_else(|| wat.to_owned());
+        let optimization = serde_json::to_value(report).map_err(|error| error.to_string())?;
+        let mut candidate = assemble_candidate(text, optimization, reporter, details, true, capture_recipe, release_global_markers)?;
+        trials.push(serde_json::json!({
+            "mode": mode.name(), "wasm_bytes": candidate.wasm.len(),
+            "shared_tails": candidate.optimization["cfg_tails"]["shared_tails"],
+            "sequence_helpers": candidate.optimization["sequence"]["helpers"],
+            "sequence_sites": candidate.optimization["sequence"]["sites"],
+            "sequence_scan_limited": candidate.optimization["sequence"]["scan_limited"],
+            "removed_string_allocations": candidate.optimization["scalar_objects"]["removed_allocations"],
+            "removed_string_producer_allocations": candidate.optimization["scalar_objects"]["removed_producer_allocations"],
+            "projected_string_callees": candidate.optimization["scalar_objects"]["specialized_callees"],
+        }));
+        if mode == LargeMode::ModuleSharing {
+            // Different outlining moves code between generated helpers and
+            // Binaryen. Compare this candidate again after release compaction.
+            module_sharing_wasm = Some(candidate.wasm);
+        } else if best.as_ref().is_none_or(|prior| candidate.wasm.len() < prior.wasm.len()) {
+            candidate.optimization["large_module_mode"] = mode.name().into();
+            best = Some(candidate);
+        }
+    }
+    let mut best = best.expect("at least one large-module candidate");
+    best.module_sharing_wasm = module_sharing_wasm.filter(|candidate| *candidate != best.wasm);
+    best.optimization["large_module_trials"] = trials.into();
+    Ok(best)
+}
+
+struct Transfers<'a> {
+    source: usize,
+    shared: &'a crate::cfg_sharing::Layout,
+    structured: &'a crate::cfg_structure::Layout,
+    results: &'a [ControlResults],
+    region_reads: Option<&'a HashSet<u32>>,
+}
+
+impl Transfers<'_> {
+    fn tail(&self, target: NodeId) -> String {
+        self.structured.transfer(self.source, self.shared.target(target), true)
+    }
+
+    fn exit(&self, target: NodeId) -> String {
+        self.structured.transfer(self.source, self.shared.target(target), false)
+    }
+
+    fn result(&self) -> ControlResults { self.results[self.source] }
+
+    fn failure(&self) -> String { format!("(i32.const 1){}", self.result().padding()) }
+}
+
+mod frozen_literals;
+use frozen_literals::FrozenLiterals;
+
+pub(crate) struct Emitter<'a> {
+    pub(crate) app: &'a Application,
+    presence: crate::lower_presence::Facts,
+    presence_report: crate::lower_presence::Report,
+    native_cfg: crate::native_cfg::Report,
+    native_specializations: crate::native_specialization::Specializations,
+    direct_hash_pairs: bool,
+    literal_hash_reads: bool,
+    native_status_sets: HashMap<Vec<u32>, usize>,
+    native_status_maps: HashMap<(u32, Vec<(u32, u32)>), usize>,
+    native_return_abi: crate::native_return_abi::NativeReturnAbi,
+    native_value_only_calls: BTreeSet<u32>,
+    region_reads: HashSet<u32>,
+    control_results: cfg_results::Report,
+    direct_values: usize,
+    scalar_plan: crate::scalar_emission::Plan,
+    literal_borrows: crate::literal_borrows::Borrows,
+    borrowed_literal_sites: usize,
+    literal_observations: Option<Vec<bool>>,
+    direct_scalars: usize,
+    direct_conditions: usize,
+    data: Vec<u8>,
+    saved_arrays: BTreeMap<u64, u32>,
+    constants: HashMap<Value, u32>,
+    frozen_literals: FrozenLiterals,
+    input_fields: HashMap<(std::rc::Rc<Vec<u8>>, Encoding), usize>,
+    frame_files: Option<crate::frame_files::Files>,
+    live: BTreeSet<u32>,
+    needs_finite_string_lookup: bool,
+    finite_lookup_tables: Vec<u8>,
+    finite_lookup_offsets: HashMap<Vec<u8>, usize>,
+    needs_finite_match_trie: bool,
+    pub(crate) imports: BTreeMap<(String, String), usize>,
+    host_functions: String,
+    pub(crate) regexp_inventory: crate::host_patterns::Inventory,
+    handler_slots: BTreeSet<u32>,
+    exception_cause_runtime: bool,
+    scanner_runtime: bool,
+    string_freeze_runtime: bool,
+    string_replace_runtime: bool,
+    observes_string_identity: bool,
+    structured_heap_runtime: bool,
+    scalar_header_loads: usize,
+    pub(crate) wit_outputs: crate::wit_output::Outputs,
+    pub(crate) js_target: bool,
+    pub(crate) js_strings: bool,
+    pub(crate) host_frames: crate::host_frames::Frames,
+    pub(crate) host_decoders: HashMap<crate::host::Scalar, u32>,
+    pub(crate) wit_encoders: crate::wit_value_lower::Encoders,
+    parameters: Vec<Vec<u32>>,
+    pub(crate) active_parameters: BTreeSet<u32>,
+    pub(crate) needs_arrays: bool,
+    array_store_eight: bool,
+    needs_split_views: bool,
+    binding_runtime: bool,
+    needs_array_prefix: bool,
+    needs_array_edits: bool,
+    needs_array_slices: bool,
+    needs_array_transforms: bool,
+    needs_array_equality: bool,
+    pub(crate) needs_uri_decoder: bool,
+    pub(crate) needs_runtime_hashes: bool,
+    pub(crate) needs_json_values: bool,
+    pub(crate) needs_symbolized_json: bool,
+    needs_hash_edits: bool,
+    needs_hash_api: bool,
+    needs_hash_merge: bool,
+    needs_table_substitution: bool,
+    needs_byte_substitution: bool,
+    needs_js_byte_substitution: bool,
+    pub(crate) needs_bulk_substitution: bool,
+    needs_compact_substitution: bool,
+    needs_hex_substitution: bool,
+    needs_rack_forwarded: bool,
+    needs_ascii_string_ops: bool,
+    needs_request_body: bool,
+    unicode_case_modes: [bool; 2],
+    needs_backtraces: bool,
+    needs_backtrace_join: bool,
+    needs_string_dump: bool,
+    needs_string_inspect: bool,
+    needs_string_units: bool,
+    needs_string_web: bool,
+    needs_base64_codec: bool,
+    needs_binary_integer_codec: bool,
+    needs_hash_format: bool,
+    needs_hash_compare: bool,
+    needs_string_split: bool,
+    needs_string_unit_array: bool,
+    needs_ascii_case_variants: bool,
+    needs_string_boundaries: bool,
+    needs_string_repeat: bool,
+    needs_non_ascii_octet: bool,
+    needs_string_padding: bool,
+    needs_byte_comparison: bool,
+    needs_string_search: bool,
+    needs_string_hash: bool,
+    needs_collection_integer_hash: bool,
+    collection_array_hash_domains: BTreeSet<u16>,
+    needs_string_edits: bool,
+    needs_integer_limits: bool,
+    needs_checked_join: bool,
+    needs_concat_encoding: bool,
+    needs_string_encoding_error: bool,
+    needs_time: bool,
+    needs_byte_masks: bool,
+    needs_prefix_capture: bool,
+    needs_affix_capture: bool,
+    needs_lookahead: bool,
+    needs_binary_dfa: bool,
+    needs_text_dfa: bool,
+    needs_first_substitution: bool,
+}
+impl<'a> Emitter<'a> {
+    pub(crate) fn expressions(&self) -> std::cell::Ref<'_, crate::expr::Expressions> {
+        self.app.plan.expressions.borrow()
+    }
+
+
+    fn new(app: &'a Application, proven_borrows: Option<crate::literal_borrows::Borrows>) -> Self {
+        let mut data = vec![0; 80];
+        data[8..12].copy_from_slice(&2u32.to_le_bytes());
+        data[24..28].copy_from_slice(&2u32.to_le_bytes());
+        data[28..32].copy_from_slice(&1u32.to_le_bytes());
+        for (p, s) in [(EMPTY_STRING_ADDRESS, ""), (TRUE_STRING_ADDRESS, "true"), (FALSE_STRING_ADDRESS, "false")] {
+            data[p..p + 4].copy_from_slice(&(3u32 | ((Encoding::Ascii as u32) << 8)).to_le_bytes());
+            data[p + 4..p + 8].copy_from_slice(&(s.len() as u32).to_le_bytes());
+            data[p + 8..p + 8 + s.len()].copy_from_slice(s.as_bytes());
+        }
+        let arena = app.plan.expressions.borrow();
+        let parameters = expression_parameters(&arena);
+        let observes_string_identity = arena.nodes.iter()
+            .any(|expr| matches!(expr, Expr::StringFrozen { .. }))
+            || arena.mutates_strings()
+            || app.plan.nodes.iter().any(crate::string_mutability::node_freezes)
+            || app.plan.native_functions.iter().any(|function| function.body.as_ref()
+                .is_some_and(|plan| plan.nodes.iter().any(crate::string_mutability::node_freezes)));
+        let scalar_plan = crate::scalar_emission::Plan::new(&arena, &parameters, observes_string_identity);
+        let retry = proven_borrows.is_none();
+        let literal_borrows = proven_borrows.unwrap_or_else(|| crate::literal_borrows::Borrows::analyze(&app.plan, &arena, None));
+        let literal_observations = (retry && matches!(literal_borrows.skipped,
+            Some("unbound identity-sensitive parameter" | "unmodeled identity-sensitive value")))
+            .then(|| vec![false; arena.nodes.len()]);
+        Self {
+            app,
+            presence: Default::default(),
+            presence_report: Default::default(),
+            native_cfg: Default::default(),
+            native_specializations: crate::native_specialization::Specializations::for_plan(&app.plan),
+            direct_hash_pairs: std::env::var("CHIBURU_STATIC_HASH_DIRECT_PAIRS").as_deref() == Ok("1"),
+            literal_hash_reads: std::env::var("CHIBURU_STATIC_HASH_LITERAL_READS").as_deref() == Ok("1"),
+            native_status_sets: HashMap::new(),
+            native_status_maps: HashMap::new(),
+            native_return_abi: crate::native_return_abi::NativeReturnAbi::new(&app.plan),
+            native_value_only_calls: BTreeSet::new(),
+            region_reads: HashSet::new(),
+            control_results: Default::default(),
+            direct_values: 0,
+            scalar_plan,
+            literal_borrows,
+            borrowed_literal_sites: 0,
+            literal_observations,
+            direct_scalars: 0,
+            direct_conditions: 0,
+            data,
+            saved_arrays: BTreeMap::new(),
+            constants: HashMap::new(),
+            frozen_literals: FrozenLiterals::default(),
+            input_fields: HashMap::new(),
+            frame_files: crate::frame_files::enabled().then(Default::default),
+            live: BTreeSet::new(),
+            needs_finite_string_lookup: false,
+            finite_lookup_tables: Vec::new(),
+            finite_lookup_offsets: HashMap::new(),
+            needs_finite_match_trie: false,
+            imports: BTreeMap::new(),
+            host_functions: String::new(),
+            regexp_inventory: Default::default(),
+            handler_slots: BTreeSet::new(),
+            exception_cause_runtime: false,
+            scanner_runtime: false,
+            string_freeze_runtime: false,
+            string_replace_runtime: false,
+            observes_string_identity,
+            structured_heap_runtime: false,
+            scalar_header_loads: 0,
+            wit_outputs: Default::default(),
+            js_target: std::env::var("CHIBURU_JS_STRINGS").as_deref() == Ok("1"),
+            js_strings: false,
+            host_frames: Default::default(),
+            host_decoders: HashMap::new(),
+            wit_encoders: Default::default(),
+            parameters,
+            active_parameters: BTreeSet::new(),
+            needs_arrays: false,
+            array_store_eight: false,
+            needs_split_views: false,
+            binding_runtime: false,
+            needs_array_prefix: false,
+            needs_array_edits: false,
+            needs_array_slices: false,
+            needs_array_transforms: false,
+            needs_array_equality: false,
+            needs_uri_decoder: false,
+            needs_runtime_hashes: false,
+            needs_json_values: false,
+            needs_symbolized_json: false,
+            needs_hash_edits: false,
+            needs_hash_api: false,
+            needs_hash_merge: false,
+            needs_table_substitution: false,
+            needs_byte_substitution: false,
+            needs_js_byte_substitution: false,
+            needs_bulk_substitution: false,
+            needs_compact_substitution: false,
+            needs_hex_substitution: false,
+            needs_rack_forwarded: false,
+            needs_ascii_string_ops: false,
+            needs_request_body: false,
+            unicode_case_modes: [false; 2],
+            needs_backtraces: false,
+            needs_backtrace_join: false,
+            needs_string_dump: false,
+            needs_string_inspect: false,
+            needs_string_units: false,
+            needs_string_web: false,
+            needs_base64_codec: false,
+            needs_binary_integer_codec: false,
+            needs_hash_format: false,
+            needs_hash_compare: false,
+            needs_string_split: false,
+            needs_string_unit_array: false,
+            needs_ascii_case_variants: false,
+            needs_string_boundaries: false,
+            needs_string_repeat: false,
+            needs_non_ascii_octet: false,
+            needs_string_padding: false,
+            needs_byte_comparison: false,
+            needs_string_search: false,
+            needs_string_hash: false,
+            needs_collection_integer_hash: false,
+            collection_array_hash_domains: BTreeSet::new(),
+            needs_string_edits: false,
+            needs_integer_limits: false,
+            needs_checked_join: false,
+            needs_concat_encoding: false,
+            needs_string_encoding_error: false,
+            needs_time: false,
+            needs_byte_masks: false,
+            needs_prefix_capture: false,
+            needs_affix_capture: false,
+            needs_lookahead: false,
+            needs_binary_dfa: false,
+            needs_text_dfa: false,
+            needs_first_substitution: false,
+        }
+    }
+    fn string_freeze_runtime(&mut self) {
+        if !self.string_freeze_runtime {
+            self.host_functions.push_str(crate::string_mutability::FREEZE_WAT);
+            self.string_freeze_runtime = true;
+        }
+    }
+
+    fn substitution_table(&mut self, table: &Value) -> R<String> {
+        let Value::Bytes(bytes) = table else {
+            return Err("substitution table must be static".into());
+        };
+        self.needs_arrays = true;
+        self.needs_table_substitution = true;
+        self.needs_compact_substitution |= bytes.starts_with(&u32::MAX.to_le_bytes());
+        self.value(table)
+    }
+
+    fn constant(&mut self, v: &Value) -> R<u32> {
+        match v {
+            Value::Nil => return Ok(0),
+            Value::Bool(b) => return Ok(if *b { 24 } else { 8 }),
+            _ => {}
+        }
+        if let Some(p) = self.constants.get(v) {
+            return Ok(*p);
+        }
+        let p = self.data.len();
+        match v {
+            Value::Integer(n) => {
+                let n = n
+                    .to_i64()
+                    .ok_or("runtime Integer outside i64 requires bigint lowering")?;
+                self.data.extend(1u32.to_le_bytes());
+                self.data.extend(0u32.to_le_bytes());
+                self.data.extend(n.to_le_bytes());
+            }
+            Value::Symbol(name) => {
+                self.data.extend(11u32.to_le_bytes());
+                self.data.extend((name.len() as u32).to_le_bytes());
+                self.data.extend(name.as_bytes());
+            }
+            Value::Bytes(s) => {
+                self.data.extend(3u32.to_le_bytes());
+                self.data.extend((s.len() as u32).to_le_bytes());
+                self.data.extend(s.as_slice());
+            }
+            _ => return Err(format!("value not lowered to Wasm: {v:?}")),
+        }
+        while self.data.len() % 8 != 0 {
+            self.data.push(0)
+        }
+        self.constants.insert(v.clone(), p as u32);
+        Ok(p as u32)
+    }
+
+    fn frame_constant(&mut self, value: &Value) -> R<crate::frame_files::Address> {
+        if let Some(address) = self.frame_files.as_mut().and_then(|files| files.frame(value)) {
+            return Ok(address);
+        }
+        self.constant(value).map(crate::frame_files::Address::Inline)
+    }
+
+    pub(crate) fn raw_bytes(&mut self, bytes: Vec<u8>) -> R<String> {
+        if let Some(files) = &mut self.frame_files {
+            return Ok(files.push_bytes(bytes));
+        }
+        let address = self.constant(&Value::Bytes(bytes.into()))? + 8;
+        Ok(format!("(i32.const {address})"))
+    }
+    fn concat_array(&mut self, left: &Value, right: &Value) -> R<String> {
+        let Value::Dynamic { id, .. } = left else {
+            return Ok(format!("(call $array_concat {} {})", self.value(left)?, self.value(right)?));
+        };
+        let prefix = {
+            let arena = self.expressions();
+            match &arena.nodes[id.0 as usize] {
+                Expr::ArrayLiteral { items } if arena.heap_regions(left).is_none() => {
+                    let constant = items.iter().all(|item| matches!(item,
+                        Value::Nil | Value::Bool(_) | Value::Integer(_) | Value::Bytes(_)));
+                    // An unparameterized literal may already memoize its
+                    // dynamic elements. Keep its original evaluation boundary.
+                    let per_use = !self.parameters[id.0 as usize].is_empty();
+                    (constant || (per_use && items.len() <= 2))
+                        .then(|| (items.clone(), arena.source_frames.contains(id)))
+                }
+                _ => None,
+            }
+        };
+        let Some((items, frames)) = prefix else {
+            return Ok(format!("(call $array_concat {} {})", self.value(left)?, self.value(right)?));
+        };
+        match items.as_slice() {
+            [] => Ok(format!("(call $array_clone {})", self.value(right)?)),
+            [_] | [_, _] => {
+                let mut args = String::new();
+                for item in &items {
+                    let value = if frames && matches!(item, Value::Bytes(_)) {
+                        self.frame_constant(item)?.wat()
+                    } else {
+                        self.value(item)?
+                    };
+                    args.push_str(&value);
+                }
+                let helper = if items.len() == 1 { "one" } else { "two" };
+                Ok(format!("(call $array_prepend_{helper} {args}{})", self.value(right)?))
+            }
+            _ => {
+                let table = if frames && self.frame_files.is_some() {
+                    let cells = items.iter().map(|item| self.frame_constant(item)).collect::<R<_>>()?;
+                    self.frame_files.as_mut().unwrap().push_cells(cells)
+                } else {
+                    let mut cells = Vec::with_capacity(items.len() * 4);
+                    for item in &items {
+                        cells.extend(self.constant(item)?.to_le_bytes());
+                    }
+                    self.raw_bytes(cells)?
+                };
+                Ok(format!("(call $array_prepend_data {table}(i32.const {}){})",
+                            items.len(), self.value(right)?))
+            }
+        }
+    }
+    fn array_i32(&mut self, value: &Value) -> R<String> {
+        Ok(match value.small() {
+            Ok(number) => format!("(i32.const {number})"),
+            Err(_) => format!("(i32.wrap_i64 (i64.load offset=8 {}))", self.value(value)?),
+        })
+    }
+    // A projection can remain in the consuming instruction when the
+    // original helper already evaluates it on every call. Keep memoized
+    // snapshots and freezing helpers at their original evaluation boundary.
+    fn projection(expr: &Expr, id: ExprId) -> Option<String> {
+        Some(match expr {
+            Expr::Parameter { .. } | Expr::HeapParameter { .. } | Expr::HashPairParameter { .. }
+            | Expr::ArrayParameter { .. } | Expr::StackParameter { .. } =>
+                format!("(local.get $p{})", id.0),
+            Expr::HostSlot { event, slot, .. } if *slot == u32::MAX =>
+                format!("(global.get $h{event}_error)"),
+            Expr::HostSlot { event, slot, .. } => format!("(global.get $h{event}_{slot})"),
+            Expr::EachArray { event, .. } | Expr::EachHash { event, .. } =>
+                format!("(global.get $each{}_array)", event.0),
+            Expr::EachValue { event, .. } => format!("(global.get $each{}_value)", event.0),
+            Expr::EachCursor { event } => format!("(global.get $each{}_cursor)", event.0),
+            Expr::HashReadSlot { event, .. } | Expr::HashShiftSlot { event, .. } | Expr::CollectionSlot { event, .. }
+            | Expr::Snapshot { event, .. } | Expr::NativeValue { event, field: 0 | 4, .. } =>
+                format!("(global.get $hr{event})"),
+            Expr::HandlerValue { event, field, .. } => format!("(global.get $handler{event}_{field})"),
+            Expr::RegionValue { event, field: None, .. } => format!("(global.get $region{event})"),
+            Expr::Body => "(global.get $request_body_header)".into(),
+            _ => return None,
+        })
+    }
+
+    fn memoize_binary_body(&self, id: ExprId) -> bool {
+        let arena = self.expressions();
+        let Expr::Encoded { value, encoding: Encoding::Binary, .. } = &arena.nodes[id.0 as usize] else {
+            return false;
+        };
+        is_request_body(&arena, value)
+            && self.parameters[id.0 as usize].is_empty()
+            && !(self.observes_string_identity && arena.frozen_strings.contains(&id))
+            && !crate::predicate_values::reads_mutable_text(
+                &arena, &Value::Dynamic { id, types: Types::BYTES },
+            )
+    }
+
+    fn input_field(&mut self, id: ExprId, allow_frozen: bool) -> R<Option<String>> {
+        let (key, encoding) = {
+            let arena = self.expressions();
+            if !allow_frozen && self.observes_string_identity && arena.frozen_strings.contains(&id) {
+                return Ok(None);
+            }
+            match &arena.nodes[id.0 as usize] {
+                Expr::Field(key) => (key.clone(), Encoding::Utf8),
+                Expr::Encoded { value: Value::Dynamic { id, .. }, encoding, request_input: true } => {
+                    let Expr::Field(key) = &arena.nodes[id.0 as usize] else {
+                        return Err("encoded request input must name a field".into());
+                    };
+                    (key.clone(), *encoding)
+                }
+                _ => return Ok(None),
+            }
+        };
+        let key = std::rc::Rc::new(key);
+        let field = (key.clone(), encoding);
+        let index = if let Some(&index) = self.input_fields.get(&field) {
+            index
+        } else {
+            let index = self.input_fields.len();
+            self.input_fields.insert(field, index);
+            // Resolved values belong to the input environment, keyed by
+            // field and initial encoding. -1 is unresolved and 0 is nil.
+            let offset = index * 4;
+            let slot = key.iter().fold(2_166_136_261u32, |hash, &byte| {
+                (hash ^ u32::from(byte)).wrapping_mul(16_777_619)
+            }) & 8191;
+            let length = key.len();
+            // Lookup compares a byte span; a Ruby String header and identity are unnecessary.
+            let bytes = self.raw_bytes(key.as_ref().clone())?;
+            self.host_functions.push_str(&format!(
+                "(func $env_value{index} (result i32)(local $value i32)
+                 (if (i32.eq (local.tee $value (i32.load offset={offset} (global.get $env_values)))(i32.const -1))
+                   (then (i32.store offset={offset} (global.get $env_values)
+                     (local.tee $value (call $lookup {bytes}(i32.const {length})(i32.const {slot})(i32.const {}))))))
+                 (local.get $value))\n", encoding as u32));
+            index
+        };
+        Ok(Some(format!("(call $env_value{index})")))
+    }
+
+    fn backtrace_join_inputs(&self, array: &Value) -> Option<(Value, Value)> {
+        let arena = self.expressions();
+        let node = |value: &Value| match value {
+            Value::Dynamic { id, .. } => arena.nodes.get(id.0 as usize),
+            _ => None,
+        };
+        if let Some(Expr::ReadBacktrace { value }) = node(array) {
+            return Some((Value::Nil, value.clone()));
+        }
+        let Value::Dynamic { id, .. } = array else { return None };
+        // Only bypass a prefix that the existing lowering evaluates per use.
+        // A memoized concatenation can retain an earlier snapshot of the Array.
+        if self.parameters[id.0 as usize].is_empty() || arena.heap_regions(array).is_some() {
+            return None;
+        }
+        let Some(Expr::ArrayConcat { left, right }) = node(array) else { return None };
+        if arena.heap_regions(left).is_some() {
+            return None;
+        }
+        let (Some(Expr::ArrayLiteral { items }), Some(Expr::ReadBacktrace { value })) =
+            (node(left), node(right)) else { return None };
+        let [item] = items.as_slice() else { return None };
+        let Value::Dynamic { id: left_id, .. } = left else { return None };
+        if !matches!(item, Value::Bytes(_)) && self.parameters[left_id.0 as usize].is_empty() {
+            return None;
+        }
+        (crate::expr::types(item) == Some(Types::BYTES)).then(|| (item.clone(), value.clone()))
+    }
+
+    fn backtrace_join(&mut self, op: PureOp, args: &[Value]) -> R<Option<String>> {
+        let (mode, separator) = match (op, args) {
+            (PureOp::ArrayJoin | PureOp::JoinEncoding, [_, separator]) => (None, separator),
+            (PureOp::JoinWithEncoding, [_, mode, separator]) => (Some(mode), separator),
+            _ => return Ok(None),
+        };
+        let Some((prefix, trace)) = self.backtrace_join_inputs(&args[0]) else {
+            return Ok(None);
+        };
+        let uses_same_inputs = mode.is_some_and(|value| {
+            let Value::Dynamic { id, .. } = value else { return false };
+            // Only combine a plan that is evaluated per use. A memoized
+            // plan can belong to an earlier observation of these values.
+            !self.parameters[id.0 as usize].is_empty()
+                && matches!(&self.expressions().nodes[id.0 as usize],
+                    Expr::Apply { op: PureOp::JoinEncoding, args: inputs }
+                    if matches!(inputs.as_slice(), [array, delim] if array == &args[0] && delim == separator))
+        });
+        self.needs_backtrace_join = true;
+        self.needs_arrays = true;
+        self.needs_checked_join = true;
+        let prefix = self.value(&prefix)?;
+        let trace = self.value(&trace)?;
+        let mode = mode.filter(|_| !uses_same_inputs).map(|mode| self.value(mode)).transpose()?;
+        let separator = self.value(separator)?;
+        Ok(Some(if op == PureOp::JoinEncoding {
+            format!("(call $integer (i64.extend_i32_u (call $backtrace_join_encoding {prefix} {trace} {separator})))")
+        } else if uses_same_inputs {
+            format!("(call $backtrace_join_checked {prefix} {trace} {separator})")
+        } else {
+            let mode = mode.map_or_else(
+                || "(i32.const -1)".into(),
+                |value| format!("(i32.wrap_i64 (i64.load offset=8 {value}))"),
+            );
+            format!("(call $backtrace_join_text {prefix} {trace} {mode} {separator})")
+        }))
+    }
+
+    // These snapshots carry a raw Wasm predicate. Box it only for Ruby value uses.
+    fn promotion_guard(&self, value: &Value) -> Option<u32> {
+        let Value::Dynamic { id, .. } = value else { return None };
+        self.app.plan.hash_promotion_guards.contains(id).then_some(id.0)
+    }
+
+    #[track_caller]
+    pub(crate) fn value(&mut self, v: &Value) -> R<String> {
+        if let Some(event) = self.promotion_guard(v) {
+            return Ok(format!("(call $bool (global.get $hr{event}))"));
+        }
+        if let (Some(observed), Value::Dynamic { id, .. }) = (&mut self.literal_observations, v) {
+            observed[id.0 as usize] = true;
+        }
+        let (condition, present) = {
+            let arena = self.expressions();
+            (self.presence.condition(&arena, v), self.presence.present(&arena, v))
+        };
+        if let Some(condition) = condition {
+            self.presence_report.class_nil_guards_removed += 1;
+            return self.value(&Value::Bool(condition));
+        }
+        if present == Some(false) {
+            self.presence_report.nil_slots += 1;
+            return self.value(&Value::Nil);
+        }
+        if let Value::Dynamic { id, .. } = v {
+            if let Some(field) = self.input_field(*id, false)? {
+                return Ok(field);
+            }
+            if self.literal_borrows.allows(*id) {
+                let Expr::Copy { value } = self.expressions().nodes[id.0 as usize].clone() else { unreachable!() };
+                self.borrowed_literal_sites += 1;
+                return self.value(&value);
+            }
+        }
+        if let Some(event) = self.character_position_slot(v) {
+            return Ok(format!("(call $character_position_value (global.get $hr{event}))"));
+        }
+        if present == Some(true) && !self.observes_string_identity {
+            let wrapped = match v {
+                Value::Dynamic { id, .. } => match &self.expressions().nodes[id.0 as usize] {
+                    Expr::Encoded { value, encoding, request_input: false } if !self.memoize_binary_body(*id) =>
+                        Some((value.clone(), Some(*encoding))),
+                    Expr::Copy { value } => Some((value.clone(), None)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((source, encoding)) = wrapped {
+                self.presence_report.nonnull_slots += 1;
+                let source = self.value(&source)?;
+                return Ok(match encoding {
+                    Some(encoding) => format!("(call $reencode_present {source} (i32.const {}))", encoding as u32),
+                    None => format!("(call $copy_present {source})"),
+                });
+            }
+        }
+        match v {
+            Value::Dynamic { id, .. } => {
+                let saved_array = match self.expressions().nodes[id.0 as usize] {
+                    Expr::SavedArray(object) => Some(object),
+                    _ => None,
+                };
+                if let Some(object) = saved_array {
+                    self.needs_arrays = true;
+                    self.needs_runtime_hashes = true;
+                    let address = self.saved_arrays.entry(object).or_insert_with(|| {
+                        let address = self.data.len();
+                        // The writable header occupies an aligned slot in the instance.
+                        self.data.resize(address + 16, 0);
+                        address as u32
+                    });
+                    return Ok(format!("(i32.const {address})"));
+                }
+                if let Some(scalar) = self.direct_scalar(*id) {
+                    self.direct_scalars += 1;
+                    return self.render_scalar(scalar, false);
+                }
+                let params = &self.parameters[id.0 as usize];
+                if params.iter().any(|p| !self.active_parameters.contains(p)) {
+                    return Err("iterator parameter escaped its lexical scope".into());
+                }
+                let (request_body, projected, region) = {
+                    let arena = self.expressions();
+                    let node = &arena.nodes[id.0 as usize];
+                    let request_body = matches!(node, Expr::Body);
+                    let projected = match node {
+                        Expr::Apply { op: PureOp::ToString, args } => {
+                            let address = match args.as_slice() {
+                                [Value::Nil] => Some(EMPTY_STRING_ADDRESS),
+                                [Value::Bool(true)] => Some(TRUE_STRING_ADDRESS),
+                                [Value::Bool(false)] => Some(FALSE_STRING_ADDRESS),
+                                _ => None,
+                            };
+                            address.map(|address| format!("(i32.const {address})"))
+                        }
+                        _ => Self::projection(node, *id).filter(|_| {
+                            !(self.observes_string_identity && arena.frozen_strings.contains(id))
+                                && (request_body || !params.is_empty() || crate::predicate_values::reads_mutable_text(&arena, v))
+                        }),
+                    };
+                    let region = match node {
+                        Expr::RegionValue { event, .. } => Some(*event),
+                        _ => None,
+                    };
+                    (request_body, projected, region)
+                };
+                self.needs_request_body |= request_body;
+                if let Some(projected) = projected {
+                    self.region_reads.extend(region);
+                    self.direct_values += 1;
+                    return Ok(projected);
+                }
+                self.live.insert(id.0);
+                let args = params
+                    .iter()
+                    .map(|p| format!(" (local.get $p{p})"))
+                    .collect::<String>();
+                Ok(format!("(call $e{}{args})", id.0))
+            }
+            _ => {
+                let location = std::panic::Location::caller();
+                let constant = self.constant(v).map_err(|error| format!("{error} at {location}"))?;
+                Ok(format!("(i32.const {constant})"))
+            }
+        }
+    }
+
+    fn direct_scalar(&self, id: ExprId) -> Option<crate::scalar_emission::Scalar> {
+        self.scalar_plan.get(&self.expressions(), id)
+    }
+
+    pub(crate) fn condition(&mut self, value: &Value) -> R<String> {
+        if let Some(event) = self.promotion_guard(value) {
+            return Ok(format!("(global.get $hr{event})"));
+        }
+        if let Some(event) = self.character_position_slot(value) {
+            return Ok(format!("(i32.ne (global.get $hr{event}) (i32.const 0))"));
+        }
+        if let Value::Dynamic { id, .. } = value {
+            if let Some(scalar) = self.direct_scalar(*id) {
+                let known = self.presence.condition(&self.expressions(), value);
+                if let Some(known) = known {
+                    self.presence_report.class_nil_guards_removed += 1;
+                    return Ok(format!("(i32.const {})", u8::from(known)));
+                }
+                self.direct_conditions += 1;
+                return self.render_scalar(scalar, true);
+            }
+            // Parameterized producers already evaluate on every use. Read
+            // their native status directly at the branch, without boxing a
+            // Ruby boolean or introducing a predicate-only helper.
+            let parameters = &self.parameters[id.0 as usize];
+            if !parameters.is_empty() && parameters.iter().all(|p| self.active_parameters.contains(p)) {
+                let native_test = match &self.expressions().nodes[id.0 as usize] {
+                    Expr::NativeErrorIn { status, accepted } if self.native_status_event(status).is_some() => {
+                        Some((status.clone(), accepted.clone()))
+                    }
+                    _ => None,
+                };
+                if let Some((status, accepted)) = native_test {
+                    let known = self.presence.condition(&self.expressions(), value);
+                    if let Some(known) = known {
+                        self.presence_report.class_nil_guards_removed += 1;
+                        return Ok(format!("(i32.const {})", u8::from(known)));
+                    }
+                    self.direct_conditions += 1;
+                    return self.native_status_test(&status, accepted);
+                }
+            }
+        }
+        Ok(format!("(call $truth {})", self.value(value)?))
+    }
+
+    fn render_scalar(&mut self, scalar: crate::scalar_emission::Scalar, condition: bool) -> R<String> {
+        // The original helper is lowered outside the caller's flow facts.
+        // Keep the same operand producers when placing its computation here.
+        let presence = std::mem::take(&mut self.presence);
+        let result = (|| {
+            use crate::scalar_emission::Scalar;
+            let test = match scalar {
+                Scalar::Truth(value) => self.condition(&value)?,
+                Scalar::Not(value) => format!("(i32.eqz {})", self.condition(&value)?),
+                Scalar::IsNil(value) => self.nil_test(&value)?,
+                Scalar::Equal(Value::Nil, value) | Scalar::Equal(value, Value::Nil) => self.nil_test(&value)?,
+                Scalar::Equal(left, right) => format!("(call $eq {} {})", self.value(&left)?, self.value(&right)?),
+                Scalar::TypeTest(value, accepted) => self.class_condition(&value, accepted)?,
+                Scalar::EncodingIs(value, encoding) => {
+                    let tag = 3 | ((encoding as u32) << 8);
+                    format!("(i32.eq (i32.load16_u {})(i32.const {tag}))", self.value(&value)?)
+                }
+                Scalar::Empty(value) => {
+                    let (source, count) = crate::scalar_objects::length_source(&self.expressions(), &value);
+                    self.scalar_header_loads += count;
+                    format!("(i32.eqz (i32.load offset=4 {}))", self.value(&source)?)
+                }
+                Scalar::StringTest(value, function) => format!("(call ${function} {})", self.value(&value)?),
+                Scalar::Contains(left, right, mode) => format!(
+                    "(call $contains {} {} (i32.const {mode}))", self.value(&left)?, self.value(&right)?,
+                ),
+                Scalar::IntegerCompare(left, right, comparison) => {
+                    format!("(i64.{comparison} {} {})", self.integer_operand(&left)?, self.integer_operand(&right)?)
+                }
+                Scalar::Select { test, yes, no } => {
+                    let test = self.condition(&test)?;
+                    let (yes, no) = if condition {
+                        (self.condition(&yes)?, self.condition(&no)?)
+                    } else {
+                        (self.value(&yes)?, self.value(&no)?)
+                    };
+                    return Ok(format!("(if (result i32) {test}(then {yes})(else {no}))"));
+                }
+            };
+            Ok(if condition { test } else { format!("(call $bool {test})") })
+        })();
+        self.presence = presence;
+        result
+    }
+
+    fn class_condition(&mut self, value: &Value, accepted: u16) -> R<String> {
+        let types = expr::types(value).unwrap_or(Types(0));
+        let possible = expr::CLASS_DOMAINS.iter().filter(|(domain, _, _)| types.contains(*domain))
+            .fold(0, |bits, (_, tag, _)| bits | tag);
+        let yes = possible & accepted;
+        let no = possible & !accepted;
+        let input = self.value(value)?;
+        // nil, false and true are the three reserved singleton pointers.
+        // All other represented Ruby objects live above the true object.
+        if yes != 0 && no != 0 {
+            for (bit, address) in [(1, 0), (4, 8), (32, 24)] {
+                if yes == bit {
+                    return Ok(if address == 0 { format!("(i32.eqz {input})") }
+                        else { format!("(i32.eq {input}(i32.const {address}))") });
+                }
+                if no == bit {
+                    return Ok(if address == 0 { input }
+                        else { format!("(i32.ne {input}(i32.const {address}))") });
+                }
+            }
+            const SINGLETONS: u16 = 1 | 4 | 32;
+            if yes & SINGLETONS == 0 && no & !SINGLETONS == 0 {
+                return Ok(format!("(i32.gt_u {input}(i32.const 24))"));
+            }
+            if no & SINGLETONS == 0 && yes & !SINGLETONS == 0 {
+                return Ok(format!("(i32.le_u {input}(i32.const 24))"));
+            }
+        }
+        Ok(format!("(i32.and (call $class_bit {input})(i32.const {accepted}))"))
+    }
+
+    fn nil_test(&mut self, value: &Value) -> R<String> {
+        if let Some(event) = self.character_position_slot(value) {
+            return Ok(format!("(i32.eqz (global.get $hr{event}))"));
+        }
+        Ok(format!("(i32.eqz {})", self.value(value)?))
+    }
+
+    fn character_position_source<'b>(arena: &'b Expressions, value: &Value) -> Option<&'b Expr> {
+        let Value::Dynamic { id, .. } = value else { return None };
+        let expr = &arena.nodes[id.0 as usize];
+        matches!(expr, Expr::StringIndex { .. }
+            | Expr::Apply { op: PureOp::CharacterLength, .. }).then_some(expr)
+    }
+
+    // Encode nonnegative positions as n + 1 and reserve zero for nil.
+    // Only a consumer that uses a Ruby value needs to materialize the Integer.
+    fn character_position_slot(&self, value: &Value) -> Option<u32> {
+        let Value::Dynamic { id, .. } = value else { return None };
+        let arena = self.expressions();
+        let Expr::Snapshot { event, value, .. } = &arena.nodes[id.0 as usize] else { return None };
+        Self::character_position_source(&arena, value).map(|_| *event)
+    }
+
+    fn string_index_position(
+        &mut self, value: &Value, needle: &Value, start: i64, offset: Option<&Value>,
+    ) -> R<String> {
+        let value = self.value(value)?;
+        let needle = self.value(needle)?;
+        let start = match offset {
+            Some(offset) => self.integer_operand(offset)?,
+            None => format!("(i64.const {start})"),
+        };
+        Ok(format!("(call $string_index_position {value} {needle} {start})"))
+    }
+
+    fn integer_operand(&mut self, value: &Value) -> R<String> {
+        if let Ok(number) = value.small() {
+            return Ok(format!("(i64.const {number})"));
+        }
+        if crate::expr::types(value) == Some(Types::INT) {
+            if let Some(event) = self.character_position_slot(value) {
+                return Ok(format!("(i64.extend_i32_u (i32.sub (global.get $hr{event}) (i32.const 1)))"));
+            }
+        }
+        let body = match value {
+            Value::Dynamic { id, .. } => {
+                let arena = self.expressions();
+                match &arena.nodes[id.0 as usize] {
+                    Expr::Apply { op: PureOp::ByteSize, args } if !arena.shared_string_writes => {
+                        let (source, _) = crate::scalar_objects::length_source(&arena, &args[0]);
+                        is_request_body(&arena, &source).then_some(source)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(body) = body {
+            return Ok(format!("(i64.extend_i32_u (i32.load offset=4 {}))", self.value(&body)?));
+        }
+        Ok(format!("(i64.load offset=8 {})", self.value(value)?))
+    }
+
+    fn finite_string_lookup(&mut self, key: &Value, entries: &[(Vec<u8>, Value)]) -> R<String> {
+        let slots = (entries.len() + entries.len().div_ceil(4)).next_power_of_two();
+        let mut data = vec![(0u32, 0u32); slots];
+        let mut outputs = Vec::new();
+        let mut ids = HashMap::new();
+        for (bytes, value) in entries {
+            let key = self.constant(&Value::Bytes(bytes.clone().into()))?;
+            let hash = bytes.iter().fold(2_166_136_261u32, |hash, &byte| {
+                (hash ^ u32::from(byte)).wrapping_mul(16_777_619)
+            });
+            let next = outputs.len();
+            let index = *ids.entry(value).or_insert(next);
+            if index == next { outputs.push(value); }
+            let mut slot = hash as usize & (slots - 1);
+            while data[slot].0 != 0 { slot = (slot + 1) & (slots - 1); }
+            data[slot] = (key, index as u32);
+        }
+        let mut bytes = Vec::with_capacity(4 + slots * 8);
+        bytes.extend(((slots - 1) as u32).to_le_bytes());
+        for &(key, output) in &data {
+            bytes.extend(key.to_le_bytes());
+            bytes.extend(output.to_le_bytes());
+        }
+        let (lookup, table) = if let Some(buckets) = self.frame_files.as_ref()
+            .and_then(|_| packed_lookup_buckets(&data, &bytes))
+        {
+            // Reusing an immutable table offset also lets the expression
+            // optimizer merge dispatch bodies with the same result code.
+            let offset = self.finite_lookup_offsets.entry(buckets).or_insert_with_key(|buckets| {
+                let offset = self.finite_lookup_tables.len();
+                self.finite_lookup_tables.extend_from_slice(buckets);
+                offset
+            });
+            ("finite_string_index_passive", format!("(i32.const {offset})(i32.const {})", slots - 1))
+        } else {
+            let table = self.raw_bytes(bytes)?;
+            if !self.needs_finite_string_lookup {
+                self.host_functions.push_str(include_str!("finite_string_lookup.wat"));
+                self.needs_finite_string_lookup = true;
+            }
+            ("finite_string_index", table)
+        };
+        let key = self.value(key)?;
+        let mut code = "(block $lookup_done (result i32)(block $lookup_miss".to_owned();
+        for i in (0..outputs.len()).rev() { code.push_str(&format!("(block $lookup{i}")); }
+        code.push_str("(br_table");
+        for i in 0..outputs.len() { code.push_str(&format!(" $lookup{i}")); }
+        code.push_str(&format!(" $lookup_miss (call ${lookup} {key}{table}))"));
+        for value in outputs {
+            code.push_str(&format!(")(br $lookup_done {})", self.value(value)?));
+        }
+        code.push_str(")(i32.const 0))");
+        Ok(code)
+    }
+
+    fn expression(&mut self, id: u32) -> R<String> {
+        let e = self
+            .app
+            .plan
+            .expressions
+            .borrow()
+            .nodes
+            .get(id as usize)
+            .ok_or("expression missing")?
+            .clone();
+        if let Expr::RegionValue { event, .. } = &e {
+            self.region_reads.insert(*event);
+        }
+        let parameters = self.parameters[id as usize].clone();
+        let literal = if parameters.is_empty() && self.observes_string_identity {
+            frozen_string_literal(&self.expressions(), ExprId(id))
+        } else {
+            None
+        };
+        if let Some((bytes, encoding)) = literal {
+            let share = self.literal_borrows.shares_frozen_header(ExprId(id));
+            let address = self.frozen_literals.literal(&mut self.data, id, bytes, encoding, share);
+            return Ok(format!("(func $e{id} (result i32) (i32.const {address}))\n"));
+        }
+        self.active_parameters = parameters.iter().copied().collect();
+        if let Expr::Iterate {
+            array,
+            parameter,
+            body,
+            guard,
+            mode,
+        } = e
+        {
+            let definition = self.iterator(id, &array, parameter, &body, guard.as_deref(), mode)?;
+            self.active_parameters.clear();
+            return Ok(definition);
+        }
+        if let Expr::Fold {
+            array,
+            initial,
+            parameter,
+            accumulator,
+            body,
+            halt_on_false,
+            halt_on_nil,
+        } = e
+        {
+            let definition = self.fold(
+                id,
+                &array,
+                &initial,
+                parameter,
+                accumulator,
+                &body,
+                if halt_on_false { Some(8) } else if halt_on_nil { Some(0) } else { None },
+            )?;
+            self.active_parameters.clear();
+            return Ok(definition);
+        }
+        let body = if let Some(projection) = Self::projection(&e, ExprId(id)) {
+            projection
+        } else { match e {
+            Expr::AddressText(_) => return Err("Ruby string contents depend on a runtime object address".into()),
+            Expr::FiniteStringLookup { key, entries, .. } => self.finite_string_lookup(&key, &entries)?,
+            Expr::ClassName { display, .. } => {
+                let text = self.value(&Value::text(&display))?;
+                if display.is_ascii() {
+                    format!("(call $reencode {text} (i32.const 8))")
+                } else {
+                    format!("(call $copy {text})")
+                }
+            }
+            Expr::WireField { value, index, .. } => {
+                self.needs_arrays = true;
+                let value = self.value(&value)?;
+                format!("(call $array_item {value} (i32.const {index}))")
+            }
+            Expr::HashFromPairs { pairs } => {
+                self.needs_arrays = true;
+                self.needs_runtime_hashes = true;
+                self.needs_hash_compare = true;
+                format!("(call $hash_from_comparison_pairs {})", self.value(&pairs)?)
+            }
+            Expr::HashSearch { hash, query, kind, .. } => {
+                use crate::expr::HashLookupKind::*;
+                self.needs_arrays = true;
+                self.needs_runtime_hashes = true;
+                self.needs_hash_api = true;
+                let hash = self.value(&hash)?;
+                let query = self.value(&query)?;
+                let offset = if kind == Assoc { 4 } else { 8 };
+                let entry = format!("(call $runtime_hash_search_ordered {hash} {query} (i32.const {offset}))");
+                match kind {
+                    Assoc | Rassoc => format!("(call $runtime_hash_entry_pair {entry})"),
+                    Key => format!("(call $runtime_hash_entry_key {entry})"),
+                    HasValue => format!("(call $bool (i32.ne {entry} (i32.const 0)))"),
+                }
+            }
+            Expr::HashPairs { hash, .. } => {
+                self.needs_arrays = true;
+                self.needs_hash_format = true;
+                self.string_freeze_runtime();
+                format!("(call $hash_pair_array {})", self.value(&hash)?)
+            }
+            Expr::HashValues { hash, keys, .. } => {
+                self.needs_arrays = true;
+                self.needs_hash_format = true;
+                self.string_freeze_runtime();
+                let offset = if keys { 4 } else { 8 };
+                format!("(call $hash_member_array {} (i32.const {offset}))", self.value(&hash)?)
+            }
+            Expr::Flatten { value, depth } => {
+                self.needs_arrays = true;
+                self.string_freeze_runtime();
+                self.needs_hash_format = true;
+                format!("(call $collection_flatten {} (i32.const {depth}))", self.value(&value)?)
+            }
+            Expr::StringCharacter { value } => {
+                self.needs_string_units = true;
+                format!("(call $string_first_character {})", self.value(&value)?)
+            }
+            Expr::StringOrdinal { value } => {
+                self.needs_string_units = true;
+                format!("(call $string_ordinal {})", self.value(&value)?)
+            }
+            Expr::StringUnits { value, mode } => {
+                use crate::expr::StringUnitKind::*;
+                self.needs_arrays = true;
+                self.needs_string_units = true;
+                self.needs_string_unit_array = true;
+                let mode = match mode { Byte => 0, Character => 1, Codepoint => 2 };
+                format!("(call $string_units {} (i32.const {mode}))", self.value(&value)?)
+            }
+            Expr::DiagnosticText {
+                value,
+                byte_escapes,
+                lowercase_hex,
+            } => {
+                let value = self.value(&value)?;
+                if byte_escapes {
+                    self.needs_string_dump = true;
+                    let letter = if lowercase_hex { 87 } else { 55 };
+                    format!("(call $string_dump {value} (i32.const {letter}))")
+                } else {
+                    self.needs_string_inspect = true;
+                    format!("(call $string_inspect {value})")
+                }
+            }
+            Expr::MatchCapture {
+                subject,
+                spans,
+                indices,
+                allow_whole_negative,
+                ..
+            } => {
+                self.needs_arrays = true;
+                let subject = self.value(&subject)?;
+                let spans = self.value(&spans)?;
+                if let [index] = indices.as_slice() {
+                    format!("(call $match_capture {subject} {spans} (i64.const {index}) (i32.const {}))",
+                        u8::from(allow_whole_negative))
+                } else {
+                    let indices = Value::Bytes(
+                        indices
+                            .iter()
+                            .flat_map(|i| i.to_le_bytes())
+                            .collect::<Vec<_>>()
+                            .into(),
+                    );
+                    let table = self.value(&indices)?;
+                    format!("(call $match_captures {subject} {spans} {table})")
+                }
+            }
+            Expr::SpanPairs { value, .. } => {
+                self.needs_arrays = true;
+                format!("(call $span_pairs {})", self.value(&value)?)
+            }
+            Expr::CaptureList { subject, spans } => {
+                self.needs_arrays = true;
+                format!(
+                    "(call $capture_list {} {})",
+                    self.value(&subject)?,
+                    self.value(&spans)?
+                )
+            }
+            Expr::ArrayWindow { array, start, count } => {
+                self.needs_arrays = true;
+                self.needs_array_slices = true;
+                format!("(call $array_window {} {} {})",
+                        self.value(&array)?, self.array_i32(&start)?, self.array_i32(&count)?)
+            }
+            Expr::ArrayEdit { array, edit } => {
+                use crate::expr::ArrayEdit;
+                self.needs_arrays = true;
+                match std::rc::Rc::unwrap_or_clone(edit) {
+                    ArrayEdit::Clear => "(call $array_new (i32.const 0))".into(),
+                    ArrayEdit::Pop => {
+                        self.needs_array_edits = true;
+                        format!("(call $array_pop_version {})", self.value(&array)?)
+                    }
+                    ArrayEdit::Reverse => {
+                        self.needs_array_transforms = true;
+                        format!("(call $array_reverse {})", self.value(&array)?)
+                    }
+                    ArrayEdit::Rotate(count) => {
+                        self.needs_array_transforms = true;
+                        let count = match count.small() {
+                            Ok(count) => format!("(i64.const {count})"),
+                            Err(_) => format!("(i64.load offset=8 {})", self.value(&count)?),
+                        };
+                        format!("(call $array_rotate {} {count})", self.value(&array)?)
+                    }
+                    ArrayEdit::Set { index, item, .. } => {
+                        self.needs_array_edits = true;
+                        let index = self.array_i32(&index)?;
+                        format!("(call $array_set_version {} {index} {})",
+                                self.value(&array)?, self.value(&item)?)
+                    }
+                    ArrayEdit::Splice { start, count, replacement, .. } => {
+                        self.needs_array_slices = true;
+                        let replacement = self.value(&replacement.unwrap_or(Value::Nil))?;
+                        format!("(call $array_splice {} {} {} {replacement})",
+                                self.value(&array)?, self.array_i32(&start)?, self.array_i32(&count)?)
+                    }
+                    ArrayEdit::Append(values) => self.concat_array(&array, &values)?,
+                    ArrayEdit::Replace(value) => format!("(call $array_clone {})", self.value(&value)?),
+                }
+            }
+            Expr::ArrayWithPrefix { original, prefix } => {
+                self.needs_arrays = true;
+                self.needs_array_prefix = true;
+                let original = self.value(&original)?;
+                let prefix = self.value(&prefix)?;
+                format!("(call $array_with_prefix {original} {prefix})")
+            }
+            Expr::SharedArrayContents { array, .. } => {
+                self.needs_arrays = true;
+                format!("(i32.load offset=8 {})", self.value(&array)?)
+            }
+            Expr::ArrayCopy { value } => {
+                self.needs_arrays = true;
+                format!("(call $array_clone {})", self.value(&value)?)
+            }
+            Expr::StringFrozen { value } => {
+                self.string_freeze_runtime();
+                format!("(call $bool (call $string_frozen {}))", self.value(&value)?)
+            }
+            Expr::CollectionFrozen { value } => {
+                format!("(call $bool (i32.and (i32.shr_u (i32.load {}) (i32.const 8)) (i32.const 1)))", self.value(&value)?)
+            }
+            Expr::SamePointer { left, right } => format!(
+                "(call $bool (i32.eq {} {}))", self.value(&left)?, self.value(&right)?,
+            ),
+            Expr::EncodingIs { value, encoding } => {
+                let tag = 3 | ((encoding as u32) << 8);
+                format!(
+                    "(call $bool (i32.eq (i32.load16_u {})(i32.const {tag})))",
+                    self.value(&value)?
+                )
+            }
+            Expr::CharClassIndex { value, mask, position } => {
+                self.needs_byte_masks = true;
+                self.needs_arrays = true;
+                format!("(call $char_class_index {} {} (i64.load offset=8 {}))",
+                    self.value(&value)?, self.value(&mask)?, self.value(&position)?)
+            }
+            Expr::StringIndex {
+                value,
+                needle,
+                start,
+                offset,
+            } => {
+                let position = self.string_index_position(&value, &needle, start, offset.as_deref())?;
+                format!("(call $character_position_value {position})")
+            }
+            Expr::StringSplice { value, replacement, span } => {
+                self.needs_string_edits = true;
+                let source = self.value(&value)?;
+                let replacement = self.value(&replacement)?;
+                match span {
+                    crate::expr::StringEditSpan::Index { start, count, bytes } => {
+                        let start = self.integer_operand(&start)?;
+                        let count = self.integer_operand(&count)?;
+                        format!("(call $string_splice_index {source} {replacement} {start} {count} (i32.const {}))", u8::from(bytes))
+                    }
+                    crate::expr::StringEditSpan::Match { needle } => {
+                        format!("(call $string_splice_match {source} {replacement} {})", self.value(&needle)?)
+                    }
+                }
+            }
+            Expr::StringSetByte { value, index, byte } => {
+                self.needs_string_edits = true;
+                format!(
+                    "(call $string_setbyte_copy {} {} {})",
+                    self.value(&value)?,
+                    self.integer_operand(&index)?,
+                    self.integer_operand(&byte)?,
+                )
+            }
+            Expr::StringSearch { value, needle, offset, reverse } => {
+                self.needs_string_search = true;
+                let offset = self.integer_operand(&offset)?;
+                let search = if reverse { "string_rindex" } else { "string_index" };
+                format!(
+                    "(call ${search} {} {} {offset})",
+                    self.value(&value)?,
+                    self.value(&needle)?
+                )
+            }
+            Expr::StringRange {
+                value,
+                start,
+                end,
+                inclusive,
+                bytes,
+            } => {
+                let start = self.integer_operand(&start)?;
+                let end = self.integer_operand(&end)?;
+                format!(
+                    "(call $string_range {} {start}{end}(i32.const {})(i32.const {}))",
+                    self.value(&value)?,
+                    u8::from(inclusive),
+                    u8::from(bytes)
+                )
+            }
+            Expr::ArrayLiteral { items } => {
+                self.needs_arrays = true;
+                let size = items.len();
+                let frames = self.frame_files.is_some() && self.expressions().source_frames.contains(&ExprId(id));
+                if size >= 3 && items.iter().all(|item| {
+                    matches!(item, Value::Nil | Value::Bool(_) | Value::Integer(_) | Value::Bytes(_))
+                }) {
+                    let table = if frames {
+                        let cells = items.iter().map(|item| self.frame_constant(item)).collect::<R<_>>()?;
+                        self.frame_files.as_mut().unwrap().push_cells(cells)
+                    } else {
+                        let mut cells = Vec::with_capacity(size * 4);
+                        for item in items.iter() {
+                            cells.extend(self.constant(item)?.to_le_bytes());
+                        }
+                        self.raw_bytes(cells)?
+                    };
+                    let code = format!("(call $array_from_data {table}(i32.const {size}))");
+                    let definition = self.expression_function(id, "", &code);
+                    self.active_parameters.clear();
+                    return Ok(definition);
+                }
+                let mut code = format!(
+                    "(local.set $array (call $array_new (i32.const {size})))\
+                     (i32.store offset=4 (local.get $array)(i32.const {size}))"
+                );
+                // A fresh dense array is private until this expression returns.
+                // Wasm evaluates call arguments left to right, including the last partial batch.
+                let batch = if size >= 32 { 8 } else { 1 };
+                if batch == 8 && !self.array_store_eight {
+                    self.array_store_eight = true;
+                    self.host_functions.push_str(include_str!("array_literal_store.wat"));
+                }
+                for (group, chunk) in items.chunks(batch).enumerate() {
+                    let index = group * batch;
+                    let values = chunk.iter().map(|item| {
+                        if frames && matches!(item, Value::Bytes(_)) {
+                            Ok(self.frame_constant(item)?.wat())
+                        } else {
+                            self.value(item)
+                        }
+                    }).collect::<R<Vec<_>>>()?;
+                    if chunk.len() == 8 {
+                        code.push_str(&format!(
+                            "(call $array_store_eight (i32.add (local.get $array) (i32.const {})) {})",
+                            8 + index * 4, values.join(" "),
+                        ));
+                    } else {
+                        for (slot, value) in (index..).zip(values) {
+                            code.push_str(&format!("(call $array_put (local.get $array)(i32.const {slot}) {value})"));
+                        }
+                    }
+                }
+                code.push_str("(local.get $array)");
+                let definition = self.expression_function(id, "(local $array i32)", &code);
+                self.active_parameters.clear();
+                return Ok(definition);
+            }
+            Expr::ArrayConcat { left, right } => {
+                self.needs_arrays = true;
+                self.concat_array(&left, &right)?
+            }
+            Expr::BacktracePrefix { items, tail } => {
+                self.needs_backtraces = true;
+                self.needs_arrays = true;
+                let count = items.len();
+                let table = if items.is_empty() {
+                    "(i32.const 0)".into()
+                } else if self.frame_files.is_some() {
+                    let cells = items.iter().map(|item| self.frame_constant(item)).collect::<R<_>>()?;
+                    self.frame_files.as_mut().unwrap().push_cells(cells)
+                } else {
+                    let mut cells = Vec::with_capacity(count * 4);
+                    for item in &items {
+                        cells.extend(self.constant(item)?.to_le_bytes());
+                    }
+                    self.raw_bytes(cells)?
+                };
+                format!("(call $backtrace_prefix {table} (i32.const {count}) {})", self.value(&tail)?)
+            }
+            Expr::BacktraceConcat { left, right } => {
+                self.needs_backtraces = true;
+                self.needs_arrays = true;
+                format!("(call $backtrace_concat {} {})", self.value(&left)?, self.value(&right)?)
+            }
+            Expr::ReadBacktrace { value } => {
+                self.needs_backtraces = true;
+                self.needs_arrays = true;
+                format!("(call $backtrace_read {})", self.value(&value)?)
+            }
+            Expr::TypeTest { value, accepted } => {
+                format!("(call $bool {})", self.class_condition(&value, accepted)?)
+            }
+            Expr::StackEmpty { .. } => {
+                self.needs_arrays = true;
+                "(call $stack_empty)".into()
+            }
+            Expr::StackPush { stack, item } => {
+                self.needs_arrays = true;
+                format!(
+                    "(call $stack_push {} {})",
+                    self.value(&stack)?,
+                    self.value(&item)?
+                )
+            }
+            Expr::StackPop { stack } => {
+                self.needs_arrays = true;
+                format!("(call $stack_pop {})", self.value(&stack)?)
+            }
+            Expr::CalendarTime {
+                seconds,
+                offset,
+                separator,
+            } => {
+                self.needs_time = true;
+                let seconds = self.value(&seconds)?;
+                let offset = self.value(&offset)?;
+                format!("(call $calendar_time (i64.load offset=8 {seconds})(i64.load offset=8 {offset})(i32.const {separator}))")
+            }
+            Expr::DecimalCompare {
+                value,
+                limit,
+                relation,
+            } => {
+                let value = self.value(&value)?;
+                let relation = match relation {
+                    PureOp::Equal => "eq",
+                    PureOp::Less => "lt_s",
+                    PureOp::LessEqual => "le_s",
+                    PureOp::Greater => "gt_s",
+                    PureOp::GreaterEqual => "ge_s",
+                    _ => return Err("invalid decimal relation".into()),
+                };
+                format!("(call $bool (i64.{relation} (call $decimal_compare_value {value})(i64.const {limit})))")
+            }
+            Expr::InputLength { value } => {
+                let value = self.value(&value)?;
+                format!("(call $integer (call $parse_decimal {value} (i64.const -9223372036854775808)(i32.const 1)))")
+            }
+            Expr::FiniteMatch {
+                value,
+                table,
+                start,
+                end,
+                spans,
+            } => {
+                self.needs_arrays = true;
+                let value = self.value(&value)?;
+                let compact = matches!(&table, Value::Bytes(bytes) if bytes.starts_with(&u32::MAX.to_le_bytes()));
+                let table = self.value(&table)?;
+                if compact {
+                    if !self.needs_finite_match_trie {
+                        self.host_functions.push_str(include_str!("regexp_finite_trie.wat"));
+                        self.needs_finite_match_trie = true;
+                    }
+                    format!("(call $compact_finite_match {value} (i32.add {table}(i32.const 8))(i32.const {})(i32.const {}))", u8::from(end == 2), u8::from(spans))
+                } else {
+                    format!("(call $finite_match {value} (i32.add {table}(i32.const 8))(i32.const {start})(i32.const {end})(i32.const {}))", u8::from(spans))
+                }
+            }
+            Expr::DfaSpans {
+                value,
+                table,
+                states,
+                columns,
+            } => {
+                self.needs_arrays = true;
+                self.needs_binary_dfa = true;
+                let value = self.value(&value)?;
+                let table = self.value(&table)?;
+                format!("(call $binary_dfa_spans {value}(i32.add {table}(i32.const 8))(i32.const {states})(i32.const {columns}))")
+            }
+            Expr::DfaTest { value, table, states, columns } => {
+                self.needs_text_dfa = true;
+                let value = self.value(&value)?;
+                let table = self.value(&table)?;
+                format!("(call $bool (call $text_dfa_test {value}(i32.add {table}(i32.const 8))(i32.const {states})(i32.const {columns})))")
+            }
+            Expr::LookaheadSpans { value, table } => {
+                self.needs_arrays = true;
+                self.needs_lookahead = true;
+                let value = self.value(&value)?;
+                let table = self.value(&table)?;
+                format!("(call $lookahead_spans {value}(i32.add {table}(i32.const 8)))")
+            }
+            Expr::PrefixCaptureSpans { value, table, newline, allow_empty } => {
+                self.needs_arrays = true;
+                self.needs_prefix_capture = true;
+                let value = self.value(&value)?;
+                let table = self.value(&table)?;
+                format!("(call $prefix_capture_spans {value} (i32.add {table} (i32.const 8)) (i32.const {}) (i32.const {}))", u8::from(newline), u8::from(allow_empty))
+            }
+            Expr::AffixCaptureSpans { value, table, newline, allow_empty } => {
+                self.needs_arrays = true;
+                self.needs_prefix_capture = true; // Shared span constructor.
+                self.needs_affix_capture = true;
+                let value = self.value(&value)?;
+                let table = self.value(&table)?;
+                format!("(call $affix_capture_spans {value} (i32.add {table} (i32.const 8)) (i32.const {}) (i32.const {}))", u8::from(newline), u8::from(allow_empty))
+            }
+            Expr::ByteMaskSpans {
+                value,
+                table,
+                capture,
+            } => {
+                self.needs_arrays = true;
+                self.needs_byte_masks = true;
+                let value = self.value(&value)?;
+                let Value::Bytes(masks) = &table else {
+                    return Err("byte regexp masks must be static".into());
+                };
+                let width = masks.len() / 32;
+                let table = self.value(&table)?;
+                format!("(call $byte_mask_spans {value}(i32.add {table}(i32.const 8))(i32.const {width})(i32.const {}))",
+                    u8::from(capture))
+            }
+            Expr::DotStarSpans {
+                value,
+                prefix,
+                dot_all,
+                final_newline,
+            } => {
+                self.needs_arrays = true;
+                let value = self.value(&value)?;
+                let prefix = if prefix.is_empty() {
+                    "(i32.const 0)".into()
+                } else {
+                    self.value(&Value::Bytes(prefix.into()))?
+                };
+                format!(
+                    "(call $dotstar_spans {value} {prefix} (i32.const {})(i32.const {}))",
+                    u8::from(dot_all),
+                    u8::from(final_newline)
+                )
+            }
+            Expr::LineLiteralSpans { value, literal } => {
+                self.needs_arrays = true;
+                self.needs_binary_dfa = true;
+                let subject = self.value(&value)?;
+                let literal = self.value(&Value::Bytes(literal.into()))?;
+                format!("(call $line_literal_spans {subject} {literal})")
+            }
+            Expr::WordSlashSpans { value } => {
+                self.needs_arrays = true;
+                self.needs_binary_dfa = true;
+                format!("(call $word_slash_spans {})", self.value(&value)?)
+            }
+            Expr::Substitute {
+                value,
+                pattern,
+                replacement,
+                fold_ascii,
+                global,
+            } => {
+                self.needs_arrays = true;
+                let value = self.value(&value)?;
+                let pattern = self.value(&pattern)?;
+                let replacement = self.value(&replacement)?;
+                format!("(call $substitute {value} {pattern} {replacement} (i32.const {})(i32.const {}))", u8::from(fold_ascii), u8::from(global))
+            }
+            Expr::FirstSubstitute {
+                value,
+                spans,
+                replacement,
+            } => {
+                self.needs_arrays = true;
+                self.needs_first_substitution = true;
+                format!(
+                    "(call $first_substitute {} {} {})",
+                    self.value(&value)?,
+                    self.value(&spans)?,
+                    self.value(&replacement)?
+                )
+            }
+            Expr::TableMatched { value, table } => {
+                let value = self.value(&value)?;
+                let table = self.substitution_table(&table)?;
+                format!("(call $bool (call $table_matched {value} (i32.add {table}(i32.const 8))))")
+            }
+            Expr::TranslateAscii {
+                value,
+                table,
+                unicode,
+                ..
+            } => {
+                let value = self.value(&value)?;
+                let table = self.substitution_table(&table)?;
+                format!(
+                    "(call $translate_ascii {value} (i32.add {table}(i32.const 8)) (i32.const {}))",
+                    u8::from(unicode)
+                )
+            }
+            Expr::AsciiStringOp { value, from, to } => {
+                self.needs_ascii_string_ops = true;
+                let value = self.value(&value)?;
+                if let Some(to) = to {
+                    format!("(call $ascii_tr {value} (i32.const {from})(i32.const {to}))")
+                } else {
+                    format!("(call $ascii_count {value} (i32.const {from}))")
+                }
+            }
+            Expr::RackForwarded { header, token, .. } => {
+                self.needs_arrays = true;
+                self.needs_rack_forwarded = true;
+                format!(
+                    "(call $rack_forwarded {} (i32.const {token}))",
+                    self.value(&header)?
+                )
+            }
+            Expr::HexSubstitute { value } => {
+                self.needs_arrays = true;
+                self.needs_hex_substitution = true;
+                format!("(call $hex_substitute {})", self.value(&value)?)
+            }
+            Expr::TableSubstitute { value, table } => {
+                let byte_table = match &table {
+                    Value::Bytes(bytes) => crate::regexp_finite::byte_replacement_table(bytes.as_slice()),
+                    _ => None,
+                };
+                let value = self.value(&value)?;
+                if let Some((byte_table, ascii)) = byte_table {
+                    self.needs_arrays = true;
+                    self.needs_byte_substitution = true;
+                    let ascii = ascii && self.js_target;
+                    self.needs_js_byte_substitution |= ascii;
+                    let table = self.raw_bytes(byte_table)?;
+                    format!("(call $byte_substitute {value} {table} (i32.const {}))", u8::from(ascii))
+                } else {
+                    let table = self.substitution_table(&table)?;
+                    format!("(call $table_substitute {value} (i32.add {table}(i32.const 8)))")
+                }
+            }
+            Expr::SplitSpans { value } => {
+                self.needs_arrays = true;
+                format!("(call $split_spans {})", self.value(&value)?)
+            }
+            Expr::SplitFields { value, .. } => self.value(&value)?,
+            Expr::Split {
+                value,
+                separator,
+                limit,
+                delimiter,
+            } => {
+                self.needs_arrays = true;
+                self.needs_split_views = self.frame_files.is_some();
+                let value = self.value(&value)?;
+                let literal = match (&separator, delimiter) {
+                    (Value::Bytes(bytes), 0) => match bytes.as_slice() {
+                        [byte] if byte.is_ascii() && *byte != b' ' => Some(byte),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(byte) = literal {
+                    format!("(call $split_literal_byte {value} (i32.const {byte})(i32.const {limit}))")
+                } else {
+                    let web_split = delimiter == 0
+                        && matches!(&separator, Value::Bytes(bytes) if bytes.len() > 1);
+                    let separator = self.value(&separator)?;
+                    if web_split {
+                        self.needs_string_split = true;
+                        if limit == 0 {
+                            format!("(call $web_string_split {value} {separator})")
+                        } else {
+                            format!("(call $web_string_split_limit {value} {separator} (i64.const {limit}))")
+                        }
+                    } else {
+                        format!("(call $split {value} {separator} (i32.const {limit})(i32.const {delimiter}))")
+                    }
+                }
+            }
+            Expr::HashLookup {
+                hash,
+                key,
+                contains,
+            } => self.hash_lookup(&hash, &key, contains)?,
+            Expr::IvarDecimalSnapshot { source } => {
+                format!("(call $copy {})", self.value(&source)?)
+            }
+            Expr::RegionPack { items } => {
+                let size = items.len() * 4;
+                let mut code = format!("(local.set $pack (call $alloc (i32.const {size})))");
+                for (index, item) in items.iter().enumerate() {
+                    let offset = index * 4;
+                    code.push_str(&format!("(i32.store offset={offset} (local.get $pack) {})", self.value(item)?));
+                }
+                code.push_str("(local.get $pack)");
+                let definition = self.expression_function(id, "(local $pack i32)", &code);
+                self.active_parameters.clear();
+                return Ok(definition);
+            }
+            Expr::RegionValue { event, field, .. } => match field {
+                Some(field) => format!("(i32.load offset={} (global.get $region{event}))", field * 4),
+                None => unreachable!("handled by projection"),
+            },
+            Expr::NativeErrorField { pointer, field, .. } => {
+                format!("(i32.load offset={} {})", (field - 1) * 4, self.value(&pointer)?)
+            }
+            Expr::NativeErrorIn { status, accepted } => {
+                format!("(call $bool {})", self.native_status_test(&status, accepted)?)
+            }
+            Expr::NativeValue { event, field, .. } => match field {
+                0 | 4 => unreachable!("handled by projection"),
+                1 => format!("(call $integer (i64.extend_i32_u {}))", self.native_status_operand(event)),
+                2 | 3 => format!("(i32.load offset={} (global.get $hr{event}))", (field - 1) * 4),
+                _ => return Err("unknown recursive result field".into()),
+            },
+            Expr::ResponseField { packed, index, .. } => {
+                self.needs_arrays = true;
+                let packed = self.value(&packed)?;
+                let code = format!(
+                    "(local.set $tuple {packed})
+                     (if (i32.eq (i32.load (local.get $tuple))(i32.const 8))
+                      (then (local.set $tuple (i32.load offset=8 (local.get $tuple)))))
+                     (call $array_at (local.get $tuple) (i64.const {index}))"
+                );
+                let definition = self.expression_function(id, "(local $tuple i32)", &code);
+                self.active_parameters.clear();
+                return Ok(definition);
+            }
+            Expr::SavedArray(object) => self.value(&Value::Dynamic { id: ExprId(id), types: Types::ARRAY })
+                .map_err(|error| format!("saved Array {object}: {error}"))?,
+            Expr::KnownBytes { value, .. } => self.value(&value)?,
+            Expr::Field(_) | Expr::Encoded { request_input: true, .. } => self.input_field(ExprId(id), true)?
+                .ok_or("request field missing")?,
+            Expr::Encoded { value, encoding, .. } => {
+                let v = self.value(&value)?;
+                if self.memoize_binary_body(ExprId(id)) {
+                    self.active_parameters.clear();
+                    return Ok(format!("(func $e{id} (result i32) (call $binary_request_body {v}))\n"));
+                }
+                format!("(call $reencode {v} (i32.const {}))", encoding as u32)
+            }
+            Expr::Copy { value } => {
+                let v = if self.frame_files.is_some() && matches!(value, Value::Bytes(_))
+                    && self.expressions().source_frames.contains(&ExprId(id))
+                {
+                    self.frame_constant(&value)?.wat()
+                } else {
+                    self.value(&value)?
+                };
+                format!("(call $copy {v})")
+            }
+            Expr::Select { test, yes, no } => {
+                let (t, y, n) = (self.condition(&test)?, self.value(&yes)?, self.value(&no)?);
+                format!("(if (result i32) {t}(then {y})(else {n}))")
+            }
+            Expr::Apply { op, args } => if let Some(join) = self.backtrace_join(op, &args)? {
+                join
+            } else if op == PureOp::StringRepeat {
+                self.needs_string_repeat = true;
+                let source = self.value(&args[0])?;
+                let count = self.integer_operand(&args[1])?;
+                format!("(call $string_repeat {source} {count})")
+            } else if matches!(op, PureOp::CharSlice | PureOp::Slice) {
+                let source = self.value(&args[0])?;
+                let start = self.integer_operand(&args[1])?;
+                let count = args.get(2).map(|n| self.integer_operand(n))
+                    .transpose()?.unwrap_or_else(|| "(i64.const 1)".into());
+                if op == PureOp::Slice {
+                    format!("(call $byteslice {source} {start} {count})")
+                } else {
+                    format!("(call $char_slice {source} {start} {count} (i32.const {}))", u8::from(args.len() == 2))
+                }
+            } else {
+                if matches!(op, PureOp::Add | PureOp::Subtract | PureOp::Multiply) {
+                    let bounds = self
+                        .app
+                        .plan
+                        .expressions
+                        .borrow()
+                        .integer_interval(
+                            &Value::Dynamic {
+                                id: ExprId(id),
+                                types: crate::expr::Types::INT,
+                            },
+                            4096,
+                        )
+                        .ok_or("Integer interval not proven")?;
+                    if bounds.0 < i64::MIN as i128 || bounds.1 > i64::MAX as i128 {
+                        return Err("Integer operation needs bigint runtime".into());
+                    }
+                }
+                let mut args = args;
+                if matches!(op, PureOp::ByteSize | PureOp::Empty) {
+                    let (source, count) = crate::scalar_objects::length_source(&self.expressions(), &args[0]);
+                    args[0] = source;
+                    self.scalar_header_loads += count;
+                }
+                let v = args.iter().map(|a| self.value(a)).collect::<R<Vec<_>>>()?;
+                let a = &v[0];
+                let b = v.get(1).map(String::as_str).unwrap_or("");
+                match op {
+                    PureOp::Equal => format!("(call $bool (call $eq {a} {b}))"),
+                    PureOp::Truth => format!("(call $bool (call $truth {a}))"),
+                    PureOp::Not => format!("(call $bool (i32.eqz (call $truth {a})))"),
+                    PureOp::IsNil => format!("(call $bool (i32.eqz {a}))"),
+                    PureOp::ToString => format!("(call $to_s {a})"),
+                    PureOp::SymbolText => format!("(call $symbol_text {a})"),
+                    PureOp::Concat => format!("(call $concat {a} {b})"),
+                    PureOp::Add | PureOp::Subtract | PureOp::Multiply | PureOp::GuardedMultiply => format!(
+                        "(call $integer (i64.{} (i64.load offset=8 {a})(i64.load offset=8 {b})))",
+                        match op {
+                            PureOp::Add => "add",
+                            PureOp::Subtract => "sub",
+                            _ => "mul",
+                        }
+                    ),
+                    PureOp::Divide | PureOp::Modulo => {
+                        self.needs_integer_limits = true;
+                        let function = if op == PureOp::Divide { "int61_divide" } else { "int61_modulo" };
+                        format!("(call $integer (call ${function} (i64.load offset=8 {a})(i64.load offset=8 {b})))")
+                    }
+                    PureOp::Absolute => {
+                        self.needs_integer_limits = true;
+                        format!("(call $integer (call $int61_abs (i64.load offset=8 {a})))")
+                    }
+                    PureOp::Int61Fits => {
+                        self.needs_integer_limits = true;
+                        format!("(call $bool (call $int61_fits (i64.load offset=8 {a})))")
+                    }
+                    PureOp::ExactDecimal => {
+                        format!("(call $integer (call $decimal_compare_value {a}))")
+                    }
+                    PureOp::Int61ProductFits => {
+                        self.needs_integer_limits = true;
+                        format!("(call $bool (call $int61_product_fits (i64.load offset=8 {a})(i64.load offset=8 {b})))")
+                    }
+                    PureOp::BoundedInteger { .. } | PureOp::KnownIntegers(_) => a.clone(),
+                    PureOp::Less | PureOp::LessEqual | PureOp::Greater | PureOp::GreaterEqual => {
+                        format!(
+                            "(call $bool (i64.{} (i64.load offset=8 {a})(i64.load offset=8 {b})))",
+                            match op {
+                                PureOp::Less => "lt_s",
+                                PureOp::LessEqual => "le_s",
+                                PureOp::Greater => "gt_s",
+                                _ => "ge_s",
+                            }
+                        )
+                    }
+                    PureOp::CharacterLength => {
+                        format!("(call $integer (i64.extend_i32_u (call $characters {a})))")
+                    }
+                    PureOp::ByteSize | PureOp::ArrayLength => {
+                        format!("(call $integer (i64.extend_i32_u (i32.load offset=4 {a})))")
+                    }
+                    PureOp::CountByte(byte) => format!(
+                        "(call $integer (i64.extend_i32_u (call $count_byte {a} (i32.const {byte}))))"
+                    ),
+                    PureOp::ByteSliceOne => format!(
+                        "(if (result i32) (i64.eq (i64.load offset=8 {b})(i64.extend_i32_u (i32.load offset=4 {a}))) (then (i32.const 0)) (else (call $byteslice {a} (i64.load offset=8 {b})(i64.const 1))))"
+                    ),
+                    PureOp::LineEnd=>format!("(call $integer (i64.extend_i32_u (call $line_end {a} (i64.load offset=8 {b}))))"),
+                    PureOp::GetByte=>format!("(call $byte_at {a} (i64.load offset=8 {b}))"),
+                    PureOp::StartsWith|PureOp::EndsWith|PureOp::Include=>format!("(call $bool (call $contains {a} {b} (i32.const {})))",match op{PureOp::StartsWith=>0,PureOp::EndsWith=>1,_=>2}),
+                    PureOp::Strip | PureOp::LStrip | PureOp::RStrip => {
+                        self.needs_arrays = true;
+                        self.needs_string_web = true;
+                        let mut mode = match op {
+                            PureOp::LStrip => 1,
+                            PureOp::RStrip => 2,
+                            _ => 3,
+                        };
+                        if mode & 2 != 0 && args.get(1) != Some(&Value::Bool(true)) { mode |= 4; }
+                        format!("(call $web_string_trim {a} (i32.const {mode}))")
+                    }
+                    PureOp::Base64Encode { line, mode } => {
+                        self.needs_base64_codec = true;
+                        format!("(call $codec_base64_encode {a} (i32.const {line})(i32.const {mode}))")
+                    }
+                    PureOp::Base64Decode { mode } => {
+                        self.needs_base64_codec = true;
+                        format!("(call $codec_base64_decode {a} (i32.wrap_i64 (i64.load offset=8 {b}))(i32.const {mode}))")
+                    }
+                    PureOp::Base64End => {
+                        self.needs_base64_codec = true;
+                        format!("(call $codec_base64_end {a} (i32.wrap_i64 (i64.load offset=8 {b})))")
+                    }
+                    PureOp::PackInteger { width, big } => {
+                        self.needs_arrays = true;
+                        self.needs_binary_integer_codec = true;
+                        format!("(call $codec_pack_integer (i64.load offset=8 {a})(i32.const {width})(i32.const {}))", u8::from(big))
+                    }
+                    PureOp::UnpackIntegers { width, big, signed, count } => {
+                        self.needs_arrays = true;
+                        self.needs_binary_integer_codec = true;
+                        format!("(call $codec_unpack_integers {a} (i32.wrap_i64 (i64.load offset=8 {b}))(i32.const {count})(i32.const {width})(i32.const {})(i32.const {}))",
+                            u8::from(big), u8::from(signed))
+                    }
+                    PureOp::StringSplitLimit => {
+                        self.needs_arrays = true;
+                        self.needs_string_split = true;
+                        format!("(call $web_string_split_limit {a} {b} (i64.load offset=8 {}))", v[2])
+                    }
+                    PureOp::StringDeleteEdge { suffix } => {
+                        self.needs_arrays = true;
+                        self.needs_string_web = true;
+                        format!("(call $web_string_delete_edge {a} {b} (i32.const {}))", u8::from(suffix))
+                    }
+                    PureOp::StringReverse | PureOp::StringReverseShort |
+                    PureOp::StringChopLength | PureOp::StringChompLength => {
+                        self.needs_string_boundaries = true;
+                        match op {
+                            PureOp::StringReverse => format!("(call $string_reverse {a})"),
+                            PureOp::StringReverseShort => format!("(call $bool (call $string_reverse_short {a}))"),
+                            PureOp::StringChopLength => format!("(call $integer (i64.extend_i32_u (call $string_chop_length {a})))"),
+                            PureOp::StringChompLength => format!("(call $integer (i64.extend_i32_u (call $string_chomp_length {a} {b})))"),
+                            _ => unreachable!("String boundary operation"),
+                        }
+                    }
+                    PureOp::UnicodeCase { upper } => {
+                        let mode = usize::from(upper);
+                        self.unicode_case_modes[mode] = true;
+                        format!("(call $unicode_case_mode_{mode} {a})")
+                    }
+                    PureOp::ValidEncoding => format!("(call $bool (call $valid_string {a}))"),
+                    PureOp::CapitalizeAscii | PureOp::SwapcaseAscii => {
+                        self.needs_ascii_case_variants = true;
+                        format!("(call $ascii_case_variant {a} (i32.const {}))",
+                            u8::from(op == PureOp::SwapcaseAscii))
+                    }
+                    PureOp::Upcase | PureOp::Downcase => {
+                        self.needs_ascii_string_ops = true;
+                        format!("(call $ascii_case {a} (i32.const {}))", u8::from(op == PureOp::Upcase))
+                    }
+                    PureOp::AsciiOnly => format!("(call $bool (call $ascii {a}))"),
+                    PureOp::StringOrder | PureOp::StringNeedleSlice => {
+                        self.needs_string_search = true;
+                        let function = if op == PureOp::StringOrder {
+                            "string_order"
+                        } else {
+                            "string_needle_slice"
+                        };
+                        format!("(call ${function} {a} {b})")
+                    }
+                    PureOp::StringHash => {
+                        self.needs_string_hash = true;
+                        format!("(call $string_hash {a})")
+                    }
+
+                    PureOp::IntegerHash => {
+                        self.needs_collection_integer_hash = true;
+                        format!("(call $integer (i64.extend_i32_u (call $collection_integer_hash (i64.load offset=8 {a}))))")
+                    }
+                    PureOp::CollectionHashMix { shift } => format!(
+                        "(call $integer (i64.xor (i64.load offset=8 {a})(i64.extend_i32_u (i32.shl (i32.load offset=8 {b})(i32.const {shift})))))"
+                    ),
+                    PureOp::RangeHash { exclusive } => format!(
+                        "(call $integer (i64.add (i64.xor (i64.load offset=8 {a})(i64.load offset=8 {b}))(i64.const {})))",
+                        u8::from(exclusive)
+                    ),
+                    PureOp::ScalarArrayHash { elements } => {
+                        self.needs_arrays = true;
+                        self.needs_collection_integer_hash |= elements.contains(Types::INT);
+                        self.needs_string_hash |= elements.contains(Types::BYTES);
+                        self.collection_array_hash_domains.insert(elements.0);
+                        format!("(call $collection_array_hash_{} {a})", elements.0)
+                    }
+
+                    PureOp::Octet => format!("(call $integer (i64.and (i64.load offset=8 {a})(i64.const 255)))"),
+                    PureOp::CaseCmp => {
+                        self.needs_byte_comparison = true;
+                        format!("(call $byte_casecmp {a} {b})")
+                    }
+                    PureOp::CaseEqual => {
+                        self.needs_byte_comparison = true;
+                        format!("(call $bool (i64.eqz (i64.load offset=8 (call $byte_casecmp {a} {b}))))")
+                    }
+                    PureOp::NonAsciiOctet => {
+                        self.needs_non_ascii_octet = true;
+                        format!("(call $non_ascii_octet {a})")
+                    }
+                    PureOp::Pad { width, pad, right } => {
+                        self.needs_string_padding = true;
+                        format!("(call $string_pad {a} (i32.const {width}) (i32.const {pad}) (i32.const {}))", u8::from(right))
+                    }
+                    PureOp::ArrayAt => {
+                        self.needs_arrays = true;
+                        format!("(call $array_at {a} (i64.load offset=8 {b}))")
+                    }
+                    PureOp::HashCompare { mode } => {
+                        self.needs_arrays = true;
+                        self.needs_runtime_hashes = true;
+                        self.needs_hash_compare = true;
+                        format!("(call $bool (call $hash_compare {a} {b} (i32.const {mode})))")
+                    }
+                    PureOp::ArrayEqual | PureOp::SharedArrayEqual { .. } => {
+                        self.needs_arrays = true;
+                        self.needs_array_equality = true;
+                        let equal = format!("(call $array_equal {a} {b})");
+                        if matches!(op, PureOp::SharedArrayEqual { invert: true }) {
+                            format!("(call $bool (i32.eqz {equal}))")
+                        } else {
+                            format!("(call $bool {equal})")
+                        }
+                    }
+                    PureOp::ArrayInclude => {
+                        self.needs_arrays = true;
+                        format!("(call $bool (call $array_include {a} {b}))")
+                    }
+                    PureOp::ArrayJoin => {
+                        self.needs_arrays = true;
+                        format!("(call $array_join {a} {b})")
+                    }
+                    PureOp::JoinEncoding => {
+                        self.needs_arrays = true;
+                        self.needs_checked_join = true;
+                        let separator = v.get(1).map(String::as_str).unwrap_or("(i32.const 0)");
+                        format!("(call $integer (i64.extend_i32_u (call $join_encoding {a} {separator})))")
+                    }
+                    PureOp::JoinWithEncoding => {
+                        self.needs_arrays = true;
+                        self.needs_checked_join = true;
+                        let separator = v.get(2).map(String::as_str).unwrap_or("(i32.const 40)");
+                        format!("(call $join_with_encoding {a} (i32.wrap_i64 (i64.load offset=8 {b})) {separator})")
+                    }
+                    PureOp::ConcatEncoding => {
+                        self.needs_concat_encoding = true;
+                        format!("(call $integer (i64.extend_i32_u (call $concat_encoding {a} {b})))")
+                    }
+                    PureOp::JoinEncodingError => {
+                        self.needs_string_encoding_error = true;
+                        let mut literals = String::new();
+                        for text in ["incompatible character encodings: ", " and ", "UTF-8", "BINARY (ASCII-8BIT)", "US-ASCII"] {
+                            literals.push_str(&format!(" (i32.const {})", self.constant(&Value::text(text))?));
+                        }
+                        format!("(call $join_encoding_error (i32.wrap_i64 (i64.load offset=8 {a})){literals})")
+                    }
+                    PureOp::Empty => format!("(call $bool (i32.eqz (i32.load offset=4 {a})))"),
+                    _ => return Err(format!("scalar expression not lowered: {op:?}")),
+                }
+            }
+            _ => return Err("Host/body expression not lowered".into()),
+        }};
+        let body = if self.observes_string_identity && self.expressions().frozen_strings.contains(&ExprId(id)) {
+            self.string_freeze_runtime();
+            format!("(call $freeze_string {body})")
+        } else {
+            body
+        };
+        self.active_parameters.clear();
+        Ok(self.expression_function(id, "", &body))
+    }
+
+    // Zero is the Ruby nil pointer. Use it as an empty cache only for
+    // expressions whose lowering always produces a nonzero pointer.
+    fn memo_result_non_nil(&self, mut id: u32) -> bool {
+        let arena = self.expressions();
+        loop {
+            match &arena.nodes[id as usize] {
+                Expr::Copy { value } | Expr::Encoded { value, .. } | Expr::KnownBytes { value, .. } => {
+                    match value {
+                        Value::Bytes(_) => return true,
+                        Value::Dynamic { id: source, .. } if source.0 < id => id = source.0,
+                        _ => return false,
+                    }
+                }
+                Expr::ClassName { .. }
+                | Expr::ArrayLiteral { .. }
+                | Expr::RegionPack { .. }
+                | Expr::InputLength { .. }
+                | Expr::Apply { op: PureOp::ByteSize | PureOp::ArrayLength | PureOp::CharacterLength, .. } => {
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    fn expression_function(&self, id: u32, locals: &str, body: &str) -> String {
+        let parameters = &self.parameters[id as usize];
+        if !parameters.is_empty() {
+            let signature = parameters
+                .iter()
+                .map(|p| format!("(param $p{p} i32)"))
+                .collect::<String>();
+            return format!("(func $e{id} {signature} (result i32) {locals} {body})\n");
+        }
+        // The trace node caches its own Array. A handler slot can supply a
+        // different node on its next activation.
+        if matches!(&self.expressions().nodes[id as usize],
+            Expr::StringFrozen { .. } | Expr::CollectionFrozen { .. } | Expr::ReadBacktrace { .. }
+            | Expr::Apply { op: PureOp::SharedArrayEqual { .. }, .. })
+            || crate::predicate_values::reads_mutable_text(&self.expressions(),
+                &Value::Dynamic { id: ExprId(id), types: Types(0) })
+        {
+            return format!("(func $e{id} (result i32) {locals} {body})\n");
+        }
+        let (compute, payload) = if locals.is_empty() {
+            (String::new(), Cow::Borrowed(body))
+        } else {
+            (format!("(func $e{id}_compute (result i32) {locals} {body})\n"),
+             Cow::Owned(format!("(call $e{id}_compute)")))
+        };
+        let (flag, test, mark) = if self.memo_result_non_nil(id) {
+            (String::new(), format!("$v{id}"), String::new())
+        } else {
+            (format!("(global $d{id} (mut i32) (i32.const 0))\n"), format!("$d{id}"),
+             format!("(global.set $d{id} (i32.const 1))"))
+        };
+        format!(
+            "(global $v{id} (mut i32) (i32.const 0))\n{flag}{compute}\
+             (func $e{id} (result i32)\n\
+               (if (i32.eqz (global.get {test})) (then (global.set $v{id} {payload}){mark}))\n\
+               (global.get $v{id}))\n"
+        )
+    }
+
+    fn iterator(
+        &mut self,
+        id: u32,
+        array: &Value,
+        parameter: ExprId,
+        body: &Value,
+        guard: Option<&Value>,
+        mode: Iteration,
+    ) -> R<String> {
+        self.needs_arrays = true;
+        let input = self.value(array)?;
+        let p = parameter.0;
+        self.active_parameters.insert(p);
+        let live = match mode {
+            Iteration::MapLive(live) => {
+                self.active_parameters.insert(live.0);
+                Some(live.0)
+            }
+            _ => None,
+        };
+        let body = self.value(body)?;
+        let guard = guard
+            .map(|value| {
+                self.value(value).map(|value| {
+                    let failure = if matches!(mode, Iteration::MapPrefix | Iteration::MapLive(_)) {
+                        "(br $done)"
+                    } else {
+                        "(return (i32.const 0))"
+                    };
+                    format!("(if (i32.eqz (call $truth {value}))(then {failure}))")
+                })
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let mut locals = format!(
+            "(local $p{p} i32)(local $array i32)(local $length i32)(local $i i32)\
+            (local $out i32)(local $written i32)(local $result i32)"
+        );
+        let mut code = format!(
+            "(local.set $array (call $array_dense {input}))(local.set $length (i32.load offset=4 (local.get $array)))"
+        );
+        if mode == Iteration::ReverseReturn {
+            code.push_str(&format!(
+                "(local.set $i (local.get $length))
+                 (block $done (loop $next
+                    (br_if $done (i32.eqz (local.get $i)))
+                    (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+                    (local.set $p{p} (call $array_item (local.get $array) (local.get $i)))
+                    (local.set $result {body})
+                    (if (local.get $result) (then (return (local.get $result))))
+                    (br $next)))
+                 (i32.const 0)"
+            ));
+            return Ok(self.expression_function(id, &locals, &code));
+        }
+        let array_result = matches!(mode,
+            Iteration::Map | Iteration::MapPrefix | Iteration::MapLive(_)
+                | Iteration::Select | Iteration::Reject | Iteration::Compact);
+        if let Some(live) = live {
+            locals.push_str(&format!("(local $p{live} i32)"));
+            code.push_str(&format!(
+                "(local.set $out (call $array_clone (local.get $array)))                 (local.set $p{live} (local.get $out))"
+            ));
+        } else if array_result {
+            code.push_str("(local.set $out (call $array_new (local.get $length)))");
+        }
+        code.push_str(&format!(
+            "(block $done (loop $next
+             (br_if $done (i32.eq (local.get $i)(local.get $length)))
+             (local.set $p{p} (call $array_item (local.get $array)(local.get $i)))
+             {guard}
+             (local.set $result {body})"
+        ));
+        let append = |value| {
+            format!(
+                "(call $array_put (local.get $out)(local.get $written) {value})
+            (local.set $written (i32.add (local.get $written)(i32.const 1)))"
+            )
+        };
+        match mode {
+            Iteration::ReverseReturn => unreachable!("reverse loop emitted above"),
+            Iteration::Map | Iteration::MapPrefix | Iteration::MapLive(_) => {
+                code.push_str(&append("(local.get $result)"));
+            }
+            Iteration::Select | Iteration::Reject => {
+                let test = "(call $truth (local.get $result))";
+                let test = if mode == Iteration::Reject {
+                    format!("(i32.eqz {test})")
+                } else {
+                    test.into()
+                };
+                code.push_str(&format!(
+                    "(if {test} (then {}))",
+                    append(&format!("(local.get $p{p})"))
+                ));
+            }
+            Iteration::Compact => {
+                code.push_str(&format!(
+                    "(if (local.get $p{p}) (then {}))",
+                    append(&format!("(local.get $p{p})")),
+                ));
+            }
+            Iteration::Any => code
+                .push_str("(if (call $truth (local.get $result))(then (return (i32.const 24))))"),
+            Iteration::All => code.push_str(
+                "(if (i32.eqz (call $truth (local.get $result)))(then (return (i32.const 8))))",
+            ),
+        }
+        code.push_str("(local.set $i (i32.add (local.get $i)(i32.const 1)))(br $next)))");
+        if array_result {
+            code.push_str(
+                "(i32.store offset=4 (local.get $out)(local.get $written))(local.get $out)",
+            );
+        } else {
+            code.push_str(if mode == Iteration::All {
+                "(i32.const 24)"
+            } else {
+                "(i32.const 8)"
+            });
+        }
+        Ok(self.expression_function(id, &locals, &code))
+    }
+
+    fn fold(
+        &mut self,
+        id: u32,
+        array: &Value,
+        initial: &Value,
+        parameter: ExprId,
+        accumulator: ExprId,
+        body: &Value,
+        halt_on: Option<u8>,
+    ) -> R<String> {
+        self.needs_arrays = true;
+        let array = self.value(array)?;
+        let initial = self.value(initial)?;
+        let p = parameter.0;
+        let a = accumulator.0;
+        self.active_parameters.extend([p, a]);
+        let body = self.value(body)?;
+        let stop = halt_on.map_or_else(String::new, |sentinel|
+            format!("(br_if $done (i32.eq (local.get $p{a})(i32.const {sentinel})))"));
+
+        let locals = format!(
+            "(local $p{p} i32)(local $p{a} i32)(local $array i32)(local $n i32)(local $i i32)"
+        );
+        let code = format!(
+            "
+            (local.set $array (call $array_dense {array}))
+            (local.set $n (i32.load offset=4 (local.get $array)))
+            (local.set $p{a} {initial})
+            (block $done (loop $next
+              (br_if $done (i32.eq (local.get $i)(local.get $n)))
+              (local.set $p{p} (call $array_item (local.get $array)(local.get $i)))
+              (local.set $p{a} {body})
+              {stop}
+              (local.set $i (i32.add (local.get $i)(i32.const 1)))
+              (br $next)))
+            (local.get $p{a})"
+        );
+        Ok(self.expression_function(id, &locals, &code))
+    }
+
+    fn control_function(
+        &mut self,
+        function: &crate::cfg_structure::Function,
+        shared: &crate::cfg_sharing::Layout,
+        structured: &crate::cfg_structure::Layout,
+        presence: &[crate::lower_presence::Facts],
+        results: &[ControlResults],
+        region_reads: Option<&HashSet<u32>>,
+    ) -> R<String> {
+        let blocks = &function.blocks;
+        let entry = blocks[0];
+        let mut locals = String::from("(local $host_reply i32)");
+        let mut body = String::new();
+        for (position, &id) in blocks.iter().enumerate() {
+            if position > 0 && !structured.falls_through(blocks[position - 1]) {
+                body.push_str(")\n");
+            }
+            if let Some(openings) = function.openings.get(position) {
+                for &end in openings.iter().rev() {
+                    body.push_str(&format!("(block $to{}\n", blocks[end]));
+                }
+            }
+            let transfers = Transfers { source: id, shared, structured, results, region_reads };
+            self.presence = presence[id].clone();
+            let (declarations, code) = self.node_body(id, &transfers)?;
+            locals.push_str(&declarations);
+            body.push_str(&code);
+            if position + 1 != blocks.len() && !structured.falls_through(id) {
+                body.push_str("(return)\n");
+            }
+        }
+        let result = results[entry];
+        match result {
+            ControlResults::Status => self.control_results.status_only_functions += 1,
+            ControlResults::Value => self.control_results.status_value_functions += 1,
+            ControlResults::Rack => (),
+        }
+        Ok(format!("(func $n{entry} {} {locals}{body})\n", result.signature()))
+    }
+
+    fn node_body(
+        &mut self,
+        id: usize,
+        transfers: &Transfers<'_>,
+    ) -> R<(String, String)> {
+        let mut locals = String::new();
+        let body = match &self.app.plan.nodes[id] {
+            Node::Host {
+                call,
+                success,
+                error,
+                range,
+            } => {
+                let call = call.clone();
+                let success = transfers.exit(*success);
+                let error = transfers.exit(*error);
+                let range = transfers.exit(*range);
+                locals.push_str(&format!("(local $host_status{id} i32)"));
+                let failure = transfers.failure();
+                if let Some((definitions, code)) = self.regexp_transfer(
+                    &call, &format!("$host_status{id}"), &success, &error, &range,
+                    &failure,
+                )? {
+                    self.host_functions.push_str(&definitions);
+                    return Ok((locals, code));
+                }
+                let helper = self.host(&call, None)?;
+                self.host_functions.push_str(&helper);
+                format!(
+                    "(local.set $host_status{id} (call $h{}))
+                     (if (i32.eqz (local.get $host_status{id}))(then {success}))
+                     (if (i32.eq (local.get $host_status{id})(i32.const 1))(then {error}))
+                     (if (i32.eq (local.get $host_status{id})(i32.const 2))(then {range}))
+                     {failure}",
+                    call.event
+                )
+            }
+            Node::Branch { test, yes, no } => {
+                let t = self.condition(test)?;
+                let (yes, no) = (transfers.tail(*yes), transfers.tail(*no));
+                if yes == no {
+                    // Evaluation can allocate or trap even with one target.
+                    format!("(drop {t}){yes}")
+                } else {
+                    format!("(if {} {t}(then {yes})(else {no}))", transfers.result().signature())
+                }
+            }
+            Node::ArrayEach { iteration, next, failures } => {
+                locals.push_str("(local $array i32)(local $length i32)(local $i i32)(local $s i32)");
+                locals.push_str(&format!("(local $p{} i32)", iteration.parameter.0));
+                self.array_each(iteration, *next, failures, transfers)?
+            }
+            Node::RegionReturn(value) => {
+                let value = self.value(value)?;
+                match transfers.result() {
+                    ControlResults::Status => format!("(drop {value})(i32.const 0)"),
+                    ControlResults::Value => format!("(i32.const 0){value}"),
+                    ControlResults::Rack => format!("(i32.const 0){value}(i32.const 0)"),
+                }
+            }
+            Node::RegionExit(index) => {
+                if *index == usize::MAX { return Ok((locals, "unreachable".into())); }
+                format!("(i32.const {}){}", index + 2, transfers.result().padding())
+            }
+            Node::Region {
+                entry,
+                next,
+                failures,
+            } => {
+                let event = id;
+                locals.push_str(&format!("(local $status{id} i32)"));
+                let entry = transfers.shared.target(*entry);
+                let result = transfers.results[entry];
+                let mut code = format!("(call $n{entry})");
+                if result == ControlResults::Rack {
+                    code.push_str("(drop)");
+                }
+                if let Some(next) = next {
+                    let observed = cfg_results::observes_value(transfers.region_reads, event as u32);
+                    let on_success = if observed {
+                        debug_assert!(result.has_value());
+                        self.host_functions.push_str(&format!(
+                            "(global $region{event} (mut i32)(i32.const 0))\n"
+                        ));
+                        locals.push_str(&format!("(local $result{id} i32)"));
+                        code.push_str(&format!("(local.set $result{id})"));
+                        format!("(global.set $region{event} (local.get $result{id}))")
+                    } else {
+                        self.control_results.unobserved_region_values += 1;
+                        if result.has_value() {
+                            code.push_str("(drop)");
+                        }
+                        String::new()
+                    };
+                    let next = transfers.exit(*next);
+                    code.push_str(&format!(
+                        "(local.set $status{id})
+                         (if (i32.eqz (local.get $status{id}))(then
+                          {on_success}
+                          {next}))"
+                    ));
+                } else {
+                    if result.has_value() {
+                        code.push_str("(drop)");
+                    }
+                    code.push_str(&format!("(local.set $status{id})"));
+                }
+                for (index, failure) in failures.iter().enumerate() {
+                    code.push_str(&format!(
+                        "(if (i32.eq (local.get $status{id})(i32.const {}))(then {}))",
+                        index + 2, transfers.exit(*failure)
+                    ));
+                }
+                code.push_str(&transfers.failure());
+                code
+            }
+            Node::IteratorHash { action, next } => {
+                let action = self.hash_action(action)?;
+                format!("{action}{}", transfers.tail(*next))
+            }
+            Node::RackHeaders { hash, success, failure } => {
+                let hash = self.value(hash)?;
+                self.wit_outputs.header_snapshot();
+                self.host_functions.push_str(&format!("(global $rack_headers{id} (mut i32)(i32.const 0))"));
+                let (success, failure) = (transfers.tail(*success), transfers.tail(*failure));
+                format!("(global.set $rack_headers{id} (call $wit_output_snapshot_headers {hash}))
+                    (if {} (global.get $rack_headers{id})
+                     (then {success}) (else {failure}))", transfers.result().signature())
+            }
+            Node::RackEncode { success, failure, invalid_name } => {
+                let response = self.app.responses.get(&id).and_then(Option::as_ref)
+                    .ok_or("Rack encoder response missing")?.clone();
+                let mut encoder_locals = String::new();
+                let encoder = self.response(&response, &mut encoder_locals, true)?;
+                self.host_functions.push_str(&format!(
+                    "(global $rack_ptr{id} (mut i32)(i32.const 0))
+                     (global $rack_len{id} (mut i32)(i32.const 0))
+                     (func $rack_encode{id} (result i32 i32 i32) {encoder_locals}{encoder})"
+                ));
+                let (success, failure) = (transfers.exit(*success), transfers.tail(*failure));
+                let invalid_name = transfers.exit(*invalid_name);
+                locals.push_str(&format!("(local $codec_status{id} i32)"));
+                format!("(call $rack_encode{id})(global.set $rack_len{id})(global.set $rack_ptr{id})
+                    (local.set $codec_status{id})
+                    (if (i32.eqz (local.get $codec_status{id}))(then {success}))
+                    (if (i32.eq (local.get $codec_status{id})(i32.const 2))
+                     (then {invalid_name}))
+                    {failure}")
+            }
+            Node::RackResult(event) => {
+                let event = event.0;
+                format!("(i32.const 0)(global.get $rack_ptr{event})(global.get $rack_len{event})")
+            }
+            Node::Response => {
+                let Some(response) = self
+                    .app
+                    .responses
+                    .get(&id)
+                    .ok_or("response missing")?
+                    .clone()
+                else {
+                    return Ok((locals, transfers.failure()));
+                };
+                self.response(&response, &mut locals, false)?
+            }
+            _ => return Err("residual loop not lowered to Wasm".into()),
+        };
+        Ok((locals, body))
+    }
+
+    pub(crate) fn decimal_source(&self, value: &Value) -> Option<Value> {
+        crate::decimal_integer::source(&self.app.plan.expressions.borrow(), value).cloned()
+    }
+
+    fn collection_allocations(
+        &mut self,
+        allocations: &[crate::runtime_hashes::Allocation],
+        allocate_first: bool,
+    ) -> Result<String, String> {
+        use crate::runtime_hashes::Allocation;
+        let mut code = String::new();
+        let mut fill = String::new();
+        for allocation in allocations {
+            if let Allocation::Binding { event, fields } = allocation {
+                self.request_binding_runtime();
+                let fields = fields.iter().map(|value| self.value(value)).collect::<R<Vec<_>>>()?.join(" ");
+                self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))"));
+                code.push_str(&format!("(global.set $hr{event} (call $binding_new {fields}))"));
+                continue;
+            }
+            if let Allocation::SplitArray { event, source } = allocation {
+                self.structured_heap_runtime();
+                let source = self.value(source)?;
+                self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))\n"));
+                code.push_str(&format!("(global.set $hr{event} (call $runtime_share_byte_array {source}))"));
+                continue;
+            }
+            if let Allocation::Exception { event, fields } = allocation {
+                self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))\n"));
+                code.push_str(&format!("(global.set $hr{event} (call $alloc (i32.const 16)))"));
+                code.push_str(&format!("(i32.store (global.get $hr{event}) (i32.const 12))"));
+                for (index, field) in fields.iter().enumerate() {
+                    let field = self.value(field)?;
+                    code.push_str(&format!("(i32.store offset={} (global.get $hr{event}) {field})", (index + 1) * 4));
+                }
+                continue;
+            }
+            if let Allocation::HashCopy { event, source } = allocation {
+                self.needs_hash_edits = true;
+                let source = self.value(source)?;
+                self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))\n"));
+                code.push_str(&format!("(global.set $hr{event} (call $runtime_hash_copy {source} (i32.const 5)))"));
+                continue;
+            }
+            if let Allocation::ArrayCopy { event, source } = allocation {
+                self.needs_hash_edits = true;
+                let source = self.value(source)?;
+                self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))\n"));
+                code.push_str(&format!("(global.set $hr{event} (call $runtime_shared_array_copy {source}))"));
+                continue;
+            }
+            let (event, constructor, values, array, frozen) = match allocation {
+                Allocation::Binding { .. } | Allocation::Exception { .. }
+                | Allocation::SplitArray { .. } | Allocation::HashCopy { .. } | Allocation::ArrayCopy { .. } => unreachable!(),
+                Allocation::Array { event, items, frozen } =>
+                    (event, "runtime_shared_array_new", items.as_slice(), true, *frozen),
+                Allocation::Hash { event, pairs, types, frozen } => {
+                    let constructor = match *types {
+                        Types::QUERY_PARAMS => "runtime_params_new",
+                        _ => "runtime_hash_new",
+                    };
+                    (event, constructor, pairs.as_slice(), false, *frozen)
+                }
+            };
+            self.host_functions
+                .push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))\n"));
+            code.push_str(&format!("(global.set $hr{event} (call ${constructor}))"));
+            if matches!(allocation, Allocation::Hash { types: Types::INDIFFERENT_HASH, .. }) {
+                code.push_str(&format!("(i32.store (global.get $hr{event})(i32.const 10))"));
+            }
+            let target = if allocate_first { &mut fill } else { &mut code };
+            for value in values {
+                if array {
+                    let value = self.value(value)?;
+                    target.push_str(&format!("(call $runtime_shared_array_push (global.get $hr{event}) {value})"));
+                } else {
+                    target.push_str(&self.hash_put_pair(&format!("(global.get $hr{event})"), value)?);
+                }
+            }
+            if frozen {
+                target.push_str(&format!("(call $freeze_collection (global.get $hr{event}))"));
+            }
+        }
+        code.push_str(&fill);
+        Ok(code)
+    }
+
+    // Both fields of a freshly constructed IR pair are already available.
+    // Lower the insertion directly, preserving evaluation order and the
+    // runtime's key copy/freeze and collision behavior.
+    fn hash_put_pair(&mut self, hash: &str, pair: &Value) -> R<String> {
+        let fields = if self.direct_hash_pairs {
+            let arena = self.expressions();
+            match pair {
+                Value::Dynamic { id, types: Types::ARRAY } if arena.heap_regions(pair).is_none() =>
+                    match arena.nodes.get(id.0 as usize) {
+                        Some(Expr::ArrayLiteral { items }) => match items.as_slice() {
+                            [key, value] => Some((key.clone(), value.clone())),
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some((key, value)) = fields {
+            let key = self.value(&key)?;
+            let value = self.value(&value)?;
+            return Ok(format!("(drop (call $runtime_hash_put {hash} {key} {value} (i32.const 0)))"));
+        }
+        let pair = self.value(pair)?;
+        Ok(format!("(drop (call $runtime_hash_set {hash} {pair}))"))
+    }
+
+    fn hash_lookup(&mut self, hash: &Value, key: &Value, contains: bool) -> R<String> {
+        self.needs_runtime_hashes = true;
+        let digest = if self.literal_hash_reads && expr::types(key) == Some(Types::BYTES) {
+            self.expressions().literal_bytes(key)
+                .filter(|bytes| bytes.is_ascii() && bytes.len() >= 4)
+                // Match scalar_runtime.wat's $hash, including its empty seed.
+                .map(|bytes| bytes.into_iter().fold(0x811c9dc5u32, |hash, byte| {
+                    (hash ^ u32::from(byte)).wrapping_mul(0x01000193)
+                }))
+        } else { None };
+        let hash = self.value(hash)?;
+        let key = self.value(key)?;
+        let contains = u8::from(contains);
+        Ok(match digest {
+            Some(digest) => format!("(call $runtime_hash_literal_lookup {hash} {key} (i32.const {digest}) (i32.const {contains}))"),
+            None => format!("(call $runtime_hash_lookup {hash} {key} (i32.const {contains}))"),
+        })
+    }
+
+    fn structured_heap_runtime(&mut self) {
+        if !self.structured_heap_runtime {
+            self.structured_heap_runtime = true;
+            self.host_functions.push_str(crate::structured_lower::WAT);
+        }
+    }
+
+    fn request_binding_runtime(&mut self) {
+        if self.binding_runtime {
+            return;
+        }
+        self.binding_runtime = true;
+        self.host_functions.push_str(r#"
+ (func $binding_fill (param $cell i32)(param $value i32)(param $present i32)(param $tag i32)
+  (i32.store (local.get $cell)(local.get $value))
+  (i32.store offset=4 (local.get $cell)(local.get $present))
+  (i32.store offset=8 (local.get $cell)(local.get $tag)))
+ (func $binding_new (param $value i32)(param $present i32)(param $tag i32)(result i32)
+  (local $cell i32)
+  (local.set $cell (call $alloc (i32.const 12)))
+  (call $binding_fill (local.get $cell)(local.get $value)(local.get $present)(local.get $tag))
+  (local.get $cell))
+ (func $binding_set (param $cell i32)(param $value i32)(param $tag i32)
+  (call $binding_fill (local.get $cell)(local.get $value)(call $bool (i32.const 1))(local.get $tag)))
+ (func $binding_error (param $cell i32)(result i32 i32)
+  (i32.load (local.get $cell))(i32.load offset=8 (local.get $cell)))
+ (func $binding_delete (param $cell i32)(result i32)
+  (i32.load (local.get $cell))
+  (call $binding_fill (local.get $cell)(i32.const 0)(call $bool (i32.const 0))(call $integer (i64.const 0))))
+"#);
+    }
+
+    fn hash_action(&mut self, action: &crate::runtime_hashes::Action) -> R<String> {
+        use crate::runtime_hashes::Action;
+        match action {
+            Action::ReadBinding { event, binding, presence } => {
+                self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))"));
+                let binding = self.value(binding)?;
+                let offset = u32::from(*presence) * 4;
+                return Ok(format!("(global.set $hr{event} (i32.load offset={offset} {binding}))"));
+            }
+            Action::ReadExceptionBinding { event, binding } => {
+                self.request_binding_runtime();
+                if self.handler_slots.insert(*event) {
+                    self.host_functions.push_str(&format!(
+                        "(global $handler{event}_0 (mut i32)(i32.const 0))
+                         (global $handler{event}_1 (mut i32)(i32.const 0))"));
+                }
+                let binding = self.value(binding)?;
+                return Ok(format!("(call $binding_error {binding})
+                    (global.set $handler{event}_1)(global.set $handler{event}_0)"));
+            }
+            Action::WriteBinding { binding, value, tag, allocations } => {
+                self.request_binding_runtime();
+                let allocate = self.collection_allocations(allocations, false)?;
+                let binding = self.value(binding)?;
+                let value = self.value(value)?;
+                let tag = self.value(tag.as_ref().unwrap_or(&Value::int(0)))?;
+                return Ok(format!("{allocate}(call $binding_set {binding} {value} {tag})"));
+            }
+            Action::DeleteBinding { event, binding } => {
+                self.request_binding_runtime();
+                self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))"));
+                let binding = self.value(binding)?;
+                return Ok(format!("(global.set $hr{event} (call $binding_delete {binding}))"));
+            }
+            _ => {}
+        }
+        if let Action::HandlerValues { event, values } = action {
+            if self.handler_slots.insert(*event) {
+                for field in 0..values.len() {
+                    self.host_functions.push_str(&format!("(global $handler{event}_{field} (mut i32)(i32.const 0))\n"));
+                }
+            }
+            let mut code = String::new();
+            for value in values { code.push_str(&self.value(value)?); }
+            for field in (0..values.len()).rev() { code.push_str(&format!("(global.set $handler{event}_{field})")); }
+            return Ok(code);
+        }
+        if let Action::FreezeString { event, value } = action {
+            self.string_freeze_runtime();
+            let code = format!("(call $freeze_string {})", self.value(value)?);
+            return Ok(if let Some(event) = event {
+                self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))\n"));
+                format!("(global.set $hr{event} {code})")
+            } else {
+                format!("(drop {code})")
+            });
+        }
+        if let Action::ReplaceString { target, source } = action {
+            self.string_replace_runtime = true;
+            return Ok(format!("(call $string_replace {} {})", self.value(target)?, self.value(source)?));
+        }
+        if let Action::RetagString { target, encoding } = action {
+            let tag = 3 | ((*encoding as u32) << 8);
+            return Ok(format!("(i32.store {} (i32.const {tag}))", self.value(target)?));
+        }
+        if let Action::Scanner { event, op, args } = action {
+                if !self.scanner_runtime {
+                    self.scanner_runtime = true;
+                    self.needs_string_boundaries = true;
+                    self.host_functions.push_str(include_str!("string_scanner/runtime.wat"));
+                }
+                let args = args.iter().map(|v| self.value(v)).collect::<R<Vec<_>>>()?;
+                self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))"));
+                return Ok(format!("(global.set $hr{event} {})",op.wat(&args)));
+            }
+
+        self.needs_arrays = true;
+        self.needs_runtime_hashes = true;
+        match action {
+            Action::Materialize { allocations } => self.collection_allocations(allocations, false),
+            Action::FreshCollection { allocations } => self.collection_allocations(allocations, true),
+            Action::JoinArray { event, array, separator } => {
+                self.structured_heap_runtime();
+                let array = self.value(array)?;
+                let separator = self.value(separator)?;
+                self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))\n"));
+                Ok(format!("(global.set $hr{event} (call $runtime_shared_array_join {array} {separator}))"))
+            }
+            Action::ExceptionCause { target, value, allocations } => {
+                let allocations = self.collection_allocations(allocations, false)?;
+                let target = self.value(target)?;
+                let value = self.value(value)?;
+                if !self.exception_cause_runtime {
+                    self.host_functions.push_str(crate::shared_exceptions::RERAISE_WAT);
+                    self.exception_cause_runtime = true;
+                }
+                Ok(format!("{allocations}(call $exception_set_cause {target} {value})"))
+            }
+            Action::ReadBinding { .. } | Action::ReadExceptionBinding { .. }
+            | Action::WriteBinding { .. } | Action::DeleteBinding { .. }
+            | Action::HandlerValues { .. } | Action::FreezeString { .. } | Action::ReplaceString { .. }
+            | Action::Scanner { .. } | Action::RetagString { .. } => unreachable!("handled before collection runtime"),
+            Action::FreezeCollection { value } => Ok(format!("(call $freeze_collection {})", self.value(value)?)),
+            Action::NativeCall { function, event, args, trace, allocations, .. } => {
+                let allocate = self.collection_allocations(allocations, false)?;
+                let args = args.iter().chain(std::iter::once(trace)).map(|v| self.value(v)).collect::<R<Vec<_>>>()?.join(" ");
+                let target = match self.native_specializations.target(*function, *event) {
+                    Some(variant) => format!("$native{function}_special{variant}"),
+                    None => format!("$native{function}"),
+                };
+                if self.native_return_abi.value_only_functions.contains(function) {
+                    self.native_value_only_calls.insert(*event);
+                    self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))"));
+                    return Ok(format!("{allocate}(call {target} {args})(global.set $hr{event})"));
+                }
+                self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))(global $native_status{event} (mut i32)(i32.const 0))"));
+                Ok(format!("{allocate}(call {target} {args})(global.set $hr{event})(global.set $native_status{event})"))
+            }
+            Action::Snapshot { event, value } => {
+                let source = Self::character_position_source(&self.expressions(), value).cloned();
+                let value = match source {
+                    _ if self.app.plan.hash_promotion_guards.contains(&ExprId(*event)) => self.condition(value)?,
+                    Some(Expr::StringIndex { value, needle, start, offset }) =>
+                        self.string_index_position(&value, &needle, start, offset.as_deref())?,
+                    Some(Expr::Apply { args, .. }) =>
+                        format!("(i32.add (call $characters {}) (i32.const 1))", self.value(&args[0])?),
+                    _ => self.value(value)?,
+                };
+                self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))\n"));
+                Ok(format!("(global.set $hr{event} {value})"))
+            }
+            Action::Count { event, hash, empty } => {
+                let hash = self.value(hash)?;
+                let count = format!("(i32.load offset=4 {hash})");
+                let result = if *empty {
+                    format!("(call $bool (i32.eqz {count}))")
+                } else {
+                    format!("(call $integer (i64.extend_i32_u {count}))")
+                };
+                self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))\n"));
+                Ok(format!("(global.set $hr{event} {result})"))
+            }
+            Action::Read { event, hash, key, contains } => {
+                let lookup = self.hash_lookup(hash, key, *contains)?;
+                self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))\n"));
+                Ok(format!("(global.set $hr{event} {lookup})"))
+            }
+            Action::FindContentType { event, hash } => {
+                let hash = self.value(hash)?;
+                let key = self.value(&Value::text("content-type"))?;
+                self.host_functions.push_str(&format!("(global $handler{event}_0 (mut i32)(i32.const 0))\n"));
+                Ok(format!("(global.set $handler{event}_0 (call $runtime_hash_content_type {hash} {key}))"))
+            }
+            Action::Delete { event, hash, key } => {
+                self.needs_hash_edits = true;
+                let hash = self.value(hash)?;
+                let key = self.value(key)?;
+                self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))\n"));
+                Ok(format!("(global.set $hr{event} (call $runtime_hash_delete {hash} {key}))"))
+            }
+            Action::ShiftHash { event, hash } => {
+                self.needs_hash_api = true;
+                self.needs_hash_edits = true;
+                let hash = self.value(hash)?;
+                self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))\n"));
+                Ok(format!("(global.set $hr{event} (call $runtime_hash_shift {hash}))"))
+            }
+            Action::Clear { hash } => {
+                self.needs_hash_edits = true;
+                Ok(format!("(call $runtime_hash_clear {})", self.value(hash)?))
+            }
+            Action::Copy { event, hash, types } => {
+                self.needs_hash_edits = true;
+                let hash = self.value(hash)?;
+                let tag = match *types {
+                    Types::QUERY_PARAMS => 9,
+                    Types::INDIFFERENT_HASH => 10,
+                    _ => 5,
+                };
+                self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))\n"));
+                Ok(format!("(global.set $hr{event} (call $runtime_hash_copy {hash} (i32.const {tag})))"))
+            }
+            Action::Merge { hash, inputs, allocations } => {
+                use crate::runtime_hashes::MergeInput;
+                let hash = self.value(hash)?;
+                let mut code = self.collection_allocations(allocations, false)?;
+                for input in inputs {
+                    match input {
+                        MergeInput::Hash(source) => {
+                            self.needs_hash_merge = true;
+                            let source = self.value(source)?;
+                            code.push_str(&format!("(call $runtime_hash_merge {hash} {source})"));
+                        }
+                        MergeInput::StoredEntries(entries) => {
+                            self.needs_hash_merge = true;
+                            let entries = self.value(entries)?;
+                            code.push_str(&format!("(call $runtime_hash_merge_entries {hash} {entries})"));
+                        }
+                        MergeInput::Pairs(pairs) => {
+                            for pair in pairs {
+                                let pair = self.value(pair)?;
+                                code.push_str(&format!("(drop (call $runtime_hash_set {hash} {pair}))"));
+                            }
+                        }
+                    }
+                }
+                Ok(code)
+            }
+            Action::Write { hash, pair, allocations, .. } => {
+                let hash = self.value(hash)?;
+                let write = self.hash_put_pair(&hash, pair)?;
+                let allocate = self.collection_allocations(allocations, false)?;
+                Ok(format!("{allocate}{write}"))
+            }
+            Action::PushArray { array, items, allocations } => {
+                let array = self.value(array)?;
+                let mut code = self.collection_allocations(allocations, false)?;
+                for item in items {
+                    let item = self.value(item)?;
+                    code.push_str(&format!("(call $runtime_shared_array_push {array} {item})"));
+                }
+                Ok(code)
+            }
+            Action::ArrayAt { event, array, index } => {
+                let array = self.value(array)?;
+                let index = self.value(index)?;
+                self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))\n"));
+                Ok(format!("(global.set $hr{event} (call $array_at {array} (i64.load offset=8 {index})))"))
+            }
+            Action::PopArray { event, array } | Action::ShiftArray { event, array } => {
+                self.needs_hash_edits = true;
+                let array = self.value(array)?;
+                let operation = if matches!(action, Action::ShiftArray { .. }) { "shift" } else { "pop" };
+                self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))\n"));
+                Ok(format!("(global.set $hr{event} (call $runtime_shared_array_{operation} {array}))"))
+            }
+            Action::CompactArray { event, array } => {
+                self.needs_hash_edits = true;
+                let array = self.value(array)?;
+                self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))\n"));
+                Ok(format!("(global.set $hr{event} (call $runtime_shared_array_compact {array}))"))
+            }
+            Action::LastArray { event, array } => {
+                let array = self.value(array)?;
+                self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))\n"));
+                Ok(format!("(global.set $hr{event} (call $runtime_shared_array_last {array}))"))
+            }
+        }
+    }
+
+    fn array_each(
+        &mut self,
+        iteration: &ArrayEach,
+        next: NodeId,
+        failures: &[NodeId],
+        transfers: &Transfers<'_>,
+    ) -> R<String> {
+        self.array_each_targets(iteration, transfers.exit(next),
+            failures.iter().map(|failure| transfers.exit(*failure)).collect(),
+            transfers.failure())
+    }
+
+    fn array_each_targets(&mut self, iteration: &ArrayEach, next: String, failures: Vec<String>, invalid: String) -> R<String> {
+        self.needs_arrays = true;
+        self.needs_runtime_hashes |= iteration.hash.is_some() || iteration.hash_input;
+        let p = iteration.parameter.0;
+        let source_loop = iteration.source_loop_initial();
+        let input = if source_loop.is_some() { "(i32.const 0)".into() } else { self.value(&iteration.array)? };
+        let carry_init = source_loop.map(|values| self.hash_action(
+            &crate::runtime_hashes::Action::HandlerValues { event: p, values: values.to_vec() }
+        )).transpose()?.unwrap_or_default();
+        let input_start = iteration.input_start.as_ref().map(|start| self.value(start)).transpose()?;
+        if input_start.is_some() {
+            self.host_functions.push_str(&format!("(global $each{p}_cursor (mut i32)(i32.const 0))\n"));
+        }
+        self.host_functions.push_str(&format!(
+            "(global $each{p}_array (mut i32)(i32.const 0))\n
+             (global $each{p}_value (mut i32)(i32.const 0))\n"
+        ));
+        let entry = 0;
+        let done = 1;
+        let callback = |id: NodeId| id.0 as usize + 2;
+        let root = callback(iteration.root);
+        let mut edges = vec![vec![root, done], Vec::new()];
+        edges.extend(iteration.nodes.iter().map(|node| match node {
+            EachNode::Jump(next) => vec![callback(*next)],
+            EachNode::Advance { .. } => vec![entry],
+            EachNode::Stop { .. } | EachNode::Invalid => vec![done],
+            EachNode::Hash { next, .. } => vec![callback(*next)],
+            EachNode::Loop { next, failures, .. } => std::iter::once(callback(*next))
+                .chain(failures.iter().map(|id| callback(*id)))
+                .chain(std::iter::once(done))
+                .collect(),
+            EachNode::Branch { yes, no, .. } => vec![callback(*yes), callback(*no)],
+            EachNode::Host { success, error, range, .. } =>
+                vec![callback(*success), callback(*error), callback(*range), done],
+        }));
+        let facts = crate::lower_presence::solve(&self.expressions(), edges.len(), entry, |id| {
+            let (test, barrier) = if id >= 2 {
+                crate::lower_presence::callback(&iteration.nodes[id - 2])
+            } else {
+                (None, true)
+            };
+            (test, barrier, edges[id].clone())
+        });
+        let steps = crate::cfg_regions::structure(entry, &edges)?;
+        let branch = |id| format!("(br $cfg{id})");
+        self.active_parameters.insert(p);
+        let outer_facts = self.presence.clone();
+        let loop_code = crate::cfg_regions::emit(&steps, |id| {
+            self.presence = facts[id].clone();
+            if id == entry {
+                if source_loop.is_some() { return Ok(branch(root)); }
+                if input_start.is_some() {
+                    return Ok(format!(
+                        "(br_if $cfg{done} (i32.ge_u (local.get $i)(i32.load offset=4 (local.get $array))))
+                         (local.set $length (call $line_end (local.get $array)(i64.extend_i32_u (local.get $i))))
+                         (local.set $p{p} (call $byteslice (local.get $array)(i64.extend_i32_u (local.get $i))
+                             (i64.extend_i32_u (i32.sub (local.get $length)(local.get $i)))))
+                         (local.set $i (local.get $length))
+                         (global.set $each{p}_cursor (call $integer (i64.extend_i32_u (local.get $i))))
+                         {}", branch(root)
+                    ));
+                }
+                if iteration.hash_input {
+                    return Ok(format!(
+                        "(br_if $cfg{done} (i32.eqz (local.get $i)))
+                         (local.set $p{p} (call $array_new (i32.const 2)))
+                         (i32.store offset=4 (local.get $p{p})(i32.const 2))
+                         (call $array_put (local.get $p{p})(i32.const 0)(i32.load offset=4 (local.get $i)))
+                         (call $array_put (local.get $p{p})(i32.const 1)(i32.load offset=8 (local.get $i)))
+                         {}", branch(root)
+                    ));
+                }
+                if iteration.shared_array_input {
+                    let guard = if iteration.reverse {
+                        format!("(br_if $cfg{done} (i32.eqz (local.get $i)))
+                         (local.set $i (i32.sub (local.get $i)(i32.const 1)))")
+                    } else {
+                        format!("(br_if $cfg{done} (i32.ge_u (local.get $i)(i32.load offset=4 (local.get $array))))")
+                    };
+                    return Ok(format!(
+                        "{guard}(local.set $p{p} (call $array_at (local.get $array)
+                            (i64.extend_i32_u (local.get $i)))) {}", branch(root)
+                    ));
+                }
+                return Ok(format!(
+                    "(br_if $cfg{done} (i32.eq (local.get $i)(local.get $length)))
+                     (local.set $p{p} (call $array_item (local.get $array)(local.get $i)))
+                     {}", branch(root)
+                ));
+            }
+            if id == done {
+                return Ok(String::new());
+            }
+            let mut push = |item: &Option<Value>| -> R<String> {
+                let Some(item) = item else { return Ok(String::new()) };
+                let item = self.value(item)?;
+                Ok(if iteration.map_in_place {
+                    self.needs_hash_edits = true;
+                    format!("(call $runtime_shared_array_set (local.get $array) (local.get $i) {item})")
+                } else if iteration.shared_output {
+                    format!("(call $runtime_shared_array_push (global.get $each{p}_array) {item})")
+                } else {
+                    format!("(global.set $each{p}_array (call $stack_push (global.get $each{p}_array) {item}))")
+                })
+            };
+            let cursor_update = |emitter: &mut Self, cursor: &Option<Value>| -> R<String> {
+                let Some(cursor) = cursor else { return Ok(String::new()) };
+                let value = emitter.value(cursor)?;
+                Ok(format!("(local.set $i (i32.wrap_i64 (i64.load offset=8 {value})))"))
+            };
+            Ok(match &iteration.nodes[id - 2] {
+                EachNode::Jump(next) => branch(callback(*next)),
+                EachNode::Advance { append, cursor } => {
+                    let append = push(append)?;
+                    let cursor = cursor_update(self, cursor)?;
+                    let advance = if source_loop.is_some() || input_start.is_some() || iteration.reverse {
+                        ""
+                    } else if iteration.hash_input {
+                        "(local.set $i (i32.load offset=12 (local.get $i)))"
+                    } else {
+                        "(local.set $i (i32.add (local.get $i)(i32.const 1)))"
+                    };
+                    format!("{append}{cursor}(local.set $s (i32.const 0)){advance}{}", branch(entry))
+                }
+                EachNode::Stop { index, value, append, cursor } => {
+                    let append = push(append)?;
+                    let save = if let Some(value) = value {
+                        format!("(global.set $each{p}_value {})", self.value(value)?)
+                    } else {
+                        String::new()
+                    };
+                    let cursor = cursor_update(self, cursor)?;
+                    format!("{append}{save}{cursor}(local.set $s (i32.const {})){}", index + 2, branch(done))
+                }
+                EachNode::Invalid => format!("(local.set $s (i32.const 1)){}", branch(done)),
+                EachNode::Hash { action, next } =>
+                    format!("{} {}", self.hash_action(action)?, branch(callback(*next))),
+                EachNode::Loop { iteration, next, failures } => {
+                    let p = iteration.parameter.0;
+                    let params = self.active_parameters.iter()
+                        .map(|id| format!("(param $p{id} i32)")).collect::<String>();
+                    let args = self.active_parameters.iter()
+                        .map(|id| format!("(local.get $p{id})")).collect::<String>();
+                    let targets = failures.iter().enumerate()
+                        .map(|(index, _)| format!("(return (i32.const {}))", index + 2))
+                        .collect();
+                    let code = self.array_each_targets(iteration, "(return (i32.const 0))".into(),
+                        targets, "(i32.const 1)".into())?;
+                    self.host_functions.push_str(&format!(
+                        "(func $nested_each{p} {params}(result i32)
+                         (local $array i32)(local $length i32)(local $i i32)(local $s i32)
+                         (local $host_reply i32)(local $p{p} i32){code})"
+                    ));
+                    let mut dispatch = format!(
+                        "(local.set $s (call $nested_each{p} {args}))
+                         (br_if $cfg{} (i32.eqz (local.get $s)))", callback(*next),
+                    );
+                    for (index, failure) in failures.iter().enumerate() {
+                        dispatch.push_str(&format!(
+                            "(br_if $cfg{} (i32.eq (local.get $s)(i32.const {})))",
+                            callback(*failure), index + 2,
+                        ));
+                    }
+                    dispatch.push_str(&format!("(local.set $s (i32.const 1)){}", branch(done)));
+                    dispatch
+                }
+                EachNode::Branch { test, yes, no } => format!(
+                    "(if {}(then {})(else {}))",
+                    self.condition(test)?,
+                    branch(callback(*yes)),
+                    branch(callback(*no))
+                ),
+                EachNode::Host { call, success, error, range } => {
+                    if let Some((definitions, code)) = self.regexp_transfer(
+                        call, "$s", &branch(callback(*success)), &branch(callback(*error)),
+                        &branch(callback(*range)), &format!("(local.set $s (i32.const 1)){}", branch(done)),
+                    )? {
+                        self.host_functions.push_str(&definitions);
+                        return Ok(code);
+                    }
+                    let helper = self.host(call, Some(p))?;
+                    self.host_functions.push_str(&helper);
+                    let args = self.active_parameters.iter().map(|p| format!("(local.get $p{p})")).collect::<String>();
+                    format!(
+                        "(local.set $s (call $h{} {args}))
+                         (br_if $cfg{} (i32.eqz (local.get $s)))
+                         (br_if $cfg{} (i32.eq (local.get $s)(i32.const 1)))
+                         (br_if $cfg{} (i32.eq (local.get $s)(i32.const 2)))
+                         (local.set $s (i32.const 1)){}",
+                        call.event, callback(*success), callback(*error), callback(*range), branch(done)
+                    )
+                }
+            })
+        });
+        self.active_parameters.remove(&p);
+        self.presence = outer_facts;
+        let loop_code = loop_code?;
+        let init = if iteration.collect {
+            use crate::plan::HashInitializer;
+            match &iteration.hash {
+                Some(HashInitializer::New(pairs) | HashInitializer::NewParams(pairs) | HashInitializer::NewIndifferent(pairs)) => {
+                    let constructor = match iteration.hash {
+                        Some(HashInitializer::NewParams(_)) => "runtime_params_new",
+                        _ => "runtime_hash_new",
+                    };
+                    let mut code = format!("(global.set $each{p}_array (call ${constructor}))");
+                    if matches!(iteration.hash, Some(HashInitializer::NewIndifferent(_))) {
+                        code.push_str(&format!("(i32.store (global.get $each{p}_array)(i32.const 10))"));
+                    }
+                    for pair in pairs {
+                        let pair = self.value(pair)?;
+                        code.push_str(&format!(
+                            "(drop (call $runtime_hash_set (global.get $each{p}_array) {pair}))"
+                        ));
+                    }
+                    code
+                }
+                Some(HashInitializer::Existing(hash)) => {
+                    format!("(global.set $each{p}_array {})", self.value(hash)?)
+                }
+                None if iteration.shared_output => {
+                    self.needs_runtime_hashes = true;
+                    format!("(global.set $each{p}_array (call $runtime_shared_array_new))")
+                }
+                None => format!("(global.set $each{p}_array (call $stack_empty))"),
+            }
+        } else {
+            String::new()
+        };
+        // Native functions can reach several loops in one activation. The
+        // Wasm locals are zeroed on function entry, so initialize them again
+        // when control enters each loop. Backedges only enter the loop body.
+        let (source, index) = if source_loop.is_some() {
+            (String::new(), "(i32.const 0)".into())
+        } else if let Some(start) = input_start.as_deref() {
+            (format!("(local.set $array {input})"),
+             format!("(i32.wrap_i64 (i64.load offset=8 {start}))"))
+        } else if iteration.hash_input {
+            (String::new(), format!("(i32.load offset=16 {input})"))
+        } else if iteration.shared_array_input {
+            let index = if iteration.reverse {
+                "(i32.load offset=4 (local.get $array))"
+            } else {
+                "(i32.const 0)"
+            };
+            (format!("(local.set $array {input})"), index.to_owned())
+        } else if iteration.shared_output {
+            (format!("(local.set $array {input})
+                (if (i32.eq (i32.load8_u (local.get $array))(i32.const 8))
+                    (then (local.set $array (i32.load offset=8 (local.get $array)))))
+                (local.set $array (call $array_dense (local.get $array)))
+                (local.set $length (i32.load offset=4 (local.get $array)))"), "(i32.const 0)".into())
+        } else {
+            (format!("(local.set $array (call $array_dense {input}))
+                (local.set $length (i32.load offset=4 (local.get $array)))"), "(i32.const 0)".into())
+        };
+        let cursor = if input_start.is_some() {
+            format!("(global.set $each{p}_cursor (call $integer (i64.extend_i32_u (local.get $i))))")
+        } else {
+            String::new()
+        };
+        let mut code = format!(
+            "{source}(local.set $s (i32.const 0))(local.set $i {index}){init}
+             {carry_init}{loop_code}{cursor}
+             (if (i32.eqz (local.get $s))(then {}))",
+            next
+        );
+        for (index, failure) in failures.iter().enumerate() {
+            code.push_str(&format!(
+                "(if (i32.eq (local.get $s)(i32.const {}))(then {}))",
+                index + 2,
+                failure
+            ));
+        }
+        code.push_str(&invalid);
+        Ok(code)
+    }
+}
+fn is_request_body(arena: &Expressions, value: &Value) -> bool {
+    matches!(value, Value::Dynamic { id, .. } if matches!(arena.nodes[id.0 as usize], Expr::Body))
+}
+
+fn packed_lookup_buckets(entries: &[(u32, u32)], active: &[u8]) -> Option<Vec<u8>> {
+    // Estimate the original layout with five-byte active headers and split
+    // at longer zero runs. Leave room for the probe helper and its operands.
+    let mut previous: Option<usize> = None;
+    let mut active_size = 0;
+    for (index, &byte) in active.iter().enumerate() {
+        if byte != 0 {
+            active_size += previous.map_or(1, |prior| (index - prior).min(6));
+            previous = Some(index);
+        }
+    }
+    let packed_size = entries.len() * 3;
+    if packed_size + 128 >= active_size {
+        return None;
+    }
+    let mut buckets = Vec::with_capacity(packed_size);
+    for &(key, output) in entries {
+        buckets.extend(u16::try_from(key).ok()?.to_le_bytes());
+        buckets.push(u8::try_from(output).ok()?);
+    }
+    Some(buckets)
+}
+
+fn frozen_string_literal(arena: &Expressions, id: ExprId) -> Option<(Vec<u8>, Encoding)> {
+    if !arena.frozen_strings.contains(&id) {
+        return None;
+    }
+    let mut expr = &arena.nodes[id.0 as usize];
+    let mut encoding = None;
+    loop {
+        let source = match expr {
+            Expr::Copy { value } => value,
+            Expr::Encoded { value, encoding: mode, .. } => {
+                encoding.get_or_insert(*mode);
+                value
+            }
+            Expr::ClassName { display, .. } => {
+                let mode = if display.is_ascii() { Encoding::Ascii } else { Encoding::Utf8 };
+                return Some((display.as_bytes().to_vec(), encoding.unwrap_or(mode)));
+            }
+            _ => return None,
+        };
+        match source {
+            Value::Bytes(bytes) => return Some((bytes.as_ref().clone(), encoding.unwrap_or(Encoding::Utf8))),
+            Value::Dynamic { id, .. } if !arena.mutable_string_content(source) =>
+                expr = &arena.nodes[id.0 as usize],
+            _ => return None,
+        }
+    }
+}
+
+fn expression_parameters(arena: &Expressions) -> Vec<Vec<u32>> {
+    let mut parameters: Vec<Vec<u32>> = Vec::with_capacity(arena.nodes.len());
+    for (id, expr) in arena.nodes.iter().enumerate() {
+        let mut free = BTreeSet::new();
+        let add = |free: &mut BTreeSet<u32>, value: &Value| {
+            if let Value::Dynamic { id, .. } = value {
+                free.extend(parameters[id.0 as usize].iter().copied());
+            }
+        };
+        match expr {
+            Expr::Parameter { .. } | Expr::HeapParameter { .. } | Expr::HashPairParameter { .. } | Expr::ArrayParameter { .. } | Expr::StackParameter { .. } => {
+                free.insert(id as u32);
+            }
+            Expr::Fold {
+                array,
+                initial,
+                parameter,
+                accumulator,
+                body,
+                ..
+            } => {
+                add(&mut free, body);
+                free.remove(&parameter.0);
+                free.remove(&accumulator.0);
+                add(&mut free, array);
+                add(&mut free, initial);
+            }
+            Expr::Iterate {
+                array,
+                parameter,
+                body,
+                guard,
+                mode,
+            } => {
+                add(&mut free, body);
+                if let Some(guard) = guard {
+                    add(&mut free, guard);
+                }
+                free.remove(&parameter.0);
+                if let Iteration::MapLive(live) = mode {
+                    free.remove(&live.0);
+                }
+                add(&mut free, array);
+            }
+            _ => expr.visit_inputs(|value| add(&mut free, value)),
+        }
+        if let Some(scope) = arena.scopes.get(&ExprId(id as u32)) {
+            free.insert(scope.0);
+        }
+        parameters.push(free.into_iter().collect());
+    }
+    parameters
+}
+pub fn emit(app: &Application) -> R<Output> {
+    emit_with_log(app, None)
+}
+
+pub fn emit_with_log(
+    app: &Application, reporter: Option<crate::analysis_log::Reporter>,
+) -> R<Output> {
+    emit_with_recipe(app, reporter, None)
+}
+
+pub fn emit_with_recipe(
+    app: &Application, reporter: Option<crate::analysis_log::Reporter>, recipe_wat_path: Option<&std::path::Path>,
+) -> R<Output> {
+    lower_text(app, reporter)?.assemble(reporter, recipe_wat_path)
+}
+
+pub fn lower_text(
+    app: &Application, reporter: Option<crate::analysis_log::Reporter>,
+) -> R<LoweredModule> {
+    lower_text_with_facts(app, reporter, None, None)
+}
+
+fn lower_text_with_facts(
+    app: &Application, reporter: Option<crate::analysis_log::Reporter>,
+    proven_borrows: Option<crate::literal_borrows::Borrows>,
+    region_reads: Option<HashSet<u32>>,
+) -> R<LoweredModule> {
+    use crate::analysis_log::phase;
+    crate::residual_contract::verify()?;
+    let graph = phase(reporter, "residual_graph", || crate::residual_cfg::Graph::application(&app.plan))?;
+    let layout = phase(reporter, "control_sharing", || crate::cfg_sharing::share(app, &graph))?;
+    let structured = phase(reporter, "control_structure", || crate::cfg_structure::structure(app, &graph, &layout))?;
+    let results = cfg_results::for_application(&app.plan.nodes, &graph, &layout, region_reads.as_ref());
+    let mut e = phase(reporter, "emitter_setup", || Ok::<_, String>(Emitter::new(app, proven_borrows)))?;
+    e.wit_outputs = crate::wit_output::Outputs::new(layout.live_nodes().filter_map(|id| {
+        app.responses.get(&id).and_then(Option::as_ref)
+    }));
+    e.host_frames = crate::host_frames::Frames::new(
+        layout.live_nodes().map(|id| &app.plan.nodes[id]),
+    );
+    let mut functions = String::new();
+    phase(reporter, "native_function_text", || {
+        e.native_cfg.specialized_call_sites = e.native_specializations.sites();
+        let variants = std::mem::take(&mut e.native_specializations.by_function);
+        for function in &app.plan.native_functions {
+            let mut fragments = variants.get(&function.id).map(|_| BTreeMap::new());
+            functions.push_str(&e.recursive_function(function, "", None, fragments.as_mut())?);
+            if let Some(variants) = variants.get(&function.id) {
+                for (index, guards) in variants.iter().enumerate() {
+                    e.native_cfg.specialized_bodies += 1;
+                    functions.push_str(&e.recursive_function(
+                        function, &format!("_special{index}"), Some(guards), fragments.as_mut(),
+                    )?);
+                }
+            }
+        }
+        Ok::<_, String>(())
+    })?;
+    phase(reporter, "entry_function_text", || {
+        let facts = crate::lower_presence::solve(&e.expressions(), graph.edges.len(), layout.root, |id| {
+            let (test, barrier) = crate::lower_presence::node(&app.plan.nodes[id]);
+            (test, barrier, graph.edges[id].ordered().map(|target| layout.canonical(target)).collect())
+        });
+        for function in &structured.functions {
+            functions.push_str(&e.control_function(
+                function, &layout, &structured, &facts, &results, region_reads.as_ref(),
+            )?)
+        }
+        Ok::<_, String>(())
+    })?;
+    drop(graph);
+    e.presence = Default::default();
+    let mut emitted = BTreeSet::new();
+    loop {
+        let pending = e.live.difference(&emitted).copied().collect::<Vec<_>>();
+        if pending.is_empty() {
+            break;
+        }
+        if e.observes_string_identity {
+            let arena = app.plan.expressions.borrow();
+            let literals = pending.iter().copied().filter(|&id| e.parameters[id as usize].is_empty())
+                .filter_map(|id| frozen_string_literal(&arena, ExprId(id)).map(|(bytes, enc)| (id, bytes, enc)));
+            e.frozen_literals.prepare(&mut e.data, literals);
+        }
+        for id in pending {
+            functions.push_str(&e.expression(id)?);
+            emitted.insert(id);
+        }
+    }
+    if let Some(observations) = e.literal_observations.take() {
+        // Ignore identity expressions abandoned by the symbolic analysis.
+        // Only redo lowering when the omitted checks make a borrow legal.
+        let borrows = crate::literal_borrows::Borrows::analyze(&app.plan, &e.expressions(), Some(&observations));
+        if borrows.allows_any() {
+            drop((e, functions, structured, layout));
+            return lower_text_with_facts(app, reporter, Some(borrows), region_reads);
+        }
+        e.literal_borrows = borrows;
+    }
+    // Only reads reached by emission demand a region's return value.
+    // Retry with the same expression lowering and preserve evaluation of the
+    // returned expression, even when its value no longer crosses the edge.
+    if region_reads.is_none() && layout.live_nodes().any(|id| {
+        matches!(app.plan.nodes[id], Node::Region { next: Some(_), .. })
+            && !e.region_reads.contains(&(id as u32))
+    }) {
+        let borrows = std::mem::take(&mut e.literal_borrows);
+        let reads = std::mem::take(&mut e.region_reads);
+        drop((e, functions, structured, layout, results));
+        return lower_text_with_facts(app, reporter, Some(borrows), Some(reads));
+    }
+    debug_assert!(region_reads.as_ref().is_none_or(|reads| e.region_reads.is_subset(reads)));
+    let lookup_scratch = if e.finite_lookup_tables.is_empty() { 0 } else { 8 };
+    let reply_scratch = e.wit_outputs.scratch_bytes();
+    let case_tables = [0, 1].map(|mode| {
+        e.unicode_case_modes[mode].then(|| crate::string_case::table(mode == 1))
+    });
+    let case_bytes: usize = case_tables.iter().flatten()
+        .map(|bytes| bytes.len().next_multiple_of(8)).sum();
+    let needs_views = e.needs_split_views || e.needs_runtime_hashes || e.needs_table_substitution || e.needs_byte_substitution
+        || e.needs_request_body
+        || crate::scalar_objects::has_constructor(&functions)
+        || crate::scalar_objects::has_constructor(&e.host_functions);
+    // Check each constrained field on its bounded wire span before any app or
+    // host call. Absent entries never visit this code; empty values still do.
+    let js_request_fields = e.js_target && (e.js_strings || !e.input_fields.is_empty());
+    e.js_strings = js_request_fields;
+    let mut request_field_checks = String::new();
+    if let Some(names) = &app.plan.expressions.borrow().request_field_names {
+        request_field_checks.push_str("(block $request_field_allowed");
+        for name in names {
+            let key = e.raw_bytes(name.clone())?;
+            let len = name.len();
+            request_field_checks.push_str(&format!(
+                "(if (i32.eq (local.get $len)(i32.const {len}))(then
+                  (br_if $request_field_allowed (call $equal_bytes (local.get $name){key}(i32.const {len})))) )"
+            ));
+        }
+        request_field_checks.push_str("(return (i32.const 0)))");
+    }
+    for (name, text) in &app.plan.expressions.borrow().optional_request_fields {
+        let key = e.raw_bytes(name.as_bytes().to_vec())?;
+        let bytes = e.raw_bytes(text.as_bytes().to_vec())?;
+        let len = name.len();
+        let size = text.len();
+        let compare = if js_request_fields {
+            format!("(if (i32.eqz (call $request_value_equals (local.get $value){bytes}(i32.const {size})))
+                (then (return (i32.const 0))))")
+        } else {
+            format!("(if (i32.ne (i32.load (local.get $value))(i32.const {size}))(then (return (i32.const 0))))
+               (if (i32.eqz (call $equal_bytes (i32.add (local.get $value)(i32.const 4)){bytes}(i32.const {size})))
+                 (then (return (i32.const 0))))")
+        };
+        request_field_checks.push_str(&format!(
+            "(if (i32.eq (local.get $len)(i32.const {len}))(then
+              (if (call $equal_bytes (local.get $name){key}(i32.const {len}))(then
+               (local.set $value (i32.add (local.get $name)(local.get $len)))
+               {compare}))))
+"));
+    }
+    let (required_fields, utf8_fields) = {
+        let arena = app.plan.expressions.borrow();
+        (arena.required_request_fields.clone(), arena.request_fields_utf8)
+    };
+    for name in &required_fields {
+        let key = e.raw_bytes(name.clone())?;
+        let len = name.len();
+        request_field_checks.push_str(&format!(
+            "(if (i32.eq (local.get $len)(i32.const {len}))(then
+                (if (call $equal_bytes (local.get $name){key}(i32.const {len}))(then
+                  (local.set $required_seen (i32.add (local.get $required_seen)(i32.const 1)))))))"
+        ));
+    }
+    if utf8_fields {
+        request_field_checks.push_str("(local.set $value (i32.add (local.get $name)(local.get $len)))");
+        if js_request_fields {
+            request_field_checks.push_str("(if (i32.ge_s (i32.load (local.get $value))(i32.const 0))(then ");
+        }
+        request_field_checks.push_str("(if (i32.eqz (call $utf8 (i32.add (local.get $value)(i32.const 4))(i32.load (local.get $value))))
+               (then (return (i32.const 0))))");
+        if js_request_fields { request_field_checks.push_str("))"); }
+    }
+    let env_fields_bytes = e.input_fields.len() * 4;
+    let forwarded_bytes = if e.needs_rack_forwarded { 4 } else { 0 };
+    let env_values_bytes = (env_fields_bytes + forwarded_bytes).next_multiple_of(8);
+    let request_body_bytes = if e.needs_request_body { 16 } else { 0 };
+    let string_view_tail = needs_views.then_some(lookup_scratch + 8192 * 4 + env_values_bytes + request_body_bytes + reply_scratch + case_bytes);
+    let frame_layout = e.frame_files.as_ref().map(|files| {
+        files.layout(&mut e.data, &e.constants, string_view_tail)
+    });
+    let immutable_end = frame_layout.as_ref().map_or(e.data.len(), |layout| layout.memory_end);
+    let table = immutable_end + lookup_scratch;
+    let env_values = table + 8192 * 4;
+    let request_body_slot = env_values + env_values_bytes;
+    let reply_parts = request_body_slot + request_body_bytes;
+    let case_base = reply_parts + reply_scratch;
+    let start = case_base + case_bytes;
+    if start > 67108864 {
+        return Err("immutable data exceeds native memory limit".into());
+    }
+    let pages = (start + 65535) / 65536;
+    let root = layout.root;
+    let mut data = String::new();
+    if let Some(range) = frame_layout.as_ref().map(|layout| &layout.string_view_range)
+        .filter(|range| !range.is_empty())
+    {
+        // The descriptor scratch is already zero in a new instance.
+        crate::frame_files::active(&mut data, 0, &e.data[..range.start]);
+        if range.end != e.data.len() {
+            crate::frame_files::active(&mut data, range.end, &e.data[range.end..]);
+        }
+    } else {
+        crate::frame_files::active(&mut data, 0, &e.data);
+    }
+    let lazy_frames = frame_layout.as_ref().is_some_and(|layout| layout.has_lazy_frames());
+    let accessor = if let Some(runtime) = frame_layout.as_ref().and_then(|layout| layout.runtime.as_ref()) {
+        e.host_functions.push_str(runtime);
+        Some(if lazy_frames { "frame_string_data" } else { "span_string_data" })
+    } else if (e.js_strings || e.needs_request_body || e.frozen_literals.shared != 0) && !e.string_replace_runtime {
+        e.host_functions.push_str(include_str!("span_string_data.wat"));
+        Some("span_string_data")
+    } else {
+        None
+    };
+    if e.string_replace_runtime {
+        let runtime = crate::string_replace::REPLACE_WAT;
+        let runtime = if e.js_strings {
+            Cow::Owned(runtime.replace(";; JS_REPLACE", crate::js_string::REPLACE))
+        } else {
+            Cow::Borrowed(runtime)
+        };
+        if lazy_frames {
+            e.host_functions.push_str(&runtime.replace(";; LAZY_STRING_DATA",
+                "(if (i32.lt_s (local.get $bytes)(i32.const 0))
+                   (then (return (call $frame_string_data (local.get $p)))))"));
+        } else {
+            e.host_functions.push_str(&runtime);
+        }
+    } else if let Some(accessor) = accessor {
+        e.host_functions.push_str(&crate::string_replace::INLINE_DATA_WAT.replace(
+            "(i32.add (local.get $p) (i32.const 8))", &format!("(call ${accessor} (local.get $p))"),
+        ));
+    } else {
+        e.host_functions.push_str(crate::string_replace::INLINE_DATA_WAT);
+    }
+    if let Some(layout) = &frame_layout {
+        data.push_str(&layout.passive_data);
+    }
+    if env_fields_bytes != 0 {
+        data.push_str(&format!("(global $env_values i32 (i32.const {env_values}))\n"));
+        let initialized_bytes = if e.needs_rack_forwarded { env_fields_bytes } else { env_values_bytes };
+        crate::frame_files::active(&mut data, env_values, &vec![0xff; initialized_bytes]);
+    }
+    if e.needs_rack_forwarded {
+        // The request cache pointer starts zeroed, after the env fields.
+        let forwarded_cache = env_values + env_fields_bytes;
+        data.push_str(&format!("(global $forwarded_cache i32 (i32.const {forwarded_cache}))\n"));
+    }
+    if e.needs_request_body {
+        // Match the borrowed String layout, including its initially empty
+        // binary-view link in the word before the header.
+        let header = request_body_slot + 4;
+        data.push_str(&format!("(global $request_body_header i32 (i32.const {header}))\n"));
+    }
+    if lazy_frames {
+        let copy = include_str!("frame_string_copy.wat");
+        if e.string_replace_runtime {
+            e.host_functions.push_str(&copy.replace(
+                ";; CHECK_STRING_REPLACEMENT",
+                "(br_if $materialized (call $string_embedded (local.get $p)))",
+            ));
+        } else {
+            e.host_functions.push_str(copy);
+        }
+    } else {
+        e.host_functions.push_str(
+            "(func $string_copy (param $out i32)(param $p i32)(param $length i32)\n\
+             (memory.copy (local.get $out)(call $string_data (local.get $p))(local.get $length)))\n",
+        );
+    }
+    if !e.finite_lookup_tables.is_empty() {
+        data.push_str(&format!("(global $finite_lookup_scratch i32 (i32.const {immutable_end}))\n"));
+        crate::frame_files::passive(&mut data, "finite_lookup_tables", &e.finite_lookup_tables);
+        e.host_functions.push_str(include_str!("finite_string_lookup_passive.wat"));
+    }
+    let mut case_address = case_base;
+    for (mode, bytes) in case_tables.into_iter().enumerate() {
+        if let Some(bytes) = bytes {
+            crate::string_case::emit(mode, case_address, bytes, &mut data, &mut e.host_functions);
+            case_address += bytes.len().next_multiple_of(8);
+        }
+    }
+    if e.needs_backtraces {
+        let backtrace = include_str!("backtrace_runtime.wat");
+        if e.string_replace_runtime {
+            let (before, cells) = backtrace.split_once(";; BEGIN_BACKTRACE_CELLS").expect("backtrace cells start");
+            let (copy, after) = cells.split_once(";; END_BACKTRACE_CELLS").expect("backtrace cells end");
+            let before = before.replace(";; EXISTING_BACKTRACE_ARRAY", "(local.set $node (i32.const 0))");
+            e.host_functions.push_str(&format!("{before}
+                (if (local.get $node)
+                 (then (call $copy_frame_strings (local.get $out)(local.get $data)(local.get $count)))
+                 (else {copy})){after}"));
+        } else {
+            e.host_functions.push_str(backtrace);
+        }
+    }
+    if e.needs_backtrace_join {
+        e.host_functions.push_str(include_str!("backtrace_join.wat"));
+    }
+    if e.needs_request_body && !e.string_replace_runtime {
+        e.host_functions.push_str(include_str!("request_body.wat"));
+    }
+    let imports = e
+        .imports
+        .iter()
+        .map(|((module, name), id)| {
+            format!(
+                "(import {module:?} {name:?} (func $hi{id} (param i32 i32)(result i32 i32 i32)))"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if js_request_fields {
+        e.host_functions.push_str(include_str!("js_request_fields.wat"));
+    }
+    if e.js_strings {
+        e.host_functions = e.host_functions.replace("(func $string_data ", "(func $byte_string_data ");
+        e.host_functions.push_str(crate::js_string::RUNTIME);
+    } else if !e.imports.is_empty() {
+        e.host_functions.push_str("(func $host_text_valid (param $s i32)(result i32)
+          (call $utf8 (call $string_data (local.get $s))(i32.load offset=4 (local.get $s))))
+          (func $put_host_text (param $p i32)(param $s i32)(result i32)
+          (call $put_string (local.get $p)(local.get $s)))");
+    }
+    if !e.imports.is_empty() {
+        e.host_functions.push_str(&crate::js_string::reader(e.js_strings));
+    }
+    let js_byte_substitution = e.js_strings && e.needs_js_byte_substitution;
+    let js_imports = match (e.js_strings, js_byte_substitution) {
+        (_, true) => format!("{}{}", crate::js_string::IMPORTS, crate::js_string::SUBSTITUTION_IMPORT),
+        (true, false) => crate::js_string::IMPORTS.to_owned(),
+        (false, false) => String::new(),
+    };
+    let host_functions = std::mem::take(&mut e.host_functions);
+    let (host_frame_functions, host_frames) =
+        std::mem::take(&mut e.host_frames).finish(!e.imports.is_empty());
+    let (wit_output_functions, wit_outputs) = std::mem::take(&mut e.wit_outputs).finish();
+    let arrays = if e.needs_arrays {
+        concat!(include_str!("array_runtime.wat"), include_str!("array_literal.wat"))
+    } else {
+        ""
+    };
+    let scalar_runtime = include_str!("scalar_runtime.wat");
+    let scalar_runtime = match e.constants.get(&Value::int(-1)) {
+        // Integers are immutable. Reuse the existing literal for missing offsets.
+        Some(address) => Cow::Owned(scalar_runtime.replace(" ;; INTEGER_MINUS_ONE", &format!(
+            "(if (i64.eq (local.get $n)(i64.const -1))(then (return (i32.const {address}))))"
+        ))),
+        None => Cow::Borrowed(scalar_runtime),
+    };
+    let scalar_runtime = if e.string_replace_runtime {
+        let (before, storage) = scalar_runtime.split_once(";; BEGIN_STRING_STORAGE").expect("String storage start");
+        let (_, after) = storage.split_once(";; END_STRING_STORAGE").expect("String storage end");
+        Cow::Owned(format!("{before}{}{after}", crate::string_replace::STORAGE_WAT))
+    } else {
+        scalar_runtime
+    };
+    let scalar_runtime = if request_field_checks.is_empty() { scalar_runtime } else {
+        let mut runtime = scalar_runtime.replace(";; OPTIONAL_REQUEST_FIELDS", &request_field_checks);
+        if !required_fields.is_empty() {
+            runtime = runtime.replace("(; REQUIRED_FIELD_COUNTER ;)", "(local $required_seen i32)")
+                .replace(";; REQUIRED_REQUEST_FIELDS", &format!(
+                    "(if (i32.ne (local.get $required_seen)(i32.const {}))(then (return (i32.const 0))))",
+                    required_fields.len(),
+                ));
+        }
+        std::borrow::Cow::Owned(runtime)
+    };
+    let scalar_runtime = if e.needs_request_body {
+        Cow::Owned(scalar_runtime.replace(
+            " ;; REQUEST_BODY",
+            r#"
+ (if (i32.gt_u (local.get $limit)(global.get $heap))(then (return (i32.const 0))))
+ (i32.store (global.get $request_body_header) (i32.const 3))
+ (i32.store offset=4 (global.get $request_body_header) (i32.sub (local.get $limit)(local.get $value)))
+ (i32.store offset=8 (global.get $request_body_header) (local.get $value))"#,
+        ))
+    } else {
+        scalar_runtime
+    };
+    let runtime = if let Some(layout) = frame_layout.as_ref().filter(|layout| !layout.string_view_range.is_empty()) {
+        let limit = layout.string_view_range.end - crate::frame_files::STRING_VIEW_HEADER_BYTES;
+        let view = include_str!("string_span_view.wat").replace("@LIMIT@", &limit.to_string());
+        let view = if e.string_replace_runtime {
+            let (before, data) = view.split_once(";; BEGIN_STRING_VIEW_DATA").expect("String view data start");
+            let (_, after) = data.split_once(";; END_STRING_VIEW_DATA").expect("String view data end");
+            format!("{before}(call $string_set_span (local.get $v)(local.get $p)(local.get $n)){after}")
+        } else {
+            view
+        };
+        Cow::Owned(scalar_runtime.replace(" ;; STRING_VIEW_ALLOCATION", &view))
+    } else if e.string_replace_runtime {
+        Cow::Owned(scalar_runtime.replace(" ;; STRING_VIEW_ALLOCATION",
+            " (return (call $new_string_view (local.get $p)(local.get $n)(local.get $tag)))"))
+    } else if e.needs_request_body {
+        // Rack input already supports indirect String headers. Allocate each
+        // slice header on its own when the shared descriptor pool is absent.
+        Cow::Owned(scalar_runtime.replace(
+            " ;; STRING_VIEW_ALLOCATION",
+            " (return (call $request_body (local.get $p)(local.get $n)(local.get $tag)))",
+        ))
+    } else {
+        scalar_runtime
+    };
+    let runtime = if e.js_strings {
+        Cow::Owned(crate::js_string::scalar_runtime(&runtime))
+    } else { runtime };
+    let runtime = if js_request_fields {
+        Cow::Owned(runtime.replace(";; JS_REQUEST_VALUE", "(if (i32.lt_s (i32.load (local.get $record))(i32.const 0))(then
+          (return (call $request_text_header (local.get $record)(local.get $encoding)))))")
+            .replace("(; REQUEST_VALUE ;) (call $request_next", "(call $request_value_next"))
+    } else {
+        runtime
+    };
+    let arrays = if e.needs_split_views && frame_layout.as_ref().is_some_and(|layout| !layout.string_view_range.is_empty()) {
+        // The other substring callers can produce results unrelated to split.
+        let (before, rest) = arrays.split_once("(func $split ").expect("array split runtime");
+        let (split, after) = rest.split_once("(func $split_spans ").expect("array split runtime end");
+        let split = split.replace("(call $substring (local.get $s)",
+            "(call $split_view (local.get $s)(local.get $p)");
+        format!("{before}(func $split {split}(func $split_spans {after}")
+    } else {
+        arrays.into()
+    };
+    let mut saved_array_initializers = String::new();
+    for address in e.saved_arrays.values() {
+        use std::fmt::Write;
+        writeln!(saved_array_initializers, "(call $runtime_shared_array_init (i32.const {address}))").unwrap();
+    }
+    let wat = format!(
+        r#"(module
+ {imports}
+ {js_imports}
+ {host_functions}
+ {host_frame_functions}
+ {wit_output_functions}
+ (memory (export "memory") {pages} 1024)
+ (global $heap (mut i32) (i32.const {start}))
+ (global $table i32 (i32.const {table}))
+ (global $reply_parts i32 (i32.const {reply_parts}))
+ (global $used (mut i32) (i32.const 0))
+ {data}
+ {runtime}
+ {arrays}
+ {array_prefix}
+ {array_edits}
+ {array_slices}{array_transforms}
+ {array_equality}
+ {hash_format}{hash_compare}
+ {runtime_hashes}
+{json_values}
+ {literal_hash_reads}
+ {hash_edits}{hash_api}
+ {hash_merge}
+ {byte_masks}
+{prefix_capture}
+{affix_capture}
+ {lookahead}
+ {binary_dfa}
+ {text_dfa}
+ {first_substitution}
+ {table_substitution}
+ {hex_substitution}
+ {rack_forwarded}
+ {ascii_string_ops}{string_boundaries}{string_repeat}
+ {unicode_case}
+ {string_dump}{string_inspect}{ascii_case_variants}{string_units}{string_unit_array}{string_web}{string_split}
+ {non_ascii_octet}
+ {string_padding}
+ {byte_comparison}{string_search}{string_edits}{string_hash}
+ {collection_integer_hash}{collection_array_hash}
+ {integer_limits}
+ {base64_codec}{binary_integer_codec}
+ {checked_join}
+ {concat_encoding}
+ {string_encoding_error}
+ {time}
+ {functions}
+ (func (export "wit_call") (param $p i32)(param $n i32)(result i32 i32 i32)
+  (if (global.get $used)(then (return (i32.const 1)(i32.const 0)(i32.const 0))))
+  (global.set $used (i32.const 1))
+  (if (i32.gt_u (local.get $n)(i32.const 1048576))(then (return (i32.const 1)(i32.const 0)(i32.const 0))))
+  (if (i32.or (i32.gt_u (local.get $p)(i32.shl (memory.size)(i32.const 16)))(i32.gt_u (local.get $n)(i32.sub (i32.shl (memory.size)(i32.const 16))(local.get $p))))(then unreachable))
+  (if (i32.lt_u (local.get $p)(i32.const {start}))(then (return (i32.const 1)(i32.const 0)(i32.const 0))))
+  (if (i32.eqz (call $validate (local.get $p)(local.get $n)))(then (return (i32.const 1)(i32.const 0)(i32.const 0))))
+  {saved_array_initializers}
+  (call $n{root}))
+)"#,
+        runtime = runtime,
+        unicode_case = if e.unicode_case_modes.contains(&true) { include_str!("string_case.wat") } else { "" },
+        non_ascii_octet = if e.needs_non_ascii_octet {
+            include_str!("non_ascii_octet.wat")
+        } else {
+            ""
+        },
+        string_padding = if e.needs_string_padding {
+            include_str!("string_padding.wat")
+        } else {
+            ""
+        },
+        string_edits = if e.needs_string_edits {
+            include_str!("string_edit_runtime.wat")
+        } else {
+            ""
+        },
+        string_hash = if e.needs_string_hash {
+            include_str!("string_hash.wat")
+        } else {
+            ""
+        },
+        collection_integer_hash = if e.needs_collection_integer_hash {
+            include_str!("collection_integer_hash.wat")
+        } else {
+            ""
+        },
+        collection_array_hash = crate::collection_hash::array_wat(&e.collection_array_hash_domains),
+        string_search = if e.needs_string_search {
+            include_str!("string_search_runtime.wat")
+        } else {
+            ""
+        },
+        byte_comparison = if e.needs_byte_comparison {
+            include_str!("byte_comparisons.wat")
+        } else {
+            ""
+        },
+        integer_limits = if e.needs_integer_limits {
+            include_str!("integer_limits.wat")
+        } else {
+            ""
+        },
+        checked_join = if e.needs_checked_join {
+            include_str!("string_join.wat")
+        } else {
+            ""
+        },
+        concat_encoding = if e.needs_concat_encoding {
+            include_str!("concat_encoding.wat")
+        } else {
+            ""
+        },
+        string_encoding_error = if e.needs_string_encoding_error {
+            include_str!("string_encoding_error.wat")
+        } else {
+            ""
+        },
+        first_substitution = if e.needs_first_substitution {
+            include_str!("first_substitution.wat")
+        } else {
+            ""
+        },
+        binary_dfa = if e.needs_binary_dfa {
+            include_str!("regexp_binary_dfa.wat")
+        } else {
+            ""
+        },
+        text_dfa = if e.needs_text_dfa {
+            include_str!("regexp_text_dfa.wat")
+        } else {
+            ""
+        },
+        lookahead = if e.needs_lookahead {
+            include_str!("regexp_lookahead.wat")
+        } else {
+            ""
+        },
+        prefix_capture = if e.needs_prefix_capture { include_str!("regexp_prefix_capture.wat") } else { "" },
+        affix_capture = if e.needs_affix_capture { include_str!("regexp_affix_capture.wat") } else { "" },
+        byte_masks = if e.needs_byte_masks {
+            include_str!("regexp_byte_masks.wat")
+        } else {
+            ""
+        },
+        time = if e.needs_time {
+            include_str!("time_runtime.wat")
+        } else {
+            ""
+        },
+        array_edits = if e.needs_array_edits {
+            include_str!("array_edits.wat")
+        } else {
+            ""
+        },
+        array_slices = if e.needs_array_slices || e.needs_array_transforms {
+            include_str!("array_slices.wat")
+        } else {
+            ""
+        },
+        array_transforms = if e.needs_array_transforms {
+            include_str!("array_transforms.wat")
+        } else {
+            ""
+        },
+        array_equality = if e.needs_array_equality {
+            include_str!("array_equality.wat")
+        } else {
+            ""
+        },
+        array_prefix = if e.needs_array_prefix {
+            include_str!("array_prefix.wat")
+        } else {
+            ""
+        },
+        runtime_hashes = if e.needs_runtime_hashes {
+            include_str!("runtime_hashes.wat")
+        } else {
+            ""
+        },
+        json_values = if e.needs_json_values {
+            let reader = include_str!("json_value_decode.wat");
+            let writer = include_str!("json_value.wat");
+            if e.needs_symbolized_json {
+                let symbol_reader = reader.replace("$read_json_value", "$read_symbolized_json_value")
+                    .replace(";; JSON_OBJECT_KEY", "(i32.store8 (local.get $key)(i32.const 11))");
+                // String (3) and Symbol (11) carry the same byte layout.
+                let writer = writer
+                    .replace("(; JSON_VALUE_TAG ;) (local.get $tag)", "(i32.and (local.get $tag)(i32.const -9))")
+                    .replace("(; JSON_KEY_TAG ;) (i32.load8_u (local.get $key))",
+                        "(i32.and (i32.load8_u (local.get $key))(i32.const -9))");
+                let symbol_text = "(func $symbol_text (param $symbol i32)(result i32)
+                    (call $string (call $string_data (local.get $symbol))(i32.load offset=4 (local.get $symbol))))";
+                format!("{reader}{writer}{symbol_reader}{symbol_text}")
+            } else {
+                format!("{reader}{writer}")
+            }
+        } else { String::new() },
+        literal_hash_reads = if e.needs_runtime_hashes && e.literal_hash_reads {
+            include_str!("runtime_hash_literal_read.wat")
+        } else { "" },
+        hash_api = if e.needs_hash_api {
+            // The shift helper calls the shared deletion routine.
+            include_str!("hash_api_runtime.wat")
+        } else {
+            ""
+        },
+        hash_edits = if e.needs_hash_edits || e.needs_hash_api {
+            include_str!("runtime_hash_edits.wat")
+        } else {
+            ""
+        },
+        hash_merge = if e.needs_hash_merge {
+            include_str!("runtime_hash_merge.wat")
+        } else {
+            ""
+        },
+        ascii_string_ops = if e.needs_ascii_string_ops {
+            include_str!("string_ascii.wat")
+        } else {
+            ""
+        },
+        string_boundaries = if e.needs_string_boundaries || e.needs_string_inspect || e.needs_string_units || e.needs_string_edits {
+            include_str!("string_boundaries.wat")
+        } else {
+            ""
+        },
+        string_repeat = if e.needs_string_repeat {
+            include_str!("string_repeat.wat")
+        } else {
+            ""
+        },
+        hash_format = if e.needs_hash_format {
+            include_str!("hash_format_runtime.wat")
+        } else {
+            ""
+        },
+        hash_compare = if e.needs_hash_compare {
+            include_str!("hash_equal_runtime.wat")
+        } else {
+            ""
+        },
+        base64_codec = if e.needs_base64_codec {
+            concat!(include_str!("base64_kernel.wat"), include_str!("base64_codec.wat"))
+        } else {
+            ""
+        },
+        binary_integer_codec = if e.needs_binary_integer_codec {
+            concat!(include_str!("binary_integer_kernel.wat"), include_str!("binary_integer_codec.wat"))
+        } else {
+            ""
+        },
+        string_web = if e.needs_string_web || e.needs_string_split {
+            let source = include_str!("string_web_aot.wat");
+            if e.js_strings {
+                Cow::Owned(source.replace(";; JS_TRIM", "(if (call $js_id (local.get $s))(then
+                  (if (call $js_trim_unchanged (call $js_id (local.get $s))(local.get $mode))
+                    (then (return (call $copy_present (local.get $s)))))))"))
+            } else { Cow::Borrowed(source) }
+        } else { Cow::Borrowed("") },
+        string_split = if e.needs_string_split {
+            include_str!("string_split_aot.wat")
+        } else {
+            ""
+        },
+        string_units = if e.needs_string_units {
+            include_str!("string_units.wat")
+        } else {
+            ""
+        },
+        string_unit_array = if e.needs_string_unit_array {
+            include_str!("string_unit_array.wat")
+        } else {
+            ""
+        },
+        string_inspect = if e.needs_string_inspect {
+            include_str!("string_inspect.wat")
+        } else {
+            ""
+        },
+        ascii_case_variants = if e.needs_ascii_case_variants {
+            include_str!("string_case_variants.wat")
+        } else {
+            ""
+        },
+        string_dump = if e.needs_string_dump || e.needs_string_inspect {
+            include_str!("string_dump.wat")
+        } else {
+            ""
+        },
+        rack_forwarded = if e.needs_rack_forwarded {
+            include_str!("rack_forwarded.wat")
+        } else {
+            ""
+        },
+        table_substitution = {
+            let mut runtime = String::new();
+            if e.needs_table_substitution {
+                runtime.push_str(include_str!("table_substitution.wat"));
+            }
+            if e.needs_compact_substitution {
+                runtime = runtime.replace(";; COMPACT_DISPATCH",
+                    "(if (i32.eq (i32.load (local.get $table))(i32.const -1))
+                      (then (return (call $compact_rule (local.get $table)(local.get $input)(local.get $end)))))");
+                runtime.push_str(include_str!("compact_substitution.wat"));
+            }
+            if e.needs_byte_substitution {
+                let bytes = include_str!("byte_substitution.wat");
+                let bytes = if js_byte_substitution {
+                    Cow::Owned(bytes.replace(";; JS_BYTE_SUBSTITUTION", crate::js_string::SUBSTITUTE))
+                } else {
+                    Cow::Borrowed(bytes)
+                };
+                if e.string_replace_runtime {
+                    runtime.push_str(&bytes
+                        .replace("(local.set $out (global.get $heap))",
+                            "(local.set $out (i32.add (global.get $heap)(i32.const 4)))")
+                        .replace("(i32.add (local.get $out)(i32.const 8))",
+                            "(i32.add (local.get $out)(i32.const 12))")
+                        .replace(";; STRING_BUILDER_FINISH",
+                            "(call $string_set_span (local.get $out)
+                               (i32.add (local.get $out)(i32.const 12))
+                               (i32.load offset=4 (local.get $out)))"));
+                } else {
+                    runtime.push_str(&bytes);
+                }
+            }
+            runtime
+        },
+        hex_substitution = if e.needs_hex_substitution {
+            include_str!("hex_substitution.wat")
+        } else {
+            ""
+        },
+    );
+    drop((functions, host_functions, data));
+    let (wat, frame_report) = match frame_layout {
+        Some(layout) => (layout.resolve(wat), Some(layout.report)),
+        None => (wat, None),
+    };
+    let mut emission_facts = serde_json::Map::new();
+    emission_facts.insert("native_cfg".into(), serde_json::to_value(e.native_cfg)
+        .map_err(|error| error.to_string())?);
+    emission_facts.insert("native_value_only".into(), serde_json::json!({
+        "functions": e.native_return_abi.value_only_functions,
+        "call_sites": e.native_value_only_calls.len(),
+    }));
+    emission_facts.insert("control_results".into(), serde_json::to_value(e.control_results)
+        .map_err(|error| error.to_string())?);
+    emission_facts.insert("direct_values".into(), e.direct_values.into());
+    emission_facts.insert("overlapping_frozen_literal_bytes_saved".into(), e.frozen_literals.overlap_bytes.into());
+    emission_facts.insert("reused_frozen_string_headers".into(), e.frozen_literals.reused_headers.into());
+    emission_facts.insert("shared_frozen_string_bodies".into(), e.frozen_literals.shared.into());
+    emission_facts.insert("borrowed_literal_sites".into(), e.borrowed_literal_sites.into());
+    if let Some(reason) = e.literal_borrows.skipped {
+        emission_facts.insert("literal_borrows_skipped".into(), reason.into());
+    }
+    emission_facts.insert("direct_scalar_sites".into(), e.direct_scalars.into());
+    emission_facts.insert("direct_condition_sites".into(), e.direct_conditions.into());
+    if let Some(report) = frame_report {
+        emission_facts.insert("frame_files".into(), serde_json::to_value(report)
+            .map_err(|error| error.to_string())?);
+    }
+    Ok(LoweredModule {
+        wat,
+        details: app.plan.analysis_diagnostics.is_some(),
+        projected_header_loads: e.scalar_header_loads,
+        emission_facts,
+        live_expressions: emitted.len(),
+        literal_bytes: table,
+        host_imports: e.imports.keys().cloned().collect(),
+        static_regexp_patterns: e.regexp_inventory.finish(),
+        emitted_control_nodes: structured.functions.len(),
+        control_layout: layout.report,
+        structured_control: structured.report,
+        wit_outputs,
+        host_frames,
+        lower_presence: e.presence_report,
+    })
+}
+
+impl LoweredModule {
+    pub fn wat(&self) -> &str { &self.wat }
+
+    pub fn assemble(
+        self, reporter: Option<crate::analysis_log::Reporter>, recipe_wat_path: Option<&std::path::Path>,
+    ) -> R<Output> {
+        self.assemble_with_globals(reporter, recipe_wat_path, false)
+    }
+
+    pub fn assemble_with_globals(
+        self, reporter: Option<crate::analysis_log::Reporter>, recipe_wat_path: Option<&std::path::Path>,
+        release_global_markers: bool,
+    ) -> R<Output> {
+        use crate::analysis_log::phase;
+        const OPTIMIZER_TEXT_LIMIT: usize = 16 * 1024 * 1024;
+        let Self { wat, details, .. } = self;
+        let capture_recipe = recipe_wat_path.is_some();
+        let mut assembled = if wat.len() > OPTIMIZER_TEXT_LIMIT {
+            // Outlining can obscure equivalent generated specializations.
+            // Compare after both optimizations with just one module assembled
+            // at a time, keeping earlier choices on an equal-size result.
+            assemble_large(&wat, reporter, details, capture_recipe, release_global_markers)?
+        } else {
+            let (optimized, report) = phase(reporter, "text_optimization", || {
+                // wit_call runs once and is the only exported request entry.
+                crate::emission_opt::optimize_module(&wat, details, true)
+            })?;
+            // Module-wide sharing still pays off after early IR simplification
+            // has brought a production module below the large-text threshold.
+            let share_generated_bodies = wat.len() > 8 * 1024 * 1024;
+            let optimization = serde_json::to_value(report).map_err(|error| error.to_string())?;
+            assemble_candidate(optimized.unwrap_or(wat), optimization, reporter, details,
+                share_generated_bodies, capture_recipe, release_global_markers)?
+        };
+        let (specialized, report) = phase(reporter, "emission_specializations", || {
+            crate::emission_specializations::outline(&assembled.wat)
+        })?;
+        if let Some(specialized) = specialized {
+            let mut proof = serde_json::to_value(report).map_err(|error| error.to_string())?;
+            proof["input_wasm_bytes"] = assembled.wasm.len().into();
+            let generated = assembled.optimization.get("generated_wasm_compaction").is_some();
+            match assemble_candidate(specialized, assembled.optimization.clone(), reporter, details,
+                generated, capture_recipe, release_global_markers)
+            {
+                Ok(mut candidate) => {
+                    let accepted = candidate.wasm.len() < assembled.wasm.len();
+                    proof["candidate_wasm_bytes"] = candidate.wasm.len().into();
+                    proof["accepted"] = accepted.into();
+                    if accepted {
+                        candidate.module_sharing_wasm = assembled.module_sharing_wasm;
+                        assembled = candidate;
+                    }
+                }
+                Err(reason) => {
+                    proof["accepted"] = false.into();
+                    proof["error"] = reason.into();
+                }
+            }
+            assembled.optimization["parameterized_functions"] = proof;
+        }
+        let Assembled {
+            wat, wasm, module_sharing_wasm, recipe, locals: function_locals, optimization: mut emission_optimization,
+        } = assembled;
+        let assembly_recipe_wat_sha256 = if let Some((path, recipe)) = recipe_wat_path.zip(recipe) {
+            use sha2::{Digest, Sha256};
+            std::fs::write(path, &recipe).map_err(|error| error.to_string())?;
+            Some(format!("{:x}", Sha256::digest(recipe.as_bytes())))
+        } else { None };
+        emission_optimization["scalar_objects"]["projected_header_loads"] = self.projected_header_loads.into();
+        emission_optimization.as_object_mut().expect("assembly optimization report").extend(self.emission_facts);
+        Ok(Output {
+            wat,
+            wasm,
+            module_sharing_wasm,
+            assembly_recipe_wat_sha256,
+            live_expressions: self.live_expressions,
+            literal_bytes: self.literal_bytes,
+            host_imports: self.host_imports,
+            static_regexp_patterns: self.static_regexp_patterns,
+            function_locals,
+            emission_optimization,
+            emitted_control_nodes: self.emitted_control_nodes,
+            control_layout: self.control_layout,
+            structured_control: self.structured_control,
+            wit_outputs: self.wit_outputs,
+            host_frames: self.host_frames,
+            lower_presence: self.lower_presence,
+        })
+    }
+}

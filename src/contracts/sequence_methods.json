@@ -1,0 +1,4069 @@
+{
+  "Array#dig": [
+    {
+      "id": 0,
+      "nlocals": 5,
+      "nregs": 8,
+      "rlen": 0,
+      "clen": 0,
+      "ilen": 68,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            266240
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "MOVE",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "SEND0",
+          "args": [
+            5,
+            0
+          ]
+        },
+        {
+          "pc": 10,
+          "op": "MOVE",
+          "args": [
+            1,
+            5
+          ]
+        },
+        {
+          "pc": 13,
+          "op": "MOVE",
+          "args": [
+            6,
+            1
+          ]
+        },
+        {
+          "pc": 16,
+          "op": "SSEND",
+          "args": [
+            5,
+            1,
+            1
+          ]
+        },
+        {
+          "pc": 20,
+          "op": "MOVE",
+          "args": [
+            4,
+            5
+          ]
+        },
+        {
+          "pc": 23,
+          "op": "MOVE",
+          "args": [
+            5,
+            2
+          ]
+        },
+        {
+          "pc": 26,
+          "op": "SEND0",
+          "args": [
+            5,
+            2
+          ]
+        },
+        {
+          "pc": 29,
+          "op": "LOADI_0",
+          "args": [
+            6
+          ]
+        },
+        {
+          "pc": 31,
+          "op": "SEND",
+          "args": [
+            5,
+            3,
+            1
+          ]
+        },
+        {
+          "pc": 35,
+          "op": "JMPNOT",
+          "args": [
+            5,
+            24
+          ]
+        },
+        {
+          "pc": 39,
+          "op": "MOVE",
+          "args": [
+            5,
+            4
+          ]
+        },
+        {
+          "pc": 42,
+          "op": "MOVE",
+          "args": [
+            6,
+            5
+          ]
+        },
+        {
+          "pc": 45,
+          "op": "JMPNIL",
+          "args": [
+            6,
+            11
+          ]
+        },
+        {
+          "pc": 49,
+          "op": "LOADNIL",
+          "args": [
+            6
+          ]
+        },
+        {
+          "pc": 51,
+          "op": "MOVE",
+          "args": [
+            7,
+            2
+          ]
+        },
+        {
+          "pc": 54,
+          "op": "ARYCAT",
+          "args": [
+            6
+          ]
+        },
+        {
+          "pc": 56,
+          "op": "SEND",
+          "args": [
+            5,
+            4,
+            15
+          ]
+        },
+        {
+          "pc": 60,
+          "op": "JMP",
+          "args": [
+            3
+          ]
+        },
+        {
+          "pc": 63,
+          "op": "MOVE",
+          "args": [
+            5,
+            4
+          ]
+        },
+        {
+          "pc": 66,
+          "op": "RETURN",
+          "args": [
+            5
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "__to_int",
+        "[]",
+        "size",
+        ">",
+        "dig"
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-array-ext/mrblib/array.rb",
+          "points": [
+            [
+              0,
+              416
+            ],
+            [
+              4,
+              417
+            ],
+            [
+              13,
+              418
+            ],
+            [
+              23,
+              419
+            ],
+            [
+              37,
+              420
+            ],
+            [
+              61,
+              422
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-array-ext/mrblib/array.rb",
+        416
+      ],
+      "local_names": [
+        "idx",
+        "args",
+        null,
+        "n"
+      ],
+      "children": []
+    }
+  ],
+  "Array#repeated_permutation": [
+    {
+      "id": 0,
+      "nlocals": 4,
+      "nregs": 8,
+      "rlen": 0,
+      "clen": 0,
+      "ilen": 72,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            262145
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "MOVE",
+          "args": [
+            3,
+            2
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "MOVE",
+          "args": [
+            4,
+            1
+          ]
+        },
+        {
+          "pc": 10,
+          "op": "SEND0",
+          "args": [
+            4,
+            0
+          ]
+        },
+        {
+          "pc": 13,
+          "op": "MOVE",
+          "args": [
+            1,
+            4
+          ]
+        },
+        {
+          "pc": 16,
+          "op": "LOADI_0",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 18,
+          "op": "MOVE",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 21,
+          "op": "SEND",
+          "args": [
+            4,
+            1,
+            1
+          ]
+        },
+        {
+          "pc": 25,
+          "op": "JMPIF",
+          "args": [
+            4,
+            10
+          ]
+        },
+        {
+          "pc": 29,
+          "op": "GETCONST",
+          "args": [
+            5,
+            2
+          ]
+        },
+        {
+          "pc": 32,
+          "op": "STRING",
+          "args": [
+            6,
+            0
+          ]
+        },
+        {
+          "pc": 35,
+          "op": "SSEND",
+          "args": [
+            4,
+            3,
+            2
+          ]
+        },
+        {
+          "pc": 39,
+          "op": "MOVE",
+          "args": [
+            4,
+            3
+          ]
+        },
+        {
+          "pc": 42,
+          "op": "JMPIF",
+          "args": [
+            4,
+            12
+          ]
+        },
+        {
+          "pc": 46,
+          "op": "LOADSYM",
+          "args": [
+            5,
+            4
+          ]
+        },
+        {
+          "pc": 49,
+          "op": "MOVE",
+          "args": [
+            6,
+            1
+          ]
+        },
+        {
+          "pc": 52,
+          "op": "SSEND",
+          "args": [
+            4,
+            5,
+            2
+          ]
+        },
+        {
+          "pc": 56,
+          "op": "RETURN",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 58,
+          "op": "MOVE",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 61,
+          "op": "LOADTRUE",
+          "args": [
+            6
+          ]
+        },
+        {
+          "pc": 63,
+          "op": "MOVE",
+          "args": [
+            7,
+            3
+          ]
+        },
+        {
+          "pc": 66,
+          "op": "SSENDB",
+          "args": [
+            4,
+            6,
+            2
+          ]
+        },
+        {
+          "pc": 70,
+          "op": "RETURN",
+          "args": [
+            4
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [
+        {
+          "type": 0,
+          "bytes": "6e6f20696d706c6963697420636f6e76657273696f6e20696e746f20496e7465676572"
+        }
+      ],
+      "symbols": [
+        "__to_int",
+        "<=>",
+        "TypeError",
+        "raise",
+        "repeated_permutation",
+        "to_enum",
+        "__repeated_combination"
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-array-ext/mrblib/array.rb",
+          "points": [
+            [
+              0,
+              669
+            ],
+            [
+              7,
+              670
+            ],
+            [
+              16,
+              671
+            ],
+            [
+              39,
+              672
+            ],
+            [
+              58,
+              673
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-array-ext/mrblib/array.rb",
+        669
+      ],
+      "local_names": [
+        "n",
+        null,
+        "block"
+      ],
+      "children": []
+    }
+  ],
+  "Array#repeated_combination": [
+    {
+      "id": 0,
+      "nlocals": 4,
+      "nregs": 8,
+      "rlen": 0,
+      "clen": 0,
+      "ilen": 63,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            262145
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "MOVE",
+          "args": [
+            3,
+            2
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "LOADI_0",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 9,
+          "op": "MOVE",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 12,
+          "op": "SEND",
+          "args": [
+            4,
+            0,
+            1
+          ]
+        },
+        {
+          "pc": 16,
+          "op": "JMPIF",
+          "args": [
+            4,
+            10
+          ]
+        },
+        {
+          "pc": 20,
+          "op": "GETCONST",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 23,
+          "op": "STRING",
+          "args": [
+            6,
+            0
+          ]
+        },
+        {
+          "pc": 26,
+          "op": "SSEND",
+          "args": [
+            4,
+            2,
+            2
+          ]
+        },
+        {
+          "pc": 30,
+          "op": "MOVE",
+          "args": [
+            4,
+            3
+          ]
+        },
+        {
+          "pc": 33,
+          "op": "JMPIF",
+          "args": [
+            4,
+            12
+          ]
+        },
+        {
+          "pc": 37,
+          "op": "LOADSYM",
+          "args": [
+            5,
+            3
+          ]
+        },
+        {
+          "pc": 40,
+          "op": "MOVE",
+          "args": [
+            6,
+            1
+          ]
+        },
+        {
+          "pc": 43,
+          "op": "SSEND",
+          "args": [
+            4,
+            4,
+            2
+          ]
+        },
+        {
+          "pc": 47,
+          "op": "RETURN",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 49,
+          "op": "MOVE",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 52,
+          "op": "LOADFALSE",
+          "args": [
+            6
+          ]
+        },
+        {
+          "pc": 54,
+          "op": "MOVE",
+          "args": [
+            7,
+            3
+          ]
+        },
+        {
+          "pc": 57,
+          "op": "SSENDB",
+          "args": [
+            4,
+            5,
+            2
+          ]
+        },
+        {
+          "pc": 61,
+          "op": "RETURN",
+          "args": [
+            4
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [
+        {
+          "type": 0,
+          "bytes": "6e6f20696d706c6963697420636f6e76657273696f6e20696e746f20496e7465676572"
+        }
+      ],
+      "symbols": [
+        "<=>",
+        "TypeError",
+        "raise",
+        "repeated_combination",
+        "to_enum",
+        "__repeated_combination"
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-array-ext/mrblib/array.rb",
+          "points": [
+            [
+              0,
+              644
+            ],
+            [
+              7,
+              645
+            ],
+            [
+              30,
+              646
+            ],
+            [
+              49,
+              647
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-array-ext/mrblib/array.rb",
+        644
+      ],
+      "local_names": [
+        "n",
+        null,
+        "block"
+      ],
+      "children": []
+    }
+  ],
+  "Array#__repeated_combination": [
+    {
+      "id": 0,
+      "nlocals": 9,
+      "nregs": 16,
+      "rlen": 0,
+      "clen": 0,
+      "ilen": 244,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            524289
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "MOVE",
+          "args": [
+            4,
+            3
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "MOVE",
+          "args": [
+            9,
+            1
+          ]
+        },
+        {
+          "pc": 10,
+          "op": "SEND0",
+          "args": [
+            9,
+            0
+          ]
+        },
+        {
+          "pc": 13,
+          "op": "MOVE",
+          "args": [
+            1,
+            9
+          ]
+        },
+        {
+          "pc": 16,
+          "op": "MOVE",
+          "args": [
+            9,
+            1
+          ]
+        },
+        {
+          "pc": 19,
+          "op": "LOADI_0",
+          "args": [
+            10
+          ]
+        },
+        {
+          "pc": 21,
+          "op": "MOVE",
+          "args": [
+            11,
+            9
+          ]
+        },
+        {
+          "pc": 24,
+          "op": "SEND",
+          "args": [
+            10,
+            1,
+            1
+          ]
+        },
+        {
+          "pc": 28,
+          "op": "JMPNOT",
+          "args": [
+            10,
+            13
+          ]
+        },
+        {
+          "pc": 32,
+          "op": "ARRAY",
+          "args": [
+            11,
+            0
+          ]
+        },
+        {
+          "pc": 35,
+          "op": "BLKPUSH",
+          "args": [
+            10,
+            4096
+          ]
+        },
+        {
+          "pc": 39,
+          "op": "BLKCALL",
+          "args": [
+            10,
+            1
+          ]
+        },
+        {
+          "pc": 42,
+          "op": "JMP",
+          "args": [
+            195
+          ]
+        },
+        {
+          "pc": 45,
+          "op": "LOADI_1",
+          "args": [
+            10
+          ]
+        },
+        {
+          "pc": 47,
+          "op": "MOVE",
+          "args": [
+            11,
+            9
+          ]
+        },
+        {
+          "pc": 50,
+          "op": "SEND",
+          "args": [
+            10,
+            1,
+            1
+          ]
+        },
+        {
+          "pc": 54,
+          "op": "JMPNOT",
+          "args": [
+            10,
+            53
+          ]
+        },
+        {
+          "pc": 58,
+          "op": "LOADI_0",
+          "args": [
+            10
+          ]
+        },
+        {
+          "pc": 60,
+          "op": "MOVE",
+          "args": [
+            5,
+            10
+          ]
+        },
+        {
+          "pc": 63,
+          "op": "MOVE",
+          "args": [
+            10,
+            5
+          ]
+        },
+        {
+          "pc": 66,
+          "op": "SSEND0",
+          "args": [
+            11,
+            2
+          ]
+        },
+        {
+          "pc": 69,
+          "op": "SEND",
+          "args": [
+            10,
+            3,
+            1
+          ]
+        },
+        {
+          "pc": 73,
+          "op": "JMPNOT",
+          "args": [
+            10,
+            31
+          ]
+        },
+        {
+          "pc": 77,
+          "op": "NOP",
+          "args": []
+        },
+        {
+          "pc": 78,
+          "op": "MOVE",
+          "args": [
+            12,
+            5
+          ]
+        },
+        {
+          "pc": 81,
+          "op": "SSEND",
+          "args": [
+            11,
+            4,
+            1
+          ]
+        },
+        {
+          "pc": 85,
+          "op": "ARRAY",
+          "args": [
+            11,
+            1
+          ]
+        },
+        {
+          "pc": 88,
+          "op": "BLKPUSH",
+          "args": [
+            10,
+            4096
+          ]
+        },
+        {
+          "pc": 92,
+          "op": "BLKCALL",
+          "args": [
+            10,
+            1
+          ]
+        },
+        {
+          "pc": 95,
+          "op": "MOVE",
+          "args": [
+            10,
+            5
+          ]
+        },
+        {
+          "pc": 98,
+          "op": "LOADI_1",
+          "args": [
+            11
+          ]
+        },
+        {
+          "pc": 100,
+          "op": "ADD",
+          "args": [
+            10
+          ]
+        },
+        {
+          "pc": 102,
+          "op": "MOVE",
+          "args": [
+            5,
+            10
+          ]
+        },
+        {
+          "pc": 105,
+          "op": "JMP",
+          "args": [
+            65491
+          ]
+        },
+        {
+          "pc": 108,
+          "op": "JMP",
+          "args": [
+            129
+          ]
+        },
+        {
+          "pc": 111,
+          "op": "MOVE",
+          "args": [
+            10,
+            1
+          ]
+        },
+        {
+          "pc": 114,
+          "op": "LOADI_0",
+          "args": [
+            11
+          ]
+        },
+        {
+          "pc": 116,
+          "op": "SEND",
+          "args": [
+            10,
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 120,
+          "op": "JMPNOT",
+          "args": [
+            10,
+            113
+          ]
+        },
+        {
+          "pc": 124,
+          "op": "MOVE",
+          "args": [
+            11,
+            1
+          ]
+        },
+        {
+          "pc": 127,
+          "op": "MOVE",
+          "args": [
+            12,
+            2
+          ]
+        },
+        {
+          "pc": 130,
+          "op": "SSEND",
+          "args": [
+            10,
+            6,
+            2
+          ]
+        },
+        {
+          "pc": 134,
+          "op": "MOVE",
+          "args": [
+            6,
+            10
+          ]
+        },
+        {
+          "pc": 137,
+          "op": "MOVE",
+          "args": [
+            11,
+            6
+          ]
+        },
+        {
+          "pc": 140,
+          "op": "SSEND",
+          "args": [
+            10,
+            7,
+            1
+          ]
+        },
+        {
+          "pc": 144,
+          "op": "MOVE",
+          "args": [
+            7,
+            10
+          ]
+        },
+        {
+          "pc": 147,
+          "op": "JMPNOT",
+          "args": [
+            10,
+            86
+          ]
+        },
+        {
+          "pc": 151,
+          "op": "NOP",
+          "args": []
+        },
+        {
+          "pc": 152,
+          "op": "LOADNIL",
+          "args": [
+            10
+          ]
+        },
+        {
+          "pc": 154,
+          "op": "ARRAY",
+          "args": [
+            10,
+            1
+          ]
+        },
+        {
+          "pc": 157,
+          "op": "MOVE",
+          "args": [
+            11,
+            1
+          ]
+        },
+        {
+          "pc": 160,
+          "op": "SEND",
+          "args": [
+            10,
+            8,
+            1
+          ]
+        },
+        {
+          "pc": 164,
+          "op": "MOVE",
+          "args": [
+            8,
+            10
+          ]
+        },
+        {
+          "pc": 167,
+          "op": "LOADI_0",
+          "args": [
+            10
+          ]
+        },
+        {
+          "pc": 169,
+          "op": "MOVE",
+          "args": [
+            5,
+            10
+          ]
+        },
+        {
+          "pc": 172,
+          "op": "MOVE",
+          "args": [
+            10,
+            5
+          ]
+        },
+        {
+          "pc": 175,
+          "op": "MOVE",
+          "args": [
+            11,
+            1
+          ]
+        },
+        {
+          "pc": 178,
+          "op": "SEND",
+          "args": [
+            10,
+            3,
+            1
+          ]
+        },
+        {
+          "pc": 182,
+          "op": "JMPNOT",
+          "args": [
+            10,
+            38
+          ]
+        },
+        {
+          "pc": 186,
+          "op": "NOP",
+          "args": []
+        },
+        {
+          "pc": 187,
+          "op": "MOVE",
+          "args": [
+            10,
+            8
+          ]
+        },
+        {
+          "pc": 190,
+          "op": "MOVE",
+          "args": [
+            11,
+            5
+          ]
+        },
+        {
+          "pc": 193,
+          "op": "MOVE",
+          "args": [
+            13,
+            7
+          ]
+        },
+        {
+          "pc": 196,
+          "op": "MOVE",
+          "args": [
+            14,
+            5
+          ]
+        },
+        {
+          "pc": 199,
+          "op": "SEND",
+          "args": [
+            13,
+            4,
+            1
+          ]
+        },
+        {
+          "pc": 203,
+          "op": "SSEND",
+          "args": [
+            12,
+            4,
+            1
+          ]
+        },
+        {
+          "pc": 207,
+          "op": "SEND",
+          "args": [
+            10,
+            9,
+            2
+          ]
+        },
+        {
+          "pc": 211,
+          "op": "MOVE",
+          "args": [
+            10,
+            5
+          ]
+        },
+        {
+          "pc": 214,
+          "op": "LOADI_1",
+          "args": [
+            11
+          ]
+        },
+        {
+          "pc": 216,
+          "op": "ADD",
+          "args": [
+            10
+          ]
+        },
+        {
+          "pc": 218,
+          "op": "MOVE",
+          "args": [
+            5,
+            10
+          ]
+        },
+        {
+          "pc": 221,
+          "op": "JMP",
+          "args": [
+            65484
+          ]
+        },
+        {
+          "pc": 224,
+          "op": "MOVE",
+          "args": [
+            11,
+            8
+          ]
+        },
+        {
+          "pc": 227,
+          "op": "BLKPUSH",
+          "args": [
+            10,
+            4096
+          ]
+        },
+        {
+          "pc": 231,
+          "op": "BLKCALL",
+          "args": [
+            10,
+            1
+          ]
+        },
+        {
+          "pc": 234,
+          "op": "JMP",
+          "args": [
+            65436
+          ]
+        },
+        {
+          "pc": 237,
+          "op": "JMP",
+          "args": [
+            0
+          ]
+        },
+        {
+          "pc": 240,
+          "op": "LOADSELF",
+          "args": [
+            9
+          ]
+        },
+        {
+          "pc": 242,
+          "op": "RETURN",
+          "args": [
+            9
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "__to_int",
+        "===",
+        "size",
+        "<",
+        "[]",
+        ">",
+        "__combination_init",
+        "__combination_next",
+        "*",
+        "[]="
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-array-ext/mrblib/array.rb",
+          "points": [
+            [
+              0,
+              676
+            ],
+            [
+              7,
+              677
+            ],
+            [
+              16,
+              678
+            ],
+            [
+              19,
+              679
+            ],
+            [
+              30,
+              680
+            ],
+            [
+              43,
+              700
+            ],
+            [
+              45,
+              681
+            ],
+            [
+              56,
+              686
+            ],
+            [
+              58,
+              683
+            ],
+            [
+              63,
+              684
+            ],
+            [
+              75,
+              686
+            ],
+            [
+              77,
+              684
+            ],
+            [
+              78,
+              685
+            ],
+            [
+              95,
+              686
+            ],
+            [
+              109,
+              700
+            ],
+            [
+              111,
+              689
+            ],
+            [
+              122,
+              700
+            ],
+            [
+              124,
+              691
+            ],
+            [
+              137,
+              692
+            ],
+            [
+              149,
+              700
+            ],
+            [
+              151,
+              692
+            ],
+            [
+              152,
+              694
+            ],
+            [
+              167,
+              695
+            ],
+            [
+              172,
+              696
+            ],
+            [
+              184,
+              698
+            ],
+            [
+              186,
+              696
+            ],
+            [
+              187,
+              697
+            ],
+            [
+              211,
+              698
+            ],
+            [
+              224,
+              700
+            ],
+            [
+              240,
+              705
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-array-ext/mrblib/array.rb",
+        676
+      ],
+      "local_names": [
+        "n",
+        "permutation",
+        null,
+        "block",
+        "i",
+        "state",
+        "indices",
+        "tmp"
+      ],
+      "children": []
+    }
+  ],
+  "Enumerable#cycle": [
+    {
+      "id": 0,
+      "nlocals": 6,
+      "nregs": 10,
+      "rlen": 2,
+      "clen": 0,
+      "ilen": 164,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            8193
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "JMP",
+          "args": [
+            3
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "JMP",
+          "args": [
+            5
+          ]
+        },
+        {
+          "pc": 10,
+          "op": "LOADNIL",
+          "args": [
+            6
+          ]
+        },
+        {
+          "pc": 12,
+          "op": "MOVE",
+          "args": [
+            1,
+            6
+          ]
+        },
+        {
+          "pc": 15,
+          "op": "MOVE",
+          "args": [
+            3,
+            2
+          ]
+        },
+        {
+          "pc": 18,
+          "op": "MOVE",
+          "args": [
+            6,
+            3
+          ]
+        },
+        {
+          "pc": 21,
+          "op": "JMPIF",
+          "args": [
+            6,
+            12
+          ]
+        },
+        {
+          "pc": 25,
+          "op": "LOADSYM",
+          "args": [
+            7,
+            0
+          ]
+        },
+        {
+          "pc": 28,
+          "op": "MOVE",
+          "args": [
+            8,
+            1
+          ]
+        },
+        {
+          "pc": 31,
+          "op": "SSEND",
+          "args": [
+            6,
+            1,
+            2
+          ]
+        },
+        {
+          "pc": 35,
+          "op": "RETURN",
+          "args": [
+            6
+          ]
+        },
+        {
+          "pc": 37,
+          "op": "LOADNIL",
+          "args": [
+            6
+          ]
+        },
+        {
+          "pc": 39,
+          "op": "MOVE",
+          "args": [
+            4,
+            6
+          ]
+        },
+        {
+          "pc": 42,
+          "op": "MOVE",
+          "args": [
+            6,
+            1
+          ]
+        },
+        {
+          "pc": 45,
+          "op": "JMPNIL",
+          "args": [
+            6,
+            3
+          ]
+        },
+        {
+          "pc": 49,
+          "op": "JMP",
+          "args": [
+            8
+          ]
+        },
+        {
+          "pc": 52,
+          "op": "LOADI__1",
+          "args": [
+            6
+          ]
+        },
+        {
+          "pc": 54,
+          "op": "MOVE",
+          "args": [
+            4,
+            6
+          ]
+        },
+        {
+          "pc": 57,
+          "op": "JMP",
+          "args": [
+            26
+          ]
+        },
+        {
+          "pc": 60,
+          "op": "MOVE",
+          "args": [
+            6,
+            1
+          ]
+        },
+        {
+          "pc": 63,
+          "op": "SEND0",
+          "args": [
+            6,
+            2
+          ]
+        },
+        {
+          "pc": 66,
+          "op": "MOVE",
+          "args": [
+            4,
+            6
+          ]
+        },
+        {
+          "pc": 69,
+          "op": "MOVE",
+          "args": [
+            6,
+            4
+          ]
+        },
+        {
+          "pc": 72,
+          "op": "LOADI_0",
+          "args": [
+            7
+          ]
+        },
+        {
+          "pc": 74,
+          "op": "SEND",
+          "args": [
+            6,
+            3,
+            1
+          ]
+        },
+        {
+          "pc": 78,
+          "op": "JMPNOT",
+          "args": [
+            6,
+            4
+          ]
+        },
+        {
+          "pc": 82,
+          "op": "LOADNIL",
+          "args": [
+            6
+          ]
+        },
+        {
+          "pc": 84,
+          "op": "RETURN",
+          "args": [
+            6
+          ]
+        },
+        {
+          "pc": 86,
+          "op": "ARRAY",
+          "args": [
+            6,
+            0
+          ]
+        },
+        {
+          "pc": 89,
+          "op": "MOVE",
+          "args": [
+            5,
+            6
+          ]
+        },
+        {
+          "pc": 92,
+          "op": "BLOCK",
+          "args": [
+            7,
+            0
+          ]
+        },
+        {
+          "pc": 95,
+          "op": "SSENDB",
+          "args": [
+            6,
+            4,
+            0
+          ]
+        },
+        {
+          "pc": 99,
+          "op": "MOVE",
+          "args": [
+            6,
+            5
+          ]
+        },
+        {
+          "pc": 102,
+          "op": "SEND0",
+          "args": [
+            6,
+            5
+          ]
+        },
+        {
+          "pc": 105,
+          "op": "JMPNOT",
+          "args": [
+            6,
+            4
+          ]
+        },
+        {
+          "pc": 109,
+          "op": "LOADNIL",
+          "args": [
+            6
+          ]
+        },
+        {
+          "pc": 111,
+          "op": "RETURN",
+          "args": [
+            6
+          ]
+        },
+        {
+          "pc": 113,
+          "op": "MOVE",
+          "args": [
+            6,
+            4
+          ]
+        },
+        {
+          "pc": 116,
+          "op": "LOADI_0",
+          "args": [
+            7
+          ]
+        },
+        {
+          "pc": 118,
+          "op": "SEND",
+          "args": [
+            6,
+            6,
+            1
+          ]
+        },
+        {
+          "pc": 122,
+          "op": "JMPIF",
+          "args": [
+            6,
+            16
+          ]
+        },
+        {
+          "pc": 126,
+          "op": "LOADI_0",
+          "args": [
+            6
+          ]
+        },
+        {
+          "pc": 128,
+          "op": "MOVE",
+          "args": [
+            7,
+            4
+          ]
+        },
+        {
+          "pc": 131,
+          "op": "LOADI_1",
+          "args": [
+            8
+          ]
+        },
+        {
+          "pc": 133,
+          "op": "SUB",
+          "args": [
+            7
+          ]
+        },
+        {
+          "pc": 135,
+          "op": "MOVE",
+          "args": [
+            4,
+            7
+          ]
+        },
+        {
+          "pc": 138,
+          "op": "SEND",
+          "args": [
+            6,
+            6,
+            1
+          ]
+        },
+        {
+          "pc": 142,
+          "op": "JMPNOT",
+          "args": [
+            6,
+            14
+          ]
+        },
+        {
+          "pc": 146,
+          "op": "NOP",
+          "args": []
+        },
+        {
+          "pc": 147,
+          "op": "MOVE",
+          "args": [
+            6,
+            5
+          ]
+        },
+        {
+          "pc": 150,
+          "op": "BLOCK",
+          "args": [
+            7,
+            1
+          ]
+        },
+        {
+          "pc": 153,
+          "op": "SENDB",
+          "args": [
+            6,
+            4,
+            0
+          ]
+        },
+        {
+          "pc": 157,
+          "op": "JMP",
+          "args": [
+            65489
+          ]
+        },
+        {
+          "pc": 160,
+          "op": "LOADNIL",
+          "args": [
+            6
+          ]
+        },
+        {
+          "pc": 162,
+          "op": "RETURN",
+          "args": [
+            6
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "cycle",
+        "to_enum",
+        "__to_int",
+        "<=",
+        "each",
+        "empty?",
+        "<"
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-enum-ext/mrblib/enum.rb",
+          "points": [
+            [
+              0,
+              653
+            ],
+            [
+              18,
+              654
+            ],
+            [
+              37,
+              656
+            ],
+            [
+              42,
+              658
+            ],
+            [
+              50,
+              659
+            ],
+            [
+              58,
+              662
+            ],
+            [
+              60,
+              661
+            ],
+            [
+              69,
+              662
+            ],
+            [
+              86,
+              665
+            ],
+            [
+              92,
+              666
+            ],
+            [
+              99,
+              670
+            ],
+            [
+              113,
+              672
+            ],
+            [
+              144,
+              673
+            ],
+            [
+              146,
+              672
+            ],
+            [
+              147,
+              673
+            ],
+            [
+              160,
+              678
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-enum-ext/mrblib/enum.rb",
+        653
+      ],
+      "local_names": [
+        "nv",
+        null,
+        "block",
+        "n",
+        "ary"
+      ],
+      "children": [
+        1,
+        2
+      ]
+    },
+    {
+      "id": 1,
+      "nlocals": 3,
+      "nregs": 6,
+      "rlen": 0,
+      "clen": 0,
+      "ilen": 32,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            4096
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "GETUPVAR",
+          "args": [
+            3,
+            5,
+            0
+          ]
+        },
+        {
+          "pc": 8,
+          "op": "MOVE",
+          "args": [
+            4,
+            1
+          ]
+        },
+        {
+          "pc": 11,
+          "op": "SEND",
+          "args": [
+            3,
+            0,
+            1
+          ]
+        },
+        {
+          "pc": 15,
+          "op": "LOADNIL",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 17,
+          "op": "MOVE",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 20,
+          "op": "ARYCAT",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 22,
+          "op": "BLKPUSH",
+          "args": [
+            3,
+            2049
+          ]
+        },
+        {
+          "pc": 26,
+          "op": "SEND",
+          "args": [
+            3,
+            1,
+            15
+          ]
+        },
+        {
+          "pc": 30,
+          "op": "RETURN",
+          "args": [
+            3
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "push",
+        "call"
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-enum-ext/mrblib/enum.rb",
+          "points": [
+            [
+              0,
+              666
+            ],
+            [
+              4,
+              667
+            ],
+            [
+              15,
+              668
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-enum-ext/mrblib/enum.rb",
+        666
+      ],
+      "local_names": [
+        "i",
+        null
+      ],
+      "children": []
+    },
+    {
+      "id": 2,
+      "nlocals": 3,
+      "nregs": 6,
+      "rlen": 0,
+      "clen": 0,
+      "ilen": 21,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            262144
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "LOADNIL",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 6,
+          "op": "MOVE",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 9,
+          "op": "ARYCAT",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 11,
+          "op": "BLKPUSH",
+          "args": [
+            3,
+            2049
+          ]
+        },
+        {
+          "pc": 15,
+          "op": "SEND",
+          "args": [
+            3,
+            0,
+            15
+          ]
+        },
+        {
+          "pc": 19,
+          "op": "RETURN",
+          "args": [
+            3
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "call"
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-enum-ext/mrblib/enum.rb",
+          "points": [
+            [
+              0,
+              673
+            ],
+            [
+              4,
+              674
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-enum-ext/mrblib/enum.rb",
+        673
+      ],
+      "local_names": [
+        "i",
+        null
+      ],
+      "children": []
+    }
+  ],
+  "Enumerable#to_h": [
+    {
+      "id": 0,
+      "nlocals": 4,
+      "nregs": 6,
+      "rlen": 2,
+      "clen": 0,
+      "ilen": 42,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            1
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "MOVE",
+          "args": [
+            2,
+            1
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "HASH",
+          "args": [
+            4,
+            0
+          ]
+        },
+        {
+          "pc": 10,
+          "op": "MOVE",
+          "args": [
+            3,
+            4
+          ]
+        },
+        {
+          "pc": 13,
+          "op": "MOVE",
+          "args": [
+            4,
+            2
+          ]
+        },
+        {
+          "pc": 16,
+          "op": "JMPNOT",
+          "args": [
+            4,
+            10
+          ]
+        },
+        {
+          "pc": 20,
+          "op": "BLOCK",
+          "args": [
+            5,
+            0
+          ]
+        },
+        {
+          "pc": 23,
+          "op": "SSENDB",
+          "args": [
+            4,
+            0,
+            0
+          ]
+        },
+        {
+          "pc": 27,
+          "op": "JMP",
+          "args": [
+            7
+          ]
+        },
+        {
+          "pc": 30,
+          "op": "BLOCK",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 33,
+          "op": "SSENDB",
+          "args": [
+            4,
+            0,
+            0
+          ]
+        },
+        {
+          "pc": 37,
+          "op": "MOVE",
+          "args": [
+            4,
+            3
+          ]
+        },
+        {
+          "pc": 40,
+          "op": "RETURN",
+          "args": [
+            4
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "each"
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-enum-ext/mrblib/enum.rb",
+          "points": [
+            [
+              0,
+              783
+            ],
+            [
+              7,
+              784
+            ],
+            [
+              13,
+              785
+            ],
+            [
+              18,
+              786
+            ],
+            [
+              28,
+              793
+            ],
+            [
+              37,
+              800
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-enum-ext/mrblib/enum.rb",
+        783
+      ],
+      "local_names": [
+        null,
+        "blk",
+        "h"
+      ],
+      "children": [
+        1,
+        2
+      ]
+    },
+    {
+      "id": 1,
+      "nlocals": 3,
+      "nregs": 9,
+      "rlen": 0,
+      "clen": 0,
+      "ilen": 125,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            262144
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "GETUPVAR",
+          "args": [
+            3,
+            2,
+            0
+          ]
+        },
+        {
+          "pc": 8,
+          "op": "MOVE",
+          "args": [
+            4,
+            1
+          ]
+        },
+        {
+          "pc": 11,
+          "op": "SEND",
+          "args": [
+            3,
+            0,
+            1
+          ]
+        },
+        {
+          "pc": 15,
+          "op": "MOVE",
+          "args": [
+            1,
+            3
+          ]
+        },
+        {
+          "pc": 18,
+          "op": "MOVE",
+          "args": [
+            3,
+            1
+          ]
+        },
+        {
+          "pc": 21,
+          "op": "GETCONST",
+          "args": [
+            4,
+            1
+          ]
+        },
+        {
+          "pc": 24,
+          "op": "SEND",
+          "args": [
+            3,
+            2,
+            1
+          ]
+        },
+        {
+          "pc": 28,
+          "op": "JMPIF",
+          "args": [
+            3,
+            23
+          ]
+        },
+        {
+          "pc": 32,
+          "op": "GETCONST",
+          "args": [
+            4,
+            3
+          ]
+        },
+        {
+          "pc": 35,
+          "op": "STRING",
+          "args": [
+            5,
+            0
+          ]
+        },
+        {
+          "pc": 38,
+          "op": "MOVE",
+          "args": [
+            6,
+            1
+          ]
+        },
+        {
+          "pc": 41,
+          "op": "SEND0",
+          "args": [
+            6,
+            4
+          ]
+        },
+        {
+          "pc": 44,
+          "op": "STRCAT",
+          "args": [
+            5
+          ]
+        },
+        {
+          "pc": 46,
+          "op": "STRING",
+          "args": [
+            6,
+            1
+          ]
+        },
+        {
+          "pc": 49,
+          "op": "STRCAT",
+          "args": [
+            5
+          ]
+        },
+        {
+          "pc": 51,
+          "op": "SSEND",
+          "args": [
+            3,
+            5,
+            2
+          ]
+        },
+        {
+          "pc": 55,
+          "op": "MOVE",
+          "args": [
+            3,
+            1
+          ]
+        },
+        {
+          "pc": 58,
+          "op": "SEND0",
+          "args": [
+            3,
+            6
+          ]
+        },
+        {
+          "pc": 61,
+          "op": "LOADI_2",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 63,
+          "op": "SEND",
+          "args": [
+            3,
+            7,
+            1
+          ]
+        },
+        {
+          "pc": 67,
+          "op": "JMPNOT",
+          "args": [
+            3,
+            23
+          ]
+        },
+        {
+          "pc": 71,
+          "op": "GETCONST",
+          "args": [
+            4,
+            8
+          ]
+        },
+        {
+          "pc": 74,
+          "op": "STRING",
+          "args": [
+            5,
+            2
+          ]
+        },
+        {
+          "pc": 77,
+          "op": "MOVE",
+          "args": [
+            6,
+            1
+          ]
+        },
+        {
+          "pc": 80,
+          "op": "SEND0",
+          "args": [
+            6,
+            6
+          ]
+        },
+        {
+          "pc": 83,
+          "op": "STRCAT",
+          "args": [
+            5
+          ]
+        },
+        {
+          "pc": 85,
+          "op": "STRING",
+          "args": [
+            6,
+            3
+          ]
+        },
+        {
+          "pc": 88,
+          "op": "STRCAT",
+          "args": [
+            5
+          ]
+        },
+        {
+          "pc": 90,
+          "op": "SSEND",
+          "args": [
+            3,
+            5,
+            2
+          ]
+        },
+        {
+          "pc": 94,
+          "op": "GETUPVAR",
+          "args": [
+            4,
+            3,
+            0
+          ]
+        },
+        {
+          "pc": 98,
+          "op": "MOVE",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 101,
+          "op": "LOADI_0",
+          "args": [
+            6
+          ]
+        },
+        {
+          "pc": 103,
+          "op": "SEND",
+          "args": [
+            5,
+            9,
+            1
+          ]
+        },
+        {
+          "pc": 107,
+          "op": "MOVE",
+          "args": [
+            6,
+            1
+          ]
+        },
+        {
+          "pc": 110,
+          "op": "LOADI_1",
+          "args": [
+            7
+          ]
+        },
+        {
+          "pc": 112,
+          "op": "SEND",
+          "args": [
+            6,
+            9,
+            1
+          ]
+        },
+        {
+          "pc": 116,
+          "op": "MOVE",
+          "args": [
+            3,
+            6
+          ]
+        },
+        {
+          "pc": 119,
+          "op": "SEND",
+          "args": [
+            4,
+            10,
+            2
+          ]
+        },
+        {
+          "pc": 123,
+          "op": "RETURN",
+          "args": [
+            3
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [
+        {
+          "type": 0,
+          "bytes": "77726f6e6720656c656d656e74207479706520"
+        },
+        {
+          "type": 0,
+          "bytes": "2028657870656374656420417272617929"
+        },
+        {
+          "type": 0,
+          "bytes": "656c656d656e74206861732077726f6e67206172726179206c656e6774682028657870656374656420322c2077617320"
+        },
+        {
+          "type": 0,
+          "bytes": "29"
+        }
+      ],
+      "symbols": [
+        "call",
+        "Array",
+        "is_a?",
+        "TypeError",
+        "class",
+        "raise",
+        "size",
+        "!=",
+        "ArgumentError",
+        "[]",
+        "[]="
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-enum-ext/mrblib/enum.rb",
+          "points": [
+            [
+              0,
+              786
+            ],
+            [
+              4,
+              787
+            ],
+            [
+              18,
+              788
+            ],
+            [
+              55,
+              789
+            ],
+            [
+              94,
+              790
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-enum-ext/mrblib/enum.rb",
+        786
+      ],
+      "local_names": [
+        "v",
+        null
+      ],
+      "children": []
+    },
+    {
+      "id": 2,
+      "nlocals": 3,
+      "nregs": 9,
+      "rlen": 0,
+      "clen": 0,
+      "ilen": 120,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            4096
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "MOVE",
+          "args": [
+            3,
+            1
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "SEND0",
+          "args": [
+            3,
+            0
+          ]
+        },
+        {
+          "pc": 10,
+          "op": "MOVE",
+          "args": [
+            1,
+            3
+          ]
+        },
+        {
+          "pc": 13,
+          "op": "MOVE",
+          "args": [
+            3,
+            1
+          ]
+        },
+        {
+          "pc": 16,
+          "op": "GETCONST",
+          "args": [
+            4,
+            1
+          ]
+        },
+        {
+          "pc": 19,
+          "op": "SEND",
+          "args": [
+            3,
+            2,
+            1
+          ]
+        },
+        {
+          "pc": 23,
+          "op": "JMPIF",
+          "args": [
+            3,
+            23
+          ]
+        },
+        {
+          "pc": 27,
+          "op": "GETCONST",
+          "args": [
+            4,
+            3
+          ]
+        },
+        {
+          "pc": 30,
+          "op": "STRING",
+          "args": [
+            5,
+            0
+          ]
+        },
+        {
+          "pc": 33,
+          "op": "MOVE",
+          "args": [
+            6,
+            1
+          ]
+        },
+        {
+          "pc": 36,
+          "op": "SEND0",
+          "args": [
+            6,
+            4
+          ]
+        },
+        {
+          "pc": 39,
+          "op": "STRCAT",
+          "args": [
+            5
+          ]
+        },
+        {
+          "pc": 41,
+          "op": "STRING",
+          "args": [
+            6,
+            1
+          ]
+        },
+        {
+          "pc": 44,
+          "op": "STRCAT",
+          "args": [
+            5
+          ]
+        },
+        {
+          "pc": 46,
+          "op": "SSEND",
+          "args": [
+            3,
+            5,
+            2
+          ]
+        },
+        {
+          "pc": 50,
+          "op": "MOVE",
+          "args": [
+            3,
+            1
+          ]
+        },
+        {
+          "pc": 53,
+          "op": "SEND0",
+          "args": [
+            3,
+            6
+          ]
+        },
+        {
+          "pc": 56,
+          "op": "LOADI_2",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 58,
+          "op": "SEND",
+          "args": [
+            3,
+            7,
+            1
+          ]
+        },
+        {
+          "pc": 62,
+          "op": "JMPNOT",
+          "args": [
+            3,
+            23
+          ]
+        },
+        {
+          "pc": 66,
+          "op": "GETCONST",
+          "args": [
+            4,
+            8
+          ]
+        },
+        {
+          "pc": 69,
+          "op": "STRING",
+          "args": [
+            5,
+            2
+          ]
+        },
+        {
+          "pc": 72,
+          "op": "MOVE",
+          "args": [
+            6,
+            1
+          ]
+        },
+        {
+          "pc": 75,
+          "op": "SEND0",
+          "args": [
+            6,
+            6
+          ]
+        },
+        {
+          "pc": 78,
+          "op": "STRCAT",
+          "args": [
+            5
+          ]
+        },
+        {
+          "pc": 80,
+          "op": "STRING",
+          "args": [
+            6,
+            3
+          ]
+        },
+        {
+          "pc": 83,
+          "op": "STRCAT",
+          "args": [
+            5
+          ]
+        },
+        {
+          "pc": 85,
+          "op": "SSEND",
+          "args": [
+            3,
+            5,
+            2
+          ]
+        },
+        {
+          "pc": 89,
+          "op": "GETUPVAR",
+          "args": [
+            4,
+            3,
+            0
+          ]
+        },
+        {
+          "pc": 93,
+          "op": "MOVE",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 96,
+          "op": "LOADI_0",
+          "args": [
+            6
+          ]
+        },
+        {
+          "pc": 98,
+          "op": "SEND",
+          "args": [
+            5,
+            9,
+            1
+          ]
+        },
+        {
+          "pc": 102,
+          "op": "MOVE",
+          "args": [
+            6,
+            1
+          ]
+        },
+        {
+          "pc": 105,
+          "op": "LOADI_1",
+          "args": [
+            7
+          ]
+        },
+        {
+          "pc": 107,
+          "op": "SEND",
+          "args": [
+            6,
+            9,
+            1
+          ]
+        },
+        {
+          "pc": 111,
+          "op": "MOVE",
+          "args": [
+            3,
+            6
+          ]
+        },
+        {
+          "pc": 114,
+          "op": "SEND",
+          "args": [
+            4,
+            10,
+            2
+          ]
+        },
+        {
+          "pc": 118,
+          "op": "RETURN",
+          "args": [
+            3
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [
+        {
+          "type": 0,
+          "bytes": "77726f6e6720656c656d656e74207479706520"
+        },
+        {
+          "type": 0,
+          "bytes": "2028657870656374656420417272617929"
+        },
+        {
+          "type": 0,
+          "bytes": "656c656d656e74206861732077726f6e67206172726179206c656e6774682028657870656374656420322c2077617320"
+        },
+        {
+          "type": 0,
+          "bytes": "29"
+        }
+      ],
+      "symbols": [
+        "__svalue",
+        "Array",
+        "is_a?",
+        "TypeError",
+        "class",
+        "raise",
+        "size",
+        "!=",
+        "ArgumentError",
+        "[]",
+        "[]="
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-enum-ext/mrblib/enum.rb",
+          "points": [
+            [
+              0,
+              793
+            ],
+            [
+              4,
+              794
+            ],
+            [
+              13,
+              795
+            ],
+            [
+              50,
+              796
+            ],
+            [
+              89,
+              797
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-enum-ext/mrblib/enum.rb",
+        793
+      ],
+      "local_names": [
+        "v",
+        null
+      ],
+      "children": []
+    }
+  ],
+  "Enumerable#zip": [
+    {
+      "id": 0,
+      "nlocals": 5,
+      "nregs": 7,
+      "rlen": 2,
+      "clen": 0,
+      "ilen": 50,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            4097
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "MOVE",
+          "args": [
+            3,
+            2
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "MOVE",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 10,
+          "op": "BLOCK",
+          "args": [
+            6,
+            0
+          ]
+        },
+        {
+          "pc": 13,
+          "op": "SENDB",
+          "args": [
+            5,
+            0,
+            0
+          ]
+        },
+        {
+          "pc": 17,
+          "op": "MOVE",
+          "args": [
+            1,
+            5
+          ]
+        },
+        {
+          "pc": 20,
+          "op": "MOVE",
+          "args": [
+            5,
+            3
+          ]
+        },
+        {
+          "pc": 23,
+          "op": "JMPNOT",
+          "args": [
+            5,
+            5
+          ]
+        },
+        {
+          "pc": 27,
+          "op": "LOADNIL",
+          "args": [
+            5
+          ]
+        },
+        {
+          "pc": 29,
+          "op": "JMP",
+          "args": [
+            3
+          ]
+        },
+        {
+          "pc": 32,
+          "op": "ARRAY",
+          "args": [
+            5,
+            0
+          ]
+        },
+        {
+          "pc": 35,
+          "op": "MOVE",
+          "args": [
+            4,
+            5
+          ]
+        },
+        {
+          "pc": 38,
+          "op": "BLOCK",
+          "args": [
+            6,
+            1
+          ]
+        },
+        {
+          "pc": 41,
+          "op": "SSENDB",
+          "args": [
+            5,
+            1,
+            0
+          ]
+        },
+        {
+          "pc": 45,
+          "op": "MOVE",
+          "args": [
+            5,
+            4
+          ]
+        },
+        {
+          "pc": 48,
+          "op": "RETURN",
+          "args": [
+            5
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "map",
+        "each"
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-enumerator/mrblib/enumerator.rb",
+          "points": [
+            [
+              0,
+              689
+            ],
+            [
+              7,
+              690
+            ],
+            [
+              20,
+              698
+            ],
+            [
+              38,
+              700
+            ],
+            [
+              45,
+              721
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-enumerator/mrblib/enumerator.rb",
+        689
+      ],
+      "local_names": [
+        "args",
+        null,
+        "block",
+        "result"
+      ],
+      "children": [
+        1,
+        2
+      ]
+    },
+    {
+      "id": 1,
+      "nlocals": 3,
+      "nregs": 8,
+      "rlen": 0,
+      "clen": 0,
+      "ilen": 56,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            262144
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "MOVE",
+          "args": [
+            3,
+            1
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "LOADSYM",
+          "args": [
+            4,
+            0
+          ]
+        },
+        {
+          "pc": 10,
+          "op": "SEND",
+          "args": [
+            3,
+            1,
+            1
+          ]
+        },
+        {
+          "pc": 14,
+          "op": "JMPNOT",
+          "args": [
+            3,
+            13
+          ]
+        },
+        {
+          "pc": 18,
+          "op": "MOVE",
+          "args": [
+            3,
+            1
+          ]
+        },
+        {
+          "pc": 21,
+          "op": "LOADSYM",
+          "args": [
+            4,
+            0
+          ]
+        },
+        {
+          "pc": 24,
+          "op": "SEND",
+          "args": [
+            3,
+            2,
+            1
+          ]
+        },
+        {
+          "pc": 28,
+          "op": "JMP",
+          "args": [
+            23
+          ]
+        },
+        {
+          "pc": 31,
+          "op": "GETCONST",
+          "args": [
+            4,
+            3
+          ]
+        },
+        {
+          "pc": 34,
+          "op": "STRING",
+          "args": [
+            5,
+            0
+          ]
+        },
+        {
+          "pc": 37,
+          "op": "MOVE",
+          "args": [
+            6,
+            1
+          ]
+        },
+        {
+          "pc": 40,
+          "op": "SEND0",
+          "args": [
+            6,
+            4
+          ]
+        },
+        {
+          "pc": 43,
+          "op": "STRCAT",
+          "args": [
+            5
+          ]
+        },
+        {
+          "pc": 45,
+          "op": "STRING",
+          "args": [
+            6,
+            1
+          ]
+        },
+        {
+          "pc": 48,
+          "op": "STRCAT",
+          "args": [
+            5
+          ]
+        },
+        {
+          "pc": 50,
+          "op": "SSEND",
+          "args": [
+            3,
+            5,
+            2
+          ]
+        },
+        {
+          "pc": 54,
+          "op": "RETURN",
+          "args": [
+            3
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [
+        {
+          "type": 0,
+          "bytes": "77726f6e6720617267756d656e74207479706520"
+        },
+        {
+          "type": 0,
+          "bytes": "20286d75737420726573706f6e6420746f203a6561636829"
+        }
+      ],
+      "symbols": [
+        "each",
+        "respond_to?",
+        "to_enum",
+        "TypeError",
+        "class",
+        "raise"
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-enumerator/mrblib/enumerator.rb",
+          "points": [
+            [
+              0,
+              690
+            ],
+            [
+              4,
+              691
+            ],
+            [
+              16,
+              692
+            ],
+            [
+              29,
+              694
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-enumerator/mrblib/enumerator.rb",
+        690
+      ],
+      "local_names": [
+        "a",
+        null
+      ],
+      "children": []
+    },
+    {
+      "id": 2,
+      "nlocals": 4,
+      "nregs": 7,
+      "rlen": 1,
+      "clen": 0,
+      "ilen": 65,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            4096
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "MOVE",
+          "args": [
+            4,
+            1
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "SEND0",
+          "args": [
+            4,
+            0
+          ]
+        },
+        {
+          "pc": 10,
+          "op": "ARRAY",
+          "args": [
+            4,
+            1
+          ]
+        },
+        {
+          "pc": 13,
+          "op": "MOVE",
+          "args": [
+            3,
+            4
+          ]
+        },
+        {
+          "pc": 16,
+          "op": "GETUPVAR",
+          "args": [
+            4,
+            1,
+            0
+          ]
+        },
+        {
+          "pc": 20,
+          "op": "BLOCK",
+          "args": [
+            5,
+            0
+          ]
+        },
+        {
+          "pc": 23,
+          "op": "SENDB",
+          "args": [
+            4,
+            1,
+            0
+          ]
+        },
+        {
+          "pc": 27,
+          "op": "GETUPVAR",
+          "args": [
+            4,
+            4,
+            0
+          ]
+        },
+        {
+          "pc": 31,
+          "op": "JMPNIL",
+          "args": [
+            4,
+            3
+          ]
+        },
+        {
+          "pc": 35,
+          "op": "JMP",
+          "args": [
+            14
+          ]
+        },
+        {
+          "pc": 38,
+          "op": "GETUPVAR",
+          "args": [
+            4,
+            3,
+            0
+          ]
+        },
+        {
+          "pc": 42,
+          "op": "MOVE",
+          "args": [
+            5,
+            3
+          ]
+        },
+        {
+          "pc": 45,
+          "op": "SEND",
+          "args": [
+            4,
+            2,
+            1
+          ]
+        },
+        {
+          "pc": 49,
+          "op": "JMP",
+          "args": [
+            11
+          ]
+        },
+        {
+          "pc": 52,
+          "op": "GETUPVAR",
+          "args": [
+            4,
+            4,
+            0
+          ]
+        },
+        {
+          "pc": 56,
+          "op": "MOVE",
+          "args": [
+            5,
+            3
+          ]
+        },
+        {
+          "pc": 59,
+          "op": "SEND",
+          "args": [
+            4,
+            3,
+            1
+          ]
+        },
+        {
+          "pc": 63,
+          "op": "RETURN",
+          "args": [
+            4
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "__svalue",
+        "each",
+        "call",
+        "push"
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-enumerator/mrblib/enumerator.rb",
+          "points": [
+            [
+              0,
+              700
+            ],
+            [
+              4,
+              701
+            ],
+            [
+              16,
+              702
+            ],
+            [
+              27,
+              714
+            ],
+            [
+              36,
+              715
+            ],
+            [
+              50,
+              717
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-enumerator/mrblib/enumerator.rb",
+        700
+      ],
+      "local_names": [
+        "val",
+        null,
+        "tmp"
+      ],
+      "children": [
+        3
+      ]
+    },
+    {
+      "id": 3,
+      "nlocals": 4,
+      "nregs": 7,
+      "rlen": 0,
+      "clen": 1,
+      "ilen": 66,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            262144
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "MOVE",
+          "args": [
+            4,
+            1
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "JMPNIL",
+          "args": [
+            4,
+            3
+          ]
+        },
+        {
+          "pc": 11,
+          "op": "JMP",
+          "args": [
+            5
+          ]
+        },
+        {
+          "pc": 14,
+          "op": "LOADNIL",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 16,
+          "op": "JMP",
+          "args": [
+            31
+          ]
+        },
+        {
+          "pc": 19,
+          "op": "MOVE",
+          "args": [
+            4,
+            1
+          ]
+        },
+        {
+          "pc": 22,
+          "op": "SEND0",
+          "args": [
+            4,
+            0
+          ]
+        },
+        {
+          "pc": 25,
+          "op": "JMP",
+          "args": [
+            22
+          ]
+        },
+        {
+          "pc": 28,
+          "op": "EXCEPT",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 30,
+          "op": "GETCONST",
+          "args": [
+            5,
+            1
+          ]
+        },
+        {
+          "pc": 33,
+          "op": "RESCUE",
+          "args": [
+            4,
+            5
+          ]
+        },
+        {
+          "pc": 36,
+          "op": "JMPIF",
+          "args": [
+            5,
+            3
+          ]
+        },
+        {
+          "pc": 40,
+          "op": "JMP",
+          "args": [
+            5
+          ]
+        },
+        {
+          "pc": 43,
+          "op": "LOADNIL",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 45,
+          "op": "JMP",
+          "args": [
+            2
+          ]
+        },
+        {
+          "pc": 48,
+          "op": "RAISEIF",
+          "args": [
+            4
+          ]
+        },
+        {
+          "pc": 50,
+          "op": "MOVE",
+          "args": [
+            3,
+            4
+          ]
+        },
+        {
+          "pc": 53,
+          "op": "GETUPVAR",
+          "args": [
+            4,
+            3,
+            0
+          ]
+        },
+        {
+          "pc": 57,
+          "op": "MOVE",
+          "args": [
+            5,
+            3
+          ]
+        },
+        {
+          "pc": 60,
+          "op": "SEND",
+          "args": [
+            4,
+            2,
+            1
+          ]
+        },
+        {
+          "pc": 64,
+          "op": "RETURN",
+          "args": [
+            4
+          ]
+        }
+      ],
+      "catch_handlers": [
+        {
+          "type": 0,
+          "begin": 19,
+          "end": 25,
+          "target": 28
+        }
+      ],
+      "pool": [],
+      "symbols": [
+        "next",
+        "StopIteration",
+        "push"
+      ],
+      "debug_source_maps": [
+        {
+          "start": 0,
+          "file": "mrbgems/mruby-enumerator/mrblib/enumerator.rb",
+          "points": [
+            [
+              0,
+              702
+            ],
+            [
+              4,
+              703
+            ],
+            [
+              12,
+              704
+            ],
+            [
+              17,
+              709
+            ],
+            [
+              19,
+              707
+            ],
+            [
+              26,
+              709
+            ],
+            [
+              28,
+              707
+            ],
+            [
+              30,
+              708
+            ],
+            [
+              41,
+              709
+            ],
+            [
+              53,
+              712
+            ]
+          ]
+        }
+      ],
+      "source_location": [
+        "mrbgems/mruby-enumerator/mrblib/enumerator.rb",
+        702
+      ],
+      "local_names": [
+        "arg",
+        null,
+        "v"
+      ],
+      "children": []
+    }
+  ]
+}

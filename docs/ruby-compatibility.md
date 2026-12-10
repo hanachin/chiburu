@@ -1,0 +1,84 @@
+[日本語](ruby-compatibility.ja.md)
+
+# Ruby compatibility
+
+Chiburu supports basic features of mruby 4.0.0, including Array, Hash, String, blocks, and exceptions. Build your application to check the behavior of the gems and standard libraries it uses.
+
+Request-time GC controls, C APIs, and backticks for external commands have limitations. The results below describe specific cases.
+
+As of November 26, 2026, static AOT matched mruby's expected results in 1,118 of 1,133 cases selected from mruby 4.0.0 core and 25 extensions. Two Range cases were checked separately against CRuby 4.0.0. **These results do not cover `ruby/spec`.**
+
+## Test scope
+
+| Suite | Cases | Match mruby | Match adopted CRuby behavior | Out of scope | Not run by reference build |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Standard core | 612 | 603 | 1 | 8 | 0 |
+| 25 core extensions | 521 | 515 | 1 | 1 | 4 |
+| **Total** | **1,133** | **1,118** | **2** | **9** | **4** |
+
+Each case counts one upstream `assert` block, even when it contains several comparisons. The original Ruby ran in the reference mruby build and in the generated Wasm. Checks preserved the top-level receiver and source location where they affected results. The standard core had 604 accepted cases.
+
+Core tests cover syntax, blocks, exceptions, arrays, hashes, strings, numbers, and classes and modules including Range, Enumerable, and Proc. The table counts only the selected cases. It does not measure unlisted extensions, the whole standard library, or the hybrid AOT and VM path.
+
+## Core extensions
+
+| Extension | Match mruby / selected | Remaining cases |
+| --- | ---: | --- |
+| `mruby-array-ext` | 44 / 44 | All match |
+| `mruby-catch` | 8 / 8 | All match |
+| `mruby-class-ext` | 8 / 8 | All match |
+| `mruby-compar-ext` | 1 / 1 | All match |
+| `mruby-data` | 11 / 11 | All match |
+| `mruby-encoding` | 3 / 3 | All match |
+| `mruby-enum-ext` | 29 / 29 | All match |
+| `mruby-enumerator` | 51 / 52 | 1 GC case |
+| `mruby-hash-ext` | 26 / 26 | All match |
+| `mruby-kernel-ext` | 9 / 9 | All match |
+| `mruby-metaprog` | 31 / 31 | All match |
+| `mruby-method` | 30 / 30 | All match |
+| `mruby-numeric-ext` | 13 / 13 | All match |
+| `mruby-object-ext` | 8 / 9 | 1 C test helper |
+| `mruby-pack` | 16 / 16 | All match |
+| `mruby-proc-ext` | 10 / 12 | 2 C test helpers |
+| `mruby-range-ext` | 8 / 9 | 1 match against CRuby |
+| `mruby-set` | 40 / 40 | All match |
+| `mruby-sprintf` | 8 / 8 | All match |
+| `mruby-strftime` | 17 / 17 | All match |
+| `mruby-string-ext` | 65 / 65 | All match |
+| `mruby-struct` | 28 / 28 | All match |
+| `mruby-symbol-ext` | 7 / 8 | 1 optional reference feature |
+| `mruby-time` | 43 / 43 | All match |
+| `mruby-toplevel-ext` | 1 / 1 | All match |
+
+## Alternative expectations, exclusions, and skipped cases
+
+Case IDs refer to the fourth validation report.
+
+| Suite and case IDs | Subject | Outcome and reason |
+| --- | --- | --- |
+| Core #461 | `Range#last` | Follows CRuby. `(1..10).last` returns `10`, and `(1..).last` raises `RangeError`. mruby expects `nil` in the second case. |
+| Extension #949 | `Range#cover?` | All 19 expressions with a Range argument matched CRuby. Three differed from mruby. For example, `("a".."c").cover?("b".."d")` returns `false` in Wasm and CRuby. |
+| Core #222 and #253–257, extension #1048 | GC during rescue, GC controls, and Enumerator with GC | Seven exclusions. Chiburu releases request memory together at the end of the request. These cases rely on controlling or triggering GC during a request. |
+| Core #160 | Call register allocation | Excluded because it tests the mruby VM register window. AOT lowers operations to Wasm instructions. |
+| Core #611 | `mrb_vformat` | Excluded because it tests the mruby C API. The reference build ran the case with `TestVFormat`. |
+| Extension #818 | Argument forwarding through `instance_exec` from C | Skipped because the reference build lacks the `instance_exec_from_c` helper. A separate case checks calls from Ruby. |
+| Extension #845 and #846 | `mrb_proc_new_cfunc_with_env`, `mrb_cfunc_env_get` | Skipped because the reference build lacks the C test class `ProcExtTest`. |
+| Extension #958 | `Symbol.all_symbols` | Skipped because the reference build disables `MRB_USE_ALL_SYMBOLS`. |
+
+## What this means for applications
+
+- **Runtime inputs.** The added support for `String#succ` and floating-point formatting covers values known during analysis. Separate checks exercised `String#dump` and trimming with runtime inputs containing NUL or invalid UTF-8.
+- **Changes to existing classes.** AOT handles changes that can be determined at compile time. For `Integer#to_s`, checks covered creating an alias, removing and restoring the method, and invoking a Method obtained before the change.
+- **Differences from CRuby.** Wasm and mruby express the UTF-8 bytes of a character in `String#dump`, while CRuby 4.0.0 can use a Unicode escape. For future checks, use the target CRuby version and `ruby/spec`, and record intentional mruby differences per case.
+
+## Validation records
+
+In the fourth validation report, `evidence/mruby-4.0.0/official-core-after.json` and `evidence/mruby-4.0.0/combined-extensions-after.json` record case IDs, upstream locations, and reference and AOT results. The files `range-last-cruby.json` and `range-cover-cruby.json` in the same directory record separate Range checks. Count each ID once when updating the report. Record the chosen implementation and reason when expectations differ.
+
+The earlier public release runs RITE using a Rust VM and reports its own selected cases. Check both the execution mode and the cases before comparing counts. See the [earlier compatibility report](https://github.com/hanachin/chiburu/blob/7a42405a191e164747a5310eaa7d28652dda73dd/docs/whole-coverage.md).
+
+## StringScanner in static AOT
+
+After `require 'strscan'`, a `StringScanner` created during a request keeps the original string reference, byte position, and capture ranges in Wasm. `scan` and `skip` advance the position on a successful match. `check` and `match?` preserve it. All four update the last match. The implementation also supports `scan_until`, numbered captures via `[]`, `pos`, `pos=`, `peek`, `getch`, `get_byte`, `reset`, and `string=`.
+
+String patterns match bytes. Regular expression literals can use character classes, alternatives selectable by the first byte, repetitions, and up to eight numbered capture groups. Named captures, backreferences, and patterns requiring backtracking are outside the supported scope. For non-ASCII bytes or case-insensitive byte matching, the compiler checks that the input is binary or ASCII-only.

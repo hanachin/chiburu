@@ -1,0 +1,27 @@
+[
+  {"selector":"upcase","text":"/Ada","expected":"/ADA","vmLoads":0,"calls":[]},
+  {"selector":"to_s","text":"/é","expected":"/é","vmLoads":1,"calls":[["to_s",3,[1,0]]]},
+  {"selector":"to_str","text":"/Ada","expected":"/Ada","vmLoads":1,"calls":[["to_str",4,[1,0]]]},
+  {"selector":"chomp","text":"/Ada\r\n","expected":"/Ada","vmLoads":1,"calls":[["__to_str",1,[1,0]],["__to_str",1,[1,0]]]},
+  {
+    "selector": "dump",
+    "text": "/#{a}",
+    "expected": "\"/\\#{a}\"",
+    "vmLoads": 1,
+    "calls": [
+      ["__to_str", 1, [1, 0]],
+      ["getbyte", 5, [2, 123], "2"],
+      ["getbyte", 5, [2, 123], "2"],
+      ["getbyte", 5, [2, 123], "2"],
+      ["__to_str", 2, [1, 0]],
+      ["__to_str", 1, [1, 0]],
+      ["__to_str", 1, [1, 0]],
+      ["__to_str", 1, [1, 0]],
+      ["__to_str", 1, [1, 0]]
+    ]
+  },
+  {"selector":"reverse","text":"/Ada","expected":"adA/","vmLoads":1,"calls":[]},
+  {"selector":"bytesize","text":"/é","expected":null,"vmLoads":1,"calls":[["bytesize",3,[2,3]]]},
+  {"selector":"empty?","text":"","expected":null,"vmLoads":1,"calls":[["empty?",0,[3,1]]]},
+  {"selector":"empty?","text":"/Ada","expected":null,"vmLoads":1,"calls":[["empty?",4,[3,0]]]}
+]

@@ -1,0 +1,278 @@
+{
+  "check_application_tlc": [
+    {"name": "native-abi", "module": "NativeWasmABI", "faults": ["output", "reuse", "fallback"], "scope": "Fresh native Wasm and CRuby output traces for three diagnostic applications.", "fault_constant": "Bug", "legacy_model": true, "trace": "application", "invariants": ["OutputParity", "SingleCallContract", "NoFallbackImports"], "property": "EventuallyChecked"}
+  ],
+  "check_array_edits_tlc": [
+    {"name": "array-edits", "module": "NativeArrayEdits", "faults": ["frozen-write", "stale-alias", "stale-read"], "scope": "indexed growth, pop, frozen state and immutable read versions"},
+    {"name": "array-compact", "module": "NativeArrayCompact", "faults": ["drop-false", "edit-copy", "always-changed"], "scope": "nil-only filtering and observable in-place status"}
+  ],
+  "check_array_map_tlc": [
+    {"name": "array-map", "module": "NativeArrayMap", "faults": ["accept-overflow", "discard-prefix", "overwrite-failed"], "scope": "mapped prefixes, exact decimal guards and untouched suffixes"}
+  ],
+  "check_array_slices_tlc": [
+    {"name": "array-splice", "module": "NativeArraySplice", "faults": ["skip-gap", "nil-as-empty", "stale-alias"], "scope": "bounded slice and splice over immutable scalar array versions"}
+  ],
+  "check_array_symbol_tlc": [
+    {"name": "array-symbol", "module": "NativeSymbolArray", "faults": ["ignore-dispatch", "read-after-replacement", "drop-final-item"], "scope": "canonical or overridden Symbol dispatch, empty and repeated chunks, and String replacement"}
+  ],
+  "check_backtrace_values_tlc": [
+    {"name": "backtrace-values", "module": "NativeBacktrace", "faults": ["replace-explicit", "lose-caller", "reuse-message", "recapture"], "scope": "first raise frames, explicit traces, and intrinsic message identity"}
+  ],
+  "check_branch_join_tlc": [
+    {"name": "native-branch-join", "module": "NativeBranchJoin", "faults": ["swap-branch", "drop-live", "drop-effect"], "scope": "Two registers over two values. Host and raise arms decline the join. Separate execution fixtures exercise the Rust implementation.", "fault_constant": "Bug", "legacy_model": true}
+  ],
+  "check_bulk_decimal_tlc": [
+    {"name": "bulk-decimal", "module": "NativeBulkDecimal", "faults": ["read-alias", "call-on-miss", "keep-old-slot"], "scope": "bounded decimal storage and bulk first-byte filter invariants"}
+  ],
+  "check_call_specialization_tlc": [
+    {"name": "call-specialization", "module": "NativeCallSpecialization", "faults": ["reuse-other-call", "assume-unknown", "drop-write"], "scope": "shared typed body, call-specific guards, unknown inputs and ordered observable writes"}
+  ],
+  "check_byte_exclusion_tlc": [
+    {"name": "byte-exclusion", "module": "NativeByteExclusion", "faults": ["allow-tail", "ignore-newline", "retain-blocked"], "scope": "bounded redundant negative assertion and exact one-byte language", "workers": 2}
+  ],
+  "check_cfg_continuation_tails_tlc": [
+    {"name": "continuation-tails", "module": "NativeContinuationTails", "faults": ["ignore-operand", "ignore-label", "ignore-type", "ignore-code", "omit-return", "omit-local"], "scope": "exact tail sharing, operands, locals, labels, result types and explicit return"}
+  ],
+  "check_cfg_regions_tlc": [
+    {"name": "cfg-regions", "module": "NativeCfgRegions", "faults": ["outer-resume", "inner-resume", "early-exit", "drop-effect"], "scope": "bounded nested loop scope and effect equivalence"}
+  ],
+  "check_character_bounds_tlc": [
+    {"name": "character-bounds", "module": "NativeCharacterBounds", "faults": ["allow-single-end", "ignore-missing-index", "ignore-negative-count", "invent-prefix", "byte-offset-as-char"], "scope": "bounded ASCII search and String slice presence"}
+  ],
+  "check_closed_projection_tlc": [
+    {"name": "closed-projection", "module": "NativeClosedProjection", "faults": ["forget-tag", "reuse-heap", "drop-metadata", "retain-source"], "scope": "typed equality, current exit roots and source release before emission"}
+  ],
+  "check_collection_promotion_tlc": [
+    {"name": "collection-promotion", "module": "NativeCollectionPromotion", "faults": ["parent-first", "clone-child", "wrong-key", "stale-read"], "scope": "finite model of child allocation, Params initialization, and alias reads"}
+  ],
+  "check_collections_tlc": [
+    {"name": "native-collections", "module": "NativeCollections", "faults": ["wrong-pop", "stale-alias", "mutate-snapshot", "miss-widening"], "scope": "Finite abstract model. Executed Wasm is compared separately with CRuby.", "fault_constant": "Bug", "legacy_model": true, "constants": {"MaxItems": "4"}, "invariants": ["StackParity", "SharedIdentity", "SnapshotIsolation", "CarryParity", "CarryType"]}
+  ],
+  "check_compact_substitution_tlc": [
+    {"name": "compact-substitution", "module": "NativeCompactSubstitution", "faults": ["allow-prefix", "drop-high", "delete-is-miss", "wrong-last-end"], "scope": "bounded prefix-free substitution and exact last-match offsets", "workers": 2}
+  ],
+  "check_constant_float_tlc": [
+    {"name": "constant-float", "module": "NativeConstantFloat", "faults": ["fractional", "nan-equal", "negative-infinity"], "scope": "bounded exact numeric comparison and finite Float specialization admission", "workers": 2}
+  ],
+  "check_core_calls_tlc": [
+    {"name": "core-calls", "module": "NativeCoreCalls", "faults": ["unverified-source", "channels", "changed-target", "receiver-class", "overridden-primitive"], "scope": "fixed core bodies and guarded primitive calls"}
+  ],
+  "check_effect_join_tlc": [
+    {"name": "effect-join", "module": "NativeEffectJoin", "faults": ["ignore-store", "ignore-result", "use-edge-slot", "ignore-write", "drop-edge", "forget-box"], "scope": "same continuation with prior values, retained effects and invalidated mutable reads"}
+  ],
+  "check_effect_tlc": [
+    {"name": "native-effects", "module": "NativeEffects", "faults": ["result", "order", "repeat"], "scope": "Fresh timestamp and stdio traces with CRuby results, malformed host frames and branch-specific write order.", "fault_constant": "Bug", "legacy_model": true, "trace": "effects", "invariants": ["OutputParity", "EffectOrder", "SingleCallEffects"], "property": "EventuallyChecked"}
+  ],
+  "check_emission_outline_tlc": [
+    {"name": "emission-outline", "module": "NativeEmissionOutline", "faults": ["swap-effects", "swap-writeback", "ignore-condition"], "scope": "bounded typed sequence extraction and observable caller state"}
+  ],
+  "check_environment_instances_tlc": [
+    {"name": "environment-instances", "module": "NativeEnvironmentInstances", "faults": ["duplicate-root", "lose-cycle", "duplicate-resource", "lose-identity", "ignore-external", "ignore-resource", "ignore-write", "ignore-rebind", "ignore-escape"], "scope": "multiple private environment roots, cyclic aliases, canonical resources and readonly completion"}
+  ],
+  "check_exact_operands_tlc": [
+    {"name": "exact-operands", "module": "NativeExactOperands", "faults": ["unsigned-index", "unchecked", "partial-array"], "scope": "signed byte offsets and atomic int61 array allocation"},
+    {"name": "byte-coercion", "module": "NativeByteCoercion", "faults": ["stale-receiver"], "scope": "resolve String aliases after index conversion"}
+  ],
+  "check_exception_cause_tlc": [
+    {"name": "exception-cause", "module": "NativeExceptionCause", "faults": ["ignore-explicit", "rebind-during-unwind"], "scope": "explicit and inherited exception causes during unwinding"}
+  ],
+  "check_exception_encoding_tlc": [
+    {"name": "exception-encoding", "module": "NativeExceptionEncoding", "faults": ["early-bound", "new-identity", "drop-freeze"], "scope": "three String tags, two freeze groups and incoming native exception identity"}
+  ],
+  "check_exception_join_tlc": [
+    {"name": "exception-join", "module": "NativeExceptionJoin", "faults": ["cross-trace", "drop-partition", "drop-effect"], "scope": "bounded handler grouping, edge assignments and effects"}
+  ],
+  "check_forward_join_tlc": [
+    {"name": "forward-join", "module": "NativeForwardJoin", "faults": ["swap-inner", "drop-register", "cross-effect"], "scope": "nested forward branches, live registers, and effect boundaries"},
+    {"name": "predicate-type-phi", "module": "NativePredicateTypePhi", "faults": ["one-arm", "drop-alternative"], "scope": "class possibilities on every feasible predicate arm"}
+  ],
+  "check_handler_join_tlc": [
+    {"name": "handler-join", "module": "NativeHandlerJoin", "faults": ["drop-pending", "drop-context", "drop-store", "drop-effects"], "scope": "pending transfer, exception context, live store and ordered effects"}
+  ],
+  "check_hash_iteration_effects_tlc": [
+    {"name": "hash-iteration-effects", "module": "NativeHashIterationEffects", "faults": ["ignore-argument", "ignore-key", "ignore-unknown", "fresh-returned-argument", "forget-argument-binding", "keep-one-exit"], "scope": "ordered traversal, callback aliases and Hash arguments in returned Arrays"}
+  ],
+  "check_host_string_pipeline_tlc": [
+    {"name": "host-ascii-substitution", "module": "NativeHostAsciiSubstitution", "faults": ["ignore-table", "use-utf16-offset", "lose-mutation", "lose-tag", "ignore-frozen", "write-host-result"], "scope": "ASCII table substitution on host-backed Ruby strings, UTF-8 match spans and bang mutation"},
+    {"name": "rack-text-lifecycle", "module": "NativeRackTextLifecycle", "faults": ["share-instance", "share-table", "encode-ingress", "unnegotiated-reply", "rewrite-byte-view", "export-reference", "allow-reentry"], "scope": "concurrent Rack entries on the same compiled module, D1 suspension and instance-local lazy UTF-8 storage"},
+    {"name": "string-return-join", "module": "NativeStringReturnJoin", "faults": ["skip-callees", "skip-callee-freeze", "assume-missing-pure", "some-fresh-exits", "ignore-caller-state", "trust-unpublished"], "scope": "bounded string return joining with caller state, per-parameter escape facts and transitive heap effects"}
+  ],
+  "check_input_each_tlc": [
+    {"name": "input-each", "module": "NativeInputEach", "faults": ["advance-after-block", "omit-newline", "reset-cursor", "drop-callback-cursor"], "scope": "Rack input line bytes and committed cursor on normal, break and raise exits"}
+  ],
+  "check_instance_projection_tlc": [
+    {"name": "instance-projection", "module": "NativeInstanceBinding", "faults": ["ignore-frozen", "ignore-other-write", "ignore-order", "ignore-integer-range", "lose-abrupt-write", "lose-alias", "store-return", "return-stored", "swap-fields"], "scope": "ordered private bindings, independent result, exact aliases and abrupt completion"}
+  ],
+  "check_join_partition_tlc": [
+    {"name": "join-partition", "module": "NativeJoinPartition", "faults": ["ignore-prefix", "ignore-field", "reuse-nonnull"], "scope": "bounded nested fields, String read effect prefixes and native argument domains"}
+  ],
+  "check_live_arrays_tlc": [
+    {"name": "live-map", "module": "NativeLiveMap", "faults": ["stale-alias", "write-on-error", "short-view"], "scope": "prefix updates observed through aliases and guarded writes"},
+    {"name": "split-capacity", "module": "NativeSplitCapacity", "faults": ["underallocate", "overlap"], "scope": "literal separator capacity and non-overlapping matches"}
+  ],
+  "check_native_boundaries_tlc": [
+    {"name": "native-blocks", "module": "NativeBlockBoundary", "faults": ["accept-escape", "keep-probe"], "scope": "bounded native boundary proof; not a proof of the whole compiler"},
+    {"name": "activation-cycles", "module": "NativeActivationCycles", "faults": ["reject-chain", "skip-saved"], "scope": "bounded native boundary proof; not a proof of the whole compiler"}
+  ],
+  "check_native_postconditions_tlc": [
+    {"name": "native-postconditions", "module": "NativeHashPostconditions", "faults": ["error-write", "ignore-alias", "ignore-loop-bypass"], "scope": "normal returns, may-alias writes, and zero-iteration paths"},
+    {"name": "cfg-tails", "module": "NativeCfgTails", "faults": ["ignore-code", "ignore-stack", "ignore-label"], "scope": "exact suffix, stack requirements, and lexical labels"}
+  ],
+  "check_native_results_tlc": [
+    {"name": "native-results", "module": "NativeExactResult", "faults": ["ignore-mixed", "skip-body", "lose-error", "copy-identity"], "scope": "one exact source result across normal exits"}
+  ],
+  "check_native_string_boundary_tlc": [
+    {"name": "native-string-boundary", "module": "NativeStringBoundary", "faults": ["erase-tag", "skip-validation", "assume-utf8"], "scope": "three encoding tags and an anchored ASCII regexp across a native return"}
+  ],
+  "check_nested_effects_tlc": [
+    {"name": "nested-effects", "module": "NativeNestedEffects", "faults": ["drop-inner", "resume-failure", "duplicate-tail"], "scope": "one of three incoming effects reaches two shared continuations, or fails before the joins"}
+  ],
+  "check_nested_shared_arrays_tlc": [
+    {"name": "nested-shared-arrays", "module": "NativeNestedSharedArrays", "faults": ["skip-widen", "omit-seed", "copy-identity", "stale-read"], "scope": "finite model of Array promotion and repeat iteration"}
+  ],
+  "check_numeric_tlc": [
+    {"name": "numeric", "module": "NativeNumeric", "faults": ["read-replaced", "invert-comparison", "reverse-bound"], "scope": "comparison against an interior limit, operation-time snapshot and sound narrowing"}
+  ],
+  "check_params_hash_copy_tlc": [
+    {"name": "params-hash-copy", "module": "NativeParamsCopy", "faults": ["deep-copy", "alias-outer", "reread-count", "no-pop"], "scope": "outer Hash independence and shared Array mutations"}
+  ],
+  "check_presence_regexp_tlc": [
+    {"name": "lower-presence", "module": "NativeLowerPresence", "faults": ["keep-one-arm", "keep-redefined-slot", "keep-loop-slot", "learn-empty-prefix"], "scope": "source-derived lowering and Host parity"},
+    {"name": "regexp-metadata", "module": "NativeRegexpMetadata", "faults": ["lose-order", "lose-fixed-mode", "confuse-posix-property", "count-unnamed", "trust-reply"], "scope": "source-derived lowering and Host parity"},
+    {"name": "direct-constants", "module": "NativeDirectConstants", "faults": ["allow-inherited", "assume-loaded", "assume-capture-present", "ignore-override"], "scope": "source-derived lowering and Host parity"}
+  ],
+  "check_projection_admission_tlc": [
+    {"name": "projection-admission", "module": "NativeProjectionAdmission", "faults": ["omit-field", "skip-callee", "emit-unstable"], "scope": "finite formal field, transitive callee and stable-pass model"}
+  ],
+  "check_pure_summaries_tlc": [
+    {"name": "pure-summaries", "module": "NativePureSummaries", "faults": ["caller-state", "opaque-truth", "ignore-overlay", "ignore-request-world", "ignore-signature", "ignore-attempt-budget"], "scope": "two passes with shared successful proofs, call signatures, probe budgets and current saved-state checks", "invariants": ["Agreement", "AttemptDiscipline"], "workers": 2}
+  ],
+  "check_rack_response_tlc": [
+    {"name": "rack-response", "module": "NativeRackResponse", "faults": ["reorder", "drop-close", "late-encode", "live-headers", "late-validate"], "scope": "bounded model of ordered Hash updates, growth and Rack body cleanup", "invariant": "Agreement", "property": null, "workers": 2, "allow_terminal_deadlock": true}
+  ],
+  "check_recursive_methods_tlc": [
+    {"name": "recursive-methods", "module": "NativeRecursiveFunction", "faults": ["emit-early", "lose-caller-slot", "rollback-heap", "lose-error", "replace-identity"], "scope": "finite summary closure and depth 0..3 recursive activations; runtime heap writes survive local-slot restoration"},
+    {"name": "recursive-discovery-in-pass", "module": "NativeRecursiveDiscovery", "constants": {"RestartOnDiscovery": "FALSE"}, "faults": ["eager-restart", "publish-dirty", "reuse-provisional"], "invariants": ["Proofs", "RestartBound"], "scope": "batch reachable recursive boundary discoveries, then validate a clean pass"},
+    {"name": "recursive-discovery-restart", "module": "NativeRecursiveDiscovery", "constants": {"RestartOnDiscovery": "TRUE"}, "faults": [], "invariants": ["Proofs", "RestartBound"], "scope": "Restart after each new recursive boundary"}
+  ],
+  "check_reflection_queries_tlc": [
+    {"name": "reflection-queries", "module": "NativeReflectionQueries", "faults": ["ignore-hook-undef", "leak-receiver-error", "invoke-defined-hook", "call-on-hit"], "scope": "bounded reflection and source-defined query dispatch"}
+  ],
+  "check_regexp_borrow_tlc": [
+    {"name": "regexp-borrow", "module": "NativeRegexpBorrow", "faults": ["mutate-argument", "omit-metadata", "assume-utf8"], "scope": "borrowed String, dynamic encoding, ordered Regexp Host calls and errors"}
+  ],
+  "check_regexp_affixes_tlc": [
+    {"name": "regexp-affixes", "module": "NativeRegexpAffixes", "faults": ["allow-final-lf", "drop-suffix", "include-suffix-in-capture"], "scope": "unique capture span with finite affixes, overlap checks and a soft final anchor"}
+  ],
+  "check_regexp_dotstar_tlc": [
+    {"name": "regexp-dotstar", "module": "NativeRegexpDotstar", "faults": ["ignore-prefix", "scan-prefix", "ignore-dotall", "accept-lines", "consume-newline"], "scope": "bounded anchored literal prefix, dot-star, dot-all and optional final newline", "workers": 2}
+  ],
+  "check_regexp_lookahead_tlc": [
+    {"name": "regexp-lookahead", "module": "NativeRegexpLookahead", "faults": ["negate-each", "reject-short", "consume-lookahead", "skip-high"], "scope": "bounded byte prefix and positive/negative fixed-width lookahead", "workers": 2}
+  ],
+  "check_region_completion_tlc": [
+    {"name": "array-return-join", "module": "NativeArrayReturnJoin", "faults": ["copy-borrowed", "drop-freeze", "ignore-length", "wrong-edge"], "scope": "bounded ordinary method exits, fixed-length Array layout, alias visibility and freeze"},
+    {"name": "native-transfers", "module": "NativeTransfers", "faults": ["drop-payload", "rescue-throw", "skip-inner-ensure"], "scope": "bounded region completion and caller context model"},
+    {"name": "native-ambient", "module": "NativeAmbient", "faults": ["forget-caller", "keep-local", "leak-local"], "scope": "bounded region completion and caller context model"},
+    {"name": "request-resources", "module": "NativeRequestResources", "faults": ["ignore-override", "reset-cursor", "replace-identity"], "scope": "bounded region completion and caller context model"}
+  ],
+  "check_request_analysis_tlc": [
+    {"name": "guarded-store", "module": "NativeGuardedStore", "faults": ["assume-builtin", "copy-argument", "reuse-wrapper", "early-store", "publish-error"], "scope": "source and native argument precision, fresh wrappers, alias stores, dispatch and abrupt exits"},
+    {"name": "request-discovery", "module": "NativeRequestDiscovery", "faults": ["keep-stale-visits", "prune-clean", "prune-protected-scope", "ignore-visit-limit", "retain-discarded-graph", "reset-total-work", "publish-probe"], "scope": "bounded entry discovery, admission revisions, graph publication and cumulative work", "invariants": ["CurrentFacts", "LocalGraph", "TotalBudget", "Publication"]},
+    {"name": "string-encoding-admission", "module": "NativeStringEncodingAdmission", "faults": ["start-narrow", "keep-encoding-after-refusal", "repeat-encoding-fallback", "keep-encoding-after-array-fallback", "keep-provisional-graph", "publish-before-retag", "reset-work"], "scope": "initial runtime encoding, one fresh on-demand retry, narrower inline Array retry, pass-local graph and cumulative work", "invariants": ["InitialEncoding", "ArrayFallback", "EncodingFallback", "PassLocalGraph", "Publication", "Accounting"]},
+    {"name": "restart-groups", "module": "NativeRestartGroups", "faults": ["retain-unfinished", "retain-invalid-input", "keep-unsealed", "ignore-root-index", "ignore-source-world", "ignore-analysis-options", "ignore-admission-reads", "ignore-heap-facts", "ignore-discovered-boundaries", "ignore-native-signatures", "ignore-arena-prefix", "ignore-callee-proofs", "ignore-array-domain-dependency", "reset-total-work", "charge-replay"], "scope": "bounded native group retention, sealing, cross-pass replay and work accounting", "invariants": ["Publication", "ReplayEligibility", "Accounting"]},
+    {"name": "source-tail-returns", "module": "NativeTailReturns", "faults": ["cross-cut", "cross-region", "skip-ensure", "skip-rescue", "wrong-register", "drop-source-visit", "charge-combined-work", "drop-discovery-credit"], "scope": "bounded source return chains, protection, region boundaries and accounting", "invariants": ["Parity", "Stops", "Accounting"]},
+    {"name": "outline-retry", "module": "NativeOutlineRetry", "faults": ["site-only", "merge-reasons", "forget-previous-cost", "count-success", "replay-old-value"], "scope": "bounded outline failures by call context and reason, cumulative cost and source fallback", "invariants": ["ProbeParity", "ResultParity", "Accounting"]}
+  ],
+  "check_review_facts_tlc": [
+    {"name": "review-facts", "module": "NativeReviewFacts", "faults": ["reuse-stale-key", "drop-repeat"], "scope": "immutable fact snapshots and ordered review instructions"}
+  ],
+  "check_runtime_hash_edits_tlc": [
+    {"name": "hash-edits", "module": "NativeHashEdits", "faults": ["stale-bucket", "stale-order", "alias-copy", "clear-order"], "scope": "bounded Hash buckets, insertion order, and shallow copies"}
+  ],
+  "check_saved_argument_tlc": [
+    {"name": "saved-argument", "module": "NativeSavedArgument", "faults": ["mutable-child", "ignore-overlay"], "scope": "bounded immutable descendant qualification and cache invalidation after writes", "workers": 2}
+  ],
+  "check_saved_read_tlc": [
+    {"name": "saved-read", "module": "NativeSavedRead", "faults": ["use-stale-table", "ignore-getter", "skip-parent", "skip-header-hook"], "scope": "initialized table reads, mutable overlays, method dispatch, missing headers and parent filters"}
+  ],
+  "check_saved_world_tlc": [
+    {"name": "captured-reader", "module": "NativeCapturedReader", "faults": ["stale-cell", "same-body", "ignore-arity", "skip-lookup"], "scope": "actual closure at a resolved zero-argument send and live lexical cell writes"},
+    {"name": "saved-world", "module": "NativeSavedWorld", "faults": ["lookup-current-body", "invent-capture", "keep-old-lookup"], "scope": "saved body identity, closed capture and lookup after a world change"}
+  ],
+  "check_sealed_analysis_tlc": [
+    {"name": "sealed-analysis", "module": "NativeSealedAnalysis", "faults": ["use-edited-input", "reuse-loop-id", "drop-duplicate"], "scope": "owned code, ordered evidence and fresh loop labels in cached bodies"}
+  ],
+  "check_sharing_tlc": [
+    {"name": "shared-call-admission", "module": "NativeSharedCallAdmission", "faults": ["lose-prior-exclusion", "ignore-call-shape", "publish-on-budget", "allow-saved-read", "copy-reference", "fix-encoding"], "scope": "Two callers, saved-reference exclusions, bounded admission, optional Strings and runtime encodings"},
+    {"name": "exception-forwarding", "module": "NativeExceptionForwarding", "faults": ["ignore-reference", "reuse-outer", "rebox-forwarded", "skip-status-map", "drop-trace"], "scope": "Reachable exception tags, pointer identity, forwarded status and a fresh wrapper sharing its cause"},
+    {"name": "iterator-exports", "module": "NativeIteratorExports", "faults": ["capture-outside", "overwrite-message", "promote-escaped", "promote-frozen", "copy-items", "reverse-trace"], "scope": "Fresh collector export and an error trace captured before the iterator's local scope ends"},
+    {"name": "snapshot-interval", "module": "NativeSnapshotInterval", "faults": ["read-replacement", "allow-nil", "invent-bound", "drop-source-bound"], "scope": "An optional character index inherits its source interval after a snapshot's non-nil refinement"},
+    {"name": "typed-regexp-frames", "module": "NativeTypedRegexpFrames", "faults": ["move-dynamic", "ignore-size", "swap-fields", "ignore-bounds", "drop-error", "skip-expected", "skip-decoder"], "scope": "Bounded Regexp request preparation order, serialized field order, Host bounds and typed replies"},
+    {"name": "continuation-slots", "module": "NativeContinuationSlots", "faults": ["allow-external-reader", "allow-open-call", "allow-branch", "allow-early-read", "ignore-body", "ignore-protection", "ignore-positional", "conflate-slots"], "scope": "Function-private scratch slots, initialization before reads and equivalent typed continuation bodies"},
+    {"name": "wasm-selection", "module": "NativeWasmSelection", "faults": ["text-only", "include-cutoff", "keep-growth", "ignore-default-failure", "rank-before-compaction", "allow-invalid", "unstable-tie"], "scope": "Generated sharing at the binary size threshold and selection of the smallest validated release candidate"}
+  ],
+  "check_sinatra_content_type_tlc": [
+    {"name": "sinatra-content-type", "module": "NativeHeaderAssignment", "faults": ["write-after-raise", "reuse-receiver", "repeat-store"], "scope": "two caller-owned responses and successful or raised header computation"}
+  ],
+  "check_sinatra_response_status_tlc": [
+    {"name": "sinatra-response-status", "module": "NativeResponseStatus", "faults": ["include-upper-bound", "stale-membership", "ignore-override"], "scope": "informational responses, initialized body exclusions, and overridden status getters"}
+  ],
+  "check_source_reuse_tlc": [
+    {"name": "source-reuse", "module": "NativeSourceReuse", "faults": ["stale-cell", "reuse-string", "stale-branch", "drop-charge"], "scope": "current lexical inputs, fresh identities, current branch guards and exact source charges"},
+    {"name": "reference-memo", "module": "NativeReferenceMemo", "faults": ["drop-limit", "reuse-address", "mutate-owned"], "scope": "owned immutable inputs, copy-on-write changes and bounded-cache fallback"}
+  ],
+  "check_source_transfers_tlc": [
+    {"name": "NativeSourceReturn", "module": "NativeSourceReturn", "faults": ["different-return", "discard-escaped", "drop-effect"], "scope": "Finite observable return/state conditions and signed input lengths. Rust conformance is checked with separate executable fixtures.", "fault_constant": "Bug", "legacy_model": true},
+    {"name": "NativeReturnRegion", "module": "NativeReturnRegion", "faults": ["discard-write", "lose-alias", "lose-frozen", "swallow-error", "drop-host"], "scope": "Finite observable return/state conditions and signed input lengths. Rust conformance is checked with separate executable fixtures.", "fault_constant": "Bug", "legacy_model": true},
+    {"name": "NativeQueryFields", "module": "NativeQueryFields", "faults": ["wrong-index", "keep-empty", "swallow-invalid"], "scope": "Finite observable return/state conditions and signed input lengths. Rust conformance is checked with separate executable fixtures.", "fault_constant": "Bug", "legacy_model": true},
+    {"name": "NativeTextJoin", "module": "NativeTextJoin", "faults": ["guess-encoding"], "scope": "Finite observable return/state conditions and signed input lengths. Rust conformance is checked with separate executable fixtures.", "fault_constant": "Bug", "legacy_model": true},
+    {"name": "NativeSuffixSharing", "module": "NativeSuffixSharing", "faults": ["wrong-exit", "swap-branch", "lost-host"], "scope": "Finite observable return/state conditions and signed input lengths. Rust conformance is checked with separate executable fixtures.", "fault_constant": "Bug", "legacy_model": true},
+    {"name": "NativeRackInput", "module": "NativeRackInput", "faults": ["advance-on-error", "nil-for-zero", "stale-buffer"], "scope": "Finite observable return/state conditions and signed input lengths. Rust conformance is checked with separate executable fixtures.", "fault_constant": "Bug", "legacy_model": true},
+    {"name": "NativeHexSubstitution", "module": "NativeHexSubstitution", "faults": ["consume-two", "drop-backref", "form-plus"], "scope": "Finite observable return/state conditions and signed input lengths. Rust conformance is checked with separate executable fixtures.", "fault_constant": "Bug", "legacy_model": true},
+    {"name": "NativeCheckedMap", "module": "NativeCheckedMap", "faults": ["skip-raise", "reverse-output", "publish-prefix"], "scope": "Finite observable return/state conditions and signed input lengths. Rust conformance is checked with separate executable fixtures.", "fault_constant": "Bug", "legacy_model": true},
+    {"name": "NativeBoundedMap", "module": "NativeBoundedMap", "faults": ["lose-prefix", "reverse-calls"], "scope": "Finite observable return/state conditions and signed input lengths. Rust conformance is checked with separate executable fixtures.", "fault_constant": "Bug", "legacy_model": true},
+    {"name": "NativeRuntimeHash", "module": "NativeRuntimeHash", "faults": ["erase-nil", "first-wins", "write-failed"], "scope": "Finite observable return/state conditions and signed input lengths. Rust conformance is checked with separate executable fixtures.", "fault_constant": "Bug", "legacy_model": true},
+    {"name": "NativeCheckedSpan", "module": "NativeCheckedSpan", "faults": ["accept-wrong-offset", "accept-missing-match", "swallow-error"], "scope": "Finite observable return/state conditions and signed input lengths. Rust conformance is checked with separate executable fixtures.", "fault_constant": "Bug", "legacy_model": true},
+    {"name": "NativeHostEach", "module": "NativeHostEach", "faults": ["omit-call", "skip-error", "lose-prefix"], "scope": "Finite observable return/state conditions and signed input lengths. Rust conformance is checked with separate executable fixtures.", "fault_constant": "Bug", "legacy_model": true},
+    {"name": "NativeByteMasks", "module": "NativeByteMasks", "faults": ["wrong-end", "skip-high-byte"], "scope": "Finite observable return/state conditions and signed input lengths. Rust conformance is checked with separate executable fixtures.", "fault_constant": "Bug", "legacy_model": true},
+    {"name": "NativeFirstSubstitution", "module": "NativeFirstSubstitution", "faults": ["ignore-frozen", "skip-next-line", "miss-alias"], "scope": "Finite observable return/state conditions and signed input lengths. Rust conformance is checked with separate executable fixtures.", "fault_constant": "Bug", "legacy_model": true},
+    {"name": "NativeBinaryDfa", "module": "NativeBinaryDfa", "faults": ["drop-high", "accept-local", "accept-empty-domain"], "scope": "Finite observable return/state conditions and signed input lengths. Rust conformance is checked with separate executable fixtures.", "fault_constant": "Bug", "legacy_model": true}
+  ],
+  "check_state_handler_tlc": [
+    {"name": "persistent-state", "module": "NativePersistentState", "faults": ["leak-fork", "mutate-entry", "copy-alias", "erase-nil-binding"], "scope": "path-local writes, object aliases and present nil environment bindings"},
+    {"name": "handler-join", "module": "NativeHandlerJoin", "faults": ["drop-pending", "drop-context", "drop-store", "drop-effects"], "scope": "pending transfer, exception context, live store and ordered effects"}
+  ],
+  "check_wasm_joins_tlc": [
+    {"name": "integer-literals", "module": "NativeIntegerLiterals", "faults": ["mutable-global", "wrong-width", "wrong-bits"], "scope": "immutable integer literals with matching Wasm operand types and values"},
+    {"name": "wasm-joins", "module": "NativeWasmJoins", "faults": ["first-site", "public", "mutable", "bypass", "type"], "scope": "read-only argument aliases across private calls and typed fall-through suffixes"}
+  ],
+  "check_string_facts_tlc": [
+    {"name": "string-facts", "module": "NativeStringFacts", "faults": ["ignore-encoding", "stale-ascii", "reevaluate"], "scope": "bounded String facts and captured comparisons"}
+  ],
+  "check_string_hash_ports_tlc": [
+    {"name": "byte-slice", "module": "NativeByteSlice", "faults": ["allow-end", "first-only"], "scope": "single-byte slices and variadic ASCII boundary tests"},
+    {"name": "hash-read-facts", "module": "NativeHashReadFacts", "faults": ["keep-dynamic", "keep-after-clear", "nil-absent"], "scope": "ordered Hash writes, aliasing, and present nil"}
+  ],
+  "check_structured_cfg_tlc": [
+    {"name": "structured-cfg", "module": "NativeStructuredCfg", "faults": ["drop-test", "swap-status", "repeat-host", "wrong-backedge"], "scope": "bounded CFG event order, Host outcomes and loop exits"}
+  ],
+  "check_text_regexp_tlc": [
+    {"name": "text-regexp", "module": "NativeTextRegexp", "faults": ["byte-slice-valid", "start-only", "ignore-encoding"], "scope": "finite ASCII literal alternatives on UTF-8 text and validity of derived strings"}
+  ],
+  "check_timestamp_wire_tlc": [
+    {"name": "timestamp-wire", "module": "NativeTimestampWire", "faults": ["skip-span", "skip-width", "skip-fields", "skip-utf8"], "scope": "bounded model of timestamp lengths, value ranges, UTF-8 and Host status", "invariant": "Agreement", "property": null, "workers": 2, "allow_terminal_deadlock": true}
+  ],
+  "check_uri_tlc": [
+    {"name": "uri", "module": "NativeUriChunks", "faults": ["split", "keep-prefix"], "scope": "bounded model of the byte decoder and chunk split, independent of application compilation", "invariant": "Agreement", "property": null, "workers": 2}
+  ],
+  "check_wit_aggregate_tlc": [
+    {"name": "wit-aggregate", "module": "NativeWitAggregate", "faults": ["swap-fields", "ignore-field", "ignore-limit"], "scope": "ordered WIT aggregates and checked frame length"}
+  ],
+  "check_wit_frames_tlc": [
+    {"name": "wit-frames", "module": "NativeWitFrames", "faults": ["ignore-limit", "swap", "ignore-pointer"], "scope": "bounded model of WIT frame measurement and checked Host reply bounds", "invariant": "Agreement", "property": null, "workers": 2}
+  ],
+  "check_wit_projection_tlc": [
+    {"name": "wit-projection", "module": "NativeWitProjection", "faults": ["skip-separator", "accept-body-nil", "ignore-encoding"], "scope": "WIT concatenation and response preflight"}
+  ]
+}

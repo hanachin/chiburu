@@ -1,0 +1,375 @@
+//! Convergence limits for fixed-point rounds and the request work queue.
+use crate::{builtins::Failure, ids::NodeId, machine::Machine};
+use std::{cell::Cell, collections::HashSet};
+
+pub(crate) const INITIAL_ROUNDS: usize = 128;
+pub(crate) const DEFAULT_WINDOW: u64 = 3_000_000;
+
+fn positive_setting(name: &str) -> Result<Option<u64>, Failure> {
+    std::env::var_os(name).map(|text| {
+        text.to_str().and_then(|s| s.parse().ok()).filter(|&v| v > 0)
+            .ok_or_else(|| Failure::Refusal(format!("invalid {name}")))
+    }).transpose()
+}
+
+/// Charge all attempts against the same request analysis budget.
+pub(crate) struct TotalWork {
+    limit: Option<u64>,
+    visits: Cell<u64>,
+}
+
+impl TotalWork {
+    pub(crate) fn configured() -> Result<Self, Failure> {
+        Ok(Self {
+            limit: positive_setting("CHIBURU_NATIVE_ANALYSIS_TOTAL_BUDGET")?,
+            visits: Cell::new(0),
+        })
+    }
+
+    pub(crate) fn charge(&self, visits: u64) {
+        self.visits.set(self.visits.get().saturating_add(visits));
+    }
+
+    pub(crate) fn exhausted(&self) -> Option<Failure> {
+        self.limit.filter(|&limit| self.visits.get() >= limit).map(|limit| {
+            Failure::Budget(format!(
+                "request analysis total budget after {} instruction visits (limit {limit})", self.visits.get()
+            ))
+        })
+    }
+
+    pub(crate) fn constrain_pass(&self, mut policy: Policy) -> Result<Policy, Failure> {
+        if let Some(error) = self.exhausted() { return Err(error); }
+        if let Some(limit) = self.limit {
+            policy.ceiling = policy.ceiling.min(limit - self.visits.get());
+        }
+        Ok(policy)
+    }
+}
+
+/// An extra round is justified only by a new semantic state on an unchanged
+/// source graph. Keep counters, arena IDs and emitted node counts out of S.
+pub(crate) struct Rounds<S> {
+    limit: usize,
+    maximum: usize,
+    seen: Vec<S>,
+}
+
+impl<S: PartialEq> Rounds<S> {
+    pub(crate) fn new(slots: usize) -> Self {
+        Self {
+            limit: INITIAL_ROUNDS,
+            maximum: INITIAL_ROUNDS.saturating_add(slots.saturating_mul(4)),
+            seen: Vec::new(),
+        }
+    }
+
+    pub(crate) fn next(
+        &mut self, round: usize, grew: bool, state: impl FnOnce() -> S,
+    ) -> Result<(), &'static str> {
+        if round < INITIAL_ROUNDS / 2 { return Ok(()); }
+        let current = state();
+        let repeated = self.seen.contains(&current);
+        if !repeated { self.seen.push(current); }
+        if round < self.limit { return Ok(()); }
+        if repeated { return Err("repeated inference state"); }
+        if grew { return Err("inference graph still growing"); }
+        if self.limit == self.maximum { return Err("source slot limit"); }
+        self.limit += 1;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Policy {
+    pub(crate) window: Option<u64>,
+    pub(crate) ceiling: u64,
+    pub(crate) slots: usize,
+    pub(crate) block_versions: crate::effect_join::BlockVersions,
+}
+
+impl Policy {
+    pub(crate) fn configured(world: &crate::world::World) -> Result<Self, Failure> {
+        let slots = world.records.values().fold(0usize, |total, record| {
+            total.saturating_add(1).saturating_add(record["nlocals"].as_u64().unwrap_or(0) as usize)
+        });
+
+        let mode = std::env::var_os("CHIBURU_BLOCK_VERSION_POLICY");
+        let mode = mode.as_ref().map(|s| s.to_str().ok_or("invalid CHIBURU_BLOCK_VERSION_POLICY")).transpose()?;
+        let block_versions = crate::effect_join::BlockVersions::configured(
+            positive_setting("CHIBURU_BLOCK_VERSION_LIMIT")?.unwrap_or(0), mode)?;
+        Ok(if let Some(ceiling) = positive_setting("CHIBURU_NATIVE_ANALYSIS_BUDGET")? {
+            Self { window: None, ceiling, slots, block_versions }
+        } else {
+            let window = positive_setting("CHIBURU_NATIVE_ANALYSIS_WINDOW")?.unwrap_or(DEFAULT_WINDOW);
+            let windows = (slots as u64).saturating_mul(4).saturating_add(1);
+            Self { window: Some(window), ceiling: window.saturating_mul(windows), slots, block_versions }
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Work {
+    pub(crate) window: u64,
+    next: u64,
+    baseline_at: u64,
+    discovery: Option<Discovery>,
+    baseline: usize,
+    method_facts: HashSet<(u64, u16, Option<crate::expr::Encoding>, bool)>,
+    baseline_facts: usize,
+    observed: HashSet<(u64, usize)>,
+    // Only an alternative already pending at the first half-window may
+    // justify one extra interval when all source locations are familiar.
+    initial_alternatives: Option<HashSet<NodeId>>,
+    outer: u64,
+    dispatch_changed: bool,
+    stopped: Option<String>,
+    pub(crate) checkpoints: Vec<serde_json::Value>,
+}
+
+#[derive(Debug)]
+struct Discovery {
+    next: u64,
+    previous: Option<(u64, usize)>,
+}
+
+impl Work {
+    pub(crate) fn new(window: u64) -> Self {
+        Self {
+            window, next: window, baseline_at: window / 2, baseline: 0, baseline_facts: 0,
+            discovery: Some(Discovery { next: window / 2, previous: None }),
+            method_facts: HashSet::new(), observed: HashSet::new(), initial_alternatives: None, outer: 0,
+            dispatch_changed: false, stopped: None, checkpoints: Vec::new(),
+        }
+    }
+
+    pub(crate) fn check(&self) -> Result<(), Failure> {
+        match &self.stopped {
+            Some(detail) => Err(Failure::Budget(detail.clone())),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn outer_visits(&self) -> u64 { self.outer }
+
+    pub(crate) fn record_combined_visit(&mut self) {
+        // Preserve the cadence of discovery checks across a fused transfer.
+        // The ordinary work window and the budget still use actual visits.
+        if let Some(discovery) = &mut self.discovery {
+            discovery.next = discovery.next.saturating_sub(1);
+        }
+    }
+
+    fn discovery_checkpoint(&mut self, m: &Machine, total: u64) -> bool {
+        let Some(discovery) = &mut self.discovery else { return false };
+        if total < discovery.next || total >= self.next { return false; }
+        let mut admission = m.native_admission.borrow_mut();
+        if !admission.can_restart_discovery_early() {
+            // Keep the ordinary work window for a stable pass.
+            self.discovery = None;
+            return false;
+        }
+        let functions = m.recursive_methods.borrow();
+        let progress = (admission.revision, functions.functions.iter().filter(|f| f.body.is_some()).count());
+        if discovery.previous == Some(progress) {
+            admission.mark_early_discovery_restart();
+            self.discovery = None;
+            return true;
+        }
+        // Publish completed signatures too. When the dirty pass is still
+        // learning, give it another short interval before discarding it.
+        discovery.previous = Some(progress);
+        discovery.next = total.saturating_add((self.window / 16).max(1));
+        false
+    }
+
+    pub(crate) fn observe(
+        &mut self, m: &Machine, visits: u64, native: bool, nodes: usize, forks: usize,
+        pending: Option<&[(NodeId, Machine)]>,
+    ) -> Result<(), Failure> {
+        self.check()?;
+        self.dispatch_changed |= m.world.request_dispatch_changed;
+        if !native { self.outer = visits; }
+        let completed_native = m.recursive_methods.borrow().visits;
+        let total = self.outer.saturating_add(completed_native).saturating_add(if native { visits } else { 0 });
+        let frame = m.stack.last().ok_or("missing work queue activation")?;
+        self.observed.insert((frame.record.id, frame.pc));
+        let restart_early = !native && self.discovery_checkpoint(m, total);
+        if total < self.baseline_at && !restart_early { return Ok(()); }
+        // Track source locations and method facts independently of emitted graph size.
+        self.method_facts.extend(m.recursive_methods.borrow().functions.iter()
+            .filter(|f| f.summary.types != 0 || f.body.is_some())
+            .map(|f| (f.rid, f.summary.types, f.summary.encoding, f.body.is_some())));
+        if total < self.next && !restart_early {
+            self.initial_alternatives = pending.map(|work| work.iter().map(|(id, _)| *id).collect());
+            self.baseline_facts = self.method_facts.len();
+            self.baseline = self.observed.len();
+            self.baseline_at = self.next;
+            return Ok(());
+        }
+        let new_facts = self.method_facts.len() - self.baseline_facts;
+        let discovered = self.observed.len() - self.baseline;
+        let mut dequeued = 0;
+        if let (Some(before), Some(work)) = (&self.initial_alternatives, pending) {
+            let remaining = work.iter().filter(|(id, _)| before.contains(id)).count();
+            dequeued = before.len().saturating_sub(remaining);
+        }
+        let reason = if m.native_admission.borrow().dirty {
+            "restart_with_learned_facts"
+        } else if self.dispatch_changed {
+            "changed_source_graph"
+        } else if discovered > 0 || new_facts > 0 {
+            "extend"
+        } else if dequeued > 0 {
+            "drain_entry_queue"
+        } else {
+            "no_new_source_facts"
+        };
+        let row = serde_json::json!({
+            "visits": total, "outer_visits": self.outer,
+            "early_discovery_restart": restart_early,
+            "distinct_source_sites": self.observed.len(), "new_source_sites": discovered,
+            "distinct_method_facts": self.method_facts.len(), "new_method_facts": new_facts,
+            "reason": reason, "dequeued_initial_alternatives": dequeued,
+            "graph_nodes": nodes, "branch_forks": forks,
+            "scope": if native { "native_body" } else { "entry" },
+            "irep": frame.record.id, "index": frame.pc,
+        });
+        if let Some(trace) = &m.trace_log { trace.checkpoint(row.clone()); }
+        self.checkpoints.push(row);
+        // A fresh stream of forks cannot renew this allowance.
+        if reason == "drain_entry_queue" { self.initial_alternatives = None; }
+        if !matches!(reason, "extend" | "drain_entry_queue") {
+            self.stopped = Some(format!("analysis checkpoint: {reason} after {total} visits; at {}", crate::analysis_limits::stack(m)));
+            return self.check();
+        }
+        self.baseline = self.observed.len();
+        self.baseline_facts = self.method_facts.len();
+        self.next = total.saturating_add(self.window);
+        self.baseline_at = self.next;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_work_budget_follows_visits_across_passes() {
+        let total = TotalWork { limit: Some(45), visits: Cell::new(0) };
+        let policy = Policy { window: Some(16), ceiling: 30, slots: 2, block_versions: Default::default() };
+        let first = total.constrain_pass(policy).unwrap();
+        assert_eq!(first.ceiling, 30);
+        total.charge(21);
+        let next = total.constrain_pass(policy).unwrap();
+        assert_eq!((next.window, next.ceiling), (Some(16), 24));
+        total.charge(24);
+        assert!(matches!(total.constrain_pass(policy), Err(Failure::Budget(_))));
+    }
+
+    #[test]
+    fn novel_states_extend_to_the_structural_limit() {
+        let mut rounds = Rounds::new(2);
+        for n in 1..136 {
+            assert_eq!(rounds.next(n, false, || n), Ok(()));
+        }
+        assert_eq!(rounds.next(136, false, || 136), Err("source slot limit"));
+    }
+
+    #[test]
+    fn repeated_states_and_graph_growth_stop_extension() {
+        for (period, grew, reason) in [(2, false, "repeated inference state"), (129, true, "inference graph still growing")] {
+            let mut rounds = Rounds::new(4);
+            for n in 1..128 {
+                assert_eq!(rounds.next(n, grew, || n % period), Ok(()));
+            }
+            assert_eq!(rounds.next(128, grew, || 128 % period), Err(reason));
+        }
+    }
+
+    fn entry_machine() -> Machine {
+        use crate::{machine::Call, value::Value, world::World};
+        let snapshot = serde_json::json!({
+            "classes": {}, "methods": {}, "objects": [], "ireps": [{
+                "id": 1, "nregs": 2, "ilen": 2,
+                "instructions": [{"pc": 0, "op": "NOP"}, {"pc": 1, "op": "RETNIL"}],
+            }]
+        });
+        let mut m = Machine::new(World::new(snapshot).unwrap()).unwrap();
+        m.enter(Call {
+            rid: 1, receiver: Value::Nil, args: vec![], closure: Value::Nil,
+            block: Value::Nil, keywords: vec![], entry: None, destination: 0,
+        }).unwrap();
+        m
+    }
+
+    #[test]
+    fn draining_an_original_alternative_buys_only_one_window() {
+        let m = entry_machine();
+        let mut work = Work::new(10);
+        let before = [(NodeId(2), m.clone()), (NodeId(3), m.clone())];
+        let after = [(NodeId(2), m.clone()), (NodeId(4), m.clone()), (NodeId(5), m.clone())];
+        work.observe(&m, 5, false, 3, 2, Some(&before)).unwrap();
+        work.observe(&m, 10, false, 6, 5, Some(&after)).unwrap();
+        assert_eq!(work.checkpoints[0]["reason"], "drain_entry_queue");
+        assert_eq!(work.checkpoints[0]["dequeued_initial_alternatives"], 1);
+        assert!(work.observe(&m, 20, false, 8, 8, Some(&[])).is_err());
+
+        let mut growing = Work::new(10);
+        growing.observe(&m, 5, false, 3, 2, Some(&before[..1])).unwrap();
+        assert!(growing.observe(&m, 10, false, 6, 5, Some(&after)).is_err());
+        assert_eq!(growing.checkpoints[0]["reason"], "no_new_source_facts");
+    }
+
+    #[test]
+    fn a_window_extends_for_a_new_site_and_then_stays_stopped() {
+        let mut m = entry_machine();
+        let mut work = Work::new(10);
+        work.observe(&m, 5, false, 1, 0, None).unwrap();
+        m.stack[0].pc = 1;
+        work.observe(&m, 10, false, 2, 0, None).unwrap();
+        assert_eq!(work.checkpoints[0]["reason"], "extend");
+        assert!(work.observe(&m, 20, false, 8, 4, None).is_err());
+        assert_eq!(work.checkpoints[1]["reason"], "no_new_source_facts");
+        assert!(work.observe(&m, 1, true, 1, 0, None).is_err());
+        assert_eq!(work.checkpoints.len(), 2);
+    }
+
+    #[test]
+    fn a_dirty_entry_waits_for_discovery_before_restarting_once() {
+        let m = entry_machine();
+        m.native_admission.borrow_mut().dirty = true;
+        let mut work = Work::new(10);
+        work.observe(&m, 4, false, 1, 0, None).unwrap();
+        work.observe(&m, 5, false, 2, 0, None).unwrap();
+        m.native_admission.borrow_mut().revision += 1;
+        work.observe(&m, 6, false, 3, 0, None).unwrap();
+        assert!(work.observe(&m, 7, false, 4, 0, None).is_err());
+        assert_eq!(work.checkpoints[0]["reason"], "restart_with_learned_facts");
+        assert_eq!(work.checkpoints[0]["early_discovery_restart"], true);
+
+        m.native_admission.borrow_mut().begin();
+        let mut stable = Work::new(10);
+        stable.observe(&m, 5, false, 1, 0, None).unwrap();
+        assert!(stable.checkpoints.is_empty());
+        m.native_admission.borrow_mut().dirty = true;
+        let mut dirty = Work::new(10);
+        dirty.observe(&m, 5, false, 1, 0, None).unwrap();
+        assert!(dirty.observe(&m, 10, false, 2, 0, None).is_err());
+        assert_eq!(dirty.checkpoints[0]["early_discovery_restart"], false);
+    }
+
+    #[test]
+    fn a_combined_visit_advances_discovery_without_charging_the_budget() {
+        let m = entry_machine();
+        m.native_admission.borrow_mut().dirty = true;
+        let mut work = Work::new(32);
+        work.record_combined_visit();
+        work.observe(&m, 15, false, 1, 0, None).unwrap();
+        work.record_combined_visit();
+        assert!(work.observe(&m, 16, false, 2, 0, None).is_err());
+        assert_eq!(work.checkpoints[0]["visits"], 16);
+        assert_eq!(work.checkpoints[0]["early_discovery_restart"], true);
+    }
+}

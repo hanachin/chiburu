@@ -1,0 +1,118 @@
+{
+  "package": "chiburu:uri",
+  "version": "0.1.0",
+  "world": "uri-host",
+  "interfaces": {
+    "uri": {
+      "types": {
+        "decoded": {
+          "kind": "record",
+          "fields": {
+            "valid": {
+              "kind": "bool"
+            },
+            "output": {
+              "kind": "list",
+              "args": [
+                {
+                  "kind": "u8"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "operations": {
+        "decode-component": {
+          "params": {
+            "input": {
+              "kind": "list",
+              "args": [
+                {
+                  "kind": "u8"
+                }
+              ]
+            },
+            "form": {
+              "kind": "bool"
+            }
+          },
+          "result": {
+            "kind": "result",
+            "args": [
+              {
+                "kind": "record",
+                "fields": {
+                  "valid": {
+                    "kind": "bool"
+                  },
+                  "output": {
+                    "kind": "list",
+                    "args": [
+                      {
+                        "kind": "u8"
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "kind": "string"
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "profile": "typed-buffer-core-v2",
+  "source_sha256": "519240890bda360dd0263c221be82a0e457c24b243406b393479744075aca69e",
+  "abi_id": "f694f40473b7471557036fbc",
+  "operations": [
+    {
+      "params": {
+        "input": {
+          "kind": "list",
+          "args": [
+            {
+              "kind": "u8"
+            }
+          ]
+        },
+        "form": {
+          "kind": "bool"
+        }
+      },
+      "result": {
+        "kind": "result",
+        "args": [
+          {
+            "kind": "record",
+            "fields": {
+              "valid": {
+                "kind": "bool"
+              },
+              "output": {
+                "kind": "list",
+                "args": [
+                  {
+                    "kind": "u8"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "kind": "string"
+          }
+        ]
+      },
+      "interface": "uri",
+      "name": "decode-component",
+      "class": "Host::Uri",
+      "ruby_name": "decode_component",
+      "id": "wit_uri_decode_component",
+      "module": "chiburu:uri/uri@0.1.0+typed-buffer-core-v2+f694f40473b7471557036fbc"
+    }
+  ]
+}

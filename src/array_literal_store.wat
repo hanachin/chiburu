@@ -1,0 +1,12 @@
+;; Store eight consecutive pointers in a newly allocated dense array.
+(func $array_store_eight (param $base i32)
+ (param $a i32)(param $b i32)(param $c i32)(param $d i32)
+ (param $e i32)(param $f i32)(param $g i32)(param $h i32)
+ (i32.store offset=0 (local.get $base)(local.get $a))
+ (i32.store offset=4 (local.get $base)(local.get $b))
+ (i32.store offset=8 (local.get $base)(local.get $c))
+ (i32.store offset=12 (local.get $base)(local.get $d))
+ (i32.store offset=16 (local.get $base)(local.get $e))
+ (i32.store offset=20 (local.get $base)(local.get $f))
+ (i32.store offset=24 (local.get $base)(local.get $g))
+ (i32.store offset=28 (local.get $base)(local.get $h)))

@@ -1,0 +1,1575 @@
+{
+  "record": {
+    "id": 1142,
+    "nlocals": 14,
+    "nregs": 20,
+    "rlen": 0,
+    "clen": 0,
+    "instructions": [
+      {
+        "pc": 0,
+        "op": "ENTER",
+        "args": [
+          262144
+        ]
+      },
+      {
+        "pc": 4,
+        "op": "MOVE",
+        "args": [
+          14,
+          1
+        ]
+      },
+      {
+        "pc": 7,
+        "op": "JMPIF",
+        "args": [
+          14,
+          4
+        ]
+      },
+      {
+        "pc": 11,
+        "op": "LOADNIL",
+        "args": [
+          14
+        ]
+      },
+      {
+        "pc": 13,
+        "op": "RETURN",
+        "args": [
+          14
+        ]
+      },
+      {
+        "pc": 15,
+        "op": "MOVE",
+        "args": [
+          14,
+          1
+        ]
+      },
+      {
+        "pc": 18,
+        "op": "SEND0",
+        "args": [
+          14,
+          0
+        ]
+      },
+      {
+        "pc": 21,
+        "op": "STRING",
+        "args": [
+          15,
+          0
+        ]
+      },
+      {
+        "pc": 24,
+        "op": "STRING",
+        "args": [
+          16,
+          1
+        ]
+      },
+      {
+        "pc": 27,
+        "op": "SEND",
+        "args": [
+          14,
+          1,
+          2
+        ]
+      },
+      {
+        "pc": 31,
+        "op": "MOVE",
+        "args": [
+          3,
+          14
+        ]
+      },
+      {
+        "pc": 34,
+        "op": "MOVE",
+        "args": [
+          14,
+          3
+        ]
+      },
+      {
+        "pc": 37,
+        "op": "STRING",
+        "args": [
+          16,
+          2
+        ]
+      },
+      {
+        "pc": 40,
+        "op": "LOADI_0",
+        "args": [
+          17
+        ]
+      },
+      {
+        "pc": 42,
+        "op": "STRING",
+        "args": [
+          18,
+          3
+        ]
+      },
+      {
+        "pc": 45,
+        "op": "SSEND",
+        "args": [
+          15,
+          2,
+          3
+        ]
+      },
+      {
+        "pc": 49,
+        "op": "STRING",
+        "args": [
+          16,
+          4
+        ]
+      },
+      {
+        "pc": 52,
+        "op": "SEND",
+        "args": [
+          14,
+          3,
+          2
+        ]
+      },
+      {
+        "pc": 56,
+        "op": "LOADI_0",
+        "args": [
+          14
+        ]
+      },
+      {
+        "pc": 58,
+        "op": "MOVE",
+        "args": [
+          5,
+          14
+        ]
+      },
+      {
+        "pc": 61,
+        "op": "MOVE",
+        "args": [
+          4,
+          14
+        ]
+      },
+      {
+        "pc": 64,
+        "op": "LOADI16",
+        "args": [
+          14,
+          1024
+        ]
+      },
+      {
+        "pc": 68,
+        "op": "MOVE",
+        "args": [
+          7,
+          14
+        ]
+      },
+      {
+        "pc": 71,
+        "op": "MOVE",
+        "args": [
+          6,
+          14
+        ]
+      },
+      {
+        "pc": 74,
+        "op": "HASH",
+        "args": [
+          14,
+          0
+        ]
+      },
+      {
+        "pc": 77,
+        "op": "MOVE",
+        "args": [
+          8,
+          14
+        ]
+      },
+      {
+        "pc": 80,
+        "op": "MOVE",
+        "args": [
+          14,
+          3
+        ]
+      },
+      {
+        "pc": 83,
+        "op": "STRING",
+        "args": [
+          15,
+          5
+        ]
+      },
+      {
+        "pc": 86,
+        "op": "SEND",
+        "args": [
+          14,
+          4,
+          1
+        ]
+      },
+      {
+        "pc": 90,
+        "op": "MOVE",
+        "args": [
+          9,
+          14
+        ]
+      },
+      {
+        "pc": 93,
+        "op": "JMPNOT",
+        "args": [
+          14,
+          436
+        ]
+      },
+      {
+        "pc": 97,
+        "op": "NOP",
+        "args": []
+      },
+      {
+        "pc": 98,
+        "op": "MOVE",
+        "args": [
+          14,
+          4
+        ]
+      },
+      {
+        "pc": 101,
+        "op": "LOADI_1",
+        "args": [
+          15
+        ]
+      },
+      {
+        "pc": 103,
+        "op": "ADD",
+        "args": [
+          14
+        ]
+      },
+      {
+        "pc": 105,
+        "op": "MOVE",
+        "args": [
+          4,
+          14
+        ]
+      },
+      {
+        "pc": 108,
+        "op": "MOVE",
+        "args": [
+          14,
+          4
+        ]
+      },
+      {
+        "pc": 111,
+        "op": "MOVE",
+        "args": [
+          15,
+          6
+        ]
+      },
+      {
+        "pc": 114,
+        "op": "SEND",
+        "args": [
+          14,
+          5,
+          1
+        ]
+      },
+      {
+        "pc": 118,
+        "op": "JMPNOT",
+        "args": [
+          14,
+          4
+        ]
+      },
+      {
+        "pc": 122,
+        "op": "LOADNIL",
+        "args": [
+          14
+        ]
+      },
+      {
+        "pc": 124,
+        "op": "RETURN_BLK",
+        "args": [
+          14
+        ]
+      },
+      {
+        "pc": 126,
+        "op": "MOVE",
+        "args": [
+          14,
+          3
+        ]
+      },
+      {
+        "pc": 129,
+        "op": "LOADI_0",
+        "args": [
+          15
+        ]
+      },
+      {
+        "pc": 131,
+        "op": "MOVE",
+        "args": [
+          16,
+          9
+        ]
+      },
+      {
+        "pc": 134,
+        "op": "LOADI_1",
+        "args": [
+          17
+        ]
+      },
+      {
+        "pc": 136,
+        "op": "SEND",
+        "args": [
+          16,
+          6,
+          1
+        ]
+      },
+      {
+        "pc": 140,
+        "op": "SEND",
+        "args": [
+          14,
+          7,
+          2
+        ]
+      },
+      {
+        "pc": 144,
+        "op": "MOVE",
+        "args": [
+          10,
+          14
+        ]
+      },
+      {
+        "pc": 147,
+        "op": "MOVE",
+        "args": [
+          14,
+          10
+        ]
+      },
+      {
+        "pc": 150,
+        "op": "STRING",
+        "args": [
+          15,
+          5
+        ]
+      },
+      {
+        "pc": 153,
+        "op": "SEND",
+        "args": [
+          14,
+          8,
+          1
+        ]
+      },
+      {
+        "pc": 157,
+        "op": "MOVE",
+        "args": [
+          14,
+          10
+        ]
+      },
+      {
+        "pc": 160,
+        "op": "SEND0",
+        "args": [
+          14,
+          9
+        ]
+      },
+      {
+        "pc": 163,
+        "op": "MOVE",
+        "args": [
+          14,
+          10
+        ]
+      },
+      {
+        "pc": 166,
+        "op": "SEND0",
+        "args": [
+          14,
+          10
+        ]
+      },
+      {
+        "pc": 169,
+        "op": "GETCONST",
+        "args": [
+          14,
+          11
+        ]
+      },
+      {
+        "pc": 172,
+        "op": "MOVE",
+        "args": [
+          15,
+          10
+        ]
+      },
+      {
+        "pc": 175,
+        "op": "SEND",
+        "args": [
+          14,
+          12,
+          1
+        ]
+      },
+      {
+        "pc": 179,
+        "op": "MOVE",
+        "args": [
+          10,
+          14
+        ]
+      },
+      {
+        "pc": 182,
+        "op": "JMPIF",
+        "args": [
+          14,
+          4
+        ]
+      },
+      {
+        "pc": 186,
+        "op": "LOADNIL",
+        "args": [
+          14
+        ]
+      },
+      {
+        "pc": 188,
+        "op": "RETURN_BLK",
+        "args": [
+          14
+        ]
+      },
+      {
+        "pc": 190,
+        "op": "MOVE",
+        "args": [
+          14,
+          3
+        ]
+      },
+      {
+        "pc": 193,
+        "op": "LOADI_0",
+        "args": [
+          15
+        ]
+      },
+      {
+        "pc": 195,
+        "op": "SEND",
+        "args": [
+          14,
+          12,
+          1
+        ]
+      },
+      {
+        "pc": 199,
+        "op": "STRING",
+        "args": [
+          15,
+          6
+        ]
+      },
+      {
+        "pc": 202,
+        "op": "SEND",
+        "args": [
+          14,
+          13,
+          1
+        ]
+      },
+      {
+        "pc": 206,
+        "op": "JMPNOT",
+        "args": [
+          14,
+          158
+        ]
+      },
+      {
+        "pc": 210,
+        "op": "MOVE",
+        "args": [
+          14,
+          3
+        ]
+      },
+      {
+        "pc": 213,
+        "op": "LOADI_0",
+        "args": [
+          15
+        ]
+      },
+      {
+        "pc": 215,
+        "op": "LOADI_1",
+        "args": [
+          16
+        ]
+      },
+      {
+        "pc": 217,
+        "op": "SEND",
+        "args": [
+          14,
+          7,
+          2
+        ]
+      },
+      {
+        "pc": 221,
+        "op": "GETCONST",
+        "args": [
+          14,
+          14
+        ]
+      },
+      {
+        "pc": 224,
+        "op": "SEND0",
+        "args": [
+          14,
+          15
+        ]
+      },
+      {
+        "pc": 227,
+        "op": "MOVE",
+        "args": [
+          11,
+          14
+        ]
+      },
+      {
+        "pc": 230,
+        "op": "MOVE",
+        "args": [
+          14,
+          3
+        ]
+      },
+      {
+        "pc": 233,
+        "op": "STRING",
+        "args": [
+          16,
+          7
+        ]
+      },
+      {
+        "pc": 236,
+        "op": "LOADI_0",
+        "args": [
+          17
+        ]
+      },
+      {
+        "pc": 238,
+        "op": "STRING",
+        "args": [
+          18,
+          8
+        ]
+      },
+      {
+        "pc": 241,
+        "op": "SSEND",
+        "args": [
+          15,
+          16,
+          3
+        ]
+      },
+      {
+        "pc": 245,
+        "op": "SEND",
+        "args": [
+          14,
+          4,
+          1
+        ]
+      },
+      {
+        "pc": 249,
+        "op": "MOVE",
+        "args": [
+          9,
+          14
+        ]
+      },
+      {
+        "pc": 252,
+        "op": "JMPNOT",
+        "args": [
+          14,
+          109
+        ]
+      },
+      {
+        "pc": 256,
+        "op": "NOP",
+        "args": []
+      },
+      {
+        "pc": 257,
+        "op": "GETGV",
+        "args": [
+          14,
+          17
+        ]
+      },
+      {
+        "pc": 260,
+        "op": "MOVE",
+        "args": [
+          12,
+          14
+        ]
+      },
+      {
+        "pc": 263,
+        "op": "MOVE",
+        "args": [
+          14,
+          11
+        ]
+      },
+      {
+        "pc": 266,
+        "op": "MOVE",
+        "args": [
+          15,
+          3
+        ]
+      },
+      {
+        "pc": 269,
+        "op": "LOADI_0",
+        "args": [
+          16
+        ]
+      },
+      {
+        "pc": 271,
+        "op": "MOVE",
+        "args": [
+          17,
+          9
+        ]
+      },
+      {
+        "pc": 274,
+        "op": "SEND",
+        "args": [
+          15,
+          7,
+          2
+        ]
+      },
+      {
+        "pc": 278,
+        "op": "SEND",
+        "args": [
+          14,
+          18,
+          1
+        ]
+      },
+      {
+        "pc": 282,
+        "op": "MOVE",
+        "args": [
+          14,
+          3
+        ]
+      },
+      {
+        "pc": 285,
+        "op": "LOADI_0",
+        "args": [
+          15
+        ]
+      },
+      {
+        "pc": 287,
+        "op": "LOADI_1",
+        "args": [
+          16
+        ]
+      },
+      {
+        "pc": 289,
+        "op": "SEND",
+        "args": [
+          14,
+          7,
+          2
+        ]
+      },
+      {
+        "pc": 293,
+        "op": "MOVE",
+        "args": [
+          14,
+          12
+        ]
+      },
+      {
+        "pc": 296,
+        "op": "STRING",
+        "args": [
+          15,
+          6
+        ]
+      },
+      {
+        "pc": 299,
+        "op": "SEND",
+        "args": [
+          14,
+          13,
+          1
+        ]
+      },
+      {
+        "pc": 303,
+        "op": "JMPNOT",
+        "args": [
+          14,
+          3
+        ]
+      },
+      {
+        "pc": 307,
+        "op": "JMPUW",
+        "args": [
+          55
+        ]
+      },
+      {
+        "pc": 310,
+        "op": "MOVE",
+        "args": [
+          14,
+          5
+        ]
+      },
+      {
+        "pc": 313,
+        "op": "LOADI_1",
+        "args": [
+          15
+        ]
+      },
+      {
+        "pc": 315,
+        "op": "ADD",
+        "args": [
+          14
+        ]
+      },
+      {
+        "pc": 317,
+        "op": "MOVE",
+        "args": [
+          5,
+          14
+        ]
+      },
+      {
+        "pc": 320,
+        "op": "MOVE",
+        "args": [
+          14,
+          5
+        ]
+      },
+      {
+        "pc": 323,
+        "op": "MOVE",
+        "args": [
+          15,
+          7
+        ]
+      },
+      {
+        "pc": 326,
+        "op": "SEND",
+        "args": [
+          14,
+          5,
+          1
+        ]
+      },
+      {
+        "pc": 330,
+        "op": "JMPNOT",
+        "args": [
+          14,
+          4
+        ]
+      },
+      {
+        "pc": 334,
+        "op": "LOADNIL",
+        "args": [
+          14
+        ]
+      },
+      {
+        "pc": 336,
+        "op": "RETURN_BLK",
+        "args": [
+          14
+        ]
+      },
+      {
+        "pc": 338,
+        "op": "MOVE",
+        "args": [
+          14,
+          3
+        ]
+      },
+      {
+        "pc": 341,
+        "op": "LOADI_0",
+        "args": [
+          15
+        ]
+      },
+      {
+        "pc": 343,
+        "op": "LOADI_1",
+        "args": [
+          16
+        ]
+      },
+      {
+        "pc": 345,
+        "op": "SEND",
+        "args": [
+          14,
+          7,
+          2
+        ]
+      },
+      {
+        "pc": 349,
+        "op": "MOVE",
+        "args": [
+          13,
+          14
+        ]
+      },
+      {
+        "pc": 352,
+        "op": "MOVE",
+        "args": [
+          14,
+          11
+        ]
+      },
+      {
+        "pc": 355,
+        "op": "MOVE",
+        "args": [
+          15,
+          13
+        ]
+      },
+      {
+        "pc": 358,
+        "op": "SEND",
+        "args": [
+          14,
+          18,
+          1
+        ]
+      },
+      {
+        "pc": 362,
+        "op": "JMP",
+        "args": [
+          65401
+        ]
+      },
+      {
+        "pc": 365,
+        "op": "JMP",
+        "args": [
+          90
+        ]
+      },
+      {
+        "pc": 368,
+        "op": "MOVE",
+        "args": [
+          14,
+          3
+        ]
+      },
+      {
+        "pc": 371,
+        "op": "STRING",
+        "args": [
+          16,
+          9
+        ]
+      },
+      {
+        "pc": 374,
+        "op": "LOADI_0",
+        "args": [
+          17
+        ]
+      },
+      {
+        "pc": 376,
+        "op": "STRING",
+        "args": [
+          18,
+          10
+        ]
+      },
+      {
+        "pc": 379,
+        "op": "SSEND",
+        "args": [
+          15,
+          19,
+          3
+        ]
+      },
+      {
+        "pc": 383,
+        "op": "SEND",
+        "args": [
+          14,
+          4,
+          1
+        ]
+      },
+      {
+        "pc": 387,
+        "op": "MOVE",
+        "args": [
+          9,
+          14
+        ]
+      },
+      {
+        "pc": 390,
+        "op": "JMPNOT",
+        "args": [
+          14,
+          40
+        ]
+      },
+      {
+        "pc": 394,
+        "op": "MOVE",
+        "args": [
+          14,
+          3
+        ]
+      },
+      {
+        "pc": 397,
+        "op": "LOADI_0",
+        "args": [
+          15
+        ]
+      },
+      {
+        "pc": 399,
+        "op": "MOVE",
+        "args": [
+          16,
+          9
+        ]
+      },
+      {
+        "pc": 402,
+        "op": "SEND",
+        "args": [
+          14,
+          7,
+          2
+        ]
+      },
+      {
+        "pc": 406,
+        "op": "MOVE",
+        "args": [
+          11,
+          14
+        ]
+      },
+      {
+        "pc": 409,
+        "op": "MOVE",
+        "args": [
+          14,
+          11
+        ]
+      },
+      {
+        "pc": 412,
+        "op": "STRING",
+        "args": [
+          16,
+          11
+        ]
+      },
+      {
+        "pc": 415,
+        "op": "LOADI_0",
+        "args": [
+          17
+        ]
+      },
+      {
+        "pc": 417,
+        "op": "STRING",
+        "args": [
+          18,
+          12
+        ]
+      },
+      {
+        "pc": 420,
+        "op": "SSEND",
+        "args": [
+          15,
+          20,
+          3
+        ]
+      },
+      {
+        "pc": 424,
+        "op": "STRING",
+        "args": [
+          16,
+          4
+        ]
+      },
+      {
+        "pc": 427,
+        "op": "SEND",
+        "args": [
+          14,
+          3,
+          2
+        ]
+      },
+      {
+        "pc": 431,
+        "op": "JMP",
+        "args": [
+          18
+        ]
+      },
+      {
+        "pc": 434,
+        "op": "MOVE",
+        "args": [
+          14,
+          3
+        ]
+      },
+      {
+        "pc": 437,
+        "op": "SEND0",
+        "args": [
+          14,
+          9
+        ]
+      },
+      {
+        "pc": 440,
+        "op": "MOVE",
+        "args": [
+          14,
+          3
+        ]
+      },
+      {
+        "pc": 443,
+        "op": "MOVE",
+        "args": [
+          11,
+          14
+        ]
+      },
+      {
+        "pc": 446,
+        "op": "STRING",
+        "args": [
+          14,
+          4
+        ]
+      },
+      {
+        "pc": 449,
+        "op": "MOVE",
+        "args": [
+          3,
+          14
+        ]
+      },
+      {
+        "pc": 452,
+        "op": "MOVE",
+        "args": [
+          14,
+          11
+        ]
+      },
+      {
+        "pc": 455,
+        "op": "SEND0",
+        "args": [
+          14,
+          21
+        ]
+      },
+      {
+        "pc": 458,
+        "op": "MOVE",
+        "args": [
+          14,
+          8
+        ]
+      },
+      {
+        "pc": 461,
+        "op": "MOVE",
+        "args": [
+          15,
+          10
+        ]
+      },
+      {
+        "pc": 464,
+        "op": "SEND",
+        "args": [
+          14,
+          12,
+          1
+        ]
+      },
+      {
+        "pc": 468,
+        "op": "JMPIF",
+        "args": [
+          14,
+          19
+        ]
+      },
+      {
+        "pc": 472,
+        "op": "ARRAY",
+        "args": [
+          14,
+          0
+        ]
+      },
+      {
+        "pc": 475,
+        "op": "MOVE",
+        "args": [
+          15,
+          8
+        ]
+      },
+      {
+        "pc": 478,
+        "op": "MOVE",
+        "args": [
+          16,
+          10
+        ]
+      },
+      {
+        "pc": 481,
+        "op": "MOVE",
+        "args": [
+          17,
+          14
+        ]
+      },
+      {
+        "pc": 484,
+        "op": "MOVE",
+        "args": [
+          14,
+          17
+        ]
+      },
+      {
+        "pc": 487,
+        "op": "SEND",
+        "args": [
+          15,
+          22,
+          2
+        ]
+      },
+      {
+        "pc": 491,
+        "op": "MOVE",
+        "args": [
+          15,
+          11
+        ]
+      },
+      {
+        "pc": 494,
+        "op": "SEND",
+        "args": [
+          14,
+          18,
+          1
+        ]
+      },
+      {
+        "pc": 498,
+        "op": "MOVE",
+        "args": [
+          14,
+          3
+        ]
+      },
+      {
+        "pc": 501,
+        "op": "SEND0",
+        "args": [
+          14,
+          23
+        ]
+      },
+      {
+        "pc": 504,
+        "op": "JMPIF",
+        "args": [
+          14,
+          22
+        ]
+      },
+      {
+        "pc": 508,
+        "op": "MOVE",
+        "args": [
+          14,
+          3
+        ]
+      },
+      {
+        "pc": 511,
+        "op": "STRING",
+        "args": [
+          16,
+          2
+        ]
+      },
+      {
+        "pc": 514,
+        "op": "LOADI_0",
+        "args": [
+          17
+        ]
+      },
+      {
+        "pc": 516,
+        "op": "STRING",
+        "args": [
+          18,
+          13
+        ]
+      },
+      {
+        "pc": 519,
+        "op": "SSEND",
+        "args": [
+          15,
+          24,
+          3
+        ]
+      },
+      {
+        "pc": 523,
+        "op": "STRING",
+        "args": [
+          16,
+          4
+        ]
+      },
+      {
+        "pc": 526,
+        "op": "SEND",
+        "args": [
+          14,
+          3,
+          2
+        ]
+      },
+      {
+        "pc": 530,
+        "op": "JMP",
+        "args": [
+          65083
+        ]
+      },
+      {
+        "pc": 533,
+        "op": "MOVE",
+        "args": [
+          14,
+          8
+        ]
+      },
+      {
+        "pc": 536,
+        "op": "RETURN",
+        "args": [
+          14
+        ]
+      }
+    ],
+    "catch_handlers": [],
+    "pool": [
+      {
+        "type": 0,
+        "bytes": "0a"
+      },
+      {
+        "type": 0,
+        "bytes": "3b"
+      },
+      {
+        "type": 0,
+        "bytes": "5c415b5c733b2c5d2b"
+      },
+      {
+        "type": 0,
+        "bytes": "32663037383738626438303362643362"
+      },
+      {
+        "type": 0,
+        "bytes": ""
+      },
+      {
+        "type": 0,
+        "bytes": "3d"
+      },
+      {
+        "type": 0,
+        "bytes": "22"
+      },
+      {
+        "type": 0,
+        "bytes": "285b225c5c5d29"
+      },
+      {
+        "type": 0,
+        "bytes": "35316166633237343265353032333937"
+      },
+      {
+        "type": 0,
+        "bytes": "5b3b2c5d"
+      },
+      {
+        "type": 0,
+        "bytes": "63306234613261346437616662346231"
+      },
+      {
+        "type": 0,
+        "bytes": "5b5c733b2c5d2b5c7a"
+      },
+      {
+        "type": 0,
+        "bytes": "31333939666661383263656131646135"
+      },
+      {
+        "type": 0,
+        "bytes": "63663735633633313232383264366536"
+      }
+    ],
+    "symbols": [
+      "to_s",
+      "tr",
+      "__chiburu_regexp_literal_2f07878bd803bd3b__",
+      "sub!",
+      "index",
+      ">",
+      "+",
+      "slice!",
+      "chomp!",
+      "strip!",
+      "downcase!",
+      "ALLOWED_FORWARDED_PARAMS",
+      "[]",
+      "==",
+      "String",
+      "new",
+      "__chiburu_regexp_literal_51afc2742e502397__",
+      "$1",
+      "<<",
+      "__chiburu_regexp_literal_c0b4a2a4d7afb4b1__",
+      "__chiburu_regexp_literal_1399ffa82cea1da5__",
+      "lstrip!",
+      "[]=",
+      "empty?",
+      "__chiburu_regexp_literal_cf75c6312282d6e6__"
+    ],
+    "children": []
+  },
+  "sites": [
+    {
+      "kind": "regexp_literal",
+      "encoding": null,
+      "options": 0,
+      "synthetic_name": "__chiburu_regexp_literal_2f07878bd803bd3b__",
+      "token": "2f07878bd803bd3b",
+      "source_path": "/workspace/scratch/2ba727c28a66/source/chiburu-work420/diagnostic335/gems/rack-3.2.7/lib/rack/utils.rb",
+      "line": 155,
+      "column": 18,
+      "start_offset": 4799,
+      "end_offset": 4810,
+      "original_sha256": "82ab7360295a67ebfe3a9dd0502eba3377dc453bf2b9bf778f5dd2a6bd4db18e",
+      "irep": 1142,
+      "pc": 45
+    },
+    {
+      "kind": "regexp_literal",
+      "encoding": null,
+      "options": 0,
+      "synthetic_name": "__chiburu_regexp_literal_51afc2742e502397__",
+      "token": "51afc2742e502397",
+      "source_path": "/workspace/scratch/2ba727c28a66/source/chiburu-work420/diagnostic335/gems/rack-3.2.7/lib/rack/utils.rb",
+      "line": 180,
+      "column": 33,
+      "start_offset": 5635,
+      "end_offset": 5644,
+      "original_sha256": "82ab7360295a67ebfe3a9dd0502eba3377dc453bf2b9bf778f5dd2a6bd4db18e",
+      "irep": 1142,
+      "pc": 241
+    },
+    {
+      "kind": "regexp_literal",
+      "encoding": null,
+      "options": 0,
+      "synthetic_name": "__chiburu_regexp_literal_c0b4a2a4d7afb4b1__",
+      "token": "c0b4a2a4d7afb4b1",
+      "source_path": "/workspace/scratch/2ba727c28a66/source/chiburu-work420/diagnostic335/gems/rack-3.2.7/lib/rack/utils.rb",
+      "line": 200,
+      "column": 30,
+      "start_offset": 6297,
+      "end_offset": 6303,
+      "original_sha256": "82ab7360295a67ebfe3a9dd0502eba3377dc453bf2b9bf778f5dd2a6bd4db18e",
+      "irep": 1142,
+      "pc": 379
+    },
+    {
+      "kind": "regexp_literal",
+      "encoding": null,
+      "options": 0,
+      "synthetic_name": "__chiburu_regexp_literal_1399ffa82cea1da5__",
+      "token": "1399ffa82cea1da5",
+      "source_path": "/workspace/scratch/2ba727c28a66/source/chiburu-work420/diagnostic335/gems/rack-3.2.7/lib/rack/utils.rb",
+      "line": 203,
+      "column": 23,
+      "start_offset": 6464,
+      "end_offset": 6475,
+      "original_sha256": "82ab7360295a67ebfe3a9dd0502eba3377dc453bf2b9bf778f5dd2a6bd4db18e",
+      "irep": 1142,
+      "pc": 420
+    },
+    {
+      "kind": "regexp_literal",
+      "encoding": null,
+      "options": 0,
+      "synthetic_name": "__chiburu_regexp_literal_cf75c6312282d6e6__",
+      "token": "cf75c6312282d6e6",
+      "source_path": "/workspace/scratch/2ba727c28a66/source/chiburu-work420/diagnostic335/gems/rack-3.2.7/lib/rack/utils.rb",
+      "line": 216,
+      "column": 20,
+      "start_offset": 6857,
+      "end_offset": 6868,
+      "original_sha256": "82ab7360295a67ebfe3a9dd0502eba3377dc453bf2b9bf778f5dd2a6bd4db18e",
+      "irep": 1142,
+      "pc": 519
+    }
+  ],
+  "paths": {
+    "1142": "/workspace/scratch/2ba727c28a66/source/chiburu-work420/diagnostic335/gems/rack-3.2.7/lib/rack/utils.rb"
+  }
+}

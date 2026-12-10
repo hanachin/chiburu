@@ -1,0 +1,9 @@
+{
+  "host/uri.wit": "519240890bda360dd0263c221be82a0e457c24b243406b393479744075aca69e",
+  "host/uri-service.mjs": "2cc346fb73a5bc2bd076cf4be60b5913483c483e5e3cc1d48c4e54dbcfa02826",
+  "host/relative-image.mjs": "2fffc0ad62e5644d77cf15eaaa0dad7b5d930642cb2ddda168834dd067a854c4",
+  "host/uri-runtime.mjs": "685a0ccd34b1eb37f43f8821b1e095c1c3b90f486fc06b16529d0b8f40c9f0d6",
+  "host/generated/uri.json": "6e9019a4abb6d2b7fca9a9b0546a214ce45b28dd69ac6aa95349bfee0f97d097",
+  "host/generated/uri-binding.mjs": "6e5c6df64324af03aa2f5b4ce93a976ee83791bc5cbc57eae2ff2e45df618143",
+  "host/generate-uri.rb": "dc996a85de5c62d3d7535a9be24d25f8ab9e9e9a62e9913019001b214f0fec2d"
+}
