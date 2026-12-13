@@ -10,10 +10,10 @@ module ChiburuPrototype
     VERSION='core-call-register-prefix-v3-reconstructed'.freeze
     SOURCE_SHA256=Digest::SHA256.file(__FILE__).hexdigest.freeze
     PATHS=%w[core_fixed_bindings.rb core_operations.rb core_operations_runtime_ir.rb
-      core_operations_runtime.rb guest_core_operations.rb guest_closures.rb
+      core_operations_runtime.rb ../../capture/core_installation.rb closure_class_contract.rb
       irep_storage_ir.rb irep_runtime_ir.rb irep_frame_ir.rb shared_frame_ir.rb
       object_vm_send_ir.rb object_builtin_native_ir.rb vm_object_parity.rb
-      array_completion_runtime.rb generic_generator.rb guest_vm.rb guest_restore.rb
+      array_completion_runtime.rb generic_generator.rb ../../capture/native_core.rb
       app_keyword_entry.rb closure_values.rb irep_body_ir.rb irep_flow_ir.rb
       source_site_ir.rb module_ir.rb module_assembly_ir.rb assembly_render_session.rb
       frame_transfer_ir.rb vm_execution_native_ir.rb generic_runtime_native_ir.rb

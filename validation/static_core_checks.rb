@@ -149,6 +149,54 @@ module StaticCoreChecks
       end
     APP
 
+    StaticRackChecks.compare('captured-method-lookup', [['x', ''], ['沖縄', '']], oracle: :cruby, body: <<~'APP')
+      module Prefix
+        def label(text)
+          'prefix/' + super(text)
+        end
+      end
+      class Parent
+        def label(text)
+          text
+        end
+        prepend Prefix
+        def secret; 'hidden'; end
+        private :secret
+        def shared; 'shared'; end
+        protected :shared
+        class_eval("def dynamic(text)\n  text + '/eval'\nend", 'virtual.rb', 23)
+      end
+      class Child < Parent
+      end
+      def call(env)
+        child = Child.new
+        [200, {}, [child.label(env['PATH_INFO']), '/', child.dynamic('ok'), '/',
+                   child.respond_to?(:secret, true).to_s, '/', child.respond_to?(:shared, true).to_s]]
+      end
+    APP
+
+    StaticRackChecks.compare('evaluated-methods', [['x', ''], ['沖縄', '']], oracle: :cruby, body: <<~'APP')
+      OFFSET = 1
+      class Probe
+        x = 37
+        eval("x += 1")
+        eval("x += 1", binding)
+        eval("def base; BASE + OFFSET; end")
+        class_eval("BASE = 1; define_method(:hi) { |s| s + (x + base).to_s }")
+        class_eval("define_method(:literal) { 42 }")
+        x += 1
+        class_eval('define_method(:adjust) { |delta| x += delta }')
+      end
+      def call(env)
+        probe = Probe.new
+        before = probe.hi(env['PATH_INFO'])
+        probe.adjust(1)
+        after = probe.hi(env['PATH_INFO'])
+        probe.adjust(-1)
+        [200, {}, [before, '/', after, '/', probe.literal.to_s]]
+      end
+    APP
+
     StaticRackChecks.compare('class-reader-after-transfer', [['/value', ''], ['/沖縄', '']], oracle: :cruby, body: <<~'APP')
       class ReaderParent; end
       class ReaderChild < ReaderParent

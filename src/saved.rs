@@ -86,7 +86,7 @@ impl HashIndex {
                     }
                     let bytes = crate::value::unhex(object["bytes"].as_str()?).ok()?;
                     if bytes.len() > 256 || !bytes.is_ascii() { return None; }
-                    // GuestVM's cached String insertion hash, reduced to int60.
+                    // The snapshot's cached String insertion hash, reduced to int60.
                     let hash = bytes.iter().fold(2_166_136_261u64, |hash, byte| {
                         (hash ^ u64::from(*byte)).wrapping_mul(16_777_619)
                     });

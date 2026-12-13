@@ -34,7 +34,9 @@ flowchart TD
     Package --> Manifest
 ```
 
-The intermediate `prepared.json` records the initialized app. The analyzer accounts for inputs that arrive with each request, such as the HTTP method or path. It generates Wasm to handle those inputs.
+Chiburu compiles Ruby files with `mrbc` and translates the linked bytecode into Ruby for initialization in `Ruby::Box`. The build saves the shared core in `core.json` and the initialized app in `application.json`. Preparing `prepared.json` combines those inputs with request constraints. The build can reuse the core when only application code changes.
+
+The analyzer accounts for inputs that arrive with each request, such as the HTTP method or path. It generates Wasm to handle those inputs.
 
 The build writes release files to `BUILD_DIR/static/release/`. `app.wasm` runs the app logic, `app.mjs` connects the Worker to Wasm, and `release.json` records the chosen execution mode and other build details.
 

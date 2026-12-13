@@ -163,6 +163,15 @@ module ChiburuPrototype
             end
           end
           call['resolution'] ||= 'dynamic' unless call['literal']
+          # These CRuby extensions call rb_require during Init_*. Link their
+          # Ruby dependencies too, even when no Ruby call site mentions them.
+          if %w[native host_initialization_api].include?(call['resolution'])
+            dependency = {'strscan'=>'strscan/strscan', 'openssl.so'=>'digest'}[call['feature']]
+            if dependency
+              file, kind = resolve('require', dependency, path)
+              queue << file if kind == 'ruby'
+            end
+          end
           @calls << call
           queue << call['resolved_path'] if call['resolved_path'] && call['resolution'] == 'ruby'
           call

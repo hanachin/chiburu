@@ -1,5 +1,11 @@
 # frozen_string_literal: true
 
+# Ruby decides whether to isolate class definitions at process startup.
+if ENV['APP'] && !ENV['PREPARED'] && File.basename($0) == 'rake' &&
+   ENV['RUBY_BOX'] != '1' && defined?(Ruby::Box) && !Ruby::Box.enabled?
+  exec({'RUBY_BOX'=>'1'}, RbConfig.ruby, $0, *ARGV)
+end
+
 require_relative 'build/native_static_pipeline'
 
 root = File.expand_path(ENV.fetch('CHIBURU_SOURCE', 'compiler/ruby'), __dir__)

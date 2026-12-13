@@ -105,6 +105,7 @@ pub enum PureOp {
     StringReverse,
     StringDeleteEdge { suffix: bool },
     StringSplitLimit,
+    Sha256Hex,
     Base64Encode { line: u32, mode: u8 },
     Base64Decode { mode: u8 },
     Base64End,
@@ -1403,6 +1404,7 @@ impl Expressions {
                 | PureOp::StringReverse
                 | PureOp::StringDeleteEdge { .. }
                 | PureOp::StringSplitLimit
+                | PureOp::Sha256Hex
                 | PureOp::Base64Encode { .. }
                 | PureOp::Base64Decode { .. }
                 | PureOp::PackInteger { .. }
@@ -1678,7 +1680,7 @@ impl Expressions {
         match value {
             Value::Bytes(_) => Some(Encoding::Utf8),
             Value::Dynamic { id, .. } => match &self.nodes[id.0 as usize] {
-                Expr::Apply { op: PureOp::Base64Encode { .. }, .. } => Some(Encoding::Utf8),
+                Expr::Apply { op: PureOp::Sha256Hex | PureOp::Base64Encode { .. }, .. } => Some(Encoding::Utf8),
                 Expr::Apply { op: PureOp::PackInteger { .. } | PureOp::Base64Decode { mode: 3 }, .. } =>
                     Some(Encoding::Binary),
                 Expr::StringCharacter { value } => self.encoding(value),

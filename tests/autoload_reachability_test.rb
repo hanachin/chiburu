@@ -58,9 +58,9 @@ class AutoloadReachabilityTest < Minitest::Test
   end
 
   def build(target, **capture)
-    env = {'APP' => @entry, 'BUILD_DIR' => @build, 'PREPARED' => nil, 'CHIBURU_VM_EXPERIMENTS' => '0',
+    env = {'APP' => @entry, 'BUILD_DIR' => @build, 'PREPARED' => nil, 'RUBY_BOX' => '1', 'CHIBURU_VM_EXPERIMENTS' => '0',
            'CHIBURU_BUILD_OPTIONS' => JSON.generate(capture: {load_path: [@dir]}.merge(capture))}
-    Open3.capture2e(env, RbConfig.ruby, '-rrake', '-e', 'Rake.application.run', '--', target, chdir: ROOT)
+    Open3.capture2e(env, 'rake', target, chdir: ROOT)
   end
 
   def assert_loaded(names)

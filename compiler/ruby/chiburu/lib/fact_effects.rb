@@ -203,9 +203,9 @@ module ChiburuPrototype
       'lib/vm_execution_ext.rb' => 'dd58a47379d31621e7a644bd92c15d018c9d88cbd3d40f9480c4b631eb7c33f5',
       'lib/vm_exception_ext.wat' => '5e317967e1dff9908c03b9acb54fe10cbee0a5adc676534a42a1432f280c3a64',
       'lib/vm_catch_ext.wat' => '5e317967e1dff9908c03b9acb54fe10cbee0a5adc676534a42a1432f280c3a64',
-      'lib/guest_closures.rb' => '6b20d39cd8a6b450beaf9a09e2f8d787bc627da714689cdd319a636c4bbd2a70',
-      'lib/guest_core_definitions.rb' => '1c58c6ccd19eef77edb528c029615843c226b18658febe8757cf01de708f8716',
-      'lib/guest_init_runtime_apis.rb' => 'eb16cba838c734f27157c5e8900046913104acd593b58525250f819cb9a99a8c',
+      'lib/closure_class_contract.rb' => '40fd95eae56a33c305587056b887029f30533cf73d7f5f6c7fc10d2d8de9f54c',
+      '../capture/native_rite_runtime.rb' => '0eb5ba88fb28e3f318fcb087d412171ba45fe5ca3a0dd4112048a1e2219adeeb',
+      '../capture/native_release.rb' => '98f6947a803ba9ccccc1bbfbe52f630ccf1e1d541083d9273efdf2885ddfaa96',
       'lib/host_codec_entry_contract.rb' => '7d4fea38c23cc33d86c5156a7ec54106a87003e9df4427b4d08332b87568d47c',
       'lib/native_runtime_edge_audit.rb' => '37b515f6c5d74802bf21ae70f1b0b5bd025fda33b0f72237046210903ebce0f3'
     }.sort.to_h.freeze

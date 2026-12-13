@@ -154,6 +154,7 @@ mod string_padding;
 mod string_repeat;
 mod string_replace;
 mod string_transforms;
+mod extension_adapters;
 mod string_substitution;
 mod string_units;
 mod string_web;

@@ -16,6 +16,17 @@ rake check:regressions
 
 このタスクは Ruby の基本機能、Rack の入出力、JSON、Cloudflare D1 と Access などを確認します。個別のタスクは `rake -T check` で確認できます。
 
+ソースからのビルドには CRuby 4.0 の実験的機能 `Ruby::Box` を使います。Nix の開発環境では `RUBY_BOX=1` が設定されます。Ruby から直接コンパイラを呼ぶ場合も、プロセスの起動前に設定してください。
+
+| 確認したい動作 | タスク |
+| --- | --- |
+| ファイルの読み込み、初期化、IR への変換 | `rake check:file_bodies check:native_rite` |
+| 動的に定義したメソッドの Wasm と CRuby での動作 | `rake check:core` |
+| C 拡張と Wasm 互換実装 | `rake check:extension_adapters` |
+| Articles API と Sinatra ブログのリリースビルドと HTTP 応答 | `rake check:box_sinatra` |
+
+最後のタスクは `check:regressions` とは別に実行します。
+
 ## ビルドの途中を確認する
 
 ビルドへの入力と各工程の出力は [アーキテクチャ](architecture.ja.md#ビルドの流れ) で確認できます。

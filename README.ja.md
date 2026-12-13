@@ -26,6 +26,8 @@ Chiburu の名前は、沖縄の言葉で「頭」を意味する「チブルー
 同梱サンプルのビルド結果は、各サンプルの `build/` に出力します。
 Linux または Apple Silicon の macOS で、Flakes を有効にした Nix を使います。リポジトリのルートから始めます。
 
+信頼できるアプリと依存ライブラリだけをビルドしてください。[初期化](docs/mruby.ja.md)では、それらの Ruby コードがビルド環境のファイルやネットワークにアクセスできます。
+
 ```sh
 nix develop
 pnpm install --frozen-lockfile

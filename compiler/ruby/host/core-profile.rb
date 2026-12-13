@@ -14,7 +14,7 @@ end
 class Encoding
   # Libraries may use this descriptor as a constant or table key even when
   # the request path never transcodes ISO-2022-JP data.
-  ISO_2022_JP = new("ISO-2022-JP").freeze
+  ISO_2022_JP = new("ISO-2022-JP").freeze unless const_defined?(:ISO_2022_JP)
   def dummy?
     equal?(ISO_2022_JP)
   end

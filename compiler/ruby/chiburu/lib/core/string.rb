@@ -694,9 +694,6 @@ class String
     result
   end
   alias __string_replacement __core_ruby_string_replacement
-  # Initialization GuestVM specializes this hook to expose substitution
-  # match data to the calling block. Other execution paths use the existing
-  # backreference setter so their ordinary VM dispatch remains connected.
   def __chiburu_backref_substitution_set(value); __chiburu_backref_set(value); end
   private :__chiburu_backref_substitution_set
   def __string_sub(pattern,replacements,global)

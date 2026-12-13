@@ -25,6 +25,8 @@ Chiburu takes its name from *chiburuu*, the Okinawan word for “head.”
 
 Use Nix with flakes enabled on Linux or Apple Silicon macOS. Start at the repository root. Each example writes its build output to its own `build/` directory.
 
+Build only trusted apps and dependencies. [Initialization](docs/mruby.md) runs their Ruby code on the build machine, with access to files and the network.
+
 ```sh
 nix develop
 pnpm install --frozen-lockfile

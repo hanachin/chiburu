@@ -2,7 +2,7 @@
 
 # How Chiburu uses mruby
 
-Chiburu uses mruby 4.0's compiler, `mrbc`, to turn Ruby source into bytecode. During the build, Chiburu's Ruby interpreter runs on CRuby and initializes the app. The Rust compiler then analyzes request handling from the initialized state. See the [architecture overview](architecture.md).
+Chiburu uses mruby 4.0's compiler, `mrbc`, to turn Ruby source into bytecode. During the build, Chiburu transpiles linked bytecode to Ruby and initializes the app inside CRuby’s `Ruby::Box`. The Rust compiler then analyzes request handling from the initialized state. See the [architecture overview](architecture.md).
 
 ## Build the app and its Gemfile dependencies together
 
@@ -15,7 +15,7 @@ flowchart TD
     Prep["Preprocess Ruby"]
     Mrbc["Compile each file with mrbc"]
     Bundle["RITE bytecode and file lookup table"]
-    Init["Initialize in a Ruby interpreter"]
+    Init["Generate Ruby and initialize"]
     Prepared["prepared.json"]
     Rust["Analyze requests and generate Wasm in Rust"]
 
@@ -28,7 +28,7 @@ flowchart TD
 
 Bundler resolves gems and load paths on the build machine. Chiburu uses them with the app source to find files referenced by `require` and `require_relative`. The diagram shows what each stage depends on. The Rake tasks may preprocess ERB or `config.ru` earlier.
 
-`mrbc` compiles each Ruby file into RITE bytecode. Chiburu bundles the bytecode and maps each source path to its entry instructions. A `require` during initialization uses that table to find and execute the file and records that the file has been loaded. Gem support depends on the Ruby features and libraries your app uses. C extensions require a corresponding implementation in Chiburu.
+`mrbc` compiles each Ruby file into RITE bytecode. Chiburu bundles the bytecode and maps each source path to its entry instructions. A `require` during initialization uses that table to find and execute the file and records that the file has been loaded. Gem support depends on the Ruby features and libraries your app uses.
 
 ## Transformation examples
 
@@ -71,11 +71,26 @@ RETURN  R3
 
 The instructions load the string literal, move the argument `name`, call `+`, and return its result. mruby handles the rules for compiling Ruby syntax. Chiburu determines the target of `SEND` from the receiver information available at initialization or runtime.
 
+## Generate methods during initialization
+
+In this example, `class_eval` defines `message` at build time. The value of `prefix` is known during initialization. A request can supply `name` later.
+
+```ruby
+class Greeting
+  prefix = "Hello"
+  class_eval('define_method(:message) { |name| "#{prefix}, #{name}!" }')
+end
+```
+
+The generated Ruby synchronizes the caller’s local variables with a CRuby `Binding` when it runs `eval`. Chiburu extracts the bodies of methods defined in strings, compiles them with `mrbc`, and links them into the IR with the variables they capture. Methods that capture the same variable can observe each other’s changes within a request.
+
+Wasm cannot evaluate new Ruby strings during a request. The build also fails if Chiburu cannot save an intermediate block’s local variable, as in `class_eval("1.times { |n| define_method(:value) { n } }")`.
+
 ## Pass initialized state from Ruby to Rust
 
-`InitializationVM` interprets RITE instructions in Ruby. It defines classes, registers methods, reads and writes constants, and runs blocks. It records the results in Chiburu's objects and method tables. Sinatra route declarations, for example, run as ordinary Ruby method calls during initialization. Rust can analyze the resulting route table and route bodies.
+The generated Ruby runs class definitions, inheritance and method calls on CRuby. Chiburu associates constant reads and object changes with the original instructions. It saves classes, methods, closures and object references in the IR. Sinatra route declarations run at this stage.
 
-Using RITE lets the interpreter record which instructions belong to each method or block and which objects those blocks capture. Rust uses the same instruction format, so the saved state does not depend on CRuby's internal object or bytecode layout. The Ruby interpreter handles initialization without embedding mruby's C virtual machine in the build.
+C extensions loaded during initialization stay on the build machine. For example, a build-time call to `OpenSSL::Digest::SHA256.hexdigest` can leave a string in the saved state. If request handling calls the same method, Rust selects a compatible Wasm implementation. Support for native state and methods depends on the extension. Only build trusted code because `Ruby::Box` allows filesystem and network access.
 
 Rust takes the initialized state and instructions in `prepared.json`. It uses values already known at build time, such as the route table, while retaining the operations needed for runtime inputs such as URLs and request bodies. On the static AOT path, Workers handle requests with the generated Wasm.
 
@@ -85,5 +100,8 @@ Chiburu also runs `mruby` as the reference for compatibility tests. That executa
 
 - [Find Ruby source dependencies](../compiler/ruby/chiburu/lib/source_loader_plan.rb)
 - [Compile files and initialize the app](../compiler/ruby/capture/project_capture.rb)
-- [Initialization interpreter](../compiler/ruby/capture/initialization_vm.rb)
+- [Generate Ruby file bodies](../compiler/ruby/capture/native_rite.rb)
+- [Record calls and local variables during initialization](../compiler/ruby/capture/native_rite_runtime.rb)
+- [Generate the shared core](../compiler/ruby/capture/native_core.rb)
+- [Convert the initialized state to IR](../compiler/ruby/capture/native_release.rb)
 - [Build task that calls the Rust compiler](../build/native_static_pipeline.rb)

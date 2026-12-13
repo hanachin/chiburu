@@ -3,7 +3,7 @@ require 'digest'
 require 'json'
 require 'open3'
 require 'tmpdir'
-require_relative 'guest_vm'
+require_relative 'capture_support'
 require_relative 'core_library_source'
 
 module ChiburuPrototype
@@ -180,25 +180,8 @@ module ChiburuPrototype
     end
 
     def self.capture_source(source, mrbc)
-      snapshot = nil
-      Dir.mktmpdir('chiburu-core-semantic') do |directory|
-        core_source = File.join(directory, 'core.rb')
-        core_binary = File.join(directory, 'core.mrb')
-        app_source = File.join(directory, 'bootstrap.rb')
-        app_binary = File.join(directory, 'bootstrap.mrb')
-        File.write(core_source, source)
-        File.write(app_source, BOOTSTRAP_SOURCE)
-        [ [core_source, core_binary], [app_source, app_binary] ].each do |input, output|
-          result, status = Open3.capture2e(mrbc, '-o', output, input)
-          raise Unsupported, "core semantic RITE compile failed: #{result}" unless status.success?
-        end
-        vm = GuestVM.new(File.binread(app_binary))
-        vm.install_core(File.binread(core_binary))
-        # This is the synthetic bootstrap above, not a captured app initializer.
-        vm.run_initialization
-        snapshot = JSON.parse(JSON.generate(vm.snapshot))
-      end
-      snapshot
+      require_relative '../../capture/core_capture'
+      RubyIR::CoreCapture.capture(source, mrbc).snapshot
     end
 
     def self.load_registry

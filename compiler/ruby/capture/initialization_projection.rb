@@ -5,6 +5,8 @@ module ChiburuPrototype
   # Projection into the IR image builder, never a serialized snapshot.
   # Original feature checks and publication order are intentionally preserved.
   module InitializationProjection
+    STRING_APIS=%w[split length size bytesize getbyte setbyte byteslice bytesplice [] []= slice slice! b dup clone empty? ascii_only? encoding force_encoding encode encode! to_s to_str + * << concat append_as_bytes prepend replace initialize_copy clear +@ -@ index rindex byteindex byterindex include? start_with? end_with? partition rpartition delete_prefix delete_prefix! delete_suffix delete_suffix! insert reverse reverse! upcase upcase! downcase downcase! capitalize capitalize! swapcase swapcase! casecmp casecmp? lstrip lstrip! rstrip rstrip! strip strip! chop chop! chomp chomp! ljust rjust center bytes chars codepoints ord chr lines count delete delete! squeeze squeeze! tr tr! tr_s tr_s! sub sub! gsub gsub! succ succ! next next! to_i to_f hex oct dump to_sym intern each_byte each_char each_codepoint each_line upto].freeze
+    ARRAY_EXT_ENUMS=%w[each each_index map collect map! collect! select filter reject reverse_each delete_if reject! keep_if select! filter! bsearch bsearch_index permutation combination repeated_combination repeated_permutation find rfind sort_by sort_by!].freeze
     def project_legacy_keys(data)
       return data unless @key_shadow_sources && !@key_shadow_sources.empty?
       # Legacy ID relocation at the output boundary; preserve its recursive
@@ -123,12 +125,12 @@ module ChiburuPrototype
       data
     end
     def project_string
-      @object_graph_used=true if @rite.records.any?{|r|(r[:symbols]&GuestStringCore::STRING_APIS).any? || (r[:symbols].include?('String') && r[:symbols].include?('new'))} && @heap.values.any?{|o|o['kind']=='String'}
+      @object_graph_used=true if @rite.records.any?{|r|(r[:symbols]&STRING_APIS).any? || (r[:symbols].include?('String') && r[:symbols].include?('new'))} && @heap.values.any?{|o|o['kind']=='String'}
       project_array
     end
     def project_array
       @object_graph_used=true if @rite.records.any?{|record|(record[:symbols] & %w[join size length empty? chomp chop reverse to_i to_int ceil floor round truncate succ next pred abs zero? positive? negative? odd? even? to_sym intern]).any?}
-      @object_graph_used=true if @heap.values.any?{|v|v['kind']=='Array'} && @rite.records.any?{|r|(r[:symbols] & (GuestArrayExt::ARRAY_EXT_ENUMS+%w[rotate rotate! uniq uniq! fill fetch fetch_values product transpose to_h compact compact! flatten! intersection union difference intersect? append prepend deconstruct assoc rassoc values_at insert slice! to_a entries])).any?}
+      @object_graph_used=true if @heap.values.any?{|v|v['kind']=='Array'} && @rite.records.any?{|r|(r[:symbols] & (ARRAY_EXT_ENUMS+%w[rotate rotate! uniq uniq! fill fetch fetch_values product transpose to_h compact compact! flatten! intersection union difference intersect? append prepend deconstruct assoc rassoc values_at insert slice! to_a entries])).any?}
       project_hash
     end
     def project_hash

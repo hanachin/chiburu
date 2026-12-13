@@ -2,6 +2,7 @@ require 'minitest/autorun'
 require 'tmpdir'
 require_relative '../../capture/project_capture'
 require_relative '../compiler_entry'
+require_relative '../initialization_peer'
 class WITBootstrapCaptureTest < Minitest::Test
  def test_bootstrap_can_compile_atomic_regexp_before_entry
   Dir.mktmpdir do |dir|
@@ -33,7 +34,7 @@ class WITBootstrapCaptureTest < Minitest::Test
   Dir.mktmpdir do |dir|
    entry=File.join(dir,'entry.rb')
    File.write(entry,"Regexp.new('(')\n")
-   assert_raises(ChiburuPrototype::GuestVM::GuestRaised){ChiburuWIT.capture_rack(entry)}
+   assert_raises(RegexpError){ChiburuWIT.capture_rack(entry)}
    assert_same marker,Thread.current[:chiburu_wit_initialization_peers]
    assert_equal :outer,Thread.current[:chiburu_wit_rack_entry]
    assert ObjectSpace.each_object(ChiburuWIT::InitializationPeer).all?{|peer|!peer.instance_variable_get(:@wait).alive?}

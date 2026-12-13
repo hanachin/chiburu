@@ -12,12 +12,12 @@ module RackRelease
     options = {
       'APP' => source,
       'BUILD_DIR' => directory,
-      'PREPARED' => nil,
+      'PREPARED' => nil, 'RUBY_BOX' => '1',
       'APP_ENV' => 'production',
       'RACK_ENV' => 'production',
       'CHIBURU_VM_EXPERIMENTS' => '0'
     }.merge(environment)
-    output, status = Open3.capture2e(options, RbConfig.ruby, '-rrake', '-e', 'Rake.application.run', '--',
+    output, status = Open3.capture2e(options, 'rake',
                                     'static:release', chdir: ROOT)
     unless status.success?
       compile_log = File.join(directory, 'static', 'compile.log')

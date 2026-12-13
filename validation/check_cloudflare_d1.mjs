@@ -8,7 +8,13 @@ const release = process.argv[2];
 const {instantiate} = await import(pathToFileURL(join(release, "app.mjs")));
 const wasm = await WebAssembly.compile(await readFile(join(release, "app.wasm")));
 const imports = WebAssembly.Module.imports(wasm);
-assert.deepEqual(imports.map(item => item.name), ["execute"]);
+const text = imports.filter(item => item.module === "chiburu:text/v1");
+const services = imports.filter(item => item.module !== "chiburu:text/v1");
+assert.deepEqual(services.map(item => item.name), ["execute"]);
+assert.match(services[0].module, /^chiburu:cloudflare\/d1@/);
+assert.deepEqual(text.map(item => item.name), process.argv.includes("--d1-only") ? [] : [
+  "size", "write", "characters", "equal", "trim-unchanged", "equal-bytes", "concat-bytes", "slice", "concat",
+]);
 
 function databaseAdapter(firstTitle) {
   const db = new DatabaseSync(":memory:");

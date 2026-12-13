@@ -30,7 +30,7 @@ module ChiburuPrototype
     }.freeze
     module_function
     def source_digest
-      paths=[__FILE__,*FixedCoreCallFrames.source_paths,*%w[callable_body_closure.rb opcode_register_effects.rb generic_reachability.rb core_operations.rb guest_core_operations.rb closure_values.rb app_keyword_entry.rb].map{|p|File.join(__dir__,p)}]
+      paths=[__FILE__,*FixedCoreCallFrames.source_paths,*%w[callable_body_closure.rb opcode_register_effects.rb generic_reachability.rb core_operations.rb ../../capture/core_installation.rb closure_values.rb app_keyword_entry.rb].map{|p|File.join(__dir__,p)}]
       Digest::SHA256.hexdigest(paths.map{|p|[p,File.binread(p)]}.to_json)
     end
     def unsafe_registers(record,records)
@@ -244,22 +244,4 @@ module ChiburuPrototype
        'sites'=>plans,'interface_conversion_calls_fixed'=>false,'deletion_authority'=>false}
     end
   end
-  module GuestCoreIntrinsicLinker
-    def install_core(bytes)
-      super
-      ids={};todo=Array(@installed_core_roots).dup
-      until todo.empty?
-        id=todo.pop;next if ids[id];ids[id]=true;todo.concat(@rite.records.fetch(id).fetch(:children))
-      end
-      owners=Hash.new{|h,k|h[k]=[]}
-      @installed_core_methods.each{|name,id|owners[id] << name.split('#',2).first}
-      @core_fixed_definitions.each_value{|d|owners[d['id']] << d['owner']}
-      @core_intrinsic_linkage=CoreIntrinsicLinker.link!(@rite.records,ids:ids.keys,method_owners:owners,fixed_definitions:@core_fixed_definitions)
-      self
-    end
-    def snapshot
-      super.merge('core_intrinsic_linkage'=>@core_intrinsic_linkage)
-    end
-  end
-  GuestVM.prepend(GuestCoreIntrinsicLinker)
 end

@@ -13,11 +13,15 @@ module ChiburuPrototype
 
       class Store
         attr_reader :program, :generation, :source, :core_rite, :bodies, :metadata
-        def initialize(payload, mrbc:)
+        def initialize(payload, mrbc:, captured: nil)
           raise Invalid, 'unsupported core build artifact' unless payload.fetch('schema') == SCHEMA
           @mrbc = File.expand_path(mrbc)
           @source = payload.fetch('source').freeze
-          @program = Program.new(payload.fetch('snapshot'))
+          snapshot = payload.fetch('snapshot')
+          if captured && !(captured.instance_of?(Program) && captured.snapshot.equal?(snapshot))
+            raise Invalid, 'core program does not own the artifact snapshot'
+          end
+          @program = captured || Program.new(snapshot)
           @core_rite = Base64.strict_decode64(payload.fetch('core_rite')).freeze
           @generation = RubyIR.copy(payload.fetch('generation'))
           @bodies = RubyIR.copy(payload.fetch('bodies'))
@@ -36,7 +40,7 @@ module ChiburuPrototype
         source = CoreLibrarySource.source
         binary = nil
         program = CoreCapture.capture(source, mrbc) { |bytes| binary = bytes }
-        CoreFingerprintFacts.within do
+        payload = CoreFingerprintFacts.within do
           snapshot = program.snapshot
           bodies = program.functions.keys.to_h { |id| [id.to_s, CoreSemanticUpgrade.fingerprint(snapshot, id)] }
           metadata = program.functions.keys.to_h { |id| [id.to_s, CoreSemanticUpgrade.metadata_fingerprint(snapshot, id)] }
@@ -46,6 +50,8 @@ module ChiburuPrototype
            # used as a Rake dependency or compared to the selected executable.
            'generation'=>CoreSemanticUpgrade.generation(snapshot, source:source, mrbc:mrbc)}
         end
+        yield Store.new(payload, mrbc: mrbc, captured: program) if block_given?
+        payload
       end
       def self.current
         value = Thread.current[SLOT]
@@ -60,7 +66,7 @@ module ChiburuPrototype
         Thread.current[SLOT] = prior
       end
       def self.binding
-        [SLOT, SCHEMA, self, Store, Reference, Capture, Project]
+        [SLOT, SCHEMA, self, Store, Reference, Capture]
       end
 
       module Reference
@@ -96,17 +102,8 @@ module ChiburuPrototype
           super
         end
       end
-      module Project
-        private
-        def compile_core(source_path, binary_path)
-          store = CoreBuildArtifact.current
-          return super unless store&.matches?(@mrbc)
-          File.binwrite(binary_path, store.core_rite)
-        end
-      end
     end
     CoreCapture.singleton_class.prepend(CoreBuildArtifact::Capture)
-    ProjectCapture.prepend(CoreBuildArtifact::Project)
   end
   CoreSemanticUpgrade.singleton_class.prepend(RubyIR::CoreBuildArtifact::Reference)
 end

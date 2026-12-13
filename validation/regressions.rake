@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require_relative 'regression_suites'
 require_relative 'static_core_checks'
 require_relative 'static_core_profile_checks'
 require_relative 'static_hash_checks'
@@ -17,7 +18,22 @@ namespace :check do
 
   desc 'Check reachable constant reads and selected autoloads against the Wasm release'
   task autoload: :compiler do
-    sh RbConfig.ruby, File.join(RackRelease::ROOT, 'tests', 'autoload_reachability_test.rb')
+    sh ENV.fetch('RUBY', RbConfig.ruby), File.join(RackRelease::ROOT, 'tests', 'autoload_reachability_test.rb')
+  end
+
+  desc 'Capture linked RITE in Ruby::Box and verify the resulting IR'
+  task :native_rite do
+    sh({'RUBY_BOX'=>'1'}, ENV.fetch('RUBY', RbConfig.ruby), File.join(RackRelease::ROOT, 'tests', 'native_rite_test.rb'))
+  end
+
+  desc "Check initialization and request-time extension adapters"
+  task extension_adapters: :compiler do
+    sh ENV.fetch("RUBY", RbConfig.ruby), File.join(RackRelease::ROOT, "tests", "extension_adapters_test.rb")
+  end
+
+  desc 'Check transpiled initialization file bodies'
+  task :file_bodies do
+    sh({'RUBY_BOX'=>'1'}, ENV.fetch('RUBY', RbConfig.ruby), File.join(RackRelease::ROOT, 'tests', 'file_bodies_test.rb'))
   end
 
   desc 'Run the Rust compiler regression tests'
@@ -161,5 +177,5 @@ namespace :check do
   end
 
   desc 'Run the Rust, Rack, Cloudflare and optimizer regressions'
-  task regressions: %i[rust autoload core hash string json_symbol_keys cloudflare rack_http request_delegates erb_views optimizer host_strings method_reanalysis native_call_specialization regexp_affix_capture review_plan contracts diagnostics]
+  task regressions: RegressionSuites::TASKS
 end

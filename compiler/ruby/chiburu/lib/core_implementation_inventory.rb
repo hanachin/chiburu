@@ -19,7 +19,7 @@ module ChiburuPrototype
     end
     def digest(path) = Digest::SHA256.file(path).hexdigest
     def dependencies
-      %w[core_implementation_inventory.rb core_intrinsic_linker.rb core_library_source.rb core_operations.rb core_fixed_bindings.rb core_semantic_upgrade.rb ruby_reentry_contracts.rb ruby_reentry_contracts.json guest_core_operations.rb core_operations_runtime_ir.rb].map{|n|File.join(__dir__,n)}+FixedCoreCallFrames.source_paths
+      %w[core_implementation_inventory.rb core_intrinsic_linker.rb core_library_source.rb core_operations.rb core_fixed_bindings.rb core_semantic_upgrade.rb ruby_reentry_contracts.rb ruby_reentry_contracts.json ../../capture/core_installation.rb core_operations_runtime_ir.rb].map{|n|File.join(__dir__,n)}+FixedCoreCallFrames.source_paths
     end
     def standard_signatures
       root=File.expand_path('../reference-source/rbs-3.10.0/core',__dir__)

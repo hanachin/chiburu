@@ -10,7 +10,7 @@ pub fn captured_program(mut raw: J) -> Result<J, String> {
         .map(J::take)
         .ok_or("capture snapshot must be an object")?;
     if snapshot["mrbc_format"] != "RITE0400" {
-        return Err("GuestVM capture must include RITE0400 metadata".into());
+        return Err("capture must include RITE0400 metadata".into());
     }
     let bytes = decode_rite(raw["rite"].as_str().ok_or("invalid RITE0400 base64")?)?;
     validate_rite_envelope(&bytes)?;
@@ -18,25 +18,25 @@ pub fn captured_program(mut raw: J) -> Result<J, String> {
         use sha2::{Digest, Sha256};
         let actual = format!("{:x}", Sha256::digest(&bytes));
         if digest.as_str() != Some(actual.as_str()) {
-            return Err("GuestVM capture RITE0400 bundle digest mismatch".into());
+            return Err("capture RITE0400 bundle digest mismatch".into());
         }
     }
     if std::env::var_os("CHIBURU_CORE_SEMANTIC_UPGRADE").is_some_and(|v| v == "1") {
-        return Err("GuestVM capture requests a core semantic upgrade".into());
+        return Err("capture requests a core semantic upgrade".into());
     }
     let named = "Regexp#named_captures";
     if !snapshot["core_methods"][named].is_u64() && !snapshot["methods"][named].is_u64() {
-        return Err("GuestVM capture needs a legacy Regexp core graft".into());
+        return Err("capture needs a legacy Regexp core graft".into());
     }
     let has_entries = |value: &J| !value.is_null() && !value.as_array().is_some_and(Vec::is_empty);
     if has_entries(&snapshot["source_loader"]["autoloads"])
         || has_entries(&snapshot["constant_autoloads"])
     {
-        return Err("GuestVM capture needs autoload preparation".into());
+        return Err("capture needs autoload preparation".into());
     }
     validate_environment_sites(&snapshot)?;
     if has_entries(&snapshot["source_loader"]["environment_sites"]) {
-        return Err("GuestVM capture needs environment reachability proof".into());
+        return Err("capture needs environment reachability proof".into());
     }
     Ok(snapshot)
 }
@@ -197,6 +197,8 @@ pub fn program_input(mut raw: J) -> Result<J, String> {
         "objects",
         "ireps",
         "method_native_aliases",
+        "extension_adapters",
+        "extension_methods",
         "method_closures",
         "core_methods",
         "method_visibility",

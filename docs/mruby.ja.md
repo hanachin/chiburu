@@ -2,7 +2,7 @@
 
 # Chiburu が mruby を使うところ
 
-Chiburu は mruby 4.0 のコンパイラ `mrbc` で Ruby ソースをバイトコードに変換します。ビルド時の初期化は、CRuby 上で動く Chiburu の Ruby 製インタープリターが担当します。Rust のコンパイラは、その初期化で得た状態からリクエスト処理を解析します。[アーキテクチャ](architecture.ja.md)
+Chiburu は mruby 4.0 のコンパイラ `mrbc` で Ruby ソースをバイトコードに変換します。ビルド時には、リンクした命令列から Ruby を生成し、CRuby の `Ruby::Box` 内でアプリを初期化します。Rust のコンパイラは、その初期化で得た状態からリクエスト処理を解析します。[アーキテクチャ](architecture.ja.md)
 
 ## Gemfile とアプリを一つのビルドにまとめる
 
@@ -15,7 +15,7 @@ flowchart TD
     Prep["Ruby ソースを前処理"]
     Mrbc["mrbc でファイルごとに変換"]
     Bundle["RITE バイトコードと読み込み先の対応表"]
-    Init["Ruby 製インタープリターで初期化"]
+    Init["Ruby ファイルを生成して初期化"]
     Prepared["prepared.json"]
     Rust["Rust でリクエスト処理を解析・Wasm を生成"]
 
@@ -28,7 +28,7 @@ flowchart TD
 
 Bundler はビルド側で使う Gem とその読み込みパスを解決します。Chiburu は、その情報とアプリのソースを使い、`require` や `require_relative` で参照されるファイルを調べます。図は処理の依存関係を示しています。実際の Rake タスクでは、ERB 展開や `config.ru` の前処理を先に行う場合もあります。
 
-`mrbc` は Ruby のファイルを一つずつ、RITE 形式に変換します。Chiburu はバイトコードをまとめ、各ファイルのパスと先頭の命令列を対応付けます。初期化中に `require` が呼ばれると、その表からバイトコードを探して実行し、読み込み済みかどうかを記録します。Gemfile にある Gem を利用できるかは、アプリが使う Ruby の機能やライブラリに依存します。C 拡張が必要な場合は、Chiburu に対応する実装が必要です。
+`mrbc` は Ruby のファイルを一つずつ、RITE 形式に変換します。Chiburu はバイトコードをまとめ、各ファイルのパスと先頭の命令列を対応付けます。初期化中に `require` が呼ばれると、その表から実行するファイル本体を選び、読み込み済みかどうかを記録します。Gemfile にある Gem を利用できるかは、アプリが使う Ruby の機能やライブラリに依存します。
 
 ## 変換例
 
@@ -71,13 +71,28 @@ RETURN  R3
 
 文字列リテラルを置き、引数 `name` を移し、`+` を呼び、結果を返します。ソースの構文を命令にする規則は mruby に任せられます。Chiburu は `SEND` がどのメソッドを呼ぶか、初期化で分かる受信者や実行時の値に応じて扱います。
 
+## 初期化時にメソッドを生成する
+
+次の例では、ビルド時に `class_eval` が `message` を定義します。`prefix` は初期化時に決まりますが、`name` にはリクエストから得た値を渡せます。
+
+```ruby
+class Greeting
+  prefix = "Hello"
+  class_eval('define_method(:message) { |name| "#{prefix}, #{name}!" }')
+end
+```
+
+生成した Ruby は、`eval` の呼び出し元のローカル変数と CRuby の `Binding` の間で値を読み書きします。Chiburu は文字列から定義されたメソッドの本体を取り出して `mrbc` でコンパイルし、参照する変数と一緒に IR に組み込みます。複数のメソッドが同じ変数を参照する場合、同じリクエスト内で変更を共有できます。
+
+リクエスト中に新しい文字列を Ruby として評価することはできません。また、`class_eval("1.times { |n| define_method(:value) { n } }")` のように、途中のブロックの変数を保存できない場合はビルドが失敗します。
+
 ## Ruby で実行して得た状態を Rust に渡す
 
-初期化を担当する `InitializationVM` は、RITE の命令を Ruby で解釈します。クラス定義、メソッド登録、定数の読み書き、ブロックの実行などを行い、Chiburu が管理するオブジェクトやメソッド表に結果を残します。たとえば Sinatra のルート宣言は、初期化中に Ruby のメソッド呼び出しとして実行されます。宣言をコンパイラが個別に読み取る必要はなく、実行後のルート表と処理本体を解析に渡せます。
+生成した Ruby は、クラス定義、継承、メソッド呼び出しを CRuby 上で実行します。定数参照やオブジェクトの変更を元の命令位置と対応付け、初期化後のクラス、メソッド、クロージャ、オブジェクトの参照関係を IR に保存します。たとえば Sinatra のルート宣言はこの段階で実行されます。
 
-この構成に必要なのは、初期化の意味を再現し、結果を取り出せる Ruby 製インタープリターです。mruby 本体の C 製 VM をビルド時の実行器として組み込む工程はありません。Chiburu 自身が値や読み込み状態を管理するため、初期化で作られた値と、その値を参照するメソッドやブロックを Rust が読める形で保存できます。
+初期化中に読み込んだ C 拡張は Wasm に含まれません。たとえば `OpenSSL::Digest::SHA256.hexdigest` を初期化時に呼ぶと、その結果を文字列として保存できます。リクエスト処理から同じメソッドを呼ぶ場合は、Rust が Wasm 用の互換実装を選びます。C 拡張の内部状態や任意のメソッドを移植できるわけではありません。`Ruby::Box` はファイルやネットワークへのアクセスを制限しないため、信頼できるコードだけをビルドしてください。
 
-Rust は `prepared.json` にある初期化済みの状態と命令列を起点にします。ルート表のようにすでに決まった値を解析に使い、URL や本文のようにリクエストまで分からない値に必要な処理を Wasm に残します。静的AOTでは、Worker がリクエストを受け取るたびに、このリポジトリの初期化用インタープリターを動かす必要はありません。
+Rust は `prepared.json` にある初期化済みの状態と命令列を起点にします。ルート表のようにすでに決まった値を解析に使い、URL や本文のようにリクエストまで分からない値に必要な処理を Wasm に残します。静的AOTでは、Worker がリクエストを受け取るたびに、ビルド時の初期化を繰り返す必要はありません。
 
 mruby は互換性試験の参照実装にも使います。バイトコード生成に使う `mrbc` と、Ruby の振る舞いを比較するために実行する `mruby` は別の役割です。[Ruby の対応範囲](ruby-compatibility.ja.md)
 
@@ -85,5 +100,8 @@ mruby は互換性試験の参照実装にも使います。バイトコード�
 
 - [依存する Ruby ファイルを調べる処理](../compiler/ruby/chiburu/lib/source_loader_plan.rb)
 - [ファイルごとの変換と初期化の組み立て](../compiler/ruby/capture/project_capture.rb)
-- [初期化インタープリター](../compiler/ruby/capture/initialization_vm.rb)
+- [Ruby ファイルの生成](../compiler/ruby/capture/native_rite.rb)
+- [初期化中の呼び出しと変数の記録](../compiler/ruby/capture/native_rite_runtime.rb)
+- [共通コアの生成](../compiler/ruby/capture/native_core.rb)
+- [初期化結果の IR への変換](../compiler/ruby/capture/native_release.rb)
 - [Rust のコンパイラを呼ぶビルドタスク](../build/native_static_pipeline.rb)

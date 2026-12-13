@@ -1,0 +1,797 @@
+# frozen_string_literal: true
+# Loaded in a fresh Box alongside the generated functions.
+class ::Chiburu
+  def self.run(app)
+    ::NativeRiteRuntime.app = app
+  end
+end
+
+module ::NativeRiteRuntime
+  extend self
+  attr_accessor :app
+
+  @loaded = {}
+  @autoloads = {}
+  @loader_events = []
+  @events = []
+  @visibility = {}
+  @visibility_edits = {}.compare_by_identity
+  @module_function = {}
+  @closures = {}.compare_by_identity
+  @ruby2 = {}
+  @definitions = {}
+  @generated = {}
+  @eval_sources = {}.compare_by_identity
+  @bindings = {}.compare_by_identity
+  @eval_contexts = {}.compare_by_identity
+  @eval_selectors = {}
+  @declared = {}.compare_by_identity
+  @unbound = {}.compare_by_identity
+  @constants = {}
+  @extensions = []
+  @extension_roots = {}
+  @extension_methods = {}
+  @adapters = {}
+  @objects = {}.compare_by_identity
+  @main = TOPLEVEL_BINDING.receiver
+
+  # Save core operations before application classes have a chance to hide
+  # reflection methods. Identity slots are shared with the event stream.
+  SEND = BasicObject.instance_method(:__send__)
+  FROZEN = Object.instance_method(:frozen?)
+  TYPE = Object.instance_method(:class)
+  IVARS = Object.instance_method(:instance_variables)
+  READ = Object.instance_method(:instance_variable_get)
+  WRITE = Object.instance_method(:instance_variable_set)
+  NAME = Module.instance_method(:name)
+  ISEQ = RubyVM::InstructionSequence
+  INSTANCE_METHOD = Module.instance_method(:instance_method)
+  SINGLETON = Object.instance_method(:singleton_class)
+  PROTECTED_METHODS = Module.instance_method(:protected_instance_methods)
+  METHODS = Module.instance_method(:instance_methods)
+  UNDEFINED_METHODS = Module.instance_method(:undefined_instance_methods)
+  PRIVATE_METHODS = Module.instance_method(:private_instance_methods)
+  CLASS_VARIABLES = Module.instance_method(:class_variables)
+  CLASS_VARIABLE_GET = Module.instance_method(:class_variable_get)
+  CONSTANTS = Module.instance_method(:constants)
+  CONST_DEFINED = Module.instance_method(:const_defined?)
+  CONST_GET = Module.instance_method(:const_get)
+  AUTOLOAD = Module.instance_method(:autoload?)
+  PARENT = Class.instance_method(:superclass)
+  ANCESTORS = Module.instance_method(:ancestors)
+  EACH = Array.instance_method(:each)
+  PAIRS = Hash.instance_method(:each_pair)
+
+  # Start with a clean CRuby lexical scope. A binding made in dispatch
+  # would expose the compiler's locals and install methods on this module.
+  MODULE_BINDING = ISEQ.compile('-> { module_eval("binding") }').eval
+  EXEC = BasicObject.instance_method(:instance_exec)
+  METHOD = Kernel.instance_method(:method)
+
+  def ruby_binding(receiver,scope)
+    context = nil
+    scope.reverse_each do |owner|
+      next if owner.equal?(Object)
+      factory = context ? context.eval('-> { module_eval("binding") }') : MODULE_BINDING
+      context = EXEC.bind_call(owner,&factory)
+    end
+    context ||= ISEQ.compile('binding').eval
+    return context if receiver.equal?(context.receiver)
+    # instance_exec would change the target of a bare def to the singleton
+    # class. Bind a temporary method without modifying the receiver's class.
+    wrapper = Module.new
+    wrapper.define_method(:capture,context.eval('proc { binding }'))
+    wrapper.instance_method(:capture).bind_call(receiver)
+  end
+
+  def with_eval_locals(context)
+    slots = @bindings.fetch(context).first
+    sync_locals(context,slots,false)
+    begin
+      yield
+    ensure
+      sync_locals(context,slots,true)
+    end
+  end
+
+  def captured_context(obj,key)
+    return obj if Binding === obj && @bindings.key?(obj)
+    return unless @eval_selectors[key]
+    @eval_contexts[ISEQ.of(METHOD.bind_call(obj,key))]
+  rescue NameError, TypeError
+    nil
+  end
+
+  def sync_locals(context,slots,write_back)
+    slots.each do |name,(registers,index)|
+      if write_back
+        registers[index] = context.local_variable_get(name)
+      else
+        context.local_variable_set(name,registers[index])
+      end
+    end
+  end
+
+  def builtin_eval?(obj,key,args)
+    method = METHOD.bind_call(obj,key)
+    return false if method.source_location
+    case key
+    when :binding then args.empty? && method.owner == Kernel
+    when :eval
+      method.owner == Binding || method.owner == Kernel || obj.equal?(Kernel)
+    when :class_eval, :module_eval then method.owner == Module
+    end
+  rescue NameError, TypeError
+    false
+  end
+
+  def evaluate(id,pc,obj,key,args,r,frame)
+    receiver,scope,up,names = frame
+    if key == :class_eval || key == :module_eval
+      receiver = obj
+      scope = [obj,*scope] unless obj.equal?(scope.first)
+    end
+    explicit = Binding === obj ? obj : (args[1] if key == :eval)
+    unless explicit.nil?
+      raise TypeError, "expected Binding" unless Binding === explicit
+      context = explicit
+      slots,scope = @bindings.fetch(context, [{},[context.receiver]])
+    else
+      context = ruby_binding(receiver,scope)
+      slots = names.transform_values { |depth,index| [depth.zero? ? r : up.fetch(depth-1),index] }
+    end
+    owner = scope.first
+    @bindings[context] = [slots,scope]
+    if key == :binding
+      sync_locals(context,slots,false)
+      return context
+    end
+    source,*location = args
+    location.shift if key == :eval && !(Binding === obj) && !location.empty?
+    constants = CONSTANTS.bind_call(owner,false) if Module === owner
+    previous = @evaluating
+    @evaluating = {context: context, source: source, written: []}
+    begin
+      with_eval_locals(context) { context.eval(source,*location) }
+    ensure
+      written = @evaluating[:written]
+      has_blocks = @evaluating[:has_blocks]
+      @evaluating = previous
+      if has_blocks && Module === owner
+        (METHODS.bind_call(owner,false) + PRIVATE_METHODS.bind_call(owner,false)).each do |name|
+          @eval_selectors[name] = true if @eval_contexts[ISEQ.of(INSTANCE_METHOD.bind_call(owner,name))]
+        end
+      end
+      if constants
+        written |= CONSTANTS.bind_call(owner,false) - constants
+        written.each do |name|
+          next unless CONST_DEFINED.bind_call(owner,name,false)
+          next if AUTOLOAD.bind_call(owner,name,false)
+          value = CONST_GET.bind_call(owner,name,false)
+          (@constants[token(owner)] ||= {})[name] = token(value)
+          record(id,pc,:constant,owner,name,value)
+        end
+      end
+    end
+  end
+
+  # Associate eval source with the actual compiled method, including indirect
+  # eval calls. Filenames alone cannot distinguish two evals at the same site.
+  def remember_eval(root, source)
+    if @evaluating && @evaluating[:source] == source
+      root.to_a.last.each do |ins|
+        @evaluating[:written] << ins[1] if Array === ins && ins.first == :setconstant
+      end
+      root.each_child do |child|
+        @eval_contexts[child] = @evaluating[:context]
+        @evaluating[:has_blocks] = true if child.to_a[9] == :block
+      end
+    end
+    lines = source.lines
+    queue = [root]
+    queue.each do |seq|
+      @eval_sources[seq] = [lines, root.first_lineno]
+      seq.each_child { |child| queue << child }
+    end
+  end
+
+  def evaluated_body(method)
+    seq = ISEQ.of(method)
+    location = @eval_sources[seq]
+    return unless location
+    lines, base = location
+    first, col, last, stop = seq.to_a.fetch(4).fetch(:code_location)
+    body = lines.fetch(first-base).byteslice(col..)
+    if first == last
+      body = body.byteslice(0,stop-col)
+    else
+      body += lines[(first-base+1)...(last-base)].join
+      body += lines.fetch(last-base).byteslice(0,stop)
+    end
+    body.sub(/\Adef\s+self\./, 'def ')
+  end
+
+  def class_body(type)
+    visibility = @visibility.delete(type)
+    exporting = @module_function.delete(type)
+    yield
+  ensure
+    @visibility[type] = visibility || :public
+    @module_function[type] = exporting
+  end
+
+  def graph
+    eval_frames = {}.compare_by_identity
+    eval_cells = {}.compare_by_identity
+    root = token(@app)
+    nodes = {}
+    queue = @objects.keys
+    ref = lambda do |value|
+      queue << value unless @objects.key?(value)
+      token(value)
+    end
+    queue.each do |obj|
+      id = token(obj)
+      type = TYPE.bind_call(obj)
+      node = {frozen: FROZEN.bind_call(obj), class_id: ref.call(type), ivars: {}}
+      nodes[id] = node
+      IVARS.bind_call(obj).each do |key|
+        node[:ivars][key] = ref.call(READ.bind_call(obj,key))
+      end
+      case obj
+      when Module
+        node[:name] = NAME.bind_call(obj)
+        if @declared[obj] || node[:name] && @extension_roots.key?(node[:name].split('::',2).first)
+          ref.call(SINGLETON.bind_call(obj))
+        end
+        node[:module] = !(Class === obj)
+        ancestors = ANCESTORS.bind_call(obj)
+        parent = PARENT.bind_call(obj) if Class === obj
+        # A parent's prepends appear before that parent in ancestors.
+        ancestors = ancestors.take(ancestors.size - ANCESTORS.bind_call(parent).size) if parent
+        pos = ancestors.index(obj)
+        node[:prepends] = ancestors.take(pos).map(&ref) if pos && pos > 0
+        node[:includes] = ancestors.drop(pos+1).map(&ref) if pos
+        if Class === obj && obj.singleton_class?
+          node[:attached] = ref.call(obj.attached_object)
+        end
+        # Undef/remove and reassignment can happen indirectly via eval or
+        # callbacks. Keep history in events, only live bindings in the graph.
+        private_names = PRIVATE_METHODS.bind_call(obj,false)
+        protected_names = PROTECTED_METHODS.bind_call(obj,false)
+        names = METHODS.bind_call(obj,false) + private_names
+        node[:visibility] = private_names.to_h { |k| [k,:private] }
+        protected_names.each { |k| node[:visibility][k] = :protected }
+        undefined = UNDEFINED_METHODS.bind_call(obj)
+        node[:undefined_methods] = undefined unless undefined.empty?
+        node[:definitions] = @definitions.fetch(id, {}).slice(*names)
+        node[:generated] = @generated.fetch(id, {}).slice(*names)
+        # Preserve C-only selectors so that a reached unsupported call
+        # cannot silently become a Ruby NoMethodError in the request.
+        base = if node[:attached]
+          NAME.bind_call(obj.attached_object) if Module === obj.attached_object
+        else
+          node[:name]
+        end
+        if base && (feature = @extension_roots[base.split('::',2).first])
+          owner = node[:attached] ? "SingletonClass:#{base}" : base
+          native = names.select { |key| Module.instance_method(:instance_method).bind_call(obj,key).source_location.nil? }
+          @extension_methods[owner] = native.to_h { |key| [key,feature] } unless native.empty?
+        end
+        node[:aliases] = {}
+        declared = @declared[obj] || (node[:attached] && @declared[obj.attached_object])
+        names.each do |key|
+          method = INSTANCE_METHOD.bind_call(obj,key)
+          method = method.super_method while method && method.owner != obj
+          tracked = node[:definitions].key?(key) || node[:generated].key?(key)
+          body = evaluated_body(method) if method
+          if !method || (!tracked && !body && @visibility_edits.dig(obj,key) && method.original_name == key)
+            # A subclass can change an inherited method's visibility without
+            # defining a new body. Preserve the lookup override separately.
+            if declared
+              (node[:visibility_overrides] ||= {})[key] = node[:visibility].fetch(key,:public)
+            end
+            next
+          end
+          original = method.original_name
+          node[:aliases][key] = original if original != key
+          if body
+            context = @eval_contexts[ISEQ.of(method)]
+            if context
+              slots,scope = @bindings.fetch(context)
+              (node[:eval_scopes] ||= {})[key] = scope.map(&ref)
+            end
+            if body.start_with?('def ')
+              node[:definitions].delete(key)
+              node[:generated][key] = body
+            elsif context && body.match?(/\A(?:\{|do\b)/)
+              # Direct children of the evaluated string share this binding.
+              # A nested block may also capture an unavailable intermediate frame.
+              names,frame = eval_frames[context] ||= begin
+                sync_locals(context,slots,false)
+                locals = context.local_variables
+                values = [context.receiver,*locals.map { |n| context.local_variable_get(n) }]
+                # Distinct bindings can still close over the same caller slot.
+                eval_cells[values] = [nil,*locals.map do |name|
+                  registers,index = slots[name]
+                  [ref.call(registers),index] if registers
+                end]
+                [locals,ref.call(values)]
+              end
+              node[:definitions].delete(key)
+              node[:generated].delete(key)
+              (node[:eval_blocks] ||= {})[key] = {body: body, locals: names, frame: frame}
+            else
+              (node[:unlinked] ||= []) << key
+            end
+          elsif declared && !tracked && original == key && method.source_location
+            (node[:unlinked] ||= []) << key
+          end
+        end
+        node[:class_variables] = CLASS_VARIABLES.bind_call(obj,false).to_h do |key|
+          [key,ref.call(CLASS_VARIABLE_GET.bind_call(obj,key))]
+        end
+        node[:constants] = {}
+        @constants.fetch(id, {}).each_key do |key|
+          next unless CONST_DEFINED.bind_call(obj,key,false)
+          next if AUTOLOAD.bind_call(obj,key,false)
+          node[:constants][key] = ref.call(CONST_GET.bind_call(obj,key,false))
+        end
+        node[:private_constants] = node[:constants].keys - CONSTANTS.bind_call(obj,false)
+        node[:superclass] = ref.call(parent) if parent
+      when Array
+        node[:cell_sources] = eval_cells[obj] if eval_cells.key?(obj)
+        node[:elements] = []
+        EACH.bind_call(obj) { |v| node[:elements] << ref.call(v) }
+      when Hash
+        node[:default] = ref.call(obj.default) unless obj.default_proc
+        node[:default_proc] = ref.call(obj.default_proc) if obj.default_proc
+        node[:entries] = []
+        PAIRS.bind_call(obj) { |k,v| node[:entries] << [ref.call(k),ref.call(v)] }
+      when UnboundMethod
+        if (definition = @unbound[obj])
+          node[:method] = definition
+          node[:owner] = ref.call(obj.owner)
+          node[:selector] = obj.name
+        end
+      when Proc
+        if (meta = @closures[obj])
+          child, scope, up = meta
+          node[:irep] = child
+          node[:strict] = meta.fetch(4)
+          if (mid = meta[5])
+            node[:method_entry] = [ref.call(mid.first),mid.last]
+          end
+          node[:scope] = scope.map(&ref)
+          node[:frames] = up.map(&ref)
+        end
+      when String
+        string = String.new(obj)
+        node[:bytes] = string.unpack1('H*')
+        node[:string_mode] = string.encoding == Encoding::BINARY ? 'binary' : 'utf8'
+      when Regexp
+        node[:pattern] = obj.source
+        node[:options] = obj.options
+      when Symbol, Integer, Float, true, false, nil
+        node[:value] = obj
+      end
+    end
+    adapters = @adapters.filter_map do |name,(target,method,*dependencies)|
+      next unless dependencies.all? { |body| target.instance_method(body.name) == body }
+      next unless target.respond_to?(method.name) && target.method(method.name) == method
+      next unless Object.const_get(name).equal?(target)
+      [name,method.name]
+    rescue NameError
+      nil
+    end
+    pending = @autoloads.filter_map do |(owner,key),(path,name)|
+      next if CONST_DEFINED.bind_call(owner,key,false)
+      dest = FEATURES.fetch(path)[name]
+      {owner: NAME.bind_call(owner), name: key, feature: name,
+       path: ROOTS.key?(dest) ? dest : nil, resolution: ROOTS.key?(dest) ? 'ruby' : 'unresolved'}
+    end
+    {root: root, nodes: nodes, autoloads: pending, loader_events: @loader_events, extensions: @extensions, adapters: adapters,
+     extension_methods: @extension_methods}
+  end
+
+  def wrap_for_release
+    @app = Host::Rack::Application.new(Host::Rack::Boundary.new(@app))
+  end
+
+  def result
+    raise 'no registered application' unless @app
+    [FrozenError, IOError, EOFError, SystemCallError, Errno, Errno::EMFILE].each { |klass| token(klass) }
+    snapshot = graph
+    [@app, @loaded.keys, @events.dup, @objects.dup, snapshot]
+  end
+
+  def token(obj)
+    @objects[obj] ||= @objects.size
+  end
+
+  def record(id,pc,action,obj,key,value)
+    @events << [id,pc,action,token(obj),key,token(value)]
+    value
+  end
+
+  def read_iv(id,pc,obj,key)
+    record(id,pc,:read,obj,key,READ.bind_call(obj,key))
+  end
+
+  def write_iv(id,pc,obj,key,value)
+    record(id,pc,:write,obj,key,WRITE.bind_call(obj,key,value))
+  end
+
+  def set_const(id,pc,obj,key,value)
+    obj.const_set(key,value)
+    (@constants[token(obj)] ||= {})[key] = token(value)
+    record(id,pc,:constant,obj,key,value)
+  end
+
+  def load_unit(path)
+    return false if @loaded.key?(path)
+    id = ROOTS.fetch(path)
+    @loaded[path] = id
+    begin
+      send(:"f#{id}", @main, [Object])
+      if path.end_with?('/openssl/digest.rb') && @extensions.any? { |ext| ext[:feature]=='openssl.so' }
+        digest = ::OpenSSL::Digest::SHA256
+        @adapters['OpenSSL::Digest::SHA256'] = [digest,digest.method(:hexdigest),
+          digest.instance_method(:initialize),digest.instance_method(:hexdigest)]
+      end
+    rescue Exception
+      @loaded.delete(path)
+      raise
+    end
+    true
+  end
+
+  def feature(path,name,relative=false)
+    destination = FEATURES.fetch(path)[name]
+    return destination if destination&.end_with?('.so', '.bundle')
+    return destination if ROOTS.key?(destination)
+    base = relative ? File.expand_path(name, File.dirname(path)) : name
+    match = ROOTS.keys.find { |f| f == base || f == "#{base}.rb" || f.end_with?("/lib/#{base}.rb") }
+    return match if match
+    return "#{name}.so" if destination == "builtin://#{name}" && %w[socket date_core].include?(name)
+    return false if destination == "builtin://#{name}" && %w[fiber thread set].include?(name)
+    raise LoadError, "unlinked #{name} (#{destination}) from #{path}"
+  end
+
+  def constant(owner,key,inherit=true)
+    if (request=@autoloads.delete([owner,key]))
+      unless CONST_DEFINED.bind_call(owner,key,false)
+        @loader_events << {kind: 'autoload_fire', owner: NAME.bind_call(owner), constant: key, feature: request.last}
+        begin
+          load_unit(feature(*request))
+        rescue Exception
+          @autoloads[[owner,key]] = request
+          raise
+        end
+      end
+    end
+    CONST_GET.bind_call(owner,key,inherit)
+  end
+
+  def preload(path)
+    path.delete_prefix('::').split('::').reduce(Object) do |owner,name|
+      raise ArgumentError, "invalid namespace in preloaded constant: #{path}" unless Module === owner
+      key = name.to_sym
+      unless CONST_DEFINED.bind_call(owner,key,false) || @autoloads.key?([owner,key])
+        raise ArgumentError, "preloaded constant is missing: #{path}"
+      end
+      constant(owner,key,false)
+    end
+  end
+
+  def resolve(scope,key)
+    return ENVIRONMENT if key == :ENV
+    parts = key.to_s.delete_prefix('::').split('::').map(&:to_sym)
+    first = parts.shift
+    owner = scope.find { |m| m != Object && (m.const_defined?(first,false) || @autoloads.key?([m,first])) }
+    owner ||= scope.first.ancestors.find { |m| m.const_defined?(first,false) || @autoloads.key?([m,first]) }
+    parts.reduce(constant(owner || Object,first)) { |m,k| constant(m,k) }
+  end
+
+  def defined_constant(scope,key)
+    resolve(scope,key)
+    'constant'
+  rescue NameError
+    nil
+  end
+
+  def open_type(id,pc,parent,key,superclass)
+    return parent.const_get(key,false) if parent.const_defined?(key,false)
+    type = superclass ? Class.new(superclass) : Module.new
+    @declared[type] = true
+    set_const(id,pc,parent,key,type)
+  end
+
+  def register_method(id,pc,type,key,child,scope,body=nil)
+    @generated[token(type)]&.delete(key)
+    methods = (@definitions[token(type)] ||= {})
+    methods[key] = {irep: child, scope: scope.map { |m| token(m) }, closure: body && token(body)}
+    @events << [id,pc,:define,token(type),key,child]
+  end
+
+  def apply_visibility(type,key)
+    # CRuby assigns private visibility to constructors and copy hooks.
+    return if %i[initialize initialize_copy initialize_clone initialize_dup respond_to_missing?].include?(key)
+    SEND.bind_call(type,@visibility.fetch(type,:public),key)
+  end
+
+  def install(id,pc,type,key,child,scope)
+    rt = self
+    SEND.bind_call(type,:define_method,key) do |*args,**kw,&block|
+      rt.send(:"f#{child}",self,scope,[],args,kw,block,[type,key])
+    end
+    apply_visibility(type,key)
+    type.send(:module_function,key) if @module_function[type]
+    register_method(id,pc,type,key,child,scope)
+    register_method(id,pc,type.singleton_class,key,child,scope) if @module_function[type]
+    key
+  end
+
+  def closure(child,obj,scope,up,mid,home)
+    rt = self
+    escape = Object.new
+    body = BasicObject.instance_method(:instance_exec).bind_call(obj) do
+      if SPECS.fetch(child).zero?
+        next ::Kernel.proc { rt.send(:"f#{child}",self,Module === self && !equal?(obj) ? [self,*scope] : scope,up,[],{},nil,mid,home,escape) }
+      end
+      ::Kernel.proc do |*args,**kw,&block|
+        rt.send(:"f#{child}",self,Module === self && !equal?(obj) ? [self,*scope] : scope,up,args,kw,block,mid,home,escape)
+      end
+    end
+    @closures[body] = [child,scope,up,escape,home.nil?,mid]
+    body
+  end
+
+  def split_array(obj,pre,post)
+    rest = (Array === obj ? obj : [obj]).drop(pre)
+    suffix = rest.pop(post)
+    [rest,*suffix,*Array.new(post-suffix.size)]
+  end
+
+  def bind_args(r,args,kw,blk,strict,mid,spec)
+    req = spec >> 18 & 31
+    opt = spec >> 13 & 31
+    rest = spec >> 12 & 1
+    post = spec >> 7 & 31
+    keys = spec & 126 != 0
+    args = args + [@ruby2[mid] ? Hash.ruby2_keywords_hash(kw) : kw] if !kw.empty? && !keys
+    args = args.first if !strict && args.size == 1 && Array === args.first && req+opt+post+rest > 1
+    n = args.size - req - post
+    if strict && (n < 0 || (rest.zero? && n > opt))
+      raise ArgumentError, "got #{args.size}, expected #{req}+#{opt}"
+    end
+    supplied = n.clamp(0,opt)
+    (req+supplied).times { |j| r[j+1]=args[j] }
+    r[req+opt+1] = args.drop(req+opt).take([n-opt,0].max) if rest>0
+    slot = 1+req+opt+rest
+    post.times { |j| r[slot+j] = args[[req,args.size-post].max+j] }
+    slot += post
+    r[slot] = kw if keys
+    r[slot+(keys ? 1 : 0)] = blk
+    supplied
+  end
+
+  def invoke(id,pc,path,obj,key,r,a,spec,has_block,mid,blk,frame=nil)
+    pos = spec & 15
+    keys = spec >> 4 & 15
+    slot = a+1
+    args = pos.zero? ? [] : (pos == 15 ? r[slot] : r[slot,pos])
+    slot += pos == 15 ? 1 : pos
+    kw = keys == 15 ? r[slot] : Hash[*r[slot,2*keys]]
+    slot += keys == 15 ? 1 : keys*2
+    if pos == 15 && keys.zero? && Hash === args.last && Hash.ruby2_keywords_hash?(args.last)
+      kw = args.last
+      args = args[0...-1]
+    end
+    block = has_block ? r[slot] : nil
+    event = [id,pc,:send,token(obj),key,args.map { |v| token(v) },kw.map { |k,v| [token(k),token(v)] },token(block)]
+    @events << event
+    result = if frame && !block && kw.empty? && builtin_eval?(obj,key,args)
+      evaluate(id,pc,obj,key,args,r,frame)
+    elsif !@bindings.empty? && (context = captured_context(obj,key))
+      with_eval_locals(context) { dispatch(path,obj,key,args,kw,block,mid,blk,id,pc) }
+    elsif block && (meta = @closures[block])
+      catch(meta.fetch(3)) { dispatch(path,obj,key,args,kw,block,mid,blk,id,pc) }
+    else
+      dispatch(path,obj,key,args,kw,block,mid,blk,id,pc)
+    end
+    case key
+    when :new
+      @declared[result] = true if (obj.equal?(Class) || obj.equal?(Module)) && Module === result
+    when :const_set
+      if Module === obj && (Symbol === args.first || String === args.first)
+        name = args.first.to_sym
+        (@constants[token(obj)] ||= {})[name] = token(result)
+        record(id,pc,:constant,obj,name,result)
+      end
+    when :instance_variable_set
+      if Symbol === args.first || String === args.first
+        record(id,pc,:write,obj,args.first.to_sym,result)
+      end
+    when :extend
+      token(obj.singleton_class) if Module === obj
+    when :private, :protected, :public
+      if Module === obj && !args.empty?
+        edits = (@visibility_edits[obj] ||= {})
+        args.flatten.each { |name| edits[name.to_sym] = true }
+      end
+    when :module_function
+      args.each do |key_name|
+        owner = obj.instance_method(key_name).owner
+        copy_generated(owner,key_name.to_sym,obj.singleton_class,key_name.to_sym)
+        definition = @definitions.dig(token(owner),key_name.to_sym)
+        (@definitions[token(obj.singleton_class)] ||= {})[key_name.to_sym] = definition if definition
+      end
+    when :instance_method
+      definition = @definitions.dig(token(obj),args.first.to_sym)
+      @unbound[result] = definition if definition
+    when :attr, :attr_reader, :attr_writer, :attr_accessor
+      # Module#attr supports a trailing boolean. Use the selectors CRuby
+      # actually installed, including writer names.
+      if Module === obj && Array === result
+        table = (@generated[token(obj)] ||= {})
+        result.each do |selector|
+          next unless Symbol === selector
+          name = selector.to_s.delete_suffix('=')
+          next unless /\A[a-zA-Z_]\w*\z/.match?(name)
+          apply_visibility(obj,selector) if @visibility[obj] && @visibility[obj] != :public
+          @definitions[token(obj)]&.delete(selector)
+          table[selector] = if selector.to_s.end_with?('=')
+            "def #{name}=(value); @#{name}=value; end"
+          else
+            "def #{name}; @#{name}; end"
+          end
+        end
+      end
+    end
+    event << token(result)
+    result
+  end
+
+  def extension_name(path)
+    File.basename(path).sub(/\.bundle\z/, '.so')
+  end
+
+  # The extension may use a cached absolute path when Rake loaded it
+  # before the Box was created. Register the linked implementation under
+  # that path while the extension defines the classes its wrapper needs.
+  def extension(path)
+    feature = {'strscan.so'=>'strscan/strscan.rb', 'openssl.so'=>'digest.rb'}[extension_name(path)]
+    wrapper = feature && ROOTS.keys.find { |file| file.end_with?("/#{feature}") }
+    return Kernel.require(path) unless wrapper
+    $LOADED_FEATURES << wrapper unless $LOADED_FEATURES.include?(wrapper)
+    load_unit(wrapper) if feature == 'digest.rb'
+    loaded = Kernel.require(path)
+    load_unit(wrapper) if feature == 'strscan/strscan.rb'
+    loaded
+  ensure
+    $LOADED_FEATURES.delete(wrapper) if wrapper && !@loaded.key?(wrapper)
+  end
+
+  # Rack copies ERB's native method with define_method, then exports it
+  # with module_function. Keep the portable body on both copies.
+  def copy_generated(owner,original,target,name)
+    source = @generated.dig(token(owner),original)
+    return unless source
+    raise ArgumentError, "unsupported generated method name" unless /\A[a-zA-Z_]\w*[?!=]?\z/.match?(name.to_s)
+    (@generated[token(target)] ||= {})[name] = source.sub(/\A\s*def\s+[^\s(;]+/, "def #{name}")
+  end
+
+  def dispatch(path,obj,key,args,kw,block,mid,blk,id,pc)
+    case key
+    when :require, :require_relative
+      dest = feature(path,args.first,key==:require_relative)
+      @loader_events << {kind: key, irep: id, pc: pc, feature: args.first, path: dest}
+      return false unless dest
+      return load_unit(dest) unless dest.end_with?('.so', '.bundle')
+      before = CONSTANTS.bind_call(Object,false)
+      loaded = extension(dest)
+      (CONSTANTS.bind_call(Object,false) - before).each do |name|
+        next if AUTOLOAD.bind_call(Object,name,false)
+        target = CONST_GET.bind_call(Object,name,false)
+        next unless Module === target
+        @extension_roots[name.to_s] ||= extension_name(dest)
+        token(target)
+      end
+      if extension_name(dest) == 'openssl.so'
+        # Request-only namespaces may never be read in the initializer.
+        # Register their identity and native selectors without triggering
+        # autoloads or retaining native state in the Wasm heap.
+        CONSTANTS.bind_call(::OpenSSL,false).each do |name|
+          next if AUTOLOAD.bind_call(::OpenSSL,name,false)
+          value = CONST_GET.bind_call(::OpenSSL,name,false)
+          token(value) if Module === value
+        end
+      end
+      if dest.end_with?('/erb/escape.so','/erb/escape.bundle')
+        # ERB skips its portable definition when the accelerator loads.
+        # Supply only the request body, never call it in the Box.
+        [::ERB::Escape, ::ERB::Escape.singleton_class].each do |owner|
+          (@generated[token(owner)] ||= {})[:html_escape] = 'def html_escape(s); CGI.escapeHTML(s.to_s); end'
+        end
+      end
+      @extensions << {irep: id, pc: pc, feature: extension_name(dest), path: dest, loaded: loaded}
+      loaded
+    when :const_defined?, :const_get
+      return SEND.bind_call(obj,key,*args,&block) unless Module === obj && !@autoloads.empty? &&
+        (String === args.first || Symbol === args.first) && (1..2).cover?(args.size)
+      source = args.first.to_s
+      inherit = args.fetch(1,true)
+      owner = source.start_with?('::') ? Object : obj
+      parts = source.delete_prefix('::').split('::')
+      parts.each_with_index do |part,index|
+        name = part.to_sym
+        if key == :const_defined?
+          return false unless @autoloads.key?([owner,name]) || CONST_DEFINED.bind_call(owner,name,inherit)
+          return true if index == parts.length-1
+        end
+        owner = constant(owner,name,inherit)
+      end
+      owner
+    when :deprecate_constant
+      regular = args.reject { |name| @autoloads.key?([obj,name.to_sym]) }
+      SEND.bind_call(obj,key,*regular) unless regular.empty?
+      obj
+    when :autoload
+      obj = Object if obj.equal?(@main)
+      @autoloads[[obj,args.first.to_sym]] = [path,args.last]
+      nil
+    when :load
+      raise LoadError, 'wrapped load is not supported' if args[1]
+      file = feature(path,args.first)
+      send(:"f#{ROOTS.fetch(file)}", @main, [Object])
+      true
+    when :ruby2_keywords
+      args.each { |name| @ruby2[[obj,name.to_sym]] = true }
+      obj
+    when :lambda then block
+    when :block_given? then !!blk
+    when :define_method, :define_singleton_method
+      body = args[1] || block
+      if (meta = @closures[body])
+        child,lexical,up = meta
+        type = key == :define_method ? obj : obj.singleton_class
+        name = args.first.to_sym
+        rt = self
+        SEND.bind_call(type,:define_method,name) do |*a,**k,&b|
+          rt.send(:"f#{child}",self,lexical,up,a,k,b,[type,name])
+        end
+        apply_visibility(type,name) if key == :define_method
+        register_method(id,pc,type,name,child,lexical,body)
+        name
+      else
+        name = SEND.bind_call(obj,key,*args,&block)
+        if UnboundMethod === body
+          target = key == :define_method ? obj : obj.singleton_class
+          entry = @unbound[body]
+          (@definitions[token(target)] ||= {})[name] = entry if entry
+          copy_generated(body.owner,body.name,target,name)
+          if @module_function[target]
+            target.send(:module_function,name)
+            (@definitions[token(target.singleton_class)] ||= {})[name] = entry if entry
+            copy_generated(target,name,target.singleton_class,name)
+          end
+        end
+        name
+      end
+    when :super
+      type,name = mid
+      type.instance_method(name).bind(obj).super_method.call(*args,**kw,&block)
+    when :private,:public,:protected,:module_function
+      if args.empty?
+        @visibility[obj] = key == :module_function ? :private : key
+        @module_function[obj] = key == :module_function
+        nil
+      else
+        SEND.bind_call(obj,key,*args)
+      end
+    else
+      SEND.bind_call(obj,key,*args,**kw,&block)
+    end
+  end
+end

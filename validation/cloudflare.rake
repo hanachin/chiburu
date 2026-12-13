@@ -3,6 +3,7 @@
 require 'open3'
 require 'tmpdir'
 require_relative 'rack_release'
+require_relative 'native_release'
 
 namespace :check do
   desc 'Build and verify the Cloudflare D1 and Access Rack samples'
@@ -13,7 +14,14 @@ namespace :check do
       %w[d1 access].each do |service|
         source = File.join(__dir__, "cloudflare_#{service}_app.rb")
         release = RackRelease.build(source, File.join(directory, service))
-        sh node, File.join(__dir__, "check_cloudflare_#{service}.mjs"), release
+        checker = File.join(__dir__, "check_cloudflare_#{service}.mjs")
+        sh node, checker, release
+        next unless service == 'd1'
+
+        # Exercise the single-import ABI as well as the default text runtime.
+        isolated = RackRelease.build(source, File.join(directory, 'd1-only'),
+                                     environment: {'CHIBURU_JS_STRINGS'=>'0'})
+        sh node, checker, isolated, '--d1-only'
       end
     end
   end
@@ -61,16 +69,20 @@ namespace :check do
     end
   end
 
+  desc 'Capture the Sinatra examples in Ruby::Box and verify their static Wasm releases'
+  task box_sinatra: :compiler do
+    %w[articles-api sinatra-blog].each do |name|
+      directory = File.join(RackRelease::ROOT, 'examples', name, 'build', 'box')
+      NativeReleaseCheck.verify(name, NativeReleaseCheck.environment(name, directory))
+    end
+  end
+
   desc 'Build the Sinatra blog and exercise its Worker, form and D1 routes'
   task sinatra_blog: :compiler do
     blog = File.join(RackRelease::ROOT, 'examples', 'sinatra-blog')
     gemfile = File.join(blog, 'Gemfile')
-    required_fields = %w[REQUEST_METHOD SCRIPT_NAME PATH_INFO QUERY_STRING SERVER_NAME SERVER_PORT HTTP_HOST]
-    options = {capture: {gemfile: gemfile, preload_constants: ['Rack::Multipart'], erb_views: {'app.rb' => 'views'},
-                         environment: {'APP_ENV' => 'production', 'RACK_ENV' => 'production'}},
-               required_request_fields: required_fields,
-               request_field_names: required_fields + %w[CONTENT_TYPE CONTENT_LENGTH CHIBURU_URL_SCHEME],
-               request_fields_utf8: true}
+    options = NativeReleaseCheck.options('sinatra-blog')
+    options.fetch('capture')['gemfile'] = gemfile
     sh({'BUNDLE_GEMFILE' => gemfile}, 'bundle', 'exec', RbConfig.ruby,
        File.join(__dir__, 'check_sinatra_blog_access.rb'))
     release = RackRelease.build(File.join(blog, 'config.ru'), File.join(blog, 'build'),

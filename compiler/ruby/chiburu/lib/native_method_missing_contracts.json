@@ -63,14 +63,14 @@
       "role": "base vm_send dispatch template and generic native method routing"
     },
     {
-      "path": "lib/guest_core_definitions.rb",
-      "sha256": "1c58c6ccd19eef77edb528c029615843c226b18658febe8757cf01de708f8716",
-      "role": "guest method lookup, alias/SUPER, visibility, and method_missing dispatch semantics"
+      "path": "../capture/native_rite_runtime.rb",
+      "sha256": "0eb5ba88fb28e3f318fcb087d412171ba45fe5ca3a0dd4112048a1e2219adeeb",
+      "role": "live definitions, aliases and method visibility after initialization"
     },
     {
-      "path": "lib/guest_method_values.rb",
-      "sha256": "376cca6fe69bb24088aaec5a20cfec22ec5de4d7629f4e5bb63829de10cf0cfb",
-      "role": "saved guest Method dispatch and explicit method_missing argument forwarding"
+      "path": "../capture/native_release.rb",
+      "sha256": "98f6947a803ba9ccccc1bbfbe52f630ccf1e1d541083d9273efdf2885ddfaa96",
+      "role": "saved method values and method table linkage"
     },
     {
       "path": "lib/hash_access_runtime.wat",

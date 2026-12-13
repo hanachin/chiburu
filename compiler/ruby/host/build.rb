@@ -3,7 +3,6 @@ require 'fileutils'
 require_relative '../capture/project_capture'
 require_relative 'lowering'
 require_relative 'regexp-core'
-require_relative 'initialization'
 entry,out,mode=ARGV
 abort 'build.rb ENTRY OUTPUT_PREFIX [wit]' unless entry && out && (mode.nil? || mode=='wit')
 rbs_paths=%w[generated/host.rbs generated/application.rbs generated/facades-analysis.rbs].map{|path|File.join(__dir__,path)}

@@ -199,7 +199,7 @@ module ChiburuPrototype
       'lib/core_operations_runtime.rb' => '9658e098bb9ffb8996516711f408e2292d0411b47e9f2420df52e863ed3c48b6',
       'lib/generic_hash_runtime.wat' => '736c5d67b83e78b5290740f31217ce1428e2ea5c0c761296b01986fac16c51ba',
       'lib/hash_error_lowering.rb' => 'b1bf46a62ff9aebbb0e0b54ff119629d9e14ca2ab70953045438f411f653f3b7',
-      'lib/guest_core_definitions.rb' => '1c58c6ccd19eef77edb528c029615843c226b18658febe8757cf01de708f8716',
+      '../../../src/contracts/mruby_method_tables.json' => '41cfd78f564587ed775d6d8b3a4c4b1837ffd1da3ad49fd0ee2e7dd3f6c2ade9',
       'lib/proc_closure.rb' => '579214ae7a4d48a24e887670ad3f9da95d84892c9a217ed2f64f78840a65909d',
       'lib/string_runtime.wat' => '92e524156edb3b458b849601a385a675b3c8e027a2f41d2071e720246ffc0589',
       'lib/splat_coercion.rb' => '693439bb1579145d731613961c1f52eff08402572e17e811af555790524d2a4f',
@@ -348,9 +348,6 @@ module ChiburuPrototype
         "left=name=='Symbol' ? n.call('i64_and',[],[value,n.call('i64_const',[7])]) : value",
         "condition=n.call('i64_eq',[],[left,n.call('i64_const',[tag])])"
       ],
-      'lib/guest_core_definitions.rb' => [
-        "'Kernel'=>%w[class eval caller caller_locations raise fail dup clone to_s inspect !~ === <=> hash respond_to? is_a? kind_of?]"
-      ]
     }.freeze
 
     Fact = Struct.new(:bound, :reason, keyword_init: true) do
@@ -496,10 +493,8 @@ module ChiburuPrototype
           markers["special_kind_#{File.basename(relative)}_#{index}"] = content.include?(snippet)
         end
       end
-      markers['ruby_kernel_clone_catalog'] = SPECIAL_KIND_SOURCE_MARKERS.fetch(
-        'lib/guest_core_definitions.rb').all? do |snippet|
-        (contents['lib/guest_core_definitions.rb'] || '').include?(snippet)
-      end
+      catalog = contents['../../../src/contracts/mruby_method_tables.json']
+      markers['ruby_kernel_clone_catalog'] = !!(catalog && JSON.parse(catalog).dig('Kernel','public')&.include?('clone'))
       pinned_source_mismatches = sources.filter_map do |relative, actual|
         expected = CallableScopeSemanticPins::SOURCES[relative] || HELPER_LOCAL_SOURCE_PINS[relative]
         {'path'=>relative,'expected_sha256'=>expected,'actual_sha256'=>actual} unless expected && actual == expected

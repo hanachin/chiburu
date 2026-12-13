@@ -1,7 +1,8 @@
 require_relative '../../capture/project_capture'
 require_relative '../lowering'
 require_relative '../regexp-core'
-require_relative '../initialization'
+require_relative '../../capture/preparation'
+require_relative '../../capture/generator_preparation'
 require 'tmpdir'
 entry=File.expand_path(ARGV[0])
 Dir.mktmpdir do |dir|

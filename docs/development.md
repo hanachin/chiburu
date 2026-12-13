@@ -16,6 +16,17 @@ rake check:regressions
 
 The task checks Ruby language features, Rack input and output, JSON, Cloudflare D1, and Access. List individual tasks with `rake -T check`.
 
+Source builds use CRuby 4.0’s experimental `Ruby::Box` feature. The Nix development shell sets `RUBY_BOX=1`. If you invoke the compiler directly from Ruby, set it before starting the process.
+
+| Behavior | Task |
+| --- | --- |
+| File loading, initialization, and IR capture | `rake check:file_bodies check:native_rite` |
+| Dynamically defined methods in Wasm compared with CRuby | `rake check:core` |
+| C extensions and their Wasm implementations | `rake check:extension_adapters` |
+| Articles API and Sinatra blog release builds and HTTP responses | `rake check:box_sinatra` |
+
+Run the last task separately from `check:regressions`.
+
 ## Inspect build stages
 
 See [Architecture](architecture.md#build-pipeline) for the inputs and outputs of each stage.

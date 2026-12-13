@@ -1,0 +1,421 @@
+# frozen_string_literal: true
+
+require 'minitest/autorun'
+require_relative '../compiler/ruby/host/compiler_entry'
+
+class NativeRiteTest < Minitest::Test
+  def setup
+    skip 'requires RUBY_BOX=1' unless defined?(Ruby::Box) && Ruby::Box.enabled?
+  end
+
+  def capture(path, **options)
+    ChiburuWIT.capture_native_rack(path, **options)
+  end
+
+  def test_inheritance_and_identity_after_source_disappears
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir,'entry.rb')
+      base = File.join(dir,'base.rb')
+      File.write(base, <<~'SOURCE')
+        class C
+          def hi
+            "hello"
+          end
+        end
+      SOURCE
+      File.write(entry, <<~'SOURCE')
+        require_relative 'base'
+        class D < C
+          undef_method :instance_variable_get, :instance_variables
+          def initialize
+            @message = hi
+            @cycle = []
+            @cycle << @cycle
+          end
+        end
+        Chiburu.run(D.new)
+      SOURCE
+      result = capture(entry, on_phase: ->(stage,*) { File.unlink(entry,base) if stage == 'bundle' })
+      assert_equal 'hello', result[:box].eval('NativeRiteRuntime.app.hi')
+      graph = result.fetch(:graph)
+      nodes = graph.fetch(:nodes)
+      root = nodes.fetch(graph.fetch(:root))
+      type = nodes.fetch(root[:class_id])
+      assert_equal 'D', type[:name]
+      assert_equal 'C', nodes.fetch(type.fetch(:superclass))[:name]
+      assert_kind_of Integer, nodes.fetch(type.fetch(:superclass))[:definitions].fetch(:hi)[:irep]
+      cycle = root[:ivars].fetch(:@cycle)
+      assert_equal [cycle], nodes.fetch(cycle)[:elements]
+      call = result[:events].find { |row| row[2] == :send && row[4] == :hi }
+      program = result.fetch(:program)
+      assert_equal 'SSEND0', program.instruction(*call.first(2)).opcode
+      assert_equal graph[:root], program.snapshot.dig('native_rite','graph','root')
+      assert program.snapshot.dig('native_rite','events').frozen?
+      assert_equal graph[:root], call[3]
+      assert_equal root[:ivars][:@message], call.last
+      assert_equal 'hello'.unpack1('H*'), nodes.fetch(call.last)[:bytes]
+    end
+  end
+
+  def test_meta_programming_and_nonlocal_break
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir,'meta.rb')
+      File.write(entry, <<~'SOURCE')
+        class Base
+          def message
+            'base'
+          end
+        end
+        class Derived < Base
+          suffix = [1,2,3].each { |n| break n if n == 2 }
+          define_method(:message) { super() + suffix.to_s }
+        end
+        Chiburu.run(Derived.new)
+      SOURCE
+      result = capture(entry)
+      assert_equal 'base2', result[:box].eval('NativeRiteRuntime.app.message')
+      nodes = result[:graph][:nodes]
+      type = nodes.fetch(nodes.fetch(result[:graph][:root])[:class_id])
+      method = type[:definitions].fetch(:message)
+      assert_equal method[:irep], nodes.fetch(method[:closure])[:irep]
+    end
+  end
+
+  def test_require_and_load_only_run_linked_code
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir,'entry.rb')
+      dependency = File.join(dir,'counter.rb')
+      File.write(dependency, '$counter = ($counter || 0) + 1')
+      File.write(entry, <<~SOURCE)
+        require_relative 'counter'
+        require_relative 'counter'
+        load #{dependency.dump}
+        Chiburu.run($counter)
+      SOURCE
+      result = capture(entry, on_phase: ->(stage,*) { File.unlink(dependency) if stage == 'bundle' })
+      assert_equal 2, result[:app]
+    end
+  end
+
+  def test_indirect_kernel_load_cannot_bypass_the_compiler
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir,'entry.rb')
+      dependency = File.join(dir,'unlinked.rb')
+      File.write(dependency, "Chiburu.run(Object.new)")
+      File.write(entry, "Kernel.send(:load, #{dependency.dump})")
+      error = assert_raises(LoadError) { capture(entry) }
+      assert_match(/uncompiled Ruby file/, error.message)
+    end
+  end
+
+  def test_snapshot_after_removing_methods_and_rebinding_a_constant
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir,'strip.rb')
+      File.write(entry, <<~'SOURCE')
+        class Stripped
+          VALUE = 7
+          SECRET = 11
+          private_constant :SECRET
+          @@previous = VALUE
+          def initialize
+            @value = VALUE
+          end
+          def old
+            1
+          end
+        end
+        instance = Stripped.new
+        class Stripped
+          (instance_methods + private_instance_methods).each { |key| undef_method(key) }
+          remove_const(:VALUE)
+          const_set(:VALUE, 9)
+        end
+        Chiburu.run(instance)
+      SOURCE
+      graph = capture(entry).fetch(:graph)
+      nodes = graph.fetch(:nodes)
+      object = nodes.fetch(graph[:root])
+      type = nodes.fetch(object[:class_id])
+      assert_empty type[:definitions]
+      assert_equal 9, nodes.fetch(type[:constants][:VALUE])[:value]
+      assert_equal [:SECRET], type[:private_constants]
+      assert_equal 11, nodes.fetch(type[:constants][:SECRET])[:value]
+      assert_equal 7, nodes.fetch(type[:class_variables][:@@previous])[:value]
+      assert_equal 7, nodes.fetch(object[:ivars][:@value])[:value]
+    end
+  end
+
+  def test_no_source_fallback
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir,'entry.rb')
+      File.write(entry, "require 'unlinked_native_rite_feature'\nChiburu.run(Object.new)")
+      assert_raises(LoadError) { capture(entry) }
+    end
+  end
+
+  def canonical(value)
+    case value
+    when Hash then value.sort.to_h.transform_values { |v| canonical(v) }
+    when Array then value.map { |v| canonical(v) }
+    else value
+    end
+  end
+
+  def test_core_matches_reference_ir
+    require_relative '../compiler/ruby/capture/core_capture'
+    snapshot = ChiburuPrototype::RubyIR::CoreCapture.current_program(ENV.fetch('MRBC')).snapshot
+    # Reference captured with mrbc 4.0. The linker digest includes absolute
+    # compiler paths. Check it independently of the portable IR fingerprint.
+    linkage = snapshot.fetch('core_intrinsic_linkage')
+    assert_equal ChiburuPrototype::CoreIntrinsicLinker.source_digest, linkage.fetch('source_sha256')
+    portable = snapshot.merge('core_intrinsic_linkage'=>linkage.except('source_sha256'))
+    assert_equal '6db22d0dd08e30bd2c22e4b812ec8d8da9c9c051cb4c6750e4b17ffdffcb68f1',
+                 Digest::SHA256.hexdigest(JSON.generate(canonical(portable)))
+  end
+
+  def test_unknown_core_send_is_rejected
+    require_relative '../compiler/ruby/capture/core_capture'
+    error = assert_raises(ChiburuPrototype::Unsupported) do
+      ChiburuPrototype::RubyIR::CoreCapture.capture("Object.unsupported_declaration(1)\n", ENV.fetch('MRBC'))
+    end
+    assert_match(/core send unsupported_declaration/, error.message)
+  end
+
+  def test_draft_matches_incremental_publication
+    require_relative '../compiler/ruby/capture/program_draft'
+    require_relative '../compiler/ruby/capture/function_append'
+    ir = ChiburuPrototype::RubyIR
+    record = {'id'=>0, 'children'=>[], 'rlen'=>0, 'instructions'=>[{'pc'=>0,'op'=>'STOP','args'=>[]}]}
+    draft = ir::ProgramDraft.new({'ireps'=>[record]})
+    initial = draft.snapshot
+    original = ir::Program.new(initial)
+    additions = [record.merge('id'=>1)]
+    source = {'source_roots'=>{'feature.rb'=>1}}
+    expected = ir::FunctionAppend.new(original).publish(additions: additions, roots: [1],
+      update_rlen: true, snapshot_changes: {'source_loader'=>source})
+    fields = {'request_field_names'=>['PATH_INFO'], 'request_fields_utf8'=>true}
+    fields.each { |key,value| expected = expected.revise(snapshot_changes: {key=>value}) }
+
+    draft.append(additions, [1], source)
+    draft.update(fields)
+    source.clear
+    additions.first.clear
+    fields.fetch('request_field_names').clear
+    actual = draft.publish
+    assert_same actual, draft.publish
+    assert_equal original.snapshot, initial
+    assert_equal expected.snapshot, actual.snapshot
+    assert_equal expected.digest, actual.digest
+    assert_empty actual.changed_dependencies(expected)
+    assert_raises(FrozenError) { actual.snapshot.fetch('ireps').clear }
+    assert_raises(ir::Invalid) { draft.update('extra'=>true) }
+  end
+
+  def test_draft_rejects_invalid_edits
+    require_relative '../compiler/ruby/capture/program_draft'
+    ir = ChiburuPrototype::RubyIR
+    draft = ir::ProgramDraft.new({'ireps'=>[{'id'=>0,'children'=>[],'instructions'=>[]}]})
+    initial = draft.snapshot
+    assert_raises(ir::Invalid) { draft.update(ireps: []) }
+    assert_raises(ir::Invalid) { draft.append([{'id'=>2}], [2], {}) }
+    assert_same initial, draft.snapshot
+  end
+
+  def test_release_links_live_classes_without_replaying_the_application
+    require_relative '../compiler/ruby/capture/core_build_artifact'
+    artifact = ChiburuPrototype::RubyIR::CoreBuildArtifact
+    mrbc = ENV.fetch('MRBC')
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir,'app.rb')
+      File.write(entry, <<~'SOURCE')
+        module Prefix
+          def title; 'prefix/' + super; end
+        end
+        class Parent
+          def title; 'title'; end
+          prepend Prefix
+          class_eval("def dynamic(text)\n  text + '/eval'\nend", 'virtual.rb', 23)
+          class_eval('def self.from_eval; 42; end', 'virtual.rb', 23)
+          protected :dynamic
+          private
+          attr :hidden
+        end
+        class Parent
+          def self.label; :inherited; end
+          TOKEN = 42
+          const_set('LATE', 17)
+          instance_variable_set(:@setting, 12)
+          private_constant :TOKEN
+          @@token = TOKEN
+          attr_reader :message
+          def initialize
+            @message = @@token
+          end
+        end
+        class Child < Parent
+          class << self
+            undef label
+          end
+          alias_method :hi, :message
+          private :hi
+          public :dynamic
+          def call(env)
+            [200, {}, [hi.to_s]]
+          end
+        end
+        Chiburu.run(Child.new)
+      SOURCE
+      published = []
+      guard = TracePoint.new(:call) do |event|
+        if event.method_id == :initialize_owned && event.self.instance_of?(ChiburuPrototype::RubyIR::Program)
+          published << event.self
+        end
+      end
+      result = guard.enable do
+        store = nil
+        payload = artifact.produce(mrbc: mrbc) { |built| store = built }
+        assert_same payload.fetch('snapshot'), store.program.snapshot
+        artifact.within(store) { ChiburuWIT.capture_rack(entry) }
+      end
+      assert_equal 2, published.size, 'expected one core and one application publication'
+      assert_same published.last, result.fetch('program')
+      assert_instance_of ChiburuPrototype::RubyIR::Program, result.fetch('program')
+      snapshot = result.fetch('program').snapshot
+      assert_equal ['label'], snapshot.dig('classes','SingletonClass:Child','undefined_methods')
+      parent = snapshot.fetch('classes').fetch('Parent')
+      assert_equal parent.fetch('id'), snapshot.dig('classes','Child','super')
+      assert_equal ['Prefix'], parent.fetch('prepends')
+      assert_empty Array(snapshot.dig('classes','Child','prepends'))
+      visibility = snapshot.fetch('method_visibility')
+      %w[Parent#initialize Parent#hidden Child#hi].each { |key| assert_equal 'private', visibility.fetch(key) }
+      assert_equal 'protected', visibility.fetch('Parent#dynamic')
+      assert_equal 'public', visibility.fetch('Child#dynamic')
+      assert_equal 'public', visibility.fetch('Parent#message')
+      assert snapshot.fetch('methods').key?('SingletonClass:Parent#from_eval')
+      assert_equal ['TOKEN'], parent.fetch('private_constants')
+      assert_equal 42, parent.dig('class_variables','@@token')
+      assert_equal 17, parent.dig('constants','LATE')
+      assert_equal 12, parent.dig('ivars','@setting')
+      methods = snapshot.fetch('methods')
+      assert_equal methods.fetch('Parent#message'), methods.fetch('Child#hi')
+      assert snapshot.fetch('objects').any? { |obj| obj['class']=='Child' && obj.dig('ivars','@message')==42 }
+    end
+  end
+
+  def test_project_capture_and_regexp_upgrade
+    require_relative '../compiler/ruby/capture/regexp_graft'
+    ir = ChiburuPrototype::RubyIR
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir,'entry.rb')
+      File.write(entry, 'class App; def hi; 1; end; end; Chiburu.run(App.new)')
+      result = ir::ProjectCapture.new.capture(entry)
+      program = result.fetch('program')
+      assert program.snapshot.fetch('methods').key?('App#hi')
+      key = ir::RegexpGraft::METHOD_KEY
+      table = program.snapshot.fetch('core_methods')
+      old = program.revise(snapshot_changes: {'core_methods'=>table.except(key)})
+      assert_raises(ChiburuPrototype::Unsupported) { ir::RegexpGraft.apply(old, 'invalid') }
+      updated = ir::RegexpGraft.apply(old, result.fetch('rite'))
+      id = updated.snapshot.fetch('core_methods').fetch(key)
+      assert_operator id, :>=, old.snapshot.fetch('ireps').size
+      assert_same updated, ir::RegexpGraft.apply(updated, result.fetch('rite'))
+    end
+  end
+
+  def test_eval_uses_the_callers_binding_and_writes_back_on_raise
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir,'entry.rb')
+      File.write(entry, <<~'SOURCE')
+        module Outer
+          OFFSET = 2
+          class App
+            def compute(x)
+              @step = 1
+              b = binding
+              b.local_variable_set(:x, x + 1)
+              1.times { |i| eval("x += i + @step") }
+              b.eval("x += OFFSET")
+              begin
+                eval("x += 1; raise 'stop'", b)
+              rescue RuntimeError
+                eval("def answer; OFFSET; end")
+              end
+              [x, b.local_variable_get(:x), eval("[__FILE__, __LINE__]", nil, "virtual.rb", 23)]
+            end
+          end
+        end
+        result = Outer::App.new.compute(37)
+        Chiburu.run([result, Outer::App.new.answer])
+      SOURCE
+      assert_equal [[42,42,['virtual.rb',23]],2], capture(entry)[:app]
+    end
+  end
+
+  def test_string_eval_closure_shares_locals_and_respects_overrides
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir,'entry.rb')
+      File.write(entry, <<~'SOURCE')
+        class App
+          x = 39
+          class_eval("define_method(:advance) { x += 1 }")
+          x += 2
+          RESULT = [new.advance, x]
+          def self.eval(source); :custom; end
+          OVERRIDE = eval("raise")
+        end
+        App.module_eval("VALUE = 2")
+        Chiburu.run([App::RESULT, App::OVERRIDE, App::VALUE])
+      SOURCE
+      assert_equal [[42,42],:custom,2], capture(entry)[:app]
+    end
+  end
+
+  def test_reject_unlinked_eval_closure
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir,'entry.rb')
+      File.write(entry, <<~'SOURCE')
+        class App
+          class_eval("1.times { |n| define_method(:lost) { n } }")
+        end
+        Chiburu.run(App.new)
+      SOURCE
+      error = assert_raises(ChiburuPrototype::Unsupported) { ChiburuWIT.capture_rack(entry) }
+      assert_match(/App#lost/, error.message)
+    end
+  end
+
+  def test_hello
+    result = capture(File.expand_path('../examples/hello/app.rb',__dir__))
+    assert_equal [200,{'content-type'=>'text/plain'},["Hello, Chiburu!\n"]],
+                 result[:box].eval('NativeRiteRuntime.app.call({})')
+  end
+
+  def test_rack_sinatra_and_mustermann
+    %w[articles-api sinatra-blog].each do |name|
+      dir = File.expand_path("../examples/#{name}",__dir__)
+      blog = name == 'sinatra-blog'
+      result = capture(File.join(dir,'config.ru'), gemfile: File.join(dir,'Gemfile'),
+                       environment: {'RACK_ENV'=>'production','APP_ENV'=>'production'},
+                       preload_constants: blog ? ['Rack::Multipart'] : ['Rack::Multipart','Rack::MediaType'],
+                       erb_views: blog ? {'app.rb'=>'views'} : {})
+      %w[rack/builder sinatra/base mustermann/ast/parser].each do |feature|
+        assert result[:loaded].any? { |path| path.end_with?("/#{feature}.rb") }, feature
+      end
+      box = result.fetch(:box)
+      if blog
+        assert_equal 'Cloudflare::Access', box.eval('NativeRiteRuntime.app.class.name')
+        response = box.eval(<<~'CODE')
+          Blog.new!.call({"REQUEST_METHOD"=>"GET", "SCRIPT_NAME"=>"", "PATH_INFO"=>"/admin/posts/new",
+                          "SERVER_NAME"=>"localhost", "SERVER_PORT"=>"80", "rack.url_scheme"=>"http",
+                          "QUERY_STRING"=>"", "rack.errors"=>$stderr})
+        CODE
+        assert_equal 403, response.first
+        assert_equal ['Access required'], response.last
+      else
+        assert_equal 'ArticlesJSONInput', box.eval('NativeRiteRuntime.app.class.name')
+        assert_equal({'slug'=>'one'}, box.eval('ArticlesAPI.routes["GET"].last.first.params("/api/articles/one")'))
+      end
+      assert box.eval('Rack.const_defined?(:Multipart, false)')
+    end
+  end
+end

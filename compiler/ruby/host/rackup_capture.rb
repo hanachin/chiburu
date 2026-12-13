@@ -3,7 +3,7 @@ require_relative '../capture/project_capture'
 require_relative 'rackup_source'
 
 module ChiburuWIT
-  # Rack's DSL is executed once, by the initialization VM. Only to_app's result
+  # Rack's DSL runs once during capture. Only to_app's result
   # is registered as the request root; the Builder is not a request wrapper.
   class RackupCapture < ChiburuPrototype::RubyIR::ProjectCapture
     def initialize(entry, **options)

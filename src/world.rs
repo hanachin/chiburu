@@ -836,6 +836,9 @@ impl World {
         use crate::value::Value;
         if value.get("ref").is_some() {
             let (id, object) = self.saved_reference(value)?;
+            if let Some(class) = object["opaque_extension_class"].as_str() {
+                return Err(format!("request needs native state for {class}, no portable representation registered"));
+            }
             if object["kind"] == "ClassRef" {
                 return Ok(Value::Class(
                     object["name"].as_str().ok_or("invalid class name")?.into(),

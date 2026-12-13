@@ -4,6 +4,7 @@ require 'fileutils'
 require 'json'
 require 'optparse'
 require 'rbconfig'
+require_relative 'regression_suites'
 
 root = File.expand_path('..', __dir__)
 workers = 6
@@ -16,7 +17,7 @@ abort '--workers must be positive' unless workers.positive?
 models = JSON.parse(File.read(File.join(__dir__, 'tlc-models.json')))
 cargo = ENV.fetch('CARGO', 'cargo')
 rake = [ENV.fetch('RUBY', RbConfig.ruby), '-rrake', '-e', 'Rake.application.run', '--']
-jobs = %w[rust core hash string cloudflare optimizer host_strings review_plan contracts diagnostics].to_h do |name|
+jobs = RegressionSuites::TASKS.map(&:to_s).to_h do |name|
   [name, [[name, [*rake, "check:#{name}"]]]]
 end
 jobs['check'] = [['check', [cargo, 'check', '--locked', '--all-targets']]]
@@ -43,7 +44,9 @@ end
 # A group runs in order and stops at its first failure.
 run = lambda do |argv, log|
   File.open(File.join(out, log), 'w') do |stream|
-    pid = Process.spawn(*argv, chdir: root, out: stream, err: [:child, :out])
+    # The static pipeline holds an exclusive build directory lock until exit.
+    env = { 'BUILD_DIR' => File.join(out, 'build', File.basename(log, '.log')) }
+    pid = Process.spawn(env, *argv, chdir: root, out: stream, err: [:child, :out])
     status = Process.wait2(pid).last
     status.exitstatus || -status.termsig
   end

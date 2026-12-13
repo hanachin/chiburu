@@ -37,7 +37,7 @@ class AppPreparationTest < Minitest::Test
     env = {'APP' => File.join(@app, entry), 'BUILD_DIR' => @build, 'PREPARED' => nil,
            'MRBC' => nil, 'WAT2WASM' => nil, 'NODE' => nil,
            'CHIBURU_BUILD_OPTIONS' => JSON.generate(capture: capture)}
-    output, status = Open3.capture2e(env, RbConfig.ruby, '-rrake', '-e', 'Rake.application.run', '--', task, chdir: ROOT)
+    output, status = Open3.capture2e(env, 'rake', task, chdir: ROOT)
     assert_equal success, status.success?, output
     return output unless success
     filename = task == 'app:prepare' ? 'manifest' : task.split(':').last

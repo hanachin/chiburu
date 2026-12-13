@@ -21,6 +21,9 @@ pub(crate) fn missing<T>(
 pub(crate) fn missing_default<T>(
     m: &mut Machine, receiver: Value, owner: &str, selector: &str,
 ) -> Result<T, Failure> {
+    if let Some(feature) = m.world.snapshot["extension_methods"][owner][selector].as_str() {
+        return Err(format!("no Wasm implementation for {owner}#{selector} from {feature}").into());
+    }
     verify(m, "Kernel", "method_missing", true)?;
     if m.contracts.is_some() {
         let class = m.world.constant("Object", "NoMethodError", false)?

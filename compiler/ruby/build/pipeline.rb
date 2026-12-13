@@ -38,6 +38,7 @@ module ChiburuBuild
       end
       @capture_options = @options.fetch('capture', {})
       raise ArgumentError, 'invalid capture options' unless @capture_options.instance_of?(Hash) && (@capture_options.keys-%w[gemfile bootstrap_features load_path environment erb_views sinatra_routes preload_constants]).empty?
+
       @capture_options['gemfile'] = File.expand_path(@capture_options['gemfile']) if @capture_options['gemfile']
       if (routes = @capture_options['sinatra_routes'])
         @capture_options['sinatra_routes'] = File.realpath(routes, File.dirname(@entry))
@@ -237,8 +238,7 @@ module ChiburuBuild
     end
     def produce_core
       load_compiler
-      payload = ChiburuPrototype::RubyIR::CoreBuildArtifact.produce(mrbc:@mrbc)
-      @store = ChiburuPrototype::RubyIR::CoreBuildArtifact::Store.new(payload,mrbc:@mrbc)
+      payload = ChiburuPrototype::RubyIR::CoreBuildArtifact.produce(mrbc:@mrbc) { |store| @store = store }
       json_write(paths.fetch('core'),payload)
     end
     def store
@@ -256,7 +256,7 @@ module ChiburuBuild
     def capture
       with_reference do
         options = @capture_options.reject { |key, _| %w[erb_views sinatra_routes].include?(key) }.transform_keys(&:to_sym)
-        @captured = ChiburuWIT.capture_rack(entry, source_units: @source_units, prepared_sources: @application.prepared_sources, **options)
+        @captured = ChiburuWIT.capture_rack(entry, output: :draft, source_units: @source_units, prepared_sources: @application.prepared_sources, **options)
         # Refresh the dynamic file list before publishing its dependent output.
         json_write(@app_inventory, app_dependencies(plan:@captured.fetch('plan')),only_if_changed:true)
         json_write(paths.fetch('capture'),{'snapshot'=>@captured.fetch('program').snapshot,
@@ -266,7 +266,7 @@ module ChiburuBuild
     def captured
       @captured ||= begin
         value=JSON.parse(File.read(paths.fetch('capture')))
-        {'program'=>ChiburuPrototype::RubyIR::Program.new(value.fetch('snapshot')),
+        {'program'=>ChiburuPrototype::RubyIR::ProgramDraft.new(value.fetch('snapshot')),
          'rite'=>Base64.strict_decode64(value.fetch('rite')),'plan'=>value.fetch('plan')}
       end
     end
@@ -284,26 +284,42 @@ module ChiburuBuild
     def prepare
       with_reference do
         value=captured
-        @prepared=ChiburuPrototype::RubyIR::Preparation.apply(value.fetch('program'),app_rite:value.fetch('rite'))
-        if Array(@prepared.snapshot.dig('source_loader','autoloads')).any?
+        input = value.fetch('program')
+        original = input.snapshot
+        current = ChiburuPrototype::RubyIR::Preparation.prepare_capture(input, app_rite: value.fetch('rite'))
+        draft = current.instance_of?(ChiburuPrototype::RubyIR::ProgramDraft)
+        if Array(current.snapshot.dig('source_loader','autoloads')).any?
           require File.join(root,'capture/autoload_import')
-          imported=ChiburuPrototype::RubyIR::AutoloadImport.new.import(@prepared,normalize_heredocs:true,include_dependencies:false)
-          @prepared=imported.fetch('program')
-          json_write(File.join(directory,'autoload-import.json'),imported.fetch('manifest'))
+          importer = ChiburuPrototype::RubyIR::AutoloadImport.new
+          options = {normalize_heredocs: true, include_dependencies: false}
+          if draft
+            manifest = importer.import_into(current, **options)
+          else
+            imported = importer.import(current, **options)
+            current = imported.fetch('program')
+            manifest = imported.fetch('manifest')
+          end
+          json_write(File.join(directory,'autoload-import.json'), manifest)
         end
-        unless @optional_fields.empty?
-          @prepared = @prepared.revise(snapshot_changes: {'optional_request_fields' => @optional_fields})
+        fields = {}
+        fields['optional_request_fields'] = @optional_fields unless @optional_fields.empty?
+        fields['request_field_names'] = @request_field_names if @request_field_names
+        fields['required_request_fields'] = @required_request_fields if @required_request_fields
+        fields['request_fields_utf8'] = true if @request_fields_utf8
+        if draft
+          current.update(fields)
+          @prepared = current.publish
+        else
+          @prepared = fields.empty? ? current : current.revise(snapshot_changes: fields)
         end
-        if @request_field_names
-          @prepared = @prepared.revise(snapshot_changes: {'request_field_names' => @request_field_names})
+        digest = if original.equal?(@prepared.snapshot)
+          @prepared.digest
+        elsif input.instance_of?(ChiburuPrototype::RubyIR::Program)
+          input.digest
+        else
+          ChiburuPrototype::RubyIR.digest(original)
         end
-        if @required_request_fields
-          @prepared = @prepared.revise(snapshot_changes: {'required_request_fields' => @required_request_fields})
-        end
-        if @request_fields_utf8
-          @prepared = @prepared.revise(snapshot_changes: {'request_fields_utf8' => true})
-        end
-        json_write(paths.fetch('prepared'),{'snapshot'=>@prepared.snapshot,'input_program_digest'=>value.fetch('program').digest})
+        json_write(paths.fetch('prepared'),{'snapshot'=>@prepared.snapshot,'input_program_digest'=>digest})
       end
     end
     def checked

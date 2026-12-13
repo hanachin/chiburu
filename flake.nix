@@ -58,6 +58,7 @@
               cf
             ] ++ extraPackages;
 
+            RUBY_BOX = "1";
             RUBY = "${ruby}/bin/ruby";
             MRBC = "${mruby}/bin/mrbc";
             MRUBY = "${mruby}/bin/mruby";

@@ -246,6 +246,7 @@ pub(crate) struct Emitter<'a> {
     needs_hash_compare: bool,
     needs_string_split: bool,
     needs_string_unit_array: bool,
+    needs_sha256: bool,
     needs_ascii_case_variants: bool,
     needs_string_boundaries: bool,
     needs_string_repeat: bool,
@@ -389,6 +390,7 @@ impl<'a> Emitter<'a> {
             needs_hash_compare: false,
             needs_string_split: false,
             needs_string_unit_array: false,
+            needs_sha256: false,
             needs_ascii_case_variants: false,
             needs_string_boundaries: false,
             needs_string_repeat: false,
@@ -1950,6 +1952,11 @@ impl<'a> Emitter<'a> {
                         };
                         if mode & 2 != 0 && args.get(1) != Some(&Value::Bool(true)) { mode |= 4; }
                         format!("(call $web_string_trim {a} (i32.const {mode}))")
+                    }
+                    PureOp::Sha256Hex => {
+                        self.needs_sha256 = true;
+                        let table = self.raw_bytes(crate::extension_adapters::sha256_table())?;
+                        format!("(call $sha256_hex {a} {table})")
                     }
                     PureOp::Base64Encode { line, mode } => {
                         self.needs_base64_codec = true;
@@ -3857,7 +3864,7 @@ fn lower_text_with_facts(
  {rack_forwarded}
  {ascii_string_ops}{string_boundaries}{string_repeat}
  {unicode_case}
- {string_dump}{string_inspect}{ascii_case_variants}{string_units}{string_unit_array}{string_web}{string_split}
+ {string_dump}{string_inspect}{ascii_case_variants}{sha256}{string_units}{string_unit_array}{string_web}{string_split}
  {non_ascii_octet}
  {string_padding}
  {byte_comparison}{string_search}{string_edits}{string_hash}
@@ -4099,6 +4106,7 @@ fn lower_text_with_facts(
         } else {
             ""
         },
+        sha256 = if e.needs_sha256 { include_str!("sha256.wat") } else { "" },
         ascii_case_variants = if e.needs_ascii_case_variants {
             include_str!("string_case_variants.wat")
         } else {

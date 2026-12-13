@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 require_relative 'function_append'
+require_relative 'program_draft'
 require_relative 'source_compile_policy'
 require_relative 'heredoc_literal_lowering'
 require_relative '../chiburu/lib/autoload_source_importer'
@@ -10,9 +11,24 @@ module ChiburuPrototype
     # Compilation/lowering helpers are inherited from the unchanged contract
     # implementation; parity tests compare sidecars and manifests independently.
     class AutoloadImport < AutoloadSourceImporter
-      def import(program, paths: nil, normalize_heredocs: false, include_dependencies: true)
+      def import(program, **options)
         append = FunctionAppend.new(program)
-        snapshot = program.snapshot
+        source, additions, roots, units, report = collect(program.snapshot, **options)
+        revision = append.publish(additions: additions, roots: roots, update_rlen: true,
+          snapshot_changes: { 'source_loader'=>source })
+        { 'program'=>revision, 'units'=>units, 'manifest'=>report,
+          'changed_dependencies'=>revision.changed_dependencies(program) }
+      end
+
+      def import_into(draft, **options)
+        source, additions, roots, _, report = collect(draft.snapshot, **options)
+        draft.append(additions, roots, source)
+        report
+      end
+
+      private
+
+      def collect(snapshot, paths: nil, normalize_heredocs: false, include_dependencies: true)
         source = Marshal.load(Marshal.dump(snapshot.fetch('source_loader')))
         plan = source.fetch('plan')
         rows = Array(source['autoloads'])
@@ -44,11 +60,10 @@ module ChiburuPrototype
           end
         end
         if candidates.empty?
-          revision = program.revise(snapshot_changes: { 'source_loader'=>source })
-          return result(program, revision, [], manifest(snapshot, [], dependency_rows, resolved_source: source))
+          return [source, [], [], [], manifest(snapshot, [], dependency_rows, resolved_source: source)]
         end
   
-        next_id = append.next_id
+        next_id = snapshot.fetch('ireps').length
         additions = []
         units = []
         imported = []
@@ -165,15 +180,7 @@ module ChiburuPrototype
           end.map{|row|row.slice('kind','feature','resolved_path','source_path','line')}.uniq
         end
         source['autoload_import'] = report
-        revision = append.publish(additions: additions, roots: roots.values, update_rlen: true,
-          snapshot_changes: { 'source_loader'=>source })
-        result(program, revision, units, report)
-      end
-
-      private
-      def result(previous, revision, units, manifest)
-        { 'program'=>revision, 'units'=>units, 'manifest'=>manifest,
-          'changed_dependencies'=>revision.changed_dependencies(previous) }
+        [source, additions, roots.values, units, report]
       end
     end
   end

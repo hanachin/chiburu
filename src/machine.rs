@@ -930,6 +930,11 @@ impl Machine {
         } else {
             args
         };
+        if name == "hexdigest" && keywords.is_empty() && block == Value::Nil {
+            if let Some(step) = crate::extension_adapters::hexdigest(self, &receiver, &args, implicit, destination)? {
+                return Ok(step);
+            }
+        }
         if let Some((projected, projection)) = self.native_frame.as_ref().and_then(|frame| frame.projection.as_ref()) {
             let shared_projection = projection.field.is_none();
             let source_callback = shared_projection && keywords.is_empty() && match (name, &receiver) {
