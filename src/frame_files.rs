@@ -1,7 +1,7 @@
 //! Lay out immutable byte slices together and materialize source frames on demand.
+use crate::wasm_commands::{Code,Part};
 use crate::value::Value;
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::ops::Range;
 
 const FRAME_BYTES: usize = 24;
@@ -20,11 +20,13 @@ pub(crate) enum Address {
     Frame(usize),
 }
 
+#[chiburu_wasm_templates::lower]
 impl Address {
-    pub(crate) fn wat(self) -> String {
+    pub(crate) fn wat(self) -> Code {
         match self {
             Self::Inline(address) => format!("(i32.const {address})"),
-            Self::Frame(index) => format!("(global.get $frame_literal_{index})"),
+            Self::Frame(index) => Code::address(Part::Frame(index)),
+
         }
     }
 
@@ -77,8 +79,8 @@ pub(crate) struct Report {
 pub(crate) struct Layout {
     frame_addresses: Vec<usize>,
     table_addresses: Vec<usize>,
-    pub runtime: Option<String>,
-    pub passive_data: String,
+    pub runtime: Option<Code>,
+    pub passive_data: Code,
     pub memory_end: usize,
     pub string_view_range: Range<usize>,
     pub report: Report,
@@ -89,33 +91,18 @@ impl Layout {
         self.report.frames != 0
     }
 
-    pub(crate) fn resolve(&self, wat: String) -> String {
-        if self.frame_addresses.is_empty() && self.table_addresses.is_empty() {
-            return wat;
-        }
-        const GET: &str = "(global.get $";
-        let mut output = String::with_capacity(wat.len());
-        let mut last = 0;
-        for (offset, _) in wat.match_indices(GET) {
-            let reference = &wat[offset + GET.len()..];
-            let (index, addresses) = if let Some(index) = reference.strip_prefix("frame_literal_") {
-                (index, &self.frame_addresses)
-            } else if let Some(index) = reference.strip_prefix("byte_table_") {
-                (index, &self.table_addresses)
-            } else {
-                continue;
-            };
-            let (id, _) = index.split_once(')').expect("complete literal operand");
-            let address = addresses[id.parse::<usize>().expect("literal index")];
-            output.push_str(&wat[last..offset]);
-            write!(output, "(i32.const {address})").unwrap();
-            last = wat.len() - index.len() + id.len() + 1;
-        }
-        output.push_str(&wat[last..]);
-        output
+    pub(crate) fn address(&self, part: &Part) -> i32 {
+        let address = match part {
+            Part::Frame(i) => self.frame_addresses[*i],
+            Part::Table(i) => self.table_addresses[*i],
+            _ => unreachable!("invalid address relocation"),
+        };
+        address as i32
     }
+
 }
 
+#[chiburu_wasm_templates::lower]
 impl Files {
     pub(crate) fn frame(&mut self, value: &Value) -> Option<Address> {
         let Value::Bytes(bytes) = value else { return None };
@@ -133,18 +120,18 @@ impl Files {
         Some(Address::Frame(index))
     }
 
-    pub(crate) fn push_bytes(&mut self, bytes: Vec<u8>) -> String {
+    pub(crate) fn push_bytes(&mut self, bytes: Vec<u8>) -> Code {
         self.table(Table::Bytes(bytes))
     }
 
-    pub(crate) fn push_cells(&mut self, cells: Vec<Address>) -> String {
+    pub(crate) fn push_cells(&mut self, cells: Vec<Address>) -> Code {
         self.table(Table::Cells(cells))
     }
 
-    fn table(&mut self, table: Table) -> String {
+    fn table(&mut self, table: Table) -> Code {
         let index = self.tables.len();
         self.tables.push(table);
-        format!("(global.get $byte_table_{index})")
+        Code::address(Part::Table(index))
     }
 
     pub(crate) fn layout(
@@ -220,7 +207,7 @@ impl Files {
         data.extend(&tables);
         let runtime = (pool_base != low).then(|| accessor(frame_end, view_bytes != 0, !packed.is_empty()));
         let table_addresses = table_positions.into_iter().map(|position| pool_base + position).collect();
-        let mut passive_data = String::new();
+        let mut passive_data = Code::new();
         if !packed.is_empty() {
             passive(&mut passive_data, "source_frame_bytes", &fragments);
         }
@@ -285,7 +272,8 @@ fn advance(value: &[u8], prefix: &[usize], mut matched: usize, byte: u8) -> usiz
     matched + usize::from(byte == value[matched])
 }
 
-fn accessor(frame_end: usize, views: bool, lazy_frames: bool) -> String {
+#[chiburu_wasm_templates::lower]
+fn accessor(frame_end: usize, views: bool, lazy_frames: bool) -> Code {
     let mut runtime = if lazy_frames {
         include_str!("frame_string_data.wat").to_owned()
     } else {
@@ -293,27 +281,17 @@ fn accessor(frame_end: usize, views: bool, lazy_frames: bool) -> String {
     };
     if views {
         runtime.push_str(&include_str!("split_views.wat")
-            .replace("@START@", &(frame_end + INDIRECT_STRING_OFFSET).to_string()));
+            .replace("@START@", frame_end + INDIRECT_STRING_OFFSET));
     }
     runtime
 }
 
-pub(crate) fn active(wat: &mut String, address: usize, data: &[u8]) {
-    write!(wat, "(data (i32.const {address}) \"").unwrap();
-    escaped(wat, data);
-    wat.push_str("\")\n");
+pub(crate) fn active(wat: &mut Code, address: usize, data: &[u8]) {
+    crate::wasm_commands::data(wat, None, address, data);
 }
 
-pub(crate) fn passive(wat: &mut String, name: &str, data: &[u8]) {
-    write!(wat, "(data ${name} \"").unwrap();
-    escaped(wat, data);
-    wat.push_str("\")\n");
-}
-
-fn escaped(wat: &mut String, data: &[u8]) {
-    for byte in data {
-        write!(wat, "\\{byte:02x}").unwrap();
-    }
+pub(crate) fn passive(wat: &mut Code, name: &str, data: &[u8]) {
+    crate::wasm_commands::data(wat, Some(name), 0, data);
 }
 
 #[cfg(test)]
@@ -321,6 +299,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[chiburu_wasm_templates::lower]
     fn shares_a_file_only_for_marked_string_reads() {
         let mut files = Files::default();
         let path = "/source/日本語/".repeat(24) + "handler.rb";
@@ -339,11 +318,11 @@ mod tests {
         assert_eq!(layout.report.frames, 2);
         assert_eq!(layout.report.unique_files, 1);
         assert_eq!(layout.report.shared_file_bytes, path.len());
-        let mut segments = String::new();
+        let mut segments = Code::new();
         active(&mut segments, 0, &data);
         assert_eq!(layout.report.frame_buffer_bytes, 0);
         let heap = layout.memory_end;
-        let alloc = include_str!("scalar_runtime.wat").split("(func $truth ").next().unwrap();
+        let alloc = include_str!("scalar_runtime.wat").split_once("(func $truth ").unwrap().0;
         let wat = format!(r#"(module
             (memory (export "memory") 1)
             (global $heap (mut i32) (i32.const {heap}))
@@ -355,7 +334,11 @@ mod tests {
                 (call $frame_string_data (local.get $p))))"#,
             layout.passive_data, layout.runtime.as_ref().unwrap(),
         );
-        let output = wat::parse_str(layout.resolve(wat)).unwrap();
+        let arena = bumpalo::Bump::new();
+        let mut builder = crate::wasm_commands::Builder::default();
+        builder.append(&arena, &wat, &mut 0).unwrap();
+        let (mut module, _) = builder.module(Default::default(), Default::default(), Some(&layout)).unwrap();
+        let output = module.encode().unwrap();
         wasmparser::Validator::new().validate_all(&output).unwrap();
         if let Some(dir) = std::env::var_os("CHIBURU_SCALAR_SHARING_TEST_OUTPUT") {
             let dir = std::path::PathBuf::from(dir);
@@ -376,8 +359,10 @@ mod tests {
         assert!(!layout.has_lazy_frames());
         assert!(layout.passive_data.is_empty());
         let runtime = layout.runtime.unwrap();
-        assert!(runtime.contains("(func $span_string_data"));
-        assert!(!runtime.contains("memory.init"));
+        use crate::wasm_commands::Op;
+        assert!(runtime.parts.windows(2).any(|parts|
+            matches!(parts, [Part::Open(Op::Func), Part::Word(name)] if name == "$span_string_data")));
+        assert!(!runtime.parts.contains(&Part::Open(Op::MemoryInit)));
         for available in [0, 8] {
             let mut data = vec![0; 80];
             let tail = 65536 - data.len() - available;

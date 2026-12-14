@@ -1,5 +1,6 @@
 //! Dispatch varying operands to the original global access or direct call.
-use super::binary::{indexed, leb_size, push_leb, type_entry, Module, Rewrite, Signature};
+use super::binary::{leb_size, type_entry, Module, Rewrite, Signature};
+use super::sequence::{indexed, Sequence};
 
 #[derive(Clone, PartialEq, Eq)]
 enum Operation {
@@ -31,22 +32,19 @@ impl Accessor {
         }
     }
 
-    fn body(&self) -> Vec<u8> {
+    fn body(&self) -> Sequence {
         let (opcode, arguments) = match &self.operation {
             Operation::Read(_) => (0x23, 0),
             Operation::Write(_) => (0x24, 1),
             Operation::Call((parameters, _)) => (0x10, parameters.len()),
         };
-        let mut out = vec![0, 0x02, 0x40]; // No locals. The outer label is the invalid case.
+        let mut out = Sequence::declarations(&[]);
+        super::sequence::signed_constant(&mut out, 2, -64); // No locals. The outer label is the invalid case.
         for _ in &self.targets {
-            out.extend_from_slice(&[0x02, 0x40]);
+            super::sequence::signed_constant(&mut out, 2, -64);
         }
         indexed(&mut out, 0x20, arguments);
-        out.push(0x0e);
-        push_leb(&mut out, self.targets.len());
-        for index in 0..=self.targets.len() {
-            push_leb(&mut out, index);
-        }
+        out.branch(0x0e, &(0..=self.targets.len()).collect::<Vec<_>>());
         for &target in &self.targets {
             out.push(0x0b);
             for argument in 0..arguments {
@@ -55,7 +53,9 @@ impl Accessor {
             indexed(&mut out, opcode, target);
             out.push(0x0f);
         }
-        out.extend_from_slice(&[0x0b, 0x00, 0x0b]); // Invalid selector traps.
+        out.push(11);
+        out.push(0);
+        out.push(11); // Invalid selector traps.
         out
     }
 }
@@ -75,13 +75,23 @@ impl Accessors {
     }
 
     fn bind(&mut self, operation: Operation, target: usize, next: usize) -> (usize, usize) {
-        let index = self.0.iter().position(|accessor| accessor.operation == operation)
+        let index = self
+            .0
+            .iter()
+            .position(|accessor| accessor.operation == operation)
             .unwrap_or_else(|| {
-                self.0.push(Accessor { operation, function: next, targets: vec![] });
+                self.0.push(Accessor {
+                    operation,
+                    function: next,
+                    targets: vec![],
+                });
                 self.0.len() - 1
             });
         let accessor = &mut self.0[index];
-        let ordinal = accessor.targets.iter().position(|&candidate| candidate == target)
+        let ordinal = accessor
+            .targets
+            .iter()
+            .position(|&candidate| candidate == target)
             .unwrap_or_else(|| {
                 accessor.targets.push(target);
                 accessor.targets.len() - 1
@@ -95,7 +105,7 @@ impl Accessors {
 
     pub(super) fn install_new(&self, previous: usize, rewrite: &mut Rewrite) {
         for accessor in &self.0[previous..] {
-            rewrite.push_helper(accessor.signature(), vec![]);
+            rewrite.push_helper(accessor.signature(), Sequence::default());
         }
     }
 
@@ -106,11 +116,14 @@ impl Accessors {
     }
 
     pub(super) fn cost(&self) -> usize {
-        self.0.iter().map(|accessor| {
-            let body = accessor.body();
-            let mut signature = vec![];
-            type_entry(&mut signature, &accessor.signature());
-            body.len() + leb_size(body.len()) + signature.len() + 1
-        }).sum()
+        self.0
+            .iter()
+            .map(|accessor| {
+                let body = accessor.body();
+                let mut signature = vec![];
+                type_entry(&mut signature, &accessor.signature());
+                body.len() + leb_size(body.len()) + signature.len() + 1
+            })
+            .sum()
     }
 }

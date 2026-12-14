@@ -22,27 +22,12 @@ class NativeStaticOptimizerTest < Minitest::Test
     assert_equal %w[first second], PIPELINE.run_optimizer_trials(%w[first second], 2, &:to_s)
   end
 
-  def test_compaction_keeps_shrinking_until_a_round_stalls
+  def test_trial_reports_a_failed_compiler
     Dir.mktmpdir do |root|
-      input, output, log = %w[input.wasm output.wasm report.json].map { |name| File.join(root, name) }
-      File.binwrite(input, '1234567')
-      original_run = PIPELINE.method(:run)
-      PIPELINE.define_singleton_method(:run) do |command, report, root:|
-        source, target = command.last(2)
-        bytes = File.binread(source)
-        compacted = bytes.size > 3 ? bytes[0...-1] : 'xxx'
-        File.binwrite(target, compacted)
-        File.write(report, JSON.generate('input_bytes' => bytes.size, 'output_bytes' => compacted.size, 'stages' => []))
-      end
-      begin
-        PIPELINE.compact('compiler', input, output, log, root: root)
-        assert_equal '123', File.binread(output)
-        report = JSON.parse(File.read(log))
-        assert_equal [6, 5, 4, 3, 3], report.fetch('rounds').map { |round| round.fetch('output_bytes') }
-        assert_equal 'no_size_reduction', report.fetch('termination')
-      ensure
-        PIPELINE.define_singleton_method(:run, original_run)
-      end
+      trial = PIPELINE::OptimizerTrial.new('/bin/false', File.join(root, 'input'), root: root)
+      assert_raises(PIPELINE::CommandFailed) { trial.step('compact', File.join(root, 'output')) }
+    ensure
+      trial&.close
     end
   end
 
@@ -73,7 +58,7 @@ class NativeStaticOptimizerTest < Minitest::Test
         reject_default = false
         reject_globals = false
         native_result = nil
-        join_result = nil
+        steps = []
         inline_result = nil
         late_result = nil
         shared_late_result = nil
@@ -100,23 +85,6 @@ class NativeStaticOptimizerTest < Minitest::Test
               raise PIPELINE::CommandFailed.new(_log, nil)
             end
             File.write(command.last, File.read(command[1]) + suffix)
-          elsif command[1] == '--compact-wasm'
-            input = File.binread(command[2])
-            output = input == 'native' && native_result ? native_result : input.sub(/-merge-before-compaction\z/, '-shared')
-            File.binwrite(command[3], output)
-            File.write(_log, JSON.generate('input_bytes' => input.size, 'output_bytes' => output.size, 'stages' => []))
-          elsif command[1] == '--inline-wasm-calls'
-            File.binwrite(command[3], inline_result)
-            File.write(_log, JSON.generate('output_bytes' => inline_result.bytesize))
-          elsif %w[--coalesce-wasm-locals --compact-wasm-dispatch].include?(command[1])
-            FileUtils.cp(command[2], command[3])
-          elsif command[1] == '--compact-wasm-joins'
-            File.binwrite(command[3], join_result || File.binread(command[2]))
-          elsif command[1] == '--seal-release-globals'
-            raise PIPELINE::CommandFailed.new(_log, nil) if reject_globals
-            FileUtils.cp(command[2], command[3])
-            File.write(_log, JSON.generate('mutable_globals' => %w[heap used],
-                                           'wasm_sha256' => PIPELINE.digest(command[3])))
           elsif command[1].end_with?('native_static_release.mjs')
             FileUtils.mkdir_p(command[5])
             FileUtils.cp(command[4], File.join(command[5], 'app.wasm'))
@@ -132,9 +100,48 @@ class NativeStaticOptimizerTest < Minitest::Test
           Rake::Task['static:release'].invoke
           File.read(File.join(directory, 'static/release/app.wasm'))
         end
+        native = lambda do |manifest, body|
+          manifest['release_artifacts'] = {
+            'app.checked.wasm' => body, 'app.global-layout.json' => '{}', 'app.compaction.json' => '{}'
+          }.to_h do |name, contents|
+            path = File.join(compiled, name)
+            File.binwrite(path, contents)
+            [name, PIPELINE.digest(path)]
+          end
+          File.write(File.join(compiled, 'manifest.json'), JSON.generate(manifest))
+        end
+        original_trial = PIPELINE::OptimizerTrial.method(:new)
+        PIPELINE::OptimizerTrial.define_singleton_method(:new) do |_compiler, source, root:|
+          bytes = File.binread(source)
+          session = Object.new
+          session.define_singleton_method(:close) {}
+          session.define_singleton_method(:step) do |step, path|
+            steps << [session, step]
+            case step
+            when 'compact'
+              length = bytes.size
+              bytes = bytes == 'native' && native_result ? native_result : bytes.sub(/-merge-before-compaction\z/, '-shared')
+              File.binwrite(path, bytes)
+              {'input_bytes' => length, 'output_bytes' => bytes.size, 'stages' => [], 'rounds' => []}
+            when 'inline'
+              accepted = inline_result.size <= bytes.size
+              bytes = inline_result if accepted
+              File.binwrite(path, bytes)
+              {'output_bytes' => inline_result.size, 'accepted' => accepted}
+            when 'seal', 'finish'
+              raise PIPELINE::CommandFailed.new(path, nil) if reject_globals
+              File.binwrite(path, bytes)
+              {'layout' => {'mutable_globals' => %w[heap used], 'wasm_sha256' => PIPELINE.digest(path)}, 'report' => {}}
+            else
+              raise step
+            end
+          end
+          session
+        end
         original_run = PIPELINE.method(:run)
         PIPELINE.define_singleton_method(:run, &fake_run)
         begin
+          native.call({'runtime_dynamic_imports' => 0}, 'native')
           assert_equal 'native', invoke.call
           File.write(bundled, "#!/bin/sh\necho stand-in-optimizer\n")
           File.chmod(0o755, bundled)
@@ -164,70 +171,43 @@ class NativeStaticOptimizerTest < Minitest::Test
           assert_equal 'default', report['selected_profile']
           assert_match(/optimize-share_functions\.log\z/, report.dig('optimizer_profiles', 'share_functions', 'error'))
           ENV['WASM_OPT'] = ''
+          native.call({'runtime_dynamic_imports' => 0}, 'native')
           assert_equal 'native', invoke.call
-          coalesce = calls.reverse.find { |command, _| command[1] == '--coalesce-wasm-locals' }.first
-          seal = calls.reverse.find { |command, _| command[1] == '--seal-release-globals' }.first
-          assert_equal File.join(compiled, 'application.wasm'), coalesce[2]
-          assert_equal coalesce[3], seal[2]
           ENV['WASM_OPT'] = bundled
           assert_equal 'native-stand-in', invoke.call
           assert_equal 'native-stand-in', File.read(File.join(compiled, 'app.size.json'))
-          coalesce = calls.reverse.find { |command, _| command[1] == '--coalesce-wasm-locals' }.first
-          seal = calls.reverse.find { |command, _| command[1] == '--seal-release-globals' }.first
-          assert_equal File.join(compiled, 'app.optimized.wasm'), coalesce[2]
-          assert_equal coalesce[3], seal[2]
-          refute calls.any? { |command, _| command[1] == '--localize-release-globals' }
-
+          assert_equal 'seal', steps.last.last
+          count = steps.size
+          assert_equal 'native-stand-in', invoke.call
+          assert_equal count, steps.size
+          File.binwrite(File.join(compiled, 'app.checked.wasm'), 'tampered')
           reject_globals = true
-          ENV['WASM_OPT'] = ''
           assert_raises(PIPELINE::CommandFailed) { invoke.call }
           assert_equal 'native-stand-in', File.read(File.join(directory, 'static/release/app.wasm'))
           reject_globals = false
           ENV['WASM_OPT'] = bundled
 
-          module_candidate = File.join(compiled, PIPELINE::MODULE_SHARING_WASM)
-          File.write(module_candidate, 'module')
-          manifest = {'runtime_dynamic_imports' => 0, 'module_sharing_wasm_sha256' => PIPELINE.digest(module_candidate)}
-          File.write(File.join(compiled, 'manifest.json'), JSON.generate(manifest))
-          assert PIPELINE.valid_module_candidate?(compiled, manifest)
-          File.write(module_candidate, 'm')
-          refute PIPELINE.valid_module_candidate?(compiled, manifest)
-          manifest['module_sharing_wasm_sha256'] = PIPELINE.digest(module_candidate)
-          File.write(File.join(compiled, 'manifest.json'), JSON.generate(manifest))
-          assert_equal 'm-stand-in', invoke.call
-          report = JSON.parse(File.read(File.join(compiled, 'app.compaction.json')))
-          assert_equal 'module_sharing-default', report['selected_profile']
-
+          manifest = {'runtime_dynamic_imports' => 0}
           count = calls.count { |command, _| command[0] == bundled }
           ENV['CHIBURU_STATIC_SHARE_FRAME_FILES'] = '0'
-          assert_equal 'm-stand-in', invoke.call
+          assert_equal 'native-stand-in', invoke.call
           assert_operator calls.count { |command, _| command[0] == bundled }, :>, count
           identity = JSON.parse(File.read(File.join(compiled, 'optimizer.json'))).fetch('identity')
           assert_equal '0', identity['share_frame_files']
 
           manifest['execution_backend'] = 'static-aot'
-          File.write(module_candidate, 'module-native')
-          manifest['module_sharing_wasm_sha256'] = PIPELINE.digest(module_candidate)
           File.write(File.join(compiled, 'manifest.json'), JSON.generate(manifest))
           inline_result = 'larger than the selected candidate'
           native_result = 'aot'
           ENV['WASM_OPT'] = ''
+          assert_raises(RuntimeError) { invoke.call }
+          native.call(manifest, 'aot')
+          count = calls.size
           assert_equal 'aot', invoke.call
-          report = JSON.parse(File.read(File.join(compiled, 'app.compaction.json')))
-          assert_equal 'native', report['selected_profile']
-          assert_equal %w[native module_sharing-native], report.fetch('optimizer_profiles').keys
-          assert calls.any? { |command, _| command[1] == '--compact-wasm' && command[2] == File.join(compiled, 'application.wasm') }
-          assert_equal false, report.dig('final_inlining', 'accepted')
-          join_result = 'j'
-          assert_equal 'j', invoke.call
-          join = calls.reverse.find { |command, _| command[1] == '--compact-wasm-joins' }.first
-          assert calls.any? { |command, _| command[1].end_with?('native_static_optimizer_validation.mjs') &&
-                              command[2..3] == join[2..3] }
-          seal = calls.reverse.find { |command, _| command[1] == '--seal-release-globals' }.first
-          assert_equal join[3], seal[2]
-          join_result = 'oversized'
-          assert_equal 'aot', invoke.call
-          join_result = nil
+          refute calls.drop(count).any? { |command, _| command[1].start_with?('--') }
+          File.binwrite(File.join(compiled, 'app.checked.wasm'), 'tampered')
+          assert_raises(RuntimeError) { invoke.call }
+          assert_equal 'aot', File.read(File.join(directory, 'static/release/app.wasm'))
           ENV['WASM_OPT'] = bundled
           reject_default = true
           File.write(library, 'library three')
@@ -261,10 +241,13 @@ class NativeStaticOptimizerTest < Minitest::Test
           assert_equal 'a', invoke.call
           report = JSON.parse(File.read(File.join(compiled, 'app.compaction.json')))
           assert_equal [false, true, false], report.fetch('late_function_sharing').map { |round| round.fetch('accepted') }
-          assert calls.any? { |command, _| command[1] == '--compact-wasm-dispatch' }
+          assert_equal 'finish', steps.last.last
+          winning = steps.last.first
+          assert_equal %w[compact finish], steps.select { |session, _| session == winning }.map(&:last)
         end
       ensure
         PIPELINE.define_singleton_method(:run, original_run) if original_run
+        PIPELINE::OptimizerTrial.define_singleton_method(:new, original_trial) if original_trial
         ENV.replace(old_env)
         Rake.application = old_app
       end

@@ -8,8 +8,8 @@ export APP="$here/app.rb" APP_ENV=production RACK_ENV=production
 unset PREPARED
 ruby -rrake -e 'Rake.application.run' -- prepare
 out="$BUILD_DIR/trial"
-cargo build --locked --bin captured_locals
-compiler="${CARGO_TARGET_DIR:-target}/debug/captured_locals"
+cargo build --locked --example captured_locals
+compiler="${CARGO_TARGET_DIR:-target}/debug/examples/captured_locals"
 "$compiler" "$BUILD_DIR/prepared.json" "$out" 'CaptureProbe#once' 'CaptureProbe#advance' 'CaptureProbe#exchange' 'CaptureProbe#local'
 ruby "$here/provider.rb" "$BUILD_DIR/prepared.json" "$BUILD_DIR/core.json" "$out"
 "${WAT2WASM:-wat2wasm}" "$out/full.wat" -o "$out/full.wasm"

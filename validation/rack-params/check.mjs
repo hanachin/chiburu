@@ -43,8 +43,7 @@ for (const {method, query, body = '', status = 200, expected} of cases) {
 if (mode === '--errors') {
   const proof = JSON.parse(await readFile(resolve(directory, '../compiled/manifest.json'), 'utf8'));
   assert.equal(proof.optional_request_fields.CONTENT_TYPE, 'application/x-www-form-urlencoded');
-  const wat = await readFile(resolve(directory, '../compiled/application.wat'), 'utf8');
-  assert.doesNotMatch(wat, /\$scanner_run\b/);
+  assert.ok(!proof.function_locals.retained_functions.includes('scanner_run'));
   for (const type of ['', 'multipart/form-data; boundary=x', 'application/x-www-form-urlencodeD']) {
     await assert.rejects(() => app.call({REQUEST_METHOD: 'POST', CONTENT_TYPE: type}), /typed entry/);
   }

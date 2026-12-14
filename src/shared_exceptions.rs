@@ -68,7 +68,8 @@ pub(crate) fn argument_pointer(value: &Value) -> Option<&Value> {
     crate::exceptions::native_parts(identity).map(|(pointer, _)| pointer)
 }
 
-pub(crate) const RERAISE_WAT: &str = r#"
+#[chiburu_wasm_templates::lower]
+pub(crate) fn reraise_wat() -> crate::wasm_commands::Code { r#"
  (func $exception_set_cause (param $target i32) (param $cause i32)
   (local $at i32)
   (if (i32.load offset=12 (local.get $target)) (then (return)))
@@ -79,7 +80,7 @@ pub(crate) const RERAISE_WAT: &str = r#"
    (local.set $at (i32.load offset=12 (local.get $at)))
    (br $ancestors)))
   (i32.store offset=12 (local.get $target) (local.get $cause)))
-"#;
+"# }
 
 pub(crate) fn identity<'a>(m: &Machine, value: &'a Value) -> Option<&'a Value> {
     let value = if let Some(alternatives) = Alternatives::exception(value) {

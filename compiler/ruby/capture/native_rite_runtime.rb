@@ -14,6 +14,7 @@ module ::NativeRiteRuntime
   @autoloads = {}
   @loader_events = []
   @events = []
+  @globals = {}
   @visibility = {}
   @visibility_edits = {}.compare_by_identity
   @module_function = {}
@@ -50,6 +51,13 @@ module ::NativeRiteRuntime
   PROTECTED_METHODS = Module.instance_method(:protected_instance_methods)
   METHODS = Module.instance_method(:instance_methods)
   UNDEFINED_METHODS = Module.instance_method(:undefined_instance_methods)
+  # The request runtime has its own core. Only undef entries added during
+  # application initialization should overlay it (including via class_eval).
+  @initial_undefs = {}.compare_by_identity
+  [Class, Module, Encoding.singleton_class].each do |owner|
+    entries = UNDEFINED_METHODS.bind_call(owner)
+    @initial_undefs[owner] = entries unless entries.empty?
+  end
   PRIVATE_METHODS = Module.instance_method(:private_instance_methods)
   CLASS_VARIABLES = Module.instance_method(:class_variables)
   CLASS_VARIABLE_GET = Module.instance_method(:class_variable_get)
@@ -230,6 +238,7 @@ module ::NativeRiteRuntime
       queue << value unless @objects.key?(value)
       token(value)
     end
+    globals = @globals.transform_values { |value| ref.call(value) }
     queue.each do |obj|
       id = token(obj)
       type = TYPE.bind_call(obj)
@@ -262,7 +271,7 @@ module ::NativeRiteRuntime
         names = METHODS.bind_call(obj,false) + private_names
         node[:visibility] = private_names.to_h { |k| [k,:private] }
         protected_names.each { |k| node[:visibility][k] = :protected }
-        undefined = UNDEFINED_METHODS.bind_call(obj)
+        undefined = UNDEFINED_METHODS.bind_call(obj) - @initial_undefs.fetch(obj, [])
         node[:undefined_methods] = undefined unless undefined.empty?
         node[:definitions] = @definitions.fetch(id, {}).slice(*names)
         node[:generated] = @generated.fetch(id, {}).slice(*names)
@@ -390,7 +399,7 @@ module ::NativeRiteRuntime
       {owner: NAME.bind_call(owner), name: key, feature: name,
        path: ROOTS.key?(dest) ? dest : nil, resolution: ROOTS.key?(dest) ? 'ruby' : 'unresolved'}
     end
-    {root: root, nodes: nodes, autoloads: pending, loader_events: @loader_events, extensions: @extensions, adapters: adapters,
+    {root: root, nodes: nodes, globals: globals, autoloads: pending, loader_events: @loader_events, extensions: @extensions, adapters: adapters,
      extension_methods: @extension_methods}
   end
 

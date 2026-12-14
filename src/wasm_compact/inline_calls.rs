@@ -1,10 +1,10 @@
 //! Inline private calls without adding executed argument or local operations.
+use super::sequence::{indexed, signed_constant, Sequence};
 use super::{
-    binary::{indexed, push_leb, push_vec, signed_constant, write_locals, Body, Module, Result},
+    binary::{Body, Module, Result, Rewrite},
     function_indices, validate,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
 
 struct Inline<'a> {
     body: &'a Body<'a>,
@@ -41,19 +41,31 @@ impl<'a> Inline<'a> {
                 last_access[local] = Some(i);
             }
         }
-        let leading = ops.iter().take(arity).enumerate().take_while(|(local, op)| {
-            op.code == 0x20 && op.arg as usize == *local
-        }).count();
+        let leading = ops
+            .iter()
+            .take(arity)
+            .enumerate()
+            .take_while(|(local, op)| op.code == 0x20 && op.arg as usize == *local)
+            .count();
         if stack_only {
             // Keep the original cheap forwarding pass ahead of larger copies.
-            if body.locals.len() != arity || leading != arity || ops.len() - leading > 12
-                || ops[leading..].iter().any(|op| {
-                    matches!(op.code, 0x03 | 0x0c..=0x0f) || op.local().is_some()
-                })
+            if body.locals.len() != arity
+                || leading != arity
+                || ops.len() - leading > 12
+                || ops[leading..]
+                    .iter()
+                    .any(|op| matches!(op.code, 0x03 | 0x0c..=0x0f) || op.local().is_some())
             {
                 return None;
             }
-            return Some(Self { body, arity, prefix: arity, tee: false, zero, exit_block: None });
+            return Some(Self {
+                body,
+                arity,
+                prefix: arity,
+                tee: false,
+                zero,
+                exit_block: None,
+            });
         }
         for prefix in (0..=leading).rev() {
             let earlier = prefix.saturating_sub(1);
@@ -81,12 +93,19 @@ impl<'a> Inline<'a> {
             } else {
                 None
             };
-            return Some(Self { body, arity, prefix, tee, zero, exit_block });
+            return Some(Self {
+                body,
+                arity,
+                prefix,
+                tee,
+                zero,
+                exit_block,
+            });
         }
         None
     }
 
-    fn write(&self, out: &mut Vec<u8>, scratch: &mut Scratch) {
+    fn write(&self, out: &mut Sequence, scratch: &mut Scratch) {
         let first = self.prefix - usize::from(self.tee);
         let slots = scratch.bind(&self.body.locals[first..]);
         let slot = |local: usize| slots[local - first];
@@ -99,10 +118,10 @@ impl<'a> Inline<'a> {
         for &local in &self.zero {
             let ty = self.body.locals[local];
             match ty {
-                0x7f => out.extend([0x41, 0]),
-                0x7e => out.extend([0x42, 0]),
-                0x7d => out.extend([0x43, 0, 0, 0, 0]),
-                0x7c => out.extend([0x44, 0, 0, 0, 0, 0, 0, 0, 0]),
+                0x7f => signed_constant(out, 0x41, 0),
+                0x7e => signed_constant(out, 0x42, 0),
+                0x7d => out.float_zero(0x43),
+                0x7c => out.float_zero(0x44),
                 _ => unreachable!(),
             }
             indexed(out, 0x21, slot(local));
@@ -122,7 +141,7 @@ impl<'a> Inline<'a> {
             } else if op.code == 0x0f {
                 indexed(out, 0x0c, depth);
             } else {
-                out.extend_from_slice(self.body.bytes_for(op));
+                out.copy(op, self.body.bytes_for(op));
             }
         }
         if self.exit_block.is_some() {
@@ -152,7 +171,9 @@ fn zeroed_locals(body: &Body<'_>, arity: usize) -> Vec<usize> {
                 }
             }
             _ => {
-                let Some(local) = op.local().filter(|&local| local >= arity) else { continue };
+                let Some(local) = op.local().filter(|&local| local >= arity) else {
+                    continue;
+                };
                 if op.code == 0x20 {
                     zero[local] |= !initialized[local];
                 } else if !initialized[local] {
@@ -162,7 +183,10 @@ fn zeroed_locals(body: &Body<'_>, arity: usize) -> Vec<usize> {
             }
         }
     }
-    zero.into_iter().enumerate().filter_map(|(i, needed)| needed.then_some(i)).collect()
+    zero.into_iter()
+        .enumerate()
+        .filter_map(|(i, needed)| needed.then_some(i))
+        .collect()
 }
 
 // A call site uses fresh slots relative to the original caller. Copies at
@@ -176,7 +200,11 @@ struct Scratch {
 
 impl Scratch {
     fn new(first: usize) -> Self {
-        Self { first, types: Vec::new(), pools: Default::default() }
+        Self {
+            first,
+            types: Vec::new(),
+            pools: Default::default(),
+        }
     }
 
     fn bind(&mut self, types: &[u8]) -> Vec<usize> {
@@ -196,33 +224,46 @@ impl Scratch {
     }
 }
 
-fn inline_once(module: &Module<'_>, growth: usize, stack_only: bool) -> Result<Option<(Vec<u8>, usize)>> {
-    let Some(pinned) = module.pinned_signatures()? else { return Ok(None) };
+fn inline_once<'a>(module: &Module<'a>, growth: usize, stack_only: bool) -> Result<Option<(Module<'a>, usize)>> {
+    let Some(pinned) = module.pinned_signatures()? else {
+        return Ok(None);
+    };
     let mut calls = vec![0; pinned.len()];
     for op in module.bodies.iter().flat_map(|body| &body.ops) {
         if op.code == 0x10 {
             calls[op.arg as usize] += 1;
         }
     }
-    let plans: Vec<_> = pinned.iter().enumerate().map(|(id, &pinned)| {
-        if pinned || calls[id] == 0 { None } else { Inline::plan(module, id, stack_only) }
-    }).collect();
+    let plans: Vec<_> = pinned
+        .iter()
+        .enumerate()
+        .map(|(id, &pinned)| {
+            if pinned || calls[id] == 0 {
+                None
+            } else {
+                Inline::plan(module, id, stack_only)
+            }
+        })
+        .collect();
 
     // Prefer eliminating definitions with the least duplication. Estimate
     // encoding at the largest original local index, including the new locals.
     let max_locals = module.bodies.iter().map(|b| b.locals.len()).max().unwrap_or(0);
-    let scratch_types = 4 * plans.iter().flatten().map(|plan| {
-        plan.body.locals.len() - plan.prefix + usize::from(plan.tee)
-    }).max().unwrap_or(0);
+    let scratch_types = 4 * plans
+        .iter()
+        .flatten()
+        .map(|plan| plan.body.locals.len() - plan.prefix + usize::from(plan.tee))
+        .max()
+        .unwrap_or(0);
     let max_slot_base = max_locals + scratch_types;
     let mut candidates = Vec::new();
-    let mut expanded = Vec::new();
+
     for (id, plan) in plans.iter().enumerate() {
         let Some(plan) = plan else { continue };
-        expanded.clear();
+        let mut expanded = Sequence::default();
         let mut scratch = Scratch::new(max_slot_base);
         plan.write(&mut expanded, &mut scratch);
-        let mut call = Vec::new();
+        let mut call = Sequence::default();
         indexed(&mut call, 0x10, id);
         let delta = (expanded.len() as i64 - call.len() as i64) * calls[id]
             + (2 * scratch.types.len()) as i64 * calls[id]
@@ -241,88 +282,88 @@ fn inline_once(module: &Module<'_>, growth: usize, stack_only: bool) -> Result<O
     }
 
     let mut sites = 0;
-    let mut code = Vec::new();
-    push_leb(&mut code, module.bodies.len());
+    let mut rewrite = Rewrite::new(module);
     for (i, body) in module.bodies.iter().enumerate() {
         let mut scratch = Scratch::new(body.locals.len());
-        let mut changed = Vec::new();
-        let header = body.ops[0].range.start;
-        let mut start = header;
         for op in &body.ops {
             if op.code != 0x10 || !chosen[op.arg as usize] {
                 continue;
             }
             if let Some(plan) = &plans[op.arg as usize] {
-                changed.extend_from_slice(&body.bytes[start..op.range.start]);
-                plan.write(&mut changed, &mut scratch);
-                start = op.range.end;
+                let mut expanded = Sequence::default();
+                plan.write(&mut expanded, &mut scratch);
+                rewrite.edits[i].push((op.range.clone(), expanded));
                 sites += 1;
             }
         }
-        if start == header {
-            push_vec(&mut code, body.bytes);
-            continue;
-        }
-        changed.extend_from_slice(&body.bytes[start..]);
-        let arity = module.signature(module.imports + i).0.len();
-        let mut locals = Vec::new();
-        if scratch.types.is_empty() {
-            locals.extend_from_slice(&body.bytes[..header]);
-        } else {
+        if !scratch.types.is_empty() {
+            let arity = module.signature(module.imports + i).0.len();
             let mut types = body.locals[arity..].to_vec();
             types.extend(scratch.types);
-            write_locals(&mut locals, &types);
+            let locals = Sequence::declarations(&types);
+            rewrite.edits[i].push((0..body.ops[0].range.start, locals));
         }
-        locals.extend(changed);
-        push_vec(&mut code, &locals);
     }
-    Ok((sites != 0).then(|| (module.replace(BTreeMap::from([(10, code)])), sites)))
+    if sites == 0 {
+        return Ok(None);
+    }
+    Ok(Some((rewrite.apply(module)?, sites)))
 }
 
 pub(super) fn optimize(input: &[u8]) -> Result<(Vec<u8>, Value)> {
     validate(input)?;
-    let mut current = input.to_vec();
+    let module = match Module::parse(input) {
+        Ok(m) if m.section(0).is_none() => m,
+        Ok(_) => return Ok((input.to_vec(), json!({"skipped":"custom sections"}))),
+        Err(reason) => return Ok((input.to_vec(), json!({"skipped":reason}))),
+    };
+    let (module, report) = run(module)?;
+    let current = module.encode();
+    validate(&current)?;
+    Ok((current, report))
+}
+
+pub(super) fn run(mut module: Module<'_>) -> Result<(Module<'_>, Value)> {
+    let input = module.size();
     // A short body may still appear at many sites. Bound the growth for the
     // whole release, and accept a round only when private functions disappear.
-    let size_limit = input.len().saturating_add(input.len() / 8);
+    let size_limit = input.saturating_add(input / 8);
     let mut rounds = Vec::new();
     for stack_only in [true, false] {
         loop {
-            let module = match Module::parse(&current) {
-                Ok(module) => module,
-                Err(reason) => return Ok((current, json!({"skipped": reason}))),
+            let Some((expanded, sites)) = inline_once(&module, size_limit - module.size(), stack_only)? else {
+                break;
             };
-            if module.section(0).is_some() {
-                return Ok((current, json!({"skipped": "custom sections"})));
-            }
-            let Some((expanded, sites)) = inline_once(&module, size_limit - current.len(), stack_only)?
-                else { break };
-            let Ok(expanded) = Module::parse(&expanded) else { break };
-            let (Some(pruned), _) = function_indices::compact(&expanded)? else { break };
+
+            let (Some(pruned), _) = function_indices::compact(&expanded)? else {
+                break;
+            };
             let functions_before = module.bodies.len();
-            let functions_after = Module::parse(&pruned)?.bodies.len();
-            if functions_after >= functions_before || pruned.len() > size_limit {
+            let functions_after = pruned.bodies.len();
+            if functions_after >= functions_before || pruned.size() > size_limit {
                 break;
             }
-            validate(&pruned)?;
+
             rounds.push(json!({
                 "mode": if stack_only { "stack" } else { "locals" },
-                "input_bytes": current.len(), "output_bytes": pruned.len(), "inlined_sites": sites,
+                "input_bytes": module.size(), "output_bytes": pruned.size(), "inlined_sites": sites,
                 "functions_before": functions_before, "functions_after": functions_after,
             }));
-            current = pruned;
+            module = pruned;
         }
     }
-    let report = json!({"input_bytes": input.len(), "output_bytes": current.len(), "rounds": rounds});
-    Ok((current, report))
+    let report = json!({"input_bytes": input, "output_bytes": module.size(), "rounds": rounds});
+    Ok((module, report))
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn forwards_arguments_in_stack_order_and_keeps_public_functions() {
-        let input = wat::parse_str(r#"(module
+        let input = wat::parse_str(
+            r#"(module
             (data (i32.const 0) "padding to leave space for expansions")
             (memory 1)
             (func $sub (param i32 i32) (result i32) local.get 0 local.get 1 i32.sub)
@@ -332,7 +373,9 @@ mod tests {
             (func (export "run") (result i32 i32 i32)
                 i32.const 9 i32.const 2 call $wrap
                 i32.const 9 i32.const 2 call $reverse
-                i32.const 4 call $kept))"#).unwrap();
+                i32.const 4 call $kept))"#,
+        )
+        .unwrap();
         let (input, _) = crate::wasm_prune::strip_debug_names(input).unwrap();
         let (output, report) = optimize(&input).unwrap();
         let module = Module::parse(&output).unwrap();

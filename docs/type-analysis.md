@@ -1,0 +1,81 @@
+[日本語](type-analysis.ja.md)
+
+# Type analysis for request handling
+
+Chiburu's `static-aot` backend starts at the initialized Rack application's `call` method. It asks **what must remain in Wasm to handle requests that satisfy the input contract?** Type analysis is part of the symbolic execution that answers this question. The result is a `Plan` containing expressions, branches, effects, and functions needed at runtime.
+
+## Why precision matters at the edge
+
+On Cloudflare Workers, the size of the deployed Wasm, instance initialization time, and CPU time per request all matter. Shipping method tables for every Ruby class, constructing them at startup, and searching them on each call would incur costs in all three areas.
+
+Chiburu uses the receiver's known class and identity together with the inheritance relationships and method definitions captured at initialization to resolve calls at build time. Once it knows the target, it can follow the body or use a matching built-in operation. Even when the value is unknown, knowing its type can eliminate tests and unreachable branches. Generating a separate body for every call can also inflate the Wasm. The analyzer determines which differences affect the result so it can share code where possible.
+
+Ruby code can redefine core methods during initialization. In [src/admission.rs](../src/admission.rs), `Contracts::intrinsic` checks the assumptions of a built-in operation against the core baseline. A test in [tests/native_guards.rs](../tests/native_guards.rs) shows that changing an unused method leaves the check for `Integer#+` intact, while changing the body of `Integer#+` itself fails the check.
+
+## From initialization to Wasm
+
+| Stage | Implementation |
+| --- | --- |
+| Ruby initialization | [compiler/ruby/build/pipeline.rb](../compiler/ruby/build/pipeline.rb) and the `native_rite.rb` and `native_rite_runtime.rb` files in [compiler/ruby/capture/](../compiler/ruby/capture/) translate instructions from `mrbc` into Ruby and initialize the app inside CRuby's `Ruby::Box`. |
+| Input preparation | [compiler/ruby/capture/preparation.rb](../compiler/ruby/capture/preparation.rb) and related files combine the core and app records. The `snapshot` in `prepared.json` contains initialized objects, classes, methods, closures, bytecode records called IREPs, and request input constraints. |
+| Analysis entry | [build/native_static_pipeline.rb](../build/native_static_pipeline.rb) passes the input and `compiler/ruby/build/native-core-baseline.json` to [src/main.rs](../src/main.rs). Starting at `analyze_with_log` in [src/application.rs](../src/application.rs), the compiler checks core definitions and the entry point, then proceeds through `analyze_passes` and `analyze_entry`. |
+| Symbolic execution | [src/machine.rs](../src/machine.rs) steps through instructions. In [src/symbolic.rs](../src/symbolic.rs), `analyze_work` processes paths and builds the control flow and functions in the `Plan` defined in [src/plan.rs](../src/plan.rs). |
+| Code generation | Starting at `lower` in [src/wasm.rs](../src/wasm.rs), the compiler organizes the remaining control flow and lowers the required expressions to Wasm. See [Wasm generation and deployment size](architecture.md#wasm-generation-and-deployment-size) for function sharing and size comparisons. |
+
+Ruby runs top-level gem and application code during [initialization](mruby.md). Rust's `Machine` starts from that state and examines instructions reachable from request handling at build time. No request samples enter type inference.
+
+## What the analyzer tracks
+
+Most of the Rust analysis modules sit directly under [src/](../src/). These files describe different aspects of the same request.
+
+| Information | Files | Representation |
+| --- | --- | --- |
+| Dispatch and location | `world.rs`, `flow.rs`, `machine.rs` | `World::lookup` searches for methods. An IREP record ID and instruction position identify a program point. |
+| Values and identity | `value.rs`, `state.rs` | `Value` distinguishes known integers and byte strings, references to saved objects (`Saved`), references to objects allocated during analysis (`Local`), and other values. Saved objects can change, so each path tracks heap writes. |
+| Runtime values | `expr.rs`, `request_environment.rs`, `integer_limits.rs` | `Value::Dynamic { id, types }` carries an expression ID and a set of possible types. `Expressions::intern` gives identical expressions the same ID. A `Domain` can also describe string encoding, collections, and finite sets or intervals of integers. |
+| Path conditions | `branch_facts.rs`, `predicate_type_phi.rs`, `symbolic.rs` | Truth tests, nil checks, and comparisons with literals establish facts along a path. When a condition remains unknown, analysis follows the feasible paths. |
+| Joins | `frame_liveness.rs`, `value_join.rs`, `local_join.rs`, `return_join.rs` | The analyzer identifies registers read later and merges values and continuations. Paths stay separate when a join cannot preserve aliasing, writes, or exceptions. |
+
+For example, `ArticlesAPI#unmatched` in the [Articles API](../examples/articles-api/app.rb) reads `env["PATH_INFO"]` and tests `path == COLLECTION` and `path.start_with?(DETAIL)`. The [input settings](../examples/articles-api/build-options.json) require a UTF-8 string for `PATH_INFO`.
+
+- Initialization establishes that `COLLECTION` is `"/api/articles"`. The path's contents depend on the request, but the compiler can select a string comparison without knowing the contents.
+- `Types` is a bit set. A required string can use `BYTES`. A string that may be absent can use `OPTIONAL_BYTES` (`NIL | BYTES`). In the latter case, only paths that rule out nil can assume a string.
+- If earlier conditions leave the comparison undecided, its expression and branch remain for runtime. Knowing the type of the path can still leave the response status open.
+
+## What a method needs from its caller
+
+A `native` function in [src/recursive_methods.rs](../src/recursive_methods.rs) is a function the compiler extracts from Ruby bytecode. This term is separate from Ruby C extensions. The compiler may inline a body at its caller or create several functions for one IREP.
+
+1. **Discover required fields.** [src/instance_projection.rs](../src/instance_projection.rs) selects the part of the receiver's state passed to a function. In [src/projection_reads.rs](../src/projection_reads.rs), `Contracts` records instance variable paths read and written per IREP. An omitted field has an unknown value. If the body needs it, `NeedProjection` requests the path and triggers another analysis attempt. `NeedEnvironment` collects dependencies on Rack environment keys.
+2. **Decide whether calls can share a function.** The `compatible` check and the comparison of argument `kinds` cover the IREP and entry position, receiver state, argument kinds and arity, environment, exception context, and nonlocal exits. Even for arguments of the same class, a saved object's ID can affect the result.
+3. **Stabilize recursive results.** When recursion widens the possible normal returns or exceptions, the analyzer revisits the body. The fixed point is reached when both stop growing. [src/native_admission.rs](../src/native_admission.rs) checks dependencies including callees. Incomplete discovery results stay out of the emitted program.
+
+The analyzer retries locally when it can supply missing information there. When changes to function boundaries or shared representations invalidate the assumptions of a pass, `analyze_passes` starts again from the entry point. [src/recursive_methods/restart.rs](../src/recursive_methods/restart.rs) checks dependencies to determine which groups of functions remain reusable. [src/pure_summaries.rs](../src/pure_summaries.rs) reuses results of calls proven free of side effects.
+
+After a successful analysis, `request_argument_replay` may analyze the entry again with shared arguments or a different string representation. The compiler accepts a candidate when it leaves no outstanding dependencies, respects representation bounds, and reduces the body count for each IREP targeted for argument sharing. This pass also uses no actual requests.
+
+## Tracing an artifact back to the source
+
+For an [Articles API build](../examples/articles-api/README.md#build-from-ruby-source), join `prepared.json` and `static/compiled/manifest.json` from the same `BUILD_DIR` by record ID. This Ruby snippet shows the fields Sinatra's routing depends on.
+
+```ruby
+require "json"
+
+dir = ENV.fetch("BUILD_DIR")
+snapshot = JSON.parse(File.read(File.join(dir, "prepared.json"))).fetch("snapshot")
+manifest = JSON.parse(File.read(File.join(dir, "static/compiled/manifest.json")))
+record = snapshot.fetch("methods").fetch("Sinatra::Base#process_route")
+p manifest.fetch("native_admission").fetch("fields").fetch("reads").fetch(record.to_s)
+```
+
+The read paths include `["@request", "@env"]` and `["@response", "@headers"]`. The latter means the method reads `@headers` on the object referenced by the receiver's `@response`. Record IDs can change between builds.
+
+| Manifest fields | Interpretation |
+| --- | --- |
+| `execution_backend`, `entry_fallback`, `runtime_dynamic_imports` | Check the backend first. With `--auto`, a static analysis refusal or exhausted budget can lead to another execution strategy in [src/returning_boundary/](../src/returning_boundary/). Ordinary host calls appear in `host_imports`. |
+| `native_admission` | `passes` counts analysis passes. `fields.reads` and `fields.writes` record paths. `projection_retries` and `environment_batches` describe work to supply missing dependencies. |
+| `native_recursive_functions[]` | Compare `arguments`, `instance_projection`, `environment_dependencies`, `return_types`, `exceptions`, and `fixed_point_passes` by `record`. Analysis functions need not correspond one-to-one to final Wasm functions. |
+| `control_nodes` and `emitted_control_nodes`, `expression_nodes` and `live_expression_nodes` | Compare the graph constructed during analysis with the portion needed for emission. [src/cfg_sharing.rs](../src/cfg_sharing.rs) shares identical continuations. |
+| `wasm_bytes` | This measures `application.wasm` at this stage. Measure `static/release/app.wasm` for the deployed size after further optimization. |
+
+See [tests/native_guards.rs](../tests/native_guards.rs) for type checks and branches in small instruction sequences, [validation/static_core_checks.rb](../validation/static_core_checks.rb) for comparisons with CRuby, and [validation/method_reanalysis_checks.rb](../validation/method_reanalysis_checks.rb) for checks on reanalysis reporting.

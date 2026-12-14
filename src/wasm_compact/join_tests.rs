@@ -144,3 +144,21 @@ fn uniform_constants_require_unwritten_parameters_and_immutable_inputs_at_every_
         (func (export "entry") f32.const -0x0p+0 call $f f32.const 0x0p+0 call $f))"#);
     assert_eq!(compact_joins(&differing).unwrap().0, differing);
 }
+
+#[test]
+fn dispatch_outlining_keeps_table_entries_and_passive_data() {
+    let repeated = "local.get 0 i32.const 4 i32.add local.set 0 ".repeat(36);
+    let source = compile(&format!(r#"(module
+        (memory 1) (data "payload")
+        (table 2 funcref) (elem (i32.const 0) $a $b)
+        (func $a (param i32) (result i32) {repeated} local.get 0)
+        (func $b (param i32) (result i32) {repeated} local.get 0 i32.const 1 i32.add)
+        (func (export "run") (param i32 i32) (result i32)
+           local.get 0 local.get 1 call_indirect (param i32) (result i32)))"#));
+    let (output, report) = compact_joins(&source).unwrap();
+    assert!(report.stages.iter().any(|stage| stage.name == "outline_after_dispatch" && stage.accepted));
+    let module = Module::parse(&output).unwrap();
+    assert_eq!(module.section(11), Module::parse(&source).unwrap().section(11));
+    assert_eq!(module.pinned_signatures().unwrap().unwrap().iter().filter(|&&p| p).count(), 3);
+    assert_eq!(compact_joins(&output).unwrap().0, output);
+}

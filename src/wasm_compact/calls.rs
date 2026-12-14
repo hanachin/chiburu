@@ -1,5 +1,6 @@
 //! Share constant argument tails and remove jointly unused results.
-use super::binary::{indexed, leb_size, type_entry, type_id, Module, Result, Rewrite};
+use super::binary::{leb_size, type_entry, type_id, Body, Module, Result, Rewrite};
+use super::sequence::{indexed, Sequence};
 use indexmap::IndexMap;
 use serde_json::{json, Value};
 use std::{collections::HashSet, ops::Range};
@@ -9,34 +10,27 @@ struct Site {
     range: Range<usize>,
 }
 
-fn adapter(target: usize, prefix: usize, constants: &[u8]) -> Vec<u8> {
-    let mut body = vec![0];
+fn adapter(target: usize, prefix: usize, source: &Body<'_>, range: Range<usize>) -> Sequence {
+    let mut body = Sequence::declarations(&[]);
     for index in 0..prefix {
         indexed(&mut body, 0x20, index);
     }
-    body.extend_from_slice(constants);
+    let first = source.ops.partition_point(|op| op.range.start < range.start);
+    for op in source.ops[first..].iter().take_while(|op| op.range.start < range.end) {
+        body.copy(op, source.bytes_for(op));
+    }
     indexed(&mut body, 0x10, target);
     body.push(0x0b);
     body
 }
 
-pub(super) fn constants(m: &Module<'_>) -> Result<(Vec<u8>, Value)> {
+pub(super) fn constants<'a>(m: &Module<'a>) -> Result<(Module<'a>, Value)> {
     let mut groups: IndexMap<(usize, usize, &[u8]), Vec<Site>> = IndexMap::new();
     for (function, body) in m.bodies.iter().enumerate() {
-        for (pos, call) in body
-            .ops
-            .iter()
-            .enumerate()
-            .filter(|(_, op)| op.code == 0x10)
-        {
+        for (pos, call) in body.ops.iter().enumerate().filter(|(_, op)| op.code == 0x10) {
             let target = call.arg as usize;
             let params = &m.signature(target).0;
-            for (n, (&ty, constant)) in params
-                .iter()
-                .rev()
-                .zip(body.ops[..pos].iter().rev())
-                .enumerate()
-            {
+            for (n, (&ty, constant)) in params.iter().rev().zip(body.ops[..pos].iter().rev()).enumerate() {
                 if constant.constant_type() != Some(ty) {
                     break;
                 }
@@ -57,11 +51,10 @@ pub(super) fn constants(m: &Module<'_>) -> Result<(Vec<u8>, Value)> {
         .map(|(key, sites)| {
             let (target, count, values) = key;
             let prefix = m.signature(target).0.len() - count;
-            let body = adapter(target, prefix, values);
-            let gain = sites
-                .iter()
-                .map(|s| s.range.len() as isize - 3)
-                .sum::<isize>()
+            let site = &sites[0];
+            let start = site.range.start;
+            let body = adapter(target, prefix, &m.bodies[site.function], start..start + values.len());
+            let gain = sites.iter().map(|s| s.range.len() as isize - 3).sum::<isize>()
                 - (body.len() + leb_size(body.len()) + 2) as isize;
             (gain, key, sites, body)
         })
@@ -79,19 +72,15 @@ pub(super) fn constants(m: &Module<'_>) -> Result<(Vec<u8>, Value)> {
         }
         let (params, results) = m.signature(target);
         let signature = (params[..params.len() - count].to_vec(), results.clone());
-        let (type_index, type_cost) = rewrite
-            .types
-            .iter()
-            .position(|ty| *ty == signature)
-            .map_or_else(
-                || {
-                    let mut entry = vec![];
-                    type_entry(&mut entry, &signature);
-                    (rewrite.types.len(), entry.len())
-                },
-                |id| (id, 0),
-            );
-        let mut call = vec![];
+        let (type_index, type_cost) = rewrite.types.iter().position(|ty| *ty == signature).map_or_else(
+            || {
+                let mut entry = vec![];
+                type_entry(&mut entry, &signature);
+                (rewrite.types.len(), entry.len())
+            },
+            |id| (id, 0),
+        );
+        let mut call = Sequence::default();
         indexed(&mut call, 0x10, m.ids.len() + rewrite.helpers.len());
         let gain = sites
             .iter()
@@ -108,10 +97,10 @@ pub(super) fn constants(m: &Module<'_>) -> Result<(Vec<u8>, Value)> {
         }
     }
     let report = json!({ "helpers": rewrite.helpers.len(), "sites": used.len() });
-    Ok((rewrite.finish(m)?, report))
+    Ok((rewrite.apply(m)?, report))
 }
 
-pub(super) fn results(m: &Module<'_>) -> Result<(Vec<u8>, Value)> {
+pub(super) fn results<'a>(m: &Module<'a>) -> Result<(Module<'a>, Value)> {
     let referenced = m.section(4).is_some()
         || m.section(9).is_some()
         || m.section(8).is_some()
@@ -121,15 +110,15 @@ pub(super) fn results(m: &Module<'_>) -> Result<(Vec<u8>, Value)> {
     prune_results(m, if referenced { None } else { m.pinned_signatures()? })
 }
 
-pub(super) fn results_shared(m: &Module<'_>) -> Result<(Vec<u8>, Value)> {
+pub(super) fn results_shared<'a>(m: &Module<'a>) -> Result<(Module<'a>, Value)> {
     prune_results(m, m.pinned_signatures()?)
 }
 
-fn prune_results(m: &Module<'_>, pinned: Option<Vec<bool>>) -> Result<(Vec<u8>, Value)> {
+fn prune_results<'a>(m: &Module<'a>, pinned: Option<Vec<bool>>) -> Result<(Module<'a>, Value)> {
     let mut rewrite = Rewrite::new(m);
     let Some(pinned) = pinned else {
         return Ok((
-            rewrite.finish(m)?,
+            rewrite.apply(m)?,
             json!({ "skipped": "externally addressable function references" }),
         ));
     };
@@ -156,10 +145,7 @@ fn prune_results(m: &Module<'_>, pinned: Option<Vec<bool>>) -> Result<(Vec<u8>, 
             continue;
         }
         let producers = &ops[ops.len() - r - 1..ops.len() - 1];
-        if producers
-            .iter()
-            .any(|op| !matches!(op.code, 0x20 | 0x41..=0x44))
-        {
+        if producers.iter().any(|op| !matches!(op.code, 0x20 | 0x41..=0x44)) {
             continue;
         }
         // Every normal exit must execute the pure suffix before returning.
@@ -187,11 +173,7 @@ fn prune_results(m: &Module<'_>, pinned: Option<Vec<bool>>) -> Result<(Vec<u8>, 
             .collect::<Option<Vec<_>>>();
         let Some(suffixes) = suffixes else { continue };
         let dead: Vec<_> = (0..r)
-            .filter(|&i| {
-                suffixes
-                    .iter()
-                    .all(|(_, suffix)| suffix[r - i - 1].code == 0x1a)
-            })
+            .filter(|&i| suffixes.iter().all(|(_, suffix)| suffix[r - i - 1].code == 0x1a))
             .collect();
         if dead.is_empty() {
             continue;
@@ -208,19 +190,15 @@ fn prune_results(m: &Module<'_>, pinned: Option<Vec<bool>>) -> Result<(Vec<u8>, 
         if !rewrite.types.contains(&signature) {
             type_entry(&mut entry, &signature);
         }
-        let gain = dead
-            .iter()
-            .map(|&i| producers[i].range.len())
-            .sum::<usize>()
-            + sites.len() * dead.len();
+        let gain = dead.iter().map(|&i| producers[i].range.len()).sum::<usize>() + sites.len() * dead.len();
         if gain <= entry.len() {
             continue;
         }
         rewrite.ids[f] = type_id(&mut rewrite.types, signature);
         for &index in &dead {
-            rewrite.edits[f].push((producers[index].range.clone(), vec![]));
+            rewrite.edits[f].push((producers[index].range.clone(), Sequence::default()));
             for (caller, suffix) in &suffixes {
-                rewrite.edits[*caller].push((suffix[r - index - 1].range.clone(), vec![]));
+                rewrite.edits[*caller].push((suffix[r - index - 1].range.clone(), Sequence::default()));
             }
         }
         functions += 1;
@@ -228,7 +206,7 @@ fn prune_results(m: &Module<'_>, pinned: Option<Vec<bool>>) -> Result<(Vec<u8>, 
         removed_drops += sites.len() * dead.len();
     }
     Ok((
-        rewrite.finish(m)?,
+        rewrite.apply(m)?,
         json!({ "pruned_functions": functions,
         "pruned_result_positions": positions, "pruned_call_drops": removed_drops }),
     ))
@@ -240,7 +218,8 @@ mod tests {
 
     #[test]
     fn removes_ignored_results_only_from_functions_outside_the_table() {
-        let input = wat::parse_str(r#"(module
+        let input = wat::parse_str(
+            r#"(module
             (type $pair (func (result i32 i32)))
             (type $single (func (result i32)))
             (table 1 funcref)
@@ -252,9 +231,12 @@ mod tests {
               (call $direct) (drop) (local.set 0)
               (call $listed) (drop) (local.set 1)
               (local.get 0) (local.get 1)
-              (i32.const 0) (call_indirect (type $pair))))"#).unwrap();
+              (i32.const 0) (call_indirect (type $pair))))"#,
+        )
+        .unwrap();
         let module = Module::parse(&input).unwrap();
         let (output, report) = results_shared(&module).unwrap();
+        let output = output.encode();
         super::super::validate(&output).unwrap();
         assert_eq!(report["pruned_functions"], 1);
         let optimized = Module::parse(&output).unwrap();

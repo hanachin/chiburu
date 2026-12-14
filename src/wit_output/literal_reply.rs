@@ -1,4 +1,5 @@
 //! Encode the final WIT record at compile time for a finite choice of byte strings.
+use crate::wasm_commands::Code;
 use super::*;
 use crate::{plan::{Node, Plan}, runtime_hashes::Action};
 
@@ -38,8 +39,9 @@ fn stable_slot(plan: &Plan, arena: &Expressions, test: &Value) -> bool {
     found
 }
 
+#[chiburu_wasm_templates::lower]
 impl Emitter<'_> {
-    pub(super) fn literal_reply(&mut self, response: &Response, locals: &mut String) -> Result<Option<String>, String> {
+    pub(super) fn literal_reply(&mut self, response: &Response, locals: &mut Code) -> Result<Option<Code>, String> {
         let (Value::Integer(status), ResponseHeaders::Fields(fields), ResponseBody::Chunks(chunks)) =
             (&response.status, &response.headers, &response.body) else { return Ok(None); };
         if !fields.is_empty() || chunks.is_empty() || chunks.len() > 8 { return Ok(None); }
@@ -72,7 +74,7 @@ impl Emitter<'_> {
         drop(arena);
         let condition = self.condition(&test)?;
         locals.push_str("(local $reply i32)");
-        let mut frame = |body: Vec<u8>| -> Result<String, String> {
+        let mut frame = |body: Vec<u8>| -> Result<Code, String> {
             let size = body.len() + 12;
             let mut bytes = Vec::with_capacity(size);
             bytes.extend(status.to_le_bytes());

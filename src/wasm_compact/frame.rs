@@ -1,6 +1,6 @@
 //! Encode shared-body operands in rows, omitting columns proved by arithmetic.
 use super::{i32_const, integer, load};
-use crate::wasm_compact::binary::{indexed, push_leb};
+use crate::wasm_compact::sequence::{indexed, Sequence};
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -9,7 +9,9 @@ use std::ops::Range;
 pub(super) fn pack_tables(data: &mut Vec<u8>, prefix: usize, ranges: &[Range<usize>]) -> Vec<usize> {
     let mut order: Vec<_> = (0..ranges.len()).collect();
     order.sort_unstable_by(|&a, &b| {
-        ranges[b].len().cmp(&ranges[a].len())
+        ranges[b]
+            .len()
+            .cmp(&ranges[a].len())
             .then_with(|| data[ranges[a].clone()].cmp(&data[ranges[b].clone()]))
     });
     let mut addresses = vec![prefix; ranges.len()];
@@ -74,8 +76,16 @@ fn packs_operand_tables_without_sharing_dispatch_records() {
 }
 
 pub(super) enum Column {
-    Table { bias: u64, width: usize, offset: usize, wide: bool },
-    Affine { base: u32, step: u32 },
+    Table {
+        bias: u64,
+        width: usize,
+        offset: usize,
+        wide: bool,
+    },
+    Affine {
+        base: u32,
+        step: u32,
+    },
 }
 
 impl Column {
@@ -93,28 +103,38 @@ impl Column {
             }
         }
         let widths: &[usize] = if wide { &[1, 2, 4, 8] } else { &[1, 2, 4] };
-        let (bias, width) = widths.iter().find_map(|&width| {
-            let limit = u64::MAX >> (64 - width * 8);
-            if max <= limit {
-                Some((0, width))
-            } else if span <= limit {
-                Some((base, width))
-            } else {
-                None
-            }
-        }).unwrap();
-        Self::Table { bias, width, offset, wide }
+        let (bias, width) = widths
+            .iter()
+            .find_map(|&width| {
+                let limit = u64::MAX >> (64 - width * 8);
+                if max <= limit {
+                    Some((0, width))
+                } else if span <= limit {
+                    Some((base, width))
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        Self::Table {
+            bias,
+            width,
+            offset,
+            wide,
+        }
     }
 
     fn affine(values: &[u64]) -> Option<Self> {
         let base = values[0] as u32;
         let step = (values[1] as u32).wrapping_sub(base);
-        values.iter().enumerate().all(|(row, &value)| {
-            u64::from(base.wrapping_add(step.wrapping_mul(row as u32))) == value
-        }).then_some(Self::Affine { base, step })
+        values
+            .iter()
+            .enumerate()
+            .all(|(row, &value)| u64::from(base.wrapping_add(step.wrapping_mul(row as u32))) == value)
+            .then_some(Self::Affine { base, step })
     }
 
-    pub(super) fn read(&self, out: &mut Vec<u8>, row: usize, address: usize) {
+    pub(super) fn read(&self, out: &mut Sequence, row: usize, address: usize) {
         match *self {
             Self::Affine { base, step } => {
                 if step == 0 {
@@ -131,7 +151,12 @@ impl Column {
                     out.push(0x6a); // i32.add
                 }
             }
-            Self::Table { bias, width, offset, wide } => {
+            Self::Table {
+                bias,
+                width,
+                offset,
+                wide,
+            } => {
                 indexed(out, 0x20, address);
                 if wide {
                     let opcode = match width {
@@ -141,8 +166,7 @@ impl Column {
                         8 => 0x29,
                         _ => unreachable!(),
                     };
-                    out.extend_from_slice(&[opcode, 0]);
-                    push_leb(out, offset);
+                    out.memory(opcode, 0, offset);
                     if bias != 0 {
                         integer(out, 0x42, bias as i64);
                         out.push(0x7c); // i64.add
@@ -169,8 +193,11 @@ pub(super) struct Encoding {
 
 impl Encoding {
     pub(super) fn append(
-        values: Vec<Vec<u64>>, wide: impl Iterator<Item = bool>, uses: &[usize],
-        indexed_rows: bool, data: &mut Vec<u8>,
+        values: Vec<Vec<u64>>,
+        wide: impl Iterator<Item = bool>,
+        uses: &[usize],
+        indexed_rows: bool,
+        data: &mut Vec<u8>,
     ) -> Self {
         let mut encoding = Self::default();
         let rows = values[0].len();
@@ -178,11 +205,13 @@ impl Encoding {
         let mut stored = Vec::new();
         for (index, (mut values, wide)) in values.into_iter().zip(wide).enumerate() {
             let table = Column::table(&values, encoding.stride, wide);
-            let Column::Table { bias, width, .. } = table else { unreachable!() };
+            let Column::Table { bias, width, .. } = table else {
+                unreachable!()
+            };
             if indexed_rows && !wide {
                 if let Some(affine) = Column::affine(&values) {
-                    let mut direct = Vec::new();
-                    let mut indirect = Vec::new();
+                    let mut direct = Sequence::default();
+                    let mut indirect = Sequence::default();
                     affine.read(&mut direct, 0, 0);
                     table.read(&mut indirect, 0, 0);
                     // Discount savings in data because the later packer will
@@ -205,7 +234,12 @@ impl Encoding {
             if indexed_rows {
                 if let Some(&offset) = offsets.get(&key) {
                     encoding.reused += 1;
-                    encoding.columns.push(Column::Table { bias, width, offset, wide });
+                    encoding.columns.push(Column::Table {
+                        bias,
+                        width,
+                        offset,
+                        wide,
+                    });
                     continue;
                 }
                 offsets.insert(key.clone(), encoding.stride);

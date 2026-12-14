@@ -48,6 +48,8 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 name = "chiburu-analysis"
 version = "0.1.0"
 dependencies = [
+ "bumpalo",
+ "chiburu-wasm-templates",
  "hashbrown",
  "im-rc",
  "indexmap",
@@ -56,9 +58,19 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "wasm-encoder",
  "wasmparser",
  "wast",
  "wat",
+]
+
+[[package]]
+name = "chiburu-wasm-templates"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
 ]
 
 [[package]]

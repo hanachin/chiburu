@@ -1,12 +1,14 @@
 //! Reuse the typed request encoder and reply bounds check across Host sites.
+use crate::wasm_commands::Code;
 use crate::{
     host::{Invocation, Scalar},
     plan::{EachNode, Node},
 };
 use serde::Serialize;
-use std::{collections::HashMap, fmt::Write};
+use std::collections::HashMap;
 
-const STRING_SIZE_CHECK: &str = r#"
+#[chiburu_wasm_templates::lower]
+fn string_size_check() -> crate::wasm_commands::Code { r#"
 ;; Return the request size after adding one String, or -1 if it cannot fit
 ;; or does not meet the wire's UTF-8 requirement.
 (func $host_size_after_string (param $size i32) (param $s i32) (param $utf8 i32) (result i32)
@@ -19,7 +21,7 @@ const STRING_SIZE_CHECK: &str = r#"
  (local.set $size (i32.add (local.get $size)(i32.add (i32.const 4)(local.get $n))))
  (if (i32.gt_u (local.get $size)(i32.const 1048576)) (then (return (i32.const -1))))
  (local.get $size))
-"#;
+"# }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Atom {
@@ -34,8 +36,9 @@ pub(crate) struct RegexpFrame {
     pub(crate) dynamic_string: Option<(usize, bool)>,
 }
 
+#[chiburu_wasm_templates::lower]
 impl RegexpFrame {
-    pub(crate) fn parameters(self) -> &'static str {
+    pub(crate) fn parameters(self) -> crate::wasm_commands::Code {
         if self.metadata {
             "(param $size i32)(param $a0 i32)(param $a1 i32)"
         } else {
@@ -61,10 +64,11 @@ pub(crate) struct Frames {
     helpers: HashMap<Vec<Atom>, usize>,
     replies: HashMap<(usize, Scalar, Option<RegexpFrame>), usize>,
     expected_replies: HashMap<(usize, RegexpFrame), usize>,
-    functions: String,
+    functions: Code,
     report: Report,
 }
 
+#[chiburu_wasm_templates::lower]
 impl Frames {
     pub(crate) fn new<'a>(nodes: impl Iterator<Item = &'a Node>) -> Self {
         let mut frames = Self::default();
@@ -94,8 +98,8 @@ impl Frames {
     pub(crate) fn request(
         &mut self,
         call: &Invocation,
-        locals: &mut String,
-    ) -> Result<String, String> {
+        locals: &mut Code,
+    ) -> Result<Code, String> {
         self.report.request_sites += 1;
         let shape = shape(call)?;
         // Retain a single call for zero/one operand forms, where a new helper
@@ -110,14 +114,14 @@ impl Frames {
         self.report.shared_request_sites += 1;
         let args = (0..shape.len())
             .map(|i| format!("(local.get $a{i})"))
-            .collect::<String>();
+            .collect::<Code>();
         let next = self.helpers.len();
         let id = match self.helpers.entry(shape) {
             std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let params = (0..entry.key().len())
                     .map(|i| format!("(param $a{i} i32)"))
-                    .collect::<String>();
+                    .collect::<Code>();
                 let body = encode(entry.key())?;
                 writeln!(
                     self.functions,
@@ -139,15 +143,15 @@ impl Frames {
         self.report.aggregate_request_sites += 1;
     }
 
-    pub(crate) fn regexp_request(&mut self, frame: RegexpFrame, define: bool) -> Result<String, String> {
+    pub(crate) fn regexp_request(&mut self, frame: RegexpFrame, define: bool) -> Result<Code, String> {
         self.report.request_sites += 1;
         self.report.shared_request_sites += 1;
         if !define {
-            return Ok(String::new());
+            return Ok(Code::new());
         }
         self.report.request_functions += 1;
         let layout = [Atom::Bytes(false), Atom::Integer(8), Atom::Bytes(false), Atom::Integer(8)];
-        let mut body = String::new();
+        let mut body = Code::new();
         if let Some((index, utf8)) = frame.dynamic_string {
             write!(
                 body,
@@ -194,10 +198,10 @@ impl Frames {
         }
     }
 
-    pub(crate) fn finish(mut self, needs_host: bool) -> (String, Report) {
+    pub(crate) fn finish(mut self, needs_host: bool) -> (Code, Report) {
         if needs_host {
             self.functions.push_str(include_str!("host_frames.wat"));
-            self.functions.push_str(STRING_SIZE_CHECK);
+            self.functions.push_str(string_size_check());
         }
         (self.functions, self.report)
     }
@@ -215,8 +219,9 @@ fn shape(call: &Invocation) -> Result<Vec<Atom>, String> {
         .collect()
 }
 
-fn encode(shape: &[Atom]) -> Result<String, String> {
-    let mut code = String::from(
+#[chiburu_wasm_templates::lower]
+fn encode(shape: &[Atom]) -> Result<Code, String> {
+    let mut code = Code::from(
         "(local.set $base (call $alloc (local.get $size)))(local.set $p (local.get $base))",
     );
     for (i, kind) in shape.iter().enumerate() {

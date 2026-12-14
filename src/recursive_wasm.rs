@@ -1,7 +1,8 @@
 // Native recursion uses ordinary Wasm calls and locals. Mutable event slots are
 // saved on entry and restored on every return, so a recursive activation cannot
 // overwrite its caller's intermediate values. Heap writes intentionally survive.
-fn status_range(status: &str, first: u32, last: u32) -> String {
+#[chiburu_wasm_templates::lower]
+fn status_range(status: &Code, first: u32, last: u32) -> Code {
     if first == last {
         format!("(i32.eq {status} (i32.const {first}))")
     } else {
@@ -9,11 +10,12 @@ fn status_range(status: &str, first: u32, last: u32) -> String {
     }
 }
 
+#[chiburu_wasm_templates::lower]
 impl Emitter<'_> {
     fn native_fragment(
-        &mut self, fragments: Option<&mut BTreeMap<usize, String>>, id: usize, targets: &[String],
-        emit: impl FnOnce(&mut Self, &[String]) -> R<String>,
-    ) -> R<String> {
+        &mut self, fragments: Option<&mut BTreeMap<usize, Code>>, id: usize, targets: &[Code],
+        emit: impl FnOnce(&mut Self, &[Code]) -> R<Code>,
+    ) -> R<Code> {
         let Some(fragments) = fragments else { return emit(self, targets) };
         // Variants use the same event slots and helpers. Emit those
         // definitions once with facts valid at every entry to the block.
@@ -21,7 +23,7 @@ impl Emitter<'_> {
         let code = match fragments.entry(id) {
             std::collections::btree_map::Entry::Occupied(found) => found.into_mut(),
             std::collections::btree_map::Entry::Vacant(missing) => {
-                let labels = (0..targets.len()).map(placeholder).collect::<Vec<_>>();
+                let labels = (0..targets.len()).map(|i|Code::from(placeholder(i))).collect::<Vec<_>>();
                 let presence = std::mem::take(&mut self.presence);
                 let result = emit(self, &labels);
                 self.presence = presence;
@@ -36,8 +38,8 @@ impl Emitter<'_> {
     fn recursive_function(
         &mut self, function: &crate::recursive_methods::Function, suffix: &str,
         guard_values: Option<&crate::native_specialization::Guards>,
-        mut fragments: Option<&mut BTreeMap<usize, String>>,
-    ) -> R<String> {
+        mut fragments: Option<&mut BTreeMap<usize, Code>>,
+    ) -> R<Code> {
         use crate::native_cfg::Payload;
         let plan = function
             .body
@@ -139,11 +141,11 @@ impl Emitter<'_> {
         });
         self.active_parameters = function.parameters.iter().map(|p| p.0).collect();
         let signature = function.parameters.iter()
-            .map(|p| format!("(param $p{} i32)", p.0)).collect::<String>();
-        const LOCALS: &str = "(local $native_s i32)(local $native_v i32)(local $native_error i32)(local $host_reply i32)(local $s i32)(local $array i32)(local $length i32)(local $i i32)";
+            .map(|p| format!("(param $p{} i32)", p.0)).collect::<Code>();
+        let locals = "(local $native_s i32)(local $native_v i32)(local $native_error i32)(local $host_reply i32)(local $s i32)(local $array i32)(local $length i32)(local $i i32)";
         let mut globals = BTreeSet::new();
-        let mut render = |emitter: &mut Self, id: usize, transfer: &dyn Fn(NodeId) -> String,
-                      locals: &mut String, globals: &mut BTreeSet<String>| -> R<String> {
+        let mut render = |emitter: &mut Self, id: usize, transfer: &dyn Fn(NodeId) -> Code,
+                      locals: &mut Code, globals: &mut BTreeSet<String>| -> R<Code> {
             emitter.presence = presence[id].clone();
             let node = &plan.nodes[id];
             native_node_globals(node, globals, &emitter.native_return_abi.value_only_functions);
@@ -157,7 +159,7 @@ impl Emitter<'_> {
                         globals.insert(format!("region{event}"));
                         emitter.native_fragment(fragments.as_deref_mut(), id, &[], |emitter, _| {
                             emitter.host_functions.push_str(&format!("(global $region{event} (mut i32)(i32.const 0))"));
-                            Ok(String::new())
+                            Ok(Code::new())
                         })?;
                     }
                     transfer(targets().next().unwrap())
@@ -201,14 +203,14 @@ impl Emitter<'_> {
                     emitter.native_fragment(fragments.as_deref_mut(), id, &targets, |emitter, targets| {
                         let [success, error, range] = targets else { return Err("invalid native host edges".into()) };
                         if let Some((definitions, code)) = emitter.regexp_transfer(
-                            call, "$s", success, error, range, "unreachable",
+                            call, "$s", success, error, range, &"unreachable",
                         )? {
                             emitter.host_functions.push_str(&definitions);
                             return Ok(code);
                         }
                         let helper = emitter.host(call, None)?;
                         emitter.host_functions.push_str(&helper);
-                        let args = emitter.active_parameters.iter().map(|p| format!("(local.get $p{p})")).collect::<String>();
+                        let args = emitter.active_parameters.iter().map(|p| format!("(local.get $p{p})")).collect::<Code>();
                         Ok(format!("(local.set $s (call $h{} {args}))
                             (if (i32.eqz (local.get $s))(then {}))
                             (if (i32.eq (local.get $s)(i32.const 1))(then {}))
@@ -258,21 +260,22 @@ impl Emitter<'_> {
         }).collect();
         let steps = crate::cfg_regions::structure(indices[&root], &edges)?;
         let transfer = |id: NodeId| format!("(br $cfg{})", indices[&(id.0 as usize)]);
-        let mut locals = LOCALS.to_owned();
+        let mut locals = locals.to_owned();
         let code = crate::cfg_regions::emit(&steps, |id| render(self, order[id], &transfer, &mut locals, &mut globals))?;
         self.active_parameters.clear();
+        let name = format!("$native{}{suffix}", function.id);
         if function.environment {
             let result = if value_only { "(result i32)" } else { "(result i32 i32)" };
-            return Ok(format!("(func $native{}{suffix} {signature}{result}{locals}{code} unreachable)", function.id));
+            return Ok(format!("(func {name} {signature}{result}{locals}{code} unreachable)"));
         }
-        let mut save = String::new();
-        let mut restore = String::new();
+        let mut save = Code::new();
+        let mut restore = Code::new();
         for (index, global) in globals.into_iter().enumerate() {
             locals.push_str(&format!("(local $saved{index} i32)"));
             save.push_str(&format!("(local.set $saved{index} (global.get ${global}))"));
             restore.push_str(&format!("(global.set ${global} (local.get $saved{index}))"));
         }
-        Ok(format!("(func $native{}{suffix} {signature}(result i32 i32){locals}{save}(block $native_done {code} unreachable){restore}(local.get $native_s)(local.get $native_v))", function.id))
+        Ok(format!("(func {name} {signature}(result i32 i32){locals}{save}(block $native_done {code} unreachable){restore}(local.get $native_s)(local.get $native_v))"))
     }
     fn native_status_event(&self, value: &Value) -> Option<u32> {
         let Value::Dynamic { id, .. } = value else { return None };
@@ -282,7 +285,7 @@ impl Emitter<'_> {
         }
     }
 
-    fn native_status_operand(&self, event: u32) -> String {
+    fn native_status_operand(&self, event: u32) -> Code {
         if self.native_return_abi.has_fixed_zero_status(event) {
             "(i32.const 0)".into()
         } else {
@@ -290,14 +293,14 @@ impl Emitter<'_> {
         }
     }
 
-    fn native_status(&mut self, value: &Value) -> R<String> {
+    fn native_status(&mut self, value: &Value) -> R<Code> {
         match self.native_status_event(value) {
             Some(event) => Ok(self.native_status_operand(event)),
             None => self.array_i32(value),
         }
     }
 
-    fn native_status_test(&mut self, source: &Value, mut codes: Vec<u32>) -> R<String> {
+    fn native_status_test(&mut self, source: &Value, mut codes: Vec<u32>) -> R<Code> {
         let (status, direct) = match self.native_status_event(source) {
             Some(event) => (self.native_status_operand(event), true),
             None => (self.array_i32(source)?, false),
@@ -342,7 +345,7 @@ impl Emitter<'_> {
                         ranges.push((code, code));
                     }
                 }
-                let mut items = ranges.into_iter().map(|(start, end)| status_range("(local.get $status)", start, end));
+                let mut items = ranges.into_iter().map(|(start, end)| status_range(&"(local.get $status)", start, end));
                 let first = items.next().unwrap();
                 items.fold(first, |left, right| format!("(i32.or {left} {right})"))
             };
@@ -351,7 +354,7 @@ impl Emitter<'_> {
         Ok(format!("(call $native_status_set{id} {status})"))
     }
 
-    fn native_terminal_status(&mut self, status: &crate::native_cfg::Status) -> R<String> {
+    fn native_terminal_status(&mut self, status: &crate::native_cfg::Status) -> R<Code> {
         use crate::native_cfg::Status;
         let Status::Forward { source, mapping } = status else {
             let Status::Fixed(code) = status else { unreachable!() };
@@ -405,14 +408,14 @@ impl Emitter<'_> {
                 groups.push((from, from, target, false));
             }
             let mut result = format!("(i32.const {to})");
-            const STATUS: &str = "(local.get $status)";
+            let status = &"(local.get $status)";
             for (first, last, target, linear) in groups.into_iter().rev() {
                 let replacement = if linear {
-                    format!("(i32.add {STATUS}(i32.const {}))", target.wrapping_sub(first))
+                    format!("(i32.add {status}(i32.const {}))", target.wrapping_sub(first))
                 } else {
                     format!("(i32.const {target})")
                 };
-                result = format!("(select {replacement} {result} {})", status_range(STATUS, first, last));
+                result = format!("(select {replacement} {result} {})", status_range(status, first, last));
             }
             self.host_functions.push_str(&format!("(func $native_status_map{id} (param $status i32) (result i32){result})"));
         }

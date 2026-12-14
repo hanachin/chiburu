@@ -1,6 +1,6 @@
+use crate::wasm_commands::Code;
 use crate::{admission::Contracts, flow::{Instruction, Record}, opcode::Opcode::*, world::World};
 use serde::Serialize;
-use std::fmt::Write as _;
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -78,11 +78,12 @@ pub(super) fn select(world: &mut World, contracts: &mut Contracts) -> Vec<Method
         .collect()
 }
 
-pub(super) fn emit(methods: &[Method]) -> String {
+#[chiburu_wasm_templates::lower]
+pub(super) fn emit(methods: &[Method]) -> Code {
     if methods.is_empty() {
-        return String::new();
+        return Code::new();
     }
-    let mut wat = String::from(
+    let mut wat = Code::from(
         "(func (export \"__chiburu_aot_string_method\") (param $irep i32) (param $bytes i32)
           (param $data i32) (param $argument i64) (result i32 i32)\n",
     );

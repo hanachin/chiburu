@@ -1,6 +1,6 @@
 //! Adaptive coding for short immutable Wasm memory images. The LZ match
 //! stream codes distances, lengths and literals with separate predictions.
-use super::binary::{indexed, Result};
+use super::binary::Result;
 use std::collections::HashMap;
 
 const WINDOW: usize = 65_536;
@@ -30,7 +30,11 @@ impl Encoder {
     fn new() -> Self {
         Self {
             probabilities: vec![(PROB_TOTAL / 2) as u16; PROBABILITIES],
-            bytes: Vec::new(), low: 0, range: u32::MAX, cache: 0, pending: 1,
+            bytes: Vec::new(),
+            low: 0,
+            range: u32::MAX,
+            cache: 0,
+            pending: 1,
         }
     }
 
@@ -39,7 +43,8 @@ impl Encoder {
         let carry = (self.low >> 32) as u8;
         if low < 0xff00_0000 || carry != 0 {
             self.bytes.push(self.cache.wrapping_add(carry));
-            self.bytes.resize(self.bytes.len() + self.pending - 1, u8::MAX.wrapping_add(carry));
+            self.bytes
+                .resize(self.bytes.len() + self.pending - 1, u8::MAX.wrapping_add(carry));
             self.cache = (low >> 24) as u8;
             self.pending = 0;
         }
@@ -113,7 +118,11 @@ struct Match {
 }
 
 fn length(input: &[u8], at: usize, previous: usize) -> usize {
-    input[at..].iter().zip(&input[previous..]).take_while(|(a, b)| a == b).count()
+    input[at..]
+        .iter()
+        .zip(&input[previous..])
+        .take_while(|(a, b)| a == b)
+        .count()
 }
 
 fn key(input: &[u8], at: usize) -> Option<u16> {
@@ -121,13 +130,19 @@ fn key(input: &[u8], at: usize) -> Option<u16> {
 }
 
 fn find(input: &[u8], at: usize, recent: &[usize; 4], history: &HashMap<u16, Vec<usize>>) -> Match {
-    let Some(key) = key(input, at) else { return Match::default() };
+    let Some(key) = key(input, at) else {
+        return Match::default();
+    };
     let mut best = Match::default();
     for (rank, &distance) in recent.iter().enumerate() {
         if distance <= at {
             let size = length(input, at, at - distance);
             if size >= 2 && size > best.size {
-                best = Match { size, distance, repeat: Some(rank) };
+                best = Match {
+                    size,
+                    distance,
+                    repeat: Some(rank),
+                };
             }
         }
     }
@@ -140,7 +155,11 @@ fn find(input: &[u8], at: usize, recent: &[usize; 4], history: &HashMap<u16, Vec
             if input[at + best.size] == input[candidate + best.size] {
                 let size = length(input, at, candidate);
                 if size > best.size && (size >= 3 || distance <= 8) {
-                    best = Match { size, distance, repeat: None };
+                    best = Match {
+                        size,
+                        distance,
+                        repeat: None,
+                    };
                 }
             }
         }
@@ -206,33 +225,12 @@ pub(super) fn compress(input: &[u8]) -> Vec<u8> {
     output.finish()
 }
 
-pub(super) fn decoder(first: usize) -> Result<Vec<Vec<u8>>> {
+#[chiburu_wasm_templates::lower]
+pub(super) fn decoder(first: usize) -> Result<Vec<super::sequence::Sequence>> {
     let source = include_str!("range_lz.wat")
-        .replace("@integer@", &INTEGER.to_string())
-        .replace("@literal@", &LITERAL.to_string())
-        .replace("@token_adapt@", &TOKEN_ADAPT.to_string())
-        .replace("@literal_adapt@", &LITERAL_ADAPT.to_string());
-    let wasm = wat::parse_str(&source).map_err(|error| error.to_string())?;
-    let mut bodies = Vec::new();
-    for payload in wasmparser::Parser::new(0).parse_all(&wasm) {
-        let wasmparser::Payload::CodeSectionEntry(body) = payload.map_err(|error| error.to_string())?
-        else { continue };
-        let original = body.as_bytes();
-        let offset = body.range().start;
-        let mut ops = body.get_operators_reader().map_err(|error| error.to_string())?;
-        let mut rewritten = Vec::new();
-        let mut start = 0;
-        while !ops.eof() {
-            let at = (ops.original_position() - offset) as usize;
-            let op = ops.read().map_err(|error| error.to_string())?;
-            if let wasmparser::Operator::Call { function_index } = op {
-                rewritten.extend_from_slice(&original[start..at]);
-                indexed(&mut rewritten, 0x10, first + function_index as usize);
-                start = (ops.original_position() - offset) as usize;
-            }
-        }
-        rewritten.extend_from_slice(&original[start..]);
-        bodies.push(rewritten);
-    }
-    Ok(bodies)
+        .replace("@integer@", INTEGER)
+        .replace("@literal@", LITERAL)
+        .replace("@token_adapt@", TOKEN_ADAPT)
+        .replace("@literal_adapt@", LITERAL_ADAPT);
+    super::generated::template(&source, first)
 }

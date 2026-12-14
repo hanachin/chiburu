@@ -42,6 +42,37 @@ The build writes release files to `BUILD_DIR/static/release/`. `app.wasm` runs t
 
 See [How Chiburu uses mruby](mruby.md) for how the build brings together the Gemfile and Ruby source and passes initialized state to Rust.
 
+[Type analysis for request handling](type-analysis.md) explains how Rust uses initialized state and input constraints to decide what stays in Wasm.
+
+## Wasm generation and deployment size
+
+Chiburu turns the request handling plan into Wasm functions. For example, different argument types can produce several functions for one Ruby method. The compiler merges identical bodies. When only constants or other operands differ, it checks whether passing those values as arguments would save space.
+
+### Generating instructions
+
+The `lower` function in [src/wasm.rs](../src/wasm.rs) builds a `wast` abstract syntax tree (AST) for each function. For common instruction sequences, the macro in [compiler/wasm-templates/](../compiler/wasm-templates/) expands templates into Rust instruction constructors when the compiler itself is built.
+
+[src/wasm_commands.rs](../src/wasm_commands.rs) records the positions of calls, variable references, and control instructions as it emits them. [src/function_locals.rs](../src/function_locals.rs) removes unreachable functions and unused locals. [src/wasm_temporaries/](../src/wasm_temporaries/) uses the call graph to decide where to store expression results.
+
+### Sharing functions and comparing sizes
+
+After name resolution, [resolved.rs](../src/wasm_compact/resolved.rs) converts the AST to instructions with numeric indices. [generated.rs](../src/wasm_compact/generated.rs) folds constants, merges identical functions, inlines calls, and removes unused arguments. [families.rs](../src/wasm_compact/families.rs) compares ways to share code across specializations.
+
+[src/wasm_compact/](../src/wasm_compact/) retains instructions, branch targets, locals, and encoded fragments for each function. Candidates share unchanged functions. Rewrites update instruction offsets in the affected regions. Size comparisons account for variable-length integers and section lengths.
+
+### Selecting the deployment module
+
+In a standard static build, `ReleasePlan` carries the generated instructions through local coalescing and branch optimization. When Binaryen is enabled, Chiburu optimizes the original module and each `wasm-opt` candidate in Rust and compares their sizes. Each candidate retains its decoded instructions so the compiler can continue optimizing the selected module in memory.
+
+Before deployment, Chiburu checks the mutable runtime globals and removes their marker exports. The build validates the Wasm module and checks the imports and exports that connect it to the host.
+
+| What to inspect | Path relative to `BUILD_DIR` |
+| --- | --- |
+| Generated functions and locals | `emission_optimization` and `function_locals` in `static/compiled/manifest.json` |
+| Optimization candidates and decisions | `static/compiled/app.compaction.json` |
+| Intermediate module used for interface checks | `static/compiled/application.wasm` |
+| Module deployed to the Worker | `static/release/app.wasm` |
+
 ## Request handling in the Worker
 
 ```mermaid

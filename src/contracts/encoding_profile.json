@@ -1,136 +1,289 @@
 {
   "source": "host/core-profile.rb",
-  "sha256": "a5a8329e81bec0895d36ab34979db2ad403c1acf5dcf70f1bfde9f7356d3772f",
-  "method": {
-    "nlocals": 2,
-    "nregs": 5,
-    "rlen": 0,
-    "clen": 0,
-    "instructions": [
-      {
-        "pc": 0,
-        "op": "ENTER",
-        "args": [
-          0
-        ]
-      },
-      {
-        "pc": 4,
-        "op": "SSEND0",
-        "args": [
-          2,
-          0
-        ]
-      },
-      {
-        "pc": 7,
-        "op": "STRING",
-        "args": [
-          3,
-          0
-        ]
-      },
-      {
-        "pc": 10,
-        "op": "SEND",
-        "args": [
-          2,
-          1,
-          1
-        ]
-      },
-      {
-        "pc": 14,
-        "op": "JMPIF",
-        "args": [
-          2,
-          10
-        ]
-      },
-      {
-        "pc": 18,
-        "op": "SSEND0",
-        "args": [
-          2,
-          0
-        ]
-      },
-      {
-        "pc": 21,
-        "op": "STRING",
-        "args": [
-          3,
-          1
-        ]
-      },
-      {
-        "pc": 24,
-        "op": "SEND",
-        "args": [
-          2,
-          1,
-          1
-        ]
-      },
-      {
-        "pc": 28,
-        "op": "JMPIF",
-        "args": [
-          2,
-          10
-        ]
-      },
-      {
-        "pc": 32,
-        "op": "SSEND0",
-        "args": [
-          2,
-          0
-        ]
-      },
-      {
-        "pc": 35,
-        "op": "STRING",
-        "args": [
-          3,
-          2
-        ]
-      },
-      {
-        "pc": 38,
-        "op": "SEND",
-        "args": [
-          2,
-          1,
-          1
-        ]
-      },
-      {
-        "pc": 42,
-        "op": "RETURN",
-        "args": [
-          2
-        ]
-      }
-    ],
-    "catch_handlers": [],
-    "pool": [
-      {
-        "type": 0,
-        "bytes": "5554462d38"
-      },
-      {
-        "type": 0,
-        "bytes": "55532d4153434949"
-      },
-      {
-        "type": 0,
-        "bytes": "41534349492d38424954"
-      }
-    ],
-    "symbols": [
-      "name",
-      "=="
-    ]
+  "sha256": "19d511b4525d531ed5ae1a59e3efa515734141bf5483bf8fba8b6f682e206c5d",
+  "methods": {
+    "Encoding#dummy?": {
+      "nlocals": 2,
+      "nregs": 5,
+      "rlen": 0,
+      "clen": 0,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            0
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "GETCONST",
+          "args": [
+            3,
+            0
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "SSEND",
+          "args": [
+            2,
+            1,
+            1
+          ]
+        },
+        {
+          "pc": 11,
+          "op": "RETURN",
+          "args": [
+            2
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [],
+      "symbols": [
+        "ISO_2022_JP",
+        "equal?"
+      ]
+    },
+    "Encoding#ascii_compatible?": {
+      "nlocals": 2,
+      "nregs": 5,
+      "rlen": 0,
+      "clen": 0,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            0
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "SSEND0",
+          "args": [
+            2,
+            0
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "STRING",
+          "args": [
+            3,
+            0
+          ]
+        },
+        {
+          "pc": 10,
+          "op": "SEND",
+          "args": [
+            2,
+            1,
+            1
+          ]
+        },
+        {
+          "pc": 14,
+          "op": "JMPIF",
+          "args": [
+            2,
+            10
+          ]
+        },
+        {
+          "pc": 18,
+          "op": "SSEND0",
+          "args": [
+            2,
+            0
+          ]
+        },
+        {
+          "pc": 21,
+          "op": "STRING",
+          "args": [
+            3,
+            1
+          ]
+        },
+        {
+          "pc": 24,
+          "op": "SEND",
+          "args": [
+            2,
+            1,
+            1
+          ]
+        },
+        {
+          "pc": 28,
+          "op": "JMPIF",
+          "args": [
+            2,
+            10
+          ]
+        },
+        {
+          "pc": 32,
+          "op": "SSEND0",
+          "args": [
+            2,
+            0
+          ]
+        },
+        {
+          "pc": 35,
+          "op": "STRING",
+          "args": [
+            3,
+            2
+          ]
+        },
+        {
+          "pc": 38,
+          "op": "SEND",
+          "args": [
+            2,
+            1,
+            1
+          ]
+        },
+        {
+          "pc": 42,
+          "op": "RETURN",
+          "args": [
+            2
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [
+        {
+          "type": 0,
+          "bytes": "5554462d38"
+        },
+        {
+          "type": 0,
+          "bytes": "55532d4153434949"
+        },
+        {
+          "type": 0,
+          "bytes": "41534349492d38424954"
+        }
+      ],
+      "symbols": [
+        "name",
+        "=="
+      ]
+    },
+    "SingletonClass:Encoding#name_list": {
+      "nlocals": 2,
+      "nregs": 8,
+      "rlen": 0,
+      "clen": 0,
+      "instructions": [
+        {
+          "pc": 0,
+          "op": "ENTER",
+          "args": [
+            0
+          ]
+        },
+        {
+          "pc": 4,
+          "op": "STRING",
+          "args": [
+            2,
+            0
+          ]
+        },
+        {
+          "pc": 7,
+          "op": "STRING",
+          "args": [
+            3,
+            1
+          ]
+        },
+        {
+          "pc": 10,
+          "op": "STRING",
+          "args": [
+            4,
+            2
+          ]
+        },
+        {
+          "pc": 13,
+          "op": "STRING",
+          "args": [
+            5,
+            3
+          ]
+        },
+        {
+          "pc": 16,
+          "op": "STRING",
+          "args": [
+            6,
+            4
+          ]
+        },
+        {
+          "pc": 19,
+          "op": "STRING",
+          "args": [
+            7,
+            5
+          ]
+        },
+        {
+          "pc": 22,
+          "op": "ARRAY",
+          "args": [
+            2,
+            6
+          ]
+        },
+        {
+          "pc": 25,
+          "op": "RETURN",
+          "args": [
+            2
+          ]
+        }
+      ],
+      "catch_handlers": [],
+      "pool": [
+        {
+          "type": 0,
+          "bytes": "41534349492d38424954"
+        },
+        {
+          "type": 0,
+          "bytes": "5554462d38"
+        },
+        {
+          "type": 0,
+          "bytes": "55532d4153434949"
+        },
+        {
+          "type": 0,
+          "bytes": "42494e415259"
+        },
+        {
+          "type": 0,
+          "bytes": "4153434949"
+        },
+        {
+          "type": 0,
+          "bytes": "49534f2d323032322d4a50"
+        }
+      ],
+      "symbols": []
+    }
   }
 }

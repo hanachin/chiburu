@@ -1,4 +1,5 @@
 //! Encode the pinned GuestStringCore Unicode case table for the Wasm search.
+use crate::wasm_commands::Code;
 use std::sync::OnceLock;
 
 #[derive(serde::Deserialize)]
@@ -41,10 +42,37 @@ pub(crate) fn table(upper: bool) -> &'static [u8] {
     })
 }
 
-pub(crate) fn emit(mode: usize, address: usize, bytes: &[u8], data: &mut String, functions: &mut String) {
+#[chiburu_wasm_templates::lower]
+pub(crate) fn emit(mode: usize, address: usize, bytes: &[u8], data: &mut Code, functions: &mut Code) {
     crate::frame_files::passive(data, &format!("unicode_case_data_{mode}"), bytes);
     functions.push_str(&include_str!("string_case_lazy.wat")
-        .replace("@MODE@", &mode.to_string())
-        .replace("@TABLE@", &address.to_string())
-        .replace("@BYTES@", &bytes.len().to_string()));
+        .replace("$unicode_case_mode_@MODE@", format!("$unicode_case_mode_{mode}"))
+        .replace("$unicode_case_data_@MODE@", format!("$unicode_case_data_{mode}"))
+        .replace("@TABLE@", address)
+        .replace("@BYTES@", bytes.len()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unicode_helpers_bind_function_and_data_symbols() {
+        #[chiburu_wasm_templates::lower]
+        fn module() -> Code {
+            let mut data = Code::new();
+            let mut functions = Code::new();
+            for mode in 0..2 {
+                emit(mode, 32 + mode * 8, &[1, 2], &mut data, &mut functions);
+            }
+            format!("(module (memory 1) {data}
+                (func $unicode_case (param i32 i32) (result i32) (local.get 0))
+                {functions}
+                (func (result i32) (call $unicode_case_mode_0 (i32.const 0))
+                    (call $unicode_case_mode_1)))")
+        }
+        let code = module();
+        let wasm = crate::wasm_commands::encode(&code).unwrap();
+        wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    }
 }

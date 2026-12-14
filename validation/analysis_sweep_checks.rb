@@ -3,17 +3,17 @@
 require_relative 'analysis_sweep'
 
 baseline = {
-  'blog' => {visits: 100, passes: [{'graph_nodes' => 20}], artifacts: {lowered_wat: 'blog'}},
-  'api' => {visits: 10, passes: [{'graph_nodes' => 5}], artifacts: {lowered_wat: 'api'}}
+  'blog' => {visits: 100, passes: [{'graph_nodes' => 20}], artifacts: {wasm: 'blog'}},
+  'api' => {visits: 10, passes: [{'graph_nodes' => 5}], artifacts: {wasm: 'api'}}
 }
 smaller = baseline.merge('blog' => baseline.fetch('blog').merge(visits: 90))
-changed_wat = smaller.merge('blog' => smaller.fetch('blog').merge(artifacts: {lowered_wat: 'changed'}))
+changed_wasm = smaller.merge('blog' => smaller.fetch('blog').merge(artifacts: {wasm: 'changed'}))
 changed_graph = smaller.merge('blog' => smaller.fetch('blog').merge(passes: [{'graph_nodes' => 19}]))
 increased = smaller.merge('api' => smaller.fetch('api').merge(visits: 11))
 failed = smaller.merge('api' => {error: 'compile'})
 
 raise 'expected visit reduction to be eligible' unless AnalysisSweep.eligible?(AnalysisSweep.compare(smaller, baseline))
-[baseline, changed_wat, changed_graph, increased, failed].each do |result|
+[baseline, changed_wasm, changed_graph, increased, failed].each do |result|
   raise "unexpected eligible result: #{result}" if AnalysisSweep.eligible?(AnalysisSweep.compare(result, baseline))
 end
 

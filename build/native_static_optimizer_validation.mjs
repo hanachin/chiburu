@@ -29,8 +29,13 @@ export function validateOptimizerInterfaces(before, after, removedExports = []) 
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [before, after] = process.argv.slice(2).map(file => new WebAssembly.Module(fs.readFileSync(file)));
-  const removed = validateOptimizerInterfaces(before, after);
+  const [before, after] = process.argv.slice(2, 4).map(file => new WebAssembly.Module(fs.readFileSync(file)));
+  const markers = process.argv[4] === "--sealed"
+    ? WebAssembly.Module.exports(before)
+        .filter(e => e.kind === "global" && e.name.startsWith("__chiburu_global:"))
+        .map(e => e.name)
+    : [];
+  const removed = validateOptimizerInterfaces(before, after, markers);
   console.log(JSON.stringify({
     valid: true,
     imports_and_exports_unchanged: removed.length === 0,

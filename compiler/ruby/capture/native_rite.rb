@@ -243,7 +243,12 @@ module ChiburuPrototype
         when 'SETCV' then return "owner.class_variable_set(#{key},#{x})"
         when 'GETGV','SETGV'
           raise NotImplementedError, name unless name.match?(/\A\$(?:[a-zA-Z_0-9]+|[!&+~`'?:,;=<>.\/\\$*"])\z/)
-          return "#{name}=#{x}" if op == 'SETGV'
+          if op == 'SETGV'
+            # Keep Ruby's own global for subsequent reads in the Box. Only
+            # application globals are roots of the saved request heap.
+            return "@globals[#{name.dump}]=(#{name}=#{x})" if name.match?(/\A\$[a-zA-Z_]\w*\z/) && name != '$_'
+            return "#{name}=#{x}"
+          end
           name
         when 'GETUPVAR' then "up.fetch(#{c})[#{b}]"
         when 'SETUPVAR' then return "up.fetch(#{c})[#{b}]=#{x}"

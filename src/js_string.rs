@@ -1,4 +1,5 @@
 //! Instance-local JS text storage for native AOT Host results.
+use crate::wasm_commands::Code;
 use crate::host::Scalar;
 
 pub(crate) fn contains_text(kind: &Scalar) -> bool {
@@ -11,7 +12,8 @@ pub(crate) fn contains_text(kind: &Scalar) -> bool {
     }
 }
 
-pub(crate) const IMPORTS: &str = r#"
+#[chiburu_wasm_templates::lower]
+pub(crate) fn imports() -> crate::wasm_commands::Code { r#"
 (import "chiburu:text/v1" "size" (func $js_size (param i32)(result i32)))
 (import "chiburu:text/v1" "write" (func $js_write (param i32 i32 i32)))
 (import "chiburu:text/v1" "characters" (func $js_chars (param i32)(result i32)))
@@ -21,12 +23,15 @@ pub(crate) const IMPORTS: &str = r#"
 (import "chiburu:text/v1" "concat-bytes" (func $js_concat_bytes (param i32 i32 i32 i32)(result i32)))
 (import "chiburu:text/v1" "slice" (func $js_slice (param i32 i64 i64 i32)(result i32)))
 (import "chiburu:text/v1" "concat" (func $js_concat (param i32 i32)(result i32)))
-"#;
-pub(crate) const RUNTIME: &str = include_str!("js_string.wat");
-pub(crate) const SUBSTITUTION_IMPORT: &str = r#"
+"# }
+#[chiburu_wasm_templates::lower]
+pub(crate) fn runtime() -> crate::wasm_commands::Code { include_str!("js_string.wat") }
+#[chiburu_wasm_templates::lower]
+pub(crate) fn substitution_import() -> crate::wasm_commands::Code { r#"
 (import "chiburu:text/v1" "substitute-ascii" (func $js_substitute_ascii (param i32 i32)(result i32 i32 i32)))
-"#;
-pub(crate) const SUBSTITUTE: &str = r#"
+"# }
+#[chiburu_wasm_templates::lower]
+pub(crate) fn substitute() -> crate::wasm_commands::Code { r#"
  (if (local.get $ascii)(then
   (if (local.tee $out (call $js_id (local.get $s)))(then
    (call $js_substitute_ascii (local.get $out)(local.get $table))
@@ -35,15 +40,17 @@ pub(crate) const SUBSTITUTE: &str = r#"
     (if (result i32) (i32.lt_s (local.get $last)(i32.const 0))
      (then (local.get $s))
      (else (call $js_header (local.get $out)(local.get $width)(i32.load16_u (local.get $s)))))
-    (local.get $last)))))))"#;
-pub(crate) const REPLACE: &str = r#"
+    (local.get $last)))))))"# }
+#[chiburu_wasm_templates::lower]
+pub(crate) fn replace() -> crate::wasm_commands::Code { r#"
  (if (call $js_id (local.get $source))(then
   (i32.store (i32.sub (local.get $target)(i32.const 4))(i32.const 0x40000000))
   (i32.store offset=4 (local.get $target)(i32.load offset=4 (local.get $source)))
   (i32.store offset=8 (local.get $target)(i32.load offset=8 (local.get $source)))
-  (return)))"#;
+  (return)))"# }
 
-pub(crate) fn reader(enabled: bool) -> String {
+#[chiburu_wasm_templates::lower]
+pub(crate) fn reader(enabled: bool) -> Code {
     let reference = if enabled { r#"
  (local.set $word (i32.load (local.get $cursor)))
  (if (i32.lt_s (local.get $word)(i32.const 0))(then
@@ -52,11 +59,12 @@ pub(crate) fn reader(enabled: bool) -> String {
   (if (i32.gt_u (local.get $n)(i32.const 1048576))
     (then (return (i32.const 0)(local.get $cursor)(i32.const 0))))
   (return (call $js_header (local.get $p)(local.get $n)(i32.const 3))
-    (i32.add (local.get $cursor)(i32.const 4))(i32.const 1))))"# } else { "" };
+    (i32.add (local.get $cursor)(i32.const 4))(i32.const 1))))"# } else { Code::new() };
     include_str!("host_text_read.wat").replace(";; JS_STRING_REFERENCE", reference)
 }
 
-pub(crate) fn scalar_runtime(source: &str) -> String {
+#[chiburu_wasm_templates::lower]
+pub(crate) fn scalar_runtime(source: &Code) -> Code {
     source
         .replace(";; JS_ASCII", "(if (call $js_id (local.get $s))(then (return
           (i32.eq (i32.load offset=4 (local.get $s))(call $js_chars (call $js_id (local.get $s)))))))")

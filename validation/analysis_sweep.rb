@@ -86,7 +86,7 @@ module AnalysisSweep
     released = options.fetch(:mode) == 'release'
     compiled = File.join(directory, 'compiled')
     release = File.join(directory, 'release')
-    mode = released ? %w[--auto --release-global-markers] : ['--lower-only']
+    mode = released ? %w[--auto --release-global-markers] : []
     args = [compiler, *mode, workload.fetch('prepared'), baseline, compiled]
     return {error: 'compile'} unless command(log, environment, args)
 
@@ -109,8 +109,6 @@ module AnalysisSweep
       return {error: 'package'} unless command(log, environment, [node, packager, source, compiled, wasm, release, layout])
 
       artifacts = {wasm: digest(raw), release_wasm: digest(File.join(release, 'app.wasm')), js: digest(File.join(release, 'app.mjs'))}
-      sharing = File.join(compiled, 'application.module-sharing.wasm')
-      artifacts[:module_sharing] = digest(sharing) if File.file?(sharing)
       workload.fetch('checks', []).each do |argv|
         arguments = argv.map { |arg| arg.gsub('{release}') { release }.gsub('{run}') { directory } }
         return {error: "check #{checks + 1}"} unless command(log, environment, arguments)
@@ -119,11 +117,12 @@ module AnalysisSweep
       end
       artifacts[:evidence] = workload.fetch('evidence', []).to_h { |name| [name, digest(evidence_path(directory, name))] }
     else
-      lowered = JSON.parse(File.read(File.join(compiled, 'lowered.json')))
-      return {error: 'lowered WAT required'} unless lowered.fetch('schema') == 'native-lowered-wat-v1' &&
-        lowered.fetch('input_sha256') == workload.fetch('sha256')
+      manifest = JSON.parse(File.read(File.join(compiled, 'manifest.json')))
+      wasm = digest(File.join(compiled, 'application.wasm'))
+      return {error: 'compiled Wasm required'} unless manifest.fetch('input_sha256') == workload.fetch('sha256') &&
+        manifest.fetch('wasm_sha256') == wasm
 
-      artifacts = {lowered_wat: lowered.fetch('wat_sha256')}
+      artifacts = {wasm: wasm}
     end
     {visits: passes.sum { |pass| pass.fetch('visits') }, passes: passes.map { |pass| pass.slice(*PASS_KEYS) },
      artifacts: artifacts, checks: checks}

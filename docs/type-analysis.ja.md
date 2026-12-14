@@ -1,0 +1,81 @@
+[English](type-analysis.md)
+
+# リクエスト処理の型解析
+
+Chiburu の `static-aot` は、初期化済みの Rack アプリの `call` を起点に、**入力条件を満たすリクエストを処理するために、何を Wasm に残す必要があるか**を求めます。型解析はこの判断を行う記号実行の一部です。解析の結果として、実行時に必要な式、分岐、副作用、関数を含む `Plan` が得られます。
+
+## Edge で型の精度が効く理由
+
+Cloudflare Workers では、配布する Wasm のサイズ、インスタンスの初期化、リクエストごとの CPU 時間が問題になります。Ruby の全クラスのメソッド表を持ち込み、起動時に組み立てて毎回検索すると、そのすべてにコストがかかります。
+
+そこで、ビルド時に分かるレシーバーのクラスや同一性と、初期化後の継承関係・メソッド定義を使って呼び出し先を解決します。呼び出し先が決まれば、その本体をたどったり、対応する組み込み操作に置き換えたりできます。値そのものが未知でも、型が分かれば不要な型判定や到達しない分岐を除けます。一方、呼び出しごとに専用の本体を作ると Wasm が大きくなります。どの違いが結果に影響するかを調べ、同じ処理を共有することも解析の役割です。
+
+Ruby では初期化中にコアのメソッドも再定義できます。[src/admission.rs](../src/admission.rs) の `Contracts::intrinsic` は、使おうとする組み込み操作の前提をコアの基準データと照合します。[tests/native_guards.rs](../tests/native_guards.rs) では、未使用のメソッドだけを変更すると `Integer#+` の検査が通り、`Integer#+` 自体の本体を変更すると検査が失敗することを確認しています。
+
+## 初期化から Wasm まで
+
+| 段階 | 実装と役割 |
+| --- | --- |
+| Ruby の初期化 | [compiler/ruby/build/pipeline.rb](../compiler/ruby/build/pipeline.rb) と [compiler/ruby/capture/](../compiler/ruby/capture/) の `native_rite.rb`、`native_rite_runtime.rb` が、`mrbc` の命令列を Ruby に変換し、CRuby の `Ruby::Box` 内で初期化します。 |
+| 入力の構築 | [compiler/ruby/capture/preparation.rb](../compiler/ruby/capture/preparation.rb) などが共通コアとアプリの記録をまとめます。`prepared.json` の `snapshot` には、初期化済みオブジェクト、クラス、メソッド、クロージャ、命令列の単位である IREP、リクエストの入力条件が入ります。 |
+| 解析の開始 | [build/native_static_pipeline.rb](../build/native_static_pipeline.rb) が Rust の [src/main.rs](../src/main.rs) に入力と `compiler/ruby/build/native-core-baseline.json` を渡します。[src/application.rs](../src/application.rs) の `analyze_with_log` から、コアの定義やエントリを確認し、`analyze_passes`、`analyze_entry` に進みます。 |
+| 記号実行 | [src/machine.rs](../src/machine.rs) が命令を進め、[src/symbolic.rs](../src/symbolic.rs) の `analyze_work` が各経路を処理します。[src/plan.rs](../src/plan.rs) の `Plan` に制御フローと関数を組み立てます。 |
+| コード生成 | [src/wasm.rs](../src/wasm.rs) の `lower` から、残った制御フローを整理し、必要な式を Wasm に変換します。[Wasm の生成と配布サイズ](architecture.ja.md#wasm-の生成と配布サイズ)では、関数の共有とサイズの比較を解説します。 |
+
+[初期化](mruby.ja.md)で Gem やアプリのトップレベルを実行するのは Ruby 側です。Rust の `Machine` はその結果を出発点に、リクエスト処理から到達する命令をビルド時に調べます。実際のリクエストをサンプリングして型を決めることはありません。
+
+## 命令をたどるときに保持する情報
+
+Rust の解析実装は主に [src/](../src/) 直下にあります。次のファイルは同じリクエスト処理を異なる側面から扱います。
+
+| 読みたい情報 | ファイル | 表現 |
+| --- | --- | --- |
+| 呼び出し先と現在位置 | `world.rs`、`flow.rs`、`machine.rs` | `World::lookup` がメソッドを検索します。IREP のレコード ID と命令位置で処理箇所を識別します。 |
+| 値と同一性 | `value.rs`、`state.rs` | `Value` は既知の整数やバイト列、保存済みオブジェクトへの参照 `Saved`、解析中に確保したオブジェクトへの参照 `Local` などを区別します。保存済みでも変更され得るため、経路ごとにヒープへの書き込みを追います。 |
+| 実行時に決まる値 | `expr.rs`、`request_environment.rs`、`integer_limits.rs` | `Value::Dynamic { id, types }` は式の ID と可能な型の集合を持ちます。`Expressions::intern` は同じ式に同じ ID を与えます。`Domain` は型に加え、文字列のエンコーディング、コレクションの情報、整数の有限集合や区間などを表せます。 |
+| 経路ごとの条件 | `branch_facts.rs`、`predicate_type_phi.rs`、`symbolic.rs` | 真偽、nil 判定、リテラルとの比較などから、その経路で成立する条件を求めます。条件を確定できなければ、成立し得る各経路を調べます。 |
+| 経路の合流 | `frame_liveness.rs`、`value_join.rs`、`local_join.rs`、`return_join.rs` | 後で読むレジスタを調べ、値や戻り先をまとめます。同じオブジェクトを指す参照、書き込み、例外の違いを保てない場合は経路を分けて扱います。 |
+
+たとえば[記事 API](../examples/articles-api/app.rb) の `ArticlesAPI#unmatched` は `env["PATH_INFO"]` を読み、`path == COLLECTION` と `path.start_with?(DETAIL)` を調べます。[入力設定](../examples/articles-api/build-options.json)では `PATH_INFO` は必須の UTF-8 文字列です。
+
+- `COLLECTION` は初期化時に分かる `"/api/articles"` です。パスの内容はリクエストが来るまで分かりませんが、文字列として扱えるので、内容を知らずに比較処理を選べます。
+- `Types` はビット集合です。必須の文字列は `BYTES`、欠落時に nil になる文字列は `OPTIONAL_BYTES`（`NIL | BYTES`）で表せます。後者では nil の可能性を除ける経路でだけ、文字列と断定できます。
+- 比較結果がそれまでの条件から決まらなければ、実行時に判定する式と分岐が残ります。型が確定しても、返すステータスまで確定するとは限りません。
+
+## メソッド境界で必要な情報を求める
+
+[src/recursive_methods.rs](../src/recursive_methods.rs) の `native` 関数は、Ruby の命令列から切り出すコンパイル対象の関数です。C 拡張とは別の概念です。呼び出し元で本体を展開する場合も、同じ IREP に複数の関数を作る場合もあります。
+
+1. **必要なフィールドを発見する。** [src/instance_projection.rs](../src/instance_projection.rs) はレシーバーの状態から関数に渡す部分を取り出します。[src/projection_reads.rs](../src/projection_reads.rs) の `Contracts` は IREP ごとに読み書きするインスタンス変数の経路を記録します。渡していないフィールドが必要になると、未取得の値を nil と見なさず、`NeedProjection` で経路を要求して再解析します。Rack 環境のキーについては `NeedEnvironment` で依存を集めます。
+2. **関数を共有できるか判断する。** `compatible` と引数の `kinds` の比較で IREP と開始位置、レシーバーの状態、引数の種類や個数、環境、例外や非局所脱出の行き先などを照合します。同じクラスの引数でも保存済みオブジェクトの ID が結果に影響する場合があります。
+3. **再帰の結果を安定させる。** 再帰呼び出しで通常の戻り値や例外の候補が広がれば、再度本体を調べます。どちらも広がらなくなった状態が不動点です。[src/native_admission.rs](../src/native_admission.rs) は呼び出し先を含めた依存関係を確認します。探索中の不完全な結果は出力しません。
+
+不足した情報をその場で補える場合は局所的に再試行します。関数境界や共有する値の表現が変わり、解析の前提が変わった場合は `analyze_passes` がエントリからやり直します。[src/recursive_methods/restart.rs](../src/recursive_methods/restart.rs) は再利用できる関数群を依存関係から判定します。[src/pure_summaries.rs](../src/pure_summaries.rs) は副作用がないと確認できた呼び出しの結果を再利用します。
+
+解析成功後にも、引数の共有や文字列の表現を変えて `request_argument_replay` で解析し直す場合があります。新たな依存が未解決のまま残らず、表現の制約を満たし、引数共有の対象になった各 IREP で関数本体の数が減った場合に候補を採用します。この再解析でも実リクエストは使いません。
+
+## 成果物から実装をたどる
+
+[記事 API のビルド](../examples/articles-api/README.ja.md#rubyを変更してビルドする)では、同じ `BUILD_DIR` の `prepared.json` と `static/compiled/manifest.json` をレコード ID で対応付けられます。たとえば次の Ruby コードで Sinatra のルーティングが依存するフィールドを確認できます。
+
+```ruby
+require "json"
+
+dir = ENV.fetch("BUILD_DIR")
+snapshot = JSON.parse(File.read(File.join(dir, "prepared.json"))).fetch("snapshot")
+manifest = JSON.parse(File.read(File.join(dir, "static/compiled/manifest.json")))
+record = snapshot.fetch("methods").fetch("Sinatra::Base#process_route")
+p manifest.fetch("native_admission").fetch("fields").fetch("reads").fetch(record.to_s)
+```
+
+読み取り経路には `["@request", "@env"]` や `["@response", "@headers"]` が含まれます。後者はレシーバーの `@response` が指すオブジェクトの `@headers` まで読むという意味です。レコード ID はビルド間で固定されません。
+
+| マニフェストの項目 | 読み方 |
+| --- | --- |
+| `execution_backend`、`entry_fallback`、`runtime_dynamic_imports` | まず実行方式を確認します。`--auto` では静的解析が処理を扱えない場合や解析予算を超えた場合に [src/returning_boundary/](../src/returning_boundary/) で別の実行方式を検討します。通常のホスト呼び出しは `host_imports` に記録されます。 |
+| `native_admission` | `passes` は解析パス数、`fields.reads` と `fields.writes` は読み書きの経路です。`projection_retries` と `environment_batches` から依存を補った状況が分かります。 |
+| `native_recursive_functions[]` | `record` ごとに `arguments`、`instance_projection`、`environment_dependencies`、`return_types`、`exceptions`、`fixed_point_passes` を比較できます。解析上の関数と最終 Wasm の関数は一対一に対応しません。 |
+| `control_nodes` と `emitted_control_nodes`、`expression_nodes` と `live_expression_nodes` | 解析で作ったグラフと出力に必要な部分の規模を比較できます。[src/cfg_sharing.rs](../src/cfg_sharing.rs) では同一の後続処理を共有します。 |
+| `wasm_bytes` | この段階の `application.wasm` のサイズです。配布サイズは後段の最適化を経た `static/release/app.wasm` で確認します。 |
+
+小さな命令列で型判定や分岐の扱いを読むには [tests/native_guards.rs](../tests/native_guards.rs)、CRuby との比較には [validation/static_core_checks.rb](../validation/static_core_checks.rb)、再解析の集計の検証には [validation/method_reanalysis_checks.rb](../validation/method_reanalysis_checks.rb) が入口です。

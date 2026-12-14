@@ -44,7 +44,7 @@ const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "chiburu-string-storage-")
 try {
   const watPath = path.join(scratch, "test.wat"), wasmPath = path.join(scratch, "test.wasm");
   fs.writeFileSync(watPath, wat);
-  const assembler = process.argv[2] ?? path.join(root, "target/debug/test-wat-assemble");
+  const assembler = process.argv[2] ?? path.join(root, "target/debug/examples/test-wat-assemble");
   execFileSync(assembler, [watPath, wasmPath]);
   const {exports: e} = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(wasmPath)));
   const memory = Buffer.from(e.memory.buffer);

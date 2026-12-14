@@ -11,8 +11,9 @@ pub(crate) enum Results {
     Rack,
 }
 
+#[chiburu_wasm_templates::lower]
 impl Results {
-    pub(crate) fn signature(self) -> &'static str {
+    pub(crate) fn signature(self) -> crate::wasm_commands::Code {
         match self {
             Self::Status => "(result i32)",
             Self::Value => "(result i32 i32)",
@@ -22,9 +23,9 @@ impl Results {
 
     pub(crate) fn has_value(self) -> bool { self != Self::Status }
 
-    pub(crate) fn padding(self) -> &'static str {
+    pub(crate) fn padding(self) -> crate::wasm_commands::Code {
         match self {
-            Self::Status => "",
+            Self::Status => Default::default(),
             Self::Value => "(i32.const 0)",
             Self::Rack => "(i32.const 0)(i32.const 0)",
         }
@@ -147,12 +148,16 @@ mod tests {
                 body: ResponseBody::Chunks(vec![observed]),
             })), (4, None)].into_iter().collect(),
         };
-        let output = crate::wasm::emit(&app).unwrap();
+        let symbols = crate::wasm::Symbols::default();
+        let module = crate::wasm::lower(&app, None, &symbols).unwrap();
+        let global = |name: &str| module.fields().iter().any(|field|
+            matches!(field, wast::core::ModuleField::Global(g) if g.id.is_some_and(|id| id.name() == name)));
+        assert!(!global("region0"));
+        assert!(global("region1"));
+        let output = module.assemble(None).unwrap();
         wasmparser::Validator::new().validate_all(&output.wasm).unwrap();
         assert_eq!(output.emission_optimization["control_results"]["status_only_functions"], 1);
         assert_eq!(output.emission_optimization["control_results"]["status_value_functions"], 1);
         assert_eq!(output.emission_optimization["control_results"]["unobserved_region_values"], 1);
-        assert!(!output.wat.contains("(global $region0 "));
-        assert!(output.wat.contains("(global $region1 "));
     }
 }

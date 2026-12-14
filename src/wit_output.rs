@@ -1,4 +1,5 @@
 //! Share the checked WIT response writer across sites with the same typed inputs.
+use crate::wasm_commands::Code;
 mod literal_reply;
 use crate::{
     expr::{Expr, Expressions},
@@ -8,10 +9,8 @@ use crate::{
 };
 use num_traits::ToPrimitive;
 use serde::Serialize;
-use std::{collections::HashMap, fmt::Write};
+use std::collections::HashMap;
 
-const REJECT: &str = "(return (i32.const 1)(i32.const 0)(i32.const 0))";
-const REJECT_ENCODING: &str = "(return (i32.const 2)(i32.const 0)(i32.const 0))";
 const FRAME_LIMIT: usize = 1_048_576;
 const FIELD_LIMIT: usize = 4_096;
 
@@ -71,10 +70,11 @@ pub struct Report {
 pub(crate) struct Outputs {
     counts: HashMap<Shape, usize>,
     shared: HashMap<Shape, usize>,
-    functions: String,
+    functions: Code,
     report: Report,
 }
 
+#[chiburu_wasm_templates::lower]
 impl Outputs {
     pub(crate) fn new<'a>(responses: impl Iterator<Item = &'a Response>) -> Self {
         let mut outputs = Self::default();
@@ -84,7 +84,7 @@ impl Outputs {
         outputs
     }
 
-    pub(crate) fn finish(mut self) -> (String, Report) {
+    pub(crate) fn finish(mut self) -> (Code, Report) {
         if self.report.staged_chunk_sites != 0 {
             self.functions.push_str(include_str!("wit_output_staged.wat"));
         }
@@ -127,7 +127,7 @@ impl Outputs {
         self.report.header_snapshots += 1;
     }
 
-    fn write(&mut self, shape: Shape, status: &str, locals: &mut String) -> String {
+    fn write(&mut self, shape: Shape, status: &Code, locals: &mut Code) -> Code {
         self.report.sites += 1;
         if shape.body == Body::Array {
             self.report.runtime_body_sites += 1;
@@ -158,11 +158,11 @@ impl Outputs {
             let params = inputs
                 .iter()
                 .map(|name| format!("(param ${name} i32)"))
-                .collect::<String>();
+                .collect::<Code>();
             writeln!(
                 self.functions,
                 "(func $wit_output_{next} {params} (result i32 i32 i32) {writer_locals}{})",
-                shape.writer("(local.get $wire_status)")
+                shape.writer(&"(local.get $wire_status)")
             )
             .unwrap();
             self.report.functions += 1;
@@ -171,11 +171,12 @@ impl Outputs {
         let arguments = inputs[1..]
             .iter()
             .map(|name| format!("(local.get ${name})"))
-            .collect::<String>();
+            .collect::<Code>();
         format!("(call $wit_output_{id} {status}{arguments})")
     }
 }
 
+#[chiburu_wasm_templates::lower]
 impl Shape {
     fn repeats(&self) -> bool {
         self.repeated_hash || self.fixed_headers.as_ref().is_some_and(|fields| fields.contains(&HeaderKind::Repeated))
@@ -211,7 +212,7 @@ impl Shape {
         names
     }
 
-    fn writer(&self, status: &str) -> String {
+    fn writer(&self, status: &Code) -> Code {
         let headers = self.field_count();
         let mut code = format!(
             "(local.set $out (call $alloc (local.get $size)))
@@ -296,21 +297,24 @@ fn body_bytes_source<'a>(arena: &'a Expressions, chunk: &'a Value) -> &'a Value 
     if matches!(value, Value::Bytes(_)) { value } else { chunk }
 }
 
+#[chiburu_wasm_templates::lower]
 impl Emitter<'_> {
     pub(crate) fn response(
         &mut self,
         response: &Response,
-        locals: &mut String,
+        locals: &mut Code,
         codec: bool,
-    ) -> Result<String, String> {
+    ) -> Result<Code, String> {
+        let reject = "(return (i32.const 1)(i32.const 0)(i32.const 0))";
+        let reject_encoding = "(return (i32.const 2)(i32.const 0)(i32.const 0))";
         if let Some(reply) = self.literal_reply(response, locals)? { return Ok(reply); }
         let shape = Shape::from(response);
         let header_values = shape.field_count() * 2;
         let single_fields = shape.fixed_headers.iter().flatten().filter(|kind| **kind != HeaderKind::Repeated).count();
         let base = 12 + 8 * single_fields;
         locals.push_str("(local $size i32)(local $body i32)");
-        let mut code = String::new();
-        let invalid_name = if codec { REJECT_ENCODING } else { REJECT };
+        let mut code = Code::new();
+        let invalid_name = if codec { &reject_encoding } else { &reject };
         let status = match &response.status {
             Value::Integer(n) => format!("(i32.const {})", n.to_u32().ok_or("status range")?),
             value => {
@@ -326,14 +330,14 @@ impl Emitter<'_> {
                     "(local.set $status {expression})
                      (if (i32.or (i64.lt_s (local.get $status)(i64.const 100))
                                  (i64.gt_s (local.get $status)(i64.const 599)))
-                      (then {REJECT}))"
+                      (then {reject}))"
                 )
                 .unwrap();
                 "(i32.wrap_i64 (local.get $status))".into()
             }
         };
         if base > FRAME_LIMIT || single_fields > FIELD_LIMIT {
-            code.push_str(REJECT);
+            code.push_str(&reject);
             return Ok(code);
         }
         write!(code, "(local.set $size (i32.const {base}))").unwrap();
@@ -342,10 +346,10 @@ impl Emitter<'_> {
             locals.push_str("(local $header_count i32)(local $added_fields i32)(local $added_bytes i32)");
             write!(code, "(local.set $header_count (i32.const {single_fields}))").unwrap();
         }
-        let measure_fields = |operation: String| format!(
+        let measure_fields = |operation: Code| format!(
             "{operation} (local.set $added_fields)(local.set $added_bytes)
              (if (i32.eq (local.get $added_bytes)(i32.const -2))(then {invalid_name}))
-             (if (i32.lt_s (local.get $added_bytes)(i32.const 0))(then {REJECT}))
+             (if (i32.lt_s (local.get $added_bytes)(i32.const 0))(then {reject}))
              (local.set $size (i32.add (local.get $size)(local.get $added_bytes)))
              (local.set $header_count (i32.add (local.get $header_count)(local.get $added_fields)))"
         );
@@ -379,7 +383,7 @@ impl Emitter<'_> {
                 write!(code,
                     "(local.set $header_hash {value})
                      (if (i32.gt_u (i32.load offset=4 (local.get $header_hash))(i32.const {FIELD_LIMIT}))
-                       (then {REJECT}))
+                       (then {reject}))
                      (local.set $header_size (call ${measure} (local.get $header_hash)
                        (i32.sub (i32.const {FRAME_LIMIT})(local.get $size))))"
                 ).unwrap();
@@ -387,7 +391,7 @@ impl Emitter<'_> {
                     write!(code, "(if (i32.eq (local.get $header_size)(i32.const -2))(then {invalid_name}))").unwrap();
                 }
                 write!(code,
-                    "(if (i32.lt_s (local.get $header_size)(i32.const 0))(then {REJECT}))
+                    "(if (i32.lt_s (local.get $header_size)(i32.const 0))(then {reject}))
                      (local.set $size (i32.add (local.get $size)(local.get $header_size)))"
                 ).unwrap();
                 &[]
@@ -423,7 +427,7 @@ impl Emitter<'_> {
                          (else (if (result i32) (i32.eq (call $class_bit (local.get $s{i}))(i32.const 8))
                            (then (i32.load offset=4 (local.get $s{i})))(else (i32.const -1))))))
                      (if (i32.gt_u (local.get $l{i})(i32.sub (i32.const {FRAME_LIMIT})(local.get $size)))
-                       (then {REJECT}))"
+                       (then {reject}))"
                 ).unwrap();
             } else if kind == HeaderKind::JoinArray {
                 self.needs_arrays = true;
@@ -434,21 +438,21 @@ impl Emitter<'_> {
                      (local.set $l{i} (call $wit_output_measure_chunks (local.get $s{i})
                        (i32.sub (i32.const {FRAME_LIMIT})(local.get $size))
                        (i32.const 1)(i32.const {})))
-                     (if (i32.lt_s (local.get $l{i})(i32.const 0))(then {REJECT}))",
+                     (if (i32.lt_s (local.get $l{i})(i32.const 0))(then {reject}))",
                     i32::from(check),
                 ).unwrap();
             } else {
                 let require_string = if crate::expr::types(value) != Some(crate::expr::Types::BYTES) {
-                    format!("(if (i32.ne (call $class_bit (local.get $s{i}))(i32.const 8))(then {REJECT}))")
+                    format!("(if (i32.ne (call $class_bit (local.get $s{i}))(i32.const 8))(then {reject}))")
                 } else {
-                    String::new()
+                    Code::new()
                 };
                 write!(code,
                     "(local.set $s{i} {expression})
                      {require_string}
                      (local.set $l{i} (i32.load offset=4 (local.get $s{i})))
                      (if (i32.gt_u (local.get $l{i})(i32.sub (i32.const {FRAME_LIMIT})(local.get $size)))
-                       (then {REJECT}))"
+                       (then {reject}))"
                 ).unwrap();
             }
             write!(code, "(local.set $size (i32.add (local.get $size)(local.get $l{i})))").unwrap();
@@ -518,7 +522,7 @@ impl Emitter<'_> {
                 "(local.set $array {value})
                  (local.set $body (call $wit_output_measure_chunks (local.get $array)
                      (i32.sub (i32.const {FRAME_LIMIT})(local.get $size))(i32.const 0)(i32.const {})))
-                 (if (i32.eq (local.get $body)(i32.const -1))(then {REJECT}))
+                 (if (i32.eq (local.get $body)(i32.const -1))(then {reject}))
                  (local.set $size (i32.add (local.get $size)(local.get $body)))",
                 i32::from(check),
             )
@@ -526,7 +530,7 @@ impl Emitter<'_> {
         }
         if let ResponseBody::EmptyHash(hash) = &response.body {
             let hash = self.value(hash)?;
-            write!(code, "(if (i32.load offset=4 {hash})(then {REJECT}))").unwrap();
+            write!(code, "(if (i32.load offset=4 {hash})(then {reject}))").unwrap();
         }
         code.push_str(&self.wit_outputs.write(shape, &status, locals));
         if !chunks.is_empty() {

@@ -1,6 +1,6 @@
 ;; Validate the entire request before exposing slices or calling the Host.
 ;; Captured fields are usable only when the first result is 1.
-(func $returning_request (param $p i32) (param $n i32) (result i32@FIELD_TYPES@)
+(func $returning_request (param $p i32) (param $n i32) (result i32 @FIELD_TYPES@)
  (local $count i32) (local $record i32) (local $name i32) (local $len i32)
  (local $size i32) (local $value i32) (local $slot i32) (local $cell i32) (local $old i32)
  (local $end i32)

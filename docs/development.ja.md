@@ -23,9 +23,10 @@ rake check:regressions
 | ファイルの読み込み、初期化、IR への変換 | `rake check:file_bodies check:native_rite` |
 | 動的に定義したメソッドの Wasm と CRuby での動作 | `rake check:core` |
 | C 拡張と Wasm 互換実装 | `rake check:extension_adapters` |
+| Wasm の最適化と分岐の合流 | `rake check:optimizer` |
 | Articles API と Sinatra ブログのリリースビルドと HTTP 応答 | `rake check:box_sinatra` |
 
-最後のタスクは `check:regressions` とは別に実行します。
+`check:box_sinatra` は `check:regressions` とは別に実行します。
 
 ## ビルドの途中を確認する
 

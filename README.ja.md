@@ -65,5 +65,6 @@ Cloudflare Workers で動かす場合は、[Hello を Cloudflare Workers に配�
 | 自分の Worker から D1 を使う | [Cloudflare D1](docs/cloudflare-d1.ja.md) |
 | Ruby や Gem の対応範囲を調べる | [Ruby の対応範囲](docs/ruby-compatibility.ja.md) |
 | ビルドとリクエスト処理の流れを知る | [アーキテクチャ](docs/architecture.ja.md) |
+| 型解析が Wasm に残す処理をどう決めるか知る | [リクエスト処理の型解析](docs/type-analysis.ja.md) |
 | ライセンスを確認する | [ライセンスと第三者ソフトウェア](docs/notices.ja.md) |
 | コンパイラの開発や検証を行う | [開発と検証](docs/development.ja.md) |

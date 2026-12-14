@@ -1,11 +1,12 @@
 //! The numeric, single-memory core Wasm subset used by the size passes.
-use std::{collections::BTreeMap, ops::Range};
+use std::{borrow::Cow, collections::BTreeMap, ops::Range, sync::Arc};
 use wasmparser::BinaryReader;
 
 pub(super) type Result<T> = std::result::Result<T, String>;
 pub(super) type Signature = (Vec<u8>, Vec<u8>);
 const HEADER: &[u8] = b"\0asm\x01\0\0\0";
 
+#[derive(Clone)]
 pub(super) struct Op {
     pub code: u8,
     pub arg: i64,
@@ -23,9 +24,7 @@ impl Op {
     }
 
     pub fn constant_type(&self) -> Option<u8> {
-        (0x41..=0x44)
-            .contains(&self.code)
-            .then(|| 0x7f - (self.code - 0x41))
+        (0x41..=0x44).contains(&self.code).then(|| 0x7f - (self.code - 0x41))
     }
 
     pub fn branches(&self) -> &[usize] {
@@ -34,8 +33,9 @@ impl Op {
 }
 
 pub(super) struct Body<'a> {
-    pub bytes: &'a [u8],
+    pub bytes: Cow<'a, [u8]>,
     pub locals: Vec<u8>,
+    pub arity: usize,
     pub ops: Vec<Op>,
 }
 
@@ -45,17 +45,23 @@ impl Body<'_> {
     }
 }
 
+#[derive(Clone, Default)]
 pub(super) struct Module<'a> {
-    pub sections: Vec<(u8, &'a [u8])>,
+    pub sections: Vec<(u8, Cow<'a, [u8]>)>,
     pub types: Vec<Signature>,
     pub ids: Vec<usize>,
     pub imports: usize,
     pub exports: Vec<usize>,
+    pub export_items: Vec<(String, u8, usize)>,
+    pub initializers: Vec<Vec<u8>>,
+    pub start: Option<usize>,
+    pub elements: Vec<(Vec<u8>, Vec<usize>)>,
+    pub opaque_table: bool,
     pub globals: Vec<u8>,
-    pub data: Vec<(usize, &'a [u8])>,
+    pub data: Vec<(usize, Arc<[u8]>)>,
     pub fixed_data_layout: bool,
     pub memory_minimum: Option<usize>,
-    pub bodies: Vec<Body<'a>>,
+    pub bodies: Vec<Arc<Body<'a>>>,
 }
 
 fn read<T>(value: wasmparser::Result<T>) -> Result<T> {
@@ -157,26 +163,15 @@ pub(super) fn instructions(bytes: &[u8], start: usize) -> Result<Vec<Op>> {
 
 impl<'a> Module<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self> {
-        let tail = bytes
-            .strip_prefix(HEADER)
-            .ok_or("expected core Wasm module")?;
+        let tail = bytes.strip_prefix(HEADER).ok_or("expected core Wasm module")?;
         let mut r = BinaryReader::new(tail, 8);
-        let mut m = Self {
-            sections: vec![],
-            types: vec![],
-            ids: vec![],
-            imports: 0,
-            exports: vec![],
-            globals: vec![],
-            data: vec![],
-            fixed_data_layout: false,
-            memory_minimum: None,
-            bodies: vec![],
-        };
+        let mut m = Self::default();
         while !r.eof() {
             let id = byte(&mut r)?;
             let payload = vector(&mut r)?;
-            m.sections.push((id, payload));
+            if id != 10 {
+                m.sections.push((id, payload.into()));
+            }
             let mut s = BinaryReader::new(payload, 0);
             match id {
                 0 => {
@@ -226,6 +221,7 @@ impl<'a> Module<'a> {
                 }
                 6 => {
                     for _ in 0..number(&mut s)? {
+                        let begin = s.original_position() as usize;
                         m.globals.push(val(byte(&mut s)?)?);
                         byte(&mut s)?;
                         match byte(&mut s)? {
@@ -240,13 +236,16 @@ impl<'a> Module<'a> {
                         if byte(&mut s)? != 0x0b {
                             return Err("global initializer".into());
                         }
+                        m.initializers
+                            .push(payload[begin..s.original_position() as usize].to_vec());
                     }
                 }
                 7 => {
                     for _ in 0..number(&mut s)? {
-                        read(s.read_string())?;
+                        let name = read(s.read_string())?.to_owned();
                         let kind = byte(&mut s)?;
                         let index = number(&mut s)?;
+                        m.export_items.push((name, kind, index));
                         if kind == 0 {
                             m.exports.push(index);
                         }
@@ -255,33 +254,30 @@ impl<'a> Module<'a> {
                 10 => {
                     for f in m.imports..m.imports + number(&mut s)? {
                         let body = vector(&mut s)?;
-                        let mut b = BinaryReader::new(body, 0);
-                        let mut locals = m.signature(f).0.clone();
-                        for _ in 0..number(&mut b)? {
-                            let n = number(&mut b)?;
-                            let ty = val(byte(&mut b)?)?;
-                            if n > 100_000 || locals.len() + n > 100_000 {
-                                return Err(
-                                    "function local count exceeds optimization bound".into()
-                                );
-                            }
-                            locals.resize(locals.len() + n, ty);
-                        }
-                        let start = b.original_position() as usize;
+                        let (locals, start) = Body::locals(body, &m.signature(f).0)?;
                         let ops = instructions(body, start)?;
                         m.fixed_data_layout |= ops.iter().any(Op::uses_data);
-                        m.bodies.push(Body { bytes: body, locals, ops });
+                        m.bodies.push(Arc::new(Body {
+                            bytes: body.into(),
+                            locals,
+                            ops,
+                            arity: m.signature(f).0.len(),
+                        }));
                     }
                 }
                 11 => {
                     let sections = read(wasmparser::DataSectionReader::new(s))?;
                     for segment in sections {
                         let segment = read(segment)?;
-                        if let wasmparser::DataKind::Active { memory_index: 0, offset_expr } = segment.kind {
+                        if let wasmparser::DataKind::Active {
+                            memory_index: 0,
+                            offset_expr,
+                        } = segment.kind
+                        {
                             let mut ops = offset_expr.get_operators_reader();
                             if let wasmparser::Operator::I32Const { value } = read(ops.read())? {
                                 if matches!(read(ops.read())?, wasmparser::Operator::End) && ops.eof() {
-                                    m.data.push((value as u32 as usize, segment.data));
+                                    m.data.push((value as u32 as usize, segment.data.into()));
                                     continue;
                                 }
                             }
@@ -290,7 +286,30 @@ impl<'a> Module<'a> {
                     }
                     continue;
                 }
-                4 | 8 | 9 | 12 => continue,
+                4 => {
+                    for table in read(wasmparser::TableSectionReader::new(s))? {
+                        m.opaque_table |= !matches!(read(table)?.init, wasmparser::TableInit::RefNull);
+                    }
+                    continue;
+                }
+                8 => m.start = Some(number(&mut s)?),
+                9 => {
+                    for element in read(wasmparser::ElementSectionReader::new(s))? {
+                        let e = read(element)?;
+                        let wasmparser::ElementItems::Functions(items) = e.items else {
+                            m.opaque_table = true;
+                            break;
+                        };
+                        let prefix = payload[e.range.start as usize..items.original_position() as usize].to_vec();
+                        let functions = items
+                            .into_iter()
+                            .map(|v| read(v).map(|i| i as usize))
+                            .collect::<Result<_>>()?;
+                        m.elements.push((prefix, functions));
+                    }
+                    continue;
+                }
+                12 => continue,
                 _ => return Err(format!("section {id}")),
             }
             if !s.eof() {
@@ -310,25 +329,15 @@ impl<'a> Module<'a> {
         for &function in &self.exports {
             pinned[function] = true;
         }
-        if let Some(start) = self.section(8) {
-            pinned[number(&mut BinaryReader::new(start, 0))?] = true;
+        if self.opaque_table {
+            return Ok(None);
         }
-        if let Some(tables) = self.section(4) {
-            for table in read(wasmparser::TableSectionReader::new(BinaryReader::new(tables, 0)))? {
-                if !matches!(read(table)?.init, wasmparser::TableInit::RefNull) {
-                    return Ok(None);
-                }
-            }
+        if let Some(start) = self.start {
+            pinned[start] = true;
         }
-        if let Some(elements) = self.section(9) {
-            let reader = read(wasmparser::ElementSectionReader::new(BinaryReader::new(elements, 0)))?;
-            for element in reader {
-                let wasmparser::ElementItems::Functions(functions) = read(element)?.items else {
-                    return Ok(None);
-                };
-                for function in functions {
-                    pinned[read(function)? as usize] = true;
-                }
+        for (_, items) in &self.elements {
+            for &id in items {
+                pinned[id] = true;
             }
         }
         for op in self.bodies.iter().flat_map(|body| &body.ops) {
@@ -339,10 +348,40 @@ impl<'a> Module<'a> {
         Ok(Some(pinned))
     }
 
-    pub fn section(&self, id: u8) -> Option<&'a [u8]> {
+    pub fn section(&self, id: u8) -> Option<&[u8]> {
         self.sections
             .iter()
-            .find_map(|(index, bytes)| (*index == id).then_some(*bytes))
+            .find_map(|(index, bytes)| (*index == id).then_some(bytes.as_ref()))
+    }
+
+    pub fn size(&self) -> usize {
+        let section = |n: usize| 1 + leb_size(n) + n;
+        let mut total = HEADER.len() + self.sections.iter().map(|(_, s)| section(s.len())).sum::<usize>();
+        if !self.bodies.is_empty() {
+            total += section(
+                leb_size(self.bodies.len())
+                    + self
+                        .bodies
+                        .iter()
+                        .map(|b| leb_size(b.bytes.len()) + b.bytes.len())
+                        .sum::<usize>(),
+            );
+        }
+        total
+    }
+
+    pub fn set_section(&mut self, id: u8, bytes: Vec<u8>) {
+        if let Some((_, s)) = self.sections.iter_mut().find(|(i, _)| *i == id) {
+            *s = bytes.into();
+        } else {
+            self.sections.push((id, bytes.into()));
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let bytes = self.replace(BTreeMap::new());
+        debug_assert_eq!(bytes.len(), self.size());
+        bytes
     }
 
     pub fn replace(&self, mut replacements: BTreeMap<u8, Vec<u8>>) -> Vec<u8> {
@@ -352,6 +391,14 @@ impl<'a> Module<'a> {
             if let Some(payload) = replacements.remove(&id) {
                 output.push(id);
                 push_vec(&mut output, &payload);
+            } else if id == 10 && !self.bodies.is_empty() {
+                let mut code = vec![];
+                push_leb(&mut code, self.bodies.len());
+                for b in &self.bodies {
+                    push_vec(&mut code, &b.bytes);
+                }
+                output.push(id);
+                push_vec(&mut output, &code);
             } else if let Some(payload) = self.section(id) {
                 output.push(id);
                 push_vec(&mut output, payload);
@@ -424,13 +471,14 @@ pub(super) fn type_id(types: &mut Vec<Signature>, signature: Signature) -> usize
     index
 }
 
-pub(super) type Edit = (Range<usize>, Vec<u8>);
+use super::sequence::Sequence;
+pub(super) type Edit = (Range<usize>, Sequence);
 
 pub(super) struct Rewrite {
     pub types: Vec<Signature>,
     pub ids: Vec<usize>,
     pub edits: Vec<Vec<Edit>>,
-    pub helpers: Vec<Vec<u8>>,
+    pub helpers: Vec<Sequence>,
 }
 
 impl Rewrite {
@@ -443,61 +491,204 @@ impl Rewrite {
         }
     }
 
-    pub fn push_helper(&mut self, signature: Signature, body: Vec<u8>) {
+    pub fn push_helper(&mut self, signature: Signature, body: Sequence) {
         self.ids.push(type_id(&mut self.types, signature));
         self.helpers.push(body);
     }
 
-    pub fn finish(self, module: &Module<'_>) -> Result<Vec<u8>> {
-        self.finish_with_sections(module, BTreeMap::new())
+    pub fn finish_with_sections(self, module: &Module<'_>, sections: BTreeMap<u8, Vec<u8>>) -> Result<Vec<u8>> {
+        Ok(self.apply(module)?.replace(sections))
     }
 
-    pub(super) fn finish_with_sections(
-        mut self,
-        module: &Module<'_>,
-        mut sections: BTreeMap<u8, Vec<u8>>,
-    ) -> Result<Vec<u8>> {
-        let mut codes = Vec::new();
-        push_leb(&mut codes, module.bodies.len() + self.helpers.len());
-        for (body, edits) in module.bodies.iter().zip(&mut self.edits) {
-            if edits.is_empty() {
-                push_vec(&mut codes, body.bytes);
+    /// Apply edits transactionally. Untouched functions retain their decoded
+    /// instructions, including branch targets. Only replacement spans are new.
+    pub fn apply<'a>(mut self, module: &Module<'a>) -> Result<Module<'a>> {
+        let mut next = module.clone();
+        for (i, (body, edits)) in module.bodies.iter().zip(&mut self.edits).enumerate() {
+            let params = &self.types[self.ids[i]].0;
+            if edits.is_empty() && params == &module.signature(i + module.imports).0 {
                 continue;
             }
-            edits.sort_unstable_by_key(|(range, _)| range.start);
-            let mut rewritten = Vec::new();
-            let mut cursor = 0;
-            for (range, new) in edits {
-                if cursor > range.start || range.end > body.bytes.len() {
-                    return Err("overlapping Wasm edits".into());
-                }
-                rewritten.extend_from_slice(&body.bytes[cursor..range.start]);
-                rewritten.extend_from_slice(new);
-                cursor = range.end;
-            }
-            rewritten.extend_from_slice(&body.bytes[cursor..]);
-            push_vec(&mut codes, &rewritten);
+            edits.sort_by_key(|(range, _)| range.start);
+            next.bodies[i] = Arc::new(body.edited(params, edits)?);
         }
-        for helper in &self.helpers {
-            push_vec(&mut codes, helper);
+        for seq in self.helpers {
+            let params = &self.types[self.ids[next.bodies.len()]].0;
+            next.bodies.push(Arc::new(seq.body(params)));
         }
-        sections.insert(10, codes);
         if self.types != module.types {
-            let mut types = vec![];
-            push_leb(&mut types, self.types.len());
-            for signature in &self.types {
-                type_entry(&mut types, signature);
+            let mut bytes = vec![];
+            push_leb(&mut bytes, self.types.len());
+            for ty in &self.types {
+                type_entry(&mut bytes, ty);
             }
-            sections.insert(1, types);
+            next.set_section(1, bytes);
+            next.types = self.types;
         }
         if self.ids != module.ids[module.imports..] {
-            let mut ids = vec![];
-            push_leb(&mut ids, self.ids.len());
-            for id in self.ids {
-                push_leb(&mut ids, id);
+            let mut bytes = vec![];
+            push_leb(&mut bytes, self.ids.len());
+            for &id in &self.ids {
+                push_leb(&mut bytes, id);
             }
-            sections.insert(3, ids);
+            next.set_section(3, bytes);
+            next.ids.truncate(module.imports);
+            next.ids.extend(self.ids);
         }
-        Ok(module.replace(sections))
+        Ok(next)
+    }
+}
+
+impl Body<'_> {
+    fn locals(bytes: &[u8], params: &[u8]) -> Result<(Vec<u8>, usize)> {
+        let mut r = BinaryReader::new(bytes, 0);
+        let mut locals = params.to_vec();
+        for _ in 0..number(&mut r)? {
+            let n = number(&mut r)?;
+            let ty = val(byte(&mut r)?)?;
+            if n > 100_000 || locals.len() + n > 100_000 {
+                return Err("function local count exceeds optimization bound".into());
+            }
+            locals.resize(locals.len() + n, ty);
+        }
+        Ok((locals, r.original_position() as usize))
+    }
+    pub fn edited(&self, params: &[u8], edits: &[Edit]) -> Result<Self> {
+        let mut bytes = Vec::with_capacity(self.bytes.len());
+        let mut ops = Vec::with_capacity(self.ops.len());
+        let mut cursor = 0;
+        let mut from = 0;
+        let mut locals = None;
+        let end = (self.bytes.len()..self.bytes.len(), Sequence::default());
+        for (range, insert) in edits.iter().chain([&end]) {
+            if cursor > range.start || range.end > self.bytes.len() {
+                return Err("overlapping Wasm edits".into());
+            }
+            let base = bytes.len();
+            bytes.extend_from_slice(&self.bytes[cursor..range.start]);
+            while from < self.ops.len() && self.ops[from].range.start < range.start {
+                let mut op = self.ops[from].clone();
+                if op.range.end > range.start {
+                    return Err("edit splits an instruction".into());
+                }
+                op.range = base + (op.range.start - cursor)..base + (op.range.end - cursor);
+                ops.push(op);
+                from += 1;
+            }
+            while from < self.ops.len() && self.ops[from].range.start < range.end {
+                if self.ops[from].range.end > range.end {
+                    return Err("edit splits an instruction".into());
+                }
+                from += 1;
+            }
+            let base = bytes.len();
+            bytes.extend_from_slice(&insert.bytes);
+            if let Some(types) = &insert.locals {
+                if range.start != 0 {
+                    return Err("local declarations outside header".into());
+                }
+                let mut updated = params.to_vec();
+                updated.extend(types);
+                locals = Some(updated);
+            }
+            for op in &insert.ops {
+                let mut op = op.clone();
+                op.range = op.range.start + base..op.range.end + base;
+                ops.push(op);
+            }
+            cursor = range.end;
+        }
+        let locals = match locals {
+            Some(l) => l,
+            None => {
+                let mut types = params.to_vec();
+                types.extend(&self.locals[self.arity..]);
+                types
+            }
+        };
+        Ok(Self {
+            bytes: bytes.into(),
+            locals,
+            ops,
+            arity: params.len(),
+        })
+    }
+}
+
+impl Module<'static> {
+    pub fn generated(
+        types: Vec<Signature>,
+        imports: impl Iterator<Item = u32>,
+        functions: impl Iterator<Item = usize>,
+    ) -> Self {
+        let mut ids: Vec<_> = imports.map(|id| id as usize).collect();
+        let count = ids.len();
+        ids.extend(functions);
+        let mut m = Self {
+            types,
+            ids,
+            imports: count,
+            ..Self::default()
+        };
+        let mut section = vec![];
+        push_leb(&mut section, m.types.len());
+        for t in &m.types {
+            type_entry(&mut section, t);
+        }
+        m.set_section(1, section);
+        let mut section = vec![];
+        push_leb(&mut section, m.ids.len() - count);
+        for &id in &m.ids[count..] {
+            push_leb(&mut section, id);
+        }
+        m.set_section(3, section);
+        m
+    }
+}
+
+impl Module<'_> {
+    pub fn update_exports(&mut self) {
+        let mut section = vec![];
+        self.exports.clear();
+        push_leb(&mut section, self.export_items.len());
+        for (name, kind, id) in &self.export_items {
+            push_vec(&mut section, name.as_bytes());
+            indexed(&mut section, *kind, *id);
+            if *kind == 0 {
+                self.exports.push(*id);
+            }
+        }
+        self.set_section(7, section);
+    }
+    pub fn update_globals(&mut self) {
+        let mut section = vec![];
+        self.globals.clear();
+        push_leb(&mut section, self.initializers.len());
+        for g in &self.initializers {
+            self.globals.push(g[0]);
+            section.extend(g);
+        }
+        self.set_section(6, section);
+    }
+    pub fn update_elements(&mut self) {
+        let mut section = vec![];
+        push_leb(&mut section, self.elements.len());
+        for (prefix, items) in &self.elements {
+            section.extend(prefix);
+            for &id in items {
+                push_leb(&mut section, id);
+            }
+        }
+        self.set_section(9, section);
+    }
+    pub fn install_table(&mut self, entries: Vec<usize>) {
+        let mut table = vec![1, 0x70, 1];
+        push_leb(&mut table, entries.len());
+        push_leb(&mut table, entries.len());
+        self.set_section(4, table);
+        let mut prefix = vec![0, 0x41, 0, 0x0b];
+        push_leb(&mut prefix, entries.len());
+        self.elements = vec![(prefix, entries)];
+        self.update_elements();
     }
 }

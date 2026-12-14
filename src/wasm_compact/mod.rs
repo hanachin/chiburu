@@ -1,25 +1,26 @@
-//! Static Wasm size passes run after Binaryen. Each accepted stage is smaller
-//! and passes Wasm validation before it is used as input to another stage.
+//! Size passes on a persistent numeric module. Stage selection uses exact
+//! encoded lengths. Validate the resulting module at output boundaries.
 mod binary;
-mod equal_arguments;
-mod typed_tails;
-mod unwind_drops;
-mod integer_literals;
-mod entropy;
 mod calls;
 mod dispatch;
+mod entropy;
+mod equal_arguments;
 mod function_indices;
-mod inline_calls;
-mod local_globals;
 pub mod generated;
-mod local_slots;
+mod inline_calls;
+mod integer_literals;
 mod large_locals;
+mod local_globals;
+mod local_slots;
 mod locals;
 mod outline;
 mod outline_globals;
 mod packing;
 mod range_lz;
 pub mod release_globals;
+mod sequence;
+mod typed_tails;
+mod unwind_drops;
 
 use binary::{Module, Result};
 use serde::Serialize;
@@ -52,9 +53,21 @@ fn validate(input: &[u8]) -> Result<()> {
         .map_err(|e| e.to_string())
 }
 
-type Pass = fn(&Module<'_>) -> Result<(Vec<u8>, Value)>;
+impl Report {
+    fn new(size: usize) -> Self {
+        Self {
+            input_bytes: size,
+            output_bytes: size,
+            request_execution_used: false,
+            stages: vec![],
+            skipped: None,
+        }
+    }
+}
+type Pass = for<'a> fn(&Module<'a>) -> Result<(Module<'a>, Value)>;
+type JoinPass = for<'a> fn(&Module<'a>) -> Result<(Option<Module<'a>>, Value)>;
 
-type OptionalPass = fn(&Module<'_>) -> Result<(Option<Vec<u8>>, Value)>;
+type OptionalPass = JoinPass;
 
 pub fn coalesce_large_locals(input: &[u8]) -> Result<(Vec<u8>, Value)> {
     large_locals::optimize(input)
@@ -67,37 +80,66 @@ pub fn compact_dispatch(input: &[u8]) -> Result<(Vec<u8>, Value)> {
 /// Shrink the final static module after the dispatcher has pinned its table entries.
 pub fn compact_joins(input: &[u8]) -> Result<(Vec<u8>, Report)> {
     validate(input)?;
-    let mut current = input.to_vec();
     let mut report = Report {
-        input_bytes: input.len(), output_bytes: input.len(), request_execution_used: false,
-        stages: vec![], skipped: None,
+        input_bytes: input.len(),
+        output_bytes: input.len(),
+        request_execution_used: false,
+        stages: vec![],
+        skipped: None,
     };
-    match Module::parse(input) {
-        Err(reason) => report.skipped = Some(reason),
-        Ok(m) if m.section(0).is_some() => report.skipped = Some("custom metadata".into()),
-        Ok(m) if m.bodies.is_empty() => report.skipped = Some("no defined functions".into()),
-        Ok(_) => (),
-    }
-    if report.skipped.is_some() { return Ok((current, report)); }
-    let passes: [(&str, OptionalPass); 3] = [
-        ("equal_arguments", equal_arguments::compact), ("typed_tails", typed_tails::compact),
+    let mut current = match Module::parse(input) {
+        Ok(m) if m.section(0).is_none() && !m.bodies.is_empty() => m,
+        other => {
+            report.skipped = Some(match other {
+                Err(e) => e,
+                Ok(m) if m.section(0).is_some() => "custom metadata".into(),
+                _ => "no defined functions".into(),
+            });
+            return Ok((input.to_vec(), report));
+        }
+    };
+    joins(&mut current, &mut report)?;
+    let output = current.encode();
+    validate(&output)?;
+    Ok((output, report))
+}
+
+fn joins(current: &mut Module<'_>, report: &mut Report) -> Result<()> {
+    let passes: [(&str, JoinPass); 3] = [
+        ("equal_arguments", equal_arguments::compact),
+        ("typed_tails", typed_tails::compact),
         ("unwind_drops", unwind_drops::compact),
     ];
     loop {
-        let start = current.len();
+        let start = current.size();
         for (name, pass) in passes {
-            let (candidate, detail) = pass(&Module::parse(&current)?)?;
-            accept(&mut current, &mut report, name, candidate, detail)?;
+            let (candidate, detail) = pass(&current)?;
+            accept(current, report, name, candidate, detail)?;
         }
         // Preserve literal operands for argument and branch sharing first.
-        if current.len() == start {
-            let (candidate, detail) = integer_literals::compact(&Module::parse(&current)?)?;
-            accept(&mut current, &mut report, "integer_literals", candidate, detail)?;
-            if current.len() == start { break; }
+        if current.size() == start {
+            let (candidate, detail) = integer_literals::compact(&current)?;
+            accept(current, report, "integer_literals", candidate, detail)?;
+            if current.size() == start {
+                // Dispatch and dead join arguments expose common sequences with
+                // fewer live outputs. Reconsider them after the table is pinned,
+                // then give the new helpers short indices where profitable.
+                let module = &*current;
+                if !module.fixed_data_layout || module.section(9).is_none() {
+                    break;
+                }
+                let (candidate, detail) = outline::projected(module)?;
+                accept(current, report, "outline_after_dispatch", Some(candidate), detail)?;
+                let (candidate, detail) = function_indices::compact(&current)?;
+                accept(current, report, "function_indices", candidate, detail)?;
+                if current.size() == start {
+                    break;
+                }
+            }
         }
     }
-    report.output_bytes = current.len();
-    Ok((current, report))
+    report.output_bytes = current.size();
+    Ok(())
 }
 
 pub fn inline_static_calls(input: &[u8]) -> Result<(Vec<u8>, Value)> {
@@ -122,8 +164,13 @@ pub fn optimize_for_static(input: &[u8]) -> Result<(Vec<u8>, Report)> {
     optimize_with(input, None, Profile::Release)
 }
 
+#[cfg(test)]
 fn optimize_shared(input: &[u8], pack_initial_data: bool) -> Result<(Vec<u8>, Report)> {
-    optimize_with(input, pack_initial_data.then_some(packing::pack_chunks as OptionalPass), Profile::Shared)
+    optimize_with(
+        input,
+        pack_initial_data.then_some(packing::pack_chunks as OptionalPass),
+        Profile::Shared,
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -133,8 +180,6 @@ enum Profile {
 }
 
 fn optimize_with(input: &[u8], packing: Option<OptionalPass>, profile: Profile) -> Result<(Vec<u8>, Report)> {
-    let after_binaryen = profile == Profile::Release;
-    let shared = profile == Profile::Shared;
     validate(input)?;
     let mut report = Report {
         input_bytes: input.len(),
@@ -143,7 +188,7 @@ fn optimize_with(input: &[u8], packing: Option<OptionalPass>, profile: Profile) 
         stages: vec![],
         skipped: None,
     };
-    let fixed_data_layout = match Module::parse(input) {
+    let mut current = match Module::parse(input) {
         Err(reason) => {
             report.skipped = Some(reason);
             return Ok((input.to_vec(), report));
@@ -152,8 +197,23 @@ fn optimize_with(input: &[u8], packing: Option<OptionalPass>, profile: Profile) 
             report.skipped = Some("no defined functions".into());
             return Ok((input.to_vec(), report));
         }
-        Ok(module) => module.fixed_data_layout,
+        Ok(module) => module,
     };
+    run_passes(&mut current, &mut report, profile)?;
+    if let Some(pack) = packing {
+        let (candidate, detail) = pack(&current)?;
+        accept(&mut current, &mut report, "initial_data", candidate, detail)?;
+    }
+    let output = current.encode();
+    validate(&output)?;
+    report.output_bytes = output.len();
+    Ok((output, report))
+}
+
+fn run_passes(current: &mut Module<'_>, report: &mut Report, profile: Profile) -> Result<()> {
+    let after_binaryen = profile == Profile::Release;
+    let shared = profile == Profile::Shared;
+    let fixed_data_layout = current.fixed_data_layout;
     // The production path can arrive here with data produced by the
     // generated-module sharing pass. Keep its segment layout and apply the
     // same typed outlining passes to the code transformed by Binaryen.
@@ -165,7 +225,11 @@ fn optimize_with(input: &[u8], packing: Option<OptionalPass>, profile: Profile) 
         ("constant_arguments", calls::constants, false),
         ("liveness", locals::liveness, false),
         ("local_moves_after_liveness", locals::moves, false),
-        ("unused_results", if shared { calls::results_shared } else { calls::results }, false),
+        (
+            "unused_results",
+            if shared { calls::results_shared } else { calls::results },
+            false,
+        ),
         ("liveness_after_results", locals::liveness, false),
         ("local_moves_after_results", locals::moves, false),
         ("closed_blocks", outline::blocks, false),
@@ -194,7 +258,10 @@ fn optimize_with(input: &[u8], packing: Option<OptionalPass>, profile: Profile) 
         ("local_moves_after_outlining", locals::moves),
         ("unused_results_after_outlining", calls::results_shared),
         ("outline_branch_exits_after_outlining", outline::branching_blocks),
-        ("outline_branch_references_after_outlining", outline::referenced_branches),
+        (
+            "outline_branch_references_after_outlining",
+            outline::referenced_branches,
+        ),
         ("liveness_after_branch_exits", locals::liveness),
         ("local_moves_after_branch_exits", locals::moves),
         ("local_slot_reuse", local_slots::compact),
@@ -205,44 +272,39 @@ fn optimize_with(input: &[u8], packing: Option<OptionalPass>, profile: Profile) 
         ("local_moves_after_references", locals::moves),
         ("local_slot_reuse_after_references", local_slots::compact),
     ];
-    let mut current = input.to_vec();
+
     let selected: Vec<(&str, Pass)> = if fixed_data_layout {
         indexed_data_passes.into()
     } else {
-        passes.into_iter().filter_map(|(name, pass, shared_only)| {
-            (!shared_only || shared).then_some((name, pass))
-        }).collect()
+        passes
+            .into_iter()
+            .filter_map(|(name, pass, shared_only)| (!shared_only || shared).then_some((name, pass)))
+            .collect()
     };
     for (name, pass) in selected {
-        let (candidate, detail) =
-            pass(&Module::parse(&current)?).map_err(|error| format!("{name}: {error}"))?;
-        accept(&mut current, &mut report, name, Some(candidate), detail)?;
+        let (candidate, detail) = pass(current).map_err(|error| format!("{name}: {error}"))?;
+        accept(current, report, name, Some(candidate), detail)?;
     }
     if after_binaryen {
-        let (candidate, detail) = function_indices::compact(&Module::parse(&current)?)?;
-        accept(&mut current, &mut report, "function_indices", candidate, detail)?;
+        let (candidate, detail) = function_indices::compact(current)?;
+        accept(current, report, "function_indices", candidate, detail)?;
     }
-    if let Some(pack) = packing {
-        let (candidate, detail) = pack(&Module::parse(&current)?)?;
-        accept(&mut current, &mut report, "initial_data", candidate, detail)?;
-    }
-    report.output_bytes = current.len();
-    Ok((current, report))
+    report.output_bytes = current.size();
+    Ok(())
 }
 
-fn accept(
-    current: &mut Vec<u8>,
+fn accept<'a>(
+    current: &mut Module<'a>,
     report: &mut Report,
     name: &'static str,
-    candidate: Option<Vec<u8>>,
+    candidate: Option<Module<'a>>,
     detail: Value,
 ) -> Result<()> {
-    let input_bytes = current.len();
-    let output_bytes = candidate.as_ref().map_or(input_bytes, Vec::len);
+    let input_bytes = current.size();
+    let output_bytes = candidate.as_ref().map_or(input_bytes, Module::size);
     let accepted = output_bytes < input_bytes;
-    if let Some(bytes) = candidate.filter(|_| accepted) {
-        validate(&bytes).map_err(|error| format!("invalid output of {name}: {error}"))?;
-        *current = bytes;
+    if let Some(next) = candidate.filter(|_| accepted) {
+        *current = next;
     }
     report.stages.push(Stage {
         name,
@@ -260,7 +322,8 @@ mod tests {
 
     #[test]
     fn localized_writes_preserve_multi_value_exits() {
-        let input = wat::parse_str(r#"(module
+        let input = wat::parse_str(
+            r#"(module
             (global $used (export "__chiburu_global:used") (mut i32) (i32.const 0))
             (global $slot (mut i32) (i32.const 0))
             (func $write (param $x i32) (result i32 i32)
@@ -275,7 +338,9 @@ mod tests {
               (global.set $used (i32.const 1))
               (call $seed (local.get $x))
               (call $write (local.get $x))
-              (global.get $slot)))"#).unwrap();
+              (global.get $slot)))"#,
+        )
+        .unwrap();
         let input = crate::wasm_prune::strip_debug_names(input).unwrap().0;
         let (output, report) = localize_release_globals(&input).unwrap();
         assert_eq!(report["request_slots_localized"], 1);
@@ -291,18 +356,63 @@ mod tests {
     }
 
     #[test]
+    fn trial_matches_separate_rounds_and_release_passes() {
+        let input = wat::parse_str(
+            r#"(module
+          (global (export "__chiburu_global:heap") (mut i32) (i32.const 0))
+          (global (export "__chiburu_global:used") (mut i32) (i32.const 0))
+          (func $id (param i32) (result i32) local.get 0)
+          (func (export "run") (param i32) (result i32) (local i32)
+            local.get 0 local.set 1 local.get 1 call $id))"#,
+        )
+        .unwrap();
+        let (mut trial, summary) = Trial::compact(&input).unwrap();
+        let mut expected = input.clone();
+        let mut rounds = vec![];
+        loop {
+            let next = optimize_for_static(&expected).unwrap().0;
+            rounds.push(serde_json::json!({"input_bytes":expected.len(),"output_bytes":next.len()}));
+            if next.len() >= expected.len() {
+                break;
+            }
+            expected = next;
+        }
+        assert!(rounds.len() >= 2);
+        assert_eq!(summary["rounds"], Value::Array(rounds));
+        assert_eq!(trial.encode().unwrap(), expected);
+        let inlined = inline_static_calls(&expected).unwrap().0;
+        if inlined.len() <= expected.len() {
+            expected = inlined;
+        }
+        trial.inline().unwrap();
+        assert_eq!(trial.encode().unwrap(), expected);
+        let locals = coalesce_large_locals(&expected).unwrap().0;
+        let dispatch = compact_dispatch(&locals).unwrap().0;
+        let joined = compact_joins(&dispatch).unwrap().0;
+        let (sealed, roles) = release_globals::seal(&joined).unwrap();
+        let release = trial.finish(true).unwrap();
+        assert_eq!(release.wasm, sealed);
+        assert_eq!(release.roles, roles);
+    }
+
+    #[test]
     fn static_compaction_keeps_initial_data_direct() {
         let first = "ab".repeat(12000);
-        let input = wat::parse_str(format!(r#"(module
+        let input = wat::parse_str(format!(
+            r#"(module
             (memory (export "memory") 1)
             (data (i32.const 4) "{first}")
-            (func (export "wit_call") (result i32) (i32.load8_u (i32.const 4))))"#)).unwrap();
+            (func (export "wit_call") (result i32) (i32.load8_u (i32.const 4))))"#
+        ))
+        .unwrap();
         let (generated, _) = generated::optimize_for_static(input).unwrap();
         let (output, _) = optimize_for_static(&generated).unwrap();
         let module = Module::parse(&output).unwrap();
         assert!(module.section(8).is_none());
-        let mut data = wasmparser::DataSectionReader::new(wasmparser::BinaryReader::new(
-            module.section(11).unwrap(), 0)).unwrap().into_iter();
+        let mut data =
+            wasmparser::DataSectionReader::new(wasmparser::BinaryReader::new(module.section(11).unwrap(), 0))
+                .unwrap()
+                .into_iter();
         let bytes = data.next().unwrap().unwrap();
         assert!(matches!(bytes.kind, wasmparser::DataKind::Active { .. }));
         assert_eq!(bytes.data, first.as_bytes());
@@ -321,13 +431,15 @@ mod tests {
             use std::fmt::Write as _;
             write!(raw, "\\{:02x}", random as u8).unwrap();
         }
-        let input = wat::parse_str(format!(r#"(module
+        let input = wat::parse_str(format!(
+            r#"(module
             (memory (export "memory") 4 4)
             (data (i32.const 0) "{repeated}")
             (data (i32.const 100) "ABC")
             (data (i32.const 196608) "{raw}")
-            (func (export "read") (result i32) (i32.load8_u (i32.const 100))))"#))
-            .unwrap();
+            (func (export "read") (result i32) (i32.load8_u (i32.const 100))))"#
+        ))
+        .unwrap();
         let (output, report) = optimize_shared(&input, true).unwrap();
         let packing = report.stages.last().unwrap();
         assert!(packing.accepted);
@@ -363,12 +475,14 @@ mod tests {
             let byte = if i % 2 == 0 { random as u8 } else { 42 };
             write!(transposed, "\\{byte:02x}").unwrap();
         }
-        let input = wat::parse_str(format!(r#"(module
+        let input = wat::parse_str(format!(
+            r#"(module
             (memory (export "memory") 4 4)
             (data (i32.const 0) "{delta}")
             (data (i32.const 200000) "{transposed}")
-            (func (export "read") (result i32) (i32.load8_u (i32.const 200002))))"#))
-            .unwrap();
+            (func (export "read") (result i32) (i32.load8_u (i32.const 200002))))"#
+        ))
+        .unwrap();
         let (output, report) = optimize_shared(&input, true).unwrap();
         let packing = report.stages.last().unwrap();
         assert!(packing.accepted);
@@ -406,7 +520,10 @@ mod tests {
             .any(|stage| stage.name == "initial_data" && stage.accepted));
         assert!(output.len() < input.len());
         let (unpacked, report) = optimize_for_static(&input).unwrap();
-        assert!(report.stages.iter().any(|stage| stage.name == "liveness" && stage.accepted));
+        assert!(report
+            .stages
+            .iter()
+            .any(|stage| stage.name == "liveness" && stage.accepted));
         assert!(report.stages.iter().all(|stage| stage.name != "initial_data"));
         if let Some(directory) = std::env::var_os("CHIBURU_SCALAR_SHARING_TEST_OUTPUT") {
             let directory = std::path::PathBuf::from(directory);
@@ -433,13 +550,17 @@ mod tests {
         let passive = wat::parse_str(r#"(module (memory 1) (data "a") (func (export "keep")))"#).unwrap();
         let (output, report) = optimize(&passive).unwrap();
         assert_eq!(passive, output);
-        assert_eq!(report.stages.last().unwrap().detail["skipped"], "existing data segment layout");
+        assert_eq!(
+            report.stages.last().unwrap().detail["skipped"],
+            "existing data segment layout"
+        );
         assert!(optimize(b"not a Wasm module").is_err());
     }
 
     #[test]
     fn compacts_code_without_reindexing_passive_data() {
-        let input = wat::parse_str(r#"(module
+        let input = wat::parse_str(
+            r#"(module
             (memory (export "memory") 1)
             (data (i32.const 8) "abc")
             (data $first "WXYZ")
@@ -451,11 +572,16 @@ mod tests {
             (func (export "copy") (local $unused i32)
               (local.set $unused (i32.const 17))
               (memory.init $first (i32.const 32) (i32.const 1) (i32.const 2))
-              (data.drop $first)))"#).unwrap();
+              (data.drop $first)))"#,
+        )
+        .unwrap();
         let (output, report) = optimize(&input).unwrap();
         assert!(output.len() < input.len());
         assert!(report.skipped.is_none());
-        assert_eq!(report.stages.last().unwrap().detail["skipped"], "existing data segment layout");
+        assert_eq!(
+            report.stages.last().unwrap().detail["skipped"],
+            "existing data segment layout"
+        );
         let old = Module::parse(&input).unwrap();
         let new = Module::parse(&output).unwrap();
         for section in [8, 11, 12] {
@@ -471,7 +597,8 @@ mod tests {
 
     #[test]
     fn preserves_stack_order_and_projects_dead_temporary_results() {
-        let mut source = String::from(r#"(module
+        let mut source = String::from(
+            r#"(module
             (import "host" "tick" (func $tick (param i32)))
             (func (export "forward") (param i32) (result i32) (local i32 i32 i32)
                 (local.set 1 (i32.add (local.get 0) (i32.const 5)))
@@ -483,23 +610,28 @@ mod tests {
                 (local.get 2) (i32.sub)
                 (local.set 3 (i32.const 23))
                 (i32.const 5) (i32.sub)
-                (local.get 3) (i32.add))"#);
+                (local.get 3) (i32.add))"#,
+        );
         for n in 0..4 {
             let body = "(i64.const 31) (i64.xor) (local.tee 2) (i64.const 19) (i64.add)".repeat(12);
-            source.push_str(&format!(r#"
+            source.push_str(&format!(
+                r#"
                 (func (export "slice{n}") (param i64 i32) (result i64) (local i64)
                     (i64.add (local.get 0) (i64.extend_i32_u (local.get 1)))
                     (local.tee 2)
                     (i64.const {n}) (i64.add)
-                    {body})"#));
+                    {body})"#
+            ));
         }
         source.push(')');
         let input = wat::parse_str(&source).unwrap();
         let (forwarded, transport) = locals::forward_values(&Module::parse(&input).unwrap()).unwrap();
         assert_eq!(transport["forwarded"], 2);
         assert_eq!(transport["removed_writes"], 1);
+        let forwarded = forwarded.encode();
         validate(&forwarded).unwrap();
         let (output, sharing) = outline::stack_inputs(&Module::parse(&forwarded).unwrap()).unwrap();
+        let output = output.encode();
         assert!(sharing["stack_parameters"].as_u64().unwrap() > 0);
         assert!(sharing["projected_writes"].as_u64().unwrap() > 0);
         assert!(output.len() < forwarded.len());
@@ -514,3 +646,159 @@ mod tests {
 
 #[cfg(test)]
 mod join_tests;
+
+/// The selected static module, retained for size optimization without a
+/// round trip through the intermediate application.wasm artifact.
+pub struct ReleasePlan(Module<'static>);
+
+impl ReleasePlan {
+    fn len(&self) -> usize {
+        self.0.size()
+    }
+    pub(crate) fn encode(&self) -> Result<Vec<u8>> {
+        let bytes = self.0.encode();
+        validate(&bytes)?;
+        Ok(bytes)
+    }
+    fn pack(&mut self, report: &mut Report) -> Result<()> {
+        let (candidate, detail) = packing::pack_chunks(&self.0)?;
+        accept(&mut self.0, report, "initial_data", candidate, detail)?;
+        report.output_bytes = self.len();
+        Ok(())
+    }
+}
+
+pub struct Release {
+    pub wasm: Vec<u8>,
+    pub roles: Vec<&'static str>,
+    pub report: Value,
+}
+
+/// A Binaryen candidate stays live while the caller compares profiles.
+/// Unknown extensions remain opaque and go through the strict release verifier.
+pub struct Trial<'a> {
+    module: Option<Module<'a>>,
+    input: &'a [u8],
+}
+
+fn compact_rounds(module: &mut Module<'_>, report: &mut Report) -> Result<Value> {
+    let mut rounds = vec![];
+    loop {
+        let before = module.size();
+        // Each pass already commits only strictly smaller candidates.
+        run_passes(module, report, Profile::Release)?;
+        let after = module.size();
+        rounds.push(serde_json::json!({"input_bytes":before,"output_bytes":after}));
+        if after >= before {
+            break;
+        }
+    }
+    report.output_bytes = module.size();
+    Ok(rounds.into())
+}
+
+fn inline(module: &mut Module<'_>) -> Result<Value> {
+    if module.section(0).is_some() {
+        return Ok(serde_json::json!({"skipped":"custom sections","accepted":false}));
+    }
+    let (candidate, mut details) = inline_calls::run(module.clone())?;
+    let accepted = candidate.size() <= module.size();
+    if accepted {
+        *module = candidate;
+    }
+    details["accepted"] = accepted.into();
+    Ok(details)
+}
+
+impl<'a> Trial<'a> {
+    pub fn compact(input: &'a [u8]) -> Result<(Self, Value)> {
+        validate(input)?;
+        let mut report = Report::new(input.len());
+        let mut module = match Module::parse(input) {
+            Ok(m) if !m.bodies.is_empty() && m.size() == input.len() => Some(m),
+            Ok(_) => {
+                report.skipped = Some("empty or noncanonical module".into());
+                None
+            }
+            Err(e) => {
+                report.skipped = Some(e);
+                None
+            }
+        };
+        let rounds = match &mut module {
+            Some(m) => compact_rounds(m, &mut report)?,
+            None => serde_json::json!([]),
+        };
+        let mut details = serde_json::to_value(report).map_err(|e| e.to_string())?;
+        details["rounds"] = rounds;
+        details["termination"] = "no_size_reduction".into();
+        Ok((Self { module, input }, details))
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let bytes = self.module.as_ref().map_or_else(|| self.input.to_vec(), Module::encode);
+        validate(&bytes)?;
+        Ok(bytes)
+    }
+
+    pub fn inline(&mut self) -> Result<Value> {
+        match &mut self.module {
+            Some(m) => inline(m),
+            None => Ok(serde_json::json!({"skipped":"opaque input","accepted":false})),
+        }
+    }
+
+    pub fn finish(self, static_aot: bool) -> Result<Release> {
+        match self.module {
+            Some(m) => {
+                let report = Report::new(m.size());
+                finish_module(m, static_aot, report)
+            }
+            None => {
+                let (wasm, roles) = release_globals::seal(self.input)?;
+                Ok(Release {
+                    wasm,
+                    roles,
+                    report: serde_json::json!({"skipped":"opaque input"}),
+                })
+            }
+        }
+    }
+}
+
+impl ReleasePlan {
+    pub fn finish(self, static_aot: bool) -> Result<Release> {
+        let mut module = self.0;
+        let mut report = Report::new(module.size());
+        let (rounds, inlining) = if static_aot {
+            (compact_rounds(&mut module, &mut report)?, inline(&mut module)?)
+        } else {
+            (serde_json::json!([]), Value::Null)
+        };
+        let mut release = finish_module(module, static_aot, report)?;
+        release.report["rounds"] = rounds;
+        release.report["termination"] = "no_size_reduction".into();
+        release.report["selected_profile"] = "native".into();
+        release.report["final_inlining"] = inlining;
+        Ok(release)
+    }
+}
+
+fn finish_module(module: Module<'_>, static_aot: bool, mut report: Report) -> Result<Release> {
+    let (mut module, coalescing) = large_locals::run(module)?;
+    let mut dispatch = Value::Null;
+    if static_aot && module.section(0).is_none() {
+        (module, dispatch) = dispatch::run(module)?;
+        joins(&mut module, &mut report)?;
+    }
+    let before_sealing = module.size();
+    let roles = release_globals::seal_plan(&mut module)?;
+    let wasm = module.encode();
+    validate(&wasm)?;
+    report.output_bytes = wasm.len();
+    let mut report = serde_json::to_value(report).map_err(|e| e.to_string())?;
+    report["local_coalescing"] = coalescing;
+    report["dispatch"] = dispatch;
+    report["before_sealing_bytes"] = before_sealing.into();
+    Ok(Release { wasm, roles, report })
+}

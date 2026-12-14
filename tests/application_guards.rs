@@ -196,5 +196,28 @@ fn host_effects_are_distinct_and_all_exits_are_explicit() {
     assert_ne!(calls[0].event, calls[1].event);
     assert!(calls.iter().all(|c| c.name == "now"));
     let out = wasm::emit(&app).unwrap();
-    assert_eq!(out.wat.matches("(import ").count(), 1);
+    let imports = wasmparser::Parser::new(0).parse_all(&out.wasm).filter_map(|payload| match payload.unwrap() {
+        wasmparser::Payload::ImportSection(section) => Some(section.count()),
+        _ => None,
+    }).sum::<u32>();
+    assert_eq!(imports, 1);
+}
+
+#[test]
+fn placed_expressions_preserve_the_request_interface_without_a_text_artifact() {
+    let (snapshot, baseline) = inputs();
+    let app = application::analyze(snapshot, baseline).unwrap();
+    let reference = wasm::emit(&app).unwrap();
+    let symbols = wasm::Symbols::default();
+    let lowered = wasm::lower(&app, None, &symbols).unwrap();
+    drop(app);
+    let placed = lowered.assemble(None).unwrap();
+    assert_eq!(placed.wasm, reference.wasm);
+    assert_eq!(placed.host_imports, reference.host_imports);
+    assert_eq!(placed.live_expressions, reference.live_expressions);
+    assert_eq!(placed.emission_optimization["backend"], "wast-ast");
+    assert!(placed.emission_optimization["recorded_functions"].as_u64().unwrap() > 0);
+    let locals = serde_json::to_value(&placed.function_locals).unwrap();
+    assert!(locals["expression_placement"]["candidates"].as_u64().unwrap() > 0);
+    wasmparser::Validator::new().validate_all(&placed.wasm).unwrap();
 }

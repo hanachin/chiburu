@@ -23,6 +23,7 @@ module StaticRackChecks
       build = File.join(directory, 'build')
       begin
         environment = { 'WASM_OPT' => '' }.merge(environment)
+        environment['CHIBURU_STATIC_DIAGNOSTICS'] = '1' unless includes.empty? && excludes.empty?
         environment['CHIBURU_BUILD_OPTIONS'] = JSON.generate(optional_request_fields: optional_request_fields) if optional_request_fields
         release = RackRelease.build(source, build, environment: environment)
       rescue RackRelease::BuildFailed => error
@@ -36,11 +37,15 @@ module StaticRackChecks
       raise "#{name}: expected compilation to refuse with #{refusal}" if refusal
 
       wasm = File.join(release, 'app.wasm')
-      wat = File.read(File.join(build, 'static', 'compiled', 'application.wat'))
-      includes.each { |function| raise "#{name}: missing #{function}" unless wat.include?("(func $#{function} ") }
-      excludes.each { |function| raise "#{name}: unexpected #{function}" if wat.include?("(func $#{function} ") }
-      if join
+      unless includes.empty? && excludes.empty? && !join
         manifest = JSON.parse(File.read(File.join(build, 'static', 'compiled', 'manifest.json')))
+      end
+      unless includes.empty? && excludes.empty?
+        functions = manifest.fetch('function_locals').fetch('retained_functions')
+        includes.each { |function| raise "#{name}: missing #{function}" unless functions.include?(function) }
+        excludes.each { |function| raise "#{name}: unexpected #{function}" if functions.include?(function) }
+      end
+      if join
         counts = manifest.fetch('continuation_boundary_diagnostics').fetch('counts')
         raise "#{name}: missing #{join}" unless counts.fetch("Joined:#{join}", 0).positive?
       end

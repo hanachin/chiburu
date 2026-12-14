@@ -1,11 +1,16 @@
 //! Give private, activation-local Wasm values an actual local slot.
+use super::sequence::{indexed, signed_constant, Sequence};
 use super::{
-    binary::{indexed, push_leb, push_vec, signed_constant, type_id, write_locals, Body, Module, Result, Rewrite},
-    locals::successors, validate,
+    binary::{push_leb, push_vec, type_id, Body, Module, Result, Rewrite},
+    locals::successors,
+    validate,
 };
+use crate::wasm_temporaries::request_scope;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use wasmparser::{BinaryReader, DataKind, DataSectionReader, ExportSectionReader, ExternalKind, GlobalSectionReader, Operator};
+use std::collections::{BTreeMap, BTreeSet};
+use wasmparser::{
+    BinaryReader, DataKind, DataSectionReader, ExportSectionReader, ExternalKind, GlobalSectionReader, Operator,
+};
 
 #[derive(Default)]
 struct Access {
@@ -51,10 +56,18 @@ fn one_shot_entry(module: &Module<'_>, id: usize, access: &[Access], exported: &
         return None;
     }
     let edges = successors(body);
-    let &[then_branch, else_branch] = edges[branch].as_slice() else { return None };
-    let (accepted, denied) = if accepts_then { (then_branch, else_branch) } else { (else_branch, then_branch) };
+    let &[then_branch, else_branch] = edges[branch].as_slice() else {
+        return None;
+    };
+    let (accepted, denied) = if accepts_then {
+        (then_branch, else_branch)
+    } else {
+        (else_branch, then_branch)
+    };
     let marker = ops[accepted..].iter().position(|op| op.code != 0x02)? + accepted;
-    let [value, store, ..] = &ops[marker..] else { return None };
+    let [value, store, ..] = &ops[marker..] else {
+        return None;
+    };
     if (value.code, value.arg, store.code, store.arg) != (0x41, 1, 0x24, flag as i64) {
         return None;
     }
@@ -72,9 +85,7 @@ fn one_shot_entry(module: &Module<'_>, id: usize, access: &[Access], exported: &
     Some(id)
 }
 
-fn called_once(
-    module: &Module<'_>, root: Option<usize>, callers: &[Vec<usize>], unguarded: &[bool],
-) -> Vec<bool> {
+fn called_once(module: &Module<'_>, root: Option<usize>, callers: &[Vec<usize>], unguarded: &[bool]) -> Vec<bool> {
     let mut once = vec![false; callers.len()];
     let Some(root) = root else { return once };
     once[root] = true;
@@ -87,7 +98,9 @@ fn called_once(
                 continue;
             }
             let child = op.arg as usize;
-            if child < module.imports || once[child] || unguarded[child]
+            if child < module.imports
+                || once[child]
+                || unguarded[child]
                 || callers[child].iter().any(|&caller| caller != id)
             {
                 continue;
@@ -97,12 +110,19 @@ fn called_once(
         if sites.is_empty() {
             continue;
         }
-        let edges = successors(body);
+        let acyclic = !body.ops.iter().any(|op| op.code == 0x03);
+        let mut edges = None;
         for (child, sites) in sites {
+            if acyclic && sites.len() == 1 {
+                once[child] = true;
+                pending.push(child);
+                continue;
+            }
+            let edges = edges.get_or_insert_with(|| successors(body));
             // The same site in a loop and a distinct reachable site are
             // both evidence that this activation might call twice.
             let after: Vec<_> = sites.iter().flat_map(|&site| edges[site].iter().copied()).collect();
-            let after = reachable(&edges, &after, None);
+            let after = reachable(edges, &after, None);
             if sites.iter().all(|&site| !after[site]) {
                 once[child] = true;
                 pending.push(child);
@@ -113,7 +133,11 @@ fn called_once(
 }
 
 fn reader_scope(
-    writer: usize, readers: &[usize], callers: &[Vec<usize>], called: &[bool], exports: &[usize],
+    writer: usize,
+    readers: &[usize],
+    callers: &[Vec<usize>],
+    called: &[bool],
+    exports: &[usize],
 ) -> Option<Vec<usize>> {
     let mut scope = BTreeSet::new();
     let mut pending = readers.to_vec();
@@ -137,54 +161,21 @@ fn memo_slots(module: &Module<'_>) -> BTreeSet<usize> {
     let mut slots = BTreeSet::new();
     for body in &module.bodies {
         for ops in body.ops.windows(3) {
-            if [ops[0].code, ops[1].code, ops[2].code] == [0x24, 0x0b, 0x23]
-                && ops[0].arg == ops[2].arg
-            {
+            if [ops[0].code, ops[1].code, ops[2].code] == [0x24, 0x0b, 0x23] && ops[0].arg == ops[2].arg {
                 slots.insert(ops[0].arg as usize);
             }
         }
         for ops in body.ops.windows(5) {
-            if [ops[0].code, ops[1].code, ops[2].code, ops[3].code, ops[4].code]
-                == [0x24, 0x41, 0x24, 0x0b, 0x23]
-                && ops[1].arg == 1 && ops[0].arg == ops[4].arg && ops[0].arg != ops[2].arg
+            if [ops[0].code, ops[1].code, ops[2].code, ops[3].code, ops[4].code] == [0x24, 0x41, 0x24, 0x0b, 0x23]
+                && ops[1].arg == 1
+                && ops[0].arg == ops[4].arg
+                && ops[0].arg != ops[2].arg
             {
                 slots.extend([ops[0].arg as usize, ops[2].arg as usize]);
             }
         }
     }
     slots
-}
-
-// Pick the nearest enclosing once-per-request activation whose private call
-// graph covers all accesses. Only the paths to the writers return the slot.
-fn request_scope(
-    access: &Access, calls: &[Vec<usize>], callers: &[Vec<usize>], once: &[bool],
-    unguarded: &[bool], exports: &[usize],
-) -> Option<(usize, Vec<usize>, Vec<usize>)> {
-    let first_writer = *access.writers.first()?;
-    let accesses: Vec<_> = access.writers.iter().chain(&access.readers).copied().collect();
-    if accesses.iter().any(|&id| unguarded[id]) {
-        return None;
-    }
-    let mut seen = vec![false; calls.len()];
-    let mut pending = VecDeque::from([first_writer]);
-    while let Some(owner) = pending.pop_front() {
-        if std::mem::replace(&mut seen[owner], true) {
-            continue;
-        }
-        if once[owner] {
-            let called = reachable(calls, &calls[owner], None);
-            if !called[owner] {
-                if let Some(receivers) = reader_scope(owner, &accesses, callers, &called, exports) {
-                    let writers = reader_scope(owner, &access.writers, callers, &called, exports)
-                        .expect("writer paths are part of the access scope");
-                    return Some((owner, receivers, writers));
-                }
-            }
-        }
-        pending.extend(&callers[owner]);
-    }
-    None
 }
 
 // The temporary may be restored from a dedicated local or from a value
@@ -205,16 +196,17 @@ fn saves(body: &Body<'_>) -> BTreeMap<usize, (std::ops::Range<usize>, std::ops::
         let ops = &body.ops;
         let (load, save, restore) = (&ops[set - 1], &ops[*set], &ops[*get]);
         let Some(store) = ops.get(get + 1) else { continue };
-        if (load.code, save.code, restore.code, store.code) == (0x23, 0x21, 0x20, 0x24)
-            && load.arg == store.arg
-        {
+        if (load.code, save.code, restore.code, store.code) == (0x23, 0x21, 0x20, 0x24) && load.arg == store.arg {
             pairs.insert(load.arg as usize, (set - 1..set + 1, *get..get + 2));
         }
     }
     let ops = &body.ops;
     if ops[0].code == 0x23 {
         let mut start = 1;
-        while ops.get(start..start + 2).is_some_and(|pair| (pair[0].code, pair[1].code) == (0x23, 0x21)) {
+        while ops
+            .get(start..start + 2)
+            .is_some_and(|pair| (pair[0].code, pair[1].code) == (0x23, 0x21))
+        {
             start += 2;
         }
         if ops.get(start).is_some_and(|op| (op.code, op.arg) == (0x02, -64)) {
@@ -226,7 +218,10 @@ fn saves(body: &Body<'_>) -> BTreeMap<usize, (std::ops::Range<usize>, std::ops::
                     _ => (),
                 }
                 if depth == 0 {
-                    if ops.get(pos + 1).is_some_and(|op| (op.code, op.arg) == (0x24, ops[0].arg)) {
+                    if ops
+                        .get(pos + 1)
+                        .is_some_and(|op| (op.code, op.arg) == (0x24, ops[0].arg))
+                    {
                         pairs.insert(ops[0].arg as usize, (0..1, pos + 1..pos + 2));
                     }
                     break;
@@ -238,7 +233,10 @@ fn saves(body: &Body<'_>) -> BTreeMap<usize, (std::ops::Range<usize>, std::ops::
 }
 
 fn definitely_written(
-    body: &Body<'_>, edges: &[Vec<usize>], global: usize, saved: Option<(usize, usize)>,
+    body: &Body<'_>,
+    edges: &[Vec<usize>],
+    global: usize,
+    saved: Option<(usize, usize)>,
     readers: &[usize],
 ) -> bool {
     let mut seen = vec![false; body.ops.len()];
@@ -271,9 +269,7 @@ fn definitely_written(
 // The dedicated save captures the initializer before work begins, and the
 // top-level restore is reached on every normal exit. A trapped request can
 // leave the old global modified, so only use this proof behind a one-shot entry.
-fn restores_initial_zero(
-    body: &Body<'_>, global: usize, save: usize, restore: usize, readers: &[usize],
-) -> bool {
+fn restores_initial_zero(body: &Body<'_>, global: usize, save: usize, restore: usize, readers: &[usize]) -> bool {
     let ops = &body.ops;
     if ops[..save].iter().any(|op| !matches!(op.code, 0x02 | 0x21 | 0x23))
         || ops[restore + 1..].iter().any(|op| match op.code {
@@ -299,7 +295,9 @@ fn restores_initial_zero(
 }
 
 fn literal_offsets(module: &Module<'_>) -> Result<bool> {
-    let Some(data) = module.section(11) else { return Ok(true) };
+    let Some(data) = module.section(11) else {
+        return Ok(true);
+    };
     let reader = parse(DataSectionReader::new(BinaryReader::new(data, 0)))?;
     for segment in reader {
         if let DataKind::Active { offset_expr, .. } = parse(segment)?.kind {
@@ -320,7 +318,9 @@ fn parse<T>(result: wasmparser::Result<T>) -> Result<T> {
 }
 
 fn rewrite(
-    module: &Module<'_>, globals: &[u8], exports: Option<ExportSectionReader<'_>>,
+    module: &Module<'_>,
+    globals: &[u8],
+    exports: Option<ExportSectionReader<'_>>,
     placement: &Placement,
 ) -> Result<Vec<u8>> {
     let entries = parse(GlobalSectionReader::new(BinaryReader::new(globals, 0)))?;
@@ -356,7 +356,7 @@ fn rewrite(
                 _ => return Err("unsupported export kind during global localization".into()),
             };
             push_vec(&mut section, export.name.as_bytes());
-            indexed(&mut section, kind, index);
+            super::binary::indexed(&mut section, kind, index);
         }
         sections.insert(7, section);
     }
@@ -378,23 +378,27 @@ fn rewrite(
         if !extra.is_empty() || wrap {
             let mut types = body.locals[arity..].to_vec();
             types.extend(extra);
-            let mut header = Vec::new();
-            write_locals(&mut header, &types);
+            let mut header = Sequence::declarations(&types);
             // Explicit returns and branches to the function label carry the
             // original tuple. Append transported slots once, after this block.
             if wrap {
                 match original.1.as_slice() {
-                    [] => header.extend([0x02, 0x40]),
-                    [ty] => header.extend([0x02, *ty]),
-                    _ => signed_constant(&mut header, 0x02,
-                        type_id(&mut edit.types, (vec![], original.1.clone())) as i64),
+                    [] => signed_constant(&mut header, 2, -64),
+                    [ty] => signed_constant(&mut header, 2, *ty as i64 - 128),
+                    _ => signed_constant(
+                        &mut header,
+                        0x02,
+                        type_id(&mut edit.types, (vec![], original.1.clone())) as i64,
+                    ),
                 }
             }
             changes.push((0..body.ops[0].range.start, header));
         }
         // The additional parameters precede all previously declared locals.
         let value_local = |slot: usize| {
-            parameters.iter().position(|&parameter| parameter == slot)
+            parameters
+                .iter()
+                .position(|&parameter| parameter == slot)
                 .map_or_else(|| placement.slots[slot].unwrap() + parameters.len(), |p| arity + p)
         };
         let mut depth = 0;
@@ -407,10 +411,10 @@ fn rewrite(
                 }
             }
             if placement.discard[i].contains(&site) {
-                changes.push((op.range.clone(), Vec::new()));
+                changes.push((op.range.clone(), Sequence::default()));
                 continue;
             }
-            let mut replacement = Vec::new();
+            let mut replacement = Sequence::default();
             match op.code {
                 0x23 | 0x24 => {
                     let id = op.arg as usize;
@@ -435,7 +439,7 @@ fn rewrite(
                     for &slot in incoming {
                         indexed(&mut replacement, 0x20, value_local(slot));
                     }
-                    replacement.extend_from_slice(body.bytes_for(op));
+                    replacement.copy(op, body.bytes_for(op));
                     for &slot in placement.results[callee].iter().rev() {
                         indexed(&mut replacement, 0x21, value_local(slot));
                     }
@@ -469,8 +473,11 @@ pub(super) fn optimize(input: &[u8], release_markers: bool) -> Result<(Vec<u8>, 
     if [0, 4, 8, 9].iter().any(|&id| module.section(id).is_some()) || !literal_offsets(&module)? {
         return skipped("requires direct calls and literal data offsets");
     }
-    let Some(globals) = module.section(6) else { return skipped("no globals") };
-    let exports = module.section(7)
+    let Some(globals) = module.section(6) else {
+        return skipped("no globals");
+    };
+    let exports = module
+        .section(7)
         .map(|bytes| parse(ExportSectionReader::new(BinaryReader::new(bytes, 0))))
         .transpose()?;
     let mut exported = vec![false; module.globals.len()];
@@ -480,7 +487,8 @@ pub(super) fn optimize(input: &[u8], release_markers: bool) -> Result<(Vec<u8>, 
         if export.kind == ExternalKind::Global {
             let index = export.index as usize;
             exported[index] = true;
-            publicly_exported[index] |= !release_markers || export.name != super::release_globals::REQUEST_GUARD_MARKER;
+            publicly_exported[index] |=
+                !release_markers || export.name != super::release_globals::REQUEST_GUARD_MARKER;
         }
     }
 
@@ -512,21 +520,35 @@ pub(super) fn optimize(input: &[u8], release_markers: bool) -> Result<(Vec<u8>, 
             }
         }
     }
-    let guard = module.exports.iter().find_map(|&id| one_shot_entry(&module, id, &access, &publicly_exported));
+    let guard = module
+        .exports
+        .iter()
+        .find_map(|&id| one_shot_entry(&module, id, &access, &publicly_exported));
     let unguarded = reachable(&calls, &module.exports, guard);
     let guarded_flag = guard.map(|id| module.bodies[id - module.imports].ops[0].arg as usize);
     let once = called_once(&module, guard, &callers, &unguarded);
     let mut zeros = Vec::with_capacity(access.len());
     let mut unread = Vec::with_capacity(access.len());
-    for (slot, entry) in parse(GlobalSectionReader::new(BinaryReader::new(globals, 0)))?.into_iter().enumerate() {
+    for (slot, entry) in parse(GlobalSectionReader::new(BinaryReader::new(globals, 0)))?
+        .into_iter()
+        .enumerate()
+    {
         let global = parse(entry)?;
-        unread.push(release_markers && global.ty.mutable && !global.ty.shared
-            && !exported[slot] && access[slot].readers.is_empty());
+        unread.push(
+            release_markers
+                && global.ty.mutable
+                && !global.ty.shared
+                && !exported[slot]
+                && access[slot].readers.is_empty(),
+        );
         let mut ops = global.init_expr.get_operators_reader();
         let first = parse(ops.read())?;
         let second = parse(ops.read())?;
-        zeros.push(matches!(first, Operator::I32Const { value: 0 } | Operator::I64Const { value: 0 })
-            && matches!(second, Operator::End) && ops.eof());
+        zeros.push(
+            matches!(first, Operator::I32Const { value: 0 } | Operator::I64Const { value: 0 })
+                && matches!(second, Operator::End)
+                && ops.eof(),
+        );
         if matches!(first, Operator::GlobalGet { .. }) || matches!(second, Operator::GlobalGet { .. }) {
             return skipped("requires global initializers without global references");
         }
@@ -567,11 +589,15 @@ pub(super) fn optimize(input: &[u8], release_markers: bool) -> Result<(Vec<u8>, 
         let saves = saves(body);
         for &global in globals {
             let Some(readers) = reader_scope(owner, &access[global].readers, &callers, &called, &module.exports)
-                else { continue };
+            else {
+                continue;
+            };
             if let Some((save, restore)) = saves.get(&global).filter(|(save, restore)| {
                 let store = restore.end - 1;
                 definitely_written(body, &edges, global, Some((save.start, store)), &readers)
-                    || guard.is_some() && !unguarded[owner] && zeros[global]
+                    || guard.is_some()
+                        && !unguarded[owner]
+                        && zeros[global]
                         && restores_initial_zero(body, global, save.start, store, &readers)
             }) {
                 placement.discard[i].extend(save.clone());
@@ -584,7 +610,11 @@ pub(super) fn optimize(input: &[u8], release_markers: bool) -> Result<(Vec<u8>, 
                 once_slots += 1;
             }
             passed_slots += usize::from(!readers.is_empty());
-            forwarded_slots += usize::from(readers.iter().any(|&id| callers[id].iter().any(|&caller| caller != owner)));
+            forwarded_slots += usize::from(
+                readers
+                    .iter()
+                    .any(|&id| callers[id].iter().any(|&caller| caller != owner)),
+            );
             for reader in readers {
                 placement.parameters[reader - module.imports].push(global);
             }
@@ -593,7 +623,15 @@ pub(super) fn optimize(input: &[u8], release_markers: bool) -> Result<(Vec<u8>, 
         }
     }
     let (mut request_slots_localized, mut memo_slots_localized) = (0, 0);
-    if guard.is_some() {
+    if let Some(root) = guard {
+        // Standalone binary inputs share the request-scope proof with AST
+        // assembly. Never accept a recursive entry as a once-only owner.
+        let mut live = reachable(&calls, &calls[root], None);
+        let mut once = once;
+        if live[root] {
+            once[root] = false;
+        }
+        live[root] = true;
         // During a release the runtime globals have temporary exports.
         // Scope every remaining private slot with a zero initializer rather
         // than relying on the instruction shape produced by Binaryen.
@@ -603,21 +641,31 @@ pub(super) fn optimize(input: &[u8], release_markers: bool) -> Result<(Vec<u8>, 
             if !release_markers && !memo {
                 continue;
             }
-            if Some(slot) == guarded_flag || exported[slot] || !zeros[slot]
-                || placement.slots[slot].is_some() || access[slot].readers.is_empty()
+            if Some(slot) == guarded_flag
+                || exported[slot]
+                || !zeros[slot]
+                || placement.slots[slot].is_some()
+                || access[slot].readers.is_empty()
             {
                 continue;
             }
-            let Some((owner, receivers, writers)) = request_scope(
-                &access[slot], &calls, &callers, &once, &unguarded, &module.exports,
-            ) else { continue };
-            let i = owner - module.imports;
+            let Some(scope) = request_scope::find(
+                &access[slot].writers,
+                &access[slot].readers,
+                &once,
+                &live,
+                |id| &callers[id],
+                |id| !unguarded[id] && !module.exports.contains(&id),
+            ) else {
+                continue;
+            };
+            let i = scope.owner - module.imports;
             placement.slots[slot] = Some(module.bodies[i].locals.len() + placement.locals[i].len());
             placement.locals[i].push(module.globals[slot]);
-            for id in receivers {
+            for id in scope.parameters {
                 placement.parameters[id - module.imports].push(slot);
             }
-            for id in writers {
+            for id in scope.results {
                 placement.results[id - module.imports].push(slot);
             }
             request_slots_localized += 1;

@@ -430,10 +430,13 @@ pub(crate) fn invalidate(m: &mut Machine) {
 }
 
 // Read-only modules can use their original direct/borrowed layouts.
-pub(crate) const INLINE_DATA_WAT: &str = r#"
+#[chiburu_wasm_templates::lower]
+pub(crate) fn inline_data_wat() -> crate::wasm_commands::Code { r#"
 (func $string_data (param $p i32) (result i32)
  (i32.add (local.get $p) (i32.const 8)))
-"#;
+"# }
 
-pub(crate) const REPLACE_WAT: &str = include_str!("string_replace.wat");
-pub(crate) const STORAGE_WAT: &str = include_str!("string_replace_storage.wat");
+#[chiburu_wasm_templates::lower]
+pub(crate) fn replace_wat() -> crate::wasm_commands::Code { include_str!("string_replace.wat") }
+#[chiburu_wasm_templates::lower]
+pub(crate) fn storage_wat() -> crate::wasm_commands::Code { include_str!("string_replace_storage.wat") }

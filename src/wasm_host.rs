@@ -1,4 +1,5 @@
 //! Lower typed Host calls to ordered native Wasm calls with checked wire buffers.
+use crate::wasm_commands::Code;
 use crate::{
     expr::{Expr, Expressions},
     host::{Invocation, Scalar},
@@ -6,7 +7,7 @@ use crate::{
     value::Value,
     wasm::Emitter,
 };
-use std::{collections::HashMap, fmt::Write};
+use std::collections::HashMap;
 
 // The scalar wire exposes bytes only. Reuse the static payload through pure
 // copy and encoding wrappers whose identities cannot be observed.
@@ -80,7 +81,8 @@ fn regexp_request(arena: &Expressions, call: &Invocation) -> Option<RegexpReques
     (request.size <= 1048576).then_some(request)
 }
 
-fn checked_regexp_import(import: usize) -> String {
+#[chiburu_wasm_templates::lower]
+fn checked_regexp_import(import: usize) -> Code {
     format!("(call $hi{import} (local.get $base)(local.get $size))
         (local.set $len)(local.set $out)(local.set $status)
         (if (i32.eqz (call $host_reply_in_bounds
@@ -90,7 +92,8 @@ fn checked_regexp_import(import: usize) -> String {
             (return (i32.const 1)(call $string (local.get $out)(local.get $len)))))")
 }
 
-fn read_reply(reader: &str, operands: &str, values: &[&str], invalid: &str) -> String {
+#[chiburu_wasm_templates::lower]
+fn read_reply(reader: &str, operands: impl crate::wasm_commands::Argument, values: &[&str], invalid: impl crate::wasm_commands::Argument) -> Code {
     let mut code = format!("(call {reader} (local.get $cursor)(local.get $end){operands})
         (i32.eqz)(if (then {invalid}))
         (local.set $cursor)");
@@ -128,8 +131,9 @@ mod tests {
     }
 }
 
+#[chiburu_wasm_templates::lower]
 impl Emitter<'_> {
-    fn regexp_operands(&mut self, request: RegexpRequest) -> Result<String, String> {
+    fn regexp_operands(&mut self, request: RegexpRequest) -> Result<Code, String> {
         self.host_frames.omit_literal_copies(request.literal_copies);
         let mut args = format!("(i32.const {})", request.size);
         for operand in request.operands {
@@ -140,7 +144,7 @@ impl Emitter<'_> {
 
     fn checked_regexp_expected(
         &mut self, call: &Invocation, import: usize,
-    ) -> Result<Option<(String, String)>, String> {
+    ) -> Result<Option<(Code, Code)>, String> {
         let Some(expected) = &call.expected_wire else { return Ok(None); };
         if call.owner != "Host::Regexp" || call.expected_span.is_some() {
             return Ok(None);
@@ -174,8 +178,8 @@ impl Emitter<'_> {
     // The typed reply returns status and payload together. Its caller keeps
     // the effect site's own success and error slots.
     fn checked_regexp_reply(
-        &mut self, call: &Invocation, import: usize, locals: &mut String, code: &mut String,
-    ) -> Result<Option<(String, bool)>, String> {
+        &mut self, call: &Invocation, import: usize, locals: &mut Code, code: &mut Code,
+    ) -> Result<Option<(Code, bool)>, String> {
         if call.owner != "Host::Regexp" || call.args.len() != 4
             || call.expected_wire.is_some() || call.expected_span.is_some()
             || call.expected_list_length == Some(u32::MAX)
@@ -205,8 +209,8 @@ impl Emitter<'_> {
                 self.flat_host_request(call, locals, code, true)?;
                 (
                     "(param $base i32)(param $size i32)",
-                    "",
-                    String::new(),
+                    Code::new(),
+                    Code::new(),
                     "(local.get $base)(local.get $size)".to_owned(),
                 )
             };
@@ -231,7 +235,7 @@ impl Emitter<'_> {
                         (then (return (i32.const 3)(i32.const 0))))",
                 )
             } else {
-                ("", "")
+                (Code::new(), Code::new())
             };
             let checked = checked_regexp_import(import);
             let read = read_reply(&reader, "", &["$value"], "(return (i32.const 3)(i32.const 0))");
@@ -250,19 +254,19 @@ impl Emitter<'_> {
         }
         let arguments = if search {
             let count = call.expected_list_length.map_or(-1, i64::from);
-            let input = if fused { "" } else { "(local.get $a2)" };
+            let input = if fused { Code::new() } else { "(local.get $a2)" };
             format!("{input}(i32.const {count})")
         } else {
-            String::new()
+            Code::new()
         };
         write!(code, "(call $host_checked_reply_{id} {request_arguments}{arguments})").unwrap();
         Ok(Some((functions, fused)))
     }
 
     fn flat_host_request(
-        &mut self, call: &Invocation, locals: &mut String, code: &mut String, edge_results: bool,
+        &mut self, call: &Invocation, locals: &mut Code, code: &mut Code, edge_results: bool,
     ) -> Result<(), String> {
-        let extra = if edge_results { "(i32.const 0)" } else { "" };
+        let extra = if edge_results { "(i32.const 0)" } else { Code::new() };
         let range = format!("(return (i32.const 2){extra})");
         let mut maximum_size = Some(0usize);
         for (index, argument) in call.args.iter().enumerate() {
@@ -323,8 +327,8 @@ impl Emitter<'_> {
     /// edge where it is defined. Other callers keep their existing slots.
     pub(crate) fn regexp_transfer(
         &mut self, call: &Invocation, status: &str,
-        success: &str, error: &str, range: &str, invalid: &str,
-    ) -> Result<Option<(String, String)>, String> {
+        success: &Code, error: &Code, range: &Code, invalid: &Code,
+    ) -> Result<Option<(Code, Code)>, String> {
         if call.owner != "Host::Regexp"
             || call.args.iter().any(|arg| crate::wit_value_lower::aggregate(&arg.kind))
         {
@@ -336,10 +340,10 @@ impl Emitter<'_> {
         let event = call.event;
         let (definitions, code, success_write) =
             if let Some((definitions, code)) = self.checked_regexp_expected(call, import)? {
-                (definitions, code, String::new())
+                (definitions, code, Code::new())
             } else {
-                let mut locals = String::from("(local $size i32)(local $base i32)(local $x i64)");
-                let mut body = String::new();
+                let mut locals = Code::from("(local $size i32)(local $base i32)(local $x i64)");
+                let mut body = Code::new();
                 let Some((mut definitions, fused)) = self.checked_regexp_reply(
                     call, import, &mut locals, &mut body,
                 )? else { return Ok(None) };
@@ -347,9 +351,9 @@ impl Emitter<'_> {
                     body
                 } else {
                     let signature = self.active_parameters.iter()
-                        .map(|id| format!("(param $p{id} i32)")).collect::<String>();
+                        .map(|id| format!("(param $p{id} i32)")).collect::<Code>();
                     let args = self.active_parameters.iter()
-                        .map(|id| format!("(local.get $p{id})")).collect::<String>();
+                        .map(|id| format!("(local.get $p{id})")).collect::<Code>();
                     write!(definitions, "(func $h{event} {signature}(result i32 i32){locals}{body})").unwrap();
                     format!("(call $h{event} {args})")
                 };
@@ -368,7 +372,7 @@ impl Emitter<'_> {
         &mut self,
         c: &Invocation,
         parameter: Option<u32>,
-    ) -> Result<String, String> {
+    ) -> Result<Code, String> {
         self.regexp_inventory.record(c, &self.app.plan.expressions.borrow());
         if c.owner == "Cloudflare::D1" {
             self.needs_runtime_hashes = true;
@@ -387,7 +391,7 @@ impl Emitter<'_> {
         let event = c.event;
         let mut parameters = self.active_parameters.clone();
         parameters.extend(parameter);
-        let signature = parameters.iter().map(|id| format!("(param $p{id} i32)")).collect::<String>();
+        let signature = parameters.iter().map(|id| format!("(param $p{id} i32)")).collect::<Code>();
         if crate::bulk_substitution::is_call(c) {
             let [source, table, factor] = c.args.as_slice() else {
                 return Err("bulk Regexp Host argument shape changed".into());
@@ -397,7 +401,7 @@ impl Emitter<'_> {
             let table = self.value(&table.value)?;
             let factor = factor.value.small()?;
             let runtime = if self.needs_bulk_substitution {
-                String::new()
+                Code::new()
             } else {
                 self.needs_bulk_substitution = true;
                 include_str!("bulk_substitution.wat").replace("$bulk_import", &format!("$hi{import}"))
@@ -419,7 +423,7 @@ impl Emitter<'_> {
             let input = self.value(&input.value)?;
             let form = self.value(&form.value)?;
             let decoder = if self.needs_uri_decoder {
-                String::new()
+                Code::new()
             } else {
                 self.needs_uri_decoder = true;
                 include_str!("uri_decode.wat").replace("$uri_decode_import", &format!("$hi{import}"))
@@ -436,9 +440,9 @@ impl Emitter<'_> {
                         (else (global.set $h{event}_1 (local.get $value))))
                     (local.get $status))"));
         }
-        let mut locals=String::from("(local $size i32)(local $base i32)(local $status i32)(local $out i32)(local $len i32)(local $q i32)(local $n i32)(local $x i64)");
-        let mut code = String::new();
-        let mut writers = String::new();
+        let mut locals=Code::from("(local $size i32)(local $base i32)(local $status i32)(local $out i32)(local $len i32)(local $q i32)(local $n i32)(local $x i64)");
+        let mut code = Code::new();
+        let mut writers = Code::new();
         if c.args.iter().any(|arg| crate::wit_value_lower::aggregate(&arg.kind)) {
             self.needs_arrays = true;
             self.host_frames.aggregate_request();
@@ -447,7 +451,7 @@ impl Emitter<'_> {
             if json_tree {
                 code.push_str("(local.set $size (i32.const 4))");
             }
-            let mut copy = String::new();
+            let mut copy = Code::new();
             for (i, arg) in c.args.iter().enumerate() {
                 let encoder = self.wit_encoders.encode(&arg.kind, &mut writers)?;
                 locals.push_str(&format!("(local $a{i} i32)"));
@@ -508,9 +512,9 @@ impl Emitter<'_> {
         locals.push_str("(local $cursor i32)(local $end i32)(local $value i32)");
         code.push_str("(local.set $cursor (local.get $out))
                        (local.set $end (i32.add (local.get $out)(local.get $len)))");
-        let invalid = "(return (i32.const 3))";
+        let invalid = &"(return (i32.const 3))";
         let mut globals = format!("(global $h{event}_error (mut i32)(i32.const 0))");
-        let mut readers = String::new();
+        let mut readers = Code::new();
         for (i, slot) in c.outputs.iter().enumerate() {
             globals.push_str(&format!("(global $h{event}_{i} (mut i32)(i32.const 0))"));
             let value = match slot.kind {
@@ -632,10 +636,11 @@ impl Emitter<'_> {
 
 /// Read one typed value and return it with the next cursor and success flag.
 /// An absent option can be a successful nil result.
+#[chiburu_wasm_templates::lower]
 fn decoder(
     kind: &Scalar,
     cache: &mut HashMap<Scalar, u32>,
-    functions: &mut String,
+    functions: &mut Code,
 ) -> Result<String, String> {
     let next = cache.len() as u32;
     match cache.entry(kind.clone()) {
@@ -647,7 +652,7 @@ fn decoder(
         }
     }
     let name = format!("$decode_{next}");
-    let bad = "(return (i32.const 0)(local.get $cursor)(i32.const 0))";
+    let bad = &"(return (i32.const 0)(local.get $cursor)(i32.const 0))";
     let take_byte = || read_reply("$take", "(i32.const 1)", &["$p"], bad);
     let body = match kind {
         Scalar::Integer {

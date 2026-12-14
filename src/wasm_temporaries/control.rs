@@ -49,14 +49,10 @@ struct Scope<'a> {
 }
 
 pub(super) fn control(ops: &[I<'_>]) -> Option<Control> {
-    successors(ops, false)
+    successors(ops, false, None)
 }
 
-pub(super) fn with_normal_exits(ops: &[I<'_>]) -> Option<Control> {
-    successors(ops, true)
-}
-
-fn successors<'a>(ops: &[I<'a>], normal_exits: bool) -> Option<Control> {
+pub(super) fn successors<'a>(ops: &[I<'a>], normal_exits: bool, sites: Option<&[u32]>) -> Option<Control> {
     let end = ops.len();
     u32::try_from(end).ok()?;
     let mut scopes = vec![Scope {
@@ -64,7 +60,11 @@ fn successors<'a>(ops: &[I<'a>], normal_exits: bool) -> Option<Control> {
     }];
     let mut stack = vec![0];
     let mut edge_count = end;
-    for (pos, op) in ops.iter().enumerate() {
+    // Direct emission records the control instructions in execution order.
+    // Between them every edge falls through to the next instruction.
+    let positions = || (0..sites.map_or(end, <[u32]>::len)).map(|i| sites.map_or(i, |p| p[i] as usize));
+    for pos in positions() {
+        let op = &ops[pos];
         match op {
             I::block(block) | I::loop_(block) | I::if_(block) => {
                 edge_count += usize::from(matches!(op, I::if_(_)));
@@ -96,7 +96,14 @@ fn successors<'a>(ops: &[I<'a>], normal_exits: bool) -> Option<Control> {
     let mut offsets = Vec::with_capacity(end + 1);
     let mut targets = Vec::with_capacity(edge_count);
     let mut next_scope = 1;
-    for (pos, op) in ops.iter().enumerate() {
+    let mut cursor = 0;
+    for pos in positions() {
+        for next in cursor..pos {
+            offsets.push(targets.len() as u32);
+            targets.push((next + 1) as u32);
+        }
+        cursor = pos + 1;
+        let op = &ops[pos];
         offsets.push(targets.len() as u32);
         let next = pos + 1;
         let branch = |label| {
@@ -136,6 +143,10 @@ fn successors<'a>(ops: &[I<'a>], normal_exits: bool) -> Option<Control> {
             I::end(_) => { stack.pop(); targets.push(next as u32); }
             _ => targets.push(next as u32),
         }
+    }
+    for next in cursor..end {
+        offsets.push(targets.len() as u32);
+        targets.push((next + 1) as u32);
     }
     offsets.push(targets.len() as u32);
     Some(Control { offsets, targets })

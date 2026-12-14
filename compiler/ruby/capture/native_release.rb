@@ -118,6 +118,10 @@ module ChiburuPrototype
             (@classes[name]['constants'] ||= {})[key] = value(child)
           end
         end
+        globals = @graph.fetch('globals', {})
+        unless globals.empty?
+          @data['global_variables'] = globals.transform_values { |id| value(id) }
+        end
         ProgramDraft.new(@data)
       end
 
@@ -334,9 +338,10 @@ module ChiburuPrototype
             ivars.merge!('@source'=>source,'@options'=>row.fetch('options'))
           end
           shapes = @data['shapes']
-          shape = shapes.find { |s| s['ivars']==ivars.keys }
+          slots = ivars.keys.sort
+          shape = shapes.find { |s| s['ivars']==slots }
           unless shape
-            shape = {'id'=>shapes.length+1,'ivars'=>ivars.keys}
+            shape = {'id'=>shapes.length+1,'ivars'=>slots}
             shapes << shape
           end
           obj.merge!('kind'=>'Instance','class'=>klass,'ivars'=>ivars,'shape_id'=>shape['id'])

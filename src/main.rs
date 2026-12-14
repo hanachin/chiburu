@@ -1,16 +1,46 @@
-use chiburu_analysis::{analysis_log::{phase, Reporter}, builtins::Failure, returning_boundary};
+use chiburu_analysis::{
+    analysis_log::{phase, Reporter},
+    builtins::Failure,
+    returning_boundary,
+};
 use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf};
 fn sha(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+fn write_release(
+    dir: &std::path::Path,
+    reporter: Option<Reporter>,
+    plan: chiburu_analysis::wasm_compact::ReleasePlan,
+    static_aot: bool,
+    manifest: &mut serde_json::Value,
+) -> Result<(), String> {
+    let release = phase(reporter, "release_optimization", || plan.finish(static_aot))?;
+    let layout = serde_json::json!({"mutable_globals":release.roles,"wasm_sha256":sha(&release.wasm)});
+    let mut artifacts = serde_json::Map::new();
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    for (name, bytes) in [
+        ("app.checked.wasm", release.wasm),
+        ("app.global-layout.json", layout.to_string().into_bytes()),
+        ("app.compaction.json", release.report.to_string().into_bytes()),
+    ] {
+        artifacts.insert(name.into(), sha(&bytes).into());
+        fs::write(dir.join(name), bytes).map_err(|e| e.to_string())?;
+    }
+    manifest["release_artifacts"] = artifacts.into();
+    Ok(())
 }
 fn emit_returning(
     dir: &std::path::Path,
     reporter: Option<Reporter>,
     result: returning_boundary::Output,
     static_refusal: Option<&str>,
+    release: bool,
 ) -> Result<(), String> {
     let mut manifest = result.proof;
+    if release {
+        write_release(dir, reporter, result.release_plan, false, &mut manifest)?;
+    }
     if let Some(reason) = static_refusal {
         manifest["static_refusal"] = reason.into();
     }
@@ -19,28 +49,57 @@ fn emit_returning(
     let json = serde_json::to_string_pretty(&manifest).map_err(|error| error.to_string())?;
     phase(reporter, "write_output", || {
         fs::create_dir_all(dir).map_err(|error| error.to_string())?;
-        fs::write(dir.join("application.wat"), result.wat).map_err(|error| error.to_string())?;
         fs::write(dir.join("application.wasm"), result.wasm).map_err(|error| error.to_string())?;
         fs::write(dir.join("manifest.json"), &json).map_err(|error| error.to_string())?;
-        fs::write(dir.join("app.mjs"), returning_boundary::BINDING)
-            .map_err(|error| error.to_string())?;
+        fs::write(dir.join("app.mjs"), returning_boundary::BINDING).map_err(|error| error.to_string())?;
         println!("{json}");
         Ok(())
     })
 }
 
+/// Keep the decoded candidate through selection. EOF discards a losing trial.
+fn optimizer_trial(source: &str) -> Result<(), String> {
+    use std::io::{BufRead, Write};
+    let input = fs::read(source).map_err(|e| e.to_string())?;
+    let (mut trial, summary) = chiburu_analysis::wasm_compact::Trial::compact(&input)?;
+    let mut summary = Some(summary);
+    for line in std::io::stdin().lock().lines() {
+        let (operation, target): (String, String) =
+            serde_json::from_str(&line.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        let (bytes, report) = match operation.as_str() {
+            "compact" => (trial.encode()?, summary.take().ok_or("already compacted")?),
+            "inline" => {
+                let report = trial.inline()?;
+                (trial.encode()?, report)
+            }
+            "finish" | "seal" => {
+                let release = trial.finish(operation == "finish")?;
+                let layout = serde_json::json!({"mutable_globals":release.roles,"wasm_sha256":sha(&release.wasm)});
+                fs::write(target, release.wasm).map_err(|e| e.to_string())?;
+                println!("{}", serde_json::json!({"layout":layout,"report":release.report}));
+                return Ok(());
+            }
+            _ => return Err("unknown optimization step".into()),
+        };
+        fs::write(target, bytes).map_err(|e| e.to_string())?;
+        println!("{report}");
+        std::io::stdout().flush().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
-    if let [operation, recipe, wat, target] = args.as_slice() {
-        if operation == "--assemble-recipe" {
-            let recipe: chiburu_analysis::assembly_recipe::Recipe = serde_json::from_slice(&fs::read(recipe).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-            let wat = fs::read_to_string(wat).map_err(|e| e.to_string())?;
-            let wasm = recipe.assemble(wat)?;
-            return fs::write(target, wasm).map_err(|e| e.to_string());
+    if let [operation, source] = args.as_slice() {
+        if operation == "--optimizer-trial" {
+            return optimizer_trial(source);
         }
     }
     if let [operation, source, target] = args.as_slice() {
-        if matches!(operation.as_str(), "--coalesce-wasm-locals" | "--compact-wasm-dispatch" | "--compact-wasm-joins") {
+        if matches!(
+            operation.as_str(),
+            "--coalesce-wasm-locals" | "--compact-wasm-dispatch" | "--compact-wasm-joins"
+        ) {
             let input = fs::read(source).map_err(|error| error.to_string())?;
             let (output, report) = if operation == "--compact-wasm-joins" {
                 let (output, report) = chiburu_analysis::wasm_compact::compact_joins(&input)?;
@@ -58,10 +117,16 @@ fn run() -> Result<(), String> {
             let input = fs::read(source).map_err(|error| error.to_string())?;
             let (output, report) = chiburu_analysis::wasm_compact::inline_static_calls(&input)?;
             fs::write(target, output).map_err(|error| error.to_string())?;
-            println!("{}", serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?
+            );
             return Ok(());
         }
-        if matches!(operation.as_str(), "--localize-wasm-globals" | "--localize-release-globals") {
+        if matches!(
+            operation.as_str(),
+            "--localize-wasm-globals" | "--localize-release-globals"
+        ) {
             let input = fs::read(source).map_err(|error| error.to_string())?;
             let (output, report) = if operation == "--localize-release-globals" {
                 chiburu_analysis::wasm_compact::localize_release_globals(&input)?
@@ -69,7 +134,10 @@ fn run() -> Result<(), String> {
                 chiburu_analysis::wasm_compact::localize_static_globals(&input)?
             };
             fs::write(target, output).map_err(|error| error.to_string())?;
-            println!("{}", serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?
+            );
             return Ok(());
         }
         if operation == "--seal-release-globals" {
@@ -84,14 +152,20 @@ fn run() -> Result<(), String> {
             let input = fs::read(source).map_err(|error| error.to_string())?;
             let (output, report) = chiburu_analysis::wasm_compact::optimize_for_static(&input)?;
             fs::write(target, output).map_err(|error| error.to_string())?;
-            println!("{}", serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?
+            );
             return Ok(());
         }
         if operation == "--compact-generated-wasm" {
             let input = fs::read(source).map_err(|error| error.to_string())?;
             let (output, report) = chiburu_analysis::wasm_compact::generated::optimize_for_static(input)?;
             fs::write(target, output).map_err(|error| error.to_string())?;
-            println!("{}", serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?
+            );
             return Ok(());
         }
         let codec: Option<fn(serde_json::Value) -> Result<serde_json::Value, String>> = match operation.as_str() {
@@ -105,8 +179,7 @@ fn run() -> Result<(), String> {
                 return Err("review source and target must differ".into());
             }
             let bytes = fs::read(source).map_err(|error| error.to_string())?;
-            let mut plan: serde_json::Value =
-                serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+            let mut plan: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
             if operation == "--review-expand" && plan.get("ir").is_some() && plan.get("plan").is_some() {
                 plan = plan["plan"].take();
             }
@@ -115,24 +188,25 @@ fn run() -> Result<(), String> {
             return fs::write(target, output).map_err(|error| error.to_string());
         }
     }
-    let mut assembly_recipe = false;
     let mut capture = false;
     let mut returning = false;
     let mut auto = false;
     let mut release_global_markers = false;
-    let mut lower_only = false;
+    let mut release = false;
     let mut verbose = None;
     let mut seconds = None;
     let mut positional = Vec::new();
     let mut options = args.drain(..);
     while let Some(arg) = options.next() {
         match arg.as_str() {
-            "--assembly-recipe" => assembly_recipe = true,
             "--capture" => capture = true,
             "--returning" => returning = true,
             "--auto" => auto = true,
+            "--static-release" => {
+                release = true;
+                release_global_markers = true;
+            }
             "--release-global-markers" => release_global_markers = true,
-            "--lower-only" => lower_only = true,
             "--verbose" => verbose = Some(true),
             "--log-interval" => seconds = Some(options.next().ok_or("missing log interval")?),
             _ => positional.push(arg),
@@ -140,18 +214,12 @@ fn run() -> Result<(), String> {
     }
     let [source, baseline, output] = positional.as_slice() else {
         return Err(
-            "usage: chiburu-analysis [--lower-only|--assembly-recipe] [--release-global-markers] [--capture] [--auto|--returning] [--verbose] [--log-interval SECONDS] SNAPSHOT.json BASELINE.json OUTPUT_DIRECTORY\n       chiburu-analysis --assemble-recipe RECIPE.json INPUT.wat OUTPUT.wasm\n       chiburu-analysis --review-pack|--review-expand SOURCE.json TARGET.json\n       chiburu-analysis --compact-wasm|--compact-generated-wasm|--inline-wasm-calls|--coalesce-wasm-locals|--compact-wasm-dispatch|--compact-wasm-joins|--localize-wasm-globals|--localize-release-globals|--seal-release-globals INPUT.wasm OUTPUT.wasm"
+            "usage: chiburu-analysis [--release-global-markers|--static-release] [--capture] [--auto|--returning] [--verbose] [--log-interval SECONDS] SNAPSHOT.json BASELINE.json OUTPUT_DIRECTORY\n       chiburu-analysis --review-pack|--review-expand SOURCE.json TARGET.json\n       chiburu-analysis --compact-wasm|--compact-generated-wasm|--inline-wasm-calls|--coalesce-wasm-locals|--compact-wasm-dispatch|--compact-wasm-joins|--localize-wasm-globals|--localize-release-globals|--seal-release-globals INPUT.wasm OUTPUT.wasm"
                 .into(),
         );
     };
-    if assembly_recipe && returning {
-        return Err("assembly recipe requires static AOT; --returning is unsupported".into());
-    }
     if returning && auto {
         return Err("choose either --auto or --returning".into());
-    }
-    if lower_only && (auto || returning || assembly_recipe || release_global_markers) {
-        return Err("--lower-only requires a static AOT run without assembly options".into());
     }
     let reporter = Reporter::configured(verbose, seconds.as_deref())?;
     let (input, baseline_bytes, input_hash, baseline_hash) = phase(reporter, "load_and_check_inputs", || {
@@ -177,18 +245,29 @@ fn run() -> Result<(), String> {
     let dir = PathBuf::from(output);
     if returning {
         let result = phase(reporter, "returning_boundary", || {
-            returning_boundary::compile_boundary(snapshot, baseline, &input_hash, true, release_global_markers)
-        }).map_err(|error| format!("returning boundary refused: {error}"))?;
-        return emit_returning(&dir, reporter, result, None);
+            returning_boundary::select_boundary(
+                snapshot,
+                baseline,
+                &input_hash,
+                true,
+                release_global_markers,
+                returning_boundary::VmPolicy::Experiments,
+            )
+        })
+        .map_err(|error| format!("returning boundary refused: {error}"))?;
+        return emit_returning(&dir, reporter, result, None, release);
     }
     let app = match chiburu_analysis::application::analyze_with_log(snapshot, baseline, reporter) {
         Ok(app) => app,
         Err(Failure::Refusal(reason) | Failure::Budget(reason)) if auto => {
-            if assembly_recipe { return Err(format!("assembly recipe requires static AOT: {reason}")); }
             let (snapshot, baseline) = parse_program()?;
             let result = match phase(reporter, "returning_boundary", || {
                 returning_boundary::select_boundary(
-                    snapshot, baseline, &input_hash, false, release_global_markers,
+                    snapshot,
+                    baseline,
+                    &input_hash,
+                    false,
+                    release_global_markers,
                     returning_boundary::VmPolicy::configured(),
                 )
             }) {
@@ -200,32 +279,14 @@ fn run() -> Result<(), String> {
                 }
                 Err(error) => return Err(format!("static AOT: {reason}; returning VM boundary: {error}")),
             };
-            return emit_returning(&dir, reporter, result, Some(&reason));
+            return emit_returning(&dir, reporter, result, Some(&reason), release);
         }
         Err(error) => return Err(format!("analysis refused: {error:?}")),
     };
     drop((input, baseline_bytes));
-    if lower_only {
-        let lowered = chiburu_analysis::wasm::lower_text(&app, reporter)?;
-        let wat = lowered.wat();
-        let report = serde_json::json!({
-            "schema": "native-lowered-wat-v1", "input_sha256": input_hash,
-            "baseline_sha256": baseline_hash, "wat_sha256": sha(wat.as_bytes()), "wat_bytes": wat.len(),
-        });
-        return phase(reporter, "write_output", || {
-            fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-            fs::write(dir.join("lowered.json"), serde_json::to_vec_pretty(&report).unwrap())
-                .map_err(|error| error.to_string())?;
-            println!("{report}");
-            Ok(())
-        });
-    }
-    let recipe_path = if assembly_recipe {
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        Some(dir.join("assembly-recipe.wat"))
-    } else { None };
     let (out, mut manifest) = phase(reporter, "lowering", || {
-        let module = chiburu_analysis::wasm::lower_text(&app, reporter)?;
+        let symbols = chiburu_analysis::wasm::Symbols::default();
+        let module = chiburu_analysis::wasm::lower(&app, reporter, &symbols)?;
         let manifest = phase(reporter, "release_analysis_storage", || {
             application_manifest(app, auto, input_hash, baseline_hash)
         })?;
@@ -235,37 +296,40 @@ fn run() -> Result<(), String> {
                 fn malloc_trim(pad: usize) -> std::ffi::c_int;
             }
             // The symbolic graph is gone. Discard free pages in the system
-            // allocator before allocating Wasm syntax and control graphs.
+            // allocator before optimizing the emitted Wasm.
             // malloc_trim takes a byte count and needs no caller-owned memory.
-            unsafe { malloc_trim(0); }
+            unsafe {
+                malloc_trim(0);
+            }
             Ok::<_, String>(())
         })?;
-        let out = module.assemble_with_globals(reporter, recipe_path.as_deref(), release_global_markers)?;
+        let out = module.assemble_with_globals(reporter, release_global_markers)?;
         Ok::<_, String>((out, manifest))
     })?;
+    if release {
+        write_release(&dir, reporter, out.release_plan, true, &mut manifest)?;
+    }
     manifest["wasm_sha256"] = sha(&out.wasm).into();
     manifest["wasm_bytes"] = out.wasm.len().into();
     manifest["emitted_control_nodes"] = out.emitted_control_nodes.into();
     manifest["live_expression_nodes"] = out.live_expressions.into();
     manifest["literal_bytes"] = out.literal_bytes.into();
     manifest["host_imports"] = serde_json::to_value(&out.host_imports).map_err(|error| error.to_string())?;
-    manifest["static_regexp_patterns"] = serde_json::to_value(out.static_regexp_patterns).map_err(|error| error.to_string())?;
+    manifest["static_regexp_patterns"] =
+        serde_json::to_value(out.static_regexp_patterns).map_err(|error| error.to_string())?;
     manifest["function_locals"] = serde_json::to_value(out.function_locals).map_err(|error| error.to_string())?;
     manifest["emission_optimization"] = out.emission_optimization;
     manifest["lower_presence"] = serde_json::to_value(&out.lower_presence).map_err(|error| error.to_string())?;
     manifest["control_layout"] = serde_json::to_value(&out.control_layout).map_err(|error| error.to_string())?;
-    if let Some(module) = &out.module_sharing_wasm {
-        manifest["module_sharing_wasm_sha256"] = sha(module).into();
-    } else {
-        manifest.as_object_mut().expect("application manifest").shift_remove("module_sharing_wasm_sha256");
-    }
-    manifest["structured_control"] = serde_json::to_value(&out.structured_control)
-        .map_err(|error| error.to_string())?;
-    manifest["wit_outputs"] = serde_json::to_value(&out.wit_outputs)
-        .map_err(|error| error.to_string())?;
-    manifest["host_frames"] = serde_json::to_value(&out.host_frames)
-        .map_err(|error| error.to_string())?;
-    if out.host_imports.iter().any(|(module, name)| chiburu_analysis::uri_host::is_uri_decode(module, name)) {
+    manifest["structured_control"] =
+        serde_json::to_value(&out.structured_control).map_err(|error| error.to_string())?;
+    manifest["wit_outputs"] = serde_json::to_value(&out.wit_outputs).map_err(|error| error.to_string())?;
+    manifest["host_frames"] = serde_json::to_value(&out.host_frames).map_err(|error| error.to_string())?;
+    if out
+        .host_imports
+        .iter()
+        .any(|(module, name)| chiburu_analysis::uri_host::is_uri_decode(module, name))
+    {
         manifest["uri_host_sources"] = serde_json::to_value(chiburu_analysis::uri_host::source_contract()?)
             .map_err(|error| error.to_string())?;
     }
@@ -277,31 +341,23 @@ fn run() -> Result<(), String> {
     }
     let timestamp_sources = chiburu_analysis::timestamp_host::source_contract(&out.host_imports)?;
     if !timestamp_sources.is_empty() {
-        manifest["timestamp_host_sources"] = serde_json::to_value(timestamp_sources)
-            .map_err(|error| error.to_string())?;
+        manifest["timestamp_host_sources"] =
+            serde_json::to_value(timestamp_sources).map_err(|error| error.to_string())?;
     }
     let json = serde_json::to_string_pretty(&manifest).unwrap();
     phase(reporter, "write_output", || {
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        if let Some(wat_sha256) = &out.assembly_recipe_wat_sha256 {
-            let large = manifest["emission_optimization"].get("generated_wasm_compaction").is_some();
-            let mut recipe = chiburu_analysis::assembly_recipe::Recipe::from_digest(wat_sha256.clone(), large, &out.wasm);
-            recipe.schema = chiburu_analysis::assembly_recipe::Schema::V2;
-            recipe.release_global_markers = release_global_markers;
-            fs::write(dir.join("assembly-recipe.json"), serde_json::to_vec_pretty(&recipe).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        }
-        fs::write(dir.join("application.wat"), &out.wat).map_err(|e| e.to_string())?;
         fs::write(dir.join("application.wasm"), &out.wasm).map_err(|e| e.to_string())?;
-        if let Some(module) = &out.module_sharing_wasm {
-            fs::write(dir.join("application.module-sharing.wasm"), module).map_err(|e| e.to_string())?;
-        }
         fs::write(dir.join("manifest.json"), &json).map_err(|e| e.to_string())
     })?;
     println!("{json}");
     Ok(())
 }
 fn application_manifest(
-    app: chiburu_analysis::application::Application, auto: bool, input_hash: String, baseline_hash: String,
+    app: chiburu_analysis::application::Application,
+    auto: bool,
+    input_hash: String,
+    baseline_hash: String,
 ) -> Result<serde_json::Value, String> {
     let mut manifest = serde_json::json!({"schema":"native-application-v1","wasm_sha256":null,"wasm_bytes":null,"analysis_instruction_visits":app.plan.instruction_visits,"source_transfer_instructions":app.plan.source_transfer_instructions,"source_transfer_batches":app.plan.source_transfer_batches,"merged_literal_branches":app.plan.merged_branches,"merged_forward_regions":app.plan.merged_forward_regions,"handler_arrivals":app.plan.handler_arrivals,"merged_handler_arrivals":app.plan.merged_handler_arrivals,"implied_branches":app.plan.implied_branches,"merged_returns":app.plan.merged_returns,"joined_source_returns":app.plan.joined_source_returns,"join_probe_visits":app.plan.join_probe_visits,"inlined_getters":app.plan.inlined_getters,"control_nodes":app.plan.nodes.len(),"emitted_control_nodes":null,"expression_nodes":app.plan.expressions.borrow().nodes.len(),"live_expression_nodes":null,"literal_bytes":null,"host_imports":null,"static_regexp_patterns":null,"function_locals":null,"analysis_limits":app.plan.analysis_limits,"analysis_function_branches":app.plan.analysis_function_branches,"continuation_boundary_diagnostics":app.plan.continuation_boundary_diagnostics,"host_call_sites":app.plan.host_call_sites()});
     if let Some(definitions) = app.regexp_definitions {
@@ -312,7 +368,9 @@ fn application_manifest(
     manifest["control_layout"] = serde_json::Value::Null;
     if let Some(report) = &app.plan.pure_summaries {
         let mut report = report.clone();
-        let program = report.as_object_mut().and_then(|report| report.remove("initialized_program_sha256"));
+        let program = report
+            .as_object_mut()
+            .and_then(|report| report.remove("initialized_program_sha256"));
         report["dependencies"] = serde_json::json!({
             "initialized_program_sha256": program, "baseline_sha256": baseline_hash,
         });
@@ -332,12 +390,19 @@ fn application_manifest(
         manifest["optional_request_fields"] = serde_json::json!(request_fields);
     }
     if let Some(names) = &app.plan.expressions.borrow().request_field_names {
-        let names = names.iter().map(|name| std::str::from_utf8(name).expect("validated CGI field")).collect::<Vec<_>>();
+        let names = names
+            .iter()
+            .map(|name| std::str::from_utf8(name).expect("validated CGI field"))
+            .collect::<Vec<_>>();
         manifest["request_field_names"] = serde_json::json!(names);
     }
     let arena = app.plan.expressions.borrow();
     if !arena.required_request_fields.is_empty() {
-        let names = arena.required_request_fields.iter().map(|name| std::str::from_utf8(name).expect("validated CGI field")).collect::<Vec<_>>();
+        let names = arena
+            .required_request_fields
+            .iter()
+            .map(|name| std::str::from_utf8(name).expect("validated CGI field"))
+            .collect::<Vec<_>>();
         manifest["required_request_fields"] = serde_json::json!(names);
     }
     if arena.request_fields_utf8 {
@@ -345,7 +410,6 @@ fn application_manifest(
     }
     drop(arena);
     manifest["input_sha256"] = input_hash.into();
-    manifest["module_sharing_wasm_sha256"] = serde_json::Value::Null;
     manifest["ordered_hash_iterations"] = app.plan.ordered_hash_iteration_report();
     if !app.plan.hash_promotion_guards.is_empty() {
         manifest["shared_hash_promotions"] = app.plan.hash_promotion_guards.len().into();
@@ -353,8 +417,8 @@ fn application_manifest(
     manifest["native_admission"] = app.plan.native_admission.clone().unwrap_or_default();
     manifest["native_recursive_functions"] = app.plan.native_function_report();
     manifest["native_body_reuse"] = app.plan.native_body_reuse.clone().unwrap_or_default();
-    manifest["native_byte_arguments"] = serde_json::to_value(app.plan.native_byte_argument_report())
-        .map_err(|error| error.to_string())?;
+    manifest["native_byte_arguments"] =
+        serde_json::to_value(app.plan.native_byte_argument_report()).map_err(|error| error.to_string())?;
     manifest["baseline_sha256"] = baseline_hash.into();
     manifest["released_source_records"] = app.source_records.into();
     manifest["nested_shared_array_analysis"] = app.nested_shared_arrays.into();

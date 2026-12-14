@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
-import {existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -28,6 +28,10 @@ try {
     const dest = join(work, name);
     mkdirSync(dest);
     execFileSync(compiler, [snapshot, baseline, dest], {stdio:['ignore','ignore','inherit']});
+    assert.deepEqual(readdirSync(dest).sort(), ['application.wasm', 'manifest.json']);
+    const manifest = JSON.parse(readFileSync(join(dest, 'manifest.json'), 'utf8'));
+    assert.equal(manifest.emission_optimization.backend, 'wast-ast');
+    assert.ok(manifest.emission_optimization.recorded_functions > 0);
     const wasm = join(dest, 'application.wasm');
     const vectors = clock ? join(validation, 'clock_requests.json') : requests;
     const args = {maxBuffer:16 * 1024 * 1024};

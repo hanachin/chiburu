@@ -1,13 +1,12 @@
 //! Restore compressed active data at instantiation, using initially zeroed memory.
-use super::binary::{indexed, push_leb, push_vec, Module, Result, Rewrite};
+use super::binary::{push_leb, push_vec, Module, Result, Rewrite};
+use super::sequence::{indexed, Sequence};
 use super::{entropy, range_lz};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 const IMAGE_LIMIT: usize = 8 * 1024 * 1024;
 const PAGE_BYTES: usize = 65_536;
-const DECODER: &str = include_str!("decoder.wat");
-const RESTORE_DATA: &str = include_str!("restore_data.wat");
 
 fn extension(bytes: &mut Vec<u8>, mut size: usize) {
     while size >= 255 {
@@ -51,8 +50,15 @@ fn compress(data: &[u8], look_ahead: bool) -> Vec<u8> {
             chain.drain(..chain.len() - 32);
         }
         // Defer a short match if one more literal exposes a longer match.
-        if length < 4 || look_ahead && position + 13 <= data.len()
-            && longest_match(data, position + 1, positions.get(&key(position + 1)).map_or(&[], Vec::as_slice)).0 > length + 1
+        if length < 4
+            || look_ahead
+                && position + 13 <= data.len()
+                && longest_match(
+                    data,
+                    position + 1,
+                    positions.get(&key(position + 1)).map_or(&[], Vec::as_slice),
+                )
+                .0 > length + 1
         {
             position += 1;
             continue;
@@ -106,7 +112,8 @@ fn signed_positive(bytes: &mut Vec<u8>, mut value: usize) {
     bytes.push(value as u8);
 }
 
-pub(super) fn pack(m: &Module<'_>) -> Result<(Option<Vec<u8>>, Value)> {
+#[chiburu_wasm_templates::lower]
+pub(super) fn pack<'a>(m: &Module<'a>) -> Result<(Option<Module<'a>>, Value)> {
     let skip = |reason| Ok((None, json!({ "skipped": reason })));
     if m.fixed_data_layout {
         return skip("existing data segment layout");
@@ -142,39 +149,47 @@ pub(super) fn pack(m: &Module<'_>) -> Result<(Option<Vec<u8>>, Value)> {
         return skip("packing does not recover decoder cost");
     }
     let decoder = render_decoder(
-        "", "",
+        "",
+        "",
         &format!("(local.set $src (i32.const {scratch}))"),
         &format!("(i32.const {})", scratch + packed.len()),
-        &format!("(memory.fill (i32.const {scratch}) (i32.const 0) (i32.const {}))", packed.len()),
+        &format!(
+            "(memory.fill (i32.const {scratch}) (i32.const 0) (i32.const {}))",
+            packed.len()
+        ),
     )?;
     let mut edit = Rewrite::new(m);
     edit.push_helper((vec![], vec![]), decoder);
-    let appended = edit.finish(m)?;
-    let module = Module::parse(&appended)?;
+    let mut module = edit.apply(m)?;
     let mut data = vec![1, 0, 0x41];
     signed_positive(&mut data, scratch);
     data.push(0x0b);
     push_vec(&mut data, &packed);
     let mut start = vec![];
     push_leb(&mut start, m.ids.len());
-    let mut sections = BTreeMap::from([(8, start), (11, data)]);
+    module.start = Some(m.ids.len());
+    module.set_section(8, start);
+    module.set_section(11, data);
+    module.data = vec![(scratch, packed.clone().into())];
     if m.section(12).is_some() {
-        sections.insert(12, vec![1]);
+        module.set_section(12, vec![1]);
     }
     Ok((
-        Some(module.replace(sections)),
+        Some(module),
         json!({ "image_bytes": end, "compressed_bytes": packed.len() }),
     ))
 }
 
+#[chiburu_wasm_templates::lower]
 fn render_decoder(
-    data: &str,
-    parameters: &str,
-    initialize: &str,
-    source_end: &str,
-    clear: &str,
-) -> Result<Vec<u8>> {
-    let wat = DECODER.replace("@data@", data)
+    data: impl crate::wasm_commands::Argument,
+    parameters: impl crate::wasm_commands::Argument,
+    initialize: impl crate::wasm_commands::Argument,
+    source_end: impl crate::wasm_commands::Argument,
+    clear: impl crate::wasm_commands::Argument,
+) -> Result<Sequence> {
+    let wat = include_str!("decoder.wat")
+        .replace("@data@", data)
         .replace("@parameters@", parameters)
         .replace("@initialize@", initialize)
         .replace("@source_end@", source_end)
@@ -182,14 +197,11 @@ fn render_decoder(
     decoder_body(&wat)
 }
 
-fn decoder_body(wat: &str) -> Result<Vec<u8>> {
-    let wasm = wat::parse_str(wat).map_err(|error| error.to_string())?;
-    for payload in wasmparser::Parser::new(0).parse_all(&wasm) {
-        if let wasmparser::Payload::CodeSectionEntry(body) = payload.map_err(|error| error.to_string())? {
-            return Ok(body.as_bytes().to_vec());
-        }
-    }
-    Err("expected a Wasm data decoder".into())
+fn decoder_body(commands: &crate::wasm_commands::Code) -> Result<Sequence> {
+    super::generated::template(commands, 0)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "missing decoder function".into())
 }
 
 fn active_segment(out: &mut Vec<u8>, offset: usize, bytes: &[u8]) {
@@ -199,9 +211,8 @@ fn active_segment(out: &mut Vec<u8>, offset: usize, bytes: &[u8]) {
     push_vec(out, bytes);
 }
 
-fn constant(out: &mut Vec<u8>, value: usize) {
-    out.push(0x41);
-    signed_positive(out, value);
+fn constant(out: &mut Sequence, value: usize) {
+    super::sequence::signed_constant(out, 0x41, value as i32 as i64);
 }
 
 #[derive(Clone, Copy)]
@@ -252,7 +263,11 @@ impl Restore {
         } else {
             self.stream_bytes
         };
-        if matches!(self.filter, Some(Filter::Transpose(_))) { decode.max(self.raw_bytes) } else { decode }
+        if matches!(self.filter, Some(Filter::Transpose(_))) {
+            decode.max(self.raw_bytes)
+        } else {
+            decode
+        }
     }
 }
 
@@ -289,7 +304,7 @@ fn filter_chunk(chunk: &[u8], plain_size: usize) -> Option<(Filter, Vec<u8>)> {
     best
 }
 
-pub(super) fn pack_chunks(m: &Module<'_>) -> Result<(Option<Vec<u8>>, Value)> {
+pub(super) fn pack_chunks<'a>(m: &Module<'a>) -> Result<(Option<Module<'a>>, Value)> {
     let skip = |reason| Ok((None, json!({ "skipped": reason })));
     if m.fixed_data_layout {
         return skip("existing data segment layout");
@@ -300,7 +315,12 @@ pub(super) fn pack_chunks(m: &Module<'_>) -> Result<(Option<Vec<u8>>, Value)> {
     let Some(minimum) = m.memory_minimum else {
         return skip("requires one defined memory");
     };
-    let Some(end) = m.data.iter().map(|(offset, bytes)| offset.saturating_add(bytes.len())).max() else {
+    let Some(end) = m
+        .data
+        .iter()
+        .map(|(offset, bytes)| offset.saturating_add(bytes.len()))
+        .max()
+    else {
         return skip("no active data");
     };
     let limit = minimum * PAGE_BYTES;
@@ -313,7 +333,8 @@ pub(super) fn pack_chunks(m: &Module<'_>) -> Result<(Option<Vec<u8>>, Value)> {
     // their last write, and untouched memory is available as zeroed scratch.
     let mut image = vec![0; end];
     let mut ranges = Vec::new();
-    for &(offset, bytes) in &m.data {
+    for (offset, bytes) in &m.data {
+        let offset = *offset;
         image[offset..offset + bytes.len()].copy_from_slice(bytes);
         if !bytes.is_empty() {
             ranges.push(offset..offset + bytes.len());
@@ -366,27 +387,39 @@ pub(super) fn pack_chunks(m: &Module<'_>) -> Result<(Option<Vec<u8>>, Value)> {
     let mut best = write_chunks(m, &chunks, scratch, chunk_bytes, minimum, false)?;
     if chunks.iter().any(|chunk| chunk.filtered.is_some()) {
         let candidate = write_chunks(m, &chunks, scratch, chunk_bytes, minimum, true)?;
-        if candidate.0.as_ref().is_some_and(|bytes| best.0.as_ref().is_none_or(|best| bytes.len() < best.len())) {
+        if candidate
+            .0
+            .as_ref()
+            .is_some_and(|bytes| best.0.as_ref().is_none_or(|best| bytes.size() < best.size()))
+        {
             best = candidate;
         }
     }
     let candidate = write_range_chunks(m, &chunks, scratch, chunk_bytes, minimum)?;
-    if candidate.0.as_ref().is_some_and(|bytes| best.0.as_ref().is_none_or(|best| bytes.len() < best.len())) {
+    if candidate
+        .0
+        .as_ref()
+        .is_some_and(|bytes| best.0.as_ref().is_none_or(|best| bytes.size() < best.size()))
+    {
         best = candidate;
     }
     Ok(best)
 }
 
-fn write_range_chunks(
-    m: &Module<'_>, chunks: &[Chunk<'_>], scratch: usize, capacity: usize, minimum: usize,
-) -> Result<(Option<Vec<u8>>, Value)> {
+fn write_range_chunks<'a>(
+    m: &Module<'a>,
+    chunks: &[Chunk<'_>],
+    scratch: usize,
+    capacity: usize,
+    minimum: usize,
+) -> Result<(Option<Module<'a>>, Value)> {
     if capacity < range_lz::WORK_BYTES + 4096 {
         return Ok((None, json!({ "skipped": "adaptive decoder needs more staging space" })));
     }
     let work = scratch + capacity - range_lz::WORK_BYTES;
     let mut raw = Vec::new();
     let mut packed = Vec::new();
-    let mut initialize = vec![0]; // no locals
+    let mut initialize = Sequence::declarations(&[]); // no locals
     let decoder_id = m.ids.len();
     let restore_id = decoder_id + 2;
     let mut compressed_chunks = 0;
@@ -404,7 +437,7 @@ fn write_range_chunks(
         constant(&mut initialize, scratch);
         constant(&mut initialize, packed.len());
         constant(&mut initialize, encoded.len());
-        initialize.extend_from_slice(&[0xfc, 8, 0, 0]); // memory.init 0 0
+        initialize.bulk(8); // memory.init 0 0
         constant(&mut initialize, scratch);
         constant(&mut initialize, work);
         constant(&mut initialize, chunk.address);
@@ -413,7 +446,7 @@ fn write_range_chunks(
         constant(&mut initialize, work);
         constant(&mut initialize, 0);
         constant(&mut initialize, range_lz::WORK_BYTES);
-        initialize.extend_from_slice(&[0xfc, 11, 0]); // memory.fill 0
+        initialize.bulk(11); // memory.fill 0
         largest_payload = largest_payload.max(encoded.len());
         packed.extend(&encoded);
         compressed_chunks += 1;
@@ -424,12 +457,11 @@ fn write_range_chunks(
     constant(&mut initialize, scratch);
     constant(&mut initialize, 0);
     constant(&mut initialize, largest_payload);
-    initialize.extend_from_slice(&[0xfc, 11, 0]); // memory.fill 0
-    initialize.extend_from_slice(&[0xfc, 9, 0, 0x0b]); // data.drop 0, end
+    initialize.bulk(11); // memory.fill 0
+    initialize.bulk(9);
+    initialize.push(11); // data.drop 0, end
     let mut edit = Rewrite::new(m);
-    for (body, (params, results)) in range_lz::decoder(decoder_id)?.into_iter()
-        .zip([(2, 1), (2, 1), (4, 0)])
-    {
+    for (body, (params, results)) in range_lz::decoder(decoder_id)?.into_iter().zip([(2, 1), (2, 1), (4, 0)]) {
         edit.push_helper((vec![0x7f; params], vec![0x7f; results]), body);
     }
     let mut start = Vec::new();
@@ -443,7 +475,13 @@ fn write_range_chunks(
     for &(address, bytes) in &raw {
         active_segment(&mut data, address, bytes);
     }
-    let output = edit.finish_with_sections(m, BTreeMap::from([(8, start), (11, data), (12, count)]))?;
+    let mut output = edit.apply(m)?;
+    output.start = Some(output.ids.len() - 1);
+    output.fixed_data_layout = true;
+    output.data.clear();
+    output.set_section(8, start);
+    output.set_section(11, data);
+    output.set_section(12, count);
     let report = json!({
         "initial_data_bytes": chunks.iter().map(|chunk| chunk.raw.len()).sum::<usize>(),
         "compressed_bytes": packed.len(),
@@ -457,10 +495,15 @@ fn write_range_chunks(
     Ok((Some(output), report))
 }
 
-fn write_chunks(
-    m: &Module<'_>, chunks: &[Chunk<'_>], scratch: usize, scratch_capacity: usize,
-    minimum: usize, filters: bool,
-) -> Result<(Option<Vec<u8>>, Value)> {
+#[chiburu_wasm_templates::lower]
+fn write_chunks<'a>(
+    m: &Module<'a>,
+    chunks: &[Chunk<'_>],
+    scratch: usize,
+    scratch_capacity: usize,
+    minimum: usize,
+    filters: bool,
+) -> Result<(Option<Module<'a>>, Value)> {
     let mut packed = Vec::new();
     let mut unpack = Vec::new();
     let mut raw = Vec::new();
@@ -486,8 +529,12 @@ fn write_chunks(
             }
             entropy_chunks += usize::from(compact.is_some());
             unpack.push(Restore {
-                address: chunk.address, offset: packed.len(), stored_bytes: data.len(),
-                stream_bytes: bytes.len(), raw_bytes: chunk.raw.len(), filter,
+                address: chunk.address,
+                offset: packed.len(),
+                stored_bytes: data.len(),
+                stream_bytes: bytes.len(),
+                raw_bytes: chunk.raw.len(),
+                filter,
             });
             packed.extend_from_slice(data);
         } else {
@@ -503,8 +550,10 @@ fn write_chunks(
     let decoder = render_decoder(
         "",
         "(param $destination i32) (param $length i32)",
-        &format!("(local.set $src (i32.const {scratch}))
-                  (local.set $out (local.get $destination))"),
+        &format!(
+            "(local.set $src (i32.const {scratch}))
+                  (local.set $out (local.get $destination))"
+        ),
         &format!("(i32.add (i32.const {scratch}) (local.get $length))"),
         &format!("(memory.fill (i32.const {scratch}) (i32.const 0) (local.get $length))"),
     )?;
@@ -513,35 +562,28 @@ fn write_chunks(
     edit.push_helper((vec![0x7f; 2], vec![]), decoder);
     let entropy_id = if entropy_chunks > 0 {
         let id = decoder_id + edit.helpers.len();
-        edit.push_helper((vec![0x7f; 4], vec![]), decoder_body(entropy::DECODER)?);
+        edit.push_helper((vec![0x7f; 4], vec![]), decoder_body(&include_str!("entropy.wat"))?);
         Some(id)
     } else {
         None
     };
     let mut filter_ids = [usize::MAX; 2];
     if filter_counts != [0; 2] {
-        let wat = RESTORE_DATA.replace("@scratch@", &scratch.to_string());
-        let wasm = wat::parse_str(wat).map_err(|error| error.to_string())?;
-        let bodies = wasmparser::Parser::new(0).parse_all(&wasm).filter_map(|payload| match payload {
-            Ok(wasmparser::Payload::CodeSectionEntry(body)) => Some(Ok(body)),
-            Ok(_) => None,
-            Err(error) => Some(Err(error.to_string())),
-        });
-        for (filter, body) in bodies.enumerate() {
-            let body = body?;
+        let wat = include_str!("restore_data.wat").replace("@scratch@", scratch);
+        for (filter, body) in super::generated::template(&wat, 0)?.into_iter().enumerate() {
             if filter_counts[filter] != 0 {
                 filter_ids[filter] = decoder_id + edit.helpers.len();
-                edit.push_helper((vec![0x7f; 3], vec![]), body.as_bytes().to_vec());
+                edit.push_helper((vec![0x7f; 3], vec![]), body);
             }
         }
     }
-    let mut initialize = vec![0]; // no locals
+    let mut initialize = Sequence::declarations(&[]); // no locals
     for chunk in &unpack {
         let input = scratch + if chunk.entropy() { chunk.stream_bytes } else { 0 };
         constant(&mut initialize, input);
         constant(&mut initialize, chunk.offset);
         constant(&mut initialize, chunk.stored_bytes);
-        initialize.extend_from_slice(&[0xfc, 8, 0, 0]); // memory.init 0 0
+        initialize.bulk(8); // memory.init 0 0
         if chunk.entropy() {
             constant(&mut initialize, input);
             constant(&mut initialize, input + chunk.stored_bytes);
@@ -551,7 +593,7 @@ fn write_chunks(
             constant(&mut initialize, input);
             constant(&mut initialize, 0);
             constant(&mut initialize, chunk.stored_bytes + entropy::TABLE_BYTES);
-            initialize.extend_from_slice(&[0xfc, 11, 0]); // memory.fill 0
+            initialize.bulk(11); // memory.fill 0
         }
         constant(&mut initialize, chunk.address);
         constant(&mut initialize, chunk.stream_bytes);
@@ -563,7 +605,8 @@ fn write_chunks(
             indexed(&mut initialize, 0x10, filter_ids[filter.index()]);
         }
     }
-    initialize.extend_from_slice(&[0xfc, 9, 0, 0x0b]); // data.drop 0, end
+    initialize.bulk(9);
+    initialize.push(11); // data.drop 0, end
     let mut start = Vec::new();
     push_leb(&mut start, decoder_id + edit.helpers.len());
     edit.push_helper((vec![], vec![]), initialize);
@@ -575,7 +618,13 @@ fn write_chunks(
     for &(address, bytes) in &raw {
         active_segment(&mut data, address, bytes);
     }
-    let output = edit.finish_with_sections(m, BTreeMap::from([(8, start), (11, data), (12, count)]))?;
+    let mut output = edit.apply(m)?;
+    output.start = Some(output.ids.len() - 1);
+    output.fixed_data_layout = true;
+    output.data.clear();
+    output.set_section(8, start);
+    output.set_section(11, data);
+    output.set_section(12, count);
     let mut report = json!({
         "initial_data_bytes": chunks.iter().map(|chunk| chunk.raw.len()).sum::<usize>(),
         "compressed_bytes": packed.len(),
@@ -601,28 +650,36 @@ mod tests {
     #[test]
     fn packs_skewed_immutable_data_with_entropy_decoding() {
         let mut seed = 7337u32;
-        let image: Vec<_> = (0..32_000).map(|_| {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            (32 + seed % 30) as u8
-        }).collect();
+        let image: Vec<_> = (0..32_000)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (32 + seed % 30) as u8
+            })
+            .collect();
         let mut data = String::new();
         for byte in &image {
             write!(&mut data, "\\{byte:02x}").unwrap();
         }
-        let original = wat::parse_str(format!(r#"(module
+        let original = wat::parse_str(format!(
+            r#"(module
             (memory (export "memory") 2)
             (data (i32.const 0) "{data}")
-            (func (export "read") (result i32) (i32.load8_u (i32.const 100))))"#)).unwrap();
+            (func (export "read") (result i32) (i32.load8_u (i32.const 100))))"#
+        ))
+        .unwrap();
         let parsed = Module::parse(&original).unwrap();
         let chunk = Chunk {
-            address: 0, raw: &image, plain: compress(&image, true), filtered: None,
+            address: 0,
+            raw: &image,
+            plain: compress(&image, true),
+            filtered: None,
         };
         // Exercise the entropy decoder even when the adaptive codec wins
         // size selection for this fixture.
         let (output, report) = write_chunks(&parsed, &[chunk], image.len(), 65_536, 2, false).unwrap();
-        let packed = output.unwrap();
+        let packed = output.unwrap().encode();
         assert_eq!(report["entropy_chunks"], 1);
         assert!(packed.len() < original.len() * 4 / 5);
         wasmparser::Validator::new().validate_all(&packed).unwrap();
@@ -636,17 +693,27 @@ mod tests {
     #[test]
     fn restores_adaptively_packed_chunks_and_clears_the_workspace() {
         let mut random = 123u32;
-        let block: Vec<_> = (0..32_768).map(|index| {
-            random ^= random << 13;
-            random ^= random >> 17;
-            random ^= random << 5;
-            if index % 23 < 11 { random as u8 } else { (index % 13) as u8 }
-        }).collect();
+        let block: Vec<_> = (0..32_768)
+            .map(|index| {
+                random ^= random << 13;
+                random ^= random >> 17;
+                random ^= random << 5;
+                if index % 23 < 11 {
+                    random as u8
+                } else {
+                    (index % 13) as u8
+                }
+            })
+            .collect();
         let mut large = block.clone();
         large.extend(block);
         let repeated = b"abcdefghijkl".repeat(215);
         let raw = b"\xff\x01\x00";
-        let entries = [(4, large.as_slice()), (68000, repeated.as_slice()), (74000, raw.as_slice())];
+        let entries = [
+            (4, large.as_slice()),
+            (68000, repeated.as_slice()),
+            (74000, raw.as_slice()),
+        ];
         let mut wat = "(module (memory (export \"memory\") 2 2) (func (export \"noop\"))".to_owned();
         for (address, bytes) in entries {
             write!(&mut wat, " (data (i32.const {address}) \"").unwrap();
@@ -658,11 +725,17 @@ mod tests {
         wat.push(')');
         let original = wat::parse_str(wat).unwrap();
         let parsed = Module::parse(&original).unwrap();
-        let chunks: Vec<_> = entries.iter().map(|&(address, raw)| Chunk {
-            address, raw, plain: Vec::new(), filtered: None,
-        }).collect();
+        let chunks: Vec<_> = entries
+            .iter()
+            .map(|&(address, raw)| Chunk {
+                address,
+                raw,
+                plain: Vec::new(),
+                filtered: None,
+            })
+            .collect();
         let (output, report) = write_range_chunks(&parsed, &chunks, 75200, 55_872, 2).unwrap();
-        let packed = output.unwrap();
+        let packed = output.unwrap().encode();
         assert_eq!(report["compressed_chunks"], 2);
         assert_eq!(report["raw_bytes"], raw.len());
         assert_eq!(report["codec"], "adaptive_range_lz");

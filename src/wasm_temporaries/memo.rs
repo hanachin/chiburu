@@ -1,5 +1,5 @@
 //! Remove redundant request memoization and keep local results in the request activation.
-use super::{body, context_from_readers, control, Control, Graph, I, Index, Local, ModuleField, ValType};
+use super::{Edits, body, context_from_readers, control, Control, Graph, I, Index, Local, ModuleField, ValType};
 use super::request_paths::RequestPaths;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use wast::{core::FuncKind, token::Id};
@@ -142,7 +142,7 @@ fn first_shared_call(
 }
 
 pub(super) fn localize_across_calls<'a>(
-    fields: &mut Vec<ModuleField<'a>>, graph: &Graph<'a>, owned: &[bool], called_once: &[bool],
+    fields: &mut Vec<ModuleField<'a>>, graph: &Graph<'a>, owned: &[bool], called_once: &[bool], edits: &mut Edits,
 ) -> usize {
     let mut plans = BTreeMap::new();
     let mut callers = HashSet::new();
@@ -166,6 +166,7 @@ pub(super) fn localize_across_calls<'a>(
     // transport pass immediately places it in the caller and passes it to
     // the private readers using their parameters.
     for caller in callers {
+        edits.rewritten.push(caller);
         let ModuleField::Func(function) = &mut fields[graph.functions[caller].field] else { unreachable!() };
         let FuncKind::Inline { expression, .. } = &mut function.kind else { unreachable!() };
         let mut code = Vec::with_capacity(expression.instrs.len());
@@ -189,19 +190,26 @@ pub(super) fn localize_across_calls<'a>(
         expression.instrs = code.into_boxed_slice();
     }
     let mut removed = vec![false; fields.len()];
-    for (memo, _) in plans.values() {
+    for (memo, (owner, _)) in plans.values() {
+        edits.stripped.push(memo.callee);
+        edits.moved.push((graph.slot_ids[memo.value.name()], *owner, graph.functions[memo.callee].callers.clone()));
         strip_guard(&mut fields[graph.functions[memo.callee].field], memo, None);
         removed[memo.flag_field.unwrap()] = true;
     }
-    let mut disposition = removed.into_iter();
-    fields.retain(|_| !disposition.next().unwrap());
+    edits.removed = removed;
     plans.len()
 }
 
-pub(super) fn exclusive_calls(ops: &[I<'_>], graph: &Graph<'_>) -> HashSet<usize> {
-    let Some(edges) = control(ops) else { return HashSet::new() };
+pub(super) fn exclusive_calls(function: &super::Function<'_>, ops: &[I<'_>], graph: &Graph<'_>) -> HashSet<usize> {
+    if function.calls.is_empty() { return HashSet::new(); }
+    // reaches_site stops at the synthetic exit, including normal returns.
+    let Some(edges) = function.edges(ops) else { return HashSet::new() };
+    // A Wasm backedge can only target a loop. A unique site in a
+    // loop-free function therefore needs no reachability walk.
+    let acyclic = !ops.iter().any(|op| matches!(op, I::loop_(_)));
     call_sites(ops, graph).into_iter()
-        .filter_map(|(callee, sites)| at_most_once(&edges, &sites).then_some(callee))
+        .filter_map(|(callee, sites)| ((acyclic && sites.len() == 1)
+            || at_most_once(&edges, &sites)).then_some(callee))
         .collect()
 }
 
@@ -231,7 +239,7 @@ fn rewrite<'a>(
 }
 
 pub(super) fn reuse_adjacent_calls<'a>(
-    fields: &mut [ModuleField<'a>], graph: &Graph<'a>, owned: &[bool],
+    fields: &mut [ModuleField<'a>], graph: &Graph<'a>, owned: &[bool], edits: &mut Edits,
 ) -> usize {
     let mut cached = HashMap::new();
     let mut reused = 0;
@@ -243,11 +251,16 @@ pub(super) fn reuse_adjacent_calls<'a>(
             let [I::call(Index::Id(first)), I::call(Index::Id(second))] = pair else { continue };
             if first.name() != second.name() { continue; }
             let Some(&callee) = graph.function_ids.get(first.name()) else { continue };
-            let Some(value) = *cached.entry(callee).or_insert_with(|| {
-                if !owned[callee] { return None; }
-                memo(fields, graph, callee).filter(|memo| memo.flag_field.is_some()).map(|memo| memo.value)
-            }) else { continue };
-            if owner.declared.contains(&value.name()) { continue; }
+            let eligible = *cached.entry(callee).or_insert_with(|| {
+                owned[callee] && memo(fields, graph, callee).is_some_and(|memo| memo.flag_field.is_some())
+            });
+            // The cache slot may later become a parameter or local of this
+            // caller. Keep its name available by naming the scratch local
+            // after the callee, which is unique in the function namespace.
+            let value = *first;
+            if !eligible || owner.declared.contains(&value.name()) || graph.slot_ids.contains_key(value.name()) {
+                continue;
+            }
             // There is no branch target between adjacent calls. On a normal
             // return, the first has initialized the private cache even for nil.
             replacements.entry(pos).or_insert(Replacement::Save(value));
@@ -256,6 +269,7 @@ pub(super) fn reuse_adjacent_calls<'a>(
             reused += 1;
         }
         if !replacements.is_empty() {
+            edits.rewritten.push(id);
             rewrite(&mut fields[graph.functions[id].field], &replacements, locals.into_values());
         }
     }
@@ -276,7 +290,7 @@ fn strip_guard(field: &mut ModuleField<'_>, memo: &Memo<'_>, constant: Option<i3
 }
 
 pub(super) fn localize<'a>(
-    fields: &mut Vec<ModuleField<'a>>, graph: &Graph<'a>, owned: &[bool], called_once: &[bool],
+    fields: &mut Vec<ModuleField<'a>>, graph: &Graph<'a>, owned: &[bool], called_once: &[bool], edits: &mut Edits,
 ) -> (usize, usize, usize, usize) {
     let memos: Vec<_> = (0..graph.functions.len()).map(|callee| {
         owned[callee].then(|| memo(fields, graph, callee)).flatten()
@@ -287,6 +301,7 @@ pub(super) fn localize<'a>(
     let mut shared_paths = 0;
     let mut paths = RequestPaths::new(fields, graph, owned, called_once);
     let mut redundant = vec![false; memos.len()];
+    let mut reads = Vec::new();
     let mut constants = HashMap::new();
     for memo in memos.iter().flatten() {
         let ops = body(fields, &graph.functions[memo.callee]);
@@ -301,18 +316,24 @@ pub(super) fn localize<'a>(
             // success. Both functions belong to the closed request graph.
             [I::call(Index::Id(name))] => graph.function_ids.get(name.name())
                 .is_some_and(|&inner| memos[inner].is_some()),
-            [I::global_get(Index::Id(name))] => graph.slot_ids.get(name.name())
-                .zip(paths.as_mut())
-                .is_some_and(|(&slot, paths)| paths.stable_read(graph, memo.callee, slot)),
+            [I::global_get(Index::Id(name))] => {
+                if let Some(&slot) = graph.slot_ids.get(name.name()) {
+                    reads.push((memo.callee, slot));
+                }
+                false
+            }
             _ => false,
         };
     }
+    if let Some(paths) = &mut paths { paths.stable_reads(graph, &reads, &mut redundant); }
     // The payload of a private memo with a separate flag runs at most once
     // in a request. A redirected memo loses that guarantee when its guard
     // is stripped, and a value-only guard may be expecting a nonzero value.
     let guarded: Vec<_> = memos.iter().enumerate().map(|(id, memo)| {
         !redundant[id] && memo.as_ref().is_some_and(|memo| memo.flag_field.is_some())
     }).collect();
+    let mut queries = Vec::new();
+    let mut candidates = Vec::new();
     for memo in memos.into_iter().flatten() {
         if redundant[memo.callee] {
             redirected.push(memo);
@@ -323,6 +344,14 @@ pub(super) fn localize<'a>(
             function.callers.iter().all(|&id| id == owner)
                 && !graph.functions[owner].declared.contains(&memo.value.name())
         });
+        if !owner.is_some_and(|id| called_once[id] || guarded[id]) {
+            queries.extend(owner);
+            queries.push(memo.callee);
+        }
+        candidates.push((memo, owner));
+    }
+    if let Some(paths) = &mut paths { paths.prepare_once(graph, queries); }
+    for (memo, owner) in candidates {
         if let Some(owner) = owner.filter(|&id| called_once[id] || guarded[id]
             || paths.as_mut().is_some_and(|paths| paths.at_most_once(graph, id))) {
             owners.entry(owner).or_default().push(memo);
@@ -371,12 +400,15 @@ pub(super) fn localize<'a>(
         if replacements.is_empty() {
             continue;
         }
+        edits.rewritten.push(owner);
         rewrite(&mut fields[graph.functions[owner].field], &replacements, locals_to_add);
     }
     let redundant_count = redirected.len();
     stripped.extend(redirected);
     let mut removed = vec![false; fields.len()];
     for memo in &stripped {
+        edits.stripped.push(memo.callee);
+        if constants.contains_key(&memo.callee) { edits.rewritten.push(memo.callee); }
         // Trim after rewriting owners. A memo thunk can also own another memo.
         strip_guard(&mut fields[graph.functions[memo.callee].field], memo, constants.get(&memo.callee).copied());
         removed[memo.value_field] = true;
@@ -384,8 +416,7 @@ pub(super) fn localize<'a>(
             removed[flag] = true;
         }
     }
-    let mut disposition = removed.into_iter();
-    fields.retain(|_| !disposition.next().unwrap());
+    edits.removed = removed;
     (local_count, stripped.len(), redundant_count, shared_paths)
 }
 
@@ -480,6 +511,36 @@ mod tests {
             let output = wat.encode().unwrap();
             wasmparser::Validator::new().validate_all(&output).unwrap();
         }
+    }
+
+    #[test]
+    fn adjacent_call_scratch_does_not_shadow_the_request_cache() {
+        let source = r#"(module
+            (global $used (mut i32) (i32.const 0))
+            (global $v (mut i32) (i32.const 0))
+            (global $done (mut i32) (i32.const 0))
+            (func $e (result i32)
+              (if (i32.eqz (global.get $done))
+                (then (global.set $v (i32.const 42)) (global.set $done (i32.const 1))))
+              (global.get $v))
+            (func $other (result i32) (call $e))
+            (func $run (param $flag i32) (result i32)
+              (if (local.get $flag) (then (drop (call $other))))
+              (i32.add (call $e) (call $e)))
+            (func (export "wit_call") (param i32) (result i32 i32 i32)
+              (if (global.get $used) (then (return (i32.const 1) (i32.const 0) (i32.const 0))))
+              (global.set $used (i32.const 1))
+              (call $run (local.get 0)) (i32.const 0) (i32.const 0)))"#;
+        let buffer = parser::ParseBuffer::new(source).unwrap();
+        let mut wat = parser::parse::<Wat>(&buffer).unwrap();
+        let Wat::Module(module) = &mut wat else { unreachable!() };
+        let ModuleKind::Text(fields) = &mut module.kind else { unreachable!() };
+        let report = super::super::localize_application(fields, None);
+        assert_eq!(report.memo_adjacent_calls_reused, 1);
+        let graph = super::Graph::new(fields).unwrap();
+        assert!(!graph.slot_ids.contains_key("v"));
+        assert!(!graph.slot_ids.contains_key("done"));
+        wasmparser::Validator::new().validate_all(&wat.encode().unwrap()).unwrap();
     }
 
     #[test]

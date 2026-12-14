@@ -8,7 +8,8 @@ use crate::{
     value::Value,
 };
 
-pub(crate) const WAT: &str = include_str!("structured_lower.wat");
+#[chiburu_wasm_templates::lower]
+pub(crate) fn wat() -> crate::wasm_commands::Code { include_str!("structured_lower.wat") }
 
 pub(crate) fn promote_split(m: &mut Machine, value: &Value) -> Option<(Value, Allocation)> {
     share_split(m, value, false)

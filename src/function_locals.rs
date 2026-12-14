@@ -1,25 +1,26 @@
 //! Keep only the named locals referenced by the emitted instructions.
+use crate::wasm_temporaries::placement;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use wast::{
     core::{FuncKind, Instruction, ModuleField, ModuleKind},
-    lexer::{Lexer, TokenKind},
-    parser::{self, ParseBuffer},
     token::Index,
     Wat,
 };
 
 #[derive(Default, Serialize)]
 pub struct Report {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expression_placement: Option<placement::Report>,
     local_declarations_before: usize,
     local_declarations_after: usize,
     encoding_bytes_saved: usize,
     temporary_transport: crate::wasm_temporaries::Report,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    remaining_temporary_transport: Option<serde_json::Value>,
     pub(crate) module_compaction: crate::wasm_prune::Report,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     function_local_counts: Vec<Function>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retained_functions: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -62,44 +63,53 @@ fn local_cost(locals: &[wast::core::Local<'_>], counts: &HashMap<&str, usize>, b
     size + uleb(runs)
 }
 
-pub(crate) fn assemble(text: String, details: bool, release_global_markers: bool) -> Result<(String, Vec<u8>, Report), String> {
-    assemble_module(text, details, true, release_global_markers, false)
+pub(crate) struct Assembly {
+    pub wasm: Vec<u8>,
+    pub locals: Report,
+    pub compaction: crate::wasm_compact::generated::Report,
+    pub release_plan: crate::wasm_compact::ReleasePlan,
 }
 
-/// Finish lowering request slots before exposing a generated Wasm module.
-pub(crate) fn assemble_application(
-    text: String, details: bool, release_global_markers: bool,
-) -> Result<(String, Vec<u8>, Report), String> {
-    use crate::wasm_compact::{localize_release_globals, release_globals};
-    let (text, wasm, mut report) = assemble_module(text, details, true, true, true)?;
-    let (wasm, remaining) = localize_release_globals(&wasm)?;
-    let wasm = if release_global_markers {
-        release_globals::verify(&wasm)?;
-        wasm
-    } else {
-        release_globals::seal(&wasm)?.0
+pub(crate) fn assemble(
+    plan: placement::Plan<'_>,
+    details: bool,
+    release_global_markers: bool,
+) -> Result<Assembly, String> {
+    let placement::Plan {
+        mut module,
+        records,
+        expressions,
+    } = plan;
+    let report = prepare(&mut module, details, true, true, Some(records), &expressions)?;
+    let Wat::Module(module) = &mut module else {
+        unreachable!()
     };
-    report.remaining_temporary_transport = Some(remaining);
-    Ok((text, wasm, report))
+    let (plan, compaction) = crate::wasm_compact::generated::optimize_ast(module, release_global_markers)?;
+    Ok(Assembly {
+        wasm: plan.encode()?,
+        locals: report,
+        compaction,
+        release_plan: plan,
+    })
 }
 
-fn assemble_module(
-    text: String, details: bool, compact: bool, release_global_markers: bool, generated: bool,
-) -> Result<(String, Vec<u8>, Report), String> {
-    let buffer = ParseBuffer::new(&text).map_err(|error| error.to_string())?;
-    let mut wat = parser::parse::<Wat>(&buffer).map_err(|error| error.to_string())?;
-    let Wat::Module(module) = &mut wat else {
+fn prepare<'a>(
+    wat: &mut Wat<'a>,
+    details: bool,
+    compact: bool,
+    release_global_markers: bool,
+    records: Option<crate::wasm_commands::Records>,
+    expressions: &'a [placement::Pending],
+) -> Result<Report, String> {
+    let Wat::Module(module) = wat else {
         return Err("expected emitted Wasm module".into());
     };
     let ModuleKind::Text(fields) = &mut module.kind else {
         return Err("expected emitted text module".into());
     };
-    let mut removed = HashSet::new();
-    let mut reordered = HashMap::new();
     let mut report = Report::default();
-    let mut removed_fields = HashSet::new();
     if compact {
-        if let Some((unused, functions)) = crate::wasm_prune::unused(fields) {
+        if let Some((unused, functions)) = crate::wasm_prune::unused(fields, records.as_ref()) {
             report.module_compaction.removed_functions = functions;
             report.module_compaction.removed_globals = unused.len() - functions;
             fields.retain(|field| match field {
@@ -107,25 +117,45 @@ fn assemble_module(
                 ModuleField::Global(global) => !unused.contains(&global.span.offset()),
                 _ => true,
             });
-            removed_fields = unused;
         }
+    }
+    if details {
+        report.retained_functions = Some(
+            fields
+                .iter()
+                .filter_map(|field| match field {
+                    ModuleField::Func(f) if matches!(f.kind, FuncKind::Inline { .. }) => {
+                        f.id.map(|id| id.name().to_owned())
+                    }
+                    _ => None,
+                })
+                .collect(),
+        );
     }
     for field in fields.iter_mut() {
         let ModuleField::Func(function) = field else { continue };
-        let FuncKind::Inline { locals, expression } = &mut function.kind else { continue };
+        let FuncKind::Inline { locals, expression } = &mut function.kind else {
+            continue;
+        };
         let before = locals.len();
         let mut saved = 0;
         if before > 0 {
             let mut declared = HashSet::new();
             let parameters = function.ty.inline.as_ref().into_iter().flat_map(|ty| &ty.params);
-            for id in parameters.filter_map(|(id, _, _)| *id).chain(locals.iter().filter_map(|local| local.id)) {
+            for id in parameters
+                .filter_map(|(id, _, _)| *id)
+                .chain(locals.iter().filter_map(|local| local.id))
+            {
                 if !declared.insert(id.name()) {
                     return Err(format!("duplicate emitted local ${}", id.name()));
                 }
             }
             let mut counts = HashMap::new();
             let mut numeric = false;
-            for instruction in &expression.instrs {
+            let positions = records
+                .as_ref()
+                .map(|map| map[&function.span.offset()].locals.as_slice());
+            for instruction in crate::wasm_commands::selected(&expression.instrs, positions) {
                 match instruction {
                     Instruction::local_get(Index::Id(id))
                     | Instruction::local_set(Index::Id(id))
@@ -143,19 +173,21 @@ fn assemble_module(
             if !numeric {
                 let mut declarations = std::mem::take(locals).into_vec();
                 declarations.retain(|local| match local.id {
-                    Some(id) if !counts.contains_key(id.name()) => {
-                        removed.insert(id.span().offset());
-                        false
-                    }
+                    Some(id) if !counts.contains_key(id.name()) => false,
                     _ => true,
                 });
-                if function.ty.index.is_none() && declarations.iter().all(|local| {
-                    use wast::core::ValType;
-                    local.id.is_some() && match local.ty {
-                        ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64 | ValType::V128 => true,
-                        ValType::Ref(ty) => ty == wast::core::RefType::func() || ty == wast::core::RefType::r#extern(),
-                    }
-                }) {
+                if function.ty.index.is_none()
+                    && declarations.iter().all(|local| {
+                        use wast::core::ValType;
+                        local.id.is_some()
+                            && match local.ty {
+                                ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64 | ValType::V128 => true,
+                                ValType::Ref(ty) => {
+                                    ty == wast::core::RefType::func() || ty == wast::core::RefType::r#extern()
+                                }
+                            }
+                    })
+                {
                     let base = function.ty.inline.as_ref().map_or(0, |ty| ty.params.len());
                     let before = local_cost(&declarations, &counts, base);
                     let mut ordered = declarations.clone();
@@ -163,9 +195,6 @@ fn assemble_module(
                     let after = local_cost(&ordered, &counts, base);
                     if after < before {
                         saved = before - after;
-                        let original = declarations.iter().map(|local| local.id.unwrap().span().offset());
-                        let final_order = ordered.iter().map(|local| local.id.unwrap().span().offset());
-                        reordered.extend(original.zip(final_order));
                         declarations = ordered;
                     }
                 }
@@ -177,32 +206,35 @@ fn assemble_module(
         report.local_declarations_after += locals.len();
         if details && before > 0 {
             report.function_local_counts.push(Function {
-                function: function.id.map_or_else(
-                    || format!("@{}", function.span.offset()),
-                    |id| id.name().to_owned(),
-                ),
+                function: function
+                    .id
+                    .map_or_else(|| format!("@{}", function.span.offset()), |id| id.name().to_owned()),
                 before,
                 after: locals.len(),
                 encoding_bytes_saved: saved,
             });
         }
     }
-    // The textual checkpoint describes the input of temporary transport.
-    // Positions recorded by local pruning still refer to that checkpoint.
     if compact {
-        report.temporary_transport = if generated {
-            crate::wasm_temporaries::localize_application(fields)
-        } else {
-            crate::wasm_temporaries::localize(fields)
-        };
+        let (placement, placed) = placement::place(fields, expressions, records)?;
+        report.expression_placement = Some(placement);
+        report.temporary_transport = crate::wasm_temporaries::localize_application(fields, placed);
     }
     if release_global_markers {
         crate::wasm_compact::release_globals::mark(fields)?;
     }
+    Ok(report)
+}
+
+#[cfg(test)]
+pub(crate) fn fixture(text: &str, compact: bool, markers: bool) -> Result<(Vec<u8>, Report), String> {
+    let buffer = wast::parser::ParseBuffer::new(text).map_err(|e| e.to_string())?;
+    let module = wast::parser::parse::<Wat>(&buffer).map_err(|e| e.to_string())?;
+    let mut wat = module;
+    let mut report = prepare(&mut wat, true, compact, markers, None, &[])?;
     let wasm = wat.encode().map_err(|error| error.to_string())?;
     drop(wat);
-    drop(buffer);
-    let output = edit_declarations(&text, removed, reordered, removed_fields)?;
+
     let wasm = if compact {
         let (wasm, saved) = crate::wasm_prune::strip_debug_names(wasm)?;
         report.module_compaction.removed_debug_bytes = saved;
@@ -210,83 +242,12 @@ fn assemble_module(
     } else {
         wasm
     };
-    Ok((output.unwrap_or(text), wasm, report))
-}
-
-fn edit_declarations(
-    text: &str, mut removed: HashSet<usize>, reordered: HashMap<usize, usize>,
-    mut removed_fields: HashSet<usize>,
-) -> Result<Option<String>, String> {
-    if removed.is_empty() && reordered.is_empty() && removed_fields.is_empty() {
-        return Ok(None);
-    }
-    use crate::emission_ir::next;
-    let lexer = Lexer::new(text);
-    let mut position = 0;
-    let mut edits = Vec::new();
-    let mut declarations = HashMap::new();
-    let mut pending = removed.len() + reordered.len() + removed_fields.len();
-    while let Some(open) = next(&lexer, &mut position)? {
-        if open.kind != TokenKind::LParen {
-            continue;
-        }
-        let mut after = position;
-        let Some(keyword) = next(&lexer, &mut after)? else { break };
-        let (replacement, declaration) = if removed_fields.remove(&keyword.offset) {
-            (None, None)
-        } else if keyword.src(text) == "local" {
-            let Some(id) = next(&lexer, &mut after)? else { break };
-            let remove = removed.remove(&id.offset);
-            let replacement = reordered.get(&id.offset).copied();
-            if !remove && replacement.is_none() {
-                continue;
-            }
-            (replacement, Some(id.offset))
-        } else {
-            continue;
-        };
-        let mut depth = 1;
-        while depth > 0 {
-            match next(&lexer, &mut after)?.ok_or("unclosed emitted local declaration")?.kind {
-                TokenKind::LParen => depth += 1,
-                TokenKind::RParen => depth -= 1,
-                _ => (),
-            }
-        }
-        let span = open.offset..after;
-        if let (Some(_), Some(offset)) = (replacement, declaration) {
-            declarations.insert(offset, &text[span.clone()]);
-        }
-        edits.push((span, replacement));
-        position = after;
-        pending -= 1;
-        if pending == 0 {
-            break;
-        }
-    }
-    if pending != 0 {
-        return Err("missing emitted local declaration".into());
-    }
-    let mut output = String::with_capacity(text.len());
-    let mut copied = 0;
-    for (span, replacement) in edits {
-        output.push_str(&text[copied..span.start]);
-        if let Some(offset) = replacement {
-            output.push_str(declarations[&offset]);
-        }
-        copied = span.end;
-    }
-    output.push_str(&text[copied..]);
-    Ok(Some(output))
+    Ok((wasm, report))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{assemble, assemble_module};
-
-    fn unpruned(text: String, details: bool) -> Result<(String, Vec<u8>, super::Report), String> {
-        assemble_module(text, details, false, false, false)
-    }
+    use super::fixture;
 
     #[test]
     fn trims_only_unreferenced_named_declarations() {
@@ -295,19 +256,17 @@ mod tests {
                 (local (; comment ;) $dead i32) (local $keep i32)
                 (local.set $keep (local.get $arg)) (local.get $keep))
             (func $g (local $dead i32) (drop (local.get $dead))))"#;
-        let (text, wasm, report) = unpruned(source.into(), true).unwrap();
+        let (wasm, report) = fixture(source.as_ref(), false, false).unwrap();
         assert_eq!(report.local_declarations_before, 3);
         assert_eq!(report.local_declarations_after, 2);
-        assert!(text.contains(r#""(local $dead i32)""#));
-        assert!(!text.contains("comment"));
-        assert_eq!(wasm, wat::parse_str(&text).unwrap());
+        let expected = source.replace("(local (; comment ;) $dead i32)", "");
+        assert_eq!(wasm, wat::parse_str(expected).unwrap());
     }
 
     #[test]
     fn numeric_indices_keep_their_original_positions() {
         let source = "(module (func (result i32) (local $first i32) (local $second i32) (local.get 1)))";
-        let (text, wasm, report) = unpruned(source.into(), false).unwrap();
-        assert_eq!(text, source);
+        let (wasm, report) = fixture(source.as_ref(), false, false).unwrap();
         assert_eq!(report.local_declarations_after, 2);
         assert_eq!(wasm, wat::parse_str(source).unwrap());
     }
@@ -326,10 +285,12 @@ mod tests {
             source.push_str("(drop (local.get $n129))");
         }
         source.push_str("(local.get $n129)))");
-        let (text, wasm, report) = unpruned(source.clone(), true).unwrap();
+        let (wasm, report) = fixture(source.as_ref(), false, false).unwrap();
         assert_eq!(report.encoding_bytes_saved, 21);
-        assert!(text.find("(local $n129").unwrap() < text.find("(local $n0").unwrap());
-        assert_eq!(wasm, wat::parse_str(&text).unwrap());
+        let expected = source
+            .replace("(local $n129 i32)", "")
+            .replace("(local $n0 i32)", "(local $n129 i32)(local $n0 i32)");
+        assert_eq!(wasm, wat::parse_str(expected).unwrap());
     }
 
     #[test]
@@ -341,17 +302,17 @@ mod tests {
             (func $dead (local $l i32))
             (func $root (result i32) (call $helper))
             (export "root" (func $root)))"#;
-        let (text, wasm, report) = assemble(source.into(), false, false).unwrap();
+        let (wasm, report) = fixture(source.as_ref(), true, false).unwrap();
         assert_eq!(report.module_compaction.removed_functions, 1);
         assert_eq!(report.module_compaction.removed_globals, 1);
         assert!(report.module_compaction.removed_debug_bytes > 0);
-        assert!(!text.contains("$unused") && !text.contains("$dead"));
-        assert!(text.contains("$keep") && text.contains("$helper"));
+        let text = source
+            .replace("(global $unused i32 (i32.const 99))", "")
+            .replace("(func $dead (local $l i32))", "");
         let (reassembled, _) = crate::wasm_prune::strip_debug_names(wat::parse_str(text).unwrap()).unwrap();
         assert_eq!(wasm, reassembled);
         let numeric = r#"(module (func $keep) (func (export "root") (call 0)))"#;
-        let (text, _, report) = assemble(numeric.into(), false, false).unwrap();
-        assert_eq!(text, numeric);
+        let (_, report) = fixture(numeric, true, false).unwrap();
         assert_eq!(report.module_compaction.removed_functions, 0);
     }
 
@@ -361,7 +322,7 @@ mod tests {
             "(module (func (local $dup i32) (local $dup i32)))",
             "(module (func (drop (local.get $missing))))",
         ] {
-            assert!(unpruned(source.into(), false).is_err());
+            assert!(fixture(source, false, false).is_err());
         }
     }
 }

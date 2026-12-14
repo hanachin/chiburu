@@ -254,11 +254,12 @@ pub(crate) fn node_freezes(node: &crate::plan::Node) -> bool {
 // Keep the frozen flag in byte 3 in both the inline and shared-body layouts.
 pub(crate) const FROZEN_TAG: u32 = 1 << 24;
 
-pub(crate) const FREEZE_WAT: &str = r#"
+#[chiburu_wasm_templates::lower]
+pub(crate) fn freeze_wat() -> crate::wasm_commands::Code { r#"
 (func $string_frozen (param $p i32) (result i32)
  (i32.or (i32.le_u (local.get $p) (i32.const 64)) (i32.load8_u offset=3 (local.get $p))))
 (func $freeze_string (param $p i32) (result i32)
  (if (i32.gt_u (local.get $p) (i32.const 64))
   (then (i32.store8 offset=3 (local.get $p) (i32.const 1))))
  (local.get $p))
-"#;
+"# }

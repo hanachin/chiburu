@@ -12,7 +12,8 @@ pub enum Op {
 }
 
 impl Op {
-    pub(crate) fn wat(self, args: &[String]) -> String {
+    #[chiburu_wasm_templates::lower]
+    pub(crate) fn wat(self, args: &[crate::wasm_commands::Code]) -> crate::wasm_commands::Code {
         if self == Self::New { return format!("(call $scanner_new {} {})", args[0], args[1]); }
         let p = format!("(i32.wrap_i64 (i64.load offset=8 {}))", args[0]);
         match self {

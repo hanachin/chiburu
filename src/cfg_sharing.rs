@@ -252,9 +252,18 @@ mod tests {
         assert_eq!(layout.emitted, [0, 3, 4]);
         assert_eq!(layout.inline_successor(0), Some(1));
         assert_eq!(layout.report.concatenated_blocks, 1);
-        let output = crate::wasm::emit(&app).unwrap();
-        assert_eq!(output.emitted_control_nodes, 3);
-        assert!(output.wat.contains("(drop (i32.eqz"));
-        assert!(!output.wat.contains("(func $n1 "));
+        use wast::core::{ModuleField, FuncKind, Instruction as I};
+        let symbols = crate::wasm::Symbols::default();
+        let module = crate::wasm::lower(&app, None, &symbols).unwrap();
+        let mut dropped = false;
+        for field in module.fields() {
+            let ModuleField::Func(f) = field else { continue };
+            assert!(!f.id.is_some_and(|id| id.name() == "n1"));
+            if let FuncKind::Inline { expression, .. } = &f.kind {
+                dropped |= expression.instrs.windows(2).any(|pair| matches!(pair, [I::i32_eqz, I::drop]));
+            }
+        }
+        assert!(dropped);
+        assert_eq!(module.assemble(None).unwrap().emitted_control_nodes, 3);
     }
 }

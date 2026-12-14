@@ -1,17 +1,15 @@
 //! Size passes for closed, single-request Wasm emitted by the native lowerer.
-use super::binary::{indexed, push_leb, push_vec, Result};
+use super::binary::Result;
 
-#[path = "simplify_generated.rs"]
-mod simplify_generated;
 #[path = "arguments.rs"]
 mod arguments;
 #[path = "families.rs"]
 mod families;
+#[path = "simplify_generated.rs"]
+mod simplify_generated;
 use serde::Serialize;
 use std::{collections::HashMap, ops::Range};
-use wasmparser::{BlockType, ExternalKind, FunctionBody, Operator, OperatorsReader, Parser, Payload,
-    ValType, Validator, WasmFeatures};
-
+use wasmparser::{ExternalKind, ValType, Validator, WasmFeatures};
 #[derive(Default, Serialize)]
 pub struct Report {
     input_bytes: usize,
@@ -41,108 +39,19 @@ struct Round {
     removed_globals: usize,
 }
 
-struct Module<'a> {
-    bytes: &'a [u8],
-    sections: [Option<&'a [u8]>; 13],
-    imports: usize,
-    imported_signatures: Vec<u32>,
-    types: Vec<wasmparser::FuncType>,
-    signatures: Vec<u32>,
-    bodies: Vec<FunctionBody<'a>>,
-    globals: Vec<Range<usize>>,
-    exports: Vec<wasmparser::Export<'a>>,
-    entry: usize,
-}
-
+#[path = "resolved.rs"]
+mod resolved;
+use resolved::{Body, Module};
+use std::sync::Arc;
+use wasm_encoder::{BlockType, Instruction as Operator};
 fn read<T>(result: wasmparser::Result<T>) -> Result<T> {
     result.map_err(|error| error.to_string())
-}
-
-fn offsets(range: Range<u64>) -> Range<usize> {
-    range.start as usize..range.end as usize
 }
 
 fn validator() -> Validator {
     // No proposals that add function or global index operands other than the
     // numeric instruction set, direct calls, and reference types checked below.
     Validator::new_with_features(WasmFeatures::WASM2)
-}
-
-impl<'a> Module<'a> {
-    fn parse(bytes: &'a [u8]) -> Result<Self> {
-        let mut module = Self {
-            bytes,
-            sections: [None; 13],
-            imports: 0,
-            imported_signatures: Vec::new(),
-            types: Vec::new(),
-            signatures: Vec::new(),
-            bodies: Vec::new(),
-            globals: Vec::new(),
-            exports: Vec::new(),
-            entry: usize::MAX,
-        };
-        for part in Parser::new(0).parse_all(bytes) {
-            let part = read(part)?;
-            if let Some((id, range)) = part.as_section() {
-                if !matches!(id, 1 | 2 | 3 | 5 | 6 | 7 | 10 | 11 | 12) {
-                    return Err(format!("unsupported generated Wasm section {id}"));
-                }
-                module.sections[usize::from(id)] = Some(&bytes[offsets(range)]);
-            }
-            match part {
-                Payload::TypeSection(reader) => {
-                    for ty in reader.into_iter_err_on_gc_types() {
-                        let ty = read(ty)?;
-                        if ty.params().iter().chain(ty.results()).any(|ty| matches!(ty, ValType::Ref(_))) {
-                            return Err("reference in function signature".into());
-                        }
-                        module.types.push(ty);
-                    }
-                }
-                Payload::ImportSection(reader) => {
-                    for entry in reader.into_imports() {
-                        let wasmparser::TypeRef::Func(ty) = read(entry)?.ty else {
-                            return Err("non-function import".into());
-                        };
-                        module.imported_signatures.push(ty);
-                        module.imports += 1;
-                    }
-                }
-                Payload::FunctionSection(reader) => {
-                    for signature in reader {
-                        module.signatures.push(read(signature)?);
-                    }
-                }
-                Payload::GlobalSection(reader) => {
-                    let mut reader = reader.into_iter();
-                    loop {
-                        let start = reader.original_position() as usize;
-                        let Some(global) = reader.next() else { break };
-                        if matches!(read(global)?.ty.content_type, ValType::Ref(_)) {
-                            return Err("reference global".into());
-                        }
-                        module.globals.push(start..reader.original_position() as usize);
-                    }
-                }
-                Payload::ExportSection(reader) => {
-                    for export in reader {
-                        let export = read(export)?;
-                        if export.name == "wit_call" && export.kind == ExternalKind::Func {
-                            module.entry = export.index as usize;
-                        }
-                        module.exports.push(export);
-                    }
-                }
-                Payload::CodeSectionEntry(body) => module.bodies.push(body),
-                _ => (),
-            }
-        }
-        if module.entry < module.imports || module.entry >= module.imports + module.bodies.len() {
-            return Err("no defined wit_call export".into());
-        }
-        Ok(module)
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -166,16 +75,15 @@ struct Cache {
 }
 
 fn scan_function(
-    body: &FunctionBody<'_>,
+    body: &Body<'_>,
     signature: &wasmparser::FuncType,
     calls: &mut Vec<Call>,
     globals: &mut [usize],
 ) -> Result<Function> {
-    use Operator::*;
-    let no_locals = read(body.get_locals_reader())?.get_count() == 0;
-    let mut reader = read(body.get_operators_reader())?;
-    let start = reader.original_position() as usize;
-    let end = body.range().end as usize - 1;
+    use wasm_encoder::Instruction::*;
+    let no_locals = body.locals.is_empty();
+    let start = 0;
+    let end = body.ops.len() - 1;
     let mut can_move = no_locals && signature.params().is_empty();
     let mut cache_shape = can_move && signature.results() == [ValType::I32];
     let mut depth = 0;
@@ -186,15 +94,13 @@ fn scan_function(
     let mut suffix = std::collections::VecDeque::new();
     let mut n = 0;
     let mut done = 0;
-    while !reader.eof() {
-        let offset = reader.original_position() as usize;
-        let op = read(reader.read())?;
-        match &op {
-            Call { function_index } => calls.push(self::Call {
+    for (offset, op) in body.ops.iter().enumerate() {
+        match op {
+            Call(function_index) => calls.push(self::Call {
                 target: *function_index as usize,
                 in_loop: loop_depth.is_some(),
             }),
-            GlobalGet { global_index } | GlobalSet { global_index } => {
+            GlobalGet(global_index) | GlobalSet(global_index) => {
                 globals[*global_index as usize] += 1;
             }
             Loop { .. } => {
@@ -220,46 +126,57 @@ fn scan_function(
             _ => (),
         }
         if cache_shape && n < 3 {
-            cache_shape = match (&op, n) {
-                (GlobalGet { global_index }, 0) => {
+            cache_shape = match (op, n) {
+                (GlobalGet(global_index), 0) => {
                     done = *global_index as usize;
                     true
                 }
                 (I32Eqz, 1) => true,
-                (If { blockty: BlockType::Empty }, 2) => true,
+                (If(BlockType::Empty), 2) => true,
                 _ => false,
             };
             if cache_shape && n == 2 {
-                payload_start = reader.original_position() as usize;
+                payload_start = offset + 1;
             }
         } else if cache_shape {
             if suffix.len() == 6 {
                 suffix.pop_front();
             }
-            suffix.push_back((offset, op));
+            suffix.push_back((offset, op.clone()));
         }
         n += 1;
     }
     let cache = if cache_shape {
         let suffix = suffix.make_contiguous();
         let cache_tail = match suffix {
-            [(payload_end, GlobalSet { global_index: value }),
-             (_, I32Const { value: 1 }), (_, GlobalSet { global_index: mark }),
-             (guard, End), (_, GlobalGet { global_index: load }), (last, End)]
-                if value == load && *value as usize != done && *mark as usize == done
-                    && *last == end && *guard == guard_end =>
-                Some((*payload_end, *value as usize, Some(done), 10)),
-            [.., (payload_end, GlobalSet { global_index: value }),
-             (guard, End), (_, GlobalGet { global_index: load }), (last, End)]
+            [(payload_end, GlobalSet(value)), (_, I32Const(1)), (_, GlobalSet(mark)), (guard, End), (_, GlobalGet(load)), (last, End)]
+                if value == load
+                    && *value as usize != done
+                    && *mark as usize == done
+                    && *last == end
+                    && *guard == guard_end =>
+            {
+                Some((*payload_end, *value as usize, Some(done), 10))
+            }
+            [.., (payload_end, GlobalSet(value)), (guard, End), (_, GlobalGet(load)), (last, End)]
                 if value == load && *value as usize == done && *last == end && *guard == guard_end =>
-                Some((*payload_end, *value as usize, None, 8)),
+            {
+                Some((*payload_end, *value as usize, None, 8))
+            }
             _ => None,
         };
-        cache_tail.filter(|&(_, _, _, minimum)| n >= minimum).map(|(payload_end, value, done, minimum)| {
-            let payload = payload_start..payload_end;
-            let constant = n == minimum && body.as_bytes()[payload.start - body.range().start as usize] == 0x41;
-            Cache { payload, value, done, constant }
-        })
+        cache_tail
+            .filter(|&(_, _, _, minimum)| n >= minimum)
+            .map(|(payload_end, value, done, minimum)| {
+                let payload = payload_start..payload_end;
+                let constant = n == minimum && matches!(body.ops[payload.start], I32Const(_));
+                Cache {
+                    payload,
+                    value,
+                    done,
+                    constant,
+                }
+            })
     } else {
         None
     };
@@ -271,9 +188,8 @@ fn scan_function(
     })
 }
 
-struct Rewrite<'a> {
-    module: Module<'a>,
-    functions: Vec<Function>,
+struct Rewrite<'m, 'a> {
+    module: &'m Module<'a>,
     aliases: Vec<usize>,
     code: Vec<Range<usize>>,
     call_counts: Vec<usize>,
@@ -282,8 +198,8 @@ struct Rewrite<'a> {
     global_ids: Vec<usize>,
 }
 
-impl<'a> Rewrite<'a> {
-    fn plan(module: Module<'a>, report: &mut Round) -> Result<Self> {
+impl<'m, 'a> Rewrite<'m, 'a> {
+    fn plan(module: &'m Module<'a>, report: &mut Round) -> Result<Self> {
         let count = module.bodies.len();
         let mut calls = Vec::new();
         let mut raw_globals = vec![0; module.globals.len()];
@@ -325,8 +241,7 @@ impl<'a> Rewrite<'a> {
         }
 
         let is_private_cache_slot = |index: usize, references: usize| {
-            raw_globals[index] == references
-                && module.bytes[module.globals[index].clone()] == [0x7f, 1, 0x41, 0, 0x0b]
+            raw_globals[index] == references && module.globals[index] == [0x7f, 1, 0x41, 0, 0x0b]
         };
         let mut code = Vec::with_capacity(count);
         let mut aliases = Vec::with_capacity(count);
@@ -344,13 +259,17 @@ impl<'a> Rewrite<'a> {
             };
             // Local declarations are part of a function's identity. A removed
             // cache has no locals, and its payload is the complete new body.
-            let body_start = module.bodies[index].range().start as usize;
+            let body = &module.bodies[index];
             let key = (
                 module.signatures[index],
-                &module.bytes[body_start..function.instructions.start],
-                &module.bytes[range.clone()],
+                body.declarations(),
+                body.encoded(range.clone()),
             );
-            let alias = if public[index] { index } else { *bodies.entry(key).or_insert(index) };
+            let alias = if public[index] {
+                index
+            } else {
+                *bodies.entry(key).or_insert(index)
+            };
             report.shared_functions += usize::from(alias != index);
             aliases.push(alias);
             code.push(range);
@@ -375,62 +294,81 @@ impl<'a> Rewrite<'a> {
             }
         }
 
-        let inline: Vec<_> = functions.iter().enumerate().map(|(index, function)| {
-            // A small, branch-free body with no locals can be substituted in
-            // the operand stack at its only call, even when that call is in a loop.
-            call_counts[index] == 1 && !public[index] && function.inlinable && code[index].len() <= 64
-        }).collect();
+        let inline: Vec<_> = functions
+            .iter()
+            .enumerate()
+            .map(|(index, function)| {
+                // A small, branch-free body with no locals can be substituted in
+                // the operand stack at its only call, even when that call is in a loop.
+                call_counts[index] == 1
+                    && !public[index]
+                    && function.inlinable
+                    && module.bodies[index].encoded(code[index].clone()).len() <= 64
+            })
+            .collect();
         report.inlined_functions = inline.iter().filter(|&&inline| inline).count();
-        report.unused_functions = call_counts.iter().enumerate()
-            .filter(|&(i, &count)| count == 0 && aliases[i] == i).count();
+        report.unused_functions = call_counts
+            .iter()
+            .enumerate()
+            .filter(|&(i, &count)| count == 0 && aliases[i] == i)
+            .count();
         Ok(Self {
-            module, functions, aliases, code, call_counts, inline,
-            function_ids: vec![usize::MAX; count], global_ids: Vec::new(),
+            module,
+            aliases,
+            code,
+            call_counts,
+            inline,
+            function_ids: vec![usize::MAX; count],
+            global_ids: Vec::new(),
         })
     }
 
-    fn operators(&self, index: usize) -> Result<OperatorsReader<'a>> {
-        let mut reader = read(self.module.bodies[index].get_operators_reader())?;
-        while (reader.original_position() as usize) < self.code[index].start {
-            read(reader.read())?;
-        }
-        Ok(reader)
+    fn operators(&self, index: usize) -> &[Operator<'a>] {
+        &self.module.bodies[index].ops[self.code[index].clone()]
     }
 
-    fn encode_body(&self, index: usize, output: &mut Vec<u8>) -> Result<()> {
-        let body_start = self.module.bodies[index].range().start as usize;
-        output.extend_from_slice(&self.module.bytes[body_start..self.functions[index].instructions.start]);
-        let mut pending = vec![(self.operators(index)?, self.code[index].end)];
-        while let Some((reader, end)) = pending.last_mut() {
-            let start = reader.original_position() as usize;
-            if start == *end {
+    fn rewrite(&self, index: usize) -> Arc<Body<'a>> {
+        let original = &self.module.bodies[index];
+        // Retain both the instructions and their layout when renumbering
+        // leaves the function unchanged. Most late folding rounds are sparse.
+        if self.code[index] == (0..original.ops.len() - 1)
+            && !self.operators(index).iter().any(|op| match *op {
+                Operator::Call(id) if id as usize >= self.module.imports => {
+                    let target = self.aliases[id as usize - self.module.imports];
+                    self.inline[target] || self.function_ids[target] != id as usize
+                }
+                Operator::GlobalGet(id) | Operator::GlobalSet(id) => self.global_ids[id as usize] != id as usize,
+                _ => false,
+            })
+        {
+            return original.clone();
+        }
+        let mut ops = Vec::with_capacity(original.ops.len());
+        let mut pending = vec![self.operators(index).iter()];
+        while let Some(iter) = pending.last_mut() {
+            let Some(op) = iter.next() else {
                 pending.pop();
                 continue;
-            }
-            match read(reader.read())? {
-                Operator::Call { function_index } => {
-                    let raw_target = function_index as usize;
-                    if let Some(target) = raw_target.checked_sub(self.module.imports) {
-                        let target = self.aliases[target];
-                        if self.inline[target] {
-                            pending.push((self.operators(target)?, self.code[target].end));
-                        } else {
-                            indexed(output, 0x10, self.function_ids[target]);
-                        }
+            };
+            match *op {
+                Operator::Call(id) if id as usize >= self.module.imports => {
+                    let target = self.aliases[id as usize - self.module.imports];
+                    if self.inline[target] {
+                        pending.push(self.operators(target).iter());
                     } else {
-                        indexed(output, 0x10, raw_target);
+                        ops.push(Operator::Call(self.function_ids[target] as u32));
                     }
                 }
-                Operator::GlobalGet { global_index } => indexed(output, 0x23, self.global_ids[global_index as usize]),
-                Operator::GlobalSet { global_index } => indexed(output, 0x24, self.global_ids[global_index as usize]),
-                _ => output.extend_from_slice(&self.module.bytes[start..reader.original_position() as usize]),
+                Operator::GlobalGet(id) => ops.push(Operator::GlobalGet(self.global_ids[id as usize] as u32)),
+                Operator::GlobalSet(id) => ops.push(Operator::GlobalSet(self.global_ids[id as usize] as u32)),
+                _ => ops.push(op.clone()),
             }
         }
-        output.push(0x0b);
-        Ok(())
+        ops.push(Operator::End);
+        Arc::new(Body::new(original.locals.clone(), ops))
     }
 
-    fn finish(mut self, report: &mut Round) -> Result<Vec<u8>> {
+    fn finish(mut self, report: &mut Round) -> Result<Module<'a>> {
         let mut globals = vec![0; self.module.globals.len()];
         for export in &self.module.exports {
             if export.kind == ExternalKind::Global {
@@ -445,10 +383,9 @@ impl<'a> Rewrite<'a> {
             if !self.inline[i] {
                 order.push(i);
             }
-            let mut reader = self.operators(i)?;
-            while (reader.original_position() as usize) < self.code[i].end {
-                match read(reader.read())? {
-                    Operator::GlobalGet { global_index } | Operator::GlobalSet { global_index } => {
+            for op in self.operators(i) {
+                match *op {
+                    Operator::GlobalGet(global_index) | Operator::GlobalSet(global_index) => {
                         globals[global_index as usize] += 1;
                     }
                     _ => (),
@@ -469,67 +406,37 @@ impl<'a> Rewrite<'a> {
         }
         report.removed_globals = globals.len() - global_order.len();
 
-        let mut signatures = Vec::new();
-        let mut code = Vec::new();
-        let mut body = Vec::new();
-        push_leb(&mut signatures, order.len());
-        push_leb(&mut code, order.len());
-        for index in order {
-            push_leb(&mut signatures, self.module.signatures[index] as usize);
-            body.clear();
-            self.encode_body(index, &mut body)?;
-            push_vec(&mut code, &body);
-        }
-
-        let mut global_section = Vec::new();
-        push_leb(&mut global_section, global_order.len());
-        for index in global_order {
-            global_section.extend_from_slice(&self.module.bytes[self.module.globals[index].clone()]);
-        }
-        let mut exports = Vec::new();
-        push_leb(&mut exports, self.module.exports.len());
-        for export in &self.module.exports {
-            push_vec(&mut exports, export.name.as_bytes());
-            let index = export.index as usize;
-            let (kind, id) = match export.kind {
-                ExternalKind::Func if index >= self.module.imports => (0, self.function_ids[index - self.module.imports]),
-                ExternalKind::Func => (0, index),
-                ExternalKind::Memory => (2, index),
-                ExternalKind::Global => (3, self.global_ids[index]),
-                _ => return Err("unsupported export".into()),
-            };
-            indexed(&mut exports, kind, id);
-        }
-
-        let mut output = self.module.bytes[..8].to_vec();
-        for id in [1, 2, 3, 5, 6, 7, 12, 10, 11] {
-            let replacement = match id {
-                3 => Some(signatures.as_slice()),
-                6 if self.module.sections[6].is_some() => Some(global_section.as_slice()),
-                7 => Some(exports.as_slice()),
-                10 => Some(code.as_slice()),
-                _ => self.module.sections[id],
-            };
-            if let Some(section) = replacement {
-                output.push(id as u8);
-                push_vec(&mut output, section);
+        let mut output = self.module.clone();
+        output.signatures = order.iter().map(|&i| self.module.signatures[i]).collect();
+        output.bodies = order.iter().map(|&i| self.rewrite(i)).collect();
+        output.starts = global_order.iter().map(|&i| self.module.starts[i]).collect();
+        output.globals = global_order.iter().map(|&i| self.module.globals[i].clone()).collect();
+        for e in &mut output.exports {
+            let i = e.index as usize;
+            match e.kind {
+                ExternalKind::Func if i >= self.module.imports => {
+                    e.index = self.function_ids[i - self.module.imports] as u32
+                }
+                ExternalKind::Global => e.index = self.global_ids[i] as u32,
+                _ => (),
             }
         }
+        output.refresh()?;
         Ok(output)
     }
 }
-
-fn fold_functions(input: &mut Vec<u8>, rounds: &mut Vec<Round>) -> Result<()> {
+fn fold_functions(module: &mut Module<'_>, rounds: &mut Vec<Round>) -> Result<()> {
     loop {
-        let module = Module::parse(input)?;
-        let mut stats = Round { input_bytes: input.len(), ..Round::default() };
+        let mut stats = Round {
+            input_bytes: module.size(),
+            ..Round::default()
+        };
         let output = Rewrite::plan(module, &mut stats)?.finish(&mut stats)?;
-        stats.output_bytes = output.len();
-        if output.len() >= input.len() {
+        stats.output_bytes = output.size();
+        if stats.output_bytes >= stats.input_bytes {
             break;
         }
-        read(validator().validate_all(&output))?;
-        *input = output;
+        *module = output;
         rounds.push(stats);
     }
     Ok(())
@@ -543,64 +450,98 @@ pub fn optimize_for_static(input: Vec<u8>) -> Result<(Vec<u8>, Report)> {
     optimize_with_packing(input, false)
 }
 
-pub(crate) fn optimize_with_packing(mut input: Vec<u8>, pack_initial_data: bool) -> Result<(Vec<u8>, Report)> {
-    let mut report = Report {
-        input_bytes: input.len(), output_bytes: input.len(), ..Report::default()
+pub(crate) fn optimize_with_packing(input: Vec<u8>, pack_initial_data: bool) -> Result<(Vec<u8>, Report)> {
+    let bytes = input.len();
+    let module = match Module::parse(&input) {
+        Ok(m) => m,
+        Err(reason) => {
+            return Ok((
+                input,
+                Report {
+                    input_bytes: bytes,
+                    output_bytes: bytes,
+                    skipped: Some(reason),
+                    ..Report::default()
+                },
+            ))
+        }
     };
-    if let Err(reason) = Module::parse(&input) {
-        report.skipped = Some(reason);
-        return Ok((input, report));
-    }
     read(validator().validate_all(&input))?;
-    let (simplified, stats) = simplify_generated::simplify(&Module::parse(&input)?)?;
-    if simplified.len() < input.len() && validator().validate_all(&simplified).is_ok() {
-        input = simplified;
+    let (plan, report) = optimize_module(module, pack_initial_data)?;
+    Ok((plan.encode()?, report))
+}
+pub(crate) fn optimize_ast(
+    module: &mut wast::core::Module<'_>,
+    markers: bool,
+) -> Result<(super::ReleasePlan, Report)> {
+    let mut resolved = Module::resolve(module)?;
+    super::release_globals::check_resolved(&resolved.globals, &mut resolved.exports, markers)?;
+    module.kind = wast::core::ModuleKind::Text(Vec::new());
+    optimize_module(resolved, false)
+}
+fn optimize_module(mut module: Module<'_>, pack_initial_data: bool) -> Result<(super::ReleasePlan, Report)> {
+    let mut report = Report {
+        input_bytes: module.size(),
+        ..Report::default()
+    };
+    let (simplified, stats) = simplify_generated::simplify(&module)?;
+    if simplified.size() < module.size() {
+        module = simplified;
         report.simplification = Some(stats);
     }
-    fold_functions(&mut input, &mut report.rounds)?;
-    while let Some((output, stats)) = arguments::project(&Module::parse(&input)?)? {
-        if output.len() >= input.len() {
+    fold_functions(&mut module, &mut report.rounds)?;
+    while let Some((output, stats)) = arguments::project(&module)? {
+        if output.size() >= module.size() {
             break;
         }
-        read(validator().validate_all(&output))?;
-        input = output;
+        module = output;
         report.argument_rounds += 1;
         if let Some(total) = &mut report.arguments {
             total.extend(stats);
         } else {
             report.arguments = Some(stats);
         }
-        fold_functions(&mut input, &mut report.rounds)?;
+        fold_functions(&mut module, &mut report.rounds)?;
     }
-    // Run the full binary passes on the smaller shared module. Their
-    // decoded working set would be much larger on the unshared module.
+    // Delay control-flow outlining until similar specializations have shared their bodies.
     const POST_SHARING_LIMIT: usize = 8 * 1024 * 1024;
-    let module = Module::parse(&input)?;
-    let mut best: Option<(Vec<u8>, families::Report, Option<super::Report>)> = None;
+    let size = module.size();
+    let mut best: Option<(super::ReleasePlan, families::Report, Option<super::Report>)> = None;
     for (literals, indexed_rows, packed) in [
-        (false, false, false), (true, false, false), (true, true, false), (true, true, true),
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
     ] {
-        let Some((mut output, stats)) = families::share(&module, literals, indexed_rows, packed)? else { continue };
-        if output.len() >= input.len() {
+        let Some((mut output, stats)) = families::share(&module, literals, indexed_rows, packed)? else {
+            continue;
+        };
+        if output.size() >= size {
             continue;
         }
-        read(validator().validate_all(&output))?;
-        let late = if output.len() <= POST_SHARING_LIMIT {
-            let (compacted, late) = super::optimize_shared(&output, pack_initial_data)?;
-            output = compacted;
-            Some(late)
-        } else {
-            None
-        };
+        let mut late = None;
+        if output.size() <= POST_SHARING_LIMIT {
+            let mut stats = super::Report::new(output.size());
+            super::run_passes(&mut output, &mut stats, super::Profile::Shared)?;
+            late = Some(stats);
+        }
+        let mut output = super::ReleasePlan(output);
+        if pack_initial_data {
+            if let Some(late) = &mut late {
+                output.pack(late)?;
+            }
+        }
         if best.as_ref().is_none_or(|(current, _, _)| output.len() < current.len()) {
             best = Some((output, stats, late));
         }
     }
-    if let Some((output, shared, late)) = best {
-        input = output;
+    let input = if let Some((output, shared, late)) = best {
         report.shared_bodies = Some(shared);
         report.post_sharing = late;
-    }
+        output
+    } else {
+        super::ReleasePlan(module.layout())
+    };
     report.output_bytes = input.len();
     Ok((input, report))
 }
@@ -611,7 +552,8 @@ mod tests {
 
     #[test]
     fn removes_private_single_use_cache_but_keeps_loop_and_initialized_state() {
-        let input = wat::parse_str(r#"(module
+        let input = wat::parse_str(
+            r#"(module
           (global $source (mut i32) (i32.const 7))
           (global $value1 (mut i32) (i32.const 0))
           (global $value2 (mut i32) (i32.const 0))
@@ -641,7 +583,9 @@ mod tests {
               (drop (call $repeated))
               (global.set $source (i32.const 13))
               (br_if $again (local.tee $count (i32.sub (local.get $count) (i32.const 1)))))
-            (i32.add (call $already_cached) (i32.add (call $a) (call $b)))))"#).unwrap();
+            (i32.add (call $already_cached) (i32.add (call $a) (call $b)))))"#,
+        )
+        .unwrap();
         let (input, _) = crate::wasm_prune::strip_debug_names(input).unwrap();
         let (output, report) = optimize(input.clone()).unwrap();
         assert!(output.len() < input.len());
@@ -653,14 +597,95 @@ mod tests {
 
     #[test]
     fn leaves_function_table_indices_unmodified() {
-        let input = wat::parse_str(r#"(module
+        let input = wat::parse_str(
+            r#"(module
           (table 1 funcref)
           (elem (i32.const 0) $target)
           (func $target)
-          (func (export "wit_call") (call $target)))"#).unwrap();
+          (func (export "wit_call") (call $target)))"#,
+        )
+        .unwrap();
         let (input, _) = crate::wasm_prune::strip_debug_names(input).unwrap();
         let (output, report) = optimize(input.clone()).unwrap();
         assert_eq!(input, output);
         assert!(report.skipped.is_some());
+    }
+}
+
+/// Decoder templates are closed modules. Their internal calls become
+/// references to the corresponding helper indices in the destination.
+pub(super) fn template(code: &crate::wasm_commands::Code, base: usize) -> Result<Vec<super::sequence::Sequence>> {
+    use super::sequence::{indexed, Sequence};
+    use wast::core::{FuncKind, ModuleField, ModuleKind};
+    let arena = bumpalo::Bump::new();
+    let (wast::Wat::Module(mut module), _) = crate::wasm_commands::module(&arena, code)? else {
+        return Err("expected decoder module".into());
+    };
+    module.resolve().map_err(|e| e.to_string())?;
+    let ModuleKind::Text(fields) = module.kind else {
+        return Err("expected decoder fields".into());
+    };
+    let mut bodies = vec![];
+    for field in fields {
+        if let ModuleField::Func(f) = field {
+            let FuncKind::Inline { locals, expression } = f.kind else {
+                return Err("imported decoder".into());
+            };
+            let body = resolved::lower_body(&locals, &expression)?;
+            let mut seq = Sequence::declarations(&body.locals);
+            for (i, op) in body.ops.iter().enumerate() {
+                if let Operator::Call(index) = op {
+                    indexed(&mut seq, 0x10, base + *index as usize);
+                } else {
+                    seq.copy(&body.node(i), body.encoded(i..i + 1));
+                }
+            }
+            bodies.push(seq);
+        }
+    }
+    Ok(bodies)
+}
+
+#[cfg(test)]
+mod direct_tests {
+    use super::*;
+
+    #[test]
+    fn resolved_layout_matches_encoder_and_binary_input_adapter() {
+        let text = r#"(module
+          (import "host" "touch" (func $touch (param i32)))
+          (memory (export "memory") 1 10)
+          (data (i32.const 32) "abc")
+          (data $more "xyz")
+          (global $heap (export "__chiburu_global:heap") (mut i32) (i32.const 512))
+          (global $used (export "__chiburu_global:used") (mut i32) (i32.const 0))
+          (func $a (param i32) (result i32) local.get 0 i32.const -129 i32.add)
+          (func $b (param i32) (result i32) local.get 0 i32.const -129 i32.add)
+          (func (export "wit_call") (param i32) (result i32)
+            (local i32 i64 i32)
+            i32.const 0 i32.const 0 i32.const 3 memory.init $more
+            data.drop $more
+            block block local.get 0 br_table 0 1 1 end local.get 0 call $touch end
+            local.get 0 call $a local.get 0 call $b i32.add))"#;
+        let buffer = wast::parser::ParseBuffer::new(text).unwrap();
+        let wast::Wat::Module(mut module) = wast::parser::parse(&buffer).unwrap() else {
+            unreachable!()
+        };
+        let (original, _) = crate::wasm_prune::strip_debug_names(wat::parse_str(text).unwrap()).unwrap();
+        let resolved = Module::resolve(&mut module).unwrap();
+        assert_eq!(resolved.size(), original.len());
+        assert_eq!(resolved.encode(), original);
+        let (plan, report) = optimize_module(resolved, false).unwrap();
+        let (bytes, _) = optimize_for_static(original).unwrap();
+        assert_eq!(plan.encode().unwrap(), bytes);
+        assert_eq!(report.output_bytes, bytes.len());
+        let output = plan.finish(true).unwrap();
+        assert_eq!(output.roles, ["heap", "used"]);
+        assert_eq!(output.report["output_bytes"], output.wasm.len());
+        assert!(output.wasm.len() <= bytes.len());
+        assert!(!output.wasm.windows(16).any(|part| part == b"__chiburu_global"));
+        let decoded = super::super::binary::Module::parse(&output.wasm).unwrap();
+        assert!(decoded.fixed_data_layout);
+        assert_eq!(decoded.encode(), output.wasm);
     }
 }

@@ -9,14 +9,13 @@ use std::{collections::{BTreeMap, BTreeSet, HashSet}, rc::Rc};
 
 pub const BINDING: &str = include_str!("returning_boundary/app.mjs");
 const LIMIT: usize = 1 << 20;
-const PROFILE_METHOD: &str = "Encoding#ascii_compatible?";
 const ADAPTERS: &[&str] = &[
     "Host", "Host::Rack", "Host::Rack::Application", "Host::Rack::ApplicationCodec",
     "Host::Rack::Input", "Host::Rack::Errors", "Host::Stdio", "SingletonClass:Host::Stdio",
 ];
 
 pub struct Output {
-    pub wat: String,
+    pub release_plan: crate::wasm_compact::ReleasePlan,
     pub wasm: Vec<u8>,
     pub proof: J,
 }
@@ -178,8 +177,9 @@ pub fn select_boundary(
         Step::ArrayCall { array, .. } if matches!(steps[*array], Step::ArrayOpen(_)))).count();
     let saved_writes = saved_writes_for(&analyzer.steps, 0)
         + rescued.as_ref().map_or(0, |arm| saved_writes_for(&arm.steps, arm.guard + 1));
-    let (wat, wasm) = emit::lower(&analyzer.fields, &analyzer.steps, &prefix, &parts, binary, release_global_markers,
+    let (wasm, release_plan) = emit::lower(&analyzer.fields, &analyzer.steps, &prefix, &parts, binary, release_global_markers,
         rescued.as_ref(), &aot_string_methods)?;
+
     let runtime_dynamic_imports = usize::from(string_import) + usize::from(!array_sites.is_empty());
     let backend = if runtime_dynamic_imports == 0 { "static-aot" } else { "aot-with-vm" };
     let mut proof = json!({
@@ -207,7 +207,7 @@ pub fn select_boundary(
     if let Some(arm) = rescued {
         proof["rescue_site"] = json!({"site": arm.guard, "class": arm.class});
     }
-    Ok(Output { wat, wasm, proof })
+    Ok(Output { wasm, proof, release_plan })
 }
 
 fn collect_arrays(steps: &[Step], first: usize, offset: usize, sites: &mut BTreeMap<usize, String>,
@@ -327,13 +327,18 @@ fn admit_boundary(world: &mut World, baseline: &World, binary: bool) -> Result<V
 fn admit_open_dispatch(
     world: &mut World, baseline: &World, contracts: &mut Contracts, facts: &mut Vec<J>,
 ) -> Result<(), String> {
-    let encoding = pin(include_str!("contracts/encoding_profile.json"), include_bytes!("contracts/encoding_profile.rb"))?;
+    let encoding = pin(include_str!("contracts/encoding_profile.json"), include_bytes!("../compiler/ruby/host/core-profile.rb"))?;
     let mut owners: HashSet<String> = ["Class", "Module", "Enumerator", "NilClass", "TrueClass", "FalseClass",
         "Object", "Kernel", "Array", "Hash", "String", "Integer", "Enumerable", "Comparable"]
         .into_iter().map(str::to_owned).collect();
     let core = world.snapshot["core_methods"].as_object().ok_or("core methods missing")?;
     let original_core = baseline.snapshot["core_methods"].as_object().ok_or("reference core methods missing")?;
-    let missing: Vec<_> = original_core.keys().filter(|key| !core.contains_key(*key)).collect();
+    // Installing a Ruby profile body removes the corresponding core entry.
+    // Require an exact method body and dispatch check below for each replacement.
+    let profile = encoding["methods"].as_object().ok_or("encoding profile methods")?;
+    let missing: Vec<_> = original_core.keys().filter(|key| {
+        !core.contains_key(*key) && !(profile.contains_key(*key) && world.snapshot["methods"][*key].is_u64())
+    }).collect();
     let added: Vec<_> = core.keys().filter(|key| !original_core.contains_key(*key)).collect();
     if !missing.is_empty() || !added.is_empty() {
         return Err(format!("returning core method set changed (missing {missing:?}, added {added:?})"));
@@ -341,21 +346,52 @@ fn admit_open_dispatch(
     let variants = World::new(serde_json::from_str(include_str!("contracts/returning_core_variants.json"))
         .map_err(|e| format!("invalid returning core contract: {e}"))?)?;
     let mut variant_contracts = Contracts::new(variants.clone());
+    let sources = World::new(serde_json::from_str(include_str!("contracts/core_source_variants.json"))
+        .map_err(|e| format!("invalid core source contract: {e}"))?)?;
+    let mut source_contracts = Contracts::new(sources.clone());
     for (key, id) in core {
         let (owner, _) = key.split_once('#').ok_or("core method key")?;
         owners.insert(owner.into());
         let current = id.as_u64().ok_or("core method ID")?;
         let original = original_core.get(key).and_then(J::as_u64).ok_or("reference core method name")?;
         if let Err(error) = contracts.body(world, current, original) {
-            let variant = variants.snapshot["core_methods"][key].as_u64().ok_or(error)?;
-            variant_contracts.body(world, current, variant)?;
+            // Source builds can use the original, unlinked helper bodies.
+            // Compare the complete pinned child/fixed-call graph in either case.
+            let source = match key.as_str() {
+                "String#__string_set" | "String#__string_sets" | "String#__string_translate" => {
+                    let name = format!("__core_ruby_{}", key.trim_start_matches("String#__"));
+                    let fixed = &world.snapshot["core_fixed_definitions"][&name];
+                    let reference = &sources.snapshot["core_fixed_definitions"][&name];
+                    if fixed["id"] == current && fixed["name"] == name && fixed["owner"] == "String"
+                        && reference["name"] == name && reference["owner"] == "String"
+                    { reference["id"].as_u64() } else { None }
+                }
+                _ => sources.snapshot["core_methods"][key].as_u64(),
+            };
+            if !source.is_some_and(|id| source_contracts.body(world, current, id).is_ok()) {
+                let variant = variants.snapshot["core_methods"][key].as_u64().ok_or(error)?;
+                variant_contracts.body(world, current, variant).map_err(|e| format!("{key}: {e}"))?;
+            }
             facts.push(json!({"extension": "returning core body variant", "method": key}));
         }
     }
     owners.extend(owners.iter().filter(|name| !name.starts_with("SingletonClass:"))
         .map(|name| format!("SingletonClass:{name}")).collect::<Vec<_>>());
     for owner in owners.iter().filter(|name| world.classes.contains_key(*name)) {
-        same_ancestry(world, baseline, owner)?;
+        // The baseline has no singleton for Encoding until the profile
+        // defines Encoding.name_list. Check its exact parent and mixins.
+        if owner == "SingletonClass:Encoding" && !baseline.classes.contains_key(owner) {
+            let class = &world.classes[owner];
+            if class["singleton_of"] != "Encoding" || world.classes["Encoding"]["singleton_class"] != *owner
+                || relation(world, &class["super"])? != "SingletonClass:Object"
+                || ["includes", "prepends", "undefined_methods", "removed_native_methods"].iter()
+                    .any(|key| !class[*key].is_null())
+            {
+                return Err("returning encoding profile ancestry changed".into());
+            }
+        } else {
+            same_ancestry(world, baseline, owner)?;
+        }
     }
     // Runtime selectors can reach aliases and closures through these owners.
     let mut protected = owners.clone();
@@ -381,28 +417,31 @@ fn admit_open_dispatch(
         if !owners.contains(owner) || core.get(key) == Some(actual) {
             continue;
         }
-        if key != PROFILE_METHOD || visibility(world, key) != "public" {
+        if !profile.contains_key(key) || visibility(world, key) != "public" {
             return Err(format!("returning core result class changed: {key}"));
         }
         let record = world.records.get(&actual.as_u64().ok_or("profile ID")?).ok_or("profile record missing")?;
         if !record["children"].as_array().is_some_and(Vec::is_empty)
-            || !encoding["method"].as_object().is_some_and(|fields| fields.iter().all(|(k,v)| record[k] == *v)) {
+            || !encoding["methods"][key].as_object().is_some_and(|fields| fields.iter().all(|(k,v)| record[k] == *v)) {
             return Err("returning encoding profile changed".into());
         }
         facts.push(json!({"extension": "encoding profile", "source": encoding["source"], "sha256": encoding["sha256"]}));
     }
     for table in [&*world, baseline] {
         for key in table.snapshot["method_visibility"].as_object().into_iter().flatten().map(|(key, _)| key) {
-            if key != PROFILE_METHOD && key.split_once('#').is_some_and(|(name, _)| owners.contains(name))
+            if !profile.contains_key(key) && key.split_once('#').is_some_and(|(name, _)| owners.contains(name))
                 && visibility(world, key) != visibility(baseline, key) {
                 return Err(format!("returning core visibility changed: {key}"));
             }
         }
     }
-    if !world.snapshot["methods"][PROFILE_METHOD].is_null() {
-        let (rid, closure, entry) = world.lookup("Encoding", "ascii_compatible?", false, false, true, None)?
+    for key in profile.keys() {
+        let Some(id) = world.snapshot["methods"][key].as_u64() else { continue };
+        if world.snapshot["core_methods"][key] == id { continue; }
+        let (owner, name) = key.split_once('#').ok_or("encoding method key")?;
+        let (rid, closure, entry) = world.lookup(owner, name, false, false, true, None)?
             .ok_or("missing encoding profile dispatch")?;
-        if !closure.is_null() || entry != PROFILE_METHOD || world.snapshot["methods"][PROFILE_METHOD].as_u64() != Some(rid) {
+        if !closure.is_null() || entry != *key || rid != id {
             return Err("returning encoding profile dispatch changed".into());
         }
     }

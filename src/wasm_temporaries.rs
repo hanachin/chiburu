@@ -12,9 +12,13 @@ mod control;
 mod flow;
 mod initialization;
 mod memo;
+pub(crate) mod placement;
 mod request_paths;
+pub(crate) mod request_scope;
 mod saved_results;
 mod status_paths;
+mod updates;
+use updates::{Analysis, Edits};
 
 use control::{control, Control};
 use initialization::AccessIndex;
@@ -36,6 +40,7 @@ pub(crate) struct Report {
     memo_redundant_guards_removed: usize,
     memo_shared_path_guards_removed: usize,
     memo_adjacent_calls_reused: usize,
+    request_slots: usize,
     flow_slots: usize,
     flow_arguments: usize,
     flow_results: usize,
@@ -54,9 +59,11 @@ struct Slot<'a> {
 
 #[derive(Default)]
 struct Function<'a> {
+    analysis: Analysis,
     field: usize,
     exported: bool,
     explicit_type: bool,
+    tail_call: bool,
     arity: usize,
     declared: Vec<&'a str>,
     calls: Vec<usize>,
@@ -66,6 +73,8 @@ struct Function<'a> {
 
 struct Graph<'a> {
     slots: Vec<Slot<'a>>,
+    // Slot::owner holds the last writer. Keep the rest only for shared slots.
+    earlier_writers: Vec<(usize, usize)>,
     slot_ids: HashMap<&'a str, usize>,
     functions: Vec<Function<'a>>,
     function_ids: HashMap<&'a str, usize>,
@@ -77,8 +86,15 @@ fn constant(value: &[I<'_>]) -> bool {
 
 impl<'a> Graph<'a> {
     fn new(fields: &[ModuleField<'a>]) -> Option<Self> {
+        Self::from_records(fields, None)
+    }
+
+    fn from_records(
+        fields: &[ModuleField<'a>], mut records: Option<crate::wasm_commands::Records>,
+    ) -> Option<Self> {
         let mut graph = Self {
             slots: Vec::new(),
+            earlier_writers: Vec::new(),
             slot_ids: HashMap::new(),
             functions: Vec::new(),
             function_ids: HashMap::new(),
@@ -153,23 +169,31 @@ impl<'a> Graph<'a> {
         }
         for id in 0..graph.functions.len() {
             let ModuleField::Func(function) = &fields[graph.functions[id].field] else { unreachable!() };
-            let FuncKind::Inline { expression, locals } = &function.kind else { unreachable!() };
-            for op in &expression.instrs {
+            let FuncKind::Inline { expression, .. } = &function.kind else { unreachable!() };
+            let sites = records.as_mut().map(|map| {
+                map.remove(&function.span.offset()).expect("missing emitted function")
+            });
+            let references = sites.as_ref().map(|r| r.references.as_slice());
+            for op in crate::wasm_commands::selected(&expression.instrs, references) {
                 match op {
                     I::global_get(index) | I::global_set(index) => {
                         let Index::Id(name) = index else { return None };
-                        if let Some(&slot) = graph.slot_ids.get(name.name()) {
-                            let slot = &mut graph.slots[slot];
+                        if let Some(&index) = graph.slot_ids.get(name.name()) {
+                            let slot = &mut graph.slots[index];
                             if matches!(op, I::global_get(_)) {
                                 slot.reads.push(id);
                             } else {
                                 slot.writes += 1;
-                                slot.shared_writer |= slot.owner.replace(id).is_some_and(|owner| owner != id);
+                                if let Some(previous) = slot.owner.replace(id).filter(|&owner| owner != id) {
+                                    graph.earlier_writers.push((index, previous));
+                                    slot.shared_writer = true;
+                                }
                             }
                         }
                     }
                     I::call(index) | I::return_call(index) => {
                         let Index::Id(name) = index else { return None };
+                        graph.functions[id].tail_call |= matches!(op, I::return_call(_));
                         if let Some(&target) = graph.function_ids.get(name.name()) {
                             graph.functions[id].calls.push(target);
                             graph.functions[target].callers.push(id);
@@ -183,14 +207,8 @@ impl<'a> Graph<'a> {
                     _ => (),
                 }
             }
-            let info = &mut graph.functions[id];
-            if locals.is_empty() && !info.exported && !info.explicit_type
-                && function.ty.inline.as_ref().is_some_and(|ty| ty.results.as_ref() == [ValType::I32])
-            {
-                if let [I::global_get(Index::Id(name))] = expression.instrs.as_ref() {
-                    info.getter = graph.slot_ids.get(name.name()).copied();
-                }
-            }
+            graph.functions[id].analysis.control_sites = sites.map(|s| s.control);
+            graph.update_getter(fields, id);
         }
         Some(graph)
     }
@@ -247,6 +265,7 @@ struct Transfers {
     locals: Vec<usize>,
     params: Vec<usize>,
     results: Vec<usize>,
+    request_results: Vec<usize>,
     removed_instructions: HashSet<usize>,
 }
 
@@ -446,7 +465,7 @@ fn request_activations(
     let mut pending = vec![root];
     while let Some(caller) = pending.pop() {
         let ops = body(fields, &graph.functions[caller]);
-        let exclusive = once[caller].then(|| memo::exclusive_calls(ops, graph));
+        let exclusive = once[caller].then(|| graph.functions[caller].exclusive(ops, graph));
         for &child in &graph.functions[caller].calls {
             let function = &graph.functions[child];
             if function.exported || cyclic[child] {
@@ -464,46 +483,63 @@ fn request_activations(
     (owned, once, Some(guard_id))
 }
 
+#[cfg(test)]
 pub(crate) fn localize(fields: &mut Vec<ModuleField<'_>>) -> Report {
-    transport(fields, false)
+    transport(fields, false, None)
 }
 
-pub(crate) fn localize_application(fields: &mut Vec<ModuleField<'_>>) -> Report {
-    transport(fields, true)
+pub(crate) struct Placed<'a> {
+    graph: Graph<'a>,
+    cyclic: Vec<bool>,
+    owned: Vec<bool>,
+    once: Vec<bool>,
 }
 
-fn transport(fields: &mut Vec<ModuleField<'_>>, generated: bool) -> Report {
+pub(crate) fn localize_application<'a>(fields: &mut Vec<ModuleField<'a>>, initial: Option<Placed<'a>>) -> Report {
+    transport(fields, true, initial)
+}
+
+fn transport<'a>(fields: &mut Vec<ModuleField<'a>>, generated: bool, initial: Option<Placed<'a>>) -> Report {
     let mut report = Report::default();
-    let Some(mut graph) = Graph::new(fields) else { return report };
-    for first_pass in [true, false] {
+    let (mut graph, cyclic, mut initial) = if let Some(placed) = initial {
+        (placed.graph, placed.cyclic, Some((placed.owned, placed.once)))
+    } else {
+        let Some(graph) = Graph::new(fields) else { return report };
         let cyclic = recursive(&graph.functions);
-        let (owned, called_once, _) = request_activations(fields, &graph, &cyclic);
-        let (local, removed, redundant, shared_paths) = memo::localize(fields, &graph, &owned, &called_once);
+        (graph, cyclic, None)
+    };
+    // Only non-recursive request functions lose calls. No edge in a
+    // strongly connected component can disappear, and no calls are added.
+    for first_pass in [true, false] {
+        // Placement preserves the surviving call sites. Later memo rewrites
+        // can remove calls, so only the first pass may consume these facts.
+        let (owned, called_once) = initial.take().unwrap_or_else(|| {
+            let (owned, once, _) = request_activations(fields, &graph, &cyclic);
+            (owned, once)
+        });
+        let mut edits = Edits::default();
+        let (local, removed, redundant, shared_paths) =
+            memo::localize(fields, &graph, &owned, &called_once, &mut edits);
         report.memo_results_localized += local;
         report.memo_guards_removed += removed;
         report.memo_redundant_guards_removed += redundant;
         report.memo_shared_path_guards_removed += shared_paths;
         if removed != 0 {
-            let Some(updated) = Graph::new(fields) else { return report };
-            graph = updated;
+            edits.apply(&mut graph, fields);
         }
         if !first_pass { break; }
-        // Reuse the result only for calls that still have a cache. After
-        // removing consecutive calls, some thunks may run just once.
-        report.memo_adjacent_calls_reused = memo::reuse_adjacent_calls(fields, &graph, &owned);
+        let mut edits = Edits::default();
+        report.memo_adjacent_calls_reused = memo::reuse_adjacent_calls(fields, &graph, &owned, &mut edits);
         if report.memo_adjacent_calls_reused == 0 { break; }
-        let Some(updated) = Graph::new(fields) else { return report };
-        graph = updated;
+        edits.apply(&mut graph, fields);
     }
-    let mut cyclic = recursive(&graph.functions);
     let (mut request_owned, mut called_once, mut request_guard) = request_activations(fields, &graph, &cyclic);
-    let shared_memos = memo::localize_across_calls(fields, &graph, &request_owned, &called_once);
+    let mut edits = Edits::default();
+    let shared_memos = memo::localize_across_calls(fields, &graph, &request_owned, &called_once, &mut edits);
     if shared_memos != 0 {
         report.memo_guards_removed += shared_memos;
         report.memo_results_localized += shared_memos;
-        let Some(updated) = Graph::new(fields) else { return report };
-        graph = updated;
-        cyclic = recursive(&graph.functions);
+        edits.apply(&mut graph, fields);
         (request_owned, called_once, request_guard) = request_activations(fields, &graph, &cyclic);
     }
     let mut by_owner = vec![Vec::new(); graph.functions.len()];
@@ -618,6 +654,9 @@ fn transport(fields: &mut Vec<ModuleField<'_>>, generated: bool) -> Report {
     }
     saved_results::transport(fields, &graph, request_guard, &mut plans, &mut getter, &mut promoted, &mut removed, &mut report);
     flow::transport(fields, &graph, &cyclic, &request_owned, generated, &mut plans, &mut promoted, &mut removed, &mut report);
+    if let Some(guard) = request_guard.filter(|_| generated) {
+        request_scope::transport(&graph, guard, &called_once, &mut plans, &mut promoted, &mut removed, &mut report);
+    }
     if report.local_slots == 0 && report.unread_slots_removed == 0 {
         return report;
     }
@@ -634,6 +673,7 @@ fn transport(fields: &mut Vec<ModuleField<'_>>, generated: bool) -> Report {
         let ModuleField::Func(function) = &mut fields[info.field] else { unreachable!() };
         let FuncKind::Inline { locals, expression } = &mut function.kind else { unreachable!() };
         let plan = &plans[id];
+        let mut wrapper = None;
         if !plan.params.is_empty() || !plan.results.is_empty() {
             let ty = function.ty.inline.get_or_insert_with(|| wast::core::FunctionType {
                 params: Box::new([]), results: Box::new([]),
@@ -643,9 +683,21 @@ fn transport(fields: &mut Vec<ModuleField<'_>>, generated: bool) -> Report {
                 params.extend(plan.params.iter().map(|&slot| (Some(graph.slots[slot].name), None, ValType::I32)));
                 ty.params = params.into_boxed_slice();
             }
-            if !plan.results.is_empty() {
+            if !plan.results.is_empty() || !plan.request_results.is_empty() {
                 let mut results = std::mem::take(&mut ty.results).into_vec();
                 results.extend(plan.results.iter().map(|_| ValType::I32));
+                if !plan.request_results.is_empty() {
+                    // A branch to the implicit function label carries the old
+                    // tuple. Catch it in a block before appending the updates.
+                    use wast::core::{BlockType, FunctionType, TypeUse};
+                    wrapper = Some(I::block(Box::new(BlockType {
+                        label: None, label_name: None,
+                        ty: TypeUse { index: None, inline: Some(FunctionType {
+                            params: Box::new([]), results: results.clone().into_boxed_slice(),
+                        }) },
+                    })));
+                    results.extend(plan.request_results.iter().map(|_| ValType::I32));
+                }
                 ty.results = results.into_boxed_slice();
             }
         }
@@ -653,6 +705,9 @@ fn transport(fields: &mut Vec<ModuleField<'_>>, generated: bool) -> Report {
 
         let instructions = std::mem::take(&mut expression.instrs).into_vec();
         let mut body = Vec::with_capacity(instructions.len());
+        let wrapped = wrapper.is_some();
+        body.extend(wrapper);
+        let mut depth = 0;
         for (position, mut instruction) in instructions.into_iter().enumerate() {
             if plan.removed_instructions.contains(&position) {
                 continue;
@@ -699,17 +754,26 @@ fn transport(fields: &mut Vec<ModuleField<'_>>, generated: bool) -> Report {
                             report.forwarded_arguments += 1;
                         }
                         body.push(instruction);
-                        body.extend(plans[target].results.iter().rev()
+                        body.extend(plans[target].results.iter().chain(&plans[target].request_results).rev()
                             .map(|&slot| I::local_set(Index::Id(graph.slots[slot].name))));
                         continue;
                     }
                 }
-                I::return_ => body.extend(result_values()),
+                I::block(_) | I::loop_(_) | I::if_(_) if wrapped => depth += 1,
+                I::end(_) if wrapped => depth -= 1,
+                I::return_ => {
+                    body.extend(result_values());
+                    if wrapped { instruction = I::br(Index::Num(depth, function.span)); }
+                }
                 _ => (),
             }
             body.push(instruction);
         }
         body.extend(result_values());
+        if wrapped {
+            body.push(I::end(None));
+            body.extend(plan.request_results.iter().map(|&slot| I::local_get(Index::Id(graph.slots[slot].name))));
+        }
         if !plan.locals.is_empty() {
             // Only append slots referenced by the emitted instructions.
             // The flow plan also includes functions that neither use a slot

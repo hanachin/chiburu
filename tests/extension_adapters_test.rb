@@ -23,7 +23,7 @@ class ExtensionAdaptersTest < Minitest::Test
       end
     RUBY
     with_application(source) do |entry, build|
-      release = RackRelease.build(entry, build)
+      release = RackRelease.build(entry, build, environment: {'CHIBURU_STATIC_DIAGNOSTICS' => '1'})
       snapshot = JSON.parse(File.read(File.join(build, 'prepared.json'))).fetch('snapshot')
       loader = snapshot.fetch('source_loader')
       assert loader.fetch('events').any? { |e| e['kind']=='require' && e['feature']=='openssl' }
@@ -34,7 +34,8 @@ class ExtensionAdaptersTest < Minitest::Test
       assert record.fetch('instructions').any? { |op| op['op']=='GETMCNST' && op['pc']==read['pc'] }
       compiled = File.join(build,'static','compiled')
       assert_equal 0, JSON.parse(File.read(File.join(compiled,'manifest.json'))).fetch('runtime_dynamic_imports')
-      assert_includes File.read(File.join(compiled,'application.wat')), '(func $sha256_hex '
+      manifest = JSON.parse(File.read(File.join(compiled, 'manifest.json')))
+      assert_includes manifest.fetch('function_locals').fetch('retained_functions'), 'sha256_hex'
       check = <<~'JS'
         import {createHash} from 'node:crypto'
         import {readFile} from 'node:fs/promises'
@@ -69,10 +70,11 @@ class ExtensionAdaptersTest < Minitest::Test
       end
     RUBY
     with_application(source) do |entry, build|
-      release = RackRelease.build(entry, build)
+      release = RackRelease.build(entry, build, environment: {'CHIBURU_STATIC_DIAGNOSTICS' => '1'})
       snapshot = JSON.parse(File.read(File.join(build,'prepared.json'))).fetch('snapshot')
       assert_empty snapshot.fetch('extension_adapters')
-      refute_includes File.read(File.join(build,'static','compiled','application.wat')), '(func $sha256_hex '
+      manifest = JSON.parse(File.read(File.join(build, 'static', 'compiled', 'manifest.json')))
+      refute_includes manifest.fetch('function_locals').fetch('retained_functions'), 'sha256_hex'
       check = <<~'JS'
         import {readFile} from 'node:fs/promises'
         import assert from 'node:assert/strict'

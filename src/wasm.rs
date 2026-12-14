@@ -8,6 +8,8 @@ use crate::{
     value::Value,
 };
 use num_traits::ToPrimitive;
+use crate::wasm_commands::{Builder, Code};
+use crate::wasm_temporaries::placement::{Pending, Plan};
 use std::{borrow::Cow, collections::{BTreeMap, BTreeSet, HashMap, HashSet}};
 type R<T> = Result<T, String>;
 // These are the canonical US-ASCII strings returned by the scalar runtime.
@@ -17,10 +19,8 @@ const FALSE_STRING_ADDRESS: usize = 64;
 
 include!("recursive_wasm.rs");
 pub struct Output {
-    pub wat: String,
+    pub release_plan: crate::wasm_compact::ReleasePlan,
     pub wasm: Vec<u8>,
-    pub module_sharing_wasm: Option<Vec<u8>>,
-    pub assembly_recipe_wat_sha256: Option<String>,
     pub live_expressions: usize,
     pub literal_bytes: usize,
     pub host_imports: Vec<(String, String)>,
@@ -35,9 +35,14 @@ pub struct Output {
     pub lower_presence: crate::lower_presence::Report,
 }
 
-/// WAT and small emission reports, independent of the symbolic analysis arena.
-pub struct LoweredModule {
-    wat: String,
+/// Allocate one name arena per lowering. Dropping the analyzed application
+/// before assembly is safe because the module only borrows from this arena.
+#[derive(Default)]
+pub struct Symbols(bumpalo::Bump);
+
+/// The generated module is independent of the symbolic analysis arena.
+pub struct LoweredModule<'a> {
+    placement: Plan<'a>,
     details: bool,
     projected_header_loads: usize,
     emission_facts: serde_json::Map<String, serde_json::Value>,
@@ -53,85 +58,6 @@ pub struct LoweredModule {
     lower_presence: crate::lower_presence::Report,
 }
 
-struct Assembled {
-    wat: String,
-    wasm: Vec<u8>,
-    module_sharing_wasm: Option<Vec<u8>>,
-    recipe: Option<String>,
-    locals: crate::function_locals::Report,
-    optimization: serde_json::Value,
-}
-
-fn assemble_candidate(
-    wat: String,
-    mut optimization: serde_json::Value,
-    reporter: Option<crate::analysis_log::Reporter>,
-    details: bool,
-    generated: bool,
-    capture_recipe: bool,
-    release_global_markers: bool,
-) -> R<Assembled> {
-    use crate::analysis_log::phase;
-    let recipe = capture_recipe.then(|| wat.clone());
-    let (wat, mut wasm, locals) =
-        phase(reporter, "wasm_assembly", || crate::function_locals::assemble_application(wat, details, release_global_markers))?;
-    // A smaller textual module can still encode many specialized Wasm
-    // bodies. Run the binary sharing pass when either estimate is large.
-    if generated || wasm.len() > 256 * 1024 {
-        let (compacted, report) = phase(reporter, "generated_wasm_compaction", || {
-            crate::wasm_compact::generated::optimize_for_static(wasm)
-        })?;
-        optimization["generated_wasm_compaction"] =
-            serde_json::to_value(report).map_err(|error| error.to_string())?;
-        wasm = compacted;
-        if release_global_markers {
-            crate::wasm_compact::release_globals::verify(&wasm)?;
-        }
-    }
-    Ok(Assembled { wat, wasm, module_sharing_wasm: None, recipe, locals, optimization })
-}
-
-fn assemble_large(
-    wat: &str,
-    reporter: Option<crate::analysis_log::Reporter>,
-    details: bool,
-    capture_recipe: bool,
-    release_global_markers: bool,
-) -> R<Assembled> {
-    use crate::{analysis_log::phase, emission_opt::{LargeMode, optimize_large_module}};
-    let mut best: Option<Assembled> = None;
-    let mut module_sharing_wasm = None;
-    let mut trials = Vec::new();
-    for mode in [LargeMode::Local, LargeMode::Tails, LargeMode::Shared, LargeMode::ModuleSharing] {
-        let (rewritten, report) = phase(reporter, "text_optimization", || optimize_large_module(wat, mode))?;
-        let text = rewritten.unwrap_or_else(|| wat.to_owned());
-        let optimization = serde_json::to_value(report).map_err(|error| error.to_string())?;
-        let mut candidate = assemble_candidate(text, optimization, reporter, details, true, capture_recipe, release_global_markers)?;
-        trials.push(serde_json::json!({
-            "mode": mode.name(), "wasm_bytes": candidate.wasm.len(),
-            "shared_tails": candidate.optimization["cfg_tails"]["shared_tails"],
-            "sequence_helpers": candidate.optimization["sequence"]["helpers"],
-            "sequence_sites": candidate.optimization["sequence"]["sites"],
-            "sequence_scan_limited": candidate.optimization["sequence"]["scan_limited"],
-            "removed_string_allocations": candidate.optimization["scalar_objects"]["removed_allocations"],
-            "removed_string_producer_allocations": candidate.optimization["scalar_objects"]["removed_producer_allocations"],
-            "projected_string_callees": candidate.optimization["scalar_objects"]["specialized_callees"],
-        }));
-        if mode == LargeMode::ModuleSharing {
-            // Different outlining moves code between generated helpers and
-            // Binaryen. Compare this candidate again after release compaction.
-            module_sharing_wasm = Some(candidate.wasm);
-        } else if best.as_ref().is_none_or(|prior| candidate.wasm.len() < prior.wasm.len()) {
-            candidate.optimization["large_module_mode"] = mode.name().into();
-            best = Some(candidate);
-        }
-    }
-    let mut best = best.expect("at least one large-module candidate");
-    best.module_sharing_wasm = module_sharing_wasm.filter(|candidate| *candidate != best.wasm);
-    best.optimization["large_module_trials"] = trials.into();
-    Ok(best)
-}
-
 struct Transfers<'a> {
     source: usize,
     shared: &'a crate::cfg_sharing::Layout,
@@ -140,24 +66,26 @@ struct Transfers<'a> {
     region_reads: Option<&'a HashSet<u32>>,
 }
 
+#[chiburu_wasm_templates::lower]
 impl Transfers<'_> {
-    fn tail(&self, target: NodeId) -> String {
+    fn tail(&self, target: NodeId) -> Code {
         self.structured.transfer(self.source, self.shared.target(target), true)
     }
 
-    fn exit(&self, target: NodeId) -> String {
+    fn exit(&self, target: NodeId) -> Code {
         self.structured.transfer(self.source, self.shared.target(target), false)
     }
 
     fn result(&self) -> ControlResults { self.results[self.source] }
 
-    fn failure(&self) -> String { format!("(i32.const 1){}", self.result().padding()) }
+    fn failure(&self) -> Code { format!("(i32.const 1){}", self.result().padding()) }
 }
 
 mod frozen_literals;
 use frozen_literals::FrozenLiterals;
 
 pub(crate) struct Emitter<'a> {
+    pending: Vec<(Pending, Code)>,
     pub(crate) app: &'a Application,
     presence: crate::lower_presence::Facts,
     presence_report: crate::lower_presence::Report,
@@ -190,7 +118,7 @@ pub(crate) struct Emitter<'a> {
     finite_lookup_offsets: HashMap<Vec<u8>, usize>,
     needs_finite_match_trie: bool,
     pub(crate) imports: BTreeMap<(String, String), usize>,
-    host_functions: String,
+    host_functions: Code,
     pub(crate) regexp_inventory: crate::host_patterns::Inventory,
     handler_slots: BTreeSet<u32>,
     exception_cause_runtime: bool,
@@ -271,6 +199,7 @@ pub(crate) struct Emitter<'a> {
     needs_text_dfa: bool,
     needs_first_substitution: bool,
 }
+#[chiburu_wasm_templates::lower]
 impl<'a> Emitter<'a> {
     pub(crate) fn expressions(&self) -> std::cell::Ref<'_, crate::expr::Expressions> {
         self.app.plan.expressions.borrow()
@@ -302,6 +231,7 @@ impl<'a> Emitter<'a> {
             Some("unbound identity-sensitive parameter" | "unmodeled identity-sensitive value")))
             .then(|| vec![false; arena.nodes.len()]);
         Self {
+            pending: Vec::new(),
             app,
             presence: Default::default(),
             presence_report: Default::default(),
@@ -334,7 +264,7 @@ impl<'a> Emitter<'a> {
             finite_lookup_offsets: HashMap::new(),
             needs_finite_match_trie: false,
             imports: BTreeMap::new(),
-            host_functions: String::new(),
+            host_functions: Code::new(),
             regexp_inventory: Default::default(),
             handler_slots: BTreeSet::new(),
             exception_cause_runtime: false,
@@ -418,12 +348,12 @@ impl<'a> Emitter<'a> {
     }
     fn string_freeze_runtime(&mut self) {
         if !self.string_freeze_runtime {
-            self.host_functions.push_str(crate::string_mutability::FREEZE_WAT);
+            self.host_functions.push_str(crate::string_mutability::freeze_wat());
             self.string_freeze_runtime = true;
         }
     }
 
-    fn substitution_table(&mut self, table: &Value) -> R<String> {
+    fn substitution_table(&mut self, table: &Value) -> R<Code> {
         let Value::Bytes(bytes) = table else {
             return Err("substitution table must be static".into());
         };
@@ -478,14 +408,14 @@ impl<'a> Emitter<'a> {
         self.constant(value).map(crate::frame_files::Address::Inline)
     }
 
-    pub(crate) fn raw_bytes(&mut self, bytes: Vec<u8>) -> R<String> {
+    pub(crate) fn raw_bytes(&mut self, bytes: Vec<u8>) -> R<Code> {
         if let Some(files) = &mut self.frame_files {
             return Ok(files.push_bytes(bytes));
         }
         let address = self.constant(&Value::Bytes(bytes.into()))? + 8;
         Ok(format!("(i32.const {address})"))
     }
-    fn concat_array(&mut self, left: &Value, right: &Value) -> R<String> {
+    fn concat_array(&mut self, left: &Value, right: &Value) -> R<Code> {
         let Value::Dynamic { id, .. } = left else {
             return Ok(format!("(call $array_concat {} {})", self.value(left)?, self.value(right)?));
         };
@@ -510,7 +440,7 @@ impl<'a> Emitter<'a> {
         match items.as_slice() {
             [] => Ok(format!("(call $array_clone {})", self.value(right)?)),
             [_] | [_, _] => {
-                let mut args = String::new();
+                let mut args = Code::new();
                 for item in &items {
                     let value = if frames && matches!(item, Value::Bytes(_)) {
                         self.frame_constant(item)?.wat()
@@ -538,7 +468,7 @@ impl<'a> Emitter<'a> {
             }
         }
     }
-    fn array_i32(&mut self, value: &Value) -> R<String> {
+    fn array_i32(&mut self, value: &Value) -> R<Code> {
         Ok(match value.small() {
             Ok(number) => format!("(i32.const {number})"),
             Err(_) => format!("(i32.wrap_i64 (i64.load offset=8 {}))", self.value(value)?),
@@ -547,7 +477,7 @@ impl<'a> Emitter<'a> {
     // A projection can remain in the consuming instruction when the
     // original helper already evaluates it on every call. Keep memoized
     // snapshots and freezing helpers at their original evaluation boundary.
-    fn projection(expr: &Expr, id: ExprId) -> Option<String> {
+    fn projection(expr: &Expr, id: ExprId) -> Option<Code> {
         Some(match expr {
             Expr::Parameter { .. } | Expr::HeapParameter { .. } | Expr::HashPairParameter { .. }
             | Expr::ArrayParameter { .. } | Expr::StackParameter { .. } =>
@@ -582,7 +512,7 @@ impl<'a> Emitter<'a> {
             )
     }
 
-    fn input_field(&mut self, id: ExprId, allow_frozen: bool) -> R<Option<String>> {
+    fn input_field(&mut self, id: ExprId, allow_frozen: bool) -> R<Option<Code>> {
         let (key, encoding) = {
             let arena = self.expressions();
             if !allow_frozen && self.observes_string_identity && arena.frozen_strings.contains(&id) {
@@ -655,7 +585,7 @@ impl<'a> Emitter<'a> {
         (crate::expr::types(item) == Some(Types::BYTES)).then(|| (item.clone(), value.clone()))
     }
 
-    fn backtrace_join(&mut self, op: PureOp, args: &[Value]) -> R<Option<String>> {
+    fn backtrace_join(&mut self, op: PureOp, args: &[Value]) -> R<Option<Code>> {
         let (mode, separator) = match (op, args) {
             (PureOp::ArrayJoin | PureOp::JoinEncoding, [_, separator]) => (None, separator),
             (PureOp::JoinWithEncoding, [_, mode, separator]) => (Some(mode), separator),
@@ -700,7 +630,7 @@ impl<'a> Emitter<'a> {
     }
 
     #[track_caller]
-    pub(crate) fn value(&mut self, v: &Value) -> R<String> {
+    pub(crate) fn value(&mut self, v: &Value) -> R<Code> {
         if let Some(event) = self.promotion_guard(v) {
             return Ok(format!("(call $bool (global.get $hr{event}))"));
         }
@@ -811,7 +741,7 @@ impl<'a> Emitter<'a> {
                 let args = params
                     .iter()
                     .map(|p| format!(" (local.get $p{p})"))
-                    .collect::<String>();
+                    .collect::<Code>();
                 Ok(format!("(call $e{}{args})", id.0))
             }
             _ => {
@@ -826,7 +756,7 @@ impl<'a> Emitter<'a> {
         self.scalar_plan.get(&self.expressions(), id)
     }
 
-    pub(crate) fn condition(&mut self, value: &Value) -> R<String> {
+    pub(crate) fn condition(&mut self, value: &Value) -> R<Code> {
         if let Some(event) = self.promotion_guard(value) {
             return Ok(format!("(global.get $hr{event})"));
         }
@@ -868,7 +798,7 @@ impl<'a> Emitter<'a> {
         Ok(format!("(call $truth {})", self.value(value)?))
     }
 
-    fn render_scalar(&mut self, scalar: crate::scalar_emission::Scalar, condition: bool) -> R<String> {
+    fn render_scalar(&mut self, scalar: crate::scalar_emission::Scalar, condition: bool) -> R<Code> {
         // The original helper is lowered outside the caller's flow facts.
         // Keep the same operand producers when placing its computation here.
         let presence = std::mem::take(&mut self.presence);
@@ -895,7 +825,7 @@ impl<'a> Emitter<'a> {
                     "(call $contains {} {} (i32.const {mode}))", self.value(&left)?, self.value(&right)?,
                 ),
                 Scalar::IntegerCompare(left, right, comparison) => {
-                    format!("(i64.{comparison} {} {})", self.integer_operand(&left)?, self.integer_operand(&right)?)
+                    format!("({comparison} {} {})", self.integer_operand(&left)?, self.integer_operand(&right)?)
                 }
                 Scalar::Select { test, yes, no } => {
                     let test = self.condition(&test)?;
@@ -913,7 +843,7 @@ impl<'a> Emitter<'a> {
         result
     }
 
-    fn class_condition(&mut self, value: &Value, accepted: u16) -> R<String> {
+    fn class_condition(&mut self, value: &Value, accepted: u16) -> R<Code> {
         let types = expr::types(value).unwrap_or(Types(0));
         let possible = expr::CLASS_DOMAINS.iter().filter(|(domain, _, _)| types.contains(*domain))
             .fold(0, |bits, (_, tag, _)| bits | tag);
@@ -944,7 +874,7 @@ impl<'a> Emitter<'a> {
         Ok(format!("(i32.and (call $class_bit {input})(i32.const {accepted}))"))
     }
 
-    fn nil_test(&mut self, value: &Value) -> R<String> {
+    fn nil_test(&mut self, value: &Value) -> R<Code> {
         if let Some(event) = self.character_position_slot(value) {
             return Ok(format!("(i32.eqz (global.get $hr{event}))"));
         }
@@ -969,7 +899,7 @@ impl<'a> Emitter<'a> {
 
     fn string_index_position(
         &mut self, value: &Value, needle: &Value, start: i64, offset: Option<&Value>,
-    ) -> R<String> {
+    ) -> R<Code> {
         let value = self.value(value)?;
         let needle = self.value(needle)?;
         let start = match offset {
@@ -979,7 +909,7 @@ impl<'a> Emitter<'a> {
         Ok(format!("(call $string_index_position {value} {needle} {start})"))
     }
 
-    fn integer_operand(&mut self, value: &Value) -> R<String> {
+    fn integer_operand(&mut self, value: &Value) -> R<Code> {
         if let Ok(number) = value.small() {
             return Ok(format!("(i64.const {number})"));
         }
@@ -1007,7 +937,7 @@ impl<'a> Emitter<'a> {
         Ok(format!("(i64.load offset=8 {})", self.value(value)?))
     }
 
-    fn finite_string_lookup(&mut self, key: &Value, entries: &[(Vec<u8>, Value)]) -> R<String> {
+    fn finite_string_lookup(&mut self, key: &Value, entries: &[(Vec<u8>, Value)]) -> R<Code> {
         let slots = (entries.len() + entries.len().div_ceil(4)).next_power_of_two();
         let mut data = vec![(0u32, 0u32); slots];
         let mut outputs = Vec::new();
@@ -1062,7 +992,7 @@ impl<'a> Emitter<'a> {
         Ok(code)
     }
 
-    fn expression(&mut self, id: u32) -> R<String> {
+    fn expression(&mut self, id: u32) -> R<Code> {
         let e = self
             .app
             .plan
@@ -1405,7 +1335,7 @@ impl<'a> Emitter<'a> {
                         self.raw_bytes(cells)?
                     };
                     let code = format!("(call $array_from_data {table}(i32.const {size}))");
-                    let definition = self.expression_function(id, "", &code);
+                    let definition = self.expression_function(id, Code::new(), &code);
                     self.active_parameters.clear();
                     return Ok(definition);
                 }
@@ -1432,7 +1362,7 @@ impl<'a> Emitter<'a> {
                     if chunk.len() == 8 {
                         code.push_str(&format!(
                             "(call $array_store_eight (i32.add (local.get $array) (i32.const {})) {})",
-                            8 + index * 4, values.join(" "),
+                            8 + index * 4, values.into_iter().collect::<Code>(),
                         ));
                     } else {
                         for (slot, value) in (index..).zip(values) {
@@ -1513,14 +1443,14 @@ impl<'a> Emitter<'a> {
             } => {
                 let value = self.value(&value)?;
                 let relation = match relation {
-                    PureOp::Equal => "eq",
-                    PureOp::Less => "lt_s",
-                    PureOp::LessEqual => "le_s",
-                    PureOp::Greater => "gt_s",
-                    PureOp::GreaterEqual => "ge_s",
+                    PureOp::Equal => "i64.eq",
+                    PureOp::Less => "i64.lt_s",
+                    PureOp::LessEqual => "i64.le_s",
+                    PureOp::Greater => "i64.gt_s",
+                    PureOp::GreaterEqual => "i64.ge_s",
                     _ => return Err("invalid decimal relation".into()),
                 };
-                format!("(call $bool (i64.{relation} (call $decimal_compare_value {value})(i64.const {limit})))")
+                format!("(call $bool ({relation} (call $decimal_compare_value {value})(i64.const {limit})))")
             }
             Expr::InputLength { value } => {
                 let value = self.value(&value)?;
@@ -1878,7 +1808,7 @@ impl<'a> Emitter<'a> {
                 }
                 let v = args.iter().map(|a| self.value(a)).collect::<R<Vec<_>>>()?;
                 let a = &v[0];
-                let b = v.get(1).map(String::as_str).unwrap_or("");
+                let b = v.get(1).cloned().unwrap_or_default();
                 match op {
                     PureOp::Equal => format!("(call $bool (call $eq {a} {b}))"),
                     PureOp::Truth => format!("(call $bool (call $truth {a}))"),
@@ -1888,11 +1818,11 @@ impl<'a> Emitter<'a> {
                     PureOp::SymbolText => format!("(call $symbol_text {a})"),
                     PureOp::Concat => format!("(call $concat {a} {b})"),
                     PureOp::Add | PureOp::Subtract | PureOp::Multiply | PureOp::GuardedMultiply => format!(
-                        "(call $integer (i64.{} (i64.load offset=8 {a})(i64.load offset=8 {b})))",
+                        "(call $integer ({} (i64.load offset=8 {a})(i64.load offset=8 {b})))",
                         match op {
-                            PureOp::Add => "add",
-                            PureOp::Subtract => "sub",
-                            _ => "mul",
+                            PureOp::Add => "i64.add",
+                            PureOp::Subtract => "i64.sub",
+                            _ => "i64.mul",
                         }
                     ),
                     PureOp::Divide | PureOp::Modulo => {
@@ -1918,12 +1848,12 @@ impl<'a> Emitter<'a> {
                     PureOp::BoundedInteger { .. } | PureOp::KnownIntegers(_) => a.clone(),
                     PureOp::Less | PureOp::LessEqual | PureOp::Greater | PureOp::GreaterEqual => {
                         format!(
-                            "(call $bool (i64.{} (i64.load offset=8 {a})(i64.load offset=8 {b})))",
+                            "(call $bool ({} (i64.load offset=8 {a})(i64.load offset=8 {b})))",
                             match op {
-                                PureOp::Less => "lt_s",
-                                PureOp::LessEqual => "le_s",
-                                PureOp::Greater => "gt_s",
-                                _ => "ge_s",
+                                PureOp::Less => "i64.lt_s",
+                                PureOp::LessEqual => "i64.le_s",
+                                PureOp::Greater => "i64.gt_s",
+                                _ => "i64.ge_s",
                             }
                         )
                     }
@@ -2099,13 +2029,13 @@ impl<'a> Emitter<'a> {
                     PureOp::JoinEncoding => {
                         self.needs_arrays = true;
                         self.needs_checked_join = true;
-                        let separator = v.get(1).map(String::as_str).unwrap_or("(i32.const 0)");
+                        let separator = v.get(1).cloned().unwrap_or("(i32.const 0)");
                         format!("(call $integer (i64.extend_i32_u (call $join_encoding {a} {separator})))")
                     }
                     PureOp::JoinWithEncoding => {
                         self.needs_arrays = true;
                         self.needs_checked_join = true;
-                        let separator = v.get(2).map(String::as_str).unwrap_or("(i32.const 40)");
+                        let separator = v.get(2).cloned().unwrap_or("(i32.const 40)");
                         format!("(call $join_with_encoding {a} (i32.wrap_i64 (i64.load offset=8 {b})) {separator})")
                     }
                     PureOp::ConcatEncoding => {
@@ -2114,7 +2044,7 @@ impl<'a> Emitter<'a> {
                     }
                     PureOp::JoinEncodingError => {
                         self.needs_string_encoding_error = true;
-                        let mut literals = String::new();
+                        let mut literals = Code::new();
                         for text in ["incompatible character encodings: ", " and ", "UTF-8", "BINARY (ASCII-8BIT)", "US-ASCII"] {
                             literals.push_str(&format!(" (i32.const {})", self.constant(&Value::text(text))?));
                         }
@@ -2133,7 +2063,7 @@ impl<'a> Emitter<'a> {
             body
         };
         self.active_parameters.clear();
-        Ok(self.expression_function(id, "", &body))
+        Ok(self.expression_function(id, Code::new(), &body))
     }
 
     // Zero is the Ruby nil pointer. Use it as an empty cache only for
@@ -2161,13 +2091,13 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn expression_function(&self, id: u32, locals: &str, body: &str) -> String {
+    fn expression_function(&mut self, id: u32, locals: Code, body: &Code) -> Code {
         let parameters = &self.parameters[id as usize];
         if !parameters.is_empty() {
             let signature = parameters
                 .iter()
                 .map(|p| format!("(param $p{p} i32)"))
-                .collect::<String>();
+                .collect::<Code>();
             return format!("(func $e{id} {signature} (result i32) {locals} {body})\n");
         }
         // The trace node caches its own Array. A handler slot can supply a
@@ -2180,24 +2110,16 @@ impl<'a> Emitter<'a> {
         {
             return format!("(func $e{id} (result i32) {locals} {body})\n");
         }
-        let (compute, payload) = if locals.is_empty() {
-            (String::new(), Cow::Borrowed(body))
+        let non_nil = self.memo_result_non_nil(id);
+        let (compute, value) = if locals.is_empty() {
+            (Code::new(), Cow::Borrowed(body))
         } else {
             (format!("(func $e{id}_compute (result i32) {locals} {body})\n"),
              Cow::Owned(format!("(call $e{id}_compute)")))
         };
-        let (flag, test, mark) = if self.memo_result_non_nil(id) {
-            (String::new(), format!("$v{id}"), String::new())
-        } else {
-            (format!("(global $d{id} (mut i32) (i32.const 0))\n"), format!("$d{id}"),
-             format!("(global.set $d{id} (i32.const 1))"))
-        };
-        format!(
-            "(global $v{id} (mut i32) (i32.const 0))\n{flag}{compute}\
-             (func $e{id} (result i32)\n\
-               (if (i32.eqz (global.get {test})) (then (global.set $v{id} {payload}){mark}))\n\
-               (global.get $v{id}))\n"
-        )
+        let function = format!("(func $e{id} (result i32) {value})");
+        self.pending.push((Pending::new(id, non_nil), function));
+        compute
     }
 
     fn iterator(
@@ -2208,7 +2130,7 @@ impl<'a> Emitter<'a> {
         body: &Value,
         guard: Option<&Value>,
         mode: Iteration,
-    ) -> R<String> {
+    ) -> R<Code> {
         self.needs_arrays = true;
         let input = self.value(array)?;
         let p = parameter.0;
@@ -2253,7 +2175,7 @@ impl<'a> Emitter<'a> {
                     (br $next)))
                  (i32.const 0)"
             ));
-            return Ok(self.expression_function(id, &locals, &code));
+            return Ok(self.expression_function(id, locals, &code));
         }
         let array_result = matches!(mode,
             Iteration::Map | Iteration::MapPrefix | Iteration::MapLive(_)
@@ -2293,13 +2215,13 @@ impl<'a> Emitter<'a> {
                 };
                 code.push_str(&format!(
                     "(if {test} (then {}))",
-                    append(&format!("(local.get $p{p})"))
+                    append(format!("(local.get $p{p})"))
                 ));
             }
             Iteration::Compact => {
                 code.push_str(&format!(
                     "(if (local.get $p{p}) (then {}))",
-                    append(&format!("(local.get $p{p})")),
+                    append(format!("(local.get $p{p})")),
                 ));
             }
             Iteration::Any => code
@@ -2320,7 +2242,7 @@ impl<'a> Emitter<'a> {
                 "(i32.const 8)"
             });
         }
-        Ok(self.expression_function(id, &locals, &code))
+        Ok(self.expression_function(id, locals, &code))
     }
 
     fn fold(
@@ -2332,7 +2254,7 @@ impl<'a> Emitter<'a> {
         accumulator: ExprId,
         body: &Value,
         halt_on: Option<u8>,
-    ) -> R<String> {
+    ) -> R<Code> {
         self.needs_arrays = true;
         let array = self.value(array)?;
         let initial = self.value(initial)?;
@@ -2340,7 +2262,7 @@ impl<'a> Emitter<'a> {
         let a = accumulator.0;
         self.active_parameters.extend([p, a]);
         let body = self.value(body)?;
-        let stop = halt_on.map_or_else(String::new, |sentinel|
+        let stop = halt_on.map_or_else(Code::new, |sentinel|
             format!("(br_if $done (i32.eq (local.get $p{a})(i32.const {sentinel})))"));
 
         let locals = format!(
@@ -2360,7 +2282,7 @@ impl<'a> Emitter<'a> {
               (br $next)))
             (local.get $p{a})"
         );
-        Ok(self.expression_function(id, &locals, &code))
+        Ok(self.expression_function(id, locals, &code))
     }
 
     fn control_function(
@@ -2371,11 +2293,11 @@ impl<'a> Emitter<'a> {
         presence: &[crate::lower_presence::Facts],
         results: &[ControlResults],
         region_reads: Option<&HashSet<u32>>,
-    ) -> R<String> {
+    ) -> R<Code> {
         let blocks = &function.blocks;
         let entry = blocks[0];
-        let mut locals = String::from("(local $host_reply i32)");
-        let mut body = String::new();
+        let mut locals = Code::from("(local $host_reply i32)");
+        let mut body = Code::new();
         for (position, &id) in blocks.iter().enumerate() {
             if position > 0 && !structured.falls_through(blocks[position - 1]) {
                 body.push_str(")\n");
@@ -2407,8 +2329,8 @@ impl<'a> Emitter<'a> {
         &mut self,
         id: usize,
         transfers: &Transfers<'_>,
-    ) -> R<(String, String)> {
-        let mut locals = String::new();
+    ) -> R<(Code, Code)> {
+        let mut locals = Code::new();
         let body = match &self.app.plan.nodes[id] {
             Node::Host {
                 call,
@@ -2495,7 +2417,7 @@ impl<'a> Emitter<'a> {
                         if result.has_value() {
                             code.push_str("(drop)");
                         }
-                        String::new()
+                        Code::new()
                     };
                     let next = transfers.exit(*next);
                     code.push_str(&format!(
@@ -2535,7 +2457,7 @@ impl<'a> Emitter<'a> {
             Node::RackEncode { success, failure, invalid_name } => {
                 let response = self.app.responses.get(&id).and_then(Option::as_ref)
                     .ok_or("Rack encoder response missing")?.clone();
-                let mut encoder_locals = String::new();
+                let mut encoder_locals = Code::new();
                 let encoder = self.response(&response, &mut encoder_locals, true)?;
                 self.host_functions.push_str(&format!(
                     "(global $rack_ptr{id} (mut i32)(i32.const 0))
@@ -2581,14 +2503,14 @@ impl<'a> Emitter<'a> {
         &mut self,
         allocations: &[crate::runtime_hashes::Allocation],
         allocate_first: bool,
-    ) -> Result<String, String> {
+    ) -> Result<Code, String> {
         use crate::runtime_hashes::Allocation;
-        let mut code = String::new();
-        let mut fill = String::new();
+        let mut code = Code::new();
+        let mut fill = Code::new();
         for allocation in allocations {
             if let Allocation::Binding { event, fields } = allocation {
                 self.request_binding_runtime();
-                let fields = fields.iter().map(|value| self.value(value)).collect::<R<Vec<_>>>()?.join(" ");
+                let fields = fields.iter().map(|value| self.value(value)).collect::<R<Code>>()?;
                 self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))"));
                 code.push_str(&format!("(global.set $hr{event} (call $binding_new {fields}))"));
                 continue;
@@ -2663,7 +2585,7 @@ impl<'a> Emitter<'a> {
     // Both fields of a freshly constructed IR pair are already available.
     // Lower the insertion directly, preserving evaluation order and the
     // runtime's key copy/freeze and collision behavior.
-    fn hash_put_pair(&mut self, hash: &str, pair: &Value) -> R<String> {
+    fn hash_put_pair(&mut self, hash: &Code, pair: &Value) -> R<Code> {
         let fields = if self.direct_hash_pairs {
             let arena = self.expressions();
             match pair {
@@ -2689,7 +2611,7 @@ impl<'a> Emitter<'a> {
         Ok(format!("(drop (call $runtime_hash_set {hash} {pair}))"))
     }
 
-    fn hash_lookup(&mut self, hash: &Value, key: &Value, contains: bool) -> R<String> {
+    fn hash_lookup(&mut self, hash: &Value, key: &Value, contains: bool) -> R<Code> {
         self.needs_runtime_hashes = true;
         let digest = if self.literal_hash_reads && expr::types(key) == Some(Types::BYTES) {
             self.expressions().literal_bytes(key)
@@ -2711,7 +2633,7 @@ impl<'a> Emitter<'a> {
     fn structured_heap_runtime(&mut self) {
         if !self.structured_heap_runtime {
             self.structured_heap_runtime = true;
-            self.host_functions.push_str(crate::structured_lower::WAT);
+            self.host_functions.push_str(crate::structured_lower::wat());
         }
     }
 
@@ -2740,7 +2662,7 @@ impl<'a> Emitter<'a> {
 "#);
     }
 
-    fn hash_action(&mut self, action: &crate::runtime_hashes::Action) -> R<String> {
+    fn hash_action(&mut self, action: &crate::runtime_hashes::Action) -> R<Code> {
         use crate::runtime_hashes::Action;
         match action {
             Action::ReadBinding { event, binding, presence } => {
@@ -2782,7 +2704,7 @@ impl<'a> Emitter<'a> {
                     self.host_functions.push_str(&format!("(global $handler{event}_{field} (mut i32)(i32.const 0))\n"));
                 }
             }
-            let mut code = String::new();
+            let mut code = Code::new();
             for value in values { code.push_str(&self.value(value)?); }
             for field in (0..values.len()).rev() { code.push_str(&format!("(global.set $handler{event}_{field})")); }
             return Ok(code);
@@ -2833,7 +2755,7 @@ impl<'a> Emitter<'a> {
                 let target = self.value(target)?;
                 let value = self.value(value)?;
                 if !self.exception_cause_runtime {
-                    self.host_functions.push_str(crate::shared_exceptions::RERAISE_WAT);
+                    self.host_functions.push_str(crate::shared_exceptions::reraise_wat());
                     self.exception_cause_runtime = true;
                 }
                 Ok(format!("{allocations}(call $exception_set_cause {target} {value})"))
@@ -2845,7 +2767,7 @@ impl<'a> Emitter<'a> {
             Action::FreezeCollection { value } => Ok(format!("(call $freeze_collection {})", self.value(value)?)),
             Action::NativeCall { function, event, args, trace, allocations, .. } => {
                 let allocate = self.collection_allocations(allocations, false)?;
-                let args = args.iter().chain(std::iter::once(trace)).map(|v| self.value(v)).collect::<R<Vec<_>>>()?.join(" ");
+                let args = args.iter().chain(std::iter::once(trace)).map(|v| self.value(v)).collect::<R<Code>>()?;
                 let target = match self.native_specializations.target(*function, *event) {
                     Some(variant) => format!("$native{function}_special{variant}"),
                     None => format!("$native{function}"),
@@ -2996,13 +2918,13 @@ impl<'a> Emitter<'a> {
         next: NodeId,
         failures: &[NodeId],
         transfers: &Transfers<'_>,
-    ) -> R<String> {
+    ) -> R<Code> {
         self.array_each_targets(iteration, transfers.exit(next),
             failures.iter().map(|failure| transfers.exit(*failure)).collect(),
             transfers.failure())
     }
 
-    fn array_each_targets(&mut self, iteration: &ArrayEach, next: String, failures: Vec<String>, invalid: String) -> R<String> {
+    fn array_each_targets(&mut self, iteration: &ArrayEach, next: Code, failures: Vec<Code>, invalid: Code) -> R<Code> {
         self.needs_arrays = true;
         self.needs_runtime_hashes |= iteration.hash.is_some() || iteration.hash_input;
         let p = iteration.parameter.0;
@@ -3093,10 +3015,10 @@ impl<'a> Emitter<'a> {
                 ));
             }
             if id == done {
-                return Ok(String::new());
+                return Ok(Code::new());
             }
-            let mut push = |item: &Option<Value>| -> R<String> {
-                let Some(item) = item else { return Ok(String::new()) };
+            let mut push = |item: &Option<Value>| -> R<Code> {
+                let Some(item) = item else { return Ok(Code::new()) };
                 let item = self.value(item)?;
                 Ok(if iteration.map_in_place {
                     self.needs_hash_edits = true;
@@ -3107,8 +3029,8 @@ impl<'a> Emitter<'a> {
                     format!("(global.set $each{p}_array (call $stack_push (global.get $each{p}_array) {item}))")
                 })
             };
-            let cursor_update = |emitter: &mut Self, cursor: &Option<Value>| -> R<String> {
-                let Some(cursor) = cursor else { return Ok(String::new()) };
+            let cursor_update = |emitter: &mut Self, cursor: &Option<Value>| -> R<Code> {
+                let Some(cursor) = cursor else { return Ok(Code::new()) };
                 let value = emitter.value(cursor)?;
                 Ok(format!("(local.set $i (i32.wrap_i64 (i64.load offset=8 {value})))"))
             };
@@ -3118,7 +3040,7 @@ impl<'a> Emitter<'a> {
                     let append = push(append)?;
                     let cursor = cursor_update(self, cursor)?;
                     let advance = if source_loop.is_some() || input_start.is_some() || iteration.reverse {
-                        ""
+                        Code::new()
                     } else if iteration.hash_input {
                         "(local.set $i (i32.load offset=12 (local.get $i)))"
                     } else {
@@ -3131,7 +3053,7 @@ impl<'a> Emitter<'a> {
                     let save = if let Some(value) = value {
                         format!("(global.set $each{p}_value {})", self.value(value)?)
                     } else {
-                        String::new()
+                        Code::new()
                     };
                     let cursor = cursor_update(self, cursor)?;
                     format!("{append}{save}{cursor}(local.set $s (i32.const {})){}", index + 2, branch(done))
@@ -3142,9 +3064,9 @@ impl<'a> Emitter<'a> {
                 EachNode::Loop { iteration, next, failures } => {
                     let p = iteration.parameter.0;
                     let params = self.active_parameters.iter()
-                        .map(|id| format!("(param $p{id} i32)")).collect::<String>();
+                        .map(|id| format!("(param $p{id} i32)")).collect::<Code>();
                     let args = self.active_parameters.iter()
-                        .map(|id| format!("(local.get $p{id})")).collect::<String>();
+                        .map(|id| format!("(local.get $p{id})")).collect::<Code>();
                     let targets = failures.iter().enumerate()
                         .map(|(index, _)| format!("(return (i32.const {}))", index + 2))
                         .collect();
@@ -3184,7 +3106,7 @@ impl<'a> Emitter<'a> {
                     }
                     let helper = self.host(call, Some(p))?;
                     self.host_functions.push_str(&helper);
-                    let args = self.active_parameters.iter().map(|p| format!("(local.get $p{p})")).collect::<String>();
+                    let args = self.active_parameters.iter().map(|p| format!("(local.get $p{p})")).collect::<Code>();
                     format!(
                         "(local.set $s (call $h{} {args}))
                          (br_if $cfg{} (i32.eqz (local.get $s)))
@@ -3229,18 +3151,18 @@ impl<'a> Emitter<'a> {
                 None => format!("(global.set $each{p}_array (call $stack_empty))"),
             }
         } else {
-            String::new()
+            Code::new()
         };
         // Native functions can reach several loops in one activation. The
         // Wasm locals are zeroed on function entry, so initialize them again
         // when control enters each loop. Backedges only enter the loop body.
         let (source, index) = if source_loop.is_some() {
-            (String::new(), "(i32.const 0)".into())
-        } else if let Some(start) = input_start.as_deref() {
+            (Code::new(), "(i32.const 0)".into())
+        } else if let Some(start) = input_start.as_ref() {
             (format!("(local.set $array {input})"),
              format!("(i32.wrap_i64 (i64.load offset=8 {start}))"))
         } else if iteration.hash_input {
-            (String::new(), format!("(i32.load offset=16 {input})"))
+            (Code::new(), format!("(i32.load offset=16 {input})"))
         } else if iteration.shared_array_input {
             let index = if iteration.reverse {
                 "(i32.load offset=4 (local.get $array))"
@@ -3261,7 +3183,7 @@ impl<'a> Emitter<'a> {
         let cursor = if input_start.is_some() {
             format!("(global.set $each{p}_cursor (call $integer (i64.extend_i32_u (local.get $i))))")
         } else {
-            String::new()
+            Code::new()
         };
         let mut code = format!(
             "{source}(local.set $s (i32.const 0))(local.set $i {index}){init}
@@ -3395,26 +3317,25 @@ pub fn emit(app: &Application) -> R<Output> {
 pub fn emit_with_log(
     app: &Application, reporter: Option<crate::analysis_log::Reporter>,
 ) -> R<Output> {
-    emit_with_recipe(app, reporter, None)
+    let symbols = Symbols::default();
+    lower(app, reporter, &symbols)?.assemble(reporter)
 }
 
-pub fn emit_with_recipe(
-    app: &Application, reporter: Option<crate::analysis_log::Reporter>, recipe_wat_path: Option<&std::path::Path>,
-) -> R<Output> {
-    lower_text(app, reporter)?.assemble(reporter, recipe_wat_path)
+/// Compile the static application from typed fragments, placing memoized
+/// expressions after reachability analysis.
+pub fn lower<'a>(
+    app: &Application, reporter: Option<crate::analysis_log::Reporter>, symbols: &'a Symbols,
+) -> R<LoweredModule<'a>> {
+    lower_with_facts(app, reporter, None, None, &symbols.0)
 }
 
-pub fn lower_text(
-    app: &Application, reporter: Option<crate::analysis_log::Reporter>,
-) -> R<LoweredModule> {
-    lower_text_with_facts(app, reporter, None, None)
-}
-
-fn lower_text_with_facts(
+#[chiburu_wasm_templates::lower]
+fn lower_with_facts<'a>(
     app: &Application, reporter: Option<crate::analysis_log::Reporter>,
     proven_borrows: Option<crate::literal_borrows::Borrows>,
     region_reads: Option<HashSet<u32>>,
-) -> R<LoweredModule> {
+    symbols: &'a bumpalo::Bump,
+) -> R<LoweredModule<'a>> {
     use crate::analysis_log::phase;
     crate::residual_contract::verify()?;
     let graph = phase(reporter, "residual_graph", || crate::residual_cfg::Graph::application(&app.plan))?;
@@ -3428,33 +3349,44 @@ fn lower_text_with_facts(
     e.host_frames = crate::host_frames::Frames::new(
         layout.live_nodes().map(|id| &app.plan.nodes[id]),
     );
-    let mut functions = String::new();
-    phase(reporter, "native_function_text", || {
+    let mut functions = Code::new();
+    let mut bodies = Builder::default();
+    let mut cached = Builder::default();
+    let mut expressions = Vec::new();
+    let mut offset = 0;
+    let mut has_constructor = false;
+    let mut emit_function = |body: Code, cache: bool| -> R<()> {
+        has_constructor |= body.has_constructor();
+        let builder = if cache { &mut cached } else { &mut bodies };
+        builder.append(symbols, &body, &mut offset)?;
+        Ok(())
+    };
+    phase(reporter, "native_functions", || {
         e.native_cfg.specialized_call_sites = e.native_specializations.sites();
         let variants = std::mem::take(&mut e.native_specializations.by_function);
         for function in &app.plan.native_functions {
             let mut fragments = variants.get(&function.id).map(|_| BTreeMap::new());
-            functions.push_str(&e.recursive_function(function, "", None, fragments.as_mut())?);
+            emit_function(e.recursive_function(function, "", None, fragments.as_mut())?, false)?;
             if let Some(variants) = variants.get(&function.id) {
                 for (index, guards) in variants.iter().enumerate() {
                     e.native_cfg.specialized_bodies += 1;
-                    functions.push_str(&e.recursive_function(
+                    emit_function(e.recursive_function(
                         function, &format!("_special{index}"), Some(guards), fragments.as_mut(),
-                    )?);
+                    )?, false)?;
                 }
             }
         }
         Ok::<_, String>(())
     })?;
-    phase(reporter, "entry_function_text", || {
+    phase(reporter, "entry_functions", || {
         let facts = crate::lower_presence::solve(&e.expressions(), graph.edges.len(), layout.root, |id| {
             let (test, barrier) = crate::lower_presence::node(&app.plan.nodes[id]);
             (test, barrier, graph.edges[id].ordered().map(|target| layout.canonical(target)).collect())
         });
         for function in &structured.functions {
-            functions.push_str(&e.control_function(
+            emit_function(e.control_function(
                 function, &layout, &structured, &facts, &results, region_reads.as_ref(),
-            )?)
+            )?, false)?;
         }
         Ok::<_, String>(())
     })?;
@@ -3473,7 +3405,11 @@ fn lower_text_with_facts(
             e.frozen_literals.prepare(&mut e.data, literals);
         }
         for id in pending {
-            functions.push_str(&e.expression(id)?);
+            emit_function(e.expression(id)?, false)?;
+            for (item, body) in e.pending.drain(..) {
+                emit_function(body, true)?;
+                expressions.push(item);
+            }
             emitted.insert(id);
         }
     }
@@ -3482,8 +3418,8 @@ fn lower_text_with_facts(
         // Only redo lowering when the omitted checks make a borrow legal.
         let borrows = crate::literal_borrows::Borrows::analyze(&app.plan, &e.expressions(), Some(&observations));
         if borrows.allows_any() {
-            drop((e, functions, structured, layout));
-            return lower_text_with_facts(app, reporter, Some(borrows), region_reads);
+            drop((e, functions, bodies, cached, expressions, structured, layout));
+            return lower_with_facts(app, reporter, Some(borrows), region_reads, symbols);
         }
         e.literal_borrows = borrows;
     }
@@ -3496,8 +3432,8 @@ fn lower_text_with_facts(
     }) {
         let borrows = std::mem::take(&mut e.literal_borrows);
         let reads = std::mem::take(&mut e.region_reads);
-        drop((e, functions, structured, layout, results));
-        return lower_text_with_facts(app, reporter, Some(borrows), Some(reads));
+        drop((e, functions, bodies, cached, expressions, structured, layout, results));
+        return lower_with_facts(app, reporter, Some(borrows), Some(reads), symbols);
     }
     debug_assert!(region_reads.as_ref().is_none_or(|reads| e.region_reads.is_subset(reads)));
     let lookup_scratch = if e.finite_lookup_tables.is_empty() { 0 } else { 8 };
@@ -3509,13 +3445,13 @@ fn lower_text_with_facts(
         .map(|bytes| bytes.len().next_multiple_of(8)).sum();
     let needs_views = e.needs_split_views || e.needs_runtime_hashes || e.needs_table_substitution || e.needs_byte_substitution
         || e.needs_request_body
-        || crate::scalar_objects::has_constructor(&functions)
-        || crate::scalar_objects::has_constructor(&e.host_functions);
+        || has_constructor
+        || e.host_functions.has_constructor();
     // Check each constrained field on its bounded wire span before any app or
     // host call. Absent entries never visit this code; empty values still do.
     let js_request_fields = e.js_target && (e.js_strings || !e.input_fields.is_empty());
     e.js_strings = js_request_fields;
-    let mut request_field_checks = String::new();
+    let mut request_field_checks = Code::new();
     if let Some(names) = &app.plan.expressions.borrow().request_field_names {
         request_field_checks.push_str("(block $request_field_allowed");
         for name in names {
@@ -3590,7 +3526,7 @@ fn lower_text_with_facts(
     }
     let pages = (start + 65535) / 65536;
     let root = layout.root;
-    let mut data = String::new();
+    let mut data = Code::new();
     if let Some(range) = frame_layout.as_ref().map(|layout| &layout.string_view_range)
         .filter(|range| !range.is_empty())
     {
@@ -3613,11 +3549,11 @@ fn lower_text_with_facts(
         None
     };
     if e.string_replace_runtime {
-        let runtime = crate::string_replace::REPLACE_WAT;
+        let runtime = crate::string_replace::replace_wat();
         let runtime = if e.js_strings {
-            Cow::Owned(runtime.replace(";; JS_REPLACE", crate::js_string::REPLACE))
+            Cow::Owned(runtime.replace(";; JS_REPLACE", crate::js_string::replace()))
         } else {
-            Cow::Borrowed(runtime)
+            Cow::Borrowed(&runtime)
         };
         if lazy_frames {
             e.host_functions.push_str(&runtime.replace(";; LAZY_STRING_DATA",
@@ -3627,11 +3563,11 @@ fn lower_text_with_facts(
             e.host_functions.push_str(&runtime);
         }
     } else if let Some(accessor) = accessor {
-        e.host_functions.push_str(&crate::string_replace::INLINE_DATA_WAT.replace(
+        e.host_functions.push_str(&crate::string_replace::inline_data_wat().replace(
             "(i32.add (local.get $p) (i32.const 8))", &format!("(call ${accessor} (local.get $p))"),
         ));
     } else {
-        e.host_functions.push_str(crate::string_replace::INLINE_DATA_WAT);
+        e.host_functions.push_str(crate::string_replace::inline_data_wat());
     }
     if let Some(layout) = &frame_layout {
         data.push_str(&layout.passive_data);
@@ -3705,17 +3641,16 @@ fn lower_text_with_facts(
         .iter()
         .map(|((module, name), id)| {
             format!(
-                "(import {module:?} {name:?} (func $hi{id} (param i32 i32)(result i32 i32 i32)))"
+                "(import {} {} (func $hi{id} (param i32 i32)(result i32 i32 i32)))",format!("{module:?}"),format!("{name:?}")
             )
         })
-        .collect::<Vec<_>>()
-        .join("\n");
+        .collect::<Code>();
     if js_request_fields {
         e.host_functions.push_str(include_str!("js_request_fields.wat"));
     }
     if e.js_strings {
         e.host_functions = e.host_functions.replace("(func $string_data ", "(func $byte_string_data ");
-        e.host_functions.push_str(crate::js_string::RUNTIME);
+        e.host_functions.push_str(crate::js_string::runtime());
     } else if !e.imports.is_empty() {
         e.host_functions.push_str("(func $host_text_valid (param $s i32)(result i32)
           (call $utf8 (call $string_data (local.get $s))(i32.load offset=4 (local.get $s))))
@@ -3727,18 +3662,18 @@ fn lower_text_with_facts(
     }
     let js_byte_substitution = e.js_strings && e.needs_js_byte_substitution;
     let js_imports = match (e.js_strings, js_byte_substitution) {
-        (_, true) => format!("{}{}", crate::js_string::IMPORTS, crate::js_string::SUBSTITUTION_IMPORT),
-        (true, false) => crate::js_string::IMPORTS.to_owned(),
-        (false, false) => String::new(),
+        (_, true) => format!("{}{}", crate::js_string::imports(), crate::js_string::substitution_import()),
+        (true, false) => crate::js_string::imports().to_owned(),
+        (false, false) => Code::new(),
     };
     let host_functions = std::mem::take(&mut e.host_functions);
     let (host_frame_functions, host_frames) =
         std::mem::take(&mut e.host_frames).finish(!e.imports.is_empty());
     let (wit_output_functions, wit_outputs) = std::mem::take(&mut e.wit_outputs).finish();
     let arrays = if e.needs_arrays {
-        concat!(include_str!("array_runtime.wat"), include_str!("array_literal.wat"))
+        format!("{}{}", include_str!("array_runtime.wat"), include_str!("array_literal.wat"))
     } else {
-        ""
+        Code::new()
     };
     let scalar_runtime = include_str!("scalar_runtime.wat");
     let scalar_runtime = match e.constants.get(&Value::int(-1)) {
@@ -3746,12 +3681,12 @@ fn lower_text_with_facts(
         Some(address) => Cow::Owned(scalar_runtime.replace(" ;; INTEGER_MINUS_ONE", &format!(
             "(if (i64.eq (local.get $n)(i64.const -1))(then (return (i32.const {address}))))"
         ))),
-        None => Cow::Borrowed(scalar_runtime),
+        None => Cow::Borrowed(&scalar_runtime),
     };
     let scalar_runtime = if e.string_replace_runtime {
         let (before, storage) = scalar_runtime.split_once(";; BEGIN_STRING_STORAGE").expect("String storage start");
         let (_, after) = storage.split_once(";; END_STRING_STORAGE").expect("String storage end");
-        Cow::Owned(format!("{before}{}{after}", crate::string_replace::STORAGE_WAT))
+        Cow::Owned(format!("{before}{}{after}", crate::string_replace::storage_wat()))
     } else {
         scalar_runtime
     };
@@ -3780,7 +3715,7 @@ fn lower_text_with_facts(
     };
     let runtime = if let Some(layout) = frame_layout.as_ref().filter(|layout| !layout.string_view_range.is_empty()) {
         let limit = layout.string_view_range.end - crate::frame_files::STRING_VIEW_HEADER_BYTES;
-        let view = include_str!("string_span_view.wat").replace("@LIMIT@", &limit.to_string());
+        let view = include_str!("string_span_view.wat").replace("@LIMIT@", limit);
         let view = if e.string_replace_runtime {
             let (before, data) = view.split_once(";; BEGIN_STRING_VIEW_DATA").expect("String view data start");
             let (_, after) = data.split_once(";; END_STRING_VIEW_DATA").expect("String view data end");
@@ -3822,11 +3757,11 @@ fn lower_text_with_facts(
     } else {
         arrays.into()
     };
-    let mut saved_array_initializers = String::new();
+    let mut saved_array_initializers = Code::new();
     for address in e.saved_arrays.values() {
-        use std::fmt::Write;
         writeln!(saved_array_initializers, "(call $runtime_shared_array_init (i32.const {address}))").unwrap();
     }
+    functions.parts.push(crate::wasm_commands::Part::Functions);
     let wat = format!(
         r#"(module
  {imports}
@@ -3887,124 +3822,124 @@ fn lower_text_with_facts(
   (call $n{root}))
 )"#,
         runtime = runtime,
-        unicode_case = if e.unicode_case_modes.contains(&true) { include_str!("string_case.wat") } else { "" },
+        unicode_case = if e.unicode_case_modes.contains(&true) { include_str!("string_case.wat") } else { Code::new() },
         non_ascii_octet = if e.needs_non_ascii_octet {
             include_str!("non_ascii_octet.wat")
         } else {
-            ""
+            Code::new()
         },
         string_padding = if e.needs_string_padding {
             include_str!("string_padding.wat")
         } else {
-            ""
+            Code::new()
         },
         string_edits = if e.needs_string_edits {
             include_str!("string_edit_runtime.wat")
         } else {
-            ""
+            Code::new()
         },
         string_hash = if e.needs_string_hash {
             include_str!("string_hash.wat")
         } else {
-            ""
+            Code::new()
         },
         collection_integer_hash = if e.needs_collection_integer_hash {
             include_str!("collection_integer_hash.wat")
         } else {
-            ""
+            Code::new()
         },
         collection_array_hash = crate::collection_hash::array_wat(&e.collection_array_hash_domains),
         string_search = if e.needs_string_search {
             include_str!("string_search_runtime.wat")
         } else {
-            ""
+            Code::new()
         },
         byte_comparison = if e.needs_byte_comparison {
             include_str!("byte_comparisons.wat")
         } else {
-            ""
+            Code::new()
         },
         integer_limits = if e.needs_integer_limits {
             include_str!("integer_limits.wat")
         } else {
-            ""
+            Code::new()
         },
         checked_join = if e.needs_checked_join {
             include_str!("string_join.wat")
         } else {
-            ""
+            Code::new()
         },
         concat_encoding = if e.needs_concat_encoding {
             include_str!("concat_encoding.wat")
         } else {
-            ""
+            Code::new()
         },
         string_encoding_error = if e.needs_string_encoding_error {
             include_str!("string_encoding_error.wat")
         } else {
-            ""
+            Code::new()
         },
         first_substitution = if e.needs_first_substitution {
             include_str!("first_substitution.wat")
         } else {
-            ""
+            Code::new()
         },
         binary_dfa = if e.needs_binary_dfa {
             include_str!("regexp_binary_dfa.wat")
         } else {
-            ""
+            Code::new()
         },
         text_dfa = if e.needs_text_dfa {
             include_str!("regexp_text_dfa.wat")
         } else {
-            ""
+            Code::new()
         },
         lookahead = if e.needs_lookahead {
             include_str!("regexp_lookahead.wat")
         } else {
-            ""
+            Code::new()
         },
-        prefix_capture = if e.needs_prefix_capture { include_str!("regexp_prefix_capture.wat") } else { "" },
-        affix_capture = if e.needs_affix_capture { include_str!("regexp_affix_capture.wat") } else { "" },
+        prefix_capture = if e.needs_prefix_capture { include_str!("regexp_prefix_capture.wat") } else { Code::new() },
+        affix_capture = if e.needs_affix_capture { include_str!("regexp_affix_capture.wat") } else { Code::new() },
         byte_masks = if e.needs_byte_masks {
             include_str!("regexp_byte_masks.wat")
         } else {
-            ""
+            Code::new()
         },
         time = if e.needs_time {
             include_str!("time_runtime.wat")
         } else {
-            ""
+            Code::new()
         },
         array_edits = if e.needs_array_edits {
             include_str!("array_edits.wat")
         } else {
-            ""
+            Code::new()
         },
         array_slices = if e.needs_array_slices || e.needs_array_transforms {
             include_str!("array_slices.wat")
         } else {
-            ""
+            Code::new()
         },
         array_transforms = if e.needs_array_transforms {
             include_str!("array_transforms.wat")
         } else {
-            ""
+            Code::new()
         },
         array_equality = if e.needs_array_equality {
             include_str!("array_equality.wat")
         } else {
-            ""
+            Code::new()
         },
         array_prefix = if e.needs_array_prefix {
             include_str!("array_prefix.wat")
         } else {
-            ""
+            Code::new()
         },
         runtime_hashes = if e.needs_runtime_hashes {
             include_str!("runtime_hashes.wat")
         } else {
-            ""
+            Code::new()
         },
         json_values = if e.needs_json_values {
             let reader = include_str!("json_value_decode.wat");
@@ -4023,60 +3958,60 @@ fn lower_text_with_facts(
             } else {
                 format!("{reader}{writer}")
             }
-        } else { String::new() },
+        } else { Code::new() },
         literal_hash_reads = if e.needs_runtime_hashes && e.literal_hash_reads {
             include_str!("runtime_hash_literal_read.wat")
-        } else { "" },
+        } else { Code::new() },
         hash_api = if e.needs_hash_api {
             // The shift helper calls the shared deletion routine.
             include_str!("hash_api_runtime.wat")
         } else {
-            ""
+            Code::new()
         },
         hash_edits = if e.needs_hash_edits || e.needs_hash_api {
             include_str!("runtime_hash_edits.wat")
         } else {
-            ""
+            Code::new()
         },
         hash_merge = if e.needs_hash_merge {
             include_str!("runtime_hash_merge.wat")
         } else {
-            ""
+            Code::new()
         },
         ascii_string_ops = if e.needs_ascii_string_ops {
             include_str!("string_ascii.wat")
         } else {
-            ""
+            Code::new()
         },
         string_boundaries = if e.needs_string_boundaries || e.needs_string_inspect || e.needs_string_units || e.needs_string_edits {
             include_str!("string_boundaries.wat")
         } else {
-            ""
+            Code::new()
         },
         string_repeat = if e.needs_string_repeat {
             include_str!("string_repeat.wat")
         } else {
-            ""
+            Code::new()
         },
         hash_format = if e.needs_hash_format {
             include_str!("hash_format_runtime.wat")
         } else {
-            ""
+            Code::new()
         },
         hash_compare = if e.needs_hash_compare {
             include_str!("hash_equal_runtime.wat")
         } else {
-            ""
+            Code::new()
         },
         base64_codec = if e.needs_base64_codec {
-            concat!(include_str!("base64_kernel.wat"), include_str!("base64_codec.wat"))
+            format!("{}{}", include_str!("base64_kernel.wat"), include_str!("base64_codec.wat"))
         } else {
-            ""
+            Code::new()
         },
         binary_integer_codec = if e.needs_binary_integer_codec {
-            concat!(include_str!("binary_integer_kernel.wat"), include_str!("binary_integer_codec.wat"))
+            format!("{}{}", include_str!("binary_integer_kernel.wat"), include_str!("binary_integer_codec.wat"))
         } else {
-            ""
+            Code::new()
         },
         string_web = if e.needs_string_web || e.needs_string_split {
             let source = include_str!("string_web_aot.wat");
@@ -4084,46 +4019,46 @@ fn lower_text_with_facts(
                 Cow::Owned(source.replace(";; JS_TRIM", "(if (call $js_id (local.get $s))(then
                   (if (call $js_trim_unchanged (call $js_id (local.get $s))(local.get $mode))
                     (then (return (call $copy_present (local.get $s)))))))"))
-            } else { Cow::Borrowed(source) }
-        } else { Cow::Borrowed("") },
+            } else { Cow::Owned(source) }
+        } else { Cow::Owned(Code::new()) },
         string_split = if e.needs_string_split {
             include_str!("string_split_aot.wat")
         } else {
-            ""
+            Code::new()
         },
         string_units = if e.needs_string_units {
             include_str!("string_units.wat")
         } else {
-            ""
+            Code::new()
         },
         string_unit_array = if e.needs_string_unit_array {
             include_str!("string_unit_array.wat")
         } else {
-            ""
+            Code::new()
         },
         string_inspect = if e.needs_string_inspect {
             include_str!("string_inspect.wat")
         } else {
-            ""
+            Code::new()
         },
-        sha256 = if e.needs_sha256 { include_str!("sha256.wat") } else { "" },
+        sha256 = if e.needs_sha256 { include_str!("sha256.wat") } else { Code::new() },
         ascii_case_variants = if e.needs_ascii_case_variants {
             include_str!("string_case_variants.wat")
         } else {
-            ""
+            Code::new()
         },
         string_dump = if e.needs_string_dump || e.needs_string_inspect {
             include_str!("string_dump.wat")
         } else {
-            ""
+            Code::new()
         },
         rack_forwarded = if e.needs_rack_forwarded {
             include_str!("rack_forwarded.wat")
         } else {
-            ""
+            Code::new()
         },
         table_substitution = {
-            let mut runtime = String::new();
+            let mut runtime = Code::new();
             if e.needs_table_substitution {
                 runtime.push_str(include_str!("table_substitution.wat"));
             }
@@ -4136,9 +4071,9 @@ fn lower_text_with_facts(
             if e.needs_byte_substitution {
                 let bytes = include_str!("byte_substitution.wat");
                 let bytes = if js_byte_substitution {
-                    Cow::Owned(bytes.replace(";; JS_BYTE_SUBSTITUTION", crate::js_string::SUBSTITUTE))
+                    Cow::Owned(bytes.replace(";; JS_BYTE_SUBSTITUTION", crate::js_string::substitute()))
                 } else {
-                    Cow::Borrowed(bytes)
+                    Cow::Borrowed(&bytes)
                 };
                 if e.string_replace_runtime {
                     runtime.push_str(&bytes
@@ -4159,14 +4094,15 @@ fn lower_text_with_facts(
         hex_substitution = if e.needs_hex_substitution {
             include_str!("hex_substitution.wat")
         } else {
-            ""
+            Code::new()
         },
     );
     drop((functions, host_functions, data));
-    let (wat, frame_report) = match frame_layout {
-        Some(layout) => (layout.resolve(wat), Some(layout.report)),
-        None => (wat, None),
-    };
+    let mut shell = Builder::default();
+    shell.append(symbols, &wat, &mut offset)?;
+    let (module, records) = shell.module(bodies, cached, frame_layout.as_ref())?;
+    let placement = Plan { module, records, expressions };
+    let frame_report = frame_layout.map(|layout| layout.report);
     let mut emission_facts = serde_json::Map::new();
     emission_facts.insert("native_cfg".into(), serde_json::to_value(e.native_cfg)
         .map_err(|error| error.to_string())?);
@@ -4191,7 +4127,7 @@ fn lower_text_with_facts(
             .map_err(|error| error.to_string())?);
     }
     Ok(LoweredModule {
-        wat,
+        placement,
         details: app.plan.analysis_diagnostics.is_some(),
         projected_header_loads: e.scalar_header_loads,
         emission_facts,
@@ -4208,81 +4144,34 @@ fn lower_text_with_facts(
     })
 }
 
-impl LoweredModule {
-    pub fn wat(&self) -> &str { &self.wat }
+impl<'a> LoweredModule<'a> {
+    #[cfg(test)]
+    pub(crate) fn fields(&self) -> &[wast::core::ModuleField<'a>] {
+        let wast::Wat::Module(module) = &self.placement.module else { unreachable!() };
+        let wast::core::ModuleKind::Text(fields) = &module.kind else { unreachable!() };
+        fields
+    }
 
-    pub fn assemble(
-        self, reporter: Option<crate::analysis_log::Reporter>, recipe_wat_path: Option<&std::path::Path>,
-    ) -> R<Output> {
-        self.assemble_with_globals(reporter, recipe_wat_path, false)
+    pub fn assemble(self, reporter: Option<crate::analysis_log::Reporter>) -> R<Output> {
+        self.assemble_with_globals(reporter, false)
     }
 
     pub fn assemble_with_globals(
-        self, reporter: Option<crate::analysis_log::Reporter>, recipe_wat_path: Option<&std::path::Path>,
-        release_global_markers: bool,
+        self, reporter: Option<crate::analysis_log::Reporter>, release_global_markers: bool,
     ) -> R<Output> {
         use crate::analysis_log::phase;
-        const OPTIMIZER_TEXT_LIMIT: usize = 16 * 1024 * 1024;
-        let Self { wat, details, .. } = self;
-        let capture_recipe = recipe_wat_path.is_some();
-        let mut assembled = if wat.len() > OPTIMIZER_TEXT_LIMIT {
-            // Outlining can obscure equivalent generated specializations.
-            // Compare after both optimizations with just one module assembled
-            // at a time, keeping earlier choices on an equal-size result.
-            assemble_large(&wat, reporter, details, capture_recipe, release_global_markers)?
-        } else {
-            let (optimized, report) = phase(reporter, "text_optimization", || {
-                // wit_call runs once and is the only exported request entry.
-                crate::emission_opt::optimize_module(&wat, details, true)
-            })?;
-            // Module-wide sharing still pays off after early IR simplification
-            // has brought a production module below the large-text threshold.
-            let share_generated_bodies = wat.len() > 8 * 1024 * 1024;
-            let optimization = serde_json::to_value(report).map_err(|error| error.to_string())?;
-            assemble_candidate(optimized.unwrap_or(wat), optimization, reporter, details,
-                share_generated_bodies, capture_recipe, release_global_markers)?
-        };
-        let (specialized, report) = phase(reporter, "emission_specializations", || {
-            crate::emission_specializations::outline(&assembled.wat)
-        })?;
-        if let Some(specialized) = specialized {
-            let mut proof = serde_json::to_value(report).map_err(|error| error.to_string())?;
-            proof["input_wasm_bytes"] = assembled.wasm.len().into();
-            let generated = assembled.optimization.get("generated_wasm_compaction").is_some();
-            match assemble_candidate(specialized, assembled.optimization.clone(), reporter, details,
-                generated, capture_recipe, release_global_markers)
-            {
-                Ok(mut candidate) => {
-                    let accepted = candidate.wasm.len() < assembled.wasm.len();
-                    proof["candidate_wasm_bytes"] = candidate.wasm.len().into();
-                    proof["accepted"] = accepted.into();
-                    if accepted {
-                        candidate.module_sharing_wasm = assembled.module_sharing_wasm;
-                        assembled = candidate;
-                    }
-                }
-                Err(reason) => {
-                    proof["accepted"] = false.into();
-                    proof["error"] = reason.into();
-                }
-            }
-            assembled.optimization["parameterized_functions"] = proof;
-        }
-        let Assembled {
-            wat, wasm, module_sharing_wasm, recipe, locals: function_locals, optimization: mut emission_optimization,
-        } = assembled;
-        let assembly_recipe_wat_sha256 = if let Some((path, recipe)) = recipe_wat_path.zip(recipe) {
-            use sha2::{Digest, Sha256};
-            std::fs::write(path, &recipe).map_err(|error| error.to_string())?;
-            Some(format!("{:x}", Sha256::digest(recipe.as_bytes())))
-        } else { None };
+        let plan = self.placement;
+        let mut emission_optimization = serde_json::json!({
+            "backend": "wast-ast", "recorded_functions": plan.records.len(),
+        });
+        let crate::function_locals::Assembly { wasm, locals: function_locals, compaction: report, release_plan } = phase(reporter, "wasm_assembly", ||
+            crate::function_locals::assemble(plan, self.details, release_global_markers))?;
+        emission_optimization["generated_wasm_compaction"] = serde_json::to_value(report).map_err(|e| e.to_string())?;
         emission_optimization["scalar_objects"]["projected_header_loads"] = self.projected_header_loads.into();
         emission_optimization.as_object_mut().expect("assembly optimization report").extend(self.emission_facts);
         Ok(Output {
-            wat,
+            release_plan,
             wasm,
-            module_sharing_wasm,
-            assembly_recipe_wat_sha256,
             live_expressions: self.live_expressions,
             literal_bytes: self.literal_bytes,
             host_imports: self.host_imports,

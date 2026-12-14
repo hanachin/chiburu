@@ -1,4 +1,5 @@
 //! Hash scalars and source-known collections with mruby's visible #hash rules.
+use crate::wasm_commands::Code;
 use crate::{
     arrays::{returning, returning_with_action},
     builtins::Failure,
@@ -243,8 +244,9 @@ pub(crate) fn bytes_hash(bytes: &[u8]) -> u32 {
     bytes.iter().fold(0x811c9dc5, |hash, byte| hash.wrapping_mul(0x01000193) ^ u32::from(*byte))
 }
 
-pub(crate) fn array_wat(domains: &std::collections::BTreeSet<u16>) -> String {
-    let mut wat = String::new();
+#[chiburu_wasm_templates::lower]
+pub(crate) fn array_wat(domains: &std::collections::BTreeSet<u16>) -> Code {
+    let mut wat = Code::new();
     for &domain in domains {
         let types = Types(domain);
         let mut part = "(i32.const 0)".to_owned();

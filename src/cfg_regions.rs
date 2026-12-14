@@ -1,5 +1,5 @@
 //! Lexical scopes for a typed, single-entry control graph.
-use std::fmt::Write;
+use crate::wasm_commands::Code;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Step {
@@ -185,11 +185,12 @@ fn validate(steps: &[Step], edges: &[Vec<usize>]) -> Result<(), String> {
     Ok(())
 }
 
+#[chiburu_wasm_templates::lower]
 pub(crate) fn emit(
     steps: &[Step],
-    mut case: impl FnMut(usize) -> Result<String, String>,
-) -> Result<String, String> {
-    let mut code = String::new();
+    mut case: impl FnMut(usize) -> Result<Code, String>,
+) -> Result<Code, String> {
+    let mut code = Code::new();
     for &step in steps {
         match step {
             Step::Block(id) => writeln!(code, "(block $cfg{id}").unwrap(),
@@ -206,6 +207,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[chiburu_wasm_templates::lower]
     fn nested_loops_with_exits_have_lexical_targets() {
         // 0 is the outer header and 1 is the inner header. Case 2 can
         // return to the inner header or exit both loops to case 4.
@@ -222,9 +224,10 @@ mod tests {
             1 => "(br_if $cfg3 (i32.eq (local.get 1) (local.get 3))) (br $cfg2)".into(),
             2 => "(local.set 1 (i32.add (local.get 1) (i32.const 1))) (br $cfg1)".into(),
             3 => "(local.set 1 (i32.const 0)) (local.set 0 (i32.add (local.get 0) (i32.const 1))) (br $cfg0)".into(),
-            _ => String::new(),
+            _ => Code::new(),
         })).unwrap();
-        wat::parse_str(format!("(module (func (param i32 i32 i32 i32) {body}))")).unwrap();
+        let wasm = crate::wasm_commands::encode(&format!("(module (func (param i32 i32 i32 i32) {body}))")).unwrap();
+        wasmparser::Validator::new().validate_all(&wasm).unwrap();
     }
 
     #[test]

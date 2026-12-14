@@ -49,7 +49,7 @@ namespace :check do
     capture = {gemfile: gemfile, preload_constants: %w[Rack::Multipart Rack::MediaType]}
     fields = JSON.parse(File.read(File.join(File.dirname(gemfile), 'worker-fields.json')))
     Dir.mktmpdir('chiburu-rack-params-') do |build|
-      release = RackRelease.build(entry, build, environment: {'CHIBURU_BUILD_OPTIONS' => JSON.generate(capture: capture, optional_request_fields: fields)})
+      release = RackRelease.build(entry, build, environment: {'CHIBURU_STATIC_DIAGNOSTICS' => '1', 'CHIBURU_BUILD_OPTIONS' => JSON.generate(capture: capture, optional_request_fields: fields)})
       sh ENV.fetch('NODE', 'node'), File.join(__dir__, 'rack-params/check.mjs'), release, '--errors'
     end
   end

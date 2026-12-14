@@ -398,14 +398,24 @@ mod tests {
         let app = Application { source_records: 0, nested_shared_arrays: false, regexp_definitions: None,
             plan, responses: [(root.0 as usize, Some(Response { status: Value::int(200),
                 headers: ResponseHeaders::Fields(vec![]), body: ResponseBody::Chunks(chunks) }))].into() };
-        let output = crate::wasm::emit(&app).unwrap();
-        for id in ids {
-            assert!(!output.wat.contains(&format!("(global $v{} ", id.0)));
-            assert!(!output.wat.contains(&format!("(func $e{} ", id.0)));
+        use wast::{core::{FuncKind, ModuleField, Instruction as I}, token::Index};
+        let symbols = crate::wasm::Symbols::default();
+        let module = crate::wasm::lower(&app, None, &symbols).unwrap();
+        for field in module.fields() {
+            match field {
+                ModuleField::Global(g) => assert!(!g.id.is_some_and(|name|
+                    ids.iter().any(|id| name.name() == format!("v{}", id.0)))),
+                ModuleField::Func(f) => {
+                    assert!(!f.id.is_some_and(|name| ids.iter().any(|id| name.name() == format!("e{}", id.0))));
+                    if let FuncKind::Inline { expression, .. } = &f.kind {
+                        assert!(!expression.instrs.windows(2).any(|pair| matches!(pair,
+                            [I::i32_const(_), I::call(Index::Id(id))] if matches!(id.name(), "copy" | "copy_present"))));
+                    }
+                }
+                _ => (),
+            }
         }
-        for copy in ["$copy", "$copy_present"] {
-            assert!(!output.wat.contains(&format!("(call {copy} (i32.const ")));
-        }
+        let output = module.assemble(None).unwrap();
         assert!(output.emission_optimization["borrowed_literal_sites"].as_u64().unwrap() >= 64);
     }
 

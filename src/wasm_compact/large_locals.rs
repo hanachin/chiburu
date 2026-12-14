@@ -1,6 +1,7 @@
 //! Coalesce large functions without storing a liveness bit set per instruction.
-use super::binary::{indexed, write_locals, Body, Module, Result, Rewrite};
+use super::binary::{Body, Module, Result, Rewrite};
 use super::locals::successors;
+use super::sequence::{indexed, Sequence};
 use serde_json::{json, Value};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
@@ -30,16 +31,31 @@ fn blocks(body: &Body<'_>) -> Vec<Block> {
             }
         }
     }
-    let starts: Vec<_> = starts.iter().enumerate()
-        .filter_map(|(i, &start)| start.then_some(i)).collect();
+    let starts: Vec<_> = starts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &start)| start.then_some(i))
+        .collect();
     let mut block_at = vec![0; edges.len()];
-    let mut blocks: Vec<_> = starts.windows(2).enumerate().map(|(i, bounds)| {
-        let (start, end) = (bounds[0], bounds[1]);
-        block_at[start..end].fill(i);
-        Block { start, end, next: Vec::new(), previous: Vec::new() }
-    }).collect();
+    let mut blocks: Vec<_> = starts
+        .windows(2)
+        .enumerate()
+        .map(|(i, bounds)| {
+            let (start, end) = (bounds[0], bounds[1]);
+            block_at[start..end].fill(i);
+            Block {
+                start,
+                end,
+                next: Vec::new(),
+                previous: Vec::new(),
+            }
+        })
+        .collect();
     for i in 0..blocks.len() {
-        let next: Vec<_> = edges[blocks[i].end - 1].iter().map(|&target| block_at[target]).collect();
+        let next: Vec<_> = edges[blocks[i].end - 1]
+            .iter()
+            .map(|&target| block_at[target])
+            .collect();
         for &target in &next {
             blocks[target].previous.push(i);
         }
@@ -100,7 +116,9 @@ fn assign(body: &Body<'_>, params: usize) -> Option<(Vec<usize>, Vec<u8>)> {
         let block = &blocks[i];
         live_out(&rows, &block.next, &mut live);
         for op in body.ops[block.start..block.end].iter().rev() {
-            let Some(local) = op.local().filter(|&local| local >= params) else { continue; };
+            let Some(local) = op.local().filter(|&local| local >= params) else {
+                continue;
+            };
             let bit = 1u64 << (local % 64);
             let word = &mut live[local / 64];
             if op.code == 0x20 {
@@ -123,7 +141,13 @@ fn assign(body: &Body<'_>, params: usize) -> Option<(Vec<usize>, Vec<u8>)> {
     // Include writes even if their value is dead. Include both ends of each
     // block, so values carried by a back edge span the instructions that could
     // overwrite them. A read of an implicit zero makes that slot live at entry.
-    let mut intervals = vec![Interval { start: usize::MAX, end: 0 }; body.locals.len()];
+    let mut intervals = vec![
+        Interval {
+            start: usize::MAX,
+            end: 0
+        };
+        body.locals.len()
+    ];
     for (i, block) in blocks.iter().enumerate() {
         record(&rows[i * width..(i + 1) * width], block.start, params, &mut intervals);
         live_out(&rows, &block.next, &mut live);
@@ -136,7 +160,8 @@ fn assign(body: &Body<'_>, params: usize) -> Option<(Vec<usize>, Vec<u8>)> {
     }
 
     let mut order: Vec<_> = (params..body.locals.len())
-        .filter(|&i| intervals[i].start != usize::MAX).collect();
+        .filter(|&i| intervals[i].start != usize::MAX)
+        .collect();
     order.sort_unstable_by_key(|&i| (body.locals[i], intervals[i].start, i));
     let mut map: Vec<_> = (0..body.locals.len()).collect();
     let mut types = vec![];
@@ -153,11 +178,14 @@ fn assign(body: &Body<'_>, params: usize) -> Option<(Vec<usize>, Vec<u8>)> {
             used.pop();
             available.push(Reverse(slot));
         }
-        let slot = available.pop().map_or_else(|| {
-            let slot = params + types.len();
-            types.push(ty);
-            slot
-        }, |Reverse(slot)| slot);
+        let slot = available.pop().map_or_else(
+            || {
+                let slot = params + types.len();
+                types.push(ty);
+                slot
+            },
+            |Reverse(slot)| slot,
+        );
         map[i] = slot;
         used.push(Reverse((intervals[i].end, slot)));
     }
@@ -168,14 +196,27 @@ pub(super) fn optimize(input: &[u8]) -> Result<(Vec<u8>, Value)> {
     super::validate(input)?;
     let module = match Module::parse(input) {
         Ok(module) => module,
-        Err(reason) => return Ok((input.to_vec(), json!({
-            "functions": [],
-            "input_bytes": input.len(),
-            "output_bytes": input.len(),
-            "request_execution_used": false,
-            "skipped": reason,
-        }))),
+        Err(reason) => {
+            return Ok((
+                input.to_vec(),
+                json!({
+                    "functions": [],
+                    "input_bytes": input.len(),
+                    "output_bytes": input.len(),
+                    "request_execution_used": false,
+                    "skipped": reason,
+                }),
+            ))
+        }
     };
+    let (result, report) = run(module)?;
+    let output = result.encode();
+    super::validate(&output)?;
+    Ok((output, report))
+}
+
+pub(super) fn run(module: Module<'_>) -> Result<(Module<'_>, Value)> {
+    let input = module.size();
     let mut rewrite = Rewrite::new(&module);
     let mut functions = vec![];
     let mut skipped = vec![];
@@ -183,19 +224,22 @@ pub(super) fn optimize(input: &[u8]) -> Result<(Vec<u8>, Value)> {
         let index = module.imports + i;
         let params = module.signature(index).0.len();
         let before = body.locals.len() - params;
-        if before <= LARGE { continue; }
+        if before <= LARGE {
+            continue;
+        }
         let Some((map, types)) = assign(body, params) else {
             skipped.push(index);
             continue;
         };
-        if types.len() >= before { continue; }
+        if types.len() >= before {
+            continue;
+        }
         let edits = &mut rewrite.edits[i];
-        let mut declarations = vec![];
-        write_locals(&mut declarations, &types);
+        let declarations = Sequence::declarations(&types);
         edits.push((0..body.ops[0].range.start, declarations));
         for op in &body.ops {
             if let Some(local) = op.local().filter(|&local| map[local] != local) {
-                let mut bytes = vec![];
+                let mut bytes = Sequence::default();
                 indexed(&mut bytes, op.code, map[local]);
                 edits.push((op.range.clone(), bytes));
             }
@@ -204,14 +248,11 @@ pub(super) fn optimize(input: &[u8]) -> Result<(Vec<u8>, Value)> {
             "locals_before":before,"locals_after":types.len()}));
     }
     let result = if functions.is_empty() {
-        input.to_vec()
+        module
     } else {
-        let output = rewrite.finish(&module)?;
-        super::validate(&output)?;
-        output
+        rewrite.apply(&module)?
     };
-    let report = json!({"functions":functions,"skipped_memory_budget":skipped,
-        "input_bytes":input.len(),"output_bytes":result.len(),"request_execution_used":false});
+    let report = json!({"functions":functions,"skipped_memory_budget":skipped,"input_bytes":input,"output_bytes":result.size(),"request_execution_used":false});
     Ok((result, report))
 }
 
@@ -222,7 +263,8 @@ mod tests {
     #[test]
     fn coalesces_sequential_slots_without_clobbering_entry_zeros_or_loop_values() {
         let locals = " i32".repeat(LARGE + 1);
-        let text = format!(r#"(module
+        let text = format!(
+            r#"(module
           (func (export "f") (param i32) (result i32) (local{locals})
             i32.const 70 local.set 2
             local.get 1 drop
@@ -236,7 +278,8 @@ mod tests {
               br_if $again)
             local.get 4 drop
             i32.const 30 local.set 6
-            local.get 5 local.get 6 i32.add local.get 2 i32.add))"#);
+            local.get 5 local.get 6 i32.add local.get 2 i32.add))"#
+        );
         let input = wat::parse_str(text).unwrap();
         let original = Module::parse(&input).unwrap();
         let (map, types) = assign(&original.bodies[0], 1).unwrap();

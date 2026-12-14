@@ -1,5 +1,6 @@
 //! Put a single-entry continuation DAG in lexical Wasm blocks. Shared
 //! continuations with callers in different functions retain one function.
+use crate::wasm_commands::Code;
 use crate::{application::Application, cfg_sharing, plan::Node, residual_cfg::Graph};
 use serde::Serialize;
 
@@ -138,14 +139,15 @@ fn schedule(
     (fallthrough, depths, fallthrough_edges)
 }
 
+#[chiburu_wasm_templates::lower]
 impl Layout {
     pub(crate) fn falls_through(&self, source: usize) -> bool {
         self.fallthrough[source].is_some()
     }
 
-    pub(crate) fn transfer(&self, source: usize, target: usize, tail: bool) -> String {
+    pub(crate) fn transfer(&self, source: usize, target: usize, tail: bool) -> Code {
         if tail && self.fallthrough[source] == Some(target) {
-            String::new()
+            Code::new()
         } else if self.owners[source] == self.owners[target] {
             format!("(br $to{target})")
         } else if tail {

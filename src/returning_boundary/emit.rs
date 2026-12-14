@@ -1,19 +1,8 @@
+use crate::wasm_commands::Code;
 use super::{string_methods, ScalarArg, Step, Text, LIMIT};
-use std::{collections::{BTreeMap, BTreeSet}, fmt::Write as _, rc::Rc};
+use std::{collections::{BTreeMap, BTreeSet}, rc::Rc};
 
-const FAILED: &str = "(return (i32.const 1) (i32.const 0) (i32.const 0))";
 const WANTED_INLINE: usize = 8;
-const UTF8: &str = "(i32.const 0)";
-const RECEIVER_MODE: &str = "(call $returning_mode (local.get $v))";
-const ASCII: &str = "(call $returning_ascii (local.get $v))";
-const JOIN_ENCODING: &str = "
- (local.set $mode (call $returning_mode (local.get $a)))
- (if (i32.ne (local.get $mode) (call $returning_mode (local.get $b)))
-  (then
-   (if (i32.eqz (call $returning_ascii (local.get $b)))
-    (then
-     (if (i32.eqz (call $returning_ascii (local.get $a))) (then (return (i64.const 0))))
-     (local.set $mode (call $returning_mode (local.get $b)))))))";
 
 pub(super) fn push_bytes(buffer: &mut Vec<u8>, value: &[u8]) -> Result<(), String> {
     if value.len() > LIMIT || buffer.len() + value.len() + 4 > LIMIT {
@@ -32,10 +21,23 @@ pub(super) struct RescueArm {
     pub parts: Vec<Text>,
 }
 
+#[chiburu_wasm_templates::lower]
 pub(super) fn lower(
     fields: &BTreeSet<Rc<[u8]>>, steps: &[Step], prefix: &[u8], parts: &[Text], binary: bool,
     release_global_markers: bool, rescue: Option<&RescueArm>, aot_string_methods: &[string_methods::Method],
-) -> Result<(String, Vec<u8>), String> {
+) -> Result<(Vec<u8>, crate::wasm_compact::ReleasePlan), String> {
+    let failed = "(return (i32.const 1) (i32.const 0) (i32.const 0))";
+    let utf8 = "(i32.const 0)";
+    let receiver_mode = "(call $returning_mode (local.get $v))";
+    let ascii = "(call $returning_ascii (local.get $v))";
+    let join_encoding = "
+     (local.set $mode (call $returning_mode (local.get $a)))
+     (if (i32.ne (local.get $mode) (call $returning_mode (local.get $b)))
+      (then
+       (if (i32.eqz (call $returning_ascii (local.get $b)))
+        (then
+         (if (i32.eqz (call $returning_ascii (local.get $a))) (then (return (i64.const 0))))
+         (local.set $mode (call $returning_mode (local.get $b)))))))";
     if prefix.len() + 4 > LIMIT || fields.len() > 4096 {
         return Err("returning response prefix or field count".into());
     }
@@ -58,10 +60,10 @@ pub(super) fn lower(
     let mode = |key: &[u8]| if binary && !key.contains(&b'.') { 4 } else { 0 };
     let fields: BTreeMap<_, _> = fields.iter().cloned().enumerate().map(|(i, key)| (key, i)).collect();
     let inline = fields.len() <= WANTED_INLINE;
-    let field_locals: String = (0..fields.len()).map(|i| format!("(local $f{i} i64)\n")).collect();
+    let field_locals: Code = (0..fields.len()).map(|i| format!("(local $f{i} i64)\n")).collect();
     let mut locals = field_locals.clone();
-    let mut capture = String::new();
-    let mut body = String::new();
+    let mut capture = Code::new();
+    let mut body = Code::new();
     for (name, &index) in &fields {
         let address = intern(name)?;
         let len = name.len();
@@ -75,7 +77,7 @@ pub(super) fn lower(
         }
     }
     let upper = if dynamic { intern(b"upcase")? } else { 0 };
-    let mut imports = String::new();
+    let mut imports = Code::new();
     if dynamic {
         imports.push_str(r#"(import "dynamic" "call_encoded" (func $invoke (param i32 i32 i32 i32 i32 i32 i32) (result i32 i32 i32 i32)))"#);
     }
@@ -114,41 +116,39 @@ pub(super) fn lower(
     let table = (data.len() + 7) & !7;
     let start = table + 32768;
     let pages = start.div_ceil(65536);
-    let mut bytes = String::with_capacity(data.len() * 3);
-    for byte in data {
-        write!(bytes, "\\{byte:02x}").unwrap();
-    }
+    let mut bytes = Code::new();
+    crate::frame_files::active(&mut bytes, 0, &data);
     let arrays = if all_steps().any(|step| matches!(step, Step::ArrayOpen(_) | Step::ArrayNew(_) | Step::ScalarText(_))) {
         include_str!("array.wat")
-    } else { "" };
+    } else { Code::new() };
     let scalar = include_str!("../scalar_runtime.wat");
-    let string_data = crate::string_replace::INLINE_DATA_WAT;
-    let returning = include_str!("runtime.wat").replace("@JOIN_ENCODING@", if binary { JOIN_ENCODING } else { "" });
+    let string_data = crate::string_replace::inline_data_wat();
+    let returning = include_str!("runtime.wat").replace("@JOIN_ENCODING@", if binary { join_encoding } else { Code::new() });
     let captured = if inline { fields.len() } else { 0 };
-    let field_results: String = (0..captured).map(|i| format!("(local.get $f{i})")).collect();
+    let field_results: Code = (0..captured).map(|i| format!("(local.get $f{i})")).collect();
     let request = include_str!("request.wat")
-        .replace("@FIELD_TYPES@", &" i64".repeat(captured))
-        .replace("@FIELD_LOCALS@", if inline { &field_locals } else { "" })
+        .replace("@FIELD_TYPES@", (0..captured).map(|_|Code::from(" i64")).collect::<Code>())
+        .replace("@FIELD_LOCALS@", if inline { field_locals } else { Code::new() })
         .replace("@CAPTURE@", &capture)
         .replace("@FIELD_RESULTS@", &field_results);
-    let mut validate = String::from("(call $returning_request (local.get $p) (local.get $n))\n");
+    let mut validate = Code::from("(call $returning_request (local.get $p) (local.get $n))\n");
     for index in (0..captured).rev() {
         writeln!(validate, "(local.set $f{index})").unwrap();
     }
     validate.push_str("(i32.eqz) (br_if $failed)");
-    let field = if inline { "" } else { include_str!("field.wat") };
+    let field = if inline { Code::new() } else { include_str!("field.wat") };
     let dynamic_wat = if dynamic {
-        let fast = if binary { format!("(i32.or (i32.eq {RECEIVER_MODE} (i32.const 4)) {ASCII})") } else { ASCII.to_owned() };
+        let fast = if binary { format!("(i32.or (i32.eq {receiver_mode} (i32.const 4)) {ascii})") } else { ascii.to_owned() };
         let selector = "(select (call $returning_mode (local.get $selector)) (local.get $missing_mode) (i64.ne (local.get $selector) (i64.const 0)))";
         let mut send = include_str!("send.wat").to_owned();
         if rescue.is_some() { send.push_str(include_str!("send_guarded.wat")); }
-        send.replace("@UPCASE@", &upper.to_string())
-            .replace("@RECEIVER_MODE@", if binary { RECEIVER_MODE } else { UTF8 })
+        send.replace("@UPCASE@", upper)
+            .replace("@RECEIVER_MODE@", if binary { receiver_mode } else { utf8.clone() })
             .replace("@FAST_RECEIVER@", &fast)
-            .replace("@SELECTOR_MODE@", if binary { selector } else { UTF8 })
-            .replace("@RESULT_MODE@", if binary { "(local.get $mode)" } else { UTF8 })
+            .replace("@SELECTOR_MODE@", if binary { selector } else { utf8.clone() })
+            .replace("@RESULT_MODE@", if binary { "(local.get $mode)" } else { utf8.clone() })
     } else {
-        String::new()
+        Code::new()
     };
     let aot_methods = string_methods::emit(aot_string_methods);
     let wat = format!(r#"(module
@@ -157,7 +157,7 @@ pub(super) fn lower(
  (global $heap (mut i32) (i32.const {start}))
  (global $table i32 (i32.const {table}))
  (global $used (mut i32) (i32.const 0))
- (data (i32.const 0) "{bytes}")
+ {bytes}
  {scalar}
  {string_data}
  {returning}
@@ -176,16 +176,20 @@ pub(super) fn lower(
    (if (i32.eqz (call $returning_slice (local.get $p) (local.get $n))) (then unreachable))
    {validate}
    {body})
-  {FAILED})
+  {failed})
 )
 "#);
-    let (wat, wasm, _) = crate::function_locals::assemble_application(wat, false, release_global_markers)?;
-    Ok((wat, wasm))
+    let arena = bumpalo::Bump::new();
+    let (module, records) = crate::wasm_commands::module(&arena, &wat)?;
+    let plan = crate::wasm_temporaries::placement::Plan { module, records, expressions: vec![] };
+    let assembly = crate::function_locals::assemble(plan, false, release_global_markers)?;
+    Ok((assembly.wasm, assembly.release_plan))
 }
 
 type Intern<'a> = dyn FnMut(&[u8]) -> Result<usize, String> + 'a;
 
-fn text_value(item: &Text, fields: &BTreeMap<Rc<[u8]>, usize>, intern: &mut Intern) -> Result<String, String> {
+#[chiburu_wasm_templates::lower]
+fn text_value(item: &Text, fields: &BTreeMap<Rc<[u8]>, usize>, intern: &mut Intern) -> Result<Code, String> {
     Ok(match item {
         Text::Literal(bytes) => format!("(i64.const {})", ((bytes.len() as u64) << 32) | intern(bytes)? as u64),
         Text::Field(key) => format!("(local.get $f{})", fields[key]),
@@ -193,8 +197,9 @@ fn text_value(item: &Text, fields: &BTreeMap<Rc<[u8]>, usize>, intern: &mut Inte
     })
 }
 
+#[chiburu_wasm_templates::lower]
 fn emit_step(
-    body: &mut String, id: usize, site: usize, step: &Step, guarded: bool,
+    body: &mut Code, id: usize, site: usize, step: &Step, guarded: bool,
     fields: &BTreeMap<Rc<[u8]>, usize>, mode: &impl Fn(&[u8]) -> i32,
     intern: &mut Intern,
 ) -> Result<(), String> {
@@ -265,12 +270,13 @@ fn emit_step(
     Ok(())
 }
 
+#[chiburu_wasm_templates::lower]
 fn emit_response(
-    body: &mut String, prefix: &[u8], parts: &[Text],
+    body: &mut Code, prefix: &[u8], parts: &[Text],
     fields: &BTreeMap<Rc<[u8]>, usize>, intern: &mut Intern,
 ) -> Result<(), String> {
     let room = LIMIT.checked_sub(prefix.len() + 4).ok_or("returning response prefix")?;
-    let mut copy = String::new();
+    let mut copy = Code::new();
     for (index, item) in parts.iter().enumerate() {
         let (ptr, len) = if let Text::Literal(bytes) = item {
             (format!("(i32.const {})", intern(bytes)?), format!("(i32.const {})", bytes.len()))
@@ -301,4 +307,29 @@ fn emit_response(
    {copy}
    (return (i32.const 0) (local.get $out) (i32.add (local.get $size) (i32.const {overhead})))"#).unwrap();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boundary_encodes_dispatch_rescue_and_arrays() {
+        for count in [1, WANTED_INLINE + 1] {
+            let fields = (0..count).map(|i| Rc::from(format!("f{i}").into_bytes())).collect();
+            let send = || Step::Send(Text::Field(Rc::from(&b"f0"[..])), Text::Literal(Rc::from(&b"upcase"[..])));
+            let rescue = RescueArm {
+                guard: 0, class: "StandardError".into(), steps: vec![send()],
+                prefix: vec![0xff, 0], parts: vec![Text::Literal(Rc::from(&b"error"[..]))],
+            };
+            let steps = [send(), Step::ArrayNew(vec![1]), Step::ArraySize(1, "size".into()),
+                Step::ScalarText(2), Step::Write(Text::Step(3))];
+            for binary in [true, false] {
+                let build = || lower(&fields, &steps, b"(", &[Text::Step(0)], binary, false, Some(&rescue), &[]).unwrap().0;
+                let wasm = build();
+                wasmparser::Validator::new().validate_all(&wasm).unwrap();
+                assert_eq!(wasm, build());
+            }
+        }
+    }
 }

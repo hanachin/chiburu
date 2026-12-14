@@ -1,4 +1,4 @@
-//! Close the emitted Wasm call graph and remove debug names from the binary.
+//! Close the emitted Wasm call graph before resolving function and global indices.
 use std::collections::{HashMap, HashSet};
 use wast::{
     core::{DataKind, ExportKind, Expression, FuncKind, GlobalKind, Instruction, ModuleField},
@@ -22,8 +22,9 @@ fn references<'a>(
     expression: &Expression<'a>,
     functions: &mut Vec<&'a str>,
     globals: &mut Vec<&'a str>,
+    positions: Option<&[u32]>,
 ) -> Option<()> {
-    for instruction in expression.instrs.iter() {
+    for instruction in crate::wasm_commands::selected(&expression.instrs, positions) {
         match instruction {
             Instruction::call(index) | Instruction::return_call(index) | Instruction::ref_func(index) =>
                 push_name(*index, functions)?,
@@ -35,10 +36,11 @@ fn references<'a>(
     Some(())
 }
 
-/// Offsets are the parsed keywords, the same positions the text editor sees.
-/// Modules with positional references, tables or custom index metadata keep
-/// all declarations. Therefore WAT serialization never adjusts an index.
-pub(crate) fn unused(fields: &[ModuleField<'_>]) -> Option<(HashSet<usize>, usize)> {
+/// Identify unused declarations by stable field offset. Preserve all declarations
+/// when positional references, tables or custom metadata can observe renumbering.
+pub(crate) fn unused(
+    fields: &[ModuleField<'_>], records: Option<&crate::wasm_commands::Records>,
+) -> Option<(HashSet<usize>, usize)> {
     let mut functions = HashMap::new();
     let mut globals = HashMap::new();
     let mut roots = vec![];
@@ -48,7 +50,8 @@ pub(crate) fn unused(fields: &[ModuleField<'_>]) -> Option<(HashSet<usize>, usiz
             ModuleField::Func(function) => {
                 let FuncKind::Inline { expression, .. } = &function.kind else { continue };
                 let (mut calls, mut reads) = (vec![], vec![]);
-                references(expression, &mut calls, &mut reads)?;
+                let sites = records.map(|map| map[&function.span.offset()].references.as_slice());
+                references(expression, &mut calls, &mut reads, sites)?;
                 let Some(id) = function.id else {
                     roots.extend(calls);
                     global_roots.extend(reads);
@@ -64,7 +67,7 @@ pub(crate) fn unused(fields: &[ModuleField<'_>]) -> Option<(HashSet<usize>, usiz
             ModuleField::Global(global) => {
                 if let GlobalKind::Inline(expression) = &global.kind {
                     let (mut calls, mut reads) = (vec![], vec![]);
-                    references(expression, &mut calls, &mut reads)?;
+                    references(expression, &mut calls, &mut reads, None)?;
                     // Preserve evaluation of all initializers. Standard emitted
                     // globals have one constant and no reference or trap.
                     roots.extend(calls);
@@ -83,7 +86,7 @@ pub(crate) fn unused(fields: &[ModuleField<'_>]) -> Option<(HashSet<usize>, usiz
             }
             ModuleField::Data(data) => {
                 if let DataKind::Active { offset, .. } = &data.kind {
-                    references(offset, &mut roots, &mut global_roots)?;
+                    references(offset, &mut roots, &mut global_roots, None)?;
                 }
             }
             ModuleField::Start(index) => push_name(*index, &mut roots)?,
@@ -114,6 +117,7 @@ pub(crate) fn unused(fields: &[ModuleField<'_>]) -> Option<(HashSet<usize>, usiz
     Some((drop, count))
 }
 
+#[cfg(test)]
 fn length(bytes: &[u8], start: usize) -> Result<(usize, usize), String> {
     let mut value = 0u32;
     for (index, &byte) in bytes.get(start..).ok_or("invalid Wasm section offset")?.iter().take(5).enumerate() {
@@ -128,6 +132,7 @@ fn length(bytes: &[u8], start: usize) -> Result<(usize, usize), String> {
     Err("invalid Wasm section length".into())
 }
 
+#[cfg(test)]
 pub(crate) fn strip_debug_names(mut wasm: Vec<u8>) -> Result<(Vec<u8>, usize), String> {
     let mut cursor = 8;
     let original = wasm.len();

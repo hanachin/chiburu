@@ -45,7 +45,6 @@ module ChiburuBuild
                                 '--merge-similar-functions'].freeze
     LATE_FUNCTION_SHARING_ROUNDS = 6
     COMPACTION_STOP = 'no_size_reduction'
-    MODULE_SHARING_WASM = 'application.module-sharing.wasm'
     ENTRY_VM_REQUIRED_REASON = 'unverified effects of open String dispatch on captured class bindings'
     COMPILER_SETTINGS = %w[CHIBURU_COMPACT_SUBSTITUTION CHIBURU_DATE_TRIAL CHIBURU_DATE_TRIAL_DIR
                            CHIBURU_REGEXP_BULK CHIBURU_REGEXP_NODE CHIBURU_URI_HOST CHIBURU_RETURNING_STRING
@@ -158,14 +157,6 @@ module ChiburuBuild
       JSON.parse(File.binread(path), max_nesting: false)
     end
 
-    def self.valid_module_candidate?(directory, manifest)
-      expected = manifest['module_sharing_wasm_sha256']
-      return true unless expected
-
-      path = File.join(directory, MODULE_SHARING_WASM)
-      File.file?(path) && digest(path) == expected
-    end
-
     def self.run_optimizer_trials(trials, workers, &evaluate)
       return trials.map(&evaluate) if workers == 1
 
@@ -186,29 +177,30 @@ module ChiburuBuild
       end
     end
 
-    def self.compact(compiler, input, output, log, root:)
-      current = input
-      candidate = "#{output}.next"
-      rounds = []
-      loop do
-        run([compiler, '--compact-wasm', current, candidate], log, root: root)
-        rounds << read_json(log)
-        break if File.size(candidate) >= File.size(current)
-
-        File.rename(candidate, output)
-        current = output
+    # Each Binaryen output is decoded once. Keep the winning compiler
+    # process alive across selection, inlining and final layout.
+    class OptimizerTrial
+      def initialize(compiler, input, root:)
+        @log = "#{input}.trial.log"
+        @pipe = IO.popen([compiler, '--optimizer-trial', input], 'r+', chdir: root, err: @log)
       end
-      FileUtils.cp(input, output) if current == input
-      report = rounds.first.merge(
-        'output_bytes' => File.size(output),
-        'stages' => rounds.flat_map { |round| round.fetch('stages') },
-        'rounds' => rounds.map { |round| round.slice('input_bytes', 'output_bytes') },
-        'termination' => COMPACTION_STOP,
-      )
-      File.write(log, JSON.generate(report))
+
+      def step(operation, output)
+        @pipe.puts(JSON.generate([operation, output]))
+        @pipe.flush
+        line = @pipe.gets
+        raise CommandFailed.new(@log, nil) unless line
+        JSON.parse(line, max_nesting: false)
+      rescue Errno::EPIPE
+        raise CommandFailed.new(@log, nil)
+      end
+
+      def close
+        @pipe.close unless @pipe.closed?
+      end
     end
 
-    def self.compact_after_inlining(compiler, optimizer, input, directory, node:, root:, environment:,
+    def self.compact_after_inlining(compiler, optimizer, input, trial, directory, node:, root:, environment:,
                                     flags: LATE_INLINE_FLAGS, rounds: LATE_INLINE_ROUNDS, fallback_flags: nil)
       validator = File.join(__dir__, 'native_static_optimizer_validation.mjs')
       reports = []
@@ -216,18 +208,22 @@ module ChiburuBuild
         round = index + 1
         inlined = File.join(directory, "late-#{round}-inlined.wasm")
         candidate = File.join(directory, "late-#{round}.wasm")
-        log = File.join(directory, "late-#{round}.json")
+        attempt = nil
         begin
           run([optimizer, input, *flags, '-o', inlined],
               File.join(directory, "late-#{round}-inline.log"), root: root, environment: environment)
           # Inlining can grow the intermediate Wasm while exposing code that Chiburu can share.
-          compact(compiler, inlined, candidate, log, root: root)
+          attempt = OptimizerTrial.new(compiler, inlined, root: root)
+          summary = attempt.step('compact', candidate)
           accepted = File.size(candidate) < File.size(input)
           if accepted
             run([node, validator, input, candidate], File.join(directory, "late-#{round}-validation.log"), root: root)
           end
-          reports << read_json(log).merge('accepted' => accepted, 'previous_bytes' => File.size(input), 'flags' => flags)
+          reports << summary.merge('accepted' => accepted, 'previous_bytes' => File.size(input), 'flags' => flags)
           if accepted
+            trial.close
+            trial = attempt
+            attempt = nil
             input = candidate
           elsif fallback_flags
             flags = fallback_flags
@@ -238,9 +234,14 @@ module ChiburuBuild
         rescue CommandFailed
           reports << {'accepted' => false, 'error' => 'late inlining, compaction, or validation failed'}
           break
+        ensure
+          attempt&.close
         end
       end
-      [input, reports]
+      [input, trial, reports]
+    rescue StandardError
+      trial.close
+      raise
     end
 
     def self.install(root:, directory:, prepared:, core:, provider_sources: [])
@@ -275,6 +276,14 @@ module ChiburuBuild
         end
       end
 
+      artifacts_valid = lambda do |proof|
+        hashes = proof.fetch('release_artifacts', {})
+        %w[app.checked.wasm app.global-layout.json app.compaction.json].all? do |file|
+          path = File.join(compiled, file)
+          File.file?(path) && hashes[file] == digest(path)
+        end
+      end
+
       desc 'Select a Rust compiler backend for the initialized program'
       task 'static:compile' => [prepared, baseline, compiler] do
         settings = COMPILER_SETTINGS.to_h { |key| [key, ENV[key]] }
@@ -289,30 +298,14 @@ module ChiburuBuild
         # Resolve the Node binary just as the compiler does for source Regexp queries.
         settings['CHIBURU_REGEXP_NODE'] ||= ENV['NODE'] || ENV.fetch('PATH', '').split(File::PATH_SEPARATOR)
           .map { |dir| File.expand_path('node', dir) }.find { |path| File.executable?(path) }
+        direct_release = optimizer_identity(root).nil?
         identity = {'prepared' => digest(prepared), 'baseline' => digest(baseline), 'compiler' => digest(compiler),
-                    'settings' => settings, 'release_global_markers' => true}
+                    'settings' => settings, 'release_global_markers' => true, 'direct_release' => direct_release}
         stamp = File.join(compiled, 'identity.json')
-        files = %w[application.wat application.wasm manifest.json]
-        recipe = ENV['CHIBURU_ASSEMBLY_RECIPE'] == '1'
-        if recipe
-          identity['assembly_recipe'] = true
-          files += %w[assembly-recipe.json assembly-recipe.wat]
-        end
+        files = %w[application.wasm manifest.json]
         if !ENV['CHIBURU_NATIVE_ANALYSIS_PROFILE'] && File.file?(stamp) && read_json(stamp) == identity && files.all? { |name| File.file?(File.join(compiled, name)) }
           cached = read_json(manifest)
-          recipe_valid = !recipe || begin
-            sidecar = read_json(File.join(compiled, 'assembly-recipe.json'))
-            sidecar.is_a?(Hash) && sidecar['schema'] == 'native-assembly-recipe-v2' &&
-              sidecar['stage'] == 'post-text-optimization' &&
-              %w[assembly assembly-and-generated assembly-and-generated-unpacked].include?(sidecar['compaction']) &&
-              sidecar['wasm_sha256'] == cached['wasm_sha256'] &&
-              sidecar['wat_sha256'] == digest(File.join(compiled, 'assembly-recipe.wat'))
-          rescue JSON::ParserError
-            false
-          end
-          if cached['wasm_sha256'] == digest(File.join(compiled, 'application.wasm')) &&
-             valid_module_candidate?(compiled, cached) &&
-             recipe_valid &&
+          if (!direct_release || artifacts_valid.call(cached)) && cached['wasm_sha256'] == digest(File.join(compiled, 'application.wasm')) &&
              ((cached['execution_backend'] == 'static-aot' && cached['schema'] != 'returning-operation-aot-v1') ||
               File.file?(File.join(compiled, 'app.mjs')))
             check_vm_policy.call(cached)
@@ -321,8 +314,7 @@ module ChiburuBuild
         end
         Dir.mktmpdir('.compile-', static) do |temp|
           output = File.join(temp, 'compiled')
-          command = [settings, compiler, '--auto', '--release-global-markers']
-          command << '--assembly-recipe' if recipe
+          command = [settings, compiler, '--auto', direct_release ? '--static-release' : '--release-global-markers']
           log = File.join(static, 'compile.log')
           begin
             run(command + [prepared, baseline, output], log, root: root)
@@ -336,8 +328,7 @@ module ChiburuBuild
           raise 'compiler inputs changed during compilation' unless proof.fetch('prepared_sha256') == identity.fetch('prepared') &&
             digest(prepared) == identity.fetch('prepared') && digest(compiler) == identity.fetch('compiler') &&
             digest(baseline) == identity.fetch('baseline') &&
-            proof['wasm_sha256'] == digest(File.join(output, 'application.wasm')) &&
-            valid_module_candidate?(output, proof)
+            proof['wasm_sha256'] == digest(File.join(output, 'application.wasm'))
           File.write(File.join(output, 'identity.json'), JSON.generate(identity))
           publish(output, compiled)
         end
@@ -367,7 +358,7 @@ module ChiburuBuild
           output = File.join(temp, 'provider')
           File.write(bundle, JSON.generate('proof' => proof))
           run([RbConfig.ruby, builder, prepared, core, bundle, output, 'request-relative'], File.join(static, 'provider.log'), root: root)
-          run([assembler, File.join(output, 'full.wat'), '-o', File.join(output, 'full.wasm')],
+          run([assembler, '--enable-annotations', '--enable-extended-const', File.join(output, 'full.wat'), '-o', File.join(output, 'full.wasm')],
               File.join(static, 'provider-assemble.log'), root: root)
           File.write(File.join(output, 'identity.json'), JSON.generate(identity))
           publish(output, provider)
@@ -438,144 +429,134 @@ module ChiburuBuild
         proof = read_json(manifest)
         static_aot = proof['execution_backend'] == 'static-aot' && proof['schema'] != 'returning-operation-aot-v1'
         optimizer, optimizer_env = optimizer_identity(root)
-        if static_aot || optimizer
-          optimizer_env ||= {}
-          optimizer_stamp = File.join(compiled, 'optimizer.json')
-          compaction_report = File.join(compiled, 'app.compaction.json')
-          module_sha = proof['module_sharing_wasm_sha256']
-          profiles = if !optimizer
-                       {}
-                     elsif static_aot
-                       OPT_PROFILES.transform_values do |flags|
-                         flags.reject { |flag| flag.start_with?('--always-inline-max-function-size=') } + [STATIC_SMALL_INLINE]
-                       end
-                     else
-                       OPT_PROFILES
+        unless optimizer
+          raise 'invalid native release artifacts' unless artifacts_valid.call(proof)
+          selected_wasm = File.join(compiled, 'app.checked.wasm')
+          run([node, validator, wasm, selected_wasm, '--sealed'], File.join(static, 'optimize-validation.log'), root: root)
+          run([node, measure, selected_wasm, File.join(compiled, 'app.size.json')], File.join(static, 'size.log'), root: root)
+          next
+        end
+
+        optimizer_stamp = File.join(compiled, 'optimizer.json')
+        compaction_report = File.join(compiled, 'app.compaction.json')
+        profiles = if static_aot
+                     OPT_PROFILES.transform_values do |flags|
+                       flags.reject { |flag| flag.start_with?('--always-inline-max-function-size=') } + [STATIC_SMALL_INLINE]
                      end
-          workers = !optimizer || ENV.key?('BINARYEN_CORES') ? 1 : [Etc.nprocessors / 2, 1].max
-          if workers > 1
-            optimizer_env = optimizer_env.merge('BINARYEN_CORES' => '2')
-          end
-          identity = {'input_sha256' => digest(wasm), 'optimizer' => optimizer,
-                      'module_sharing_sha256' => module_sha,
-                      'share_frame_files' => ENV.fetch('CHIBURU_STATIC_SHARE_FRAME_FILES', '1'),
-                      'binaryen_cores' => optimizer_env.fetch('BINARYEN_CORES', ENV['BINARYEN_CORES']),
-                      'profiles' => profiles, 'compactor_sha256' => digest(compiler),
-                      'native_candidate' => static_aot,
-                      'final_inline_calls' => static_aot ? 'size_nonincreasing' : false,
-                      'late_inlining' => static_aot && optimizer ? [LATE_INLINE_FLAGS, LATE_INLINE_ROUNDS] : nil,
-                      'late_function_sharing' => static_aot && optimizer ?
-                        [LATE_FUNCTION_SHARING_FLAGS, LATE_SINGLE_CALLER_FLAGS, LATE_FUNCTION_SHARING_ROUNDS] : nil,
-                      'compaction_stop' => COMPACTION_STOP,
-                      'validator' => digest(validator)}
-          stamp = File.file?(optimizer_stamp) ? read_json(optimizer_stamp) : {}
-          valid = File.file?(optimized) && File.file?(compaction_report) && stamp['identity'] == identity &&
-            stamp['wasm_sha256'] == digest(optimized) && stamp['report_sha256'] == digest(compaction_report)
-          unless valid
-            Dir.mktmpdir('.optimize-', static) do |temp|
-              candidates = profiles.to_a
-              candidates.unshift(['native', nil]) if static_aot
-              trials = candidates.map { |name, flags| [name, flags, wasm] }
-              if module_sha
-                input = File.join(compiled, MODULE_SHARING_WASM)
-                trials.concat(candidates.map { |name, flags| ["module_sharing-#{name}", flags, input] })
-              end
-              outcomes = run_optimizer_trials(trials, workers) do |name, flags, input|
-                path = File.join(temp, name)
-                Dir.mkdir(path)
-                binaryen = File.join(path, 'binaryen.wasm')
-                candidate = File.join(path, 'app.wasm')
-                report = File.join(path, 'compaction.json')
-                begin
-                  if flags
-                    run([optimizer.fetch('executable'), input, *flags, '-o', binaryen],
-                        File.join(static, "optimize-#{name}.log"), root: root, environment: optimizer_env)
-                  end
-                  compact(compiler, flags ? binaryen : input, candidate, report, root: root)
-                  run([node, validator, wasm, candidate],
-                      File.join(static, "optimize-validation-#{name}.log"), root: root)
-                rescue CommandFailed => error
-                  raise unless flags && (static_aot || name != 'default')
-                  next [name, {'error' => error.message}, nil, nil]
-                end
-                outcome = {'compacted_bytes' => File.size(candidate)}
-                outcome['binaryen_bytes'] = File.size(binaryen) if flags
-                [name, outcome, candidate, report]
-              end
-              results = outcomes.to_h { |name, outcome, _, _| [name, outcome] }
-              name, _, candidate, report = outcomes.select { |_, _, path, _| path }
-                                                  .min_by { |_, outcome, _, _| outcome.fetch('compacted_bytes') }
-              details = read_json(report)
-              if static_aot
-                # The size passes can create new helpers after Binaryen runs.
-                # Inline private calls once outlining is complete.
-                final = File.join(temp, 'inlined.wasm')
-                log = File.join(static, 'inline-calls.log')
-                run([compiler, '--inline-wasm-calls', candidate, final], log, root: root)
-                run([node, validator, candidate, final], File.join(static, 'inline-validation.log'), root: root)
-                accepted = File.size(final) <= File.size(candidate)
-                candidate = final if accepted
-                details['final_inlining'] = read_json(log).merge('accepted' => accepted)
-                if optimizer
-                  candidate, details['late_inlining'] = compact_after_inlining(
-                    compiler, optimizer.fetch('executable'), candidate, temp,
-                    node: node, root: root, environment: optimizer_env,
-                  )
-                  sharing = File.join(temp, 'similar-functions')
-                  Dir.mkdir(sharing)
-                  candidate, details['late_function_sharing'] = compact_after_inlining(
-                    compiler, optimizer.fetch('executable'), candidate, sharing,
-                    node: node, root: root, environment: optimizer_env,
-                    flags: LATE_FUNCTION_SHARING_FLAGS, rounds: LATE_FUNCTION_SHARING_ROUNDS,
-                    fallback_flags: LATE_SINGLE_CALLER_FLAGS,
-                  )
-                end
-                details['output_bytes'] = File.size(candidate)
-              end
-              File.write(report, JSON.generate(details.merge(
-                'selected_profile' => name, 'optimizer_profiles' => results,
-              )))
-              next_stamp = File.join(temp, 'optimizer.json')
-              File.write(next_stamp, JSON.generate('identity' => identity, 'wasm_sha256' => digest(candidate),
-                                                  'report_sha256' => digest(report)))
-              %w[optimize optimize-validation].each do |prefix|
-                log = File.join(static, "#{prefix}-#{name}.log")
-                FileUtils.cp(log, File.join(static, "#{prefix}.log")) if File.file?(log)
-              end
-              File.rename(candidate, optimized)
-              File.rename(report, compaction_report)
-              File.rename(next_stamp, optimizer_stamp)
-            end
-          end
-          wasm = optimized
+                   else
+                     OPT_PROFILES
+                   end
+        workers = ENV.key?('BINARYEN_CORES') ? 1 : [Etc.nprocessors / 2, 1].max
+        if workers > 1
+          optimizer_env = optimizer_env.merge('BINARYEN_CORES' => '2')
         end
-        Dir.mktmpdir('.measure-', static) do |temp|
-          coalesced = File.join(temp, 'coalesced.wasm')
-          run([compiler, '--coalesce-wasm-locals', wasm, coalesced],
-              File.join(static, 'local-coalescing.log'), root: root)
-          if static_aot
-            %w[dispatch joins].each do |stage|
-              candidate = File.join(temp, "#{stage}.wasm")
-              run([compiler, "--compact-wasm-#{stage}", coalesced, candidate],
-                  File.join(static, "compact-#{stage}.log"), root: root)
-              next unless File.size(candidate) < File.size(coalesced)
-              run([node, validator, coalesced, candidate], File.join(static, "#{stage}-validation.log"), root: root)
-              coalesced = candidate
+        identity = {'input_sha256' => digest(wasm), 'optimizer' => optimizer,
+                    'share_frame_files' => ENV.fetch('CHIBURU_STATIC_SHARE_FRAME_FILES', '1'),
+                    'binaryen_cores' => optimizer_env.fetch('BINARYEN_CORES', ENV['BINARYEN_CORES']),
+                    'profiles' => profiles, 'compactor_sha256' => digest(compiler),
+                    'native_candidate' => static_aot,
+                    'final_inline_calls' => static_aot ? 'size_nonincreasing' : false,
+                    'late_inlining' => static_aot ? [LATE_INLINE_FLAGS, LATE_INLINE_ROUNDS] : nil,
+                    'late_function_sharing' => static_aot ?
+                      [LATE_FUNCTION_SHARING_FLAGS, LATE_SINGLE_CALLER_FLAGS, LATE_FUNCTION_SHARING_ROUNDS] : nil,
+                    'compaction_stop' => COMPACTION_STOP,
+                    'validator' => digest(validator)}
+        stamp = File.file?(optimizer_stamp) ? read_json(optimizer_stamp) : {}
+        sealed = File.join(compiled, 'app.checked.wasm')
+        valid = File.file?(sealed) && File.file?(global_layout) &&
+          stamp['sealed_sha256'] == digest(sealed) && stamp['layout_sha256'] == digest(global_layout) &&
+          File.file?(optimized) && File.file?(compaction_report) && stamp['identity'] == identity &&
+          stamp['wasm_sha256'] == digest(optimized) && stamp['report_sha256'] == digest(compaction_report)
+        unless valid
+          Dir.mktmpdir('.optimize-', static) do |temp|
+            candidates = profiles.to_a
+            candidates.unshift(['native', nil]) if static_aot
+            trials = candidates.map { |name, flags| [name, flags, wasm] }
+            sessions = Queue.new
+            trial = nil
+            outcomes = run_optimizer_trials(trials, workers) do |name, flags, input|
+              path = File.join(temp, name)
+              Dir.mkdir(path)
+              binaryen = File.join(path, 'binaryen.wasm')
+              candidate = File.join(path, 'app.wasm')
+              session = nil
+              begin
+                if flags
+                  run([optimizer.fetch('executable'), input, *flags, '-o', binaryen],
+                      File.join(static, "optimize-#{name}.log"), root: root, environment: optimizer_env)
+                end
+                session = OptimizerTrial.new(compiler, flags ? binaryen : input, root: root)
+                sessions << session
+                summary = session.step('compact', candidate)
+                run([node, validator, wasm, candidate],
+                    File.join(static, "optimize-validation-#{name}.log"), root: root)
+              rescue CommandFailed => error
+                raise unless flags && (static_aot || name != 'default')
+                next [name, {'error' => error.message}, nil, nil]
+              end
+              outcome = {'compacted_bytes' => File.size(candidate)}
+              outcome['binaryen_bytes'] = File.size(binaryen) if flags
+              outcome['rounds'] = summary.fetch('rounds').size
+              [name, outcome, candidate, summary, session]
             end
+            results = outcomes.to_h { |name, outcome, _, _| [name, outcome] }
+            name, _, candidate, details, trial = outcomes.select { |_, _, path, _| path }
+                                                .min_by { |_, outcome, _, _| outcome.fetch('compacted_bytes') }
+            until sessions.empty?
+              session = sessions.pop
+              session.close unless session.equal?(trial)
+            end
+            report = File.join(temp, 'compaction.json')
+            if static_aot
+              # The size passes can create new helpers after Binaryen runs.
+              # Inline private calls once outlining is complete.
+              final = File.join(temp, 'inlined.wasm')
+              details['final_inlining'] = trial.step('inline', final)
+              run([node, validator, candidate, final], File.join(static, 'inline-validation.log'), root: root)
+              candidate = final
+              candidate, trial, details['late_inlining'] = compact_after_inlining(
+                compiler, optimizer.fetch('executable'), candidate, trial, temp,
+                node: node, root: root, environment: optimizer_env,
+              )
+              sharing = File.join(temp, 'similar-functions')
+              Dir.mkdir(sharing)
+              candidate, trial, details['late_function_sharing'] = compact_after_inlining(
+                compiler, optimizer.fetch('executable'), candidate, trial, sharing,
+                node: node, root: root, environment: optimizer_env,
+                flags: LATE_FUNCTION_SHARING_FLAGS, rounds: LATE_FUNCTION_SHARING_ROUNDS,
+                fallback_flags: LATE_SINGLE_CALLER_FLAGS,
+              )
+              details['output_bytes'] = File.size(candidate)
+            end
+            checked = File.join(temp, 'checked.wasm')
+            layout = File.join(temp, 'global-layout.json')
+            result = trial.step(static_aot ? 'finish' : 'seal', checked)
+            run([node, validator, candidate, checked, '--sealed'], File.join(static, 'sealed-validation.log'), root: root)
+            File.write(layout, JSON.generate(result.fetch('layout')) + "\n")
+            details['finalization'] = result.fetch('report')
+            File.write(report, JSON.generate(details.merge(
+              'selected_profile' => name, 'optimizer_profiles' => results,
+            )))
+            next_stamp = File.join(temp, 'optimizer.json')
+            File.write(next_stamp, JSON.generate('identity' => identity, 'wasm_sha256' => digest(candidate),
+                                                'report_sha256' => digest(report),
+                                                'sealed_sha256' => digest(checked), 'layout_sha256' => digest(layout)))
+            %w[optimize optimize-validation].each do |prefix|
+              log = File.join(static, "#{prefix}-#{name}.log")
+              FileUtils.cp(log, File.join(static, "#{prefix}.log")) if File.file?(log)
+            end
+            File.rename(candidate, optimized)
+            File.rename(report, compaction_report)
+            File.rename(checked, sealed)
+            File.rename(layout, global_layout)
+            File.rename(next_stamp, optimizer_stamp)
+          ensure
+            trial&.close
+            sessions.pop.close until sessions.empty?
           end
-          checked = File.join(temp, 'checked.wasm')
-          layout = File.join(temp, 'global-layout.json')
-          layout_log = File.join(static, 'global-layout.log')
-          run([compiler, '--seal-release-globals', coalesced, checked], layout_log, root: root)
-          FileUtils.cp(layout_log, layout)
-          report = File.join(temp, 'app.size.json')
-          run([node, measure, checked, report], File.join(static, 'size.log'), root: root)
-          sealed = File.join(compiled, 'app.checked.wasm')
-          File.rename(checked, sealed)
-          File.rename(layout, global_layout)
-          File.rename(report, File.join(compiled, 'app.size.json'))
-          selected_wasm = sealed
         end
+        run([node, measure, sealed, File.join(compiled, 'app.size.json')], File.join(static, 'size.log'), root: root)
+        selected_wasm = sealed
       end
 
       task 'static:check-size' => 'static:measure'

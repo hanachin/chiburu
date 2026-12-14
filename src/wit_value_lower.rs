@@ -1,8 +1,8 @@
 //! Lower a checked WIT schema to a bounded, two-pass Wasm encoder.
+use crate::wasm_commands::Code;
 use crate::host::Scalar;
-use std::{collections::HashMap, fmt::Write};
+use std::collections::HashMap;
 
-const FAIL: &str = "(return (i32.const -1))";
 
 pub(crate) fn aggregate(kind: &Scalar) -> bool {
     matches!(kind, Scalar::Record(_) | Scalar::Tuple(_) | Scalar::List(_) | Scalar::Option(_) | Scalar::JsonValue(_) | Scalar::JsonFixed(_))
@@ -13,12 +13,14 @@ pub(crate) struct Encoders {
     names: HashMap<Scalar, usize>,
 }
 
+#[chiburu_wasm_templates::lower]
 impl Encoders {
-    pub(crate) fn encode(&mut self, kind: &Scalar, functions: &mut String) -> Result<usize, String> {
+    pub(crate) fn encode(&mut self, kind: &Scalar, functions: &mut Code) -> Result<usize, String> {
+        let fail = "(return (i32.const -1))";
         if let Some(&id) = self.names.get(kind) {
             return Ok(id);
         }
-        let mut locals = String::new();
+        let mut locals = Code::new();
         let body = match kind {
             Scalar::Integer { bytes, min, max, .. } => {
                 let store = match bytes {
@@ -30,10 +32,10 @@ impl Encoders {
                 locals.push_str("(local $number i64)");
                 format!(
                     "{}
-                     (if (i32.lt_u (local.get $limit)(i32.const {bytes}))(then {FAIL}))
+                     (if (i32.lt_u (local.get $limit)(i32.const {bytes}))(then {fail}))
                      (local.set $number (i64.load offset=8 (local.get $value)))
                      (if (i32.or (i64.lt_s (local.get $number)(i64.const {min}))
-                                 (i64.gt_s (local.get $number)(i64.const {max})))(then {FAIL}))
+                                 (i64.gt_s (local.get $number)(i64.const {max})))(then {fail}))
                      (if (local.get $p)(then ({store} (local.get $p)(local.get $number))))
                      (i32.const {bytes})",
                     require_tag(1)
@@ -41,7 +43,7 @@ impl Encoders {
             }
             Scalar::Bool => format!(
                 "{}
-                 (if (i32.eqz (local.get $limit))(then {FAIL}))
+                 (if (i32.eqz (local.get $limit))(then {fail}))
                  (if (local.get $p)(then (i32.store8 (local.get $p)(call $truth (local.get $value)))))
                  (i32.const 1)",
                 require_tag(2)
@@ -52,17 +54,17 @@ impl Encoders {
                 let put = if text { "$put_host_text" } else { "$put_string" };
                 let utf8 = if text {
                     format!(
-                        "(if (i32.eqz (call $host_text_valid (local.get $value)))(then {FAIL}))"
+                        "(if (i32.eqz (call $host_text_valid (local.get $value)))(then {fail}))"
                     )
                 } else {
-                    String::new()
+                    Code::new()
                 };
                 format!(
                     "{}
                      (local.set $length (i32.load offset=4 (local.get $value)))
-                     (if (i32.lt_u (local.get $limit)(i32.const 4))(then {FAIL}))
+                     (if (i32.lt_u (local.get $limit)(i32.const 4))(then {fail}))
                      (if (i32.gt_u (local.get $length)(i32.sub (local.get $limit)(i32.const 4)))
-                       (then {FAIL}))
+                       (then {fail}))
                      {utf8}
                      (if (local.get $p)(then (drop (call {put} (local.get $p)(local.get $value)))))
                      (i32.add (local.get $length)(i32.const 4))",
@@ -76,7 +78,7 @@ impl Encoders {
                 let child = self.encode(inner, functions)?;
                 locals.push_str("(local $size i32)(local $part i32)");
                 format!(
-                    "(if (i32.eqz (local.get $limit))(then {FAIL}))
+                    "(if (i32.eqz (local.get $limit))(then {fail}))
                      (if (local.get $p)(then
                        (i32.store8 (local.get $p)(i32.ne (local.get $value)(i32.const 0)))))
                      (if (i32.eqz (local.get $value))(then (return (i32.const 1))))
@@ -91,9 +93,9 @@ impl Encoders {
                 locals.push_str("(local $count i32)(local $index i32)(local $size i32)(local $part i32)");
                 format!(
                     "{}
-                     (if (i32.lt_u (local.get $limit)(i32.const 4))(then {FAIL}))
+                     (if (i32.lt_u (local.get $limit)(i32.const 4))(then {fail}))
                      (local.set $count (i32.load offset=4 (local.get $value)))
-                     (if (i32.gt_u (local.get $count)(i32.const 4096))(then {FAIL}))
+                     (if (i32.gt_u (local.get $count)(i32.const 4096))(then {fail}))
                      (local.set $value (call $array_dense (local.get $value)))
                      (if (local.get $p)(then (i32.store (local.get $p)(local.get $count))))
                      (local.set $size (i32.const 4))
@@ -117,7 +119,7 @@ impl Encoders {
                 let mut body = require_tag(tag);
                 write!(
                     body,
-                    "(if (i32.ne (i32.load offset=4 (local.get $value))(i32.const {}))(then {FAIL}))",
+                    "(if (i32.ne (i32.load offset=4 (local.get $value))(i32.const {}))(then {fail}))",
                     fields.len()
                 )
                 .unwrap();
@@ -138,8 +140,8 @@ impl Encoders {
                 let n = bytes.len();
                 let stores = bytes.iter().enumerate().map(|(offset, byte)| {
                     format!("(i32.store8 offset={offset} (local.get $p)(i32.const {byte}))")
-                }).collect::<String>();
-                format!("(if (i32.lt_u (local.get $limit)(i32.const {n}))(then {FAIL}))
+                }).collect::<Code>();
+                format!("(if (i32.lt_u (local.get $limit)(i32.const {n}))(then {fail}))
                     (if (local.get $p)(then {stores}))(i32.const {n})")
             }
             Scalar::D1Row => return Err("D1 rows are Host outputs".into()),
@@ -156,20 +158,24 @@ impl Encoders {
     }
 }
 
-fn require_tag(tag: u8) -> String {
+#[chiburu_wasm_templates::lower]
+fn require_tag(tag: u8) -> Code {
+    let fail = "(return (i32.const -1))";
     format!(
-        "(if (i32.eqz (local.get $value))(then {FAIL}))
+        "(if (i32.eqz (local.get $value))(then {fail}))
          (if (i32.ne (i32.and (i32.load (local.get $value))(i32.const 255))(i32.const {tag}))
-           (then {FAIL}))"
+           (then {fail}))"
     )
 }
 
-fn field(child: usize, value: &str) -> String {
+#[chiburu_wasm_templates::lower]
+fn field(child: usize, value: impl crate::wasm_commands::Argument) -> Code {
+    let fail = "(return (i32.const -1))";
     format!(
         "(local.set $part (call $wit_value_{child} {value}
            (select (i32.add (local.get $p)(local.get $size))(i32.const 0)(local.get $p))
            (i32.sub (local.get $limit)(local.get $size))))
-         (if (i32.lt_s (local.get $part)(i32.const 0))(then {FAIL}))
+         (if (i32.lt_s (local.get $part)(i32.const 0))(then {fail}))
          (local.set $size (i32.add (local.get $size)(local.get $part)))"
     )
 }

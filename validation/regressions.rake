@@ -128,12 +128,12 @@ namespace :check do
   desc 'Verify release optimization, string storage and effectful value joins'
   task optimizer: :compiler do
     sh RbConfig.ruby, File.join(RackRelease::ROOT, 'tests', 'native_static_optimizer_test.rb')
-    sh ENV.fetch('CARGO', 'cargo'), 'build', '--locked', '--bin', 'test-wat-assemble'
+    sh ENV.fetch('CARGO', 'cargo'), 'build', '--locked', '--example', 'test-wat-assemble'
     target = File.expand_path(ENV.fetch('CARGO_TARGET_DIR', 'target'), RackRelease::ROOT)
     sh ENV.fetch('NODE', 'node'), File.join(RackRelease::ROOT, 'validation', 'check_string_storage.mjs'),
-       File.join(target, 'debug', 'test-wat-assemble')
+       File.join(target, 'debug', 'examples', 'test-wat-assemble')
     sh ENV.fetch('NODE', 'node'), File.join(RackRelease::ROOT, 'validation', 'check_wasm_joins.mjs'),
-       File.join(target, 'debug', 'test-wat-assemble'), ENV.fetch('CHIBURU_ANALYSIS')
+       File.join(target, 'debug', 'examples', 'test-wat-assemble'), ENV.fetch('CHIBURU_ANALYSIS')
     ValueJoinChecks.run
     ValueJoinChecks.run(ordered: false)
   end

@@ -1,10 +1,11 @@
 //! Preserve observation order while removing redundant local traffic.
-use super::binary::{indexed, Body, Module, Result, Rewrite};
+use super::binary::{Body, Module, Result, Rewrite};
+use super::sequence::{indexed, Sequence};
 use num_bigint::BigUint;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
-pub(super) fn moves(m: &Module<'_>) -> Result<(Vec<u8>, Value)> {
+pub(super) fn moves<'a>(m: &Module<'a>) -> Result<(Module<'a>, Value)> {
     let mut rewrite = Rewrite::new(m);
     let mut counts = BTreeMap::new();
     for (body, edits) in m.bodies.iter().zip(&mut rewrite.edits) {
@@ -109,24 +110,24 @@ pub(super) fn moves(m: &Module<'_>) -> Result<(Vec<u8>, Value)> {
                 }
             }
             let range = run[0].range.start..run.last().unwrap().range.end;
-            let mut replacement = Vec::new();
+            let mut replacement = Sequence::default();
             for (code, arg, pos) in values {
                 match code {
                     0x20..=0x22 => indexed(&mut replacement, code, arg as usize),
                     0x41 | 0x42 => {
                         let index = run.binary_search_by_key(&pos, |op| op.range.start).unwrap();
-                        replacement.extend_from_slice(body.bytes_for(&run[index]));
+                        replacement.copy(&run[index], body.bytes_for(&run[index]));
                     }
                     _ => replacement.push(code),
                 }
             }
-            if replacement != body.bytes[range.clone()] {
+            if replacement.bytes != body.bytes[range.clone()] {
                 edits.push((range, replacement));
             }
             at = end;
         }
     }
-    Ok((rewrite.finish(m)?, json!({ "patterns": counts })))
+    Ok((rewrite.apply(m)?, json!({ "patterns": counts })))
 }
 
 pub(super) fn successors(body: &Body<'_>) -> Vec<Vec<usize>> {
@@ -167,11 +168,7 @@ pub(super) fn successors(body: &Body<'_>) -> Vec<Vec<usize>> {
         .map(|(i, op)| {
             let mut edges = match op.code {
                 0x00 | 0x0f => vec![],
-                0x0c | 0x0e => op
-                    .branches()
-                    .iter()
-                    .map(|&depth| target(i, depth))
-                    .collect(),
+                0x0c | 0x0e => op.branches().iter().map(|&depth| target(i, depth)).collect(),
                 0x0d => vec![i + 1, target(i, op.branches()[0])],
                 0x04 => vec![i + 1, else_at[i].unwrap_or(ends[i]) + 1],
                 0x05 => vec![ends[parent[i].unwrap()] + 1],
@@ -219,7 +216,7 @@ pub(super) fn live_sets(body: &Body<'_>) -> (Vec<Vec<usize>>, Vec<BigUint>) {
     (edges, live)
 }
 
-pub(super) fn liveness(m: &Module<'_>) -> Result<(Vec<u8>, Value)> {
+pub(super) fn liveness<'a>(m: &Module<'a>) -> Result<(Module<'a>, Value)> {
     let mut rewrite = Rewrite::new(m);
     let (mut dead_sets, mut dead_tees) = (0, 0);
     for (body, edits) in m.bodies.iter().zip(&mut rewrite.edits) {
@@ -235,21 +232,23 @@ pub(super) fn liveness(m: &Module<'_>) -> Result<(Vec<u8>, Value)> {
             }
             if op.code == 0x21 {
                 dead_sets += 1;
-                edits.push((op.range.clone(), vec![0x1a]));
+                let mut drop = Sequence::default();
+                drop.push(0x1a);
+                edits.push((op.range.clone(), drop));
             } else {
                 dead_tees += 1;
-                edits.push((op.range.clone(), vec![]));
+                edits.push((op.range.clone(), Sequence::default()));
             }
         }
     }
     Ok((
-        rewrite.finish(m)?,
+        rewrite.apply(m)?,
         json!({ "dead_set": dead_sets, "dead_tee": dead_tees }),
     ))
 }
 
 /// Forward a saved value across stack-balanced instructions in one basic block.
-pub(super) fn forward_values(m: &Module<'_>) -> Result<(Vec<u8>, Value)> {
+pub(super) fn forward_values<'a>(m: &Module<'a>) -> Result<(Module<'a>, Value)> {
     let mut rewrite = Rewrite::new(m);
     let (mut removed, mut forwarded) = (0, 0);
     for (body, edits) in m.bodies.iter().zip(&mut rewrite.edits) {
@@ -268,14 +267,14 @@ pub(super) fn forward_values(m: &Module<'_>) -> Result<(Vec<u8>, Value)> {
                 if read.local() == Some(local) {
                     if read.code == 0x20 && height == 0 {
                         let used_later = edges[read_at].iter().any(|&at| live[at].bit(local as u64));
-                        let mut replacement = Vec::new();
+                        let mut replacement = Sequence::default();
                         if used_later {
                             indexed(&mut replacement, 0x22, local);
                         } else {
                             removed += 1;
                         }
                         edits.push((write.range.clone(), replacement));
-                        edits.push((read.range.clone(), Vec::new()));
+                        edits.push((read.range.clone(), Sequence::default()));
                         forwarded += 1;
                         // A second forwarded value must not sit above this value.
                         next = read_at + 1;
@@ -292,5 +291,8 @@ pub(super) fn forward_values(m: &Module<'_>) -> Result<(Vec<u8>, Value)> {
             }
         }
     }
-    Ok((rewrite.finish(m)?, json!({ "forwarded": forwarded, "removed_writes": removed })))
+    Ok((
+        rewrite.apply(m)?,
+        json!({ "forwarded": forwarded, "removed_writes": removed }),
+    ))
 }

@@ -1,5 +1,5 @@
 //! Carry a private call result through locals, parameters and result tuples.
-use super::{body, control::with_normal_exits, Control, Graph, I, Index, ModuleField, Report, Transfers};
+use super::{body, Control, Graph, I, Index, ModuleField, Report, Transfers};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Default)]
@@ -10,15 +10,15 @@ struct Effect {
 }
 
 struct Flow {
-    edges: Control,
+    edges: std::rc::Rc<Control>,
     predecessors: Control,
     calls: Vec<Option<usize>>,
     can_extend_result: bool,
 }
 
 impl Flow {
-    fn new(ops: &[I<'_>], graph: &Graph<'_>) -> Option<Self> {
-        let edges = with_normal_exits(ops)?;
+    fn new(ops: &[I<'_>], graph: &Graph<'_>, id: usize) -> Option<Self> {
+        let edges = graph.functions[id].edges(ops)?;
         let mut calls = vec![None; ops.len()];
         let mut can_extend_result = true;
         for (pos, op) in ops.iter().enumerate() {
@@ -119,6 +119,10 @@ fn candidate(name: &str) -> bool {
 
 pub(super) fn order(graph: &Graph<'_>, region: &[bool], root: usize) -> Vec<usize> {
     let mut remaining: Vec<_> = graph.functions.iter().map(|function| function.callers.len()).collect();
+    order_with_counts(graph, region, root, &mut remaining)
+}
+
+fn order_with_counts(graph: &Graph<'_>, region: &[bool], root: usize, remaining: &mut [usize]) -> Vec<usize> {
     let mut order = vec![root];
     let mut at = 0;
     while let Some(&caller) = order.get(at) {
@@ -141,22 +145,53 @@ struct SlotPlan {
     results: usize,
 }
 
+// A failed anchor can leave a partial region. Reset its members before
+// trying another anchor, without scanning the entire application per slot.
+struct Scratch {
+    members: Vec<usize>,
+    relevant: Vec<bool>,
+    remaining: Vec<usize>,
+    effects: Vec<Effect>,
+    returned: Vec<bool>,
+    written_at_entry: Vec<bool>,
+}
+
+const UNCHANGED: Effect = Effect { reads_input: false, writes: false, preserves_input: true };
+
+impl Scratch {
+    fn new(len: usize) -> Self {
+        Self {
+            members: Vec::new(), relevant: vec![false; len], remaining: vec![0; len],
+            effects: vec![UNCHANGED; len], returned: vec![false; len], written_at_entry: vec![false; len],
+        }
+    }
+}
+
 fn plan(
     graph: &Graph<'_>, cyclic: &[bool], flows: &[Option<Flow>], root: usize, starts_zero: bool,
-    accesses: &[HashMap<usize, Accesses>], slot: usize,
+    accesses: &[HashMap<usize, Accesses>], slot: usize, scratch: &mut Scratch,
 ) -> Option<SlotPlan> {
     let value = &graph.slots[slot];
     let owner = value.owner?;
     if value.shared_writer || value.reads.iter().all(|&id| id == owner) {
         return None;
     }
-    let mut relevant = vec![false; graph.functions.len()];
+    let Scratch { members, relevant, remaining, effects, returned, written_at_entry } = scratch;
+    for id in members.drain(..) {
+        relevant[id] = false;
+        effects[id] = UNCHANGED;
+        returned[id] = false;
+    }
     let mut pending = value.reads.clone();
     pending.push(owner);
     while let Some(id) = pending.pop() {
         if std::mem::replace(&mut relevant[id], true) {
             continue;
         }
+        members.push(id);
+        remaining[id] = graph.functions[id].callers.len();
+        // Propagation also touches callees outside the previous region.
+        written_at_entry[id] = false;
         if cyclic[id] || flows[id].is_none() || graph.functions[id].declared.contains(&value.name.name()) {
             return None;
         }
@@ -166,34 +201,30 @@ fn plan(
             pending.extend(&function.callers);
         }
     }
-    let region = order(graph, &relevant, root);
-    if region.len() != relevant.into_iter().filter(|&required| required).count() {
+    let region = order_with_counts(graph, relevant, root, remaining);
+    if region.len() != members.len() {
         return None;
     }
     let empty = Accesses::default();
-    let default = Effect { preserves_input: true, ..Effect::default() };
-    let mut effects = vec![default; graph.functions.len()];
     for &id in region.iter().rev() {
-        effects[id] = flows[id].as_ref()?.effect(accesses[id].get(&slot).unwrap_or(&empty), &effects);
+        effects[id] = flows[id].as_ref()?.effect(accesses[id].get(&slot).unwrap_or(&empty), effects);
     }
     if !starts_zero && effects[root].reads_input {
         return None;
     }
-    let mut returned = vec![false; graph.functions.len()];
     // The root owns a zero-initialized local. For a reusable activation
     // the reads_input check above proved its previous value unobservable.
-    let mut written_at_entry = vec![false; graph.functions.len()];
     let mut functions = Vec::new();
     let mut args = 0;
     let mut results = 0;
     for id in region {
         let flow = flows[id].as_ref()?;
         let access = accesses[id].get(&slot).unwrap_or(&empty);
-        let live = flow.live(access, &effects, returned[id]);
+        let live = flow.live(access, effects, returned[id]);
         let incoming = written_at_entry[id];
         let param = id != root && live[0] && incoming;
         if incoming || effects[id].writes {
-            flow.propagate_writes(access, &effects, incoming, &mut written_at_entry);
+            flow.propagate_writes(access, effects, incoming, written_at_entry);
         }
         if param || returned[id] {
             let function = &graph.functions[id];
@@ -249,7 +280,7 @@ pub(super) fn transport(
     }
     for id in (0..graph.functions.len()).filter(|&id| needed[id] && !cyclic[id]) {
         let ops = body(fields, &graph.functions[id]);
-        flows[id] = Flow::new(ops, graph);
+        flows[id] = Flow::new(ops, graph, id);
         for (pos, op) in ops.iter().enumerate() {
             if let I::global_get(Index::Id(name)) | I::global_set(Index::Id(name)) = op {
                 if let Some(&slot) = graph.slot_ids.get(name.name()) {
@@ -262,8 +293,9 @@ pub(super) fn transport(
             }
         }
     }
+    let mut scratch = Scratch::new(graph.functions.len());
     for (slot, value) in graph.slots.iter().enumerate() {
-        if promoted[slot] || !eligible(value.name.name()) {
+        if promoted[slot] || value.shared_writer || !eligible(value.name.name()) {
             continue;
         }
         let Some(owner) = value.owner else { continue; };
@@ -280,7 +312,7 @@ pub(super) fn transport(
             anchors.push(root);
         }
         let Some(plan) = anchors.into_iter().find_map(|anchor| {
-            plan(graph, cyclic, &flows, anchor, anchor == root, &accesses, slot)
+            plan(graph, cyclic, &flows, anchor, anchor == root, &accesses, slot, &mut scratch)
         }) else { continue; };
         for (id, param, result) in plan.functions {
             let transfer = &mut transfers[id];
@@ -326,7 +358,7 @@ mod tests {
         let mut wat = parser::parse::<Wat>(&buffer).unwrap();
         let Wat::Module(module) = &mut wat else { unreachable!() };
         let ModuleKind::Text(fields) = &mut module.kind else { unreachable!() };
-        let report = super::super::localize_application(fields);
+        let report = super::super::localize_application(fields, None);
         assert_eq!(report.flow_slots, 1001);
         for (name, expected_locals) in [("route", 0), ("dispatch", 1002)] {
             let function = fields.iter().find_map(|field| match field {
@@ -364,7 +396,7 @@ mod tests {
         let mut wat = parser::parse::<Wat>(&buffer).unwrap();
         let Wat::Module(module) = &mut wat else { unreachable!() };
         let ModuleKind::Text(fields) = &mut module.kind else { unreachable!() };
-        let report = super::super::localize_application(fields);
+        let report = super::super::localize_application(fields, None);
         assert_eq!(report.flow_arguments, 1);
         let wasm = wat.encode().unwrap();
         wasmparser::Validator::new().validate_all(&wasm).unwrap();

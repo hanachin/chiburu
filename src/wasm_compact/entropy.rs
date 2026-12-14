@@ -1,7 +1,6 @@
 //! A bytewise rANS transform for immutable data at instantiation.
 
 pub(super) const TABLE_BYTES: usize = 1024 * 4;
-pub(super) const DECODER: &str = include_str!("entropy.wat");
 
 pub(super) fn encode(input: &[u8]) -> Vec<u8> {
     const SCALE: u32 = 1024;

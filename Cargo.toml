@@ -3,7 +3,12 @@ name = "chiburu-analysis"
 version = "0.1.0"
 edition = "2021"
 
+[dev-dependencies]
+wat = "1"
+
 [dependencies]
+bumpalo = "3"
+chiburu-wasm-templates = { path = "compiler/wasm-templates" }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 sha2 = "0.10"
@@ -11,8 +16,8 @@ hashbrown = { version = "0.17", default-features = false }
 indexmap = { version = "2", features = ["serde"] }
 num-bigint = { version = "0.4", features = ["serde"] }
 num-traits = "0.2"
-wat = "1"
 wast = { version = "263", default-features = false, features = ["wasm-module"] }
+wasm-encoder = { version = "0.263", default-features = false, features = ["wasmparser"] }
 wasmparser = { version = "0.263", default-features = false, features = ["std", "validate", "features", "simd", "hash-collections"] }
 
 im-rc = { version = "15", features = ["serde"] }
@@ -32,10 +37,10 @@ incremental = false
 [profile.test]
 incremental = false
 
-[[bin]]
+[[example]]
 name = "test-wat-assemble"
 path = "validation/wat_assemble.rs"
 
-[[bin]]
+[[example]]
 name = "captured_locals"
 path = "validation/captured-locals/main.rs"

@@ -17,10 +17,11 @@ pub(crate) enum Scalar {
     Empty(Value),
     StringTest(Value, &'static str),
     Contains(Value, Value, u8),
-    IntegerCompare(Value, Value, &'static str),
+    IntegerCompare(Value, Value, crate::wasm_commands::Code),
     Select { test: Value, yes: Value, no: Value },
 }
 
+#[chiburu_wasm_templates::lower]
 impl Scalar {
     fn from_expr(expr: &Expr) -> Option<Self> {
         Some(match expr {
@@ -43,8 +44,8 @@ impl Scalar {
                 }
                 (op @ (PureOp::Less | PureOp::LessEqual | PureOp::Greater | PureOp::GreaterEqual), [a, b]) => {
                     let comparison = match op {
-                        PureOp::Less => "lt_s", PureOp::LessEqual => "le_s",
-                        PureOp::Greater => "gt_s", _ => "ge_s",
+                        PureOp::Less => "i64.lt_s", PureOp::LessEqual => "i64.le_s",
+                        PureOp::Greater => "i64.gt_s", _ => "i64.ge_s",
                     };
                     Self::IntegerCompare(a.clone(), b.clone(), comparison)
                 }

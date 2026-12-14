@@ -250,6 +250,11 @@ class NativeRiteTest < Minitest::Test
           attr_reader :message
           def initialize
             @message = @@token
+            $shared_items = nil
+            @items = [5]
+            $shared_items = @items
+            $only_global = [17]
+            @items << 9
           end
         end
         class Child < Parent
@@ -281,6 +286,15 @@ class NativeRiteTest < Minitest::Test
       assert_same published.last, result.fetch('program')
       assert_instance_of ChiburuPrototype::RubyIR::Program, result.fetch('program')
       snapshot = result.fetch('program').snapshot
+      child = snapshot.fetch('objects').find { |obj| obj['class'] == 'Child' }
+      globals = snapshot.fetch('global_variables')
+      shape = snapshot.fetch('shapes').find { |row| row['id'] == child.fetch('shape_id') }
+      assert_equal %w[@items @message], shape.fetch('ivars')
+      assert_equal child.fetch('ivars').fetch('@items'), globals.fetch('$shared_items')
+      objects = snapshot.fetch('objects').to_h { |obj| [obj['id'], obj] }
+      assert_equal [5, 9], objects.fetch(globals.fetch('$shared_items').fetch('ref')).fetch('elements')
+      assert_equal [17], objects.fetch(globals.fetch('$only_global').fetch('ref')).fetch('elements')
+      refute_includes Array(snapshot.dig('classes', 'Class', 'undefined_methods')), 'extend_object'
       assert_equal ['label'], snapshot.dig('classes','SingletonClass:Child','undefined_methods')
       parent = snapshot.fetch('classes').fetch('Parent')
       assert_equal parent.fetch('id'), snapshot.dig('classes','Child','super')

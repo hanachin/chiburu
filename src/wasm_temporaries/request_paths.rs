@@ -1,11 +1,17 @@
 //! Prove request-wide call and assignment properties through private callees.
-use super::{body, control::with_normal_exits, flow, Control, Graph, I, Index, ModuleField};
+use super::{body, flow, Control, Graph, I, Index, ModuleField};
 
-const UNSEEN: u8 = 1;
-const READ: u8 = 2;
-const WRITTEN_AFTER_READ: u8 = 4;
-const FAILED: u8 = 8;
-const UNCHANGED: [u8; 3] = [UNSEEN, READ, WRITTEN_AFTER_READ];
+// Each lane is a four-bit set of possible states for one proof. Combining
+// lanes lets a single traversal follow the same paths for independent slots.
+// Masks are repeated so no transition can carry into the next proof.
+const LANES: usize = 16;
+const UNSEEN: u64 = 0x1111_1111_1111_1111;
+const READ: u64 = UNSEEN << 1;
+const WRITTEN_AFTER_READ: u64 = UNSEEN << 2;
+const FAILED: u64 = UNSEEN << 3;
+const UNCHANGED: [u64; 3] = [UNSEEN, READ, WRITTEN_AFTER_READ];
+
+fn lane(index: usize) -> u64 { 0xf << (4 * index) }
 
 #[derive(Clone, Copy)]
 enum Event {
@@ -15,16 +21,18 @@ enum Event {
 }
 
 struct Function {
-    edges: Control,
+    edges: std::rc::Rc<Control>,
     events: Vec<Event>,
 }
 
 pub(super) struct RequestPaths {
     // Functions outside the closed request order have no rank.
     rank: Vec<Option<usize>>,
-    visited: Vec<bool>,
+    visited: Vec<u64>,
+    reads: Vec<u64>,
+    writes: Vec<u64>,
     relevant: Vec<usize>,
-    summaries: Vec<[u8; 3]>,
+    summaries: Vec<[u64; 3]>,
     root: usize,
     functions: Vec<Option<Function>>,
     writers: Vec<Vec<usize>>,
@@ -46,8 +54,8 @@ impl Query {
 }
 
 impl Function {
-    fn new(ops: &[I<'_>], graph: &Graph<'_>) -> Option<Self> {
-        let edges = with_normal_exits(ops)?;
+    fn new(ops: &[I<'_>], graph: &Graph<'_>, id: usize) -> Option<Self> {
+        let edges = graph.functions[id].edges(ops)?;
         u32::try_from(graph.functions.len()).ok()?;
         u32::try_from(graph.slots.len()).ok()?;
         let events = ops.iter().map(|op| {
@@ -63,14 +71,14 @@ impl Function {
     }
 
     fn outcomes(
-        &self, initial: u8, write: Option<usize>, summaries: &[[u8; 3]],
-    ) -> u8 {
+        &self, initial: u64, writes: &[u64], summaries: &[[u64; 3]],
+    ) -> u64 {
         let end = self.events.len();
         let mut seen = vec![0; end + 1];
         let mut pending = vec![(0, initial)];
-        let mut outcomes = 0;
+        let mut outcomes = initial & FAILED;
         while let Some((pos, states)) = pending.pop() {
-            let states = states & !seen[pos];
+            let states = states & !seen[pos] & !((outcomes & FAILED) >> 3).wrapping_mul(15);
             if states == 0 { continue; }
             seen[pos] |= states;
             if pos == end {
@@ -78,15 +86,24 @@ impl Function {
                 continue;
             }
             let states = match self.events[pos] {
-                Event::Call(callee) => UNCHANGED.iter().zip(summaries[callee as usize]).fold(
-                    0, |after, (&entry, exit)| if states & entry != 0 { after | exit } else { after },
-                ),
-                Event::Write(slot) if write == Some(slot as usize) && states & READ != 0 =>
-                    (states & !READ) | WRITTEN_AFTER_READ,
-                _ => states,
+                Event::Call(callee) => {
+                    let exits = summaries[callee as usize];
+                    if exits == UNCHANGED { states } else {
+                        // Broadcast each input bit to the four bits of its lane.
+                        ((states & UNSEEN) * 15 & exits[0])
+                            | (((states & READ) >> 1) * 15 & exits[1])
+                            | (((states & WRITTEN_AFTER_READ) >> 2) * 15 & exits[2])
+                    }
+                }
+                Event::Write(slot) => {
+                    let dirty = writes[slot as usize] & states & READ;
+                    (states ^ dirty) | (dirty << 1)
+                }
+                Event::None => states,
             };
-            // Record violations even when the remaining path never returns.
-            if states & FAILED != 0 { return FAILED; }
+            // A violation counts even on a path that never returns.
+            outcomes |= states & FAILED;
+            let states = states & !FAILED;
             if states != 0 {
                 pending.extend(self.edges.targets(pos).map(|next| (next, states)));
             }
@@ -106,27 +123,37 @@ impl RequestPaths {
         }
         let mut functions: Vec<_> = (0..owned.len()).map(|_| None).collect();
         let mut writers = vec![Vec::new(); graph.slots.len()];
+        // Use the graph's complete writer index, including writers outside
+        // the closed request. Such a writer invalidates only its own queries.
+        for &(slot, writer) in &graph.earlier_writers {
+            writers[slot].push(writer);
+        }
+        for (slot, info) in graph.slots.iter().enumerate() {
+            writers[slot].extend(info.owner);
+        }
         for (id, info) in graph.functions.iter().enumerate() {
-            let ops = body(fields, info);
-            // Track all writers, including functions outside the closed request.
-            for op in ops {
-                if let I::global_set(Index::Id(name)) = op {
-                    if let Some(&slot) = graph.slot_ids.get(name.name()) {
-                        if writers[slot].last() != Some(&id) {
-                            writers[slot].push(id);
-                        }
-                    }
-                }
-            }
             if owned[id] {
-                functions[id] = Some(Function::new(ops, graph)?);
+                functions[id] = Some(Function::new(body(fields, info), graph, id)?);
             }
         }
         let once = called_once.iter().map(|&known| known.then_some(true)).collect();
         Some(Self {
-            rank, root, functions, writers, once, visited: vec![false; owned.len()],
+            rank, root, functions, writers, once, visited: vec![0; owned.len()],
+            reads: vec![0; owned.len()], writes: vec![0; graph.slots.len()],
             relevant: Vec::new(), summaries: vec![UNCHANGED; owned.len()],
         })
+    }
+
+    pub(super) fn prepare_once(&mut self, graph: &Graph<'_>, mut ids: Vec<usize>) {
+        ids.sort_unstable();
+        ids.dedup();
+        ids.retain(|&id| self.once[id].is_none());
+        for batch in ids.chunks(LANES) {
+            let passed = self.batch(graph, batch.iter().copied().map(Query::Once));
+            for (i, &id) in batch.iter().enumerate() {
+                self.once[id] = Some(passed & lane(i) != 0);
+            }
+        }
     }
 
     pub(super) fn at_most_once(&mut self, graph: &Graph<'_>, function: usize) -> bool {
@@ -136,45 +163,77 @@ impl RequestPaths {
         proven
     }
 
-    pub(super) fn stable_read(&mut self, graph: &Graph<'_>, reader: usize, slot: usize) -> bool {
+    pub(super) fn stable_reads(&mut self, graph: &Graph<'_>, queries: &[(usize, usize)], redundant: &mut [bool]) {
+        for batch in queries.chunks(LANES) {
+            let passed = self.batch(graph, batch.iter().map(|&(reader, slot)| Query::Stable { reader, slot }));
+            for (i, &(reader, _)) in batch.iter().enumerate() {
+                redundant[reader] = passed & lane(i) != 0;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn stable_read(&mut self, graph: &Graph<'_>, reader: usize, slot: usize) -> bool {
         self.proves(graph, Query::Stable { reader, slot })
     }
 
     fn proves(&mut self, graph: &Graph<'_>, query: Query) -> bool {
-        let reader = query.reader();
-        let (write, writers, on_read) = match query {
-            Query::Once(_) => (None, &[][..], [READ, FAILED, FAILED]),
-            Query::Stable { slot, .. } =>
-                (Some(slot), self.writers[slot].as_slice(), [READ, READ, FAILED]),
-        };
-        // Retire only the previous query's entries, including any left by an early exit.
-        // All other callees retain the identity transfer in summaries.
+        self.batch(graph, [query]) & 1 != 0
+    }
+
+    fn batch(&mut self, graph: &Graph<'_>, queries: impl IntoIterator<Item = Query>) -> u64 {
         for id in self.relevant.drain(..) {
-            self.visited[id] = false;
+            self.visited[id] = 0;
+            self.reads[id] = 0;
             self.summaries[id] = UNCHANGED;
         }
-        let mut pending = Vec::from(writers);
-        pending.push(reader);
-        while let Some(id) = pending.pop() {
-            if self.rank[id].is_none() { return false; }
-            if !std::mem::replace(&mut self.visited[id], true) {
-                self.relevant.push(id);
-                if id != self.root {
-                    pending.extend(&graph.functions[id].callers);
+        let mut pending = Vec::new();
+        let mut written = Vec::new();
+        let mut valid = 0;
+        let mut once = 0;
+        for (i, query) in queries.into_iter().enumerate() {
+            let mask = lane(i);
+            let reader = query.reader();
+            self.reads[reader] |= mask;
+            match query {
+                Query::Once(_) => once |= mask,
+                Query::Stable { slot, .. } => {
+                    self.writes[slot] |= mask;
+                    written.push(slot);
+                    pending.extend(&self.writers[slot]);
                 }
             }
+            pending.push(reader);
+            valid |= mask;
+            while let Some(id) = pending.pop() {
+                if self.visited[id] & mask != 0 { continue; }
+                if self.visited[id] == 0 { self.relevant.push(id); }
+                self.visited[id] |= mask;
+                if self.rank[id].is_none() {
+                    valid &= !mask;
+                    pending.clear();
+                    break;
+                }
+                if id != self.root { pending.extend(&graph.functions[id].callers); }
+            }
         }
-        if !self.visited[self.root] { return false; }
-        // Evaluate only this query's caller closure, callees before callers.
+        valid &= self.visited[self.root];
         self.relevant.sort_unstable_by_key(|&id| std::cmp::Reverse(self.rank[id]));
         for &id in &self.relevant {
+            let active = self.visited[id] & valid;
+            if active == 0 { continue; }
             let function = self.functions[id].as_ref().unwrap();
-            let entries = if id == reader { on_read } else { UNCHANGED };
-            self.summaries[id] = entries.map(|state| {
-                if state == FAILED { FAILED } else { function.outcomes(state, write, &self.summaries) }
+            let read = self.reads[id];
+            let on_read = [READ, (READ & !once) | (FAILED & once), FAILED];
+            // A function outside a lane's caller closure must act as identity
+            // for that lane, even if it cannot return normally.
+            self.summaries[id] = std::array::from_fn(|i| {
+                let entry = ((UNCHANGED[i] & !read) | (on_read[i] & read)) & active;
+                (UNCHANGED[i] & !active) | function.outcomes(entry, &self.writes, &self.summaries)
             });
         }
-        self.summaries[self.root][0] & FAILED == 0
+        for slot in written { self.writes[slot] = 0; }
+        valid & UNSEEN & !(self.summaries[self.root][0] >> 3)
     }
 }
 
@@ -223,6 +282,23 @@ mod tests {
         assert!(!paths.stable_read(&graph, read, graph.slot_ids["external"]));
         // A failing reader and an out-of-region writer must not poison later queries.
         let change = graph.function_ids["change"];
+        let cases = [
+            (Query::Once(once), true),
+            (Query::Stable { reader: read, slot: graph.slot_ids["changing"] }, false),
+            (Query::Once(read), false),
+            (Query::Stable { reader: read, slot: graph.slot_ids["external"] }, false),
+            (Query::Once(change), true),
+            (Query::Stable { reader: read, slot: graph.slot_ids["input"] }, true),
+        ];
+        // Rotate successes and failures through every lane, including the
+        // top four bits. Several queries share the same reader and writers.
+        for offset in 0..cases.len() {
+            let batch: [_; LANES] = std::array::from_fn(|i| cases[(i + offset) % cases.len()]);
+            let passed = paths.batch(&graph, batch.iter().map(|&(query, _)| query));
+            for (i, (_, expected)) in batch.into_iter().enumerate() {
+                assert_eq!(passed & lane(i) != 0, expected, "lane {i}, offset {offset}");
+            }
+        }
         for _ in 0..2 {
             assert!(!paths.proves(&graph, Query::Once(read)));
             assert!(!paths.stable_read(&graph, read, graph.slot_ids["external"]));
