@@ -262,10 +262,6 @@ pub(crate) struct ArgumentCase {
 }
 
 impl ArgumentCase {
-    pub(crate) fn code(&self) -> u32 {
-        self.code
-    }
-
     pub(crate) fn with_code(&self, code: u32) -> Self {
         Self { code, ..self.clone() }
     }

@@ -37,7 +37,7 @@ module StaticRackChecks
       raise "#{name}: expected compilation to refuse with #{refusal}" if refusal
 
       wasm = File.join(release, 'app.wasm')
-      unless includes.empty? && excludes.empty? && !join
+      unless includes.empty? && excludes.empty? && !join && !block_given?
         manifest = JSON.parse(File.read(File.join(build, 'static', 'compiled', 'manifest.json')))
       end
       unless includes.empty? && excludes.empty?
@@ -45,6 +45,7 @@ module StaticRackChecks
         includes.each { |function| raise "#{name}: missing #{function}" unless functions.include?(function) }
         excludes.each { |function| raise "#{name}: unexpected #{function}" if functions.include?(function) }
       end
+      yield manifest if block_given?
       if join
         counts = manifest.fetch('continuation_boundary_diagnostics').fetch('counts')
         raise "#{name}: missing #{join}" unless counts.fetch("Joined:#{join}", 0).positive?

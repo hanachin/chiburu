@@ -14,6 +14,26 @@ module StaticHashChecks
     shift = 'runtime_hash_shift'
     search = 'runtime_hash_search_ordered'
 
+    # Storing a String in the Hash makes it escape. The encoding guard
+    # requires a precise alias analysis before the lookup can be narrowed.
+    lookups = [['red&blue', 'red'], ['red&blue', 'fixed'], ['海&水', '水'], ['', 'absent']]
+    StaticRackChecks.compare('hash-string-encoding', lookups, oracle: :cruby, body: <<~'RUBY') do |manifest|
+      def call(env)
+        path = env['PATH_INFO'].to_s
+        query = env['QUERY_STRING'].to_s
+        values = {}
+        path.split('&').each { |key| values[key] = 'hello'.dup }
+        text = 'text'.dup
+        values['fixed'] = text
+        return [422, {}, [text.encode('UTF-16LE')]] unless text.encoding == Encoding::UTF_8
+
+        item = values[query]
+        [200, {}, [item ? item.encoding.name : 'miss']]
+      end
+    RUBY
+      raise 'expected a narrower Hash string encoding' unless manifest.fetch('native_admission')['heap_encoding_replay']
+    end
+
     branches = [['', 'a'], ['', 'b', 'yes'], ['', 'c', nil, 'yes'], ['', 'd', 'yes', 'yes']]
     StaticRackChecks.compare('hash-writes-across-branches', branches, oracle: :cruby, body: <<~'RUBY')
       def call(env)

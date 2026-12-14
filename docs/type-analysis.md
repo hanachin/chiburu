@@ -52,7 +52,7 @@ A `native` function in [src/recursive_methods.rs](../src/recursive_methods.rs) i
 
 The analyzer retries locally when it can supply missing information there. When changes to function boundaries or shared representations invalidate the assumptions of a pass, `analyze_passes` starts again from the entry point. [src/recursive_methods/restart.rs](../src/recursive_methods/restart.rs) checks dependencies to determine which groups of functions remain reusable. [src/pure_summaries.rs](../src/pure_summaries.rs) reuses results of calls proven free of side effects.
 
-After a successful analysis, `request_argument_replay` may analyze the entry again with shared arguments or a different string representation. The compiler accepts a candidate when it leaves no outstanding dependencies, respects representation bounds, and reduces the body count for each IREP targeted for argument sharing. This pass also uses no actual requests.
+[src/heap_strings.rs](../src/heap_strings.rs) tracks the possible encodings of strings stored in shared arrays, hashes, function arguments and return values. If these facts narrow the possible encodings at a read, `heap_encoding_replay` can analyze the entry once more after convergence. The compiler accepts the result only if no unresolved dependencies remain and the observed encodings stay within the inferred bounds.
 
 ## Tracing an artifact back to the source
 

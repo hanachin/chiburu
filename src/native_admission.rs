@@ -33,7 +33,6 @@ pub(crate) struct Pass {
     pub(crate) environment: std::collections::BTreeMap<u64, crate::request_environment::Keys>,
     environment_callers: BTreeMap<u64, BTreeSet<u64>>,
     pub(crate) declined_wide_environment: BTreeSet<u64>,
-    pub(crate) request_arguments: crate::recursive_methods::RequestArgumentSharing,
     pub(crate) early_exception_arguments: crate::recursive_methods::ExceptionGroups,
     pub(crate) early_exception_sharing_used: bool,
     pub(crate) early_exception_sharing_disabled: bool,
@@ -95,7 +94,6 @@ impl Pass {
             && self.environment == other.environment
             && self.environment_callers == other.environment_callers
             && self.declined_wide_environment == other.declined_wide_environment
-            && self.request_arguments == other.request_arguments
             && self.early_exception_arguments == other.early_exception_arguments
             && self.early_exception_sharing_disabled == other.early_exception_sharing_disabled
             && self.recursive_byte_sharing_disabled == other.recursive_byte_sharing_disabled
@@ -124,9 +122,6 @@ impl Pass {
                     && self.environment.get(&id) == recorded.environment.get(&id)
                     && self.recursive_saved_exclusions.get(&id) == recorded.recursive_saved_exclusions.get(&id)
                     && self.declined_wide_environment.contains(&id) == recorded.declined_wide_environment.contains(&id)
-                    && self.request_arguments.headers.get(&id) == recorded.request_arguments.headers.get(&id)
-                    && self.request_arguments.strings.get(&id) == recorded.request_arguments.strings.get(&id)
-                    && self.request_arguments.exceptions.get(&id) == recorded.request_arguments.exceptions.get(&id)
                     && self.early_exception_arguments.get(&id) == recorded.early_exception_arguments.get(&id)
                     && self.field_domains.get(&id) == recorded.field_domains.get(&id)
                     && self.selected.contains(&id) == recorded.selected.contains(&id)

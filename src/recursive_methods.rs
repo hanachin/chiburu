@@ -56,23 +56,6 @@ impl Kind {
         }
     }
 
-    fn runtime_header(&self) -> Option<Self> {
-        match *self {
-            Self::ProjectedBytes { types, .. } if types.contains(Types::BYTES) =>
-                Some(Self::BytesWithRuntimeEncoding { types, valid: false, non_binary: false }),
-            _ => None,
-        }
-    }
-
-    fn runtime_argument(&self) -> Option<Self> {
-        let types = match *self {
-            Self::Bytes { types, .. } | Self::BytesWithRuntimeEncoding { types, .. }
-                if types.contains(Types::BYTES) => types,
-            _ => return None,
-        };
-        Some(Self::BytesWithRuntimeEncoding { types, valid: false, non_binary: false })
-    }
-
     fn accepts_exception_encoding(&self, actual: &Self) -> bool {
         match (self, actual) {
             (Self::Exception(formal), Self::Exception(actual))
@@ -787,13 +770,6 @@ struct EnvironmentCall {
     rack_continuation: Option<usize>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct RequestArgumentSharing {
-    pub(crate) headers: BTreeMap<u64, BTreeSet<Rc<str>>>,
-    pub(crate) strings: BTreeMap<u64, BTreeSet<usize>>,
-    pub(crate) exceptions: BTreeMap<u64, Vec<ExceptionArgumentSharing>>,
-}
-
 pub(crate) type ExceptionGroups = BTreeMap<u64, Vec<ExceptionArgumentSharing>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -806,7 +782,7 @@ struct ExceptionProjection {
 pub(crate) struct ExceptionArgumentSharing {
     index: usize,
     other: Vec<Kind>,
-    context: Option<ExceptionProjection>,
+    context: ExceptionProjection,
     cases: BTreeSet<crate::exception_union::ArgumentCase>,
 }
 
@@ -831,16 +807,8 @@ pub(crate) fn remember_exception_arguments(known: &mut ExceptionGroups, observed
     }
 }
 
-impl RequestArgumentSharing {
-    pub(crate) fn records(&self) -> impl Iterator<Item = &u64> {
-        self.headers.keys().chain(self.strings.keys()).chain(self.exceptions.keys())
-    }
-}
-
-fn exception_argument_sharing(before: &Function, after: &Function, exact_projection: bool)
-    -> Option<ExceptionArgumentSharing>
-{
-    use crate::native_arguments::Shape;
+fn exception_argument_sharing(before: &Function, after: &Function) -> Option<ExceptionArgumentSharing> {
+    use crate::exception_union::ArgumentCase;
     let mut differences = before.kinds.iter().zip(&after.kinds).enumerate()
         .filter(|(_, (left, right))| left != right);
     let (index, (Kind::Exception(left), Kind::Exception(right))) = differences.next()? else { return None };
@@ -850,62 +818,24 @@ fn exception_argument_sharing(before: &Function, after: &Function, exact_project
     {
         return None;
     }
-    // An existing union already has its own input domain. Keep that domain
-    // rather than widening the caller's possible return and error states.
-    if exact_projection && !matches!((&left.shape, &right.shape), (Shape::Concrete { .. }, Shape::Concrete { .. })) {
-        return None;
-    }
-    // Replay specializes the callee over the full domain and derives new
-    // return and effect summaries. The caller still transports its own object.
-    let cases = exception_cases(&left.shape)?.into_iter().chain(exception_cases(&right.shape)?)
-        .map(|case| case.with_code(0)).collect::<BTreeSet<_>>();
-    if cases.len() > 16 { return None; }
-    let mut other = if exact_projection { before.kinds.clone() } else { before.kinds[..before.source_arity].to_vec() };
+    // Only concrete exceptions with the same projection can share a domain.
+    let cases = [ArgumentCase::from_concrete(&left.shape, 0)?, ArgumentCase::from_concrete(&right.shape, 0)?]
+        .into_iter().collect();
+    let mut other = before.kinds.clone();
     other.remove(index);
-    let context = exact_projection.then(|| ExceptionProjection {
-        projection: before.projection.clone().expect("projected source"),
+    let context = ExceptionProjection {
+        projection: before.projection.clone()?,
         environment_inputs: before.environment_inputs.clone(),
-    });
+    };
     Some(ExceptionArgumentSharing { index, other, context, cases })
 }
 
-fn exception_cases(shape: &crate::native_arguments::Shape) -> Option<Vec<crate::exception_union::ArgumentCase>> {
-    use crate::{exception_union::ArgumentCase, native_arguments::Shape};
-    match shape {
-        Shape::Concrete { .. } => Some(vec![ArgumentCase::from_concrete(shape, 0)?]),
-        Shape::Alternatives(cases) if cases.len() <= 16 => Some(cases.clone()),
-        _ => None,
-    }
-}
-
-/// Find proved wider signatures with the same projected receiver, exception
-/// shape and environment. String arguments keep their original heap header.
-pub(crate) fn request_argument_sharing(functions: &[Function], share_exceptions: bool) -> RequestArgumentSharing {
-    argument_sharing(functions, ArgumentSharingStage::Replay { share_exceptions })
-}
-
 pub(crate) fn observed_exception_arguments(registry: &Registry) -> ExceptionGroups {
-    argument_sharing(&registry.functions, ArgumentSharingStage::Admission).exceptions
-}
-
-enum ArgumentSharingStage {
-    Admission,
-    Replay { share_exceptions: bool },
-}
-
-fn argument_sharing(functions: &[Function], stage: ArgumentSharingStage) -> RequestArgumentSharing {
-    enum Difference {
-        Header(Rc<str>),
-        String(usize),
-    }
-    let (share_exceptions, exact_projection) = match stage {
-        ArgumentSharingStage::Admission => (true, true),
-        ArgumentSharingStage::Replay { share_exceptions } => (share_exceptions, false),
-    };
-    let mut sharing = RequestArgumentSharing::default();
+    let functions = &registry.functions;
+    let mut sharing = ExceptionGroups::new();
     let mut by_record = BTreeMap::<u64, Vec<_>>::new();
     for function in functions.iter().filter(|f| f.learned_environment && f.projection.is_some() && f.body.is_some()) {
-        if exact_projection && !function.kinds.iter().any(|kind| matches!(kind,
+        if !function.kinds.iter().any(|kind| matches!(kind,
             Kind::Exception(crate::native_arguments::Argument { shape: crate::native_arguments::Shape::Concrete { .. }, .. })
         )) {
             continue;
@@ -925,37 +855,17 @@ fn argument_sharing(functions: &[Function], stage: ArgumentSharingStage) -> Requ
             {
                 continue;
             }
-            if let Some(group) = share_exceptions.then(|| exception_argument_sharing(narrow, wide, exact_projection)).flatten() {
-                let groups = sharing.exceptions.entry(narrow.rid).or_default();
-                if let Some(existing) = groups.iter_mut().find(|existing| existing.same_context(&group)
-                    && (group.context.is_some() || !existing.cases.is_disjoint(&group.cases)))
-                {
+            if let Some(group) = exception_argument_sharing(narrow, wide) {
+                let groups = sharing.entry(narrow.rid).or_default();
+                if let Some(existing) = groups.iter_mut().find(|existing| existing.same_context(&group)) {
                     existing.cases.extend(group.cases);
                 } else {
                     groups.push(group);
                 }
-                continue;
-            }
-            if exact_projection { continue; }
-            let differences = narrow.kinds.iter().zip(&wide.kinds).enumerate()
-                .filter(|(_, (from, to))| from != to)
-                .map(|(index, (from, to))| {
-                    let Some(slot) = index.checked_sub(narrow.source_arity) else {
-                        return (from.runtime_argument().as_ref() == Some(to)).then_some(Difference::String(index));
-                    };
-                    let Input::Header(key, _) = narrow.environment_inputs.get(slot)? else { return None };
-                    (from.runtime_header().as_ref() == Some(to)).then(|| Difference::Header(key.clone()))
-                })
-                .collect::<Option<Vec<_>>>();
-            for difference in differences.into_iter().flatten() {
-                match difference {
-                    Difference::Header(key) => { sharing.headers.entry(narrow.rid).or_default().insert(key); }
-                    Difference::String(index) => { sharing.strings.entry(narrow.rid).or_default().insert(index); }
-                }
             }
         }
     }
-    sharing.exceptions.retain(|_, groups| {
+    sharing.retain(|_, groups| {
         groups.retain(|group| (2..=16).contains(&group.cases.len()));
         !groups.is_empty()
     });
@@ -963,45 +873,20 @@ fn argument_sharing(functions: &[Function], stage: ArgumentSharingStage) -> Requ
 }
 
 fn share_exception_argument(
-    m: &Machine, groups: &[ExceptionArgumentSharing], context: Option<(&Projection, &[Input])>,
+    groups: &[ExceptionArgumentSharing], projection: &Projection, inputs: &[Input],
     kinds: &mut [Kind], statuses: &mut Vec<Value>,
-) -> Result<bool, Failure> {
-    use crate::native_arguments::Shape;
+) -> bool {
     for group in groups {
         let Some(Kind::Exception(argument)) = kinds.get(group.index) else { continue };
-        let same_context = match (&group.context, context) {
-            (Some(saved), Some((projection, inputs))) => &saved.projection == projection && saved.environment_inputs == inputs,
-            (None, None) => true,
-            _ => false,
-        };
-        if argument.alias != 0 || !same_context
+        if argument.alias != 0 || &group.context.projection != projection || group.context.environment_inputs != inputs
             || !kinds.iter().take(group.index).chain(&kinds[group.index + 1..]).eq(&group.other)
-            || context.is_some() && !matches!(argument.shape, Shape::Concrete { .. })
         {
             continue;
         }
-        let Some(actual) = exception_cases(&argument.shape) else { continue };
-        let Some(mapping) = actual.iter().map(|case| {
-            let code = group.cases.iter().position(|expected| *expected == case.with_code(0))? + 1;
-            Some((case.code(), code as i64))
-        }).collect::<Option<Vec<_>>>() else { continue };
-        if context.is_some() && actual.len() == group.cases.len() {
-            continue;
-        }
-        let Some((&(_, fallback), rest)) = mapping.split_last() else { continue };
-        let mut tag = Value::int(fallback);
+        let Some(actual) = crate::exception_union::ArgumentCase::from_concrete(&argument.shape, 0) else { continue };
+        let Some(index) = group.cases.iter().position(|case| *case == actual) else { continue };
+        let tag = Value::int(index as i64 + 1);
         let slot = if let Some(slot) = argument.status {
-            if mapping.iter().all(|&(code, mapped)| i64::from(code) == mapped) {
-                tag = statuses[slot].clone();
-            } else {
-                for &(code, mapped) in rest.iter().rev() {
-                    let mut arena = m.expressions.borrow_mut();
-                    let test = arena.intern(Expr::NativeErrorIn {
-                        status: statuses[slot].clone(), accepted: vec![code],
-                    }, Types::BOOL);
-                    tag = arena.select(test, Value::int(mapped), tag)?;
-                }
-            }
             statuses[slot] = tag;
             slot
         } else {
@@ -1011,11 +896,11 @@ fn share_exception_argument(
         let cases = group.cases.iter().enumerate().map(|(index, case)|
             case.with_code(index as u32 + 1)).collect();
         let Kind::Exception(argument) = &mut kinds[group.index] else { unreachable!() };
-        argument.shape = Shape::Alternatives(cases);
+        argument.shape = crate::native_arguments::Shape::Alternatives(cases);
         argument.status = Some(slot);
-        return Ok(true);
+        return true;
     }
-    Ok(false)
+    false
 }
 
 pub(crate) fn note_environment(m: &Machine, key: &[u8]) {
@@ -2700,31 +2585,7 @@ fn invoke_with_encoding(
     let distinct_exception_roots = exception_pointers.iter().enumerate().all(|(index, left)|
         exception_pointers[..index].iter().all(|right| crate::shared_exceptions::distinct(m, left, right)));
     if let Some(request) = request {
-        let (mut header_kinds, values): (Vec<_>, Vec<_>) = request.arguments.into_iter().unzip();
-        if projected_environment {
-            let admission = m.native_admission.borrow();
-            if let Some(groups) = admission.request_arguments.exceptions.get(&call.rid) {
-                share_exception_argument(m, groups, None, &mut kinds, &mut statuses)?;
-            }
-            if let Some(arguments) = admission.request_arguments.strings.get(&call.rid) {
-                for &index in arguments {
-                    if let Some(kind) = kinds.get_mut(index) {
-                        if let Some(runtime) = kind.runtime_argument() {
-                            *kind = runtime;
-                        }
-                    }
-                }
-            }
-            if let Some(headers) = admission.request_arguments.headers.get(&call.rid) {
-                for (input, kind) in request.inputs.iter().zip(&mut header_kinds) {
-                    if matches!(input, Input::Header(key, _) if headers.contains(key)) {
-                        if let Some(runtime) = kind.runtime_header() {
-                            *kind = runtime;
-                        }
-                    }
-                }
-            }
-        }
+        let (header_kinds, values): (Vec<_>, Vec<_>) = request.arguments.into_iter().unzip();
         kinds.extend(header_kinds);
         args.extend(values);
         environment_inputs = request.inputs;
@@ -2740,12 +2601,10 @@ fn invoke_with_encoding(
         args.extend(field_arguments);
         if projected_environment && early_exception_sharing {
             let admission = m.native_admission.borrow();
-            if let Some(groups) = admission.early_exception_arguments.get(&call.rid)
-                .filter(|_| !admission.request_arguments.exceptions.contains_key(&call.rid))
-            {
+            if let Some(groups) = admission.early_exception_arguments.get(&call.rid) {
                 shared_early_exception = share_exception_argument(
-                    m, groups, Some((projection, &environment_inputs)), &mut kinds, &mut statuses,
-                )?;
+                    groups, projection, &environment_inputs, &mut kinds, &mut statuses,
+                );
             }
         }
     }
@@ -4865,7 +4724,7 @@ mod tests {
         let inputs = |value| vec![Input::Header("REQUEST_METHOD".into(), value)];
         let make_group = |known, other| ExceptionArgumentSharing {
             index: 0, other: vec![],
-            context: Some(ExceptionProjection { projection: projection.clone(), environment_inputs: inputs(known) }),
+            context: ExceptionProjection { projection: projection.clone(), environment_inputs: inputs(known) },
             cases: ["ArgumentError", other].into_iter()
                 .map(|class| ArgumentCase::from_concrete(&shape(class), 0).unwrap()).collect(),
         };
@@ -4877,9 +4736,9 @@ mod tests {
 
         let mut kinds = [Kind::Exception(Argument { alias: 0, status: None, shape: shape("TypeError") })];
         let mut statuses = Vec::new();
-        assert!(!share_exception_argument(&machine, &groups[&1], Some((&projection, &inputs(post))), &mut kinds, &mut statuses).unwrap());
+        assert!(!share_exception_argument(&groups[&1], &projection, &inputs(post), &mut kinds, &mut statuses));
         assert!(statuses.is_empty());
-        assert!(share_exception_argument(&machine, &groups[&1], Some((&projection, &inputs(None))), &mut kinds, &mut statuses).unwrap());
+        assert!(share_exception_argument(&groups[&1], &projection, &inputs(None), &mut kinds, &mut statuses));
         assert_eq!(statuses, [Value::int(2)]);
         assert!(matches!(&kinds[0], Kind::Exception(Argument {
             status: Some(0), shape: Shape::Alternatives(cases), ..

@@ -945,71 +945,24 @@ fn analyze_passes(
         if !restart {
             let mut application = result?;
             let mut report = admission.borrow().report(pass);
-            // The plan has already reached a fixed point. Replaying it only
-            // searches for narrower heap encodings or fewer specializations.
-            if std::env::var("CHIBURU_STATIC_ARGUMENT_REPLAY").as_deref() == Ok("0") {
-                report["argument_replay"] = "disabled".into();
-                application.plan.native_admission = Some(report);
-                return Ok(application);
-            }
-            let share_exceptions = std::env::var("CHIBURU_STATIC_SHARE_EXCEPTION_ARGUMENTS").as_deref() != Ok("0");
-            let sharing = crate::recursive_methods::request_argument_sharing(
-                &application.plan.native_functions, share_exceptions,
-            );
+            // Only retry when a string encoding query can use a narrower domain.
             let bounds = heap_strings.borrow().replay();
-            // Recheck callers against the common body. Keep the original
-            // plan if a caller needs its exact signature or heap encoding.
-            let mut trials = vec![sharing.clone()];
-            let mut fallback = sharing;
-            if !fallback.exceptions.is_empty() {
-                fallback.exceptions.clear();
-                trials.push(fallback.clone());
-            }
-            if !fallback.strings.is_empty() && !fallback.headers.is_empty() {
-                fallback.strings.clear();
-                trials.push(fallback);
-            }
-            if bounds.is_some() && trials[0].records().next().is_some() {
-                trials.push(Default::default());
-            }
-            for sharing in trials {
-                if sharing.records().next().is_none() && bounds.is_none() { break; }
-                let Ok(replay_policy) = total_work.constrain_pass(policy) else { break; };
-                let narrowed = std::rc::Rc::new(std::cell::RefCell::new(bounds.clone().unwrap_or_default()));
-                let mut replay = admission.borrow().clone();
-                replay.request_arguments = sharing;
-                let replay_admission = std::rc::Rc::new(std::cell::RefCell::new(replay));
-                let candidate = crate::analysis_log::phase(reporter, "request_argument_replay", || analyze_entry(
-                    replay_policy, total_work, profiles.for_pass(pass, "argument_replay"), &prepared_source, contracts.clone(), receiver.clone(), rack_binary, nested_shared_arrays, shared_string_writes, shared_string_retags, shared_collection_freeze,
-                    std::rc::Rc::new(native_methods.clone()), replay_admission.clone(), narrowed.clone(), reuse.clone(), value_producers, environment_projections,
-                    None, &mut None,
-                ));
-                if let Ok(candidate) = candidate {
-                    let replay = replay_admission.borrow();
-                    if !replay.dirty && narrowed.borrow().respects_bounds()
-                        && replay.request_arguments.records().all(|rid| {
-                            let emitted = |app: &Application| app.plan.native_functions.iter()
-                                .filter(|function| function.rid == *rid && function.body.is_some()).count();
-                            let count = emitted(&candidate);
-                            count > 0 && count < emitted(&application)
-                        })
-                    {
-                        application = candidate;
-                        if bounds.is_some() {
+            if let Some(bounds) = bounds {
+                if let Ok(replay_policy) = total_work.constrain_pass(policy) {
+                    let narrowed = Rc::new(std::cell::RefCell::new(bounds));
+                    let replay = Rc::new(std::cell::RefCell::new(admission.borrow().clone()));
+                    let candidate = crate::analysis_log::phase(reporter, "heap_encoding_replay", || analyze_entry(
+                        replay_policy, total_work, profiles.for_pass(pass, "heap_encoding_replay"),
+                        &prepared_source, contracts.clone(), receiver.clone(), rack_binary, nested_shared_arrays,
+                        shared_string_writes, shared_string_retags, shared_collection_freeze,
+                        Rc::new(native_methods.clone()), replay.clone(), narrowed.clone(), reuse.clone(),
+                        value_producers, environment_projections, None, &mut None,
+                    ));
+                    if let Ok(candidate) = candidate {
+                        if !replay.borrow().dirty && narrowed.borrow().respects_bounds() {
+                            application = candidate;
                             report["heap_encoding_replay"] = true.into();
                         }
-                        if !replay.request_arguments.headers.is_empty() {
-                            report["runtime_request_headers"] = serde_json::json!(replay.request_arguments.headers);
-                        }
-                        if !replay.request_arguments.strings.is_empty() {
-                            report["runtime_string_arguments"] = serde_json::json!(replay.request_arguments.strings);
-                        }
-                        if !replay.request_arguments.exceptions.is_empty() {
-                            report["shared_exception_arguments"] = serde_json::json!(replay.request_arguments.exceptions.iter()
-                                .map(|(rid, groups)| (rid, groups.len()))
-                                .collect::<std::collections::BTreeMap<_, _>>());
-                        }
-                        break;
                     }
                 }
             }
