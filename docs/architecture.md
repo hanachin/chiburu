@@ -10,28 +10,19 @@ Hello and the Articles API use the `static-aot` path shown below. Set `APP` and 
 
 ```mermaid
 flowchart TD
-    Source["Ruby source, config.ru, and gems"]
-    Settings["Build settings"]
-    Capture["Preprocess, compile to bytecode, and initialize"]
-    Prepared["prepared.json"]
-    Analyze["Analyze request handling in Rust"]
-    Plan["Plan for runtime operations"]
-    Emit["Generate, shrink, and validate Wasm"]
-    Package["Package the release"]
-    Host["WIT contracts and host code"]
-    Wasm["app.wasm"]
-    JavaScript["app.mjs"]
-    Manifest["release.json"]
-
-    Source --> Capture
-    Settings --> Capture
-    Capture -->|"Routes, constants, and initialized values"| Prepared
-    Settings -->|"Request input constraints"| Prepared
-    Prepared --> Analyze --> Plan --> Emit --> Package
-    Host --> Package
-    Package --> Wasm
-    Package --> JavaScript
-    Package --> Manifest
+    Source["Ruby source, gems and config.ru"]
+    Source -->|mrbc| Code["RITE bytecode"]
+    Code -->|Transpile to Ruby| Init["Initialize in CRuby's Ruby::Box"]
+    Init -->|Classes, objects and methods| State["core.json + application.json"]
+    State --> Snapshot["prepared.json"]
+    Input["Request constraints"] --> Snapshot
+    Snapshot --> Analyze["Symbolically execute call in Rust"]
+    Analyze --> Plan["Plan — expressions, branches and effects"]
+    Plan --> Emit["Wasm generation and optimization"]
+    Emit --> App["app.wasm"]
+    Host["Host bindings and WIT contracts"] --> JS["app.mjs"]
+    JS --> Release["static/release/"]
+    App --> Release
 ```
 
 Chiburu compiles Ruby files with `mrbc` and translates the linked bytecode into Ruby for initialization in `Ruby::Box`. The build saves the shared core in `core.json` and the initialized app in `application.json`. Preparing `prepared.json` combines those inputs with request constraints. The build can reuse the core when only application code changes.
@@ -44,9 +35,45 @@ See [How Chiburu uses mruby](mruby.md) for how the build brings together the Gem
 
 [Type analysis for request handling](type-analysis.md) explains how Rust uses initialized state and input constraints to decide what stays in Wasm.
 
+## What the compiler can decide at build time
+
+Consider the path through `ArticlesAPI#unmatched` in the [Articles API](../examples/articles-api/app.rb) for methods other than GET and HEAD. Initialization binds `COLLECTION` to `"/api/articles"`. The [input contract](../examples/articles-api/build-options.json) guarantees that `PATH_INFO` is a UTF-8 string.
+
+```ruby
+path = env["PATH_INFO"]
+return json_error(405, "method_not_allowed", "GET, HEAD, POST") if path == COLLECTION
+```
+
+```mermaid
+flowchart TD
+    Known["Constant from initialization"] -->|Known string| Compare["path == COLLECTION"]
+    Field["Input contract for PATH_INFO"] -->|String with unknown contents| Compare
+    Compare --> Test{"Do path facts determine the result?"}
+    Test -->|Yes| One["Follow the feasible path"]
+    Test -->|No| Both["Keep the test and branch in the Plan"]
+    Both -->|Equal| Reject["Return 405"]
+    Both -->|Different| Detail["Check the detail path"]
+```
+
+[World::lookup](../src/world.rs) looks up the method definitions captured at initialization. If the [intrinsic checks](../src/admission.rs) pass, the compiler can choose how to compare strings at build time. Whether it can predict the outcome is a separate question. When earlier conditions leave both outcomes possible, [symbolic execution](../src/symbolic.rs) explores both paths and records the test in the [Plan](../src/plan.rs) for each request to evaluate.
+
 ## Wasm generation and deployment size
 
 Chiburu turns the request handling plan into Wasm functions. For example, different argument types can produce several functions for one Ruby method. The compiler merges identical bodies. When only constants or other operands differ, it checks whether passing those values as arguments would save space.
+
+```mermaid
+flowchart TD
+    Plan["Plan"] -->|lower| AST["Per-function wast AST"]
+    AST -->|Resolve names| Ops["Instructions with numeric indices"]
+    Ops --> Share["Constant folding and function sharing"]
+    Share -->|Standard ReleasePlan| Final["Local coalescing and branch optimization"]
+    Share -->|With Binaryen| File["application.wasm"]
+    File -->|wasm-opt| Candidates["Optimized candidates"]
+    File -->|Original| Trial["Compact each candidate in memory"]
+    Candidates --> Trial
+    Trial -->|Selected instructions| Final
+    Final -->|Check globals and interfaces| Deploy["app.wasm"]
+```
 
 ### Generating instructions
 
@@ -76,22 +103,23 @@ Before deployment, Chiburu checks the mutable runtime globals and removes their 
 ## Request handling in the Worker
 
 ```mermaid
-flowchart TD
-    Request["HTTP request"]
-    Worker["Worker and app.mjs"]
-    Wasm["Request-local app.wasm instance"]
-    Rack["Ruby Rack app"]
-    D1["Cloudflare D1"]
-    Response["HTTP response"]
-
-    Request --> Worker
-    Worker -->|"Rack input"| Wasm
-    Wasm --> Rack
-    Rack -->|"Response and any D1 calls"| Wasm
-    Wasm <-->|"D1 calls and results via WIT"| Worker
-    Worker <-->|"SQL and results"| D1
-    Wasm -->|"Status, headers, and body"| Worker
-    Worker --> Response
+sequenceDiagram
+    participant C as Client
+    participant H as Worker / app.mjs
+    participant W as app.wasm
+    participant D as D1
+    C->>H: HTTP request
+    H->>W: Create a request-local instance
+    H->>W: Pass Rack inputs
+    W->>W: Run compiled call logic
+    opt Database access
+        W->>H: Request a query via WIT
+        H->>D: SQL
+        D-->>H: Result
+        H-->>W: Pass the result back
+    end
+    W-->>H: Status, headers and body
+    H-->>C: HTTP response
 ```
 
 JavaScript reuses the compiled Wasm module and creates an instance for each request. The app receives input through `call(env)` and returns a Rack response. When the app uses D1, JavaScript makes the database call and passes the result back to Wasm.

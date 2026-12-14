@@ -10,28 +10,19 @@ Chiburu はビルド時に Ruby アプリの初期化を済ませます。その
 
 ```mermaid
 flowchart TD
-    Source["Ruby ソース・config.ru・Gem"]
-    Settings["ビルド設定"]
-    Capture["前処理・バイトコード化・初期化"]
-    Prepared["prepared.json"]
-    Analyze["Rust でリクエスト処理を解析"]
-    Plan["実行時に必要な処理の計画"]
-    Emit["Wasm の生成・縮小・検証"]
-    Package["配布ファイルを作成"]
-    Host["WIT 契約・ホスト実装"]
-    Wasm["app.wasm"]
-    JavaScript["app.mjs"]
-    Manifest["release.json"]
-
-    Source --> Capture
-    Settings --> Capture
-    Capture -->|"ルート・定数・初期化済みの値"| Prepared
-    Settings -->|"リクエストの入力条件"| Prepared
-    Prepared --> Analyze --> Plan --> Emit --> Package
-    Host --> Package
-    Package --> Wasm
-    Package --> JavaScript
-    Package --> Manifest
+    Source["Ruby ソース・Gem・config.ru"]
+    Source -->|mrbc| Code["RITE バイトコード"]
+    Code -->|Ruby に変換| Init["CRuby の Ruby::Box で初期化"]
+    Init -->|クラス・オブジェクト・メソッド| State["core.json + application.json"]
+    State --> Snapshot["prepared.json"]
+    Input["リクエストの入力条件"] --> Snapshot
+    Snapshot --> Analyze["Rust で call を記号実行"]
+    Analyze --> Plan["Plan — 式・分岐・副作用"]
+    Plan --> Emit["Wasm 生成と最適化"]
+    Emit --> App["app.wasm"]
+    Host["ホスト実装・WIT 契約"] --> JS["app.mjs"]
+    JS --> Release["static/release/"]
+    App --> Release
 ```
 
 Chiburu は `mrbc` で各ファイルをコンパイルし、リンクしたバイトコードを Ruby に変換して `Ruby::Box` 内で初期化します。共通コアは `core.json` に、初期化済みのアプリは `application.json` に保存します。アプリのコードだけを変更した場合は共通コアを再利用できます。
@@ -44,9 +35,45 @@ Gemfile と Ruby ソースをどう統合し、初期化の結果を Rust に渡
 
 [リクエスト処理の型解析](type-analysis.ja.md) では、Rust が初期化済みの状態と入力条件から、Wasm に残す処理をどう決めるかを解説します。
 
+## ビルド時に決められることと実行時に残すこと
+
+[記事 API](../examples/articles-api/app.rb) の `ArticlesAPI#unmatched` で、GET と HEAD 以外のリクエストを扱う経路を追います。初期化時に `COLLECTION` は `"/api/articles"` に決まります。[入力設定](../examples/articles-api/build-options.json) から、`PATH_INFO` は必ず UTF-8 文字列だと分かります。
+
+```ruby
+path = env["PATH_INFO"]
+return json_error(405, "method_not_allowed", "GET, HEAD, POST") if path == COLLECTION
+```
+
+```mermaid
+flowchart TD
+    Known["初期化時の定数 COLLECTION"] -->|既知の文字列| Compare["path == COLLECTION"]
+    Field["入力条件 PATH_INFO"] -->|型は String、内容は未知| Compare
+    Compare --> Test{"経路の条件から結果が決まるか"}
+    Test -->|はい| One["成立する経路をたどる"]
+    Test -->|いいえ| Both["Plan に比較と分岐を残す"]
+    Both -->|一致| Reject["405 を返す"]
+    Both -->|不一致| Detail["詳細パスの判定へ"]
+```
+
+[World::lookup](../src/world.rs) は初期化後のメソッド定義を検索します。[組み込み操作の検査](../src/admission.rs) を通れば、文字列の比較方法をビルド時に選べます。比較の結果まで決まるかは別の問題です。[記号実行](../src/symbolic.rs) では、先行する条件で結果を絞り込めないとき、両方の経路を調べ、リクエストごとに必要な判定を [Plan](../src/plan.rs) に記録します。
+
 ## Wasm の生成と配布サイズ
 
 型解析で決まったリクエスト処理を Wasm の関数に変換します。たとえば、引数の型に応じて同じ Ruby メソッドから複数の関数ができることがあります。関数の本体が同じなら一つにまとめ、定数など一部だけが異なる場合は、その値を引数で渡すと小さくなるかを調べます。
+
+```mermaid
+flowchart TD
+    Plan["Plan"] -->|lower| AST["関数ごとの wast AST"]
+    AST -->|名前解決| Ops["数値インデックス付き命令"]
+    Ops --> Share["定数畳み込み・関数共有"]
+    Share -->|通常時の ReleasePlan| Final["ローカル変数の統合・分岐の最適化"]
+    Share -->|Binaryen 利用時| File["application.wasm"]
+    File -->|wasm-opt| Candidates["最適化候補"]
+    File -->|比較用| Trial["候補ごとに命令を保持して圧縮"]
+    Candidates --> Trial
+    Trial -->|採用した命令列| Final
+    Final -->|グローバル変数と入出力を検証| Deploy["app.wasm"]
+```
 
 ### 命令の生成
 
@@ -76,22 +103,23 @@ Gemfile と Ruby ソースをどう統合し、初期化の結果を Rust に渡
 ## Worker がリクエストを処理する流れ
 
 ```mermaid
-flowchart TD
-    Request["HTTP リクエスト"]
-    Worker["Worker と app.mjs"]
-    Wasm["app.wasm のリクエスト専用インスタンス"]
-    Rack["Ruby の Rack アプリ"]
-    D1["Cloudflare D1"]
-    Response["HTTP レスポンス"]
-
-    Request --> Worker
-    Worker -->|"Rack の入力"| Wasm
-    Wasm --> Rack
-    Rack -->|"応答と、必要に応じた D1 呼び出し"| Wasm
-    Wasm <-->|"WIT 経由の D1 呼び出しと結果"| Worker
-    Worker <-->|"SQL の実行と結果"| D1
-    Wasm -->|"ステータス・ヘッダー・本文"| Worker
-    Worker --> Response
+sequenceDiagram
+    participant C as クライアント
+    participant H as Worker / app.mjs
+    participant W as app.wasm
+    participant D as D1
+    C->>H: HTTP request
+    H->>W: リクエスト専用インスタンスを作成
+    H->>W: Rack の入力を渡す
+    W->>W: コンパイル済みの call を実行
+    opt D1 を使う場合
+        W->>H: WIT 経由でクエリを依頼
+        H->>D: SQL
+        D-->>H: 結果
+        H-->>W: 結果を渡す
+    end
+    W-->>H: ステータス・ヘッダー・本文
+    H-->>C: HTTP response
 ```
 
 JavaScript 側はコンパイル済みの Wasm モジュールを再利用し、リクエストごとにインスタンスを作ります。アプリは `call(env)` で入力を受け取り、Rack の応答を返します。D1 を使うときは、Ruby の呼び出しを JavaScript が受け取り、D1 の結果を Wasm に返します。
