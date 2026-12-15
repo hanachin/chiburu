@@ -319,6 +319,49 @@ module StaticStringChecks
       end
     APP
 
+    parts = ['', 'a', 'ab', 'a,bc,,def', '沖縄,xy', (['ab'] * 100).join(',')].map { |path| [path, ''] }
+    StaticRackChecks.compare('each-captured-sum', parts, oracle: :cruby, body: <<~'APP')
+      def call(env)
+        total = 7
+        items = env['PATH_INFO'].to_s.split(',').each do |item|
+          total += item.bytesize if item.bytesize > 1
+          nil
+        end
+        [200, {}, [total.to_s, ':', items.length.to_s, ':', total.to_s]]
+      end
+    APP
+
+    StaticRackChecks.compare('each-captured-last', parts, oracle: :cruby, body: <<~'APP')
+      def call(env)
+        last = 'default'
+        env['PATH_INFO'].to_s.split(',').each { |item| last = item }
+        [200, {}, [last]]
+      end
+    APP
+
+    StaticRackChecks.compare('each-captured-writes', parts, oracle: :cruby, body: <<~'APP')
+      def call(env)
+        total = 7
+        env['PATH_INFO'].to_s.split(',').each do |item|
+          total += item.bytesize
+          total -= 1
+          nil
+        end
+        [200, {}, [total.to_s]]
+      end
+    APP
+
+    StaticRackChecks.compare('each-captured-break', [], refusal: 'LocalJumpError', body: <<~'APP')
+      def call(env)
+        total = 7
+        env['PATH_INFO'].to_s.split(',').each do |item|
+          break if item == 'stop'
+          total += item.bytesize
+        end
+        [200, {}, [total.to_s]]
+      end
+    APP
+
     sizes = [0, 1, 2, 511, 512, 16_500, 100_000]
     StaticRackChecks.compare('loop-carried-registers', sizes.map { |n| ['', 'x' * n] }, oracle: :cruby, body: <<~'APP')
       def count(text)

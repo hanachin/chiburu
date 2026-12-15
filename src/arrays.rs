@@ -757,7 +757,7 @@ pub fn send(
         }
         ("reduce" | "inject", [initial], false) if matches!(block, Value::Block { .. }) => {
             verify(m, "Array", "each", false)?;
-            let (result, early_return) = fold(m, r, initial, block, element, encoding)?;
+            let (result, early_return) = fold(m, r, initial, block, element, encoding, None)?;
             if let Some(home) = early_return {
                 let stopped = operation(
                     m,
@@ -873,6 +873,20 @@ pub fn send(
                 if let (Some(encoding), Some(captured)) = (encoding, captured_array(m, block)?) {
                     carry_array(m, r.clone(), block, captured, encoding, valid)?;
                     return returning(m, r, destination);
+                }
+            }
+            if name == "each" && m.array_callback_depth == 0 && m.expressions.borrow().element_pair(&r).is_none() {
+                if let Some(slot) = CaptureSlot::single_write(m, block)? {
+                    verify(m, "Array", "block_given?", true)?;
+                    verify(m, "Integer", "<", false)?;
+                    verify(m, "Integer", "+", false)?;
+                    let initial = slot.read(&m.state)?;
+                    let (result, _) = fold(m, r.clone(), &initial, block, element, encoding, Some(slot))?;
+                    // Evaluate once at the send, even when the caller uses the
+                    // captured result twice or subsequently mutates the array.
+                    let (saved, action) = crate::predicate_values::snapshot(m, result)?;
+                    slot.write(&mut m.state, saved)?;
+                    return returning_with_action(m, r, destination, Some(action));
                 }
             }
             let checked_map = (name == "map" || name == "collect"
@@ -1067,7 +1081,7 @@ pub(crate) fn scan_shared(
         }
         None if include => operation(m, PureOp::ArrayInclude, vec![contents, args[0].clone()], Types::BOOL),
         None => {
-            let (value, early_return) = fold(m, contents, &args[0], block, element, None)?;
+            let (value, early_return) = fold(m, contents, &args[0], block, element, None, None)?;
             let scalar = Types::OPTIONAL_BYTES.union(Types::BOOL).union(Types::INT);
             if early_return.is_some() || !expr::types(&value).is_some_and(|types| types.subset(scalar)) {
                 return Err("shared Array reduce needs a scalar accumulator".into());
@@ -1537,6 +1551,7 @@ struct CallbackBody {
 }
 
 enum CallbackMode {
+    Capture(CaptureSlot),
     Total,
     Map { checked: bool },
     Returning(Value),
@@ -1770,6 +1785,50 @@ fn string_fold(
     }, result_types))
 }
 
+/// A direct lexical local, never a cell shared by restored environments.
+/// The callback may write it several times. Only its value on each normal
+/// exit is carried around the loop, independently of the block return value.
+#[derive(Clone, Copy)]
+struct CaptureSlot {
+    frame: u64,
+    index: usize,
+}
+
+impl CaptureSlot {
+    fn single_write(m: &Machine, block: &Value) -> R<Option<Self>> {
+        let Value::Block { frame, rid, .. } = block else { return Ok(None) };
+        if !m.stack.last().is_some_and(|a| a.frame == Value::Local(*frame)) {
+            return Ok(None);
+        }
+        let mut target = None;
+        for row in &m.records[rid].instructions {
+            if row.op != Opcode::SetUpvar {
+                continue;
+            }
+            let [_, index, 0] = row.args.as_ref() else { return Ok(None) };
+            let index = usize::try_from(*index).map_err(|_| "capture coordinates")?;
+            if target.is_some_and(|previous| previous != index) {
+                return Ok(None);
+            }
+            target = Some(index);
+        }
+        let Some(index) = target else { return Ok(None) };
+        if !matches!(crate::capture::slot(&m.state, *frame, 0, index)?, Some((_, None))) {
+            return Ok(None);
+        }
+        Ok(Some(Self { frame: *frame, index }))
+    }
+
+    fn read(self, state: &State) -> R<Value> {
+        Ok(crate::capture::read(state, self.frame, 0, self.index)?)
+    }
+
+    fn write(self, state: &mut State, value: Value) -> R<()> {
+        state.write_frame_slot(&Value::Local(self.frame), self.index, value)?;
+        Ok(())
+    }
+}
+
 fn fold(
     m: &mut Machine,
     array: Value,
@@ -1777,6 +1836,7 @@ fn fold(
     block: &Value,
     element: Types,
     element_encoding: Option<Encoding>,
+    capture: Option<CaptureSlot>,
 ) -> R<(Value, Option<Value>)> {
     let boxed = crate::runtime_hashes::typed_params(m, initial);
     let initial = boxed.as_ref().unwrap_or(initial);
@@ -1806,7 +1866,17 @@ fn fold(
         } else {
             CallbackMode::Total
         };
-        let body = summarize(m, block, vec![carried, item], parameter, None, mode)?;
+        let body = if let Some(slot) = capture {
+            if params {
+                return Err("captured accumulator must be scalar".into());
+            }
+            slot.write(&mut m.state, carried)?;
+            let summary = summarize(m, block, vec![item], parameter, None, CallbackMode::Capture(slot));
+            slot.write(&mut m.state, initial.clone())?;
+            summary?
+        } else {
+            summarize(m, block, vec![carried, item], parameter, None, mode)?
+        };
         let types = expr::types(&body.value).ok_or("reduce result type unknown")?;
         let next = domain.union(if body.early_return {
             Types(types.0 & !Types::BOOL.0)
@@ -1821,13 +1891,23 @@ fn fold(
             )
         };
         if (next, next_encoding, next_valid) == (domain, encoding, valid) {
-            let result = m.expressions.borrow_mut().fresh(
+            let mut arena = m.expressions.borrow_mut();
+            let bounded = if domain == Types::INT && !body.early_return {
+                arena.bounded_fold(initial, accumulator, &body.value)
+            } else {
+                None
+            };
+            let (value, bound) = match bounded {
+                Some((value, bound)) => (value, Some(bound)),
+                None => (body.value, None),
+            };
+            let result = arena.fresh(
                 Expr::Fold {
                     array,
                     initial: initial.clone(),
                     parameter,
                     accumulator,
-                    body: body.value.into(),
+                    body: value.into(),
                     halt_on_false: body.early_return,
                     halt_on_nil: false,
                 },
@@ -1837,6 +1917,10 @@ fn fold(
                     domain
                 },
             );
+            let result = match bound {
+                Some(op) => arena.apply(op, vec![result], Types::INT),
+                None => result,
+            };
             let early_return = body
                 .early_return
                 .then(|| m.stack.last().unwrap().frame.clone());
@@ -2075,7 +2159,12 @@ fn pure_result(
             }
             if let Completion::Return(value) = &exit.completion {
                 let mut state = exit.state.clone();
-                let value = if let Some(id) = carry {
+                let value = if let CallbackMode::Capture(slot) = mode {
+                    let result = slot.read(&state)?;
+                    // All other observable state still has to match the entry.
+                    slot.write(&mut state, slot.read(entry)?)?;
+                    result
+                } else if let Some(id) = carry {
                     let value = state
                         .runtime_arrays
                         .get(&id)

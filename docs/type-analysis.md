@@ -42,6 +42,8 @@ For example, `ArticlesAPI#unmatched` in the [Articles API](../examples/articles-
 - `Types` is a bit set. A required string can use `BYTES`. A string that may be absent can use `OPTIONAL_BYTES` (`NIL | BYTES`). In the latter case, only paths that rule out nil can assume a string.
 - If earlier conditions leave the comparison undecided, its expression and branch remain for runtime. Knowing the type of the path can still leave the response status open.
 
+In `total = 7; items.each { |s| total += s.bytesize }`, the number of items can vary at runtime. Only `total` needs to pass from one iteration to the next. [src/arrays.rs](../src/arrays.rs) replaces one local in the immediate caller with a formal parameter and reads its value at each normal block exit. When all other observable state is invariant and no effects or exceptions remain, `Expr::Fold` carries the value in a Wasm local. An empty array leaves the initial value intact, and `each` returns the original array. For integer addition and subtraction, [src/integer_limits.rs](../src/integer_limits.rs) checks that intermediate values within each iteration also fit the integer representation. For straight-line additions and subtractions of integer literals or item byte lengths, [src/wasm.rs](../src/wasm.rs) keeps the accumulator in an `i64` local and boxes it once at loop exit.
+
 ## What a method needs from its caller
 
 A `native` function in [src/recursive_methods.rs](../src/recursive_methods.rs) is a function the compiler extracts from Ruby bytecode. This term is separate from Ruby C extensions. The compiler may inline a body at its caller or create several functions for one IREP.

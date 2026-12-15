@@ -249,6 +249,22 @@ impl State {
         Ok(())
     }
 
+    /// Avoid copying the entire register vector for every SETUPVAR.
+    /// Branches still detach their shared frame on the first changed slot.
+    pub(crate) fn write_frame_slot(
+        &mut self, frame: &Value, index: usize, value: Value,
+    ) -> Result<(), String> {
+        let object = self.object_ref(frame)?;
+        if object.kind != "Frame" {
+            return Err("upvar needs a frame".into());
+        }
+        if object.data.get(index).ok_or("upvar slot")? != &value {
+            let target = self.heap.get_mut(&frame.local()?).expect("validated frame");
+            Rc::make_mut(target).data[index] = value;
+        }
+        Ok(())
+    }
+
     pub fn replace_data(&self, v: &Value, data: Vec<Value>) -> Result<Self, String> {
         self.update(v, |o| o.data = data)
     }
@@ -372,6 +388,23 @@ impl State {
 #[cfg(test)]
 mod register_spill_tests {
     use super::*;
+
+    #[test]
+    fn captured_slot_detaches_only_on_change() {
+        let (frame, original) = State::default().allocate(
+            "Frame", "Frame", IndexMap::new(), vec![Value::Nil, Value::int(1)],
+        );
+        let mut branch = original.clone();
+        branch.write_frame_slot(&frame, 1, Value::int(1)).unwrap();
+        assert!(Rc::ptr_eq(original.object_ref(&frame).unwrap(), branch.object_ref(&frame).unwrap()));
+        branch.write_frame_slot(&frame, 1, Value::int(2)).unwrap();
+        let detached = Rc::as_ptr(branch.object_ref(&frame).unwrap());
+        branch.write_frame_slot(&frame, 1, Value::int(3)).unwrap();
+        assert_eq!(detached, Rc::as_ptr(branch.object_ref(&frame).unwrap()));
+        assert_eq!(original.object(&frame).unwrap().data[1], Value::int(1));
+        assert_eq!(branch.object(&frame).unwrap().data, [Value::Nil, Value::int(3)]);
+        assert!(branch.write_frame_slot(&frame, 2, Value::Nil).is_err());
+    }
 
     #[test]
     fn register_spills_keep_forked_frames_and_other_objects() {

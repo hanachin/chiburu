@@ -2245,6 +2245,60 @@ impl<'a> Emitter<'a> {
         Ok(self.expression_function(id, locals, &code))
     }
 
+    /// A closed chain of proven integer updates can carry an i64 directly.
+    /// Restrict operands to literals and the current item's byte length so no
+    /// other expression can observe the accumulator as a boxed Ruby value.
+    fn integer_fold_body(
+        &self, body: &Value, parameter: ExprId, accumulator: ExprId,
+    ) -> Option<Code> {
+        let arena = self.expressions();
+        let (low, high) = arena.integer_interval(body, 4096)?;
+        if low < i64::MIN as i128 || high > i64::MAX as i128 {
+            return None;
+        }
+        let mut steps = Vec::new();
+        let mut current = body;
+        loop {
+            let Value::Dynamic { id, types: Types::INT } = current else { return None };
+            let Expr::Apply { op, args } = &arena.nodes[id.0 as usize] else { return None };
+            if matches!(op, PureOp::BoundedInteger { .. })
+                && matches!(args[0], Value::Dynamic { id, .. } if id == accumulator)
+            {
+                break;
+            }
+            if !matches!(op, PureOp::Add | PureOp::Subtract) {
+                return None;
+            }
+            let operand = match &args[1] {
+                Value::Integer(_) => {
+                    let n = args[1].small().ok()?;
+                    format!("(i64.const {n})")
+                }
+                Value::Dynamic { id, .. } => {
+                    let Expr::Apply { op: PureOp::ByteSize, args } = &arena.nodes[id.0 as usize]
+                        else { return None };
+                    if !matches!(args[0], Value::Dynamic { id, types: Types::BYTES } if id == parameter) {
+                        return None;
+                    }
+                    let p = parameter.0;
+                    format!("(i64.extend_i32_u (i32.load offset=4 (local.get $p{p})))")
+                }
+                _ => return None,
+            };
+            steps.push((*op, operand));
+            current = &args[0];
+        }
+        let a = accumulator.0;
+        let mut code = format!("(local.get $p{a})");
+        for (op, rhs) in steps.into_iter().rev() {
+            code = match op {
+                PureOp::Add => format!("(i64.add {code} {rhs})"),
+                _ => format!("(i64.sub {code} {rhs})"),
+            };
+        }
+        Some(code)
+    }
+
     fn fold(
         &mut self,
         id: u32,
@@ -2257,16 +2311,22 @@ impl<'a> Emitter<'a> {
     ) -> R<Code> {
         self.needs_arrays = true;
         let array = self.value(array)?;
-        let initial = self.value(initial)?;
         let p = parameter.0;
         let a = accumulator.0;
         self.active_parameters.extend([p, a]);
-        let body = self.value(body)?;
+        let scalar = halt_on.is_none().then(|| self.integer_fold_body(body, parameter, accumulator)).flatten();
+        let (initial, body, local, result) = if let Some(update) = scalar {
+            (self.integer_operand(initial)?, update, format!("(local $p{a} i64)"),
+             format!("(call $integer (local.get $p{a}))"))
+        } else {
+            (self.value(initial)?, self.value(body)?, format!("(local $p{a} i32)"),
+             format!("(local.get $p{a})"))
+        };
         let stop = halt_on.map_or_else(Code::new, |sentinel|
             format!("(br_if $done (i32.eq (local.get $p{a})(i32.const {sentinel})))"));
 
         let locals = format!(
-            "(local $p{p} i32)(local $p{a} i32)(local $array i32)(local $n i32)(local $i i32)"
+            "(local $p{p} i32){local}(local $array i32)(local $n i32)(local $i i32)"
         );
         let code = format!(
             "
@@ -2280,7 +2340,7 @@ impl<'a> Emitter<'a> {
               {stop}
               (local.set $i (i32.add (local.get $i)(i32.const 1)))
               (br $next)))
-            (local.get $p{a})"
+            {result}"
         );
         Ok(self.expression_function(id, locals, &code))
     }

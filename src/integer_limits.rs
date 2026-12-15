@@ -564,6 +564,65 @@ impl Expressions {
         }
     }
 
+    /// Bound every partial sum, including intermediate writes within a single
+    /// iteration. Only follow additive chains rooted at the accumulator.
+    pub(crate) fn bounded_fold(
+        &mut self, initial: &Value, accumulator: ExprId, body: &Value,
+    ) -> Option<(Value, PureOp)> {
+        fn delta(
+            arena: &Expressions, value: &Value, accumulator: ExprId,
+            steps: &mut Vec<ExprId>, budget: &mut usize,
+        ) -> Option<Interval> {
+            *budget = budget.checked_sub(1)?;
+            let Value::Dynamic { id, types: Types::INT } = value else { return None };
+            if *id == accumulator {
+                return Some((0, 0));
+            }
+            let range = match &arena.nodes[id.0 as usize] {
+                Expr::Apply { op: op @ (PureOp::Add | PureOp::Subtract), args } => {
+                    let a = delta(arena, &args[0], accumulator, steps, budget)?;
+                    let b = arena.integer_interval(&args[1], 64)?;
+                    let (lo, hi) = arithmetic_bounds(*op, a, b)?;
+                    (a.0.min(lo), a.1.max(hi))
+                }
+                Expr::Select { yes, no, .. } => {
+                    let a = delta(arena, yes, accumulator, steps, budget)?;
+                    let b = delta(arena, no, accumulator, steps, budget)?;
+                    (a.0.min(b.0), a.1.max(b.1))
+                }
+                _ => return None,
+            };
+            steps.push(*id);
+            Some(range)
+        }
+
+        let mut steps = vec![];
+        let (lo, hi) = delta(self, body, accumulator, &mut steps, &mut 64)?;
+        let (a, b) = self.integer_interval(initial, 64)?;
+        // Each dense array item occupies at least one byte.
+        let low = a.checked_add(lo.checked_mul(MEMORY_LIMIT)?)?;
+        let high = b.checked_add(hi.checked_mul(MEMORY_LIMIT)?)?;
+        if !int61((low, high)) {
+            return None;
+        }
+        let bound = PureOp::BoundedInteger { low: low as i64, high: high as i64 };
+        let carried = Value::Dynamic { id: accumulator, types: Types::INT };
+        let mut rewritten = HashMap::from([(carried.clone(), self.apply(bound, vec![carried], Types::INT))]);
+        for id in steps {
+            let next = match self.nodes[id.0 as usize].clone() {
+                Expr::Apply { op, mut args } => {
+                    args[0] = rewritten[&args[0]].clone();
+                    self.apply(op, args, Types::INT)
+                }
+                Expr::Select { test, yes, no } =>
+                    self.select((*test).clone(), rewritten[&yes].clone(), rewritten[&no].clone()).ok()?,
+                _ => unreachable!(),
+            };
+            rewritten.insert(Value::Dynamic { id, types: Types::INT }, next);
+        }
+        Some((rewritten.remove(body)?, bound))
+    }
+
     pub(crate) fn mapped_integer_sum_bounds(&self, array: &Value, initial: &Value) -> Option<MappedIntegerSum> {
         let (start_low, start_high) = self.integer_interval(initial, 64)?;
         if !int61((start_low, start_high)) {
@@ -845,6 +904,26 @@ fn byte_maximum(arena: &Expressions, value: &Value) -> i128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fold_bounds_include_intermediate_writes_and_reject_unbounded_steps() {
+        let mut arena = Expressions::default();
+        let x = arena.fresh(Expr::Parameter {
+            encoding: None, valid: false, pair: None, private_pair: false,
+        }, Types::INT);
+        let Value::Dynamic { id, .. } = x else { unreachable!() };
+        let increment = arena.apply(PureOp::Add, vec![x.clone(), Value::int(2)], Types::INT);
+        let body = arena.apply(PureOp::Subtract, vec![increment, Value::int(3)], Types::INT);
+        let (_, op) = arena.bounded_fold(&Value::int(7), id, &body).unwrap();
+        assert_eq!(op, PureOp::BoundedInteger {
+            // The proof conservatively counts every decrement and increment separately.
+            low: (7 - 3 * MEMORY_LIMIT) as i64, high: (7 + 2 * MEMORY_LIMIT) as i64,
+        });
+        assert!(arena.bounded_fold(&Value::int(MAXIMUM as i64), id, &body).is_none());
+        assert!(arena.bounded_fold(&Value::int(MINIMUM as i64), id, &body).is_none());
+        let double = arena.apply(PureOp::Add, vec![x.clone(), x], Types::INT);
+        assert!(arena.bounded_fold(&Value::int(7), id, &double).is_none());
+    }
 
     #[test]
     fn full_match_is_present_and_optional_capture_stays_nullable() {
