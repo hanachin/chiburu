@@ -1,5 +1,5 @@
 //! Coalesce identical continuations reached through Ruby unwinding.
-use std::rc::Rc;
+use std::{cell::OnceCell, rc::Rc};
 
 use crate::{
     concrete_exception_phi as exception_phi,
@@ -41,6 +41,21 @@ struct Arrival {
     point: Point,
     floor: usize,
     machine: Machine,
+    projected: OnceCell<Option<Box<Machine>>>,
+}
+
+impl Arrival {
+    // Partitioning can leave this arrival queued for many more join attempts.
+    // Its roots and heap stay fixed until removal. Keep the original for
+    // resumption and discard the projection when the arrival leaves the queue.
+    fn projected(&self, scan: &mut crate::reference_scan::Scan) -> Option<&Machine> {
+        self.projected.get_or_init(|| project_for_join(&self.machine, scan).map(Box::new))
+            .as_deref()
+    }
+
+    fn join_input(&self, scan: &mut crate::reference_scan::Scan) -> &Machine {
+        self.projected(scan).unwrap_or(&self.machine)
+    }
 }
 
 #[derive(Default)]
@@ -91,7 +106,7 @@ impl Queue {
         for arrival in self.0.iter_mut().filter(|arrival| arrival.point.same(&point)) {
             arrival.floor = arrival.floor.min(floor);
         }
-        self.0.push(Arrival { slot, point, floor, machine });
+        self.0.push(Arrival { slot, point, floor, machine, projected: OnceCell::new() });
     }
 
     pub(crate) fn resume(&mut self, plan: &mut Plan, work: usize) -> Option<(NodeId, Machine)> {
@@ -115,9 +130,10 @@ impl Queue {
             if !arrival.point.same(&first.point) {
                 return true;
             }
-            let Some(shared) = share(&first.machine, &arrival.machine) else {
+            let Some(shared) = share(&first, arrival) else {
                 return true;
             };
+            first.projected.take();
             first.machine = shared;
             predecessors.push(arrival.slot);
             false
@@ -149,11 +165,7 @@ impl Queue {
             return None;
         }
         let mut scan = crate::reference_scan::Scan::default();
-        let machines: Vec<_> = indices.iter().map(|&index| {
-            let original = &self.0[index].machine;
-            project_for_join(original, &mut scan).unwrap_or_else(|| original.clone())
-        }).collect();
-        let arrivals = machines.iter().collect::<Vec<_>>();
+        let arrivals = indices.iter().map(|&index| self.0[index].join_input(&mut scan)).collect::<Vec<_>>();
         let (mut machine, assignments, values) = crate::exception_phi::merge(anchor.point.handler, &arrivals)?;
         machine.state.next_id = indices.iter().map(|&i| self.0[i].machine.state.next_id).max()?;
         let frame = machine.stack.last()?;
@@ -191,14 +203,11 @@ impl Queue {
             return None;
         }
         let mut scan = crate::reference_scan::Scan::default();
-        let projected = indices.iter().filter_map(|&index| {
-            project_for_join(&self.0[index].machine, &mut scan).map(|state| (index, state))
-        }).collect::<std::collections::HashMap<_, _>>();
         let mut partitioned = false;
         let mut tried_string_prefix = false;
         let (mut machine, assignments) = loop {
             let machines = indices.iter().map(|&index| {
-                projected.get(&index).unwrap_or(&self.0[index].machine)
+                self.0[index].join_input(&mut scan)
             }).collect::<Vec<_>>();
             if let Some(result) = exception_phi::merge(handler, &machines) {
                 break result;
@@ -333,7 +342,8 @@ pub(crate) fn continuation_roots(machine: &Machine) -> Vec<Value> {
     roots
 }
 
-fn share(left: &Machine, right: &Machine) -> Option<Machine> {
+fn share(first: &Arrival, other: &Arrival) -> Option<Machine> {
+    let (left, right) = (&first.machine, &other.machine);
     if !left.same_value_continuation(right) {
         return None;
     }
@@ -346,8 +356,8 @@ fn share(left: &Machine, right: &Machine) -> Option<Machine> {
     }
     if shared.state.next_id != candidate.state.next_id || shared.state.heap != candidate.state.heap {
         let mut scan = crate::reference_scan::Scan::default();
-        shared = project_for_join(&shared, &mut scan)?;
-        candidate = project_for_join(&candidate, &mut scan)?;
+        shared = first.projected(&mut scan)?.clone();
+        candidate = other.projected(&mut scan)?.clone();
     }
     if !shared.same_handler_continuation(&candidate) {
         return None;
@@ -410,6 +420,27 @@ mod tests {
     }
 
     #[test]
+    fn join_projections_are_local_to_each_suspended_arrival() {
+        let (mut machine, _) = at_protected_method();
+        machine.stack[0].pc = 2;
+        machine.stack[0].handled.insert(0);
+        let (temporary, expanded) = machine.state.allocate("Array", "Array", Default::default(), vec![]);
+        machine.state = expanded;
+        let mut queue = Queue::default();
+        queue.suspend(NodeId(0), 0, 1, machine.clone());
+        let frame = machine.stack[0].frame.clone();
+        machine.state = machine.state.write(&frame, "retained", temporary.clone()).unwrap();
+        queue.suspend(NodeId(1), 0, 0, machine);
+
+        let mut scan = crate::reference_scan::Scan::default();
+        let first = queue.0[0].join_input(&mut scan);
+        assert!(first.state.object(&temporary).is_err());
+        assert!(queue.0[0].machine.state.object(&temporary).is_ok());
+        assert!(queue.0[1].join_input(&mut scan).state.object(&temporary).is_ok());
+        assert!(std::ptr::eq(first, queue.0[0].join_input(&mut Default::default())));
+    }
+
+    #[test]
     fn only_dead_allocations_are_removed_before_joining_handlers() {
         let (mut left, _) = at_protected_method();
         left.stack[0].pc = 2;
@@ -417,13 +448,17 @@ mod tests {
         let mut right = left.clone();
         let (temporary, expanded) = right.state.allocate("Array", "Array", Default::default(), vec![]);
         right.state = expanded;
-        let joined = share(&left, &right).expect("dead temporary must not split the handler");
+        let mut queue = Queue::default();
+        queue.suspend(NodeId(0), 0, 0, left);
+        queue.suspend(NodeId(1), 0, 0, right.clone());
+        let joined = share(&queue.0[0], &queue.0[1]).expect("dead temporary must not split the handler");
         assert!(joined.state.object(&temporary).is_err());
         assert_eq!(joined.state.next_id, right.state.next_id);
 
         let frame = right.stack[0].frame.clone();
         right.state = right.state.write(&frame, "retained", temporary).unwrap();
-        assert!(share(&left, &right).is_none());
+        queue.suspend(NodeId(2), 0, 0, right);
+        assert!(share(&queue.0[0], &queue.0[2]).is_none());
     }
 
 }

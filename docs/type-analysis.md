@@ -54,6 +54,12 @@ The analyzer retries locally when it can supply missing information there. When 
 
 [src/heap_strings.rs](../src/heap_strings.rs) tracks the possible encodings of strings stored in shared arrays, hashes, function arguments and return values. If these facts narrow the possible encodings at a read, `heap_encoding_replay` can analyze the entry once more after convergence. The compiler accepts the result only if no unresolved dependencies remain and the observed encodings stay within the inferred bounds.
 
+## Reusing analysis results across specializations
+
+When the initialization snapshot and IREP map are unchanged, [src/admission.rs](../src/admission.rs) shares the results of comparing method bodies against the reference implementations of built-in operations. It records dependencies on child IREPs and fixed call targets. Each path checks those dependencies before using the operation.
+
+[src/handler_flow.rs](../src/handler_flow.rs) suspends paths arriving at an exception handler while it looks for compatible paths to merge. Repeated merge attempts reuse a projection that drops dead registers and unreachable objects. The original state remains available for resumption. Two paths reaching the same handler can reference different objects, so each suspended path owns its projection and discards it when a merge changes its state.
+
 ## Tracing an artifact back to the source
 
 For an [Articles API build](../examples/articles-api/README.md#build-from-ruby-source), join `prepared.json` and `static/compiled/manifest.json` from the same `BUILD_DIR` by record ID. This Ruby snippet shows the fields Sinatra's routing depends on.

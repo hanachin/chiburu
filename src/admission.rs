@@ -1,7 +1,7 @@
 //! Validate only intrinsic definitions that the analysis actually replaces.
 use crate::world::World;
 use serde_json::{Map, Value as J};
-use std::{cell::RefCell, collections::{HashMap, HashSet}, rc::Rc};
+use std::{cell::{OnceCell, RefCell}, collections::{HashMap, HashSet}, rc::Rc};
 /// Validate the actual attached class and singleton superclass in the snapshot.
 pub(crate) fn validate_singleton(world: &World, owner: &str) -> Result<(), String> {
     if !owner.starts_with("SingletonClass:") {
@@ -36,7 +36,7 @@ struct BodyComparisons {
 #[derive(Clone, Debug)]
 pub struct Contracts {
     reference: World,
-    source_variants: Option<Rc<World>>,
+    source_variants: Rc<OnceCell<Result<World, String>>>,
     checked: im_rc::HashSet<(String, String, bool)>,
     body_pairs: im_rc::HashSet<BodyPair>,
     comparisons: Option<Rc<BodyComparisons>>,
@@ -48,7 +48,7 @@ impl Contracts {
     pub fn new(reference: World) -> Self {
         Self {
             reference,
-            source_variants: None,
+            source_variants: Default::default(),
             checked: Default::default(),
             body_pairs: Default::default(),
             comparisons: None,
@@ -111,14 +111,19 @@ impl Contracts {
         if world.snapshot["core_methods"][entry].as_u64() != Some(rid) {
             return Err("core variant selector changed".into());
         }
-        if self.source_variants.is_none() {
-            let pinned = serde_json::from_str(include_str!("contracts/core_source_variants.json"))
-                .map_err(|e| format!("invalid core source variant contract: {e}"))?;
-            self.source_variants = Some(Rc::new(World::new(pinned)?));
-        }
-        let original = self.source_variants.as_ref().unwrap().snapshot["core_methods"][entry]
+        let original = self.variant_reference()?.snapshot["core_methods"][entry]
             .as_u64().ok_or("core variant is missing from its contract")?;
         self.body_from(world, rid, original, true)
+    }
+
+    // All specializations use the same bundled source. Admission of each
+    // method and its transitive dependencies remains local to the branch.
+    fn variant_reference(&self) -> Result<&World, String> {
+        self.source_variants.get_or_init(|| {
+            let pinned = serde_json::from_str(include_str!("contracts/core_source_variants.json"))
+                .map_err(|e| format!("invalid core source variant contract: {e}"))?;
+            World::new(pinned)
+        }).as_ref().map_err(Clone::clone)
     }
 
     fn intrinsic_body(&mut self, world: &World, rid: u64, original: u64, entry: &str) -> Result<(), String> {
@@ -131,9 +136,9 @@ impl Contracts {
     }
 
     fn body_from(&mut self, world: &World, current: u64, original: u64, source_variants: bool) -> Result<(), String> {
-        let reference = if source_variants { self.source_variants.as_deref().unwrap() } else { &self.reference };
-        let comparisons = self.comparisons.as_deref().filter(|cache| !source_variants
-            && Rc::ptr_eq(&cache.snapshot, &world.snapshot) && cache.records.ptr_eq(&world.records));
+        let reference = if source_variants { self.variant_reference()? } else { &self.reference };
+        let comparisons = self.comparisons.as_deref().filter(|cache|
+            Rc::ptr_eq(&cache.snapshot, &world.snapshot) && cache.records.ptr_eq(&world.records));
         let mut pending = vec![(current, original, source_variants)];
         let mut verified = HashSet::new();
         while let Some(pair) = pending.pop() {
@@ -219,7 +224,7 @@ impl Contracts {
         {
             return Err("fixed core binding mismatch".into());
         }
-        if let Some(reference) = &self.source_variants {
+        if let Some(Ok(reference)) = self.source_variants.get() {
             let alternate = &reference.snapshot["core_fixed_definitions"][name];
             if let Some(id) = alternate["id"].as_u64() {
                 if alternate["owner"] == current["owner"] && alternate["name"] == current["name"]
@@ -370,6 +375,24 @@ mod tests {
         let mut changed = world.clone();
         Rc::make_mut(&mut changed.snapshot)["core_fixed_definitions"]["helper"]["id"] = json!(42);
         assert_eq!(template.body(&changed, 10, 1).unwrap_err(), "contract fixed binding changed");
+    }
+
+    #[test]
+    fn variants_share_source_comparisons_but_not_admission() {
+        let world = World::new(serde_json::from_str(include_str!("contracts/core_source_variants.json")).unwrap()).unwrap();
+        let entry = "String#count";
+        let rid = world.snapshot["core_methods"][entry].as_u64().unwrap();
+        let mut template = Contracts::new(program(1));
+        template.cache_analysis(&world);
+        let mut sibling = template.clone();
+        template.source_variant(&world, rid, entry).unwrap();
+        assert!(sibling.source_variants.get().is_some());
+        assert!(sibling.linked_body(&world, rid, None).is_err());
+        let mut changed = world.clone();
+        changed.records.remove(&rid);
+        assert!(sibling.source_variant(&changed, rid, entry).is_err());
+        sibling.source_variant(&world, rid, entry).unwrap();
+        sibling.linked_body(&world, rid, None).unwrap();
     }
 
     #[test]
