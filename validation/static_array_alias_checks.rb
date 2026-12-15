@@ -4,6 +4,51 @@ require_relative 'static_rack_checks'
 
 module StaticArrayAliasChecks
   def self.run
+    # The snapshot keeps the middle child shared even after the original
+    # header changes. An intervening edit or another pop keeps the header.
+    {
+      'shared-child' => ['last = same.pop; original.pop', 'copy.first'],
+      'interleaved' => ['original.pop; last = same.pop', 'copy.first'],
+      'extra-pop' => ['last = same.pop; original.pop', 'copy.pop']
+    }.each do |name, (operations, middle)|
+      expectation = name == 'shared-child' ? :excludes : :includes
+      StaticRackChecks.compare("array-copy-#{name}", [['', 'one'], ['xx', '沖縄']],
+                               oracle: :cruby, expectation => %w[runtime_shared_array_copy], body: <<~RUBY_SOURCE)
+        def packet(depth, text)
+          return [[text.dup], [text.dup, "last".dup], ["third".dup]] if depth <= 0
+          packet(depth - 1, text)
+        end
+
+        def call(env)
+          original = packet(env['PATH_INFO'].to_s.bytesize, env['QUERY_STRING'].to_s)
+          copy = original.dup
+          first = copy.shift
+          same = copy
+          #{operations}
+          #{middle}.pop
+          [200, {}, [first.first, ":", last.first, ":", original.last.last.to_s, ":",
+                     copy.equal?(same).to_s, ":", original.length.to_s]]
+        end
+      RUBY_SOURCE
+    end
+
+    StaticRackChecks.compare('array-copy-variable-length', [['', 'one'], ['x', 'two'], ['xx', 'three']],
+                             oracle: :cruby, includes: %w[runtime_shared_array_copy], body: <<~'RUBY_SOURCE')
+      def packet(depth, text)
+        return [text.dup, "two".dup] if depth == 0
+        return [text.dup, "two".dup, "three".dup] if depth == 1
+        packet(depth - 2, text)
+      end
+
+      def call(env)
+        original = packet(env['PATH_INFO'].to_s.bytesize, env['QUERY_STRING'].to_s)
+        copy = original.dup
+        first = copy.shift
+        last = copy.pop
+        [200, {}, [first, ":", last, ":", original.first]]
+      end
+    RUBY_SOURCE
+
     # A method call may receive the same header, a shallow copy, or a copy
     # sharing a nested Array. Exercise each through return and rescue.
     {
@@ -46,7 +91,8 @@ module StaticArrayAliasChecks
     # A shared tuple can carry several integers without admitting every value
     # between them. The unused send makes an imprecise proof fail compilation.
     StaticRackChecks.compare('array-integer-choices', [['', 'a'], ['x', 'b'], ['xx', 'c'], ['xxx', 'd']],
-                             oracle: :cruby, includes: %w[runtime_shared_array_copy], body: <<~'RUBY_SOURCE')
+                             oracle: :cruby, excludes: %w[runtime_shared_array_copy runtime_shared_array_shift runtime_shared_array_pop],
+                             body: <<~'RUBY_SOURCE')
       def tuple(depth, text)
         return [201, text.dup, 31] if depth == 0
         return [404, text.dup, 47] if depth == 1

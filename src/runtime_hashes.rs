@@ -47,7 +47,7 @@ pub enum Allocation {
     Binding { event: u32, fields: [Value; 3] },
     Exception { event: u32, fields: [Value; 3] },
     SplitArray { event: u32, source: Value },
-    ArrayCopy { event: u32, source: Value },
+    ArrayCopy { event: u32, source: Value, length: Option<usize> },
     HashCopy { event: u32, source: Value },
     Hash { event: u32, pairs: Vec<Value>, types: Types, frozen: bool },
 }
@@ -1564,9 +1564,10 @@ pub(crate) fn array_send(
         if let Some(shape) = m.array_facts.shape(&array).cloned() {
             m.array_facts.set_shape(&copy, shape);
         }
+        let length = m.array_facts.length(&array);
         returning(m, copy, destination)?;
         return Ok(Some(Step::IteratorHash(Action::FreshCollection {
-            allocations: vec![Allocation::ArrayCopy { event, source: array }],
+            allocations: vec![Allocation::ArrayCopy { event, length, source: array }],
         })));
     }
     if matches!((name, args, block), ("freeze" | "frozen?", [], Value::Nil)) {

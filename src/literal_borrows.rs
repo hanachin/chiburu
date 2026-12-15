@@ -220,7 +220,7 @@ impl Uses {
             Allocation::Array { event, items, .. } => (event, items),
             Allocation::Exception { event, fields } | Allocation::Binding { event, fields } => (event, fields),
             Allocation::SplitArray { event, source } | Allocation::HashCopy { event, source }
-            | Allocation::ArrayCopy { event, source } => {
+            | Allocation::ArrayCopy { event, source, .. } => {
                 self.event_value(*event, source);
                 return;
             }

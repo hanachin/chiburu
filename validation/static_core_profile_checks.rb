@@ -529,7 +529,7 @@ module StaticCoreProfileChecks
     RUBY
 
     StaticRackChecks.compare('shared-array-argument-splat', [['', ''], ['a', 'x'], ['xyz', '日本語']],
-                             oracle: :cruby, includes: %w[runtime_shared_array_copy runtime_shared_array_shift],
+                             oracle: :cruby, excludes: %w[runtime_shared_array_copy runtime_shared_array_shift],
                              body: <<~'RUBY')
       def tuple(depth, text)
         return [201, {'word' => text.dup}, [text.dup]] if depth <= 0

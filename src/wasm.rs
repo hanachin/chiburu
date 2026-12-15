@@ -82,6 +82,7 @@ impl Transfers<'_> {
 }
 
 mod frozen_literals;
+mod array_tuples;
 use frozen_literals::FrozenLiterals;
 
 pub(crate) struct Emitter<'a> {
@@ -2599,7 +2600,7 @@ impl<'a> Emitter<'a> {
                 code.push_str(&format!("(global.set $hr{event} (call $runtime_hash_copy {source} (i32.const 5)))"));
                 continue;
             }
-            if let Allocation::ArrayCopy { event, source } = allocation {
+            if let Allocation::ArrayCopy { event, source, .. } = allocation {
                 self.needs_hash_edits = true;
                 let source = self.value(source)?;
                 self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))\n"));
@@ -4160,10 +4161,12 @@ fn lower_with_facts<'a>(
     drop((functions, host_functions, data));
     let mut shell = Builder::default();
     shell.append(symbols, &wat, &mut offset)?;
-    let (module, records) = shell.module(bodies, cached, frame_layout.as_ref())?;
+    let (mut module, mut records) = shell.module(bodies, cached, frame_layout.as_ref())?;
+    let triples = array_tuples::lower(&app.plan, &mut module, &mut records, e.constants.get(&Value::int(0)).copied());
     let placement = Plan { module, records, expressions };
     let frame_report = frame_layout.map(|layout| layout.report);
     let mut emission_facts = serde_json::Map::new();
+    emission_facts.insert("elided_array_triples".into(), triples.into());
     emission_facts.insert("native_cfg".into(), serde_json::to_value(e.native_cfg)
         .map_err(|error| error.to_string())?);
     emission_facts.insert("native_value_only".into(), serde_json::json!({
