@@ -16,6 +16,7 @@ mod locals;
 mod outline;
 mod outline_globals;
 mod packing;
+mod predicates;
 mod range_lz;
 pub mod release_globals;
 mod sequence;
@@ -790,6 +791,8 @@ fn finish_module(module: Module<'_>, static_aot: bool, mut report: Report) -> Re
     if static_aot && module.section(0).is_none() {
         (module, dispatch) = dispatch::run(module)?;
         joins(&mut module, &mut report)?;
+        let (candidate, detail) = predicates::compact(&module)?;
+        accept(&mut module, &mut report, "predicates", candidate, detail)?;
     }
     let before_sealing = module.size();
     let roles = release_globals::seal_plan(&mut module)?;

@@ -162,3 +162,51 @@ fn dispatch_outlining_keeps_table_entries_and_passive_data() {
     assert_eq!(module.pinned_signatures().unwrap().unwrap().iter().filter(|&&p| p).count(), 3);
     assert_eq!(compact_joins(&output).unwrap().0, output);
 }
+
+#[test]
+fn equality_predicates_share_a_load_without_changing_its_trap_boundary() {
+    let source = compile(r#"(module (memory 1)
+        (func $a (param i32) (result i32)
+          i32.const 24 i32.const 8 local.get 0 i64.load offset=8 i32.wrap_i64
+          i32.const 3 i32.eq select)
+        (func $b (param i32) (result i32)
+          i32.const 24 i32.const 8 local.get 0 i64.load offset=8 i32.wrap_i64
+          i32.const -5 i32.eq select)
+        (func (export "run") (param i32) (result i32 i32)
+          local.get 0 call $a i32.const 8 i32.gt_u
+          local.get 0 call $b i32.const 23 i32.le_u
+          local.get 0 call $b drop))"#);
+    let m = Module::parse(&source).unwrap();
+    let (candidate, _) = super::predicates::compact(&m).unwrap();
+    let result = candidate.unwrap();
+    super::validate(&result.encode()).unwrap();
+    assert!(result.size() < m.size());
+    assert_eq!(result.bodies.len(), 2);
+    let load = &result.bodies[0];
+    assert_eq!(load.bytes.as_ref(), &[0, 0x20, 0, 0x29, 3, 8, 0xa7, 0x0b]);
+    let ops = &result.bodies[1].ops;
+    assert_eq!((ops[2].arg, ops[3].code), (3, 0x46));
+    assert_eq!((ops[6].arg, ops[7].code), (-5, 0x47));
+    assert_eq!((ops[9].code, ops[10].code), (0x10, 0x1a));
+}
+
+#[test]
+fn equality_predicates_keep_observable_boxes() {
+    for (pin, usage) in [
+        ("", "local.get 0 call $a"),
+        ("", "local.get 0 call $a i32.const 24 i32.gt_u"),
+        ("", "local.get 0 call $a i32.const 7 i32.le_u"),
+        (r#"(export "a" (func $a))"#, "i32.const 0"),
+        ("(table 1 funcref) (elem (i32.const 0) $a)", "i32.const 0"),
+    ] {
+        let source = compile(&format!(r#"(module (memory 1)
+            (func $a (param i32) (result i32)
+              i32.const 24 i32.const 8 local.get 0 i64.load offset=8 i32.wrap_i64
+              i32.const 3 i32.eq select)
+            {pin}
+            (func (export "run") (param i32) (result i32)
+              local.get 0 call $a i32.const 8 i32.gt_u drop {usage}))"#));
+        let m = Module::parse(&source).unwrap();
+        assert!(super::predicates::compact(&m).unwrap().0.is_none());
+    }
+}
