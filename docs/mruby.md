@@ -84,7 +84,20 @@ end
 
 The generated Ruby synchronizes the caller’s local variables with a CRuby `Binding` when it runs `eval`. Chiburu extracts the bodies of methods defined in strings, compiles them with `mrbc`, and links them into the IR with the variables they capture. Methods that capture the same variable can observe each other’s changes within a request.
 
-Wasm cannot evaluate new Ruby strings during a request. The build also fails if Chiburu cannot save an intermediate block’s local variable, as in `class_eval("1.times { |n| define_method(:value) { n } }")`.
+Chiburu also saves procs and lambdas created during initialization. Here, `label0` and `label1` each capture the `n` from their own iteration. Both methods refer to the same outer variable `prefix`, so both see its final value.
+
+```ruby
+class Labels
+  prefix = "item"
+  class_eval('2.times { |n| define_method("label#{n}") { prefix + n.to_s } }')
+  prefix = "row"
+end
+
+Labels.new.label0 # => "row0"
+Labels.new.label1 # => "row1"
+```
+
+Closures that capture the same variable share writes to it within a request. Wasm cannot evaluate new Ruby strings during a request.
 
 ## Pass initialized state from Ruby to Rust
 

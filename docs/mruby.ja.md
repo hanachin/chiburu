@@ -84,7 +84,20 @@ end
 
 生成した Ruby は、`eval` の呼び出し元のローカル変数と CRuby の `Binding` の間で値を読み書きします。Chiburu は文字列から定義されたメソッドの本体を取り出して `mrbc` でコンパイルし、参照する変数と一緒に IR に組み込みます。複数のメソッドが同じ変数を参照する場合、同じリクエスト内で変更を共有できます。
 
-リクエスト中に新しい文字列を Ruby として評価することはできません。また、`class_eval("1.times { |n| define_method(:value) { n } }")` のように、途中のブロックの変数を保存できない場合はビルドが失敗します。
+初期化中に作成した `Proc` やラムダも保存できます。たとえば次の `label0` と `label1` は、それぞれの反復で受け取った `n` を保持します。`prefix` は外側の同じ変数を参照するので、初期化の最後に代入した値が両方に反映されます。
+
+```ruby
+class Labels
+  prefix = "item"
+  class_eval('2.times { |n| define_method("label#{n}") { prefix + n.to_s } }')
+  prefix = "row"
+end
+
+Labels.new.label0 # => "row0"
+Labels.new.label1 # => "row1"
+```
+
+同じ変数を捕捉したクロージャは、リクエスト内でその変数への書き込みを共有します。リクエスト中に新しい文字列を Ruby として評価することはできません。
 
 ## Ruby で実行して得た状態を Rust に渡す
 

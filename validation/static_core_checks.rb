@@ -197,6 +197,61 @@ module StaticCoreChecks
       end
     APP
 
+    StaticRackChecks.compare('nested-eval-closures', [['x', '']], oracle: :cruby, body: <<~'APP')
+      class Probe
+        x = 10
+        class_eval('2.times { |n| y = n; define_method("inc#{n}") { x += 1; y += x }; define_method("get#{n}") { y } }')
+        x = 20
+      end
+      def call(env)
+        p = Probe.new
+        [200, {}, [p.inc0.to_s, '/', p.get0.to_s, '/', p.inc1.to_s, '/', p.get1.to_s]]
+      end
+    APP
+
+    StaticRackChecks.compare('eval-procs', [['x', ''], ['沖縄', '']], oracle: :cruby, body: <<~'APP')
+      x = 1
+      INC = eval('proc { |n| x += n }')
+      READ = eval('->(s) { s + x.to_s }')
+      x = 39
+      INC.call(1)
+      def call(env)
+        before = INC.call(1)
+        text = READ.call(env['PATH_INFO'])
+        INC.call(-1)
+        [200, {}, [before.to_s, '/', text]]
+      end
+    APP
+
+    StaticRackChecks.compare('stored-eval-lambdas', [['x', ''], ['沖縄', '']], oracle: :cruby, body: <<~'APP')
+      HANDLERS = eval('list = []; 2.times { |n| list << ->(s) { s + n.to_s } }; list')
+      def call(env)
+        [200, {}, [HANDLERS[0].call(env['PATH_INFO']), HANDLERS[1].call(env['PATH_INFO'])]]
+      end
+    APP
+
+    StaticRackChecks.compare('eval-shadowed-cells', [['x', '']], oracle: :cruby, body: <<~'APP')
+      x = 99
+      PAIRS = binding.eval('2.times.map { |x| y = 0; [-> { y += 1 }, proc { y + x }] }')
+      OUTER = eval('-> { x }')
+      def call(env)
+        PAIRS[0][0].call
+        [200, {}, [PAIRS[0][1].call.to_s, '/', PAIRS[1][1].call.to_s, '/', OUTER.call.to_s]]
+      end
+    APP
+
+    StaticRackChecks.compare('installed-eval-procs', [['x', '']], oracle: :cruby, body: <<~'APP')
+      class Helper
+        callbacks = eval('2.times.map { |n| proc { n += 1 } }')
+        define_method(:first, callbacks[0])
+        define_method(:second, callbacks[1])
+      end
+      def call(env)
+        h = Helper.new
+        [200, {}, [h.first.to_s, h.first.to_s, h.second.to_s]]
+      end
+    APP
+
     StaticRackChecks.compare('class-reader-after-transfer', [['/value', ''], ['/沖縄', '']], oracle: :cruby, body: <<~'APP')
       class ReaderParent; end
       class ReaderChild < ReaderParent

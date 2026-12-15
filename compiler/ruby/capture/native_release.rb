@@ -170,11 +170,13 @@ module ChiburuPrototype
       end
 
       # Compile live accessor and string-eval definitions in one mrbc pass.
-      # Only method IREPs are referenced. Never execute the declaration twice.
+      # Link the method and closure IREPs without executing the source again.
       def generated_methods
         @generated = {}
+        @eval_procs = {}
         rows = @nodes.select { |_,row| !row.fetch('generated',{}).empty? }
         blocks = @nodes.flat_map do |owner,row|
+          next [[owner,nil,row['eval_proc']]] if row['eval_proc']
           row.fetch('eval_blocks',{}).map { |name,block| [owner,name,block] }
         end.group_by { |_,_,block| block.fetch('frame') }
         return if rows.empty? && blocks.empty?
@@ -182,7 +184,10 @@ module ChiburuPrototype
         blocks.each_value do |entries|
           locals = entries.first.last.fetch('locals')
           raise Unsupported, 'invalid eval locals' unless locals.all? { |n| /\A[[:lower:]_][[:alnum:]_]*\z/.match?(n) }
-          declarations << locals.map { |n| "#{n} = nil" } + entries.map { |_,_,block| "::Kernel.proc #{block.fetch('body')}" }
+          declarations << locals.map { |n| "#{n} = nil" } + entries.map do |_,_,block|
+            body = block.fetch('body')
+            body.start_with?('->') ? "::Kernel.proc(&#{body})" : "::Kernel.proc #{body}"
+          end
         end
         source = declarations.map { |lines| "class Generated\n#{lines.join("\n")}\nend" }.join("\n")
         Dir.mktmpdir('native-methods') do |dir|
@@ -224,6 +229,10 @@ module ChiburuPrototype
                 raise Unsupported, 'cannot match eval closure registers'
               end
               entries.zip(parent[:children]).each do |(owner,name,block),id|
+                unless name
+                  @eval_procs[owner] = id
+                  next
+                end
                 scope = @nodes.fetch(owner).fetch('eval_scopes').fetch(name)
                 (@generated[owner] ||= {})[name] = {'scope'=>scope, 'irep'=>id, 'eval_frame'=>block.fetch('frame')}
               end
@@ -318,6 +327,11 @@ module ChiburuPrototype
             'entries'=>pairs.map { |k,v| [value(k),value(v)] },
             'key_hashes'=>pairs.map { |k,_| key_hash(k) })
         when 'Proc'
+          if row['eval_proc']
+            irep = @eval_procs.fetch(id.to_s)
+            record_scope(irep,row.fetch('scope'),'Object')
+            row = row.merge('irep'=>irep, 'frames'=>[row.fetch('eval_proc').fetch('frame')])
+          end
           closure(obj,row)
         else
           if (method = row['method'])
@@ -451,13 +465,17 @@ module ChiburuPrototype
           closure(obj,{'irep'=>method.fetch('irep'),'frames'=>[method['eval_frame']],'strict'=>false})
         end
         id = method.fetch('irep')
-        scope = method.fetch('scope').map { |v| type(v) }
-        scope.pop if scope.last == 'Object'
         @data['methods'][key] = id
         @data['core_methods'].delete(key)
         @data['method_definition_tokens'][key] = (@next_method += 1)
         @data['method_definition_names'][key] = name
         @data['method_visibility'][key] = visibility
+        record_scope(id,method.fetch('scope'),owner)
+      end
+
+      def record_scope(id,owners,owner)
+        scope = owners.map { |v| type(v) }
+        scope.pop if scope.last == 'Object'
         @data['irep_owners'][id.to_s] = scope.first || owner
         @data['irep_nesting'][id.to_s] = scope
       end

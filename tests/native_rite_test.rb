@@ -384,17 +384,43 @@ class NativeRiteTest < Minitest::Test
     end
   end
 
-  def test_reject_unlinked_eval_closure
+  def test_eval_proc_as_block_synchronizes_caller_before_capture
     Dir.mktmpdir do |dir|
       entry = File.join(dir,'entry.rb')
       File.write(entry, <<~'SOURCE')
         class App
-          class_eval("1.times { |n| define_method(:lost) { n } }")
+          x = 1
+          inc = eval("proc { |n| x += n }")
+          x = 39
+          [1, 2].each(&inc)
+          VALUE = x
+        end
+        Chiburu.run(App::VALUE)
+      SOURCE
+      assert_equal 42, capture(entry)[:app]
+    end
+  end
+
+  def test_nested_eval_methods_keep_their_own_iteration_and_shared_outer_local
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir,'entry.rb')
+      File.write(entry, <<~'SOURCE')
+        class App
+          x = 1
+          class_eval('2.times { |n| define_method("value#{n}") { [x, n] } }')
+          x = 42
         end
         Chiburu.run(App.new)
       SOURCE
-      error = assert_raises(ChiburuPrototype::Unsupported) { ChiburuWIT.capture_rack(entry) }
-      assert_match(/App#lost/, error.message)
+      snapshot = ChiburuWIT.capture_rack(entry).fetch('program').snapshot
+      objects = snapshot.fetch('objects').to_h { |row| [row['id'],row] }
+      frames = %w[value0 value1].map do |name|
+        closure = objects.fetch(snapshot.fetch('method_closures').fetch("App##{name}").fetch('ref'))
+        objects.fetch(closure.fetch('env').fetch('ref')).fetch('cells').map { |_,cell| cell.fetch('ref') }
+      end
+      shared = frames.reduce(:&)
+      assert_equal [42], shared.map { |id| objects.fetch(id).fetch('value') }
+      assert_equal [[0],[1]], frames.map { |ids| (ids-shared).map { |id| objects.fetch(id).fetch('value') } }
     end
   end
 

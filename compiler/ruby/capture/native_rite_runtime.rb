@@ -26,6 +26,8 @@ module ::NativeRiteRuntime
   @bindings = {}.compare_by_identity
   @eval_contexts = {}.compare_by_identity
   @eval_selectors = {}
+  @eval_parents = {}.compare_by_identity
+  @eval_methods = {}
   @declared = {}.compare_by_identity
   @unbound = {}.compare_by_identity
   @constants = {}
@@ -46,6 +48,8 @@ module ::NativeRiteRuntime
   WRITE = Object.instance_method(:instance_variable_set)
   NAME = Module.instance_method(:name)
   ISEQ = RubyVM::InstructionSequence
+  PROC_BINDING = Proc.instance_method(:binding)
+  LAMBDA = Proc.instance_method(:lambda?)
   INSTANCE_METHOD = Module.instance_method(:instance_method)
   SINGLETON = Object.instance_method(:singleton_class)
   PROTECTED_METHODS = Module.instance_method(:protected_instance_methods)
@@ -102,8 +106,13 @@ module ::NativeRiteRuntime
     end
   end
 
-  def captured_context(obj,key)
+  def captured_context(obj,key,block)
     return obj if Binding === obj && @bindings.key?(obj)
+    if Proc === block && !@closures.key?(block)
+      context = @eval_contexts[ISEQ.of(block)]
+      return context if context
+    end
+    return @eval_contexts[ISEQ.of(obj)] if Proc === obj && %i[call [] yield ===].include?(key)
     return unless @eval_selectors[key]
     @eval_contexts[ISEQ.of(METHOD.bind_call(obj,key))]
   rescue NameError, TypeError
@@ -162,6 +171,7 @@ module ::NativeRiteRuntime
     begin
       with_eval_locals(context) { context.eval(source,*location) }
     ensure
+      @evaluating[:traces]&.each(&:disable)
       written = @evaluating[:written]
       has_blocks = @evaluating[:has_blocks]
       @evaluating = previous
@@ -190,17 +200,125 @@ module ::NativeRiteRuntime
       root.to_a.last.each do |ins|
         @evaluating[:written] << ins[1] if Array === ins && ins.first == :setconstant
       end
-      root.each_child do |child|
-        @eval_contexts[child] = @evaluating[:context]
-        @evaluating[:has_blocks] = true if child.to_a[9] == :block
-      end
+      context = @evaluating[:context]
     end
     lines = source.lines
     queue = [root]
+    nested = false
     queue.each do |seq|
       @eval_sources[seq] = [lines, root.first_lineno]
-      seq.each_child { |child| queue << child }
+      seq.each_child do |child|
+        queue << child
+        next unless context
+        if seq.equal?(root)
+          @eval_contexts[child] = context
+          @evaluating[:has_blocks] = true if child.to_a[9] == :block
+        elsif @eval_contexts[seq] && seq.to_a[9] == :block && child.to_a[9] == :block
+          @eval_parents[child] = seq
+          @eval_contexts[child] = context
+          nested = true
+        end
+      end
     end
+    trace_eval_blocks(root) if nested
+  end
+
+  # Ruby exposes Proc#binding, but an installed method only exposes its ISEQ.
+  # Remember the binding when define_method returns. The same block ISEQ may
+  # install a different method on each iteration.
+  def trace_eval_blocks(root)
+    stack = []
+    calls = TracePoint.new(:b_call, :b_return) do |event|
+      if event.event == :b_call
+        stack << event.binding
+      else
+        stack.pop
+      end
+    end
+    definitions = TracePoint.new(:c_return) do |event|
+      next if stack.empty?
+      case event.method_id
+      when :define_method then owner = event.self
+      when :define_singleton_method then owner = SINGLETON.bind_call(event.self)
+      else next
+      end
+      next unless Module === owner && Symbol === event.return_value
+      method = INSTANCE_METHOD.bind_call(owner,event.return_value)
+      @eval_methods[method] = stack.last if @eval_parents.key?(ISEQ.of(method))
+    end
+    @evaluating[:traces] = [calls,definitions]
+    calls.enable(target: root)
+    definitions.enable(target_thread: Thread.current)
+  end
+
+  # Proc#binding produces distinct Binding objects even for siblings. Compare
+  # the underlying local slots after initialization. Equal values alone do
+  # not imply that two closures share a variable.
+  # Only probe names declared by the same lexical block. Restore the slot
+  # before traversing the graph, including when reflection raises.
+  def eval_cell(context,seq,name)
+    original = context.local_variable_get(name)
+    by_value = (@eval_slots[[seq,name]] ||= {}.compare_by_identity)
+    bindings = (by_value[original] ||= [])
+    return context if bindings.any? { |b| b.equal?(context) }
+    unless bindings.empty?
+      marker = Object.new
+      begin
+        context.local_variable_set(name,marker)
+        shared = bindings.find { |b| marker.equal?(b.local_variable_get(name)) }
+        return shared if shared
+      ensure
+        context.local_variable_set(name,original)
+      end
+    end
+    bindings << context
+    context
+  end
+
+  # Binding identities are only needed as cell keys. Keep the Binding
+  # objects themselves out of the application object graph.
+  def eval_source(context,name)
+    id = @eval_frame_ids[context] ||= @eval_frame_ids.size
+    ['eval',id,name]
+  end
+
+  # Flatten visible locals into the synthetic mrbc parent. A shadowed name
+  # belongs to the innermost declaring block, not to the caller's register.
+  def eval_block(callable,body,frames,cells,ref)
+    seq = ISEQ.of(callable)
+    root = @eval_contexts[seq]
+    return unless root
+    context = if !@eval_parents.key?(seq)
+      root
+    elsif Proc === callable
+      PROC_BINDING.bind_call(callable)
+    else
+      @eval_methods[callable]
+    end
+    return unless context
+    names,frame = frames[context] ||= begin
+      slots = @bindings.fetch(root).first
+      sync_locals(root,slots,false)
+      locals = context.local_variables
+      values = [context.receiver,*locals.map { |n| context.local_variable_get(n) }]
+      sources = {}
+      while (seq = @eval_parents[seq])
+        seq.to_a.fetch(10).each do |name|
+          next unless locals.include?(name) && !sources.key?(name)
+          sources[name] = eval_source(eval_cell(context,seq,name),name)
+        end
+      end
+      cells[values] = [nil,*locals.map do |name|
+        next sources[name] if sources.key?(name)
+        if (slot = slots[name])
+          [ref.call(slot.first),slot.last]
+        else
+          eval_source(root,name)
+        end
+      end]
+      [locals,ref.call(values)]
+    end
+    {body: body, locals: names, frame: frame}
   end
 
   def evaluated_body(method)
@@ -216,6 +334,9 @@ module ::NativeRiteRuntime
       body += lines[(first-base+1)...(last-base)].join
       body += lines.fetch(last-base).byteslice(0,stop)
     end
+    if seq.to_a[9] == :block && lines.fetch(first-base).byteslice(0,col).match?(/->\s*\z/)
+      return "->#{body}"
+    end
     body.sub(/\Adef\s+self\./, 'def ')
   end
 
@@ -229,6 +350,8 @@ module ::NativeRiteRuntime
   end
 
   def graph
+    @eval_slots = {}
+    @eval_frame_ids = {}.compare_by_identity
     eval_frames = {}.compare_by_identity
     eval_cells = {}.compare_by_identity
     root = token(@app)
@@ -307,29 +430,16 @@ module ::NativeRiteRuntime
           if body
             context = @eval_contexts[ISEQ.of(method)]
             if context
-              slots,scope = @bindings.fetch(context)
+              scope = @bindings.fetch(context).last
               (node[:eval_scopes] ||= {})[key] = scope.map(&ref)
             end
             if body.start_with?('def ')
               node[:definitions].delete(key)
               node[:generated][key] = body
-            elsif context && body.match?(/\A(?:\{|do\b)/)
-              # Direct children of the evaluated string share this binding.
-              # A nested block may also capture an unavailable intermediate frame.
-              names,frame = eval_frames[context] ||= begin
-                sync_locals(context,slots,false)
-                locals = context.local_variables
-                values = [context.receiver,*locals.map { |n| context.local_variable_get(n) }]
-                # Distinct bindings can still close over the same caller slot.
-                eval_cells[values] = [nil,*locals.map do |name|
-                  registers,index = slots[name]
-                  [ref.call(registers),index] if registers
-                end]
-                [locals,ref.call(values)]
-              end
+            elsif context && (block = eval_block(method,body,eval_frames,eval_cells,ref))
               node[:definitions].delete(key)
               node[:generated].delete(key)
-              (node[:eval_blocks] ||= {})[key] = {body: body, locals: names, frame: frame}
+              (node[:eval_blocks] ||= {})[key] = block
             else
               (node[:unlinked] ||= []) << key
             end
@@ -373,6 +483,11 @@ module ::NativeRiteRuntime
           end
           node[:scope] = scope.map(&ref)
           node[:frames] = up.map(&ref)
+        elsif @eval_contexts.key?(ISEQ.of(obj)) && (body = evaluated_body(obj)) &&
+              (block = eval_block(obj,body,eval_frames,eval_cells,ref))
+          node[:eval_proc] = block
+          node[:strict] = LAMBDA.bind_call(obj)
+          node[:scope] = @bindings.fetch(@eval_contexts.fetch(ISEQ.of(obj))).last.map(&ref)
         end
       when String
         string = String.new(obj)
@@ -602,7 +717,7 @@ module ::NativeRiteRuntime
     @events << event
     result = if frame && !block && kw.empty? && builtin_eval?(obj,key,args)
       evaluate(id,pc,obj,key,args,r,frame)
-    elsif !@bindings.empty? && (context = captured_context(obj,key))
+    elsif !@bindings.empty? && (context = captured_context(obj,key,block))
       with_eval_locals(context) { dispatch(path,obj,key,args,kw,block,mid,blk,id,pc) }
     elsif block && (meta = @closures[block])
       catch(meta.fetch(3)) { dispatch(path,obj,key,args,kw,block,mid,blk,id,pc) }
@@ -775,7 +890,11 @@ module ::NativeRiteRuntime
         name
       else
         name = SEND.bind_call(obj,key,*args,&block)
-        if UnboundMethod === body
+        if Proc === body && @eval_contexts.key?(ISEQ.of(body))
+          target = key == :define_method ? obj : obj.singleton_class
+          @eval_selectors[name] = true
+          @eval_methods[INSTANCE_METHOD.bind_call(target,name)] = PROC_BINDING.bind_call(body)
+        elsif UnboundMethod === body
           target = key == :define_method ? obj : obj.singleton_class
           entry = @unbound[body]
           (@definitions[token(target)] ||= {})[name] = entry if entry
