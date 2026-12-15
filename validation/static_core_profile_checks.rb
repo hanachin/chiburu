@@ -403,12 +403,14 @@ module StaticCoreProfileChecks
             env['app.internal'] = 'written'
             path = env['PATH_INFO']
             binary = path.encoding == Encoding::BINARY
-            [200, {}, [supplied.to_s, ':', binary.to_s, ':', path, ':', env['app.internal']]]
+            [200, {}, [supplied.to_s, ':', binary.to_s, ':', path, ':', env['OTHER_KEY'].to_s, ':', env['app.internal']]]
           end
         end
         Chiburu.run RequestFields.new
       RUBY
-      options = JSON.generate(request_field_names: %w[PATH_INFO], required_request_fields: %w[PATH_INFO], request_fields_utf8: true)
+      options = JSON.generate(request_field_names: %w[PATH_INFO OTHER_KEY MODE],
+                              required_request_fields: %w[PATH_INFO], optional_request_fields: { 'MODE' => 'ok' },
+                              request_fields_utf8: true)
       release = RackRelease.build(source, File.join(dir, 'build'), environment: {
         'CHIBURU_BUILD_OPTIONS' => options, 'WASM_OPT' => ''
       })
@@ -417,21 +419,35 @@ module StaticCoreProfileChecks
       accepted = sources.map do |value|
         { 'PATH_INFO' => value }
       end
-      rejected = [{}, { 'PATH_INFO' => '/', 'app.internal' => 'from-wire' }, { 'PATH_INFO' => "\xff".b }]
+      # Equal-length keys must select distinct slots, independent of wire order.
+      accepted << { 'OTHER_KEY' => '沖縄', 'MODE' => 'ok', 'PATH_INFO' => '/' }
+      accepted << { 'PATH_INFO' => '/', 'OTHER_KEY' => 'second' }
+      rejected = [
+        {}, { 'OTHER_KEY' => 'only' }, { 'PATH_INFO' => '/', 'app.internal' => 'from-wire' },
+        { 'PATH_INFO' => "\xff".b }, { 'PATH_INFO' => '/', 'OTHER_KEY' => "\xff".b },
+        { 'PATH_INFO' => '/', 'MODE' => 'no' }, { 'PATH_INFO' => '/', 'rack.test' => '' },
+        { 'PATH_INFO' => '/', 'PATH_INF0' => '' }, { 'PATH_INFO' => '/', "PATH_INF\xff".b => '' },
+        [['PATH_INFO', ''], ['PATH_INFO', 'again']],
+        [['OTHER_KEY', ''], ['PATH_INFO', '/'], ['OTHER_KEY', '']]
+      ]
       path = File.join(dir, 'requests.json')
-      File.write(path, JSON.generate((accepted + rejected).map.with_index do |fields, id|
+      frames = (accepted + rejected).map do |fields|
         values = fields.flat_map { |name, value| [StaticRackChecks.sized(name), StaticRackChecks.sized(value)] }
-        payload = [fields.size].pack('V') + values.join.b + [0].pack('V')
+        [fields.size].pack('V') + values.join.b + [0].pack('V')
+      end
+      # Truncate the name, the value and the final body length.
+      frames.concat([9, 18, frames[1].bytesize - 1].map { |length| frames[1].byteslice(0, length) })
+      File.write(path, JSON.generate(frames.map.with_index do |payload, id|
         {id: id, raw_hex: payload.unpack1('H*'), host: []}
       end))
       actual = JSON.parse(StaticRackChecks.capture(ENV.fetch('NODE', 'node'),
         File.join(__dir__, 'execute_host.mjs'), File.join(release, 'app.wasm'), path, '--reject-imports'))
       accepted.zip(actual).each do |fields, reply|
-        expected = StaticRackChecks.response_frame(200, "false:true:#{fields.fetch('PATH_INFO')}:written")
+        expected = StaticRackChecks.response_frame(200, "false:true:#{fields.fetch('PATH_INFO')}:#{fields['OTHER_KEY']}:written")
         raise "unexpected admitted request: #{reply}" unless reply['status'] == 0 && reply['hex'] == expected
       end
       rejected = actual.drop(accepted.size)
-      raise "unexpected forbidden request: #{rejected}" unless rejected.size == 3 && rejected.all? { |reply| reply['status'] == 1 && reply['hex'].empty? && reply['calls'].empty? }
+      raise "unexpected forbidden request: #{rejected}" unless rejected.size == frames.size - accepted.size && rejected.all? { |reply| reply['status'] == 1 && reply['hex'].empty? && reply['calls'].empty? }
       puts "request field contract: #{accepted.size + rejected.size} Wasm requests matched"
     end
   end

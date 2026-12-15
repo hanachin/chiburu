@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 
 const SOURCES: &[(&str, &str, &str)] = &[
     ("scalar_runtime.wat", include_str!("scalar_runtime.wat"),
-     "7d258618ccd8664e2cd9ed82dddab73316ee0e3bbceb00b100133b6e1487ac6b"),
+     "d5172caf6f51f770353b47a989c83441bceac9e0f463b94cab5204d753833890"),
     ("array_runtime.wat", include_str!("array_runtime.wat"),
      "50c278cae0d8936c0568f01e634ceccd96400e16c8efbeff2c3e7b4522acd33f"),
     ("array_equality.wat", include_str!("array_equality.wat"),

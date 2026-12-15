@@ -83,6 +83,7 @@ impl Transfers<'_> {
 
 mod frozen_literals;
 mod array_tuples;
+mod request_index;
 use frozen_literals::FrozenLiterals;
 
 pub(crate) struct Emitter<'a> {
@@ -111,6 +112,7 @@ pub(crate) struct Emitter<'a> {
     saved_arrays: BTreeMap<u64, u32>,
     constants: HashMap<Value, u32>,
     frozen_literals: FrozenLiterals,
+    request_index: Option<request_index::Index>,
     input_fields: HashMap<(std::rc::Rc<Vec<u8>>, Encoding), usize>,
     frame_files: Option<crate::frame_files::Files>,
     live: BTreeSet<u32>,
@@ -257,6 +259,7 @@ impl<'a> Emitter<'a> {
             saved_arrays: BTreeMap::new(),
             constants: HashMap::new(),
             frozen_literals: FrozenLiterals::default(),
+            request_index: request_index::Index::new(&arena),
             input_fields: HashMap::new(),
             frame_files: crate::frame_files::enabled().then(Default::default),
             live: BTreeSet::new(),
@@ -536,22 +539,28 @@ impl<'a> Emitter<'a> {
             index
         } else {
             let index = self.input_fields.len();
-            self.input_fields.insert(field, index);
+
             // Resolved values belong to the input environment, keyed by
             // field and initial encoding. -1 is unresolved and 0 is nil.
             let offset = index * 4;
-            let slot = key.iter().fold(2_166_136_261u32, |hash, &byte| {
-                (hash ^ u32::from(byte)).wrapping_mul(16_777_619)
-            }) & 8191;
-            let length = key.len();
-            // Lookup compares a byte span; a Ruby String header and identity are unnecessary.
-            let bytes = self.raw_bytes(key.as_ref().clone())?;
+            let lookup = if let Some(layout) = &self.request_index {
+                let Some(slot) = layout.slot(&key) else { return Ok(Some("(i32.const 0)".into())) };
+                format!("(call $lookup (i32.load offset={} (global.get $table))(i32.const {}))", slot * 4, encoding as u32)
+            } else {
+                let slot = key.iter().fold(2_166_136_261u32, |hash, &byte| {
+                    (hash ^ u32::from(byte)).wrapping_mul(16_777_619)
+                }) & 8191;
+                let length = key.len();
+                let bytes = self.raw_bytes(key.as_ref().clone())?;
+                format!("(call $lookup {bytes}(i32.const {length})(i32.const {slot})(i32.const {}))", encoding as u32)
+            };
+            self.input_fields.insert(field, index);
             self.host_functions.push_str(&format!(
                 "(func $env_value{index} (result i32)(local $value i32)
                  (if (i32.eq (local.tee $value (i32.load offset={offset} (global.get $env_values)))(i32.const -1))
                    (then (i32.store offset={offset} (global.get $env_values)
-                     (local.tee $value (call $lookup {bytes}(i32.const {length})(i32.const {slot})(i32.const {}))))))
-                 (local.get $value))\n", encoding as u32));
+                     (local.tee $value {lookup}))))
+                 (local.get $value))\n"));
             index
         };
         Ok(Some(format!("(call $env_value{index})")))
@@ -3513,22 +3522,19 @@ fn lower_with_facts<'a>(
     let js_request_fields = e.js_target && (e.js_strings || !e.input_fields.is_empty());
     e.js_strings = js_request_fields;
     let mut request_field_checks = Code::new();
-    if let Some(names) = &app.plan.expressions.borrow().request_field_names {
-        request_field_checks.push_str("(block $request_field_allowed");
-        for name in names {
-            let key = e.raw_bytes(name.clone())?;
-            let len = name.len();
-            request_field_checks.push_str(&format!(
-                "(if (i32.eq (local.get $len)(i32.const {len}))(then
-                  (br_if $request_field_allowed (call $equal_bytes (local.get $name){key}(i32.const {len})))) )"
-            ));
-        }
-        request_field_checks.push_str("(return (i32.const 0)))");
-    }
+    let request_index = e.request_index.clone();
+    let table_bytes = request_index.as_ref().map_or(8192 * 4, |index| index.bytes());
+    let fixed_index = request_index.as_ref().map(|index| index.validation(&mut e)).transpose()?;
     for (name, text) in &app.plan.expressions.borrow().optional_request_fields {
-        let key = e.raw_bytes(name.as_bytes().to_vec())?;
+        let condition = if let Some(index) = &request_index {
+            let slot = index.slot(name.as_bytes()).ok_or("optional key outside request contract")?;
+            format!("(i32.eq (local.get $slot)(i32.const {slot}))")
+        } else {
+            let key = e.raw_bytes(name.as_bytes().to_vec())?;
+            let len = name.len();
+            format!("(if (result i32) (i32.eq (local.get $len)(i32.const {len}))(then (call $equal_bytes (local.get $name){key}(i32.const {len})))(else (i32.const 0)))")
+        };
         let bytes = e.raw_bytes(text.as_bytes().to_vec())?;
-        let len = name.len();
         let size = text.len();
         let compare = if js_request_fields {
             format!("(if (i32.eqz (call $request_value_equals (local.get $value){bytes}(i32.const {size})))
@@ -3539,17 +3545,16 @@ fn lower_with_facts<'a>(
                  (then (return (i32.const 0))))")
         };
         request_field_checks.push_str(&format!(
-            "(if (i32.eq (local.get $len)(i32.const {len}))(then
-              (if (call $equal_bytes (local.get $name){key}(i32.const {len}))(then
+            "(if {condition}(then
                (local.set $value (i32.add (local.get $name)(local.get $len)))
-               {compare}))))
-"));
+               {compare}))"
+        ));
     }
     let (required_fields, utf8_fields) = {
         let arena = app.plan.expressions.borrow();
         (arena.required_request_fields.clone(), arena.request_fields_utf8)
     };
-    for name in &required_fields {
+    for name in required_fields.iter().filter(|_| request_index.is_none()) {
         let key = e.raw_bytes(name.clone())?;
         let len = name.len();
         request_field_checks.push_str(&format!(
@@ -3571,13 +3576,13 @@ fn lower_with_facts<'a>(
     let forwarded_bytes = if e.needs_rack_forwarded { 4 } else { 0 };
     let env_values_bytes = (env_fields_bytes + forwarded_bytes).next_multiple_of(8);
     let request_body_bytes = if e.needs_request_body { 16 } else { 0 };
-    let string_view_tail = needs_views.then_some(lookup_scratch + 8192 * 4 + env_values_bytes + request_body_bytes + reply_scratch + case_bytes);
+    let string_view_tail = needs_views.then_some(lookup_scratch + table_bytes + env_values_bytes + request_body_bytes + reply_scratch + case_bytes);
     let frame_layout = e.frame_files.as_ref().map(|files| {
         files.layout(&mut e.data, &e.constants, string_view_tail)
     });
     let immutable_end = frame_layout.as_ref().map_or(e.data.len(), |layout| layout.memory_end);
     let table = immutable_end + lookup_scratch;
-    let env_values = table + 8192 * 4;
+    let env_values = table + table_bytes;
     let request_body_slot = env_values + env_values_bytes;
     let reply_parts = request_body_slot + request_body_bytes;
     let case_base = reply_parts + reply_scratch;
@@ -3751,7 +3756,10 @@ fn lower_with_facts<'a>(
     } else {
         scalar_runtime
     };
-    let scalar_runtime = if request_field_checks.is_empty() { scalar_runtime } else {
+    let scalar_runtime = if let Some(index) = fixed_index {
+        Cow::Owned(request_index::install(&scalar_runtime, index))
+    } else { scalar_runtime };
+    let scalar_runtime = if request_field_checks.is_empty() && required_fields.is_empty() { scalar_runtime } else {
         let mut runtime = scalar_runtime.replace(";; OPTIONAL_REQUEST_FIELDS", &request_field_checks);
         if !required_fields.is_empty() {
             runtime = runtime.replace("(; REQUIRED_FIELD_COUNTER ;)", "(local $required_seen i32)")

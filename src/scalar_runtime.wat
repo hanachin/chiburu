@@ -249,6 +249,7 @@
    (then (return (i32.const 0))))
   (local.set $name (i32.add (local.get $record)(i32.const 4)))
   (local.set $len (i32.sub (local.get $at)(local.get $name)))
+  ;; BEGIN_REQUEST_INDEX
   (if (i32.eqz (call $utf8 (local.get $name)(local.get $len)))(then (return (i32.const 0))))
   (if (i32.ge_u (local.get $len)(i32.const 5))(then
    (if (i32.and (i32.eq (i32.load (local.get $name))(i32.const 1801675122))(i32.eq (i32.load8_u offset=4 (local.get $name))(i32.const 46)))(then (return (i32.const 0))))))
@@ -259,6 +260,7 @@
    (if (i32.eq (i32.load (local.get $old))(local.get $len))(then
     (if (call $equal_bytes (i32.add (local.get $old)(i32.const 4))(local.get $name)(local.get $len))(then (return (i32.const 0))))))
    (local.set $slot (i32.and (i32.add (local.get $slot)(i32.const 1))(i32.const 8191)))(br $probe)))
+  ;; END_REQUEST_INDEX
   (if (i32.eqz (local.tee $at
    (; REQUEST_VALUE ;) (call $request_next (local.get $at)(local.get $limit))
    ))(then (return (i32.const 0))))
@@ -271,6 +273,7 @@
  (if (i32.ne (i32.load (local.get $at))(i32.sub (local.get $limit)(local.get $value)))(then (return (i32.const 0))))
  ;; REQUEST_BODY
  (i32.const 1))
+;; BEGIN_REQUEST_LOOKUP
 ;; The caller supplies the compile-time hash slot for its constant key.
 ;; Return one String materialized directly in the requested encoding.
 (func $lookup (param $name i32)(param $len i32)(param $slot i32)(param $encoding i32)(result i32)
@@ -285,6 +288,7 @@
     (return (call $string_from_span (i32.add (local.get $record)(i32.const 4))
       (i32.load (local.get $record))(i32.or (i32.const 3)(i32.shl (local.get $encoding)(i32.const 8)))))))))
   (local.set $slot (i32.and (i32.add (local.get $slot)(i32.const 1))(i32.const 8191)))(br $probe)) unreachable)
+;; END_REQUEST_LOOKUP
 (func $put_string (param $p i32)(param $v i32)(result i32)(local $n i32)
  (local.set $n (i32.load offset=4 (local.get $v)))(i32.store (local.get $p)(local.get $n))
  (memory.copy (i32.add (local.get $p)(i32.const 4))(call $string_data (local.get $v))(local.get $n))
