@@ -55,7 +55,7 @@ POSTには `slug`、`title`、`body` の3つの文字列を指定します。キ
 
 `app.rb` は `require "json"` を使います。POSTの本文を `JSON.parse` でHashに変換し、入力項目を検証します。不正なJSONは `JSON::ParserError` を捕まえて400を返します。一覧はD1の行の配列を使い、詳細・作成・エラーはHashを作ります。どの応答も `JSON.generate` でJSON文字列に変換します。
 
-`config.ru` で `require "chiburu/cloudflare"` を読み込み、`use Cloudflare::Rack, d1: ["DB"]` でD1を渡します。Chiburuのコンパイル時には、`require "json"` でHostに処理を委譲する互換実装が読み込まれます。挿入にはD1の束縛パラメーターを使い、スラッグの一意制約で同時投稿時の重複を防ぎます。
+`config.ru` で `require "chiburu/cloudflare"` を読み込み、`use Cloudflare::Rack, d1: ["DB"]` でD1を渡します。`require "json"` で読み込む互換実装は、生成したJSでJSONを解析・生成します。標準のWasmGC構成で[外部サービスへのアクセス](../../docs/development.ja.md#wasmgc-でのインスタンス共有)を必要とするのは `d1.execute` だけです。挿入にはD1の束縛パラメーターを使い、スラッグの一意制約で同時投稿時の重複を防ぎます。
 
 静的 AOT では `JSON.parse` の既定で文字列キーの Hash を返します。`symbolize_names: true` を指定すると、入れ子も含めてキーを Symbol にします。`JSON.generate` は Symbol キーを文字列として出力します。入れ子の Hash と配列、文字列、真偽値、`nil`、符号付き61ビットの整数を扱えます。浮動小数点はこの経路の対応範囲外です。
 

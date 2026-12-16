@@ -12,7 +12,7 @@ const imports = WebAssembly.Module.imports(wasm);
 const text = imports.filter(item => item.module === "chiburu:text/v2");
 const internal = new Set(["chiburu:text/v2", "chiburu:frame/v1", "chiburu:bridge/v1"]);
 const services = imports.filter(item => !internal.has(item.module));
-const shared = WebAssembly.Module.exports(wasm).some(e => e.name === "new_request");
+const shared = WebAssembly.Module.exports(wasm).some(e => e.name === "new_ruby_state");
 assert.deepEqual(services.map(item => item.name), ["execute"]);
 assert.match(services[0].module, /^chiburu:cloudflare\/d1@/);
 if (shared) {

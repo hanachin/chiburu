@@ -110,15 +110,22 @@ sequenceDiagram
     participant D as D1
     C->>H: HTTP request
     alt WasmGC (default)
-        H->>W: Allocate state on the shared instance with new_request
+        H->>W: new_ruby_state()
+        W-->>H: RubyState reference
+        H->>W: Pass Rack inputs, RubyState and the host binding
     else Linear memory
         H->>W: Create a request-local instance
+        H->>W: Pass Rack inputs
     end
-    H->>W: Pass Rack inputs
     W->>W: Run compiled call logic
+    opt Parse JSON with WasmGC
+        W->>H: Pass frame offset, length and RubyState
+        H-->>W: Write the result into the same RubyState
+    end
     opt Database access
         W->>H: Request a query via WIT
-        H->>D: SQL
+        H->>D: Execute SQL with this request's D1 binding
+        Note over H,W: WasmGC can run another RubyState while this call waits
         D-->>H: Result
         H-->>W: Pass the result back
     end
@@ -132,9 +139,30 @@ sequenceDiagram
 
 Modules that use string builtins resolve `wasm:js-string` and string constants [at compile time](development.md#host-strings). Concatenation can keep intermediate strings as Wasm `externref` values.
 
-With [WasmGC instance sharing](development.md#wasmgc-instance-sharing), enabled by default for standalone static AOT apps, the [compiler](../src/wasm_compact/request_gc.rs) adds a struct reference parameter to functions that use request state and to their callers. The [host](../build/request_gc.mjs) shares one instance and creates a fresh struct for each call. The struct holds the allocation cursor, a byte array, [typed fields for JS strings](strings.md#storing-text-in-wasmgc) and a reference to the request's services. Standard builtins keep their original signatures. Each suspended call retains its own reference, so D1 operations can resume in any order.
+### Ruby execution state and host bindings
 
-The WasmGC emitter registers only the function signatures used after adding the request parameter. Multi-value blocks use the same type index space. Reads and writes in the packed array share checked accessors using the offset recorded on each instruction. For frequent operations such as reading a string header’s length, the emitter assigns a short function index to an accessor with that offset fixed.
+With [WasmGC instance sharing](development.md#wasmgc-instance-sharing), the [host](../build/request_gc.mjs) uses one Wasm instance. It can create a [RubyState](../src/wasm_compact/request_gc/state.rs) with `new_ruby_state()` before providing any services or HTTP input. This GC struct owns the Ruby state that remains after compilation. Its fields hold
+
+- a packed byte array for Ruby object data and I/O frames,
+- [typed reference fields](strings.md#storing-text-in-wasmgc) when JS strings are enabled, and
+- runtime values such as the heap cursor and a flag that limits Rack entry to one call per state.
+
+For each Rack call, `app.mjs` passes a fresh state to `wit_call(p, n, state, host)`. The `host` argument is an `externref` containing only the external services the app uses. The articles API receives D1. The Sinatra blog receives D1 and Cloudflare Access. Apps without external services receive `null`. RubyState has no field for this binding. When JSPI suspends a call waiting for D1, the suspended stack retains the pair so calls can resume in any order.
+
+The [compiler](../src/wasm_compact/request_gc.rs) propagates each operation's parameter requirements back to its callers. For example, a regexp match and a D1 query can both run in JavaScript and return WIT frames. A match needs only the supplied data. A query also needs permission to access a particular database.
+
+| Operation in Wasm | Additional arguments |
+|---|---|
+| Pure computations and standard String Builtins | None |
+| Heap access, [text transfer](strings.md#string-operations-and-io), regexp, JSON, URI, query and multipart processing | `state` |
+| External services returning scalar values, such as a clock reading | `host` |
+| External services returning WIT frames, including D1, Access and timestamps | `state` and `host` |
+
+The function table is immutable after compilation. For indirect calls, the compiler groups targets by their original parameter and result types. Every target receives `state`. Only groups with a target that needs an external service pass `host` at every matching call site and table entry.
+
+The [JS adapter](../build/request_gc.mjs) uses the active RubyState reference to find the WIT frame reader and writer, HTTP response builder and library implementations. An override supplied through `options.services` applies only to the corresponding invocation. Wasm passes external services directly to the [operation](../build/request_services.mjs) as an argument.
+
+The WasmGC emitter registers only the function signatures used after adding these parameters. Multi-value blocks use the same type index space. Reads and writes in the packed array share checked accessors using the offset recorded on each instruction. For frequent operations such as reading a string header’s length, the emitter assigns a short function index to an accessor with that offset fixed.
 
 The app receives input through `call(env)` and returns a Rack response. When the app uses D1, JavaScript makes the database call and passes the result back to Wasm.
 

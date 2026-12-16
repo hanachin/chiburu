@@ -73,7 +73,7 @@ namespace :check do
   task request_gc: :compiler do
     node = ENV.fetch('NODE', 'node')
     Dir.mktmpdir('chiburu-request-gc-') do |dir|
-      {'articles-api' => %w[check workerd], 'sinatra-blog' => %w[identity]}.each do |name, tests|
+      {'hello' => %w[state], 'articles-api' => %w[check workerd], 'sinatra-blog' => %w[identity]}.each do |name, tests|
         build = File.join(dir, name)
         env = NativeReleaseCheck.environment(name, build).merge('CHIBURU_REQUEST_GC' => nil, 'CHIBURU_JS_STRINGS' => nil)
         NativeReleaseCheck.verify(name, env)

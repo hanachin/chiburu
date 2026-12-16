@@ -1,10 +1,12 @@
 //! Final lowering of a sealed static application to a reentrant core Wasm module.
-//! All request state is reachable from an explicit struct parameter. The byte
-//! offsets in Ruby objects address only that struct's packed GC array. No
-//! WebAssembly.Memory, mutable global, data.drop, or host string handle survives.
+//! A Ruby state owns guest data. A separate host argument carries the services
+//! for this invocation. Neither the instance nor the Ruby state retains a
+//! service binding. Only functions that need a context receive it.
+mod state;
 mod text;
 use super::binary::{Body, Module, Result};
-use std::collections::{BTreeMap, VecDeque};
+use state::{RubyState, ARENA};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use wasm_encoder::{
     BlockType, CodeSection, DataCountSection, DataSection, EntityType, ExportKind, ExportSection, FieldType,
     Function, FunctionSection, HeapType, ImportSection, Instruction as I, RawSection, RefType, StorageType,
@@ -16,6 +18,7 @@ use wasmparser::{BinaryReader, DataKind, DataSectionReader, Operator};
 const VIEW: [&str; 4] = ["getInt32", "getUint8", "setInt32", "setUint8"];
 const FIELD: &str = "chiburu:field/v1";
 const BUILTIN: &str = "wasm:js-string";
+const BRIDGE: &str = "chiburu:bridge/v1";
 
 struct Incoming<'a> {
     functions: Vec<(&'a str, &'a str)>,
@@ -48,8 +51,6 @@ fn imports_of<'a>(m: &'a Module<'_>) -> Result<Incoming<'a>> {
     Ok(Incoming { functions: funcs, constants })
 }
 
-const HOST: u32 = 0;
-const ARENA: u32 = 1;
 const PAGE_SHIFT: i32 = 16;
 const MAX_PAGES: i32 = 1024;
 
@@ -61,6 +62,7 @@ fn ty(t: u8) -> Result<ValType> {
     match t {
         0x7f => Ok(I32),
         0x7e => Ok(I64),
+        0x7c => Ok(ValType::F64),
         0x6f => Ok(ValType::EXTERNREF),
         super::binary::NON_NULL_EXTERN => Ok(ValType::Ref(RefType { nullable: false, ..RefType::EXTERNREF })),
         _ => Err(format!("unexpected request value type {t:#x}")),
@@ -81,23 +83,110 @@ fn field(t: ValType, mutable: bool) -> FieldType {
     FieldType { element_type: StorageType::Val(t), mutable }
 }
 
-// Imported calls require the current host binding. An indirect call always
-// passes the request, so pin all address-taken functions to that convention.
-fn effects(m: &Module<'_>, imports: &[(&str, &str)]) -> Result<Vec<bool>> {
+// The state owns guest data. A host reference grants access to external
+// services. A WIT frame by itself requires only the state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Context {
+    state: bool,
+    host: bool,
+}
+
+impl Context {
+    const PURE: Self = Self { state: false, host: false };
+    const STATE: Self = Self { state: true, host: false };
+    const HOST: Self = Self { state: false, host: true };
+    const BOTH: Self = Self { state: true, host: true };
+
+    fn width(self) -> u32 {
+        u32::from(self.state) + u32::from(self.host)
+    }
+
+    fn pass(self, f: &mut Function, state: u32, host: u32) {
+        if self.state {
+            f.instruction(&I::LocalGet(state));
+        }
+        if self.host {
+            f.instruction(&I::LocalGet(host));
+        }
+    }
+}
+
+// These WIT implementations operate on their inputs alone. Unrecognized
+// services, including clocks and local time zone queries, stay external.
+fn library(module: &str) -> bool {
+    matches!(
+        module.split_once('@').map(|(name, _)| name),
+        Some(
+            "chiburu:host/regexp"
+                | "chiburu:host/json"
+                | "chiburu:json-values/json"
+                | "chiburu:uri/uri"
+                | "chiburu:query/query"
+                | "chiburu:multipart/multipart"
+        )
+    )
+}
+
+struct Effects {
+    direct: Vec<Context>,
+    indirect: Vec<Context>,
+    library_modules: BTreeSet<String>,
+}
+
+fn effects(m: &Module<'_>, imports: &[(&str, &str)]) -> Result<Effects> {
     let mut users = vec![Vec::new(); m.ids.len()];
-    let mut needs = vec![false; m.ids.len()];
-    for (id, &(module, _)) in imports.iter().enumerate() {
-        needs[id] = module != BUILTIN;
+    let mut needs = vec![Context::PURE; m.ids.len()];
+    let mut library_modules = BTreeSet::new();
+    for (id, &(module, name)) in imports.iter().enumerate() {
+        needs[id] = match (module, name) {
+            (BUILTIN, _) | (BRIDGE, "measure") => Context::PURE,
+            (FIELD, _) | (BRIDGE, "decode-ref" | "write" | "substitute-ascii" | "reserve" | "offer") => {
+                Context::STATE
+            }
+            (BRIDGE, _) => return Err(format!("unknown text bridge operation {name}")),
+            _ => {
+                // A WIT result operation takes (p, n) and returns (status, p, n).
+                // A scalar operation such as time.now has no frame.
+                let (params, results) = &m.types[m.ids[id]];
+                let frame = params.as_slice() == [0x7f; 2] && results.as_slice() == [0x7f; 3];
+                if library(module) {
+                    if !frame {
+                        return Err(format!("expected a WIT frame for {module}.{name}"));
+                    }
+                    library_modules.insert(module.to_owned());
+                    Context::STATE
+                } else if frame {
+                    Context::BOTH
+                } else {
+                    Context::HOST
+                }
+            }
+        };
     }
-    for &id in &m.exports {
-        needs[id] = true;
+    for (name, kind, id) in &m.export_items {
+        if *kind == 0 {
+            if *id < m.imports {
+                return Err("cannot re-export an imported function as a Ruby entry".into());
+            }
+            needs[*id].state = true;
+            needs[*id].host |= name == "wit_call";
+        }
     }
+    // The table is closed. Connect targets of each structural signature to
+    // one representative so the fixed point also unifies their calling ABI.
+    // An indirect caller consumes the group's effects, never the reverse.
+    let mut targets = BTreeMap::new();
     for (_, items) in &m.elements {
         for &id in items {
             if id < m.imports {
                 return Err("indirect host call in request module".into());
             }
-            needs[id] = true;
+            needs[id].state = true;
+            let first = *targets.entry(&m.types[m.ids[id]]).or_insert(id);
+            if first != id {
+                users[first].push(id);
+                users[id].push(first);
+            }
         }
     }
     for (i, body) in m.bodies.iter().enumerate() {
@@ -106,31 +195,38 @@ fn effects(m: &Module<'_>, imports: &[(&str, &str)]) -> Result<Vec<bool>> {
             match op.code {
                 0x10 => users[op.arg as usize].push(caller),
                 0x23 if m.initializers[op.arg as usize][1] == 0 => (),
-                0x11 | 0x23 | 0x24 | 0x28..=0x40 | 0xfc => needs[caller] = true,
+                0x11 => {
+                    needs[caller].state = true;
+                    if let Some(&target) = targets.get(&m.types[op.arg as usize]) {
+                        users[target].push(caller);
+                    }
+                }
+                0x23 | 0x24 | 0x28..=0x40 | 0xfc => needs[caller].state = true,
                 _ => (),
             }
         }
     }
-    let mut work: VecDeque<_> = (0..needs.len()).filter(|&i| needs[i]).collect();
+    let mut work: VecDeque<_> = (0..needs.len()).filter(|&i| needs[i] != Context::PURE).collect();
     while let Some(id) = work.pop_front() {
         for &caller in &users[id] {
-            if !needs[caller] {
-                needs[caller] = true;
+            let before = needs[caller];
+            needs[caller].state |= needs[id].state;
+            needs[caller].host |= needs[id].host;
+            if needs[caller] != before {
                 work.push_back(caller);
             }
         }
     }
-    Ok(needs)
+    // Keep a typed state argument even for a missing target. A bad
+    // signature must still trap instead of matching a different group.
+    let indirect = m.types.iter().map(|ty| targets.get(ty).map_or(Context::STATE, |&id| needs[id])).collect();
+    Ok(Effects { direct: needs, indirect, library_modules })
 }
 
 struct Lower {
-    text: Option<text::Text>,
+    state: RubyState,
     mapped: Vec<u32>,
-    host: Vec<bool>,
-    array: u32,
-    request: u32,
-    fields: Vec<Option<u32>>,
-    needs: Vec<bool>,
+    effects: Effects,
     types: TypeSection,
     signatures: BTreeMap<(Vec<ValType>, Vec<ValType>), u32>,
     functions: FunctionSection,
@@ -144,13 +240,6 @@ struct Lower {
 }
 
 impl Lower {
-    fn get(&self, index: u32) -> I<'static> {
-        I::StructGet { struct_type_index: self.request, field_index: index }
-    }
-    fn set(&self, index: u32) -> I<'static> {
-        I::StructSet { struct_type_index: self.request, field_index: index }
-    }
-
     fn signature(&mut self, params: &[ValType], results: &[ValType]) -> u32 {
         let key = (params.to_vec(), results.to_vec());
         *self.signatures.entry(key).or_insert_with(|| {
@@ -160,10 +249,15 @@ impl Lower {
         })
     }
 
-    fn remap_type(&mut self, m: &Module<'_>, id: usize, extra: Option<ValType>) -> Result<u32> {
+    fn remap_type(&mut self, m: &Module<'_>, id: usize, context: Context) -> Result<u32> {
         let (params, results) = &m.types[id];
         let mut args = params.iter().copied().map(ty).collect::<Result<Vec<_>>>()?;
-        args.extend(extra);
+        if context.state {
+            args.push(self.state.reference());
+        }
+        if context.host {
+            args.push(ValType::EXTERNREF);
+        }
         let results = results.iter().copied().map(ty).collect::<Result<Vec<_>>>()?;
         Ok(self.signature(&args, &results))
     }
@@ -198,9 +292,9 @@ impl Lower {
             params.push(value);
         }
         let offset = params.len() as u32;
-        params.extend([I32, reference(self.request)]);
+        params.extend([I32, self.state.reference()]);
         let array = offset + 2;
-        let mut f = Function::new([(1, reference(self.array))]);
+        let mut f = Function::new([(1, reference(self.state.array))]);
         // Both the constant offset and the dynamic address are bounded
         // before addition. A wrapped address must trap, never alias byte 0.
         emit(
@@ -217,7 +311,7 @@ impl Lower {
                 I::I32Add,
                 I::LocalSet(0),
                 I::LocalGet(offset + 1),
-                self.get(ARENA),
+                self.state.get(ARENA),
                 I::LocalSet(array),
             ],
         );
@@ -236,9 +330,9 @@ impl Lower {
                 } else if i != 0 {
                     emit(&mut f, &[I::I32Const(i * 8), I::I32ShrU]);
                 }
-                f.instruction(&I::ArraySet(self.array));
+                f.instruction(&I::ArraySet(self.state.array));
             } else {
-                f.instruction(&I::ArrayGetU(self.array));
+                f.instruction(&I::ArrayGetU(self.state.array));
                 if wide {
                     f.instruction(&I::I64ExtendI32U);
                 }
@@ -302,7 +396,7 @@ impl Lower {
                 f.instruction(&I::LocalGet(1));
             }
             emit(&mut f, &[I::I32Const(offset as i32), I::LocalGet(params.len() as u32), I::Call(target)]);
-            params.push(reference(self.request));
+            params.push(self.state.reference());
             let index = self.helper(&params, if op >= 0x36 { &[] } else { std::slice::from_ref(&value) }, f);
             self.fixed.insert((op, offset), index);
         }
@@ -314,20 +408,23 @@ impl Lower {
             return Ok(index);
         }
         let mut f = Function::new([]);
-        emit(&mut f, &[I::LocalGet(3), self.get(ARENA), I::LocalGet(0)]);
+        emit(&mut f, &[I::LocalGet(3), self.state.get(ARENA), I::LocalGet(0)]);
         if op == 10 {
-            emit(&mut f, &[I::LocalGet(3), self.get(ARENA)]);
+            emit(&mut f, &[I::LocalGet(3), self.state.get(ARENA)]);
         }
         emit(&mut f, &[I::LocalGet(1), I::LocalGet(2)]);
         f.instruction(&match op {
             8 if self.passive.get(segment as usize) == Some(&true) => {
-                I::ArrayInitData { array_type_index: self.array, array_data_index: segment }
+                I::ArrayInitData { array_type_index: self.state.array, array_data_index: segment }
             }
-            10 => I::ArrayCopy { array_type_index_dst: self.array, array_type_index_src: self.array },
-            11 => I::ArrayFill(self.array),
+            10 => I::ArrayCopy {
+                array_type_index_dst: self.state.array,
+                array_type_index_src: self.state.array,
+            },
+            11 => I::ArrayFill(self.state.array),
             _ => return Err("request modules require immutable passive data".into()),
         });
-        let index = self.helper(&[I32, I32, I32, reference(self.request)], &[], f);
+        let index = self.helper(&[I32, I32, I32, self.state.reference()], &[], f);
         self.bulk.insert((op, segment), index);
         Ok(index)
     }
@@ -335,13 +432,13 @@ impl Lower {
     fn grow(&mut self, max: i32) -> u32 {
         // Publish the replacement only after all previous bytes are copied.
         // The allocator observes the exact length in 64 KiB pages.
-        let a = self.array;
+        let a = self.state.array;
         let mut f = Function::new([(2, I32), (1, reference(a))]);
         emit(
             &mut f,
             &[
                 I::LocalGet(1),
-                self.get(ARENA),
+                self.state.get(ARENA),
                 I::ArrayLen,
                 I::I32Const(PAGE_SHIFT),
                 I::I32ShrU,
@@ -367,7 +464,7 @@ impl Lower {
                 I::LocalGet(4),
                 I::I32Const(0),
                 I::LocalGet(1),
-                self.get(ARENA),
+                self.state.get(ARENA),
                 I::I32Const(0),
                 I::LocalGet(2),
                 I::I32Const(PAGE_SHIFT),
@@ -375,12 +472,12 @@ impl Lower {
                 I::ArrayCopy { array_type_index_dst: a, array_type_index_src: a },
             ],
         );
-        if let Some(text) = self.text {
+        if let Some(text) = self.state.text {
             let resize = text.grow(self);
             emit(&mut f, &[I::LocalGet(3), I::LocalGet(1), I::Call(resize)]);
         }
-        emit(&mut f, &[I::LocalGet(1), I::LocalGet(4), self.set(ARENA), I::LocalGet(2)]);
-        self.helper(&[I32, reference(self.request)], &[I32], f)
+        emit(&mut f, &[I::LocalGet(1), I::LocalGet(4), self.state.set(ARENA), I::LocalGet(2)]);
+        self.helper(&[I32, self.state.reference()], &[I32], f)
     }
 
     // Cross the JS -> Wasm boundary once per frame. V8 can inline the
@@ -397,7 +494,7 @@ impl Lower {
             &mut f,
             &[
                 state.clone(),
-                self.get(ARENA),
+                self.state.get(ARENA),
                 I::ArrayLen,
                 I::I64ExtendI32U,
                 base.clone(),
@@ -467,15 +564,17 @@ impl Lower {
                 &[i.clone(), I::I32Const(width), I::I32Add, I::LocalSet(4), I::Br(0), I::End, I::End],
             );
         }
-        let idx = self.helper(&[ValType::EXTERNREF, I32, I32, reference(self.request)], &[], f);
+        let idx = self.helper(&[ValType::EXTERNREF, I32, I32, self.state.reference()], &[], f);
         self.exports.export(if input { "write_frame" } else { "read_frame" }, ExportKind::Func, idx);
         Ok(())
     }
 
     fn body(&mut self, m: &Module<'_>, id: usize, b: &Body<'_>, grow: u32) -> Result<Function> {
-        let req = b.arity as u32;
+        let context = self.effects.direct[id];
+        let state = b.arity as u32;
+        let host = state + u32::from(context.state);
         let mut locals = b.locals[b.arity..].iter().copied().map(ty).collect::<Result<Vec<_>>>()?;
-        let tmp = b.locals.len() as u32 + 1;
+        let tmp = b.locals.len() as u32 + context.width();
         if b.ops.iter().any(|o| matches!(o.code, 0x11 | 0x24)) {
             locals.push(I32);
         }
@@ -485,7 +584,7 @@ impl Lower {
             let raw = b.bytes_for(op);
             match op.code {
                 0x02..=0x04 if op.arg >= 0 => {
-                    let ty = BlockType::FunctionType(self.remap_type(m, arg, None)?);
+                    let ty = BlockType::FunctionType(self.remap_type(m, arg, Context::PURE)?);
                     f.instruction(&match op.code {
                         0x02 => I::Block(ty),
                         0x03 => I::Loop(ty),
@@ -493,31 +592,21 @@ impl Lower {
                     });
                 }
                 0x10 => {
-                    if self.needs[arg] {
-                        f.instruction(&I::LocalGet(req));
-                    }
-                    if arg < m.imports && self.host[arg] {
-                        f.instruction(&self.get(HOST));
-                    }
+                    self.effects.direct[arg].pass(&mut f, state, host);
                     f.instruction(&I::Call(self.mapped[arg]));
                 }
                 0xd2 => {
                     f.instruction(&I::RefFunc(self.mapped[arg]));
                 }
                 0x11 => {
-                    let type_index = self.remap_type(m, arg, Some(reference(self.request)))?;
-                    emit(
-                        &mut f,
-                        &[
-                            I::LocalSet(tmp),
-                            I::LocalGet(req),
-                            I::LocalGet(tmp),
-                            I::CallIndirect { type_index, table_index: 0 },
-                        ],
-                    );
+                    let target = self.effects.indirect[arg];
+                    let type_index = self.remap_type(m, arg, target)?;
+                    f.instruction(&I::LocalSet(tmp));
+                    target.pass(&mut f, state, host);
+                    emit(&mut f, &[I::LocalGet(tmp), I::CallIndirect { type_index, table_index: 0 }]);
                 }
-                0x20..=0x22 if self.needs[id] && arg >= b.arity => {
-                    let n = arg as u32 + 1;
+                0x20..=0x22 if context != Context::PURE && arg >= b.arity => {
+                    let n = arg as u32 + context.width();
                     f.instruction(&match op.code {
                         0x20 => I::LocalGet(n),
                         0x21 => I::LocalSet(n),
@@ -528,16 +617,19 @@ impl Lower {
                     f.instruction(&I::GlobalGet(arg as u32));
                 }
                 0x23 => {
-                    if let Some(field) = self.fields[arg] {
-                        emit(&mut f, &[I::LocalGet(req), self.get(field)]);
+                    if let Some(field) = self.state.fields[arg] {
+                        emit(&mut f, &[I::LocalGet(state), self.state.get(field)]);
                     } else {
                         let init = &m.initializers[arg];
                         f.raw(init[2..init.len() - 1].iter().copied());
                     }
                 }
                 0x24 => {
-                    let field = self.fields[arg].ok_or("write to immutable global")?;
-                    emit(&mut f, &[I::LocalSet(tmp), I::LocalGet(req), I::LocalGet(tmp), self.set(field)]);
+                    let field = self.state.fields[arg].ok_or("write to immutable global")?;
+                    emit(
+                        &mut f,
+                        &[I::LocalSet(tmp), I::LocalGet(state), I::LocalGet(tmp), self.state.set(field)],
+                    );
                 }
                 0x28..=0x3e => {
                     let access = if let Some(&idx) = self.fixed.get(&(op.code, op.arg)) {
@@ -546,19 +638,25 @@ impl Lower {
                         f.instruction(&I::I32Const(op.arg as i32));
                         self.accesses[&op.code]
                     };
-                    emit(&mut f, &[I::LocalGet(req), I::Call(access)]);
+                    emit(&mut f, &[I::LocalGet(state), I::Call(access)]);
                 }
                 0x3f => emit(
                     &mut f,
-                    &[I::LocalGet(req), self.get(ARENA), I::ArrayLen, I::I32Const(PAGE_SHIFT), I::I32ShrU],
+                    &[
+                        I::LocalGet(state),
+                        self.state.get(ARENA),
+                        I::ArrayLen,
+                        I::I32Const(PAGE_SHIFT),
+                        I::I32ShrU,
+                    ],
                 ),
-                0x40 => emit(&mut f, &[I::LocalGet(req), I::Call(grow)]),
+                0x40 => emit(&mut f, &[I::LocalGet(state), I::Call(grow)]),
                 0xfc => {
                     let mut operand = BinaryReader::new(&raw[1..], 0);
                     read(operand.read_var_u32())?;
                     let segment = if op.arg == 8 { read(operand.read_var_u32())? } else { 0 };
                     let helper = self.bulk(op.arg, segment)?;
-                    emit(&mut f, &[I::LocalGet(req), I::Call(helper)]);
+                    emit(&mut f, &[I::LocalGet(state), I::Call(helper)]);
                 }
                 _ => {
                     f.raw(raw.iter().copied());
@@ -567,58 +665,15 @@ impl Lower {
         }
         Ok(f)
     }
-
-    fn constructor(&mut self, m: &Module<'_>, initial: i32) -> Result<DataSection> {
-        let mut f = Function::new([(1, reference(self.array))]);
-        emit(&mut f, &[I::I32Const(initial), I::ArrayNewDefault(self.array), I::LocalSet(1)]);
-        let mut data = DataSection::new();
-        if let Some(section) = m.section(11) {
-            for item in read(DataSectionReader::new(BinaryReader::new(section, 0)))? {
-                let item = read(item)?;
-                self.passive.push(matches!(item.kind, DataKind::Passive));
-                if let DataKind::Active { memory_index, offset_expr } = item.kind {
-                    let mut ops = offset_expr.get_operators_reader();
-                    let Operator::I32Const { value } = read(ops.read())? else {
-                        return Err("nonconstant request initializer".into());
-                    };
-                    if memory_index != 0
-                        || !matches!(read(ops.read())?, Operator::End)
-                        || !ops.eof()
-                        || (value as u32 as usize + item.data.len()) > initial as usize
-                    {
-                        return Err("invalid request data initializer".into());
-                    }
-                    emit(
-                        &mut f,
-                        &[
-                            I::LocalGet(1),
-                            I::I32Const(value),
-                            I::I32Const(0),
-                            I::I32Const(item.data.len() as i32),
-                            I::ArrayInitData { array_type_index: self.array, array_data_index: data.len() },
-                        ],
-                    );
-                }
-                data.passive(item.data.iter().copied());
-            }
-        }
-        emit(&mut f, &[I::LocalGet(0), I::LocalGet(1)]);
-        if let Some(text) = self.text {
-            text.init(&mut f, initial);
-        }
-        for init in &m.initializers {
-            if init[1] == 1 {
-                f.raw(init[2..init.len() - 1].iter().copied());
-            }
-        }
-        f.instruction(&I::StructNew(self.request));
-        let new = self.helper(&[ValType::EXTERNREF], &[reference(self.request)], f);
-        self.exports.export("new_request", ExportKind::Func, new);
-        Ok(data)
-    }
 }
 
-pub(super) fn lower(m: &Module<'_>) -> Result<Vec<u8>> {
+#[derive(Debug)]
+pub(super) struct Lowered {
+    pub wasm: Vec<u8>,
+    pub library_modules: BTreeSet<String>,
+}
+
+pub(super) fn lower(m: &Module<'_>) -> Result<Lowered> {
     if m.start.is_some() || m.opaque_table {
         return Err("request GC requires a closed static module without a start function".into());
     }
@@ -631,40 +686,14 @@ pub(super) fn lower(m: &Module<'_>) -> Result<Vec<u8>> {
     if min > max || max > MAX_PAGES as u32 {
         return Err("invalid request memory limit".into());
     }
-    // Declare only signatures still used after adding the request
-    // parameter. Multi-value block types also go through remap_type.
-    let mut types = TypeSection::new();
-    let array = types.len();
-    types.ty().array(&StorageType::I8, true);
     let Incoming { functions: incoming, constants } = imports_of(m)?;
-    let mut layout = vec![field(ValType::EXTERNREF, false), field(reference(array), true)];
-    let text = incoming
-        .iter()
-        .any(|&(module, _)| module == FIELD)
-        .then(|| text::Text::declare(&mut types, &mut layout));
-    let request = types.len();
-    let mut fields = Vec::new();
-    for init in &m.initializers {
-        if init[1] == 0 {
-            fields.push(None);
-            continue;
-        }
-        if init[0] != 0x7f {
-            return Err("unexpected mutable request global".into());
-        }
-        fields.push(Some(layout.len() as u32));
-        layout.push(field(I32, true));
-    }
-    types.ty().struct_(layout);
+    let mut types = TypeSection::new();
+    let state = RubyState::declare(&mut types, m, incoming.iter().any(|&(module, _)| module == FIELD))?;
     let mut lower = Lower {
-        array,
-        request,
-        fields,
+        state,
         types,
-        needs: effects(m, &incoming)?,
-        text,
+        effects: effects(m, &incoming)?,
         mapped: vec![0; m.ids.len()],
-        host: vec![false; m.imports],
         signatures: BTreeMap::new(),
         functions: FunctionSection::new(),
         exports: ExportSection::new(),
@@ -683,15 +712,10 @@ pub(super) fn lower(m: &Module<'_>) -> Result<Vec<u8>> {
             intrinsics.push((id, name));
             continue;
         }
-        let signature = if module == BUILTIN {
-            lower.remap_type(m, m.ids[id], None)?
-        } else {
-            if module == "chiburu:text/v2" || module.starts_with("wasm:") {
-                return Err("request GC cannot import text handles".into());
-            }
-            lower.host[id] = true;
-            lower.remap_type(m, m.ids[id], Some(ValType::EXTERNREF))?
-        };
+        if module == "chiburu:text/v2" || (module != BUILTIN && module.starts_with("wasm:")) {
+            return Err("request GC cannot import text handles".into());
+        }
+        let signature = lower.remap_type(m, m.ids[id], lower.effects.direct[id])?;
         lower.mapped[id] = first_view;
         first_view += 1;
         imports.import(module, name, EntityType::Function(signature));
@@ -717,14 +741,16 @@ pub(super) fn lower(m: &Module<'_>) -> Result<Vec<u8>> {
     }
     lower.first_helper += code.len();
     for id in m.imports..m.ids.len() {
-        let extra = lower.needs[id].then(|| reference(lower.request));
-        let signature = lower.remap_type(m, m.ids[id], extra)?;
+        let signature = lower.remap_type(m, m.ids[id], lower.effects.direct[id])?;
         lower.mapped[id] = lower.first_helper;
         lower.first_helper += 1;
         lower.functions.function(signature);
     }
     for (name, kind, index) in &m.export_items {
         match (*kind, name.as_str()) {
+            (0, "alloc_input") if lower.effects.direct[*index].host => {
+                return Err("Ruby state allocation must not depend on host bindings".into());
+            }
             (0, "alloc_input" | "wit_call") => {
                 lower.exports.export(name, ExportKind::Func, lower.mapped[*index]);
             }
@@ -732,8 +758,10 @@ pub(super) fn lower(m: &Module<'_>) -> Result<Vec<u8>> {
             _ => return Err(format!("unexpected request export {name}")),
         }
     }
-    let data = lower.constructor(m, (min as i32) << PAGE_SHIFT)?;
-    if let Some(text) = text {
+    let (constructor, data) = lower.state.constructor(m, (min as i32) << PAGE_SHIFT, &mut lower.passive)?;
+    let new = lower.helper(&[], &[lower.state.reference()], constructor);
+    lower.exports.export("new_ruby_state", ExportKind::Func, new);
+    if let Some(text) = lower.state.text {
         let helpers = text.helpers(&mut lower);
         for (id, name) in intrinsics {
             let (_, target) = helpers.iter().find(|(op, _)| *op == name).ok_or("unknown GC text field")?;
@@ -772,7 +800,7 @@ pub(super) fn lower(m: &Module<'_>) -> Result<Vec<u8>> {
         output.section(&RawSection { id: 9, data: &elements });
     }
     output.section(&DataCountSection { count: data.len() }).section(&code).section(&data);
-    Ok(output.finish())
+    Ok(Lowered { wasm: output.finish(), library_modules: lower.effects.library_modules })
 }
 
 #[cfg(test)]
@@ -780,8 +808,169 @@ mod tests {
     use super::*;
     use wasmparser::{Parser, Payload, Validator};
 
+    // Check the final GC graph at the public boundary, not just the plan.
+    // With text enabled the root points to typed arrays of immutable strings.
+    // No root has a slot for an arbitrary host binding.
+    fn check_state_abi(bytes: &[u8]) {
+        use wasmparser::{types::EntityType, StorageType, ValType};
+        let types = Validator::new().validate_all(bytes).unwrap();
+        let exports: BTreeMap<_, _> = types.as_ref().core_exports().unwrap().collect();
+        let function = |name: &str| {
+            let EntityType::Func(id) = exports[name] else { panic!("expected function") };
+            types[id].unwrap_func()
+        };
+        let constructor = function("new_ruby_state");
+        assert!(constructor.params().is_empty());
+        let [state] = constructor.results() else { panic!("expected one state") };
+        let root = state.as_reference_type().unwrap();
+        assert!(!root.is_nullable());
+        let id = root.type_index().unwrap().as_core_type_id().unwrap();
+        let fields = &types[id].unwrap_struct().fields;
+        assert!(fields.iter().all(|f| f.element_type != StorageType::Val(ValType::EXTERNREF)));
+        assert_eq!(function("wit_call").params(), &[ValType::I32, ValType::I32, *state, ValType::EXTERNREF]);
+        if exports.contains_key("alloc_input") {
+            assert_eq!(function("alloc_input").params(), &[ValType::I32, *state]);
+        }
+    }
+
     #[test]
-    fn request_transitivity_and_immutable_data() {
+    fn host_and_state_propagate_independently_through_cycles_and_tables() {
+        let bytes = wat::parse_str(
+            r#"(module
+            (type $operation (func (param i32)))
+            (import "test" "service" (func $service (param i32)))
+            (memory 1 1024)
+            (table 1 funcref)
+            (elem (i32.const 0) $target)
+            (func $read (param i32) (result i32) (i32.load (local.get 0)))
+            (func $first (param i32) (call $second (local.get 0)))
+            (func $second (param i32) (local i32)
+              (local.set 1 (call $read (local.get 0)))
+              (if (local.get 1) (then (call $first (local.get 1))))
+              (call $service (local.get 1)))
+            (func $target (type $operation) (call $service (local.get 0)))
+            (func $dispatch (param i32)
+              (call_indirect (type $operation) (local.get 0) (i32.const 0)))
+            (func (export "wit_call") (param i32 i32) (result i32 i32 i32)
+              (call $first (local.get 0)) (call $dispatch (local.get 1))
+              (i32.const 0) (local.get 0) (local.get 1)))"#,
+        )
+        .unwrap();
+        let m = Module::parse(&bytes).unwrap();
+        assert_eq!(
+            effects(&m, &imports_of(&m).unwrap().functions).unwrap().direct,
+            [
+                Context::HOST,
+                Context::STATE,
+                Context::BOTH,
+                Context::BOTH,
+                Context::BOTH,
+                Context::BOTH,
+                Context::BOTH
+            ]
+        );
+        check_state_abi(&lower(&m).unwrap().wasm);
+    }
+
+    #[test]
+    fn string_operations_do_not_propagate_a_service_binding() {
+        let bytes = wat::parse_str(r#"(module
+            (import "chiburu:bridge/v1" "measure" (func $size (param externref) (result i32)))
+            (import "chiburu:bridge/v1" "decode-ref" (func $decode (param i32 i32) (result externref)))
+            (import "chiburu:bridge/v1" "write" (func $write (param externref i32 i32)))
+            (import "chiburu:bridge/v1" "substitute-ascii" (func $replace (param externref i32 i32) (result externref i32 i32)))
+            (import "chiburu:bridge/v1" "reserve" (func $reserve (param i32 i32)))
+            (import "chiburu:bridge/v1" "offer" (func $offer (param externref i32 i32) (result i32)))
+            (memory 1 1024)
+            (func $length (param externref) (result i32) (call $size (local.get 0)))
+            (func $materialize (param i32 i32) (local externref)
+              (local.set 2 (call $decode (local.get 0) (local.get 1)))
+              (call $write (local.get 2) (i32.const 64) (call $length (local.get 2))))
+            (func $copy (param i32 i32) (call $materialize (local.get 0) (local.get 1)))
+            (func (export "wit_call") (param i32 i32) (result i32 i32 i32)
+              (call $copy (local.get 0) (local.get 1))
+              (call $reserve (local.get 0) (local.get 1))
+              (i32.const 0) (local.get 0) (local.get 1)))"#).unwrap();
+        let m = Module::parse(&bytes).unwrap();
+        let needs = effects(&m, &imports_of(&m).unwrap().functions).unwrap().direct;
+        use Context as C;
+        assert_eq!(&needs[..6], &[C::PURE, C::STATE, C::STATE, C::STATE, C::STATE, C::STATE]);
+        assert_eq!(&needs[6..], &[C::PURE, C::STATE, C::STATE, C::BOTH]);
+        check_state_abi(&lower(&m).unwrap().wasm);
+    }
+
+    #[test]
+    fn wit_libraries_need_the_state_and_external_calls_also_need_a_binding() {
+        let bytes = wat::parse_str(
+            r#"(module
+            (type $frame (func (param i32 i32) (result i32 i32 i32)))
+            (import "chiburu:json-values/json@0.1.0" "generate-value" (func $json (type $frame)))
+            (import "chiburu:cloudflare/d1@0.1.0" "execute" (func $db (type $frame)))
+            (import "chiburu:timestamp/timestamp@0.2.0" "now" (func (type $frame)))
+            (import "chiburu:host/time@0.1.0" "now" (func (result f64)))
+            (memory 1 1024)
+            (func $encode (type $frame) (call $json (local.get 0) (local.get 1)))
+            (func $query (type $frame) (call $db (local.get 0) (local.get 1)))
+            (func (export "wit_call") (type $frame) (call $encode (local.get 0) (local.get 1))))"#,
+        )
+        .unwrap();
+        let m = Module::parse(&bytes).unwrap();
+        let needs = effects(&m, &imports_of(&m).unwrap().functions).unwrap();
+        use Context as C;
+        assert_eq!(needs.direct, [C::STATE, C::BOTH, C::BOTH, C::HOST, C::STATE, C::BOTH, C::BOTH]);
+        let gc = lower(&m).unwrap();
+        assert_eq!(gc.library_modules, BTreeSet::from(["chiburu:json-values/json@0.1.0".into()]));
+        check_state_abi(&gc.wasm);
+    }
+
+    #[test]
+    fn only_indirect_signatures_with_external_targets_propagate_a_binding() {
+        let bytes = wat::parse_str(
+            r#"(module
+            (type $read (func (param i32) (result i32)))
+            (type $alias (func (param i32) (result i32)))
+            (type $write (func (param i32)))
+            (import "test" "service" (func $service))
+            (memory 1 1024)
+            (table 4 funcref)
+            (elem (i32.const 0) $a $b $c $d)
+            (func $a (type $read) (i32.load (local.get 0)))
+            (func $b (type $alias) (local.get 0))
+            (func $c (type $write))
+            (func $d (type $write) (call $service))
+            (func $reader (param i32) (result i32)
+              (call_indirect (type $alias) (local.get 0) (i32.const 0)))
+            (func $writer (param i32)
+              (call_indirect (type $write) (local.get 0) (i32.const 2)))
+            (func (export "wit_call") (param i32 i32) (result i32 i32 i32)
+              (call $writer (local.get 1)) (call $reader (local.get 0)) (local.get 0) (local.get 1)))"#,
+        )
+        .unwrap();
+        let m = Module::parse(&bytes).unwrap();
+        let needs = effects(&m, &imports_of(&m).unwrap().functions).unwrap();
+        use Context as C;
+        assert_eq!(needs.direct, [C::HOST, C::STATE, C::STATE, C::BOTH, C::BOTH, C::STATE, C::BOTH, C::BOTH]);
+        assert_eq!(needs.indirect[..3], [C::STATE, C::STATE, C::BOTH]);
+        check_state_abi(&lower(&m).unwrap().wasm);
+    }
+
+    #[test]
+    fn allocation_cannot_require_a_host_binding() {
+        let bytes = wat::parse_str(
+            r#"(module
+            (import "test" "service" (func $service))
+            (memory 1 1024)
+            (func $hook (call $service))
+            (func (export "alloc_input") (param i32) (result i32)
+              (call $hook) (local.get 0)))"#,
+        )
+        .unwrap();
+        let m = Module::parse(&bytes).unwrap();
+        assert!(lower(&m).unwrap_err().contains("must not depend on host"));
+    }
+
+    #[test]
+    fn host_only_calls_and_immutable_data() {
         let bytes = wat::parse_str(
             r#"(module
             (import "test" "service" (func $service))
@@ -802,11 +991,11 @@ mod tests {
         .unwrap();
         let module = Module::parse(&bytes).unwrap();
         assert_eq!(
-            effects(&module, &imports_of(&module).unwrap().functions).unwrap(),
-            [true, false, true, true, true, true]
+            effects(&module, &imports_of(&module).unwrap().functions).unwrap().direct,
+            [Context::HOST, Context::PURE, Context::HOST, Context::HOST, Context::STATE, Context::BOTH]
         );
-        let gc = lower(&module).unwrap();
-        Validator::new().validate_all(&gc).unwrap();
+        let gc = lower(&module).unwrap().wasm;
+        check_state_abi(&gc);
         for item in Parser::new(0).parse_all(&gc) {
             match item.unwrap() {
                 Payload::MemorySection(_) | Payload::GlobalSection(_) | Payload::StartSection { .. } => {
@@ -840,8 +1029,8 @@ mod tests {
         ))
         .unwrap();
         let module = Module::parse(&bytes).unwrap();
-        let gc = lower(&module).unwrap();
-        Validator::new().validate_all(&gc).unwrap();
+        let gc = lower(&module).unwrap().wasm;
+        check_state_abi(&gc);
         // The hot offset belongs to one wrapper. Keep the rare one
         // as a parameter to the same checked access implementation.
         let mut offsets = Vec::new();
@@ -879,9 +1068,12 @@ mod tests {
         .unwrap();
         let module = Module::parse(&bytes).unwrap();
         let imports = imports_of(&module).unwrap();
-        assert_eq!(effects(&module, &imports.functions).unwrap(), [true, false, true, false, false, true]);
-        let gc = lower(&module).unwrap();
-        Validator::new().validate_all(&gc).unwrap();
+        assert_eq!(
+            effects(&module, &imports.functions).unwrap().direct,
+            [Context::STATE, Context::PURE, Context::STATE, Context::PURE, Context::PURE, Context::BOTH]
+        );
+        let gc = lower(&module).unwrap().wasm;
+        check_state_abi(&gc);
         assert!(!gc.windows(FIELD.len()).any(|w| w == FIELD.as_bytes()));
     }
 

@@ -62,8 +62,10 @@ For Wasm imported as an ES module in Cloudflare Workers, enable `wasm_esm_integr
 
 `rake static:release` targets WasmGC by default for standalone `static-aot` apps. Pass the same `WebAssembly.Module` to the generated adapter's `instantiate` function to share one instance even across different service bindings. When starting with bytes, reuse the returned app.
 
-This configuration uses no linear memory or mutable globals. Ruby objects live at offsets within a private GC array allocated for each request. JS strings live in [per-request GC fields](strings.md#storing-text-in-wasmgc) as `externref` values. Use the same compilation options for String Builtins and string constants as above. Add `CHIBURU_JS_STRINGS=0` for a shared instance using only byte strings. Both configurations copy bytes across the host boundary and when growing the array.
+This configuration uses no linear memory or mutable globals. The generated JS creates a [RubyState](architecture.md#ruby-execution-state-and-host-bindings) for each Rack call and passes the service binding separately. Ruby objects live at offsets within a private GC array allocated for each request. JS strings live in [per-request GC fields](strings.md#storing-text-in-wasmgc) as `externref` values. Use the same compilation options for String Builtins and string constants as above. Add `CHIBURU_JS_STRINGS=0` for a shared instance using only byte strings. Both configurations copy bytes across the host boundary and when growing the array.
 
-In `release.json`, `request_storage` is `wasm-gc` and `mutable_globals` is empty. Run `rake check:request_gc` to resume suspended Articles API requests out of order and verify instance sharing across HTTP requests in workerd.
+In `release.json`, `request_storage` is `wasm-gc` and `mutable_globals` is empty. The `host_operations` list covers all WIT operations. The `external_operations` list identifies those that access external services. The `library_operations` list covers operations on the supplied data. The default D1 binding and multipart parser require JSPI.
+
+Run `rake check:request_gc` to resume suspended Articles API requests out of order and verify instance sharing across HTTP requests in workerd.
 
 For engines without WasmGC, set `CHIBURU_REQUEST_GC=0` when building. This selects linear memory and one instance per request. The `CHIBURU_JS_STRINGS` setting is independent. Builds that integrate with the VM retain linear memory. Set `CHIBURU_REQUEST_GC=1` explicitly to reject builds that require an incompatible execution mode.

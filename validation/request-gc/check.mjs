@@ -12,6 +12,10 @@ const bytes = await readFile(join(release, "app.wasm"));
 const info = measureWasm(bytes);
 const manifest = JSON.parse(await readFile(join(release, "release.json")));
 assert.equal(manifest.request_storage, "wasm-gc");
+assert.deepEqual(manifest.external_operations, ["d1.execute"]);
+assert.equal(manifest.requires_jspi, true);
+assert.ok(manifest.library_operations.includes("json.generate-value"));
+assert.deepEqual([...manifest.external_operations, ...manifest.library_operations].sort(), [...manifest.host_operations].sort());
 assert.deepEqual(manifest.mutable_globals, []);
 assert.ok(manifest.request_fields.includes("heap"));
 assert.deepEqual(info.memories, []);
@@ -22,12 +26,40 @@ const direct = info.exports.some(e => e.name === "set_text");
 assert.ok(info.exports.every(e => e.kind === "function"));
 const module = await WebAssembly.compile(bytes, stringOptions);
 let count = 0;
-let wasm, returnedBytes = 0, decodes = 0, writes = 0;
+let wasm, bridge, returnedBytes = 0, decodes = 0, writes = 0;
+// Inspect the actual entry ABI. Even though this application uses JSON,
+// regexp and query parsing, D1 is its only external capability.
+const active = new Set();
+const {promising} = WebAssembly;
+WebAssembly.promising = fn => {
+  const enter = promising(fn);
+  return async (p, n, state, services) => {
+    assert.deepEqual(Object.keys(services), ["d1"]);
+    assert.ok(!active.has(state));
+    active.add(state);
+    try { return await enter(p, n, state, services); }
+    finally { active.delete(state); }
+  };
+};
+let reserves = 0, offers = 0, lastOffer, rejectOffer = false;
 const stop = observeInstances({
   imports(imports) {
     if (direct) {
-      const bridge = imports["chiburu:bridge/v1"];
-      const decode = bridge["decode-ref"], write = bridge.write;
+      bridge = imports["chiburu:bridge/v1"];
+      const {reserve, offer, write, "decode-ref": decode} = bridge;
+      bridge.reserve = (p, n, state) => {
+        assert.ok(active.has(state));
+        reserves++;
+        return reserve(p, n, state);
+      };
+      bridge.offer = (text, n, cursor, state) => {
+        if (!active.has(state)) return offer(text, n, cursor, state);
+        lastOffer = state;
+        offers++;
+        const accepted = offer(text, n, cursor, state);
+        if (rejectOffer) throw Error("interrupted response");
+        return accepted;
+      };
       bridge["decode-ref"] = (...args) => { decodes++; return decode(...args); };
       bridge.write = (...args) => { writes++; return write(...args); };
     }
@@ -73,13 +105,24 @@ try {
     requests.push({row, gate, result, i});
   }
   assert.equal(count, 1);
+  assert.equal(active.size, requests.length);
   // Exercise unaligned word and tail transfers using the actual exported
   // GC ABI while all service calls are suspended.
-  const left = wasm.new_request({});
-  const right = wasm.new_request({});
+  const left = wasm.new_ruby_state();
+  const right = wasm.new_ruby_state();
+  assert.notEqual(left, right);
   const base = wasm.alloc_input(32, left);
   assert.equal(wasm.alloc_input(32, right), base);
   if (direct) {
+    // Exercise the actual String runtime without a Rack or service binding.
+    // Both states have identical byte offsets while the 24 POSTs are pending.
+    assert.equal(bridge.measure("A猫🍓"), 8);
+    bridge.write("A猫🍓", base + 16, 8, left);
+    bridge.write("B犬🍑", base + 16, 8, right);
+    assert.equal(bridge["decode-ref"](base + 16, 8, left), "A猫🍓");
+    assert.equal(bridge["decode-ref"](base + 16, 8, right), "B犬🍑");
+    assert.equal(bridge["decode-ref"](base + 16, 7, left), null);
+    assert.throws(() => bridge.write("猫", base + 16, 1, left), /guest text size/);
     wasm.set_text(base + 1, "猫", 3, 1, left);
     wasm.set_text(base + 2, "abc", 3, 3, left);
     assert.equal(wasm.get_text(base + 1, left), "猫");
@@ -136,6 +179,9 @@ try {
   // reserved JSON or D1 payload, or response would exceed this budget.
   if (direct) {
     assert.ok(info.imports.some(i => i.module === "wasm:js-string"));
+    assert.ok(reserves > 0 && offers > 0);
+    assert.equal(active.size, 0);
+    assert.equal(bridge.offer("late", 4, 0, lastOffer), 0);
     assert.ok(returnedBytes < 24 * 1024, "copied large text spans back from Wasm");
   }
 
@@ -153,6 +199,11 @@ try {
     assert.deepEqual(JSON.parse(decoder.decode(await response.arrayBuffer())), rows);
   };
   if (direct) {
+    // Even a trap after accepting a string must detach the HTTP response.
+    rejectOffer = true;
+    await assert.rejects(run(0, [{slug: "one", title: "失敗"}]), /interrupted response/);
+    rejectOffer = false;
+    assert.equal(bridge.offer("late", 4, 0, lastOffer), 0);
     const list = async rows => {
       writes = decodes = 0;
       await run(0, rows);
@@ -173,5 +224,6 @@ try {
   assert.equal(count, 1);
   console.log("One instance: 24 suspended posts, reverse completion, failed entries, nested calls and growth passed");
 } finally {
+  WebAssembly.promising = promising;
   stop();
 }

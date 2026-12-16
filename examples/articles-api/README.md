@@ -55,7 +55,7 @@ POST accepts three strings, `slug`, `title`, and `body`, in any key order. A slu
 
 `app.rb` uses `require "json"`, parses POST bodies with `JSON.parse`, and checks the resulting hash. It catches `JSON::ParserError` and returns 400. The list uses an array of D1 rows. Create, detail, and error responses use hashes. `JSON.generate` serializes each response.
 
-`config.ru` loads `chiburu/cloudflare` and connects D1 with `use Cloudflare::Rack, d1: ["DB"]`. When Chiburu compiles the app, `require "json"` loads a compatible implementation that delegates to the host. Inserts use bound D1 parameters. A unique slug constraint prevents concurrent posts from creating duplicates.
+`config.ru` loads `chiburu/cloudflare` and connects D1 with `use Cloudflare::Rack, d1: ["DB"]`. The implementation loaded by `require "json"` parses and generates JSON in the packaged JavaScript. With the default WasmGC build, only `d1.execute` needs [access to an external service](../../docs/development.md#wasmgc-instance-sharing). Inserts use bound D1 parameters. A unique slug constraint prevents concurrent posts from creating duplicates.
 
 With static AOT, `JSON.parse` returns string keys by default. Pass `symbolize_names: true` to get symbol keys, including in nested hashes. `JSON.generate` writes symbol keys as strings. Supported values include nested hashes and arrays, strings, booleans, `nil`, and signed 61-bit integers. This path does not support floating-point numbers.
 

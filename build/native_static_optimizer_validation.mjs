@@ -33,7 +33,7 @@ export function validateOptimizerInterfaces(before, after, removedExports = [], 
   const kept = WebAssembly.Module.exports(before).filter(item => !removedExports.includes(item.name));
   if (requestGC) {
     assert.deepEqual(kept.filter(e => e.kind === "memory"), [{name: "memory", kind: "memory"}]);
-    const added = ["new_request"];
+    const added = ["new_ruby_state"];
     if (WebAssembly.Module.exports(after).some(e => e.name === "set_text")) added.push("set_text", "get_text");
     added.push("write_frame", "read_frame");
     assert.deepEqual(WebAssembly.Module.exports(after), [

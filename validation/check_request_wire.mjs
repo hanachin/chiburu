@@ -53,11 +53,11 @@ for (const filename of modules) {
       imports[entry.module][entry.name] = () => assert.fail(`Host call during ${name}`);
     }
     const {exports} = new WebAssembly.Instance(module, imports);
-    if (exports.new_request) {
-      const state = exports.new_request({});
+    if (exports.new_ruby_state) {
+      const state = exports.new_ruby_state();
       const at = exports.alloc_input(input.length, state);
       exports.write_frame(new DataView(input.buffer, input.byteOffset, input.length), at, input.length, state);
-      assert.deepEqual(exports.wit_call(at, input.length, state), [1, 0, 0], name);
+      assert.deepEqual(exports.wit_call(at, input.length, state, {}), [1, 0, 0], name);
       continue;
     }
     const at = exports.alloc_input(input.length);

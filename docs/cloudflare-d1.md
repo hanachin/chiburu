@@ -54,7 +54,9 @@ export default {
 };
 ```
 
-Static AOT reuses the compiled module and makes a new Wasm instance and host bindings per request. Wasm memory and string references stay separate while requests wait for D1.
+With [WasmGC instance sharing](development.md#wasmgc-instance-sharing), passing the same `wasm` module to `instantiate` reuses the Wasm instance. Pass `env.DB` inside the Worker's `fetch` handler as shown above. The returned `app` uses that binding, so create a separate `app` for requests that use a different database.
+
+Each call to `app.fetch` creates a fresh [RubyState](architecture.md#ruby-execution-state-and-host-bindings). While one request waits for D1, another can run on the same instance. When D1 returns, the suspended call resumes with its original RubyState and database binding.
 
 D1 strings can stay in JavaScript for the request when Wasm requests references. Other typed responses use UTF-8. BLOBs are passed as bytes. See [Host strings](development.md#host-strings).
 

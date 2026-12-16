@@ -10,7 +10,7 @@ const services = WebAssembly.Module.imports(mod).filter(i => !transport.has(i.mo
 if (mode === '--reject-imports' && services.length) {
   throw new Error('Expected a Wasm module without service imports');
 }
-const shared = WebAssembly.Module.exports(mod).some(e => e.name === 'new_request');
+const shared = WebAssembly.Module.exports(mod).some(e => e.name === 'new_ruby_state');
 let app;
 if (shared) {
   if (services.length) throw Error('Use the service-specific harness for a WasmGC Host');

@@ -11,7 +11,8 @@ fn sha(bytes: &[u8]) -> String {
 fn release_layout(release: &chiburu_analysis::wasm_compact::Release) -> serde_json::Value {
     let digest = sha(&release.wasm);
     if release.report["request_gc"] == true {
-        serde_json::json!({"mutable_globals":[], "request_fields":release.roles,"wasm_sha256":digest})
+        serde_json::json!({"mutable_globals":[], "request_fields":release.roles,
+                           "library_modules":release.report["library_modules"], "wasm_sha256":digest})
     } else {
         serde_json::json!({"mutable_globals":release.roles,"wasm_sha256":digest})
     }

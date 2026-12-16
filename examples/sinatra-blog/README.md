@@ -4,7 +4,7 @@
 
 The blog publishes articles stored in D1. Editors authenticate with Cloudflare Access to create posts. The Rack entry point is `config.ru`, and `Gemfile.lock` pins Sinatra and its dependencies.
 
-For admin POST requests, the Worker accepts up to 32 KiB of URL-encoded or multipart form data. A multipart Content-Type must include the boundary. The host parses UTF-8 text fields on Rack's first request for the multipart form. Rack receives field order and duplicates, expands the form, and caches it.
+For admin POST requests, the Worker accepts up to 32 KiB of URL-encoded or multipart form data. A multipart Content-Type must include the boundary. The packaged JavaScript parses UTF-8 text fields on Rack's first request for the multipart form. Rack receives field order and duplicates, expands the form, and caches it.
 
 Rack parses search queries and form data. The app reads them from Sinatra's `params`. For example, `/?q=沖縄` returns the three newest articles containing “沖縄” in the title or body. An empty query returns the latest three articles. For repeated scalar fields, the last value wins. Form fields take precedence over query parameters. Malformed percent encoding returns 400. Blank required fields or invalid UTF-8 return 422.
 
@@ -54,7 +54,7 @@ At build time, `Chiburu::Sinatra.resolve_lazy_route_states(Blog)` and `resolve_l
 
 Calling `erb :post, locals: {title: post["title"], post: post}` in `app.rb` renders `views/post.erb` into `<%= yield %>` in `views/layout.erb`. Use `<%= escape_html(value) %>` when inserting values such as article text or email addresses into HTML.
 
-The blog calls `Rack::Utils.escape_html`. For text that meets its ASCII replacement conditions, Rack's `.b.gsub!` can operate on a JavaScript string. The Worker receives the rendered response as UTF-8 bytes. See [Host strings](../../docs/development.md#host-strings).
+The blog calls `Rack::Utils.escape_html`. For text that meets its ASCII replacement conditions, Rack's `.b.gsub!` can operate on a JavaScript string. When the rendered body contains JS strings, `app.fetch` assembles those strings and the remaining bytes in order to build the HTTP response. See [String operations and I/O](../../docs/strings.md#string-operations-and-io).
 
 On CRuby, Sinatra renders the views. With Chiburu, set `capture.erb_views` to `{"app.rb":"views"}`. At build time, standard ERB turns templates into Ruby methods and the Rust compiler incorporates them into Wasm. Rebuild after editing a view.
 

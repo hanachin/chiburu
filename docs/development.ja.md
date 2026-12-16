@@ -62,8 +62,10 @@ Cloudflare Workers で Wasm を ES モジュールとして読み込む場合は
 
 `rake static:release` は単独で動作する `static-aot` アプリを標準で WasmGC 向けにビルドします。生成した `app.mjs` の `instantiate` に同じ `WebAssembly.Module` を渡すと、異なるサービスを渡しても同一のインスタンスを使えます。バイト列から起動する場合は、返されたアプリを再利用します。
 
-この構成では線形メモリも可変グローバルも使いません。Ruby オブジェクトはリクエスト専用の GC 配列内に配置し、参照にはその配列内のオフセットを使います。JS 文字列は[リクエスト内の GC フィールド](strings.ja.md#wasmgc-での文字列の保持)に `externref` として保持します。標準の String Builtins と文字列定数には上記と同じコンパイル設定が必要です。`CHIBURU_JS_STRINGS=0` を併用すると、インスタンスを共有したままバイト列のみで実行できます。どちらもホストとのバイト列の転送や配列拡張時のコピーが発生します。
+この構成では線形メモリも可変グローバルも使いません。生成した JS は Rack の呼び出しごとに [RubyState](architecture.ja.md#ruby-の実行状態とホストの分離) を作り、サービスを別の引数で渡します。Ruby オブジェクトはリクエスト専用の GC 配列内に配置し、参照にはその配列内のオフセットを使います。JS 文字列は[リクエスト内の GC フィールド](strings.ja.md#wasmgc-での文字列の保持)に `externref` として保持します。標準の String Builtins と文字列定数には上記と同じコンパイル設定が必要です。`CHIBURU_JS_STRINGS=0` を併用すると、インスタンスを共有したままバイト列のみで実行できます。どちらもホストとのバイト列の転送や配列拡張時のコピーが発生します。
 
-`release.json` の `request_storage` は `wasm-gc`、`mutable_globals` は空配列になります。`rake check:request_gc` は記事 API で中断中の呼び出しの再開順を変え、workerd でも複数の HTTP リクエストがインスタンスを共有することを確認します。
+`release.json` の `request_storage` は `wasm-gc`、`mutable_globals` は空配列になります。`host_operations` は WIT 操作の一覧です。そのうち、外部サービスへのアクセスが必要な操作を `external_operations`、渡されたデータを処理する操作を `library_operations` に記録します。標準の D1 接続と multipart の解析には JSPI が必要です。
+
+`rake check:request_gc` は記事 API で中断中の呼び出しの再開順を変え、workerd でも複数の HTTP リクエストがインスタンスを共有することを確認します。
 
 WasmGC を使えない環境では、ビルド時に `CHIBURU_REQUEST_GC=0` を指定します。線形メモリを使い、リクエストごとにインスタンスを生成します。JS 文字列を使うかどうかは `CHIBURU_JS_STRINGS` で独立に指定できます。VM と連携する構成では線形メモリを維持します。`CHIBURU_REQUEST_GC=1` を明示すると、WasmGC を使えない実行方式が必要なときにビルドが失敗します。

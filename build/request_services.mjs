@@ -1,23 +1,25 @@
-// Included only for modules that import Host operations.
+// WIT operations use the same wire codec for libraries and external services.
 const encoder = new TextEncoder();
 
-export function bindServices(imports, operations, jspi) {
+export function bindServices(imports, operations, jspi, transfers) {
   let suspending = false;
   for (const op of operations) {
     const {module: namespace, name, result} = op;
     const record = result.kind === "result";
     const params = record && {kind: "tuple", args: Object.values(op.params)};
-    // The last argument is an externref loaded from this activation's GC
-    // struct. JS never looks up an integer handle, even on nested calls.
-    function resolve(request) {
-      const handler = request.services[op.interface]?.[name];
+    function resolve(providers) {
+      const handler = providers?.[op.interface]?.[name];
       if (typeof handler !== "function") throw Error("missing Host operation " + op.interface + "." + name);
       return handler;
     }
     if (record) {
       const tree = op.interface === "json" && name === "generate-value";
-      function dispatch(p, n, request) {
-        return invoke(request, resolve(request), params, result, tree, p, n);
+      // Only external calls receive the fourth argument. The compiler
+      // assigns each interface to exactly one set of providers.
+      function dispatch(p, n, state, services) {
+        const io = transfers.get(state);
+        const handler = resolve(services === undefined ? io.libraries : services);
+        return invoke(io, handler, params, result, tree, p, n);
       }
       if (jspi) suspending = true;
       (imports[namespace] ??= Object.create(null))[name] =

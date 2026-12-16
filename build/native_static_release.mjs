@@ -218,6 +218,16 @@ if (vmTimeFormat) addProvider(path.join(referenceDir, "time-operation"), "time-v
 const operation = JSON.parse(fromHost("generated/application.json")).operations[0];
 const operations = operationBoundary ? [] : operationsFor(module);
 const uses = name => operations.some(op => op.interface === name);
+// Use the compiler's actual import partition for both linking and reporting.
+const libraries = new Set(), external = new Set();
+if (requestGC) {
+  if (!Array.isArray(globalLayout.library_modules)) throw Error("missing WasmGC library layout");
+  const modules = new Set(globalLayout.library_modules);
+  for (const op of operations) {
+    (modules.has(op.module) ? libraries : external).add(op.interface);
+    if (libraries.has(op.interface) && external.has(op.interface)) throw Error("mixed WIT interface");
+  }
+}
 const usesText = requestGC ? WebAssembly.Module.exports(module).some(e => e.name === "set_text")
   : imports.some(i=>i.module==="chiburu:text/v2");
 const hasHost = operations.length > 0 || usesText;
@@ -257,7 +267,7 @@ const substitution = imports.some(i => i.name === "substitute-ascii")
 if (requestGC) {
   const adapter = fs.readFileSync(new URL("./request_gc.mjs", import.meta.url), "utf8");
   const textHost = usesText ? isolate(fs.readFileSync(new URL("./request_text.mjs", import.meta.url), "utf8"),
-    "bridge,bindText", codecBindings + substitution) : "undefined";
+    "stringRuntime,bindText", codecBindings + substitution) : "undefined";
   const host = operations.length ? isolate(fs.readFileSync(new URL("./request_services.mjs", import.meta.url), "utf8"),
     "bindServices") : "undefined";
   source += `const requestGC=${isolate(adapter, "link,linked", `const textHost=${textHost},host=${host};`)};\n`;
@@ -534,8 +544,9 @@ export async function instantiate(input, options={}) {
       if(selected)return (await loadVM()).callBytes(bytes);
     }
     ` : "";
-  const regexpBinding = regexpRuntime === "precompiled" ? ",regexp:defaults.regexp"
-    : regexpRuntime === "deferred" ? ",regexp:await loadRegexp()" : "";
+  const regexpProvider = regexpRuntime === "precompiled" ? "defaults.regexp"
+    : regexpRuntime === "deferred" ? "await loadRegexp()" : null;
+  const regexpBinding = regexpProvider ? ",regexp:" + regexpProvider : "";
   const d1Service = cloudflareD1 ? `
     services.d1={...cloudflare.createCloudflareD1Service(options.databases??{}),...services.d1};` : "";
   const accessService = cloudflareAccess ? `
@@ -546,15 +557,24 @@ export async function instantiate(input, options={}) {
   // synchronous. JSPI may still suspend the call on an async service.
   const asyncHost = returningString || vmTimeFormat ? "true" : multipartAsync + d1Async +
     (returningURI ? "!options.services?.uri||options.asyncHost" : "options.asyncHost");
+  // Read only the interfaces imported by this module. In particular, a
+  // library-only app must never even evaluate a database binding getter.
+  const providers = names => names.size ? "{" + [...names].map(name => {
+    const key = JSON.stringify(name);
+    return key + ":" + (name === "regexp" && regexpProvider ? regexpProvider : `pick(${key})`);
+  }).join(",") + "}" : "null";
   const serviceSetup = `const services={...defaults,...options.services${regexpBinding}};${uriServices}${stringService}${timeService}${d1Service}${accessService}`;
+  const requestSetup = !requestGC || !operations.length ? "" : `
+    const pick=name=>options.services && Object.hasOwn(options.services,name)?options.services[name]:defaults[name];
+    const services=${providers(external)};${d1Service}${accessService}`;
   source += `export async function instantiate(input, options={}) {
   const module=input instanceof WebAssembly.Module?input:await WebAssembly.compile(input${stringBuiltins ? ',{builtins:["js-string"],importedStringConstants:"wasm:js/string-constants"}' : ""});
   ${stringBuiltins ? `if(${requestGC ? "!requestGC.linked.has(module)&&" : hasHost ? "!hostContract.links.has(module)&&" : ""}WebAssembly.Module.imports(module).some(i=>i.module==="wasm:js-string"||i.module==="wasm:js/string-constants"))
     throw Error('Compile with WebAssembly JavaScript String Builtins enabled (builtins: ["js-string"], importedStringConstants: "wasm:js/string-constants")');` : ""}
   ${requestGC ? `const run=requestGC.link(module,${hasHost ? "operations" : "[]"});` : ""}
   ${entryLoader}${operationLoader}return rackApplication(async (bytes,rackInput,http)=>{
-    ${selectEntry}${requestGC ? `${serviceSetup}
-    return run(bytes,services,${asyncHost},rackInput,http);` : hasHost ? `${serviceSetup}
+    ${selectEntry}${requestGC ? `${requestSetup}
+    return run(bytes,${operations.length ? "services" : "null"},${providers(libraries)},${asyncHost},rackInput,http);` : hasHost ? `${serviceSetup}
     const binding=binder.bind(hostContract,module,services,
       {asyncHost:${asyncHost}});
     const instance=new WebAssembly.Instance(module,binding.imports);
@@ -638,6 +658,7 @@ fs.writeFileSync(path.join(destination, "app.wasm"), wasm);
 if (fs.existsSync(path.join(root, "THIRD_PARTY_LICENSE"))) {
   fs.copyFileSync(path.join(root, "THIRD_PARTY_LICENSE"), path.join(destination, "THIRD_PARTY_LICENSE"));
 }
+const operationName = op => op.interface + "." + op.name;
 const vmCalls = dynamic || returningURI || returningString || vmTimeFormat;
 const executionBackend = entryDispatch ? "entry-dispatch" : uriReference ? "uri-operation" :
   stringReference ? "string-operation" : timeReference ? "time-operation" :
@@ -658,9 +679,13 @@ const report = {
   ...(proof.rescue_site ? {rescue_site: proof.rescue_site} : {}),
   runtime_files: runtimeFiles, deferred_files: deferredFiles, dynamic_sites: proof.dynamic_sites, array_sites: arraySites,
   mutable_globals: globalLayout?.mutable_globals,
-  ...(requestGC ? {request_storage: "wasm-gc", request_fields: globalLayout.request_fields} : {}),
-  requires_jspi: vmCalls || multipartHost, regexp_runtime: regexpRuntime,
+  ...(requestGC ? {
+    request_storage: "wasm-gc", request_fields: globalLayout.request_fields,
+    external_operations: operations.filter(op => external.has(op.interface)).map(operationName),
+    library_operations: operations.filter(op => libraries.has(op.interface)).map(operationName),
+  } : {}),
+  requires_jspi: vmCalls || multipartHost || cloudflareD1, regexp_runtime: regexpRuntime,
   js_formatter: jsFormatter,
-  host_operations: operations.map(op => op.interface + "." + op.name),
+  host_operations: operations.map(operationName),
 };
 fs.writeFileSync(path.join(destination, "release.json"), JSON.stringify(report, null, 2) + "\n");

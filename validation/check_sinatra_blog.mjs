@@ -27,7 +27,7 @@ async function createSqliteHarness() {
     wasm = await WebAssembly.compile(instrument(bytes).wasm, stringOptions);
     restore = observeInstances({instance(value) {
       assert.equal(counters, undefined, "Unexpected extra Wasm instance");
-      if (value.exports.new_request) resetShared = resetCounters;
+      if (value.exports.new_ruby_state) resetShared = resetCounters;
       counters = value.exports;
       startup = Number(counters.__chiburu_count_instructions.value);
     }});

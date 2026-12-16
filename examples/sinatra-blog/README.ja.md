@@ -4,7 +4,7 @@
 
 D1に保存した記事を公開し、Cloudflare Accessで認証した編集者が投稿を作成できます。`config.ru` がRackアプリの入口です。`Gemfile.lock` でSinatraと依存Gemのバージョンを固定しています。
 
-Workerは管理画面のPOSTで `application/x-www-form-urlencoded` または `multipart/form-data` の本文を最大32 KiBまで渡します。multipartの `Content-Type` には境界パラメーターを含めます。Rackが初めてmultipartのフォームを要求したときに、HostがUTF-8のテキストフィールドを解析します。Rackはフィールドの順序と重複を受け取り、フォームの展開とキャッシュを行います。
+Workerは管理画面のPOSTで `application/x-www-form-urlencoded` または `multipart/form-data` の本文を最大32 KiBまで渡します。multipartの `Content-Type` には境界パラメーターを含めます。Rackが初めてmultipartのフォームを要求したときに、生成したJSがUTF-8のテキストフィールドを解析します。Rackはフィールドの順序と重複を受け取り、フォームの展開とキャッシュを行います。
 
 一覧の検索語と投稿フォームはRackが解析し、アプリはSinatraの `params` から値を取得します。`/?q=沖縄` は題名または本文に「沖縄」を含む最新3件を表示します。`q` が空なら最新3件を表示します。同じ名前の単一値を複数送ると最後の値が使われ、クエリとフォームで同名ならフォームの値が優先されます。壊れたパーセント表記は400、必須項目の空欄や無効なUTF-8は422です。
 
@@ -54,7 +54,7 @@ Chiburuのビルド時に `Chiburu::Sinatra.resolve_lazy_route_states(Blog)` と
 
 `app.rb` から `erb :post, locals: {title: post["title"], post: post}` と呼ぶと、`views/post.erb` の出力が `views/layout.erb` の `<%= yield %>` に入ります。記事・メールアドレスなどの値をHTMLに埋め込む箇所では `<%= escape_html(value) %>` を使います。
 
-公開ブログの `escape_html` は `Rack::Utils.escape_html` を呼びます。ASCIIの置換条件を満たすテキストは、Rackの `.b.gsub!` をJS文字列のまま処理できます。ERBが組み立てた応答はUTF-8のバイト列としてWorkerへ返ります。[ホスト文字列の扱い](../../docs/development.ja.md#ホスト文字列)
+公開ブログの `escape_html` は `Rack::Utils.escape_html` を呼びます。ASCIIの置換条件を満たすテキストは、Rackの `.b.gsub!` をJS文字列のまま処理できます。ERBが組み立てた本文にJS文字列がある場合、`app.fetch` は文字列と残りのバイト列を元の順序で組み合わせてHTTP応答を返します。[文字列とHTTP応答](../../docs/strings.ja.md#string-の操作と入出力)
 
 CRubyではSinatraがビューを描画します。Chiburuでは `capture.erb_views` に `{"app.rb":"views"}` を指定します。ビルド時に標準ERBでテンプレートをRubyメソッドに変換し、RustコンパイラがWasmに組み込みます。変更したビューは次のビルドに反映されます。
 

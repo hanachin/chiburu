@@ -802,10 +802,11 @@ fn finish_module(module: Module<'_>, static_aot: bool, mut report: Report) -> Re
     let roles = release_globals::seal_plan(&mut module)?;
     // Returning-operation modules still use the VM's linear-memory ABI.
     let request_gc = static_aot && request_gc_enabled();
-    let wasm = if request_gc {
-        request_gc::lower(&module)?
+    let (wasm, libraries) = if request_gc {
+        let lowered = request_gc::lower(&module)?;
+        (lowered.wasm, Some(lowered.library_modules))
     } else {
-        module.encode()
+        (module.encode(), None)
     };
     validate(&wasm)?;
     report.output_bytes = wasm.len();
@@ -813,8 +814,9 @@ fn finish_module(module: Module<'_>, static_aot: bool, mut report: Report) -> Re
     report["local_coalescing"] = coalescing;
     report["dispatch"] = dispatch;
     report["before_sealing_bytes"] = before_sealing.into();
-    if request_gc {
+    if let Some(libraries) = libraries {
         report["request_gc"] = true.into();
+        report["library_modules"] = serde_json::json!(libraries);
     }
     Ok(Release { wasm, roles, report })
 }

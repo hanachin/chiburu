@@ -140,7 +140,19 @@ The index has one entry per 256 bytes in the packed array. The first write in a 
 
 For example, `dup` gives a second header a reference to the same immutable value. A subsequent `replace` updates only its target. Two requests can use the same offset because each starts from a different root struct. An external `callBytes` frame with a reference marker fails validation if there is no matching typed field.
 
-When decoding a Rack body, the [host](../build/request_text.mjs) can read an immutable span of its own encoded input frame. When receiving frames from Wasm, it transfers the bytes between large reserved text spans. The full widths still count toward the limit.
+### String operations and I/O
+
+The [compiler](../src/wasm_compact/request_gc.rs) selects additional parameters according to the data each operation needs. This distinction also applies to functions implemented in JavaScript.
+
+| Operation | Additional argument |
+|---|---|
+| Standard `wasm:js-string` builtins and UTF-8 byte counts | None |
+| UTF-8 reads and writes, ASCII substitution | `RubyState` |
+| Recording ranges to skip in WIT transfers, offering text to the HTTP response | `RubyState` |
+
+`reserve` records long byte ranges in a WIT frame that the adapter can recover from string references. The next frame read skips those bytes. `offer` accepts a string and its insertion point for an HTTP response. When the caller requests bytes, `offer` declines the string and Wasm writes the bytes in place.
+
+The [adapter](../build/request_gc.mjs) keeps transfer data in a `WeakMap` keyed by the active `RubyState` reference. The [String runtime](../build/request_text.mjs) uses the same key for scratch space, a substitution table and an immutable span of the adapter's own encoded input body. Without a cached span the decoder reads the Wasm byte array. The map holds no external service bindings. The adapter removes the entry on both success and failure.
 
 To avoid crossing the boundary once per short string, the [WIT codec](../compiler/ruby/host/codec.mjs) validates ordinary host result strings up to 16 UTF-16 code units and writes their UTF-8 bytes into the frame. Ruby can hash D1 column names directly from those bytes. This rule does not apply to Rack input fields or JSON responses whose serializer already computed the byte count.
 

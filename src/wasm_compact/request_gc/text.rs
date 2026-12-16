@@ -4,7 +4,6 @@
 //! slot number. Copying a byte span cannot manufacture a reference.
 use super::*;
 
-const TEXT: u32 = 2;
 const BITS: i32 = 8;
 const COUNT: i32 = 1 << BITS;
 
@@ -14,6 +13,7 @@ fn nullable(index: u32) -> ValType {
 
 #[derive(Clone, Copy)]
 pub(super) struct Text {
+    field: u32,
     value: u32,
     leaf: u32,
     root: u32,
@@ -30,8 +30,9 @@ impl Text {
         };
         let leaf = array(value);
         let root = array(leaf);
+        let field_index = layout.len() as u32;
         layout.push(field(reference(root), true));
-        Self { value, leaf, root }
+        Self { field: field_index, value, leaf, root }
     }
 
     pub(super) fn init(self, f: &mut Function, initial: i32) {
@@ -52,18 +53,18 @@ impl Text {
                 I::LocalTee(2),
                 I::I32Const(0),
                 I::LocalGet(1),
-                lower.get(TEXT),
+                lower.state.get(self.field),
                 I::I32Const(0),
                 I::LocalGet(1),
-                lower.get(TEXT),
+                lower.state.get(self.field),
                 I::ArrayLen,
                 I::ArrayCopy { array_type_index_dst: self.root, array_type_index_src: self.root },
                 I::LocalGet(1),
                 I::LocalGet(2),
-                lower.set(TEXT),
+                lower.state.set(self.field),
             ],
         );
-        lower.helper(&[I32, reference(lower.request)], &[], f)
+        lower.helper(&[I32, lower.state.reference()], &[], f)
     }
 
     // Only writes may allocate leaves. A missing field is distinct
@@ -74,7 +75,7 @@ impl Text {
             &mut f,
             &[
                 I::LocalGet(1),
-                lower.get(TEXT),
+                lower.state.get(self.field),
                 I::LocalGet(0),
                 I::I32Const(BITS),
                 I::I32ShrU,
@@ -89,7 +90,7 @@ impl Text {
                 &mut f,
                 &[
                     I::LocalGet(1),
-                    lower.get(TEXT),
+                    lower.state.get(self.field),
                     I::LocalGet(0),
                     I::I32Const(BITS),
                     I::I32ShrU,
@@ -103,17 +104,17 @@ impl Text {
             emit(&mut f, &[I::RefNull(HeapType::Concrete(self.value)), I::Return]);
         }
         emit(&mut f, &[I::End, I::LocalGet(2), I::LocalGet(0), I::I32Const(COUNT - 1), I::I32And]);
-        let req = reference(lower.request);
+        let state = lower.state.reference();
         if create {
-            lower.helper(&[I32, req], &[nullable(self.leaf), I32], f)
+            lower.helper(&[I32, state], &[nullable(self.leaf), I32], f)
         } else {
             f.instruction(&I::ArrayGet(self.leaf));
-            lower.helper(&[I32, req], &[nullable(self.value)], f)
+            lower.helper(&[I32, state], &[nullable(self.value)], f)
         }
     }
 
     pub(super) fn helpers(self, lower: &mut Lower) -> [(&'static str, u32); 5] {
-        let req = reference(lower.request);
+        let state = lower.state.reference();
         let read = self.locate(lower, false);
         let write = self.locate(lower, true);
         let mut put = Function::new([]);
@@ -130,7 +131,7 @@ impl Text {
                 I::ArraySet(self.leaf),
             ],
         );
-        let put = lower.helper(&[I32, ValType::EXTERNREF, I32, I32, req], &[], put);
+        let put = lower.helper(&[I32, ValType::EXTERNREF, I32, I32, state], &[], put);
         let mut get = Function::new([]);
         emit(
             &mut get,
@@ -141,7 +142,7 @@ impl Text {
                 I::StructGet { struct_type_index: self.value, field_index: 0 },
             ],
         );
-        let get = lower.helper(&[I32, req], &[ValType::EXTERNREF], get);
+        let get = lower.helper(&[I32, state], &[ValType::EXTERNREF], get);
         let mut size = Function::new([(1, nullable(self.value))]);
         emit(
             &mut size,
@@ -159,7 +160,7 @@ impl Text {
                 I::StructGet { struct_type_index: self.value, field_index: 1 },
             ],
         );
-        let size = lower.helper(&[I32, req], &[I32], size);
+        let size = lower.helper(&[I32, state], &[I32], size);
         lower.exports.export("set_text", ExportKind::Func, put);
         lower.exports.export("get_text", ExportKind::Func, get);
         // Aliases share the immutable value and its proofs. Replacing
@@ -178,7 +179,7 @@ impl Text {
                 I::ArraySet(self.leaf),
             ],
         );
-        let copy = lower.helper(&[I32, I32, req], &[], copy);
+        let copy = lower.helper(&[I32, I32, state], &[], copy);
         let mut count = Function::new([]);
         emit(
             &mut count,
@@ -189,7 +190,7 @@ impl Text {
                 I::StructGet { struct_type_index: self.value, field_index: 2 },
             ],
         );
-        let count = lower.helper(&[I32, req], &[I32], count);
+        let count = lower.helper(&[I32, state], &[I32], count);
         [("put", put), ("get", get), ("width", size), ("copy", copy), ("characters", count)]
     }
 }

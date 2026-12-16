@@ -13,7 +13,14 @@ const {instantiate} = await import(pathToFileURL(join(path, "app.mjs")));
 const gc = process.argv.includes("--gc");
 const wasm = await readFile(join(path, "app.wasm"));
 const module = await WebAssembly.compile(wasm, stringOptions);
-const app = await instantiate(module);
+const app = await instantiate(module, gc ? {services: {
+  get d1() { assert.fail("a JSON-only app read the D1 binding"); },
+}} : {});
+if (gc) {
+  const manifest = JSON.parse(await readFile(join(path, "release.json")));
+  assert.deepEqual(manifest.external_operations, []);
+  assert.deepEqual(manifest.library_operations, manifest.host_operations);
+}
 const decoder = new TextDecoder();
 
 const fields = {REQUEST_METHOD: "GET"};
