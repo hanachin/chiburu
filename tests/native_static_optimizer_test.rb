@@ -24,7 +24,7 @@ class NativeStaticOptimizerTest < Minitest::Test
 
   def test_trial_reports_a_failed_compiler
     Dir.mktmpdir do |root|
-      trial = PIPELINE::OptimizerTrial.new('/bin/false', File.join(root, 'input'), root: root)
+      trial = PIPELINE::OptimizerTrial.new('/bin/false', File.join(root, 'input'), root: root, request_gc: true)
       assert_raises(PIPELINE::CommandFailed) { trial.step('compact', File.join(root, 'output')) }
     ensure
       trial&.close
@@ -38,6 +38,7 @@ class NativeStaticOptimizerTest < Minitest::Test
       begin
         Rake.application = Rake::Application.new
         ENV.delete('WASM_OPT')
+        ENV.delete('CHIBURU_REQUEST_GC')
         ENV.delete('CHIBURU_STATIC_SHARE_FRAME_FILES')
         %w[build toolchain/binaryen-108].each { |p| FileUtils.mkdir_p(File.join(root, p)) }
         prepared = File.join(root, 'prepared.json')
@@ -111,7 +112,7 @@ class NativeStaticOptimizerTest < Minitest::Test
           File.write(File.join(compiled, 'manifest.json'), JSON.generate(manifest))
         end
         original_trial = PIPELINE::OptimizerTrial.method(:new)
-        PIPELINE::OptimizerTrial.define_singleton_method(:new) do |_compiler, source, root:|
+        PIPELINE::OptimizerTrial.define_singleton_method(:new) do |_compiler, source, root:, request_gc:|
           bytes = File.binread(source)
           session = Object.new
           session.define_singleton_method(:close) {}
@@ -129,6 +130,7 @@ class NativeStaticOptimizerTest < Minitest::Test
               File.binwrite(path, bytes)
               {'output_bytes' => inline_result.size, 'accepted' => accepted}
             when 'seal', 'finish'
+              raise 'wrong optimizer request storage' unless request_gc == (step == 'finish')
               raise PIPELINE::CommandFailed.new(path, nil) if reject_globals
               File.binwrite(path, bytes)
               {'layout' => {'mutable_globals' => %w[heap used], 'wasm_sha256' => PIPELINE.digest(path)}, 'report' => {}}

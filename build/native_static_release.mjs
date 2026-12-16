@@ -66,14 +66,18 @@ const markers = WebAssembly.Module.exports(selectedModule)
   .filter(item => item.kind === "global" && item.name.startsWith("__chiburu_global:"))
   .map(item => item.name);
 const globalLayout = globalLayoutPath && readJson(globalLayoutPath);
+const requestGC = Array.isArray(globalLayout?.request_fields);
+if (requestGC && (!nativeAOT || entryDispatch || vmOperations || globalLayout.mutable_globals?.length !== 0)) {
+  throw Error("request GC requires a standalone static release");
+}
 if (markers.length || globalLayout) {
-  const verified = globalLayout?.mutable_globals?.map(role => `__chiburu_global:${role}`);
+  const verified = (globalLayout?.request_fields ?? globalLayout?.mutable_globals)?.map(role => `__chiburu_global:${role}`);
   if (globalLayout?.wasm_sha256 !== hash(wasm) || !verified ||
       verified.length !== markers.length || !markers.every(name => verified.includes(name))) {
     throw Error("verified runtime global layout does not match packaged Wasm");
   }
 }
-validateOptimizerInterfaces(selectedModule, module, markers);
+validateOptimizerInterfaces(selectedModule, module, markers, requestGC);
 const arraySites = proof.array_sites ?? {};
 const aotStringMethods = proof.aot_string_methods ?? [];
 const aotStringABI = proof.aot_string_method_abi ?? 1;
@@ -129,7 +133,7 @@ if (!operationBoundary || dynamic) {
 if (returningString) catalog.push(proof.returning_string);
 if (vmTimeFormat) catalog.push(proof.vm_time_format);
 function operationsFor(wasmModule, image = false) {
-  return WebAssembly.Module.imports(wasmModule).filter(imp => imp.module !== "chiburu:text/v2" && !stringImport(imp) && !(image && imp.module === "chiburu:image/v1" &&
+  return WebAssembly.Module.imports(wasmModule).filter(imp => !(requestGC && ["chiburu:frame/v1","chiburu:bridge/v1"].includes(imp.module)) && imp.module !== "chiburu:text/v2" && !stringImport(imp) && !(image && imp.module === "chiburu:image/v1" &&
     ({memory:"memory",base:"global",alloc:"function","call-string-method":"function"})[imp.name] === imp.kind)).map(imp => {
     const op = catalog.find(row => imp.kind === "function" && row.module === imp.module && row.name === imp.name);
     if (!op) throw Error(`unrecognized Host operation ${imp.module}.${imp.name}`);
@@ -214,7 +218,8 @@ if (vmTimeFormat) addProvider(path.join(referenceDir, "time-operation"), "time-v
 const operation = JSON.parse(fromHost("generated/application.json")).operations[0];
 const operations = operationBoundary ? [] : operationsFor(module);
 const uses = name => operations.some(op => op.interface === name);
-const usesText = imports.some(i=>i.module==="chiburu:text/v2");
+const usesText = requestGC ? WebAssembly.Module.exports(module).some(e => e.name === "set_text")
+  : imports.some(i=>i.module==="chiburu:text/v2");
 const hasHost = operations.length > 0 || usesText;
 if (returningURI && (!proof.uri_host_sources || !operations.some(op => op.interface === "uri" && op.name === "decode-component"))) {
   throw Error("AOT proof must admit the URI component decoder");
@@ -244,9 +249,21 @@ if (uses("json") || uses("access")) {
   const values = isolate(fs.readFileSync(path.join(runtimeRoot, "json/value-tree.mjs"), "utf8"), "encodeTree,numeric,maxItems,maxDepth,inlineTree");
   source += `const values=${values};\n`;
 }
-if (hasHost) {
+const codecBindings = usesText ? `const {textCodec}=${isolate(fromHost("text-codec.mjs"), "textCodec")};`
+  : "const textCodec=undefined;";
+const substitution = imports.some(i => i.name === "substitute-ascii")
+  ? `const {substituteAscii}=${isolate(fromHost("text-substitution.mjs"), "substituteAscii")};`
+  : "const substituteAscii=undefined;";
+if (requestGC) {
+  const adapter = fs.readFileSync(new URL("./request_gc.mjs", import.meta.url), "utf8");
+  const textHost = usesText ? isolate(fs.readFileSync(new URL("./request_text.mjs", import.meta.url), "utf8"),
+    "bridge,bindText", codecBindings + substitution) : "undefined";
+  const host = operations.length ? isolate(fs.readFileSync(new URL("./request_services.mjs", import.meta.url), "utf8"),
+    "bindServices") : "undefined";
+  source += `const requestGC=${isolate(adapter, "link,linked", `const textHost=${textHost},host=${host};`)};\n`;
+} else if (hasHost) {
   const storage = usesText
-    ? isolate(fromHost("text-storage.mjs"), "textStorage") + ".textStorage" : "undefined";
+    ? isolate(fromHost("text-storage.mjs"), "textStorage", codecBindings + substitution) + ".textStorage" : "undefined";
   source += `const hostContract={operations,links:new WeakMap()};\nconst binder=${isolate(fromHost("binding.mjs"), "bind", `const {encode,decode}=codec;const textStorage=${storage};const inlineTree=${uses("json") ? "values.inlineTree" : "undefined"};`)};\n`;
 }
 const defaults = [];
@@ -317,8 +334,13 @@ if (cloudflareAccess) {
   source += `const access=${service};\n`;
 }
 if (interfaces.has("json")) {
+  const needsTokens = operations.some(op => op.interface === "json" &&
+    !["parse-value", "parse-symbolized-value", "generate-value"].includes(op.name));
+  const tokens = needsTokens
+    ? isolate(fs.readFileSync(path.join(runtimeRoot, "json/tokens.mjs"), "utf8"), "tokenOperations", "const {numeric}=values;") + ".tokenOperations"
+    : "()=>({})";
   const service = isolate(fs.readFileSync(path.join(runtimeRoot, "json/service.mjs"), "utf8"), "createJSONService",
-    "const {encodeTree,numeric,maxItems,maxDepth}=values;");
+    `const {encodeTree,numeric,maxItems,maxDepth}=values,tokenOperations=${tokens};`);
   source += `const json=${service};\n`;
   defaults.push("json:json.createJSONService()");
 }
@@ -345,7 +367,7 @@ if (fullReference && !timeReference && interfaces.has("time")) {
 }
 if (interfaces.has("clock")) defaults.push("clock:{now:()=>({ok:BigInt(Date.now())})}");
 source += `const defaults={${defaults.join(",")}};\n`;
-if (operations.some(op => op.interface === "json" && op.name === "generate-value")) {
+if (!requestGC && operations.some(op => op.interface === "json" && op.name === "generate-value")) {
   // Keep the synchronous serializer's identity private to this release.
   source += 'hostContract.generateJSON=defaults.json["generate-value"];\n';
 }
@@ -522,14 +544,19 @@ export async function instantiate(input, options={}) {
   const multipartAsync = multipartHost ? "!options.services?.multipart?.parse||" : "";
   // The Rack entry has already compiled the module. Only linking is
   // synchronous. JSPI may still suspend the call on an async service.
+  const asyncHost = returningString || vmTimeFormat ? "true" : multipartAsync + d1Async +
+    (returningURI ? "!options.services?.uri||options.asyncHost" : "options.asyncHost");
+  const serviceSetup = `const services={...defaults,...options.services${regexpBinding}};${uriServices}${stringService}${timeService}${d1Service}${accessService}`;
   source += `export async function instantiate(input, options={}) {
   const module=input instanceof WebAssembly.Module?input:await WebAssembly.compile(input${stringBuiltins ? ',{builtins:["js-string"],importedStringConstants:"wasm:js/string-constants"}' : ""});
-  ${stringBuiltins ? `if(${hasHost ? "!hostContract.links.has(module)&&" : ""}WebAssembly.Module.imports(module).some(i=>i.module==="wasm:js-string"||i.module==="wasm:js/string-constants"))
+  ${stringBuiltins ? `if(${requestGC ? "!requestGC.linked.has(module)&&" : hasHost ? "!hostContract.links.has(module)&&" : ""}WebAssembly.Module.imports(module).some(i=>i.module==="wasm:js-string"||i.module==="wasm:js/string-constants"))
     throw Error('Compile with WebAssembly JavaScript String Builtins enabled (builtins: ["js-string"], importedStringConstants: "wasm:js/string-constants")');` : ""}
+  ${requestGC ? `const run=requestGC.link(module,${hasHost ? "operations" : "[]"});` : ""}
   ${entryLoader}${operationLoader}return rackApplication(async (bytes,rackInput,http)=>{
-    ${selectEntry}${hasHost ? `const services={...defaults,...options.services${regexpBinding}};${uriServices}${stringService}${timeService}${d1Service}${accessService}
+    ${selectEntry}${requestGC ? `${serviceSetup}
+    return run(bytes,services,${asyncHost},rackInput,http);` : hasHost ? `${serviceSetup}
     const binding=binder.bind(hostContract,module,services,
-      {asyncHost:${returningString || vmTimeFormat ? "true" : multipartAsync + d1Async + (returningURI ? "!options.services?.uri||options.asyncHost" : "options.asyncHost")}});
+      {asyncHost:${asyncHost}});
     const instance=new WebAssembly.Instance(module,binding.imports);
     binding.attach(instance);
     ${usesText && !entryDispatch ? `if(rackInput)bytes=binding.encodeRack(entry[0],rackInput,acceptedFields);
@@ -631,6 +658,7 @@ const report = {
   ...(proof.rescue_site ? {rescue_site: proof.rescue_site} : {}),
   runtime_files: runtimeFiles, deferred_files: deferredFiles, dynamic_sites: proof.dynamic_sites, array_sites: arraySites,
   mutable_globals: globalLayout?.mutable_globals,
+  ...(requestGC ? {request_storage: "wasm-gc", request_fields: globalLayout.request_fields} : {}),
   requires_jspi: vmCalls || multipartHost, regexp_runtime: regexpRuntime,
   js_formatter: jsFormatter,
   host_operations: operations.map(op => op.interface + "." + op.name),

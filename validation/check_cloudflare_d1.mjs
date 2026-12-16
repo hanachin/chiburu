@@ -10,10 +10,15 @@ const {instantiate} = await import(pathToFileURL(join(release, "app.mjs")));
 const wasm = await WebAssembly.compile(await readFile(join(release, "app.wasm")), stringOptions);
 const imports = WebAssembly.Module.imports(wasm);
 const text = imports.filter(item => item.module === "chiburu:text/v2");
-const services = imports.filter(item => item.module !== "chiburu:text/v2");
+const internal = new Set(["chiburu:text/v2", "chiburu:frame/v1", "chiburu:bridge/v1"]);
+const services = imports.filter(item => !internal.has(item.module));
+const shared = WebAssembly.Module.exports(wasm).some(e => e.name === "new_request");
 assert.deepEqual(services.map(item => item.name), ["execute"]);
 assert.match(services[0].module, /^chiburu:cloudflare\/d1@/);
-assert.deepEqual(text.map(item => item.name), process.argv.includes("--d1-only") ? [] : [
+if (shared) {
+  assert.equal(imports.some(i => i.module === "chiburu:bridge/v1"), !process.argv.includes("--d1-only"));
+}
+assert.deepEqual(text.map(item => item.name), shared || process.argv.includes("--d1-only") ? [] : [
   "size", "write", "response-body", "characters", "decode-ref", "borrow-ref", "spill-ref", "response-ref", "decode",
 ]);
 

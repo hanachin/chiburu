@@ -623,6 +623,31 @@ impl Body<'_> {
             | Op::LocalTee(t) => *t as i64,
             Op::I32Const(v) => i64::from(*v),
             Op::I64Const(v) => *v,
+            // The late layout consumes the static address offset directly,
+            // both here and when reading an optimizer's memarg in binary.rs.
+            Op::I32Load(m)
+            | Op::I64Load(m)
+            | Op::F32Load(m)
+            | Op::F64Load(m)
+            | Op::I32Load8S(m)
+            | Op::I32Load8U(m)
+            | Op::I32Load16S(m)
+            | Op::I32Load16U(m)
+            | Op::I64Load8S(m)
+            | Op::I64Load8U(m)
+            | Op::I64Load16S(m)
+            | Op::I64Load16U(m)
+            | Op::I64Load32S(m)
+            | Op::I64Load32U(m)
+            | Op::I32Store(m)
+            | Op::I64Store(m)
+            | Op::F32Store(m)
+            | Op::F64Store(m)
+            | Op::I32Store8(m)
+            | Op::I32Store16(m)
+            | Op::I64Store8(m)
+            | Op::I64Store16(m)
+            | Op::I64Store32(m) => m.offset as i64,
             Op::MemoryInit { .. } => 8,
             Op::DataDrop(_) => 9,
             Op::MemoryCopy { .. } => 10,
@@ -683,5 +708,21 @@ impl Module<'_> {
         }
         debug_assert_eq!(m.size(), self.size());
         m
+    }
+}
+
+#[test]
+fn memory_offsets_survive_direct_and_binary_layout() {
+    let arg = MemArg {
+        offset: 257,
+        align: 0,
+        target: wasm_encoder::MemArgTarget::Memory(0),
+        ordering: None,
+    };
+    let body = Body::new(vec![], vec![Op::I32Load(arg), Op::I64Store16(arg), Op::End]);
+    let direct = body.layout(&[]);
+    let parsed = late::instructions(&body.bytes, body.declarations().len()).unwrap();
+    for ops in [&direct.ops, &parsed] {
+        assert_eq!((ops[0].arg, ops[1].arg), (257, 257));
     }
 }

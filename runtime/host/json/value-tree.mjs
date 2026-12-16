@@ -41,10 +41,10 @@ export function encodeTree(value, storage) {
       buffer[tag] = 5;
       if (storage) {
         // Match WIT strings. Charge the full UTF-8 width to the frame
-        // limit, but send only a binding-local ID to the guest.
+        // limit, and place the text at its field in the enclosing list<u8>.
         const id = storage.keep(item);
         referencedBytes += storage.lookup(id).bytes;
-        writeLength(0x80000000 + id);
+        writeLength(0x80000000 + (storage.place ? storage.place(4 + offset, id) : id));
         return;
       }
       if (!item.isWellFormed()) throw Error('WIT string');
@@ -93,7 +93,7 @@ export function inlineTree(bytes, storage) {
     else if (tag === 5) {
       let n = view.getUint32(p, true);
       if (n >= 0x80000000) {
-        const entry = storage.lookup(n - 0x80000000);
+        const entry = storage.lookup(n - 0x80000000, 4 + p);
         n = entry.bytes;
         view.setUint32(p, n, true);
         bytes.set(utf8.encode(entry.text), p + 4);

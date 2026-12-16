@@ -41,6 +41,28 @@ assert.throws(()=>encode(bytes, new Uint8Array(1048573)), /frame limit/); checks
 
 const storage = textStorage(()=>{throw Error('unexpected materialization');});
 const string = {kind:'string'};
+// GC host replies may mix inline UTF-8 and references. Positions are
+// measured in bytes, while the short-string test observes JS code units.
+{
+  const positions = [];
+  const fields = {
+    keep(text) { return {text,bytes:Buffer.byteLength(text)}; },
+    lookup(entry) { return entry; },
+    place(offset,entry) { positions.push(offset);return entry.bytes; },
+  };
+  const short = '🍓'.repeat(8);
+  const long = short + 'a';
+  const frame = encode({kind:'tuple',args:[string,string]},[short,long],fields);
+  const prefix = encode(string,short);
+  assert.deepEqual(frame.subarray(0,prefix.length),prefix);
+  assert.deepEqual(positions,[prefix.length]);
+  assert.equal(frame.length,prefix.length+4);
+  assert.equal(new DataView(frame.buffer).getUint32(prefix.length,true),0x80000000+Buffer.byteLength(long));
+  assert.throws(()=>encode(string,'\ud800',fields),/WIT string/);
+  assert.throws(()=>encode(string,'x'.repeat(1048573),fields),/frame limit/);
+  checks+=6;
+}
+
 for (const prefix of ['', 'x'.repeat(511)]) {
   for (const tail of ['', '\x7f', '\u0080', '\u07ff', '\u0800', '\ud7ff', '\ue000', '\uffff', '\ud800\udc00', '\udbff\udfff', 'a🍓b\0猫']) {
     const text = prefix + tail;

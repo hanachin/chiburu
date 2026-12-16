@@ -28,6 +28,7 @@ export function encode(type,value,storage,rackFields,rackNames){
   }
   const reference=(table,id)=>{
     referencedBytes+=table.lookup(id).bytes;
+    if(table.place)id=table.place(size,id);
     number(4,'setUint32',0x80000000+id);
   };
   const emit=(t,v,depth=0)=>{
@@ -46,7 +47,10 @@ export function encode(type,value,storage,rackFields,rackNames){
       }
       case 'f64':if(typeof v!=='number')throw Error('WIT f64');number(8,'setFloat64',v);break;
       case 'string':
-        if(storage){
+        // Keep small Host values in the GC frame (up to 16 UTF-16
+        // units). Column names go straight to byte-based Hash operations.
+        // Measured serializer results are already ready for delivery.
+        if(storage && (!storage.place || typeof v!=='string' || v.length>16)){
           reference(storage,storage.keep(v));
           break;
         }
@@ -73,8 +77,14 @@ export function encode(type,value,storage,rackFields,rackNames){
           if(!Array.isArray(v)||v.length>ITEMS)throw Error('WIT list');number(4,'setUint32',v.length);for(const x of v)child(t.args[0],x);
         }break;
       case 'record':{
-        if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).length!==Object.keys(t.fields).length)throw Error('WIT record');
-        for(const [name,field] of Object.entries(t.fields)){if(!Object.hasOwn(v,name))throw Error('WIT record field');child(field,v[name]);}break;
+        if(!v||typeof v!=='object'||Array.isArray(v))throw Error('WIT record');
+        const names=Object.keys(t.fields);
+        if(names.length!==Object.keys(v).length)throw Error('WIT record');
+        for(const name of names){
+          if(!Object.hasOwn(v,name))throw Error('WIT record field');
+          child(t.fields[name],v[name]);
+        }
+        break;
       }
       default:throw Error('unsupported WIT type '+t.kind);
     }
@@ -98,7 +108,7 @@ export function decode(type,bytes,storage,borrowBytes){
       case 'string':{
         const width=number(4,'getUint32');
         if(storage && width>=0x80000000){
-          const entry=storage.lookup(width-0x80000000);
+          const entry=storage.lookup(width-0x80000000,pos-4);
           advance(entry.bytes);
           return entry.text;
         }

@@ -10,6 +10,7 @@ import {execFileSync} from 'node:child_process';
 const release=resolve(process.argv[2]), app=fileURLToPath(new URL('./app.rb',import.meta.url));
 const {instantiate}=await import(pathToFileURL(join(release,'app.mjs')));
 const bytes=readFileSync(join(release,'app.wasm'));
+const gc=process.argv[3]==='--gc';
 const builtins=process.argv[3]!=='--byte-strings';
 const plain=await WebAssembly.compile(bytes);
 const builtinNames=module=>WebAssembly.Module.imports(module).filter(i=>i.module==='wasm:js-string').map(i=>i.name);
@@ -28,7 +29,7 @@ if(builtins){
   assert.equal(Buffer.from(reply.body).toString(),'🍓');
 }
 for (const name of ['write','substitute-ascii']) {
-  assert.equal(WebAssembly.Module.imports(wasm).some(i=>i.module==='chiburu:text/v2' && i.name===name),builtins);
+  assert.equal(WebAssembly.Module.imports(wasm).some(i=>i.module==='chiburu:text/v2' && i.name===name),builtins && !gc);
 }
 const queries=['あ🍓','a','\uFEFF先頭','a\0b','e\u0301','　','🍓'.repeat(16384)];
 const paths=['/length','/copy','/slice','/mutate','/retag','/read-gsub','/binary','/echo','/text'];
@@ -64,7 +65,7 @@ puts JSON.generate(JSON.parse(STDIN.read).map { |r|
 })
 `;
 const expected=JSON.parse(execFileSync(process.env.RUBY || 'ruby',['-e',oracle,app],{input:JSON.stringify(cases),maxBuffer:8*1024*1024}));
-const api=await instantiate(wasm);
+
 const writes=[];
 const instances=[];
 let substitutionsOnHost=0;
@@ -75,6 +76,13 @@ const restore = observeInstances({instance: instance => {
   }
 }, imports: imports => {
   assert.equal(imports['wasm:js-string'],undefined);
+  if(gc){
+    assert.equal(imports['chiburu:text/v2'],undefined);
+    const bridge=imports['chiburu:bridge/v1'], write=bridge.write;
+    const substitute=bridge['substitute-ascii'];
+    bridge['substitute-ascii']=(...args)=>{substitutionsOnHost++;return substitute(...args);};
+    bridge.write=(s,p,n,state)=>{writes.push(n);return write(s,p,n,state);};
+  }
   const text=imports?.['chiburu:text/v2'];
   if(text){
     if(builtins) {
@@ -100,7 +108,11 @@ const restore = observeInstances({instance: instance => {
   }
 }});
 try{
+  const api=await instantiate(wasm);
+  // A shared instance accumulates counters across requests.
+  const previous = name => gc ? instances[0]['__chiburu_count_' + name].value : 0n;
   for(const [i,row] of cases.entries()){
+    const concat=previous('builtin_concat'), constants=previous('string_constants');
     const query=row.hex?Buffer.from(row.hex,'hex'):row.text;
     const before=writes.length;
     const callsBefore=substitutionsOnHost;
@@ -108,9 +120,9 @@ try{
     assert.deepEqual([status,Buffer.from(body).toString('hex')],expected[i],row.path+' query '+i);
     if(builtins && row.path==='/chain' && row.text){
       const counters=instances.at(-1);
-      assert.ok(counters.__chiburu_count_string_constants.value>=3n);
-      assert.equal(counters.__chiburu_count_builtin_concat.value,4n);
-      assert.equal(counters.__chiburu_count_string_results.value,1n,'only the final concatenation escapes');
+      assert.ok(counters.__chiburu_count_string_constants.value-constants>=3n);
+      assert.equal(counters.__chiburu_count_builtin_concat.value-concat,4n);
+      if(!gc) assert.equal(counters.__chiburu_count_string_results.value,1n,'only the final concatenation escapes');
     }
     if(builtins && row.text?.length>1000){
       const count=writes.slice(before).filter(n=>n===Buffer.byteLength(row.text)).length;
@@ -137,11 +149,12 @@ try{
     {fields:{PATH_INFO:path,QUERY_STRING:query}});
   if(builtins) {
     for (const text of ['a', '沖縄🍓', 'x\0y']) {
+      const offered=previous('string_offers');
       const response = await fetch('/chain', text);
       assert.equal(await response.text(), '始[' + text + ']:' + text + ':🍓');
       const counters = instances.at(-1);
       assert.equal(counters.__chiburu_count_string_results.value, 0n, 'HTTP result remains an externref');
-      assert.equal(counters.__chiburu_count_string_offers.value, 1n);
+      assert.equal(counters.__chiburu_count_string_offers.value - offered, 1n);
     }
   }
   for(const text of ['', 'abc', '\uFEFF猫🍓\0', '🍓'.repeat(2048)]) {
@@ -161,6 +174,7 @@ try{
   await assert.rejects(fetch('/edit','ascii'), /Guest exception/);
   // Canonical body length must be checked even if the whole response is a handle.
   await assert.rejects(fetch('/staged','x'.repeat(262144)), /Guest exception/);
+  if(gc) assert.equal(instances.length,1);
   if(builtins) {
     const calls={};
     for(const name of ['equals','test','concat','length','charCodeAt','codePointAt','substring']){

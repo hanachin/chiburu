@@ -2,11 +2,15 @@
 ;; The reserved prefix exceeds the 64 MiB address limit and cannot alias
 ;; an embedded body (negative prefix) or a frame-view offset. The low
 ;; bits cache the address of an immutable UTF-8 span, initially absent.
-;; Materializing bytes preserves the JS handle and the Ruby identity.
+;; The default backing operand is a host ID. With request GC it is the
+;; header offset itself. Both include the ASCII flag in bit 30.
+;; Materializing bytes preserves the reference and the Ruby identity.
 (func $js_id (param $s i32) (result i32)
  (if (i32.and (local.get $s)(i32.const 4))(then
   (if (i32.eq (i32.shr_u (i32.load (i32.sub (local.get $s)(i32.const 4)))(i32.const 30))(i32.const 1))(then
-   (return (i32.load offset=8 (local.get $s)))))))
+   (return
+   ;; JS_OWNER
+   )))))
  (i32.const 0))
 ;; Equality and concatenation can stay in Wasm when both byte spans
 ;; are available. Consult the host only for an unexpanded operand.
@@ -14,7 +18,7 @@
  (if (result i32) (i32.and (local.get $s)(i32.const 4))
   (then (i32.eq (i32.load (i32.sub (local.get $s)(i32.const 4)))(i32.const 0x40000000)))
   (else (i32.const 0))))
-(func $js_header (param $id i32)(param $n i32)(param $tag i32)(result i32)
+(func $js_new (param $n i32)(param $tag i32)(result i32)
  (local $p i32)
  (block $ready
   ;; JS_HEADER_SLOT
@@ -22,11 +26,10 @@
  (i32.store (i32.sub (local.get $p)(i32.const 4))(i32.const 0x40000000))
  (i32.store (local.get $p)(i32.or (local.get $tag)(i32.const 0x10000)))
  (i32.store offset=4 (local.get $p)(local.get $n))
- (i32.store offset=8 (local.get $p)(local.get $id))
  (local.get $p))
 (func $js_copy (param $s i32)(param $tag i32)(result i32)
  (local $v i32)
- (local.set $v (call $js_header (i32.load offset=8 (local.get $s))(i32.load offset=4 (local.get $s))(local.get $tag)))
+ (local.set $v (call $js_header (call $js_id (local.get $s))(i32.load offset=4 (local.get $s))(local.get $tag)))
  (i32.store (i32.sub (local.get $v)(i32.const 4))(i32.load (i32.sub (local.get $s)(i32.const 4))))
  (local.get $v))
 (func $string_data (param $s i32)(result i32)
@@ -38,14 +41,14 @@
    (if (local.get $p)(then (return (local.get $p))))
    (local.set $n (i32.load offset=4 (local.get $s)))
    (local.set $p (call $alloc (local.get $n)))
-   (call $js_write (i32.load offset=8 (local.get $s))(local.get $p)(local.get $n))
+   (call $js_write (call $js_id (local.get $s))(local.get $p)(local.get $n))
    (i32.store (local.get $prefix)(i32.or (local.get $p)(i32.const 0x40000000)))
    (return (local.get $p))))))
  (call $byte_string_data (local.get $s)))
 (func $put_host_text (param $p i32)(param $s i32)(result i32)
  (local $id i32)
  (if (local.tee $id (call $js_id (local.get $s)))(then
-  (i32.store (local.get $p)(i32.or (local.get $id)(i32.const 0x80000000)))
+  ;; JS_SEND
   ;; Reserve canonical width so size bounds and failure order remain unchanged.
   (return (i32.add (i32.add (local.get $p)(i32.const 4))(i32.load offset=4 (local.get $s))))))
  (call $put_string (local.get $p)(local.get $s)))

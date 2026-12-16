@@ -109,7 +109,11 @@ sequenceDiagram
     participant W as app.wasm
     participant D as D1
     C->>H: HTTP request
-    H->>W: リクエスト専用インスタンスを作成
+    alt WasmGC（標準）
+        H->>W: 共有インスタンスの new_request で専用の状態を作成
+    else 線形メモリ
+        H->>W: リクエスト専用インスタンスを作成
+    end
     H->>W: Rack の入力を渡す
     W->>W: コンパイル済みの call を実行
     opt D1 を使う場合
@@ -126,11 +130,15 @@ sequenceDiagram
     H-->>C: HTTP response
 ```
 
-文字列演算を使うモジュールは、エンジンの `wasm:js-string` と文字列定数を[コンパイル時に解決](development.ja.md#ホスト文字列)します。連結の途中では Wasm の `externref` を使い、Ruby のヒープに保存するときは JS 配列の ID を使えます。
+文字列演算を使うモジュールは、エンジンの `wasm:js-string` と文字列定数を[コンパイル時に解決](development.ja.md#ホスト文字列)します。連結の途中では Wasm のローカル変数や引数に `externref` を保持します。
 
-Worker はコンパイル済みの Wasm モジュールを再利用します。[ホストとの接続処理](../compiler/ruby/host/binding.mjs) は、インポート名と WIT の引数の並びをモジュールごとに一度だけ照合します。各リクエストでは、そのリクエストのサービスを接続して Wasm インスタンスと[文字列の参照表](strings.ja.md)を作ります。
+標準の [WasmGC を使う構成](development.ja.md#wasmgc-でのインスタンス共有)では、[コンパイラ](../src/wasm_compact/request_gc.rs)がリクエストの状態を使う関数とその呼び出し元に、構造体の参照を引数として追加します。[ホスト](../build/request_gc.mjs)は同じインスタンスを共有し、リクエストごとに新しい構造体を作ります。構造体にはヒープの割り当て位置、作業用のバイト配列、[文字列の参照を保持する GC フィールド](strings.ja.md#wasmgc-での文字列の保持)、サービスへの参照などが入ります。標準 Builtins の呼び出しにはリクエスト引数を追加しません。D1 の結果を待つ間も呼び出しごとの参照が残るため、再開順に依存しません。
+
+WasmGC の出力では、リクエスト引数を追加した後の関数型を、実際に使うものだけ登録します。複数の値を返すブロックも同じ型の表を使います。バイト配列の読み書きは、命令に記録したオフセットを使って境界検査を共有します。たとえば文字列ヘッダーの長さを繰り返し読む場合は、オフセットを固定した関数を短いインデックスで呼べる位置に置きます。
 
 アプリは `call(env)` で入力を受け取り、Rack の応答を返します。D1 を使うときは、Ruby の呼び出しを JavaScript が受け取り、D1 の結果を Wasm に返します。
+
+線形メモリを使う構成では、Worker はコンパイル済みの Wasm モジュールを再利用します。[ホストとの接続処理](../compiler/ruby/host/binding.mjs) は、インポート名と WIT の引数の並びをモジュールごとに一度だけ照合します。各リクエストでは、そのリクエストのサービスを接続して Wasm インスタンスと[文字列の参照表](strings.ja.md)を作ります。
 
 - [Web アプリの作り方](app.ja.md)
 - [Cloudflare D1 の使い方](cloudflare-d1.ja.md)

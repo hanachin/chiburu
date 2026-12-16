@@ -8,6 +8,14 @@ use std::{fs, path::PathBuf};
 fn sha(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
+fn release_layout(release: &chiburu_analysis::wasm_compact::Release) -> serde_json::Value {
+    let digest = sha(&release.wasm);
+    if release.report["request_gc"] == true {
+        serde_json::json!({"mutable_globals":[], "request_fields":release.roles,"wasm_sha256":digest})
+    } else {
+        serde_json::json!({"mutable_globals":release.roles,"wasm_sha256":digest})
+    }
+}
 fn write_release(
     dir: &std::path::Path,
     reporter: Option<Reporter>,
@@ -16,7 +24,7 @@ fn write_release(
     manifest: &mut serde_json::Value,
 ) -> Result<(), String> {
     let release = phase(reporter, "release_optimization", || plan.finish(static_aot))?;
-    let layout = serde_json::json!({"mutable_globals":release.roles,"wasm_sha256":sha(&release.wasm)});
+    let layout = release_layout(&release);
     let mut artifacts = serde_json::Map::new();
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     for (name, bytes) in [
@@ -74,7 +82,7 @@ fn optimizer_trial(source: &str) -> Result<(), String> {
             }
             "finish" | "seal" => {
                 let release = trial.finish(operation == "finish")?;
-                let layout = serde_json::json!({"mutable_globals":release.roles,"wasm_sha256":sha(&release.wasm)});
+                let layout = release_layout(&release);
                 fs::write(target, release.wasm).map_err(|e| e.to_string())?;
                 println!("{}", serde_json::json!({"layout":layout,"report":release.report}));
                 return Ok(());

@@ -151,7 +151,7 @@ pub(super) fn instructions(bytes: &[u8], start: usize) -> Result<Vec<Op>> {
                 if number(&mut reader)? >= 64 {
                     return Err("non-default load or store".into());
                 }
-                number(&mut reader)?;
+                arg = number(&mut reader)? as i64;
             }
             0x43 => {
                 read(reader.read_bytes(4))?;

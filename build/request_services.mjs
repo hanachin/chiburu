@@ -1,0 +1,66 @@
+// Included only for modules that import Host operations.
+const encoder = new TextEncoder();
+
+export function bindServices(imports, operations, jspi) {
+  let suspending = false;
+  for (const op of operations) {
+    const {module: namespace, name, result} = op;
+    const record = result.kind === "result";
+    const params = record && {kind: "tuple", args: Object.values(op.params)};
+    // The last argument is an externref loaded from this activation's GC
+    // struct. JS never looks up an integer handle, even on nested calls.
+    function resolve(request) {
+      const handler = request.services[op.interface]?.[name];
+      if (typeof handler !== "function") throw Error("missing Host operation " + op.interface + "." + name);
+      return handler;
+    }
+    if (record) {
+      const tree = op.interface === "json" && name === "generate-value";
+      function dispatch(p, n, request) {
+        return invoke(request, resolve(request), params, result, tree, p, n);
+      }
+      if (jspi) suspending = true;
+      (imports[namespace] ??= Object.create(null))[name] =
+        jspi ? new WebAssembly.Suspending(dispatch) : dispatch;
+      continue;
+    }
+    (imports[namespace] ??= Object.create(null))[name] = (...args) => {
+      const handler = resolve(args.pop());
+      const value = handler(...args);
+      if (!Number.isFinite(value)) throw Error("native scalar Host result");
+      if (result.kind === "s32" && (value | 0) !== value) throw Error("native scalar Host range");
+      return value;
+    };
+  }
+  return suspending;
+}
+
+function invoke({put, take, text, asyncHost}, handler, params, result, tree, p, n) {
+  const accepts = text && n < 0;
+  if (accepts) n = ~n;
+  const storage = text?.fields(p, n);
+  const fail = error => [1, ...put(encoder.encode(String(error?.message ?? error)))];
+  function finish(value) {
+    if (!value || Object.keys(value).length !== 1) throw Error("WIT result");
+    if (Object.hasOwn(value, "err")) {
+      if (typeof value.err !== "string") throw Error("WIT error string");
+      return fail(value.err);
+    }
+    if (!Object.hasOwn(value, "ok")) throw Error("WIT result tag");
+    const target = accepts ? storage : undefined;
+    return [0, ...put(codec.encode(result.args[0], value.ok, target), target)];
+  }
+  try {
+    // Only the packaged JSON encoder can borrow the complete frame.
+    const useText = accepts && handler.withTextStorage;
+    const borrow = tree && handler === defaults.json?.["generate-value"] && (!storage || useText);
+    const args = codec.decode(params, take(p, n, text?.ranges()), storage, borrow);
+    if (tree && storage && !useText) values.inlineTree(args[0], storage);
+    const value = useText ? handler.withTextStorage(storage, ...args) : handler(...args);
+    if (value && typeof value.then === "function") {
+      if (!asyncHost) { Promise.resolve(value).catch(() => {}); throw Error("JSPI required"); }
+      return Promise.resolve(value).then(finish).catch(fail);
+    }
+    return finish(value);
+  } catch (error) { return fail(error); }
+}

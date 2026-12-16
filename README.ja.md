@@ -37,7 +37,9 @@ app_dir="$PWD/examples/hello"
 APP="$app_dir/app.rb" BUILD_DIR="$app_dir/build" rake static:release
 ```
 
-`examples/hello/build/static/release/` に `app.wasm` と `app.mjs` ができます。Node.js で呼び出してみます。
+`examples/hello/build/static/release/` に `app.wasm` と `app.mjs` ができます。単独で動作する静的 AOT アプリは、標準で [WasmGC を使ってインスタンスを共有](docs/development.ja.md#wasmgc-でのインスタンス共有)します。リクエストごとに独立した状態を確保するので、同じアプリを繰り返し呼び出せます。
+
+Node.js で呼び出してみます。
 
 ```sh
 node --input-type=module - <<'JS'

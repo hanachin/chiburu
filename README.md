@@ -36,7 +36,9 @@ app_dir="$PWD/examples/hello"
 APP="$app_dir/app.rb" BUILD_DIR="$app_dir/build" rake static:release
 ```
 
-The build produces `app.wasm` and `app.mjs` in `examples/hello/build/static/release/`. Call the app from Node.js.
+The build produces `app.wasm` and `app.mjs` in `examples/hello/build/static/release/`. Standalone static AOT apps [share a WasmGC instance](docs/development.md#wasmgc-instance-sharing) by default. Each call has its own state, so you can reuse the app across requests.
+
+Call the app from Node.js.
 
 ```sh
 node --input-type=module - <<'JS'

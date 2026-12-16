@@ -78,7 +78,7 @@ impl Sequence {
         });
     }
     pub fn memory(&mut self, code: u8, alignment: u8, offset: usize) {
-        self.emit(code, 0, vec![], |bytes| {
+        self.emit(code, offset as i64, vec![], |bytes| {
             bytes.extend([code, alignment]);
             push_leb(bytes, offset);
         });

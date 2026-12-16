@@ -8,4 +8,5 @@
  (local.set $cursor)(local.set $n)(local.set $p)
  (if (i32.eqz (call $utf8 (local.get $p)(local.get $n)))
   (then (return (i32.const 0)(local.get $cursor)(i32.const 0))))
- (call $string (local.get $p)(local.get $n))(local.get $cursor)(i32.const 1))
+ ;; Host result frames are immutable for the lifetime of the request.
+ (call $string_from_span (local.get $p)(local.get $n)(i32.const 65539))(local.get $cursor)(i32.const 1))

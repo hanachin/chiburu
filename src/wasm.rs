@@ -3795,7 +3795,9 @@ fn lower_with_facts<'a>(
         (false, false) => Code::new(),
     };
     if e.needs_js_decode {
-        js_imports.push_str(crate::js_string::decode_import());
+        if !crate::wasm_compact::request_gc_enabled() {
+            js_imports.push_str(crate::js_string::decode_import());
+        }
         e.host_functions.push_str(crate::js_string::prepare_text());
     }
     js_imports.push_str(e.js_text.imports());

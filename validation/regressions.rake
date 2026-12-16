@@ -56,9 +56,10 @@ namespace :check do
   task json_symbol_keys: :compiler do
     source = File.join(__dir__, 'json-symbol-keys')
     Dir.mktmpdir('chiburu-json-symbol-keys') do |directory|
-      {'1' => [], '0' => ['--byte-strings']}.each do |setting, flags|
+      {'1' => [], '0' => ['--byte-strings'], 'gc' => ['--gc']}.each do |setting, flags|
         release = RackRelease.build(File.join(source, 'app.rb'), File.join(directory, setting),
-                                    environment: {'CHIBURU_JS_STRINGS' => setting})
+                                    environment: {'CHIBURU_JS_STRINGS' => setting == '0' ? '0' : '1',
+                                                  'CHIBURU_REQUEST_GC' => setting == 'gc' ? nil : '0'})
         sh ENV.fetch('NODE', 'node'), File.join(source, 'check.mjs'), release, *flags
       end
     end
@@ -151,19 +152,21 @@ namespace :check do
     Dir.mktmpdir('chiburu-host-strings-') do |directory|
       options = JSON.generate(request_field_names: %w[PATH_INFO QUERY_STRING],
                               required_request_fields: %w[PATH_INFO QUERY_STRING])
-      {'1' => [], '0' => ['--byte-strings']}.each do |setting, flags|
+      {'1' => [], '0' => ['--byte-strings'], 'gc' => ['--gc']}.each do |setting, flags|
+        env = {'CHIBURU_JS_STRINGS' => setting == '0' ? '0' : '1', 'WASM_OPT' => '0',
+               'CHIBURU_REQUEST_GC' => setting == 'gc' ? nil : '0'}
         release = RackRelease.build(File.join(strings, 'app.rb'), File.join(directory, "strings-#{setting}"),
-                                    environment: {'CHIBURU_JS_STRINGS' => setting, 'WASM_OPT' => '0',
-                                                  'CHIBURU_BUILD_OPTIONS' => options})
+                                    environment: env.merge('CHIBURU_BUILD_OPTIONS' => options))
         sh ruby, node, File.join(strings, 'check.mjs'), release, *flags
         concat = RackRelease.build(File.join(strings, 'concat.rb'), File.join(directory, "concat-#{setting}"),
-                                   environment: {'CHIBURU_JS_STRINGS' => setting, 'WASM_OPT' => '0'})
+                                   environment: env)
         sh ruby, node, File.join(strings, 'concat.mjs'), concat
       end
       fields = %w[PATH_INFO QUERY_STRING] + Array.new(16) { |i| "HTTP_X_SLOT_#{i}" }
       field_options = JSON.generate(request_field_names: fields, required_request_fields: fields)
+      # The per-instance instruction counters observe the linear-memory ABI.
       references = RackRelease.build(File.join(strings, 'references.rb'), File.join(directory, 'references'),
-                                     environment: {'CHIBURU_JS_STRINGS' => '1', 'WASM_OPT' => '0',
+                                     environment: {'CHIBURU_JS_STRINGS' => '1', 'WASM_OPT' => '0', 'CHIBURU_REQUEST_GC' => '0',
                                                    'CHIBURU_BUILD_OPTIONS' => field_options})
       sh node, File.join(strings, 'references.mjs'), references
       release = RackRelease.build(File.join(joins, 'app.rb'), File.join(directory, 'joins'), environment: {

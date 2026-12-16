@@ -42,7 +42,7 @@ rake check:regressions
 
 ## ホスト文字列
 
-[Ruby 文字列のアーキテクチャ](strings.ja.md) では、JS 参照と Wasm のバイト列の使い分け、妥当性の検査、HTTP 応答までの流れを説明します。内部インターフェース `chiburu:text/v2` を使う `app.wasm` と `app.mjs` は、同じビルドのものを一緒に配布してください。
+[Ruby 文字列のアーキテクチャ](strings.ja.md) では、JS 参照と Wasm のバイト列の使い分け、妥当性の検査、HTTP 応答までの流れを説明します。リクエストと文字列を受け渡す内部インターフェースを共有するため、`app.wasm` と `app.mjs` は同じビルドのものを一緒に配布してください。
 
 生成された `app.mjs` の `instantiate(bytes)` は、必要な WebAssembly JavaScript String Builtins と文字列定数を有効にします。自分で Wasm モジュールをコンパイルして再利用する場合は、コンパイル時に両方を指定します。
 
@@ -56,4 +56,14 @@ const app = await instantiate(module);
 
 Cloudflare Workers で Wasm を ES モジュールとして読み込む場合は、[サンプルの設定](../examples/hello/cloudflare.config.ts)と同じく `wasm_esm_integration_builtins` を有効にします。対応していない環境向けには、ビルド時に `CHIBURU_JS_STRINGS=0` を指定すると文字列をバイト列だけで扱えます。
 
-`rake check:host_strings` は JS 参照を有効にした場合とバイト列だけを使った場合の結果を CRuby と比較します。参照を使う構成では、バイト列への書き出しがどの操作で起きたかも検証します。
+`rake check:host_strings` は標準構成と、線形メモリを使う JS 参照あり・なしの構成で、結果を CRuby と比較します。参照を使う構成では、バイト列への書き出しがどの操作で起きたかも検証します。
+
+## WasmGC でのインスタンス共有
+
+`rake static:release` は単独で動作する `static-aot` アプリを標準で WasmGC 向けにビルドします。生成した `app.mjs` の `instantiate` に同じ `WebAssembly.Module` を渡すと、異なるサービスを渡しても同一のインスタンスを使えます。バイト列から起動する場合は、返されたアプリを再利用します。
+
+この構成では線形メモリも可変グローバルも使いません。Ruby オブジェクトはリクエスト専用の GC 配列内に配置し、参照にはその配列内のオフセットを使います。JS 文字列は[リクエスト内の GC フィールド](strings.ja.md#wasmgc-での文字列の保持)に `externref` として保持します。標準の String Builtins と文字列定数には上記と同じコンパイル設定が必要です。`CHIBURU_JS_STRINGS=0` を併用すると、インスタンスを共有したままバイト列のみで実行できます。どちらもホストとのバイト列の転送や配列拡張時のコピーが発生します。
+
+`release.json` の `request_storage` は `wasm-gc`、`mutable_globals` は空配列になります。`rake check:request_gc` は記事 API で中断中の呼び出しの再開順を変え、workerd でも複数の HTTP リクエストがインスタンスを共有することを確認します。
+
+WasmGC を使えない環境では、ビルド時に `CHIBURU_REQUEST_GC=0` を指定します。線形メモリを使い、リクエストごとにインスタンスを生成します。JS 文字列を使うかどうかは `CHIBURU_JS_STRINGS` で独立に指定できます。VM と連携する構成では線形メモリを維持します。`CHIBURU_REQUEST_GC=1` を明示すると、WasmGC を使えない実行方式が必要なときにビルドが失敗します。

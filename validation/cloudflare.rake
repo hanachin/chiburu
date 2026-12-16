@@ -18,7 +18,7 @@ namespace :check do
         sh node, checker, release
         next unless service == 'd1'
 
-        # Exercise the single-import ABI as well as the default text runtime.
+        # Exercise the byte-only D1 binding as well as the default text runtime.
         isolated = RackRelease.build(source, File.join(directory, 'd1-only'),
                                      environment: {'CHIBURU_JS_STRINGS'=>'0'})
         sh node, checker, isolated, '--d1-only'
@@ -66,6 +66,21 @@ namespace :check do
       })
       sh({'BUNDLE_GEMFILE' => gemfile}, ENV.fetch('NODE', 'node'), File.join(fixture, 'check.mjs'), release)
       sh ENV.fetch('NODE', 'node'), File.join(fixture, 'worker.mjs')
+    end
+  end
+
+  desc 'Check WasmGC request isolation during reentry and concurrent Worker fetches'
+  task request_gc: :compiler do
+    node = ENV.fetch('NODE', 'node')
+    Dir.mktmpdir('chiburu-request-gc-') do |dir|
+      {'articles-api' => %w[check workerd], 'sinatra-blog' => %w[identity]}.each do |name, tests|
+        build = File.join(dir, name)
+        env = NativeReleaseCheck.environment(name, build).merge('CHIBURU_REQUEST_GC' => nil, 'CHIBURU_JS_STRINGS' => nil)
+        NativeReleaseCheck.verify(name, env)
+        tests.each do |test|
+          sh node, File.join(__dir__, 'request-gc', "#{test}.mjs"), File.join(build, 'static', 'release')
+        end
+      end
     end
   end
 

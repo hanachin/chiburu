@@ -19,6 +19,7 @@ mod packing;
 mod predicates;
 mod range_lz;
 pub mod release_globals;
+mod request_gc;
 mod sequence;
 mod typed_tails;
 mod unwind_drops;
@@ -752,6 +753,9 @@ impl<'a> Trial<'a> {
                 finish_module(m, static_aot, report)
             }
             None => {
+                if static_aot && request_gc_enabled() {
+                    return Err("request GC needs a fully decoded static application".into());
+                }
                 let (wasm, roles) = release_globals::seal(self.input)?;
                 Ok(Release {
                     wasm,
@@ -781,6 +785,10 @@ impl ReleasePlan {
     }
 }
 
+pub(crate) fn request_gc_enabled() -> bool {
+    std::env::var("CHIBURU_REQUEST_GC").as_deref() == Ok("1")
+}
+
 fn finish_module(module: Module<'_>, static_aot: bool, mut report: Report) -> Result<Release> {
     let (mut module, coalescing) = large_locals::run(module)?;
     let mut dispatch = Value::Null;
@@ -792,12 +800,21 @@ fn finish_module(module: Module<'_>, static_aot: bool, mut report: Report) -> Re
     }
     let before_sealing = module.size();
     let roles = release_globals::seal_plan(&mut module)?;
-    let wasm = module.encode();
+    // Returning-operation modules still use the VM's linear-memory ABI.
+    let request_gc = static_aot && request_gc_enabled();
+    let wasm = if request_gc {
+        request_gc::lower(&module)?
+    } else {
+        module.encode()
+    };
     validate(&wasm)?;
     report.output_bytes = wasm.len();
     let mut report = serde_json::to_value(report).map_err(|e| e.to_string())?;
     report["local_coalescing"] = coalescing;
     report["dispatch"] = dispatch;
     report["before_sealing_bytes"] = before_sealing.into();
+    if request_gc {
+        report["request_gc"] = true.into();
+    }
     Ok(Release { wasm, roles, report })
 }

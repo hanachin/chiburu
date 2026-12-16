@@ -13,7 +13,7 @@ const workerd = process.argv[3] === "--workerd";
 const reportPath = workerd ? undefined : process.argv[3];
 let restore;
 const bytes = await readFile(join(release, "app.wasm"));
-let counters, startup;
+let counters, startup, resetShared;
 const requests = [];
 const migrations = new URL("../examples/sinatra-blog/migrations/0001_create_posts.sql", import.meta.url);
 const schema = await readFile(migrations, "utf8");
@@ -23,10 +23,11 @@ async function createSqliteHarness() {
   const {instantiate} = await import(pathToFileURL(join(release, "app.mjs")));
   let wasm;
   if (reportPath) {
-    const {instrument} = await import("./instrument_wasm.mjs");
+    const {instrument, resetCounters} = await import("./instrument_wasm.mjs");
     wasm = await WebAssembly.compile(instrument(bytes).wasm, stringOptions);
     restore = observeInstances({instance(value) {
-      assert.equal(counters, undefined, "Expected a single Wasm instance per request");
+      assert.equal(counters, undefined, "Unexpected extra Wasm instance");
+      if (value.exports.new_request) resetShared = resetCounters;
       counters = value.exports;
       startup = Number(counters.__chiburu_count_instructions.value);
     }});
@@ -59,7 +60,7 @@ async function createSqliteHarness() {
     origin,
     failD1() { d1Unavailable = true; },
     async fetchApp(request, fields = {}, accessIdentity) {
-      counters = undefined;
+      if (!resetShared) counters = undefined;
       const app = await instantiate(wasm, {databases: {DB}, accessIdentity});
       return app.fetch(request, {fields});
     },
@@ -80,7 +81,8 @@ async function request(path, status, {method = "GET", ctx = {}, form, from = ori
     options.headers = {origin: from, "content-type": contentType};
     options.body = form;
   }
-  counters = undefined;
+  if (resetShared) resetShared(counters);
+  else counters = undefined;
   let response;
   try {
     response = await harness.fetch(origin + path, options, ctx === editor);

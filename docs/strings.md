@@ -2,7 +2,7 @@
 
 # Ruby string architecture
 
-In Chiburu’s `static-aot` backend, **a Ruby String object in Wasm can keep its contents in JavaScript**. Consider a post title read from D1 and rendered into HTML by ERB. Both the input and the HTTP response pass through JavaScript. If the Ruby code in between only compares and concatenates text, it can often do so without writing the body to Wasm linear memory.
+In Chiburu’s `static-aot` backend, **a Ruby String object in Wasm can keep its contents in JavaScript**. Consider a post title read from D1 and rendered into HTML by ERB. Both the input and the HTTP response pass through JavaScript. If the Ruby code in between only compares and concatenates text, it can often do so without writing the body to the Wasm byte array.
 
 Three questions guide the compiler and runtime.
 
@@ -12,7 +12,7 @@ Three questions guide the compiler and runtime.
 | What do we know about the bytes? | ASCII content, UTF-8 validity, byte count | Character counting, WIT string validation |
 | Where are the contents? | A JS reference, a span of Wasm bytes, or both | Comparison, concatenation, `getbyte`, HTTP responses |
 
-On the edge, the cost of encoding and copying a body into linear memory grows with its length. References cost JavaScript bundle space and calls across the host boundary. Chiburu keeps operations on local byte spans in Wasm where possible and asks JS to operate on text it already holds.
+On the edge, the cost of encoding and copying a body into Wasm grows with its length. References cost JavaScript bundle space and calls across the host boundary. Chiburu keeps operations on local byte spans in Wasm where possible and asks JS to operate on text it already holds.
 
 ## Follow one character through a request
 
@@ -27,17 +27,20 @@ s.getbyte(0)                   # => 240
 s.byteslice(0, 2).valid_encoding?  # => false
 ```
 
-`bytesize` reads the Wasm header. `length` can use the character count held by JS. The same contents under ASCII-8BIT in `s.b` count as one character per byte. The runtime can wait until `getbyte` needs the actual bytes to write UTF-8 into Wasm memory.
+`bytesize` reads the Wasm header. `length` can reuse a known character count. The same contents under ASCII-8BIT in `s.b` count as one character per byte. The runtime can wait until `getbyte` needs the actual bytes to write UTF-8 into Wasm memory.
 
 ```mermaid
 flowchart TD
-    Input["D1 strings, JSON strings, Rack text values"] --> JS["Immutable JS string and request-local ID"]
-    JS -->|ID and byte count| Ref["Ruby String in Wasm"]
-    JS -->|borrow-ref| Direct["Wasm externref and UTF-8 byte count"]
+    Input["D1 strings, JSON strings, Rack text values"] --> JS["Immutable JS string"]
+    JS -->|Linear memory| Table["Request-local JS array"]
+    Table -->|ID| Ref["Ruby String in Wasm"]
+    JS -->|WasmGC default| Field["Request-local GC field"]
+    Field -->|Header offset| Ref
+    JS -->|Read reference| Direct["Wasm externref and UTF-8 byte count"]
     Direct -->|Compare or concatenate| Builtins["wasm:js-string"]
     Builtins -->|Intermediate string| Direct
-    Direct -->|spill-ref when stored| JS
-    Direct -->|response-ref for a single body| HTTP
+    Direct -->|Store result| JS
+    Direct -->|Single body| HTTP
     Ref -->|Read a byte| Both["JS reference and Wasm bytes"]
     Raw["Request body, D1 BLOB"] --> Bytes["Wasm bytes"]
     Both -->|Change contents| Bytes
@@ -48,26 +51,26 @@ flowchart TD
 
 ### Passing references through expressions
 
-The [code generator](../src/wasm/js_text.rs) examines uses of each value to find intermediate Ruby strings it can omit. For example, when `"<li>" + name + "</li>"` goes straight to the response body, Wasm can borrow `name` once from the JS array and pass the string through locals and arguments as an `externref`.
+The [code generator](../src/wasm/js_text.rs) examines uses of each value to find intermediate Ruby strings it can omit. For example, when `"<li>" + name + "</li>"` goes straight to the response body, Wasm can load `name` once and pass the string through locals and arguments as an `externref`.
 
-The [WebAssembly JavaScript String Builtins routines](../src/js_string_builtins.wat) use `concat` to join strings and add the UTF-8 byte counts of the operands. Eligible literals come from `wasm:js/string-constants`. When `fetch` takes a single body directly, even the result can skip the ID table. Calls that request a byte response still receive UTF-8 bytes.
+The [WebAssembly JavaScript String Builtins routines](../src/js_string_builtins.wat) use `concat` to join strings and add the UTF-8 byte counts of the operands. Eligible literals come from `wasm:js/string-constants`. A single body can go directly to `fetch` as a JS string. Calls that request a byte response still receive UTF-8 bytes.
 
 JS `length` and `substring` use UTF-16 code units. Ruby character operations use `codePointAt` where needed to advance past a surrogate pair together. Operations on binary strings or malformed UTF-8 can fall back to the original bytes.
 
 ### What Wasm stores
 
-Linear memory cannot store an `externref`. A Ruby object that needs to retain JS text stores a 32-bit ID indexing a request-local JS array. A [String backed by JS](../src/js_string.wat) occupies a 16-byte slot. The pointer `s` used as the Ruby value points just past a prefix word.
+By default, a GC field associated with the Ruby header holds the `externref`. With linear memory the header holds a 32-bit ID indexing a request-local JS array. A [String backed by JS](../src/js_string.wat) occupies a 16-byte slot. The pointer `s` used as the Ruby value points just past a prefix word.
 
 | Location | Contents |
 | --- | --- |
 | `s - 4` | A JS reference marker and the address of the UTF-8 bytes if already materialized |
 | `s + 0` | One byte each for the object kind, Ruby encoding, known UTF-8 validity and frozen state |
 | `s + 4` | Byte count |
-| `s + 8` | Request-local JS string ID |
+| `s + 8` | ASCII flag with WasmGC or request-local JS string ID with linear memory |
 
 Some Wasm literals store their contents immediately after the header. Views over byte spans and JS references can use a [shared pool of slots](../src/split_views.wat) in unused space on the initial Wasm pages. Once the pool fills, it normally grows in blocks of 16 slots.
 
-The [host table](../compiler/ruby/host/text-storage.mjs) holds the JS string, UTF-8 byte count and, when known, character count. If the byte count is unknown, the host skips the ASCII prefix and counts both lengths while checking surrogate pairs in the remainder. Strictly decoded strings already have a byte count, so the host can defer counting characters until requested. For well-formed JS strings, only ASCII has equal UTF-8 byte and UTF-16 code unit counts. The ID carries this ASCII fact.
+Both [GC fields](../src/wasm_compact/request_gc/text.rs) and the [linear-memory host table](../compiler/ruby/host/text-storage.mjs) hold the JS string, UTF-8 byte count and, when known, character count. If the byte count is unknown, the host skips the ASCII prefix and counts both lengths while checking surrogate pairs in the remainder. Strictly decoded strings already have a byte count, so the host can defer counting characters until requested. For well-formed JS strings, only ASCII has equal UTF-8 byte and UTF-16 code unit counts. The runtime caches this property in the header.
 
 ### Reads and writes
 
@@ -108,7 +111,7 @@ A `byteslice` can split a character. The two halves of the four bytes of `"🍓"
 
 ## Crossing the host boundary
 
-Public WIT `string` values require valid UTF-8. A `list<u8>` can carry arbitrary bytes. The matching `app.wasm` and `app.mjs` from a build also use the private `chiburu:text/v2` interface to exchange references. Deploy the two files together.
+Public WIT `string` values require valid UTF-8. A `list<u8>` can carry arbitrary bytes. The matching `app.wasm` and `app.mjs` exchange references through `chiburu:text/v2` with linear memory and through GC fields at frame offsets with WasmGC. Deploy the two files together.
 
 | Boundary | Behavior |
 | --- | --- |
@@ -127,9 +130,23 @@ The [article creation handler](../examples/articles-api/app.rb) passes the HTTP 
 2. The article body limit applies to the UTF-8 bytes after JSON escapes have been resolved. Both `"🍓"` and `"\ud83c\udf53"` contribute four bytes to this limit.
 3. The [JSON serializer](../runtime/host/json/service.mjs) computes the output width including quotes and escapes. Passing that width with the JS reference lets Wasm enforce the frame limit without receiving the entire JSON text.
 
-The JSON argument reserves each string's full UTF-8 width even when it carries a reference. The packaged `generate-value` handler reads the tree synchronously before allocating the reply, so it can read Wasm memory directly and skip copying the reserved space. Custom handlers receive a copy that survives suspension and memory growth. When the binding replaces reference IDs with inline bytes, it writes only to that copy.
+The JSON argument reserves each string's full UTF-8 width even when it carries a reference. The WasmGC adapter skips large reserved spans during transfer. With linear memory the packaged `generate-value` handler reads the tree synchronously before allocating the reply, so it can read Wasm memory directly and skip copying the reserved space. Custom handlers receive a copy that survives suspension and memory growth. When the binding replaces reference IDs with inline bytes, it writes only to that copy.
 
-## Sharing across requests
+## Storing text in WasmGC
+
+With [instance sharing](development.md#wasmgc-instance-sharing), an immutable [GC struct](../src/wasm_compact/request_gc/text.rs) holds the `externref`, the UTF-8 byte count and the character count if known. Ruby headers and WIT frames live in a packed byte array. A separate GC array holds references at the corresponding byte offsets. This works for unaligned fields and requires no JS string IDs.
+
+The index has one entry per 256 bytes in the packed array. The first write in a range allocates 256 reference slots for that range. Growing the packed array grows the index and preserves the existing slots.
+
+For example, `dup` gives a second header a reference to the same immutable value. A subsequent `replace` updates only its target. Two requests can use the same offset because each starts from a different root struct. An external `callBytes` frame with a reference marker fails validation if there is no matching typed field.
+
+When decoding a Rack body, the [host](../build/request_text.mjs) can read an immutable span of its own encoded input frame. When receiving frames from Wasm, it transfers the bytes between large reserved text spans. The full widths still count toward the limit.
+
+To avoid crossing the boundary once per short string, the [WIT codec](../compiler/ruby/host/codec.mjs) validates ordinary host result strings up to 16 UTF-16 code units and writes their UTF-8 bytes into the frame. Ruby can hash D1 column names directly from those bytes. This rule does not apply to Rack input fields or JSON responses whose serializer already computed the byte count.
+
+In the opposite direction, the [JSON writer](../src/js_string_gc.wat) checks UTF-8 validity and includes byte-backed strings up to 16 bytes in the frame. Strings with a JS reference keep that reference regardless of length. Each direction uses the unit of length available to the sender before conversion.
+
+## Sharing across requests with linear memory
 
 The [host binding](../compiler/ruby/host/binding.mjs) reuses the compiled Wasm module and creates a fresh Wasm instance and string table for each request. An ID or heap address from one request cannot identify a string in another.
 

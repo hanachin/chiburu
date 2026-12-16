@@ -1,5 +1,4 @@
-;; The stable representation is the ordinary wire ID. No second table or
-;; guest descriptor is needed. A borrowed string never outlives this request.
+;; A borrowed string never outlives this request.
 (func $js_result_size (param $id i32)(result i32) (call $js_size (local.get $id)))
 (func $js_keep_ref (param $text externref)(param $bytes i32)(result i32)
  (if (i32.gt_s (local.get $bytes)(i32.const 67108864))(then (unreachable)))
@@ -103,7 +102,7 @@
  (if (i32.lt_s (local.get $word)(i32.const 0))(then
    (if (i32.and (local.get $word)(i32.const 0x40000000))(then
      (return (i32.load offset=4 (local.get $cell)))))
-   (return (call $js_chars (i32.and (local.get $word)(i32.const 0x7fffffff))))))
+   (return (call $js_chars (call $js_field (i32.load (local.get $cell))(local.get $word))))))
  (call $js_count (call $js_input (local.get $cell))))
 (func $js_input (param $cell i32)(result i32 i32 externref)
  (local $p i32)(local $word i32)
@@ -111,14 +110,14 @@
  (local.set $word (i32.load (local.get $p)))
  (if (i32.lt_s (local.get $word)(i32.const 0))(then
    (return (i32.const 0)(i32.load offset=4 (local.get $cell))
-     (call $js_get (i32.and (local.get $word)(i32.const 0x7fffffff))))))
+     (call $js_get (call $js_field (local.get $p)(local.get $word))))))
  (call $js_bytes (call $string_from_span (i32.add (local.get $p)(i32.const 4))
    (local.get $word)(i32.const 3))))
 (func $js_seed (param $s i32)(param $text externref)(result i32 i32 externref)
  (local.get $s)(i32.load offset=4 (local.get $s))(local.get $text))
 (func $js_finish (param $s i32)(param $n i32)(param $text externref)(result i32)
  (if (local.get $s)(then (return (local.get $s))))
- (call $js_header (call $js_keep_ref (local.get $text)(local.get $n))(local.get $n)(i32.const 3)))
+ (call $js_result (call $js_keep_ref (local.get $text)(local.get $n))(local.get $n)(i32.const 3)))
 (func $js_add_width (param $n i32)(param $m i32)(result i32)
  (local.set $n (i32.add (local.get $n)(local.get $m)))
  (if (i32.gt_u (local.get $n)(i32.const 67108864))(then (unreachable)))

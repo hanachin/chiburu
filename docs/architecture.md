@@ -109,7 +109,11 @@ sequenceDiagram
     participant W as app.wasm
     participant D as D1
     C->>H: HTTP request
-    H->>W: Create a request-local instance
+    alt WasmGC (default)
+        H->>W: Allocate state on the shared instance with new_request
+    else Linear memory
+        H->>W: Create a request-local instance
+    end
     H->>W: Pass Rack inputs
     W->>W: Run compiled call logic
     opt Database access
@@ -126,11 +130,15 @@ sequenceDiagram
     H-->>C: HTTP response
 ```
 
-Modules that use string builtins resolve `wasm:js-string` and string constants [at compile time](development.md#host-strings). Concatenation can keep intermediate strings as Wasm `externref` values. Ruby heap objects can hold IDs into a JS array.
+Modules that use string builtins resolve `wasm:js-string` and string constants [at compile time](development.md#host-strings). Concatenation can keep intermediate strings as Wasm `externref` values.
 
-The Worker reuses the compiled Wasm module. The [host binding](../compiler/ruby/host/binding.mjs) resolves import names and WIT argument order once per module. Each request binds its own services and gets a fresh Wasm instance and [text reference table](strings.md).
+With [WasmGC instance sharing](development.md#wasmgc-instance-sharing), enabled by default for standalone static AOT apps, the [compiler](../src/wasm_compact/request_gc.rs) adds a struct reference parameter to functions that use request state and to their callers. The [host](../build/request_gc.mjs) shares one instance and creates a fresh struct for each call. The struct holds the allocation cursor, a byte array, [typed fields for JS strings](strings.md#storing-text-in-wasmgc) and a reference to the request's services. Standard builtins keep their original signatures. Each suspended call retains its own reference, so D1 operations can resume in any order.
+
+The WasmGC emitter registers only the function signatures used after adding the request parameter. Multi-value blocks use the same type index space. Reads and writes in the packed array share checked accessors using the offset recorded on each instruction. For frequent operations such as reading a string header’s length, the emitter assigns a short function index to an accessor with that offset fixed.
 
 The app receives input through `call(env)` and returns a Rack response. When the app uses D1, JavaScript makes the database call and passes the result back to Wasm.
+
+With linear memory, the Worker reuses the compiled Wasm module. The [host binding](../compiler/ruby/host/binding.mjs) resolves import names and WIT argument order once per module. Each request binds its own services and gets a fresh Wasm instance and [text reference table](strings.md).
 
 - [Web applications](app.md)
 - [Cloudflare D1](cloudflare-d1.md)

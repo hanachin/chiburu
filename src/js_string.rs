@@ -1,6 +1,9 @@
-//! Instance-local JS text storage for native AOT Host results.
-use crate::wasm_commands::Code;
+//! Request-local JS text storage for native AOT Host results.
+//! The field intrinsics survive optimization as calls. Request GC lowering
+//! replaces them with typed accesses and keeps the standard builtin ABI.
 use crate::host::Scalar;
+use crate::wasm_commands::Code;
+use crate::wasm_compact::request_gc_enabled;
 
 pub(crate) fn contains_text(kind: &Scalar) -> bool {
     match kind {
@@ -14,7 +17,21 @@ pub(crate) fn contains_text(kind: &Scalar) -> bool {
 
 #[chiburu_wasm_templates::lower]
 pub(crate) fn imports() -> Code {
-    r#"
+    let mut imports = if request_gc_enabled() {
+        r#"
+(import "chiburu:field/v1" "put" (func $field_put (param i32 externref i32 i32)))
+(import "chiburu:field/v1" "copy" (func $field_copy (param i32 i32)))
+(import "chiburu:field/v1" "characters" (func $field_chars (param i32)(result i32)))
+(import "chiburu:bridge/v1" "reserve" (func $reserve_text (param i32 i32)))
+(import "chiburu:field/v1" "get" (func $field_get (param i32)(result externref)))
+(import "chiburu:field/v1" "width" (func $field_width (param i32)(result i32)))
+(import "chiburu:bridge/v1" "write" (func $write_ref (param externref i32 i32)))
+(import "chiburu:bridge/v1" "offer" (func $offer_ref (param externref i32 i32)(result i32)))
+(import "chiburu:bridge/v1" "measure" (func $measure_ref (param externref)(result i32)))
+(import "chiburu:bridge/v1" "decode-ref" (func $js_decode_ref (param i32 i32)(result externref)))
+"#
+    } else {
+        r#"
 (import "chiburu:text/v2" "size" (func $js_size (param i32)(result i32)))
 (import "chiburu:text/v2" "write" (func $js_write (param i32 i32 i32)))
 (import "chiburu:text/v2" "response-body" (func $js_response_body (param i32 i32)(result i32)))
@@ -23,6 +40,10 @@ pub(crate) fn imports() -> Code {
 (import "chiburu:text/v2" "borrow-ref" (func $js_get (param i32)(result externref)))
 (import "chiburu:text/v2" "spill-ref" (func $js_spill (param externref i32)(result i32)))
 (import "chiburu:text/v2" "response-ref" (func $js_response_ref (param externref i32)(result i32)))
+"#
+    };
+    imports.push_str(
+        r#"
 (import "wasm:js-string" "equals" (func $bi_equals (param externref externref)(result i32)))
 (import "wasm:js-string" "test" (func $bi_test (param externref)(result i32)))
 (import "wasm:js-string" "concat" (func $bi_concat (param externref externref)(result (ref extern))))
@@ -30,49 +51,90 @@ pub(crate) fn imports() -> Code {
 (import "wasm:js-string" "charCodeAt" (func $bi_unit (param externref i32)(result i32)))
 (import "wasm:js-string" "codePointAt" (func $bi_point (param externref i32)(result i32)))
 (import "wasm:js-string" "substring" (func $bi_substring (param externref i32 i32)(result (ref extern))))
-"#
+"#,
+    );
+    imports
 }
 
 #[chiburu_wasm_templates::lower]
-pub(crate) fn decode_import() -> Code { r#"
+pub(crate) fn decode_import() -> Code {
+    r#"
 (import "chiburu:text/v2" "decode" (func $js_decode (param i32 i32)(result i32)))
-"# }
+"#
+}
 
 // A JS serializer must decode inline bytes to quote them. Perform that
 // conversion only in the copy pass, once the entire tree fits. Reserve
 // the original width and reject invalid text before any provider runs.
 #[chiburu_wasm_templates::lower]
 pub(crate) fn json_writer(js_decode: bool) -> Code {
-    let text = if js_decode { r#"
+    let text = if js_decode && request_gc_enabled() {
+        r#"
+   (if (local.get $p)(then
+    (br_if $bad (i32.eqz (call $js_send_json
+     (i32.add (local.get $p)(i32.const 1))(local.get $v)(local.get $count))))))"#
+    } else if js_decode {
+        r#"
    (if (local.get $p)(then
     (local.set $item (call $js_id (local.get $v)))
     (if (i32.eqz (local.get $item))(then
      (local.set $item (call $js_decode (call $js_operand (local.get $v))(local.get $count)))
      (br_if $bad (i32.eqz (local.get $item)))))
-    (i32.store offset=1 (local.get $p)(i32.or (local.get $item)(i32.const 0x80000000)))))"# }
-    else { r#"
+    (i32.store offset=1 (local.get $p)(i32.or (local.get $item)(i32.const 0x80000000)))))"#
+    } else {
+        r#"
    (if (local.get $p)
     (then (drop (call $put_host_text (i32.add (local.get $p)(i32.const 1))(local.get $v))))
-    (else (br_if $bad (i32.eqz (call $host_text_valid (local.get $v))))))"# };
+    (else (br_if $bad (i32.eqz (call $host_text_valid (local.get $v))))))"#
+    };
     include_str!("json_value.wat").replace(";; JSON_WRITE_TEXT", text)
 }
 
 // Convert an unproven byte span just once, before invoking the service.
 // A temporary header keeps the original Ruby string and its aliases intact.
 #[chiburu_wasm_templates::lower]
-pub(crate) fn prepare_text() -> Code { r#"
+pub(crate) fn prepare_text() -> Code {
+    r#"
 (func $prepare_host_text (param $s i32)(result i32)(local $id i32)(local $n i32)
  (if (call $js_id (local.get $s))(then (return (local.get $s))))
  (local.set $n (i32.load offset=4 (local.get $s)))
  (local.set $id (call $js_decode (call $js_operand (local.get $s))(local.get $n)))
  (if (i32.eqz (local.get $id))(then (return (i32.const 0))))
- (call $js_header (local.get $id)(local.get $n)(i32.const 3)))
-"# }
+ (call $js_result (local.get $id)(local.get $n)(i32.const 3)))
+"#
+}
 
 #[chiburu_wasm_templates::lower]
 pub(crate) fn runtime(view_pool: bool, literal_end: usize) -> Code {
-    let mut runtime = include_str!("js_string.wat")
-        .replace(";; LITERAL_END", &format!("(i32.const {literal_end})"));
+    let mut runtime =
+        include_str!("js_string.wat").replace(";; LITERAL_END", &format!("(i32.const {literal_end})"));
+    if request_gc_enabled() {
+        runtime = runtime
+            .replace(";; JS_OWNER", "(i32.or (local.get $s)(i32.load offset=8 (local.get $s)))")
+            .replace(
+                ";; JS_SEND",
+                "(call $js_send (local.get $p)(local.get $id)(i32.load offset=4 (local.get $s)))",
+            );
+        runtime.push_str(include_str!("js_string_gc.wat"));
+        runtime.push_str(
+            "(func $js_field (param $p i32)(param $word i32)(result i32)(local.get $p))
+          (func $js_result (param $s i32)(param $n i32)(param $tag i32)(result i32)(local.get $s))",
+        );
+    } else {
+        runtime = runtime.replace(";; JS_OWNER", "(i32.load offset=8 (local.get $s))").replace(
+            ";; JS_SEND",
+            "(i32.store (local.get $p)(i32.or (local.get $id)(i32.const 0x80000000)))",
+        );
+        runtime.push_str(
+            "(func $js_field (param $p i32)(param $word i32)(result i32)
+          (i32.and (local.get $word)(i32.const 0x7fffffff)))
+          (func $js_header (param $id i32)(param $n i32)(param $tag i32)(result i32)(local $p i32)
+            (local.set $p (call $js_new (local.get $n)(local.get $tag)))
+            (i32.store offset=8 (local.get $p)(local.get $id))(local.get $p))
+          (func $js_result (param $s i32)(param $n i32)(param $tag i32)(result i32)
+            (call $js_header (local.get $s)(local.get $n)(local.get $tag)))",
+        );
+    }
     runtime.push_str(include_str!("js_string_builtins.wat"));
     if view_pool {
         runtime.replace(";; JS_HEADER_SLOT", "(br_if $ready (local.tee $p (call $string_view_slot)))")
@@ -81,11 +143,32 @@ pub(crate) fn runtime(view_pool: bool, literal_end: usize) -> Code {
     }
 }
 #[chiburu_wasm_templates::lower]
-pub(crate) fn substitution_import() -> crate::wasm_commands::Code { r#"
+pub(crate) fn substitution_import() -> crate::wasm_commands::Code {
+    if request_gc_enabled() {
+        return r#"
+(import "chiburu:bridge/v1" "substitute-ascii" (func $sub_ref (param externref i32 i32)(result externref i32 i32)))
+"#;
+    }
+    r#"
 (import "chiburu:text/v2" "substitute-ascii" (func $js_substitute_ascii (param i32 i32)(result i32 i32 i32)))
-"# }
+"#
+}
 #[chiburu_wasm_templates::lower]
-pub(crate) fn substitute() -> crate::wasm_commands::Code { r#"
+pub(crate) fn substitute() -> crate::wasm_commands::Code {
+    if request_gc_enabled() {
+        return r#"
+ (local $text externref)
+ (if (local.get $ascii)(then
+  (if (call $js_id (local.get $s))(then
+   (call $sub_ref (call $field_get (local.get $s))(i32.load offset=4 (local.get $s))(local.get $table))
+   (local.set $width)(local.set $last)(local.set $text)
+   (local.set $out (local.get $s))
+   (if (i32.ge_s (local.get $last)(i32.const 0))(then
+     (local.set $out (call $js_new (local.get $width)(i32.load16_u (local.get $s))))
+     (call $attach_ref (local.get $out)(local.get $text)(local.get $width))))
+   (return (call $byte_substitution_result (local.get $out)(local.get $last)))))))"#;
+    }
+    r#"
  (if (local.get $ascii)(then
   (if (local.tee $out (call $js_id (local.get $s)))(then
    (call $js_substitute_ascii (local.get $out)(local.get $table))
@@ -94,26 +177,40 @@ pub(crate) fn substitute() -> crate::wasm_commands::Code { r#"
     (if (result i32) (i32.lt_s (local.get $last)(i32.const 0))
      (then (local.get $s))
      (else (call $js_header (local.get $out)(local.get $width)(i32.load16_u (local.get $s)))))
-    (local.get $last)))))))"# }
+    (local.get $last)))))))"#
+}
 #[chiburu_wasm_templates::lower]
-pub(crate) fn replace() -> crate::wasm_commands::Code { r#"
+pub(crate) fn replace() -> crate::wasm_commands::Code {
+    let update = if request_gc_enabled() {
+        "(call $field_copy (local.get $target)(local.get $source))"
+    } else {
+        Code::new()
+    };
+    let code = r#"
  (if (call $js_id (local.get $source))(then
   (i32.store (i32.sub (local.get $target)(i32.const 4))(i32.load (i32.sub (local.get $source)(i32.const 4))))
   (i32.store offset=4 (local.get $target)(i32.load offset=4 (local.get $source)))
   (i32.store offset=8 (local.get $target)(i32.load offset=8 (local.get $source)))
-  (return)))"# }
+  ;; JS_UPDATE
+  (return)))"#;
+    code.replace(";; JS_UPDATE", update)
+}
 
 #[chiburu_wasm_templates::lower]
 pub(crate) fn reader(enabled: bool) -> Code {
-    let reference = if enabled { r#"
+    let reference = if enabled {
+        r#"
  (local.set $word (i32.load (local.get $cursor)))
  (if (i32.lt_s (local.get $word)(i32.const 0))(then
-  (local.set $p (i32.and (local.get $word)(i32.const 0x7fffffff)))
+  (local.set $p (call $js_field (local.get $cursor)(local.get $word)))
   (local.set $n (call $js_size (local.get $p)))
   (if (i32.gt_u (local.get $n)(i32.const 1048576))
     (then (return (i32.const 0)(local.get $cursor)(i32.const 0))))
   (return (call $js_header (local.get $p)(local.get $n)(i32.const 3))
-    (i32.add (local.get $cursor)(i32.const 4))(i32.const 1))))"# } else { Code::new() };
+    (i32.add (local.get $cursor)(i32.const 4))(i32.const 1))))"#
+    } else {
+        Code::new()
+    };
     include_str!("host_text_read.wat").replace(";; JS_STRING_REFERENCE", reference)
 }
 
@@ -140,7 +237,7 @@ pub(crate) fn scalar_runtime(source: &Code) -> Code {
         .replace(";; JS_EQUAL", "(if (i32.or (call $js_only (local.get $a))(call $js_only (local.get $b)))
           (then (return (call $js_compare (local.get $a)(local.get $b)))))")
         .replace(";; JS_CONCAT", "(if (local.tee $p (call $js_join (local.get $a)(local.get $b)))
-          (then (return (call $js_header (local.get $p)(i32.add (local.get $na)(local.get $nb))(i32.const 3)))))")
+          (then (return (call $js_result (local.get $p)(i32.add (local.get $na)(local.get $nb))(i32.const 3)))))")
 }
 
 #[chiburu_wasm_templates::lower]
@@ -148,7 +245,8 @@ pub(crate) fn request_fields(fixed: bool) -> Code {
     // Do not double the 8192-entry hash table for an open contract.
     let source = include_str!("js_request_fields.wat");
     if fixed {
-        source.replace(";; STORE_REQUEST_WIDTH", "(i32.store offset=4 (local.get $cell)(local.get $width))")
+        source
+            .replace(";; STORE_REQUEST_WIDTH", "(i32.store offset=4 (local.get $cell)(local.get $width))")
             .replace(";; REQUEST_WIDTH", "(i32.load offset=4 (local.get $cell))")
     } else {
         source.replace(";; REQUEST_WIDTH", "(call $js_size (local.get $id))")

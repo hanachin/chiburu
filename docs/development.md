@@ -42,7 +42,7 @@ Set `APP` and `BUILD_DIR` for these commands. See also the [Ruby compiler layout
 
 ## Host strings
 
-[Ruby string architecture](strings.md) describes how the compiler and runtime choose between JS references and Wasm bytes, check validity and build HTTP responses. Deploy `app.wasm` and `app.mjs` from the same build because they share the private `chiburu:text/v2` interface.
+[Ruby string architecture](strings.md) describes how the compiler and runtime choose between JS references and Wasm bytes, check validity and build HTTP responses. Deploy `app.wasm` and `app.mjs` from the same build because they share a private interface for request state and string transfers.
 
 The generated `instantiate(bytes)` in `app.mjs` enables WebAssembly JavaScript String Builtins and string constants when needed. If you compile and reuse the module yourself, enable both at compile time.
 
@@ -56,4 +56,14 @@ const app = await instantiate(module);
 
 For Wasm imported as an ES module in Cloudflare Workers, enable `wasm_esm_integration_builtins` as in the [example configuration](../examples/hello/cloudflare.config.ts). To target an engine without these builtins, set `CHIBURU_JS_STRINGS=0` at build time to use byte strings only.
 
-`rake check:host_strings` compares both the JS reference and byte-only configurations with CRuby. For the JS configuration it also checks which operations materialize bytes in Wasm.
+`rake check:host_strings` compares three builds with CRuby. It covers the default build and the linear-memory builds with and without JS references. For both builds using references it also checks which operations materialize bytes in Wasm.
+
+## WasmGC instance sharing
+
+`rake static:release` targets WasmGC by default for standalone `static-aot` apps. Pass the same `WebAssembly.Module` to the generated adapter's `instantiate` function to share one instance even across different service bindings. When starting with bytes, reuse the returned app.
+
+This configuration uses no linear memory or mutable globals. Ruby objects live at offsets within a private GC array allocated for each request. JS strings live in [per-request GC fields](strings.md#storing-text-in-wasmgc) as `externref` values. Use the same compilation options for String Builtins and string constants as above. Add `CHIBURU_JS_STRINGS=0` for a shared instance using only byte strings. Both configurations copy bytes across the host boundary and when growing the array.
+
+In `release.json`, `request_storage` is `wasm-gc` and `mutable_globals` is empty. Run `rake check:request_gc` to resume suspended Articles API requests out of order and verify instance sharing across HTTP requests in workerd.
+
+For engines without WasmGC, set `CHIBURU_REQUEST_GC=0` when building. This selects linear memory and one instance per request. The `CHIBURU_JS_STRINGS` setting is independent. Builds that integrate with the VM retain linear memory. Set `CHIBURU_REQUEST_GC=1` explicitly to reject builds that require an incompatible execution mode.

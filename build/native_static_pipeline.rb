@@ -50,7 +50,7 @@ module ChiburuBuild
                            CHIBURU_REGEXP_BULK CHIBURU_REGEXP_NODE CHIBURU_URI_HOST CHIBURU_RETURNING_STRING
                            CHIBURU_VM_TIME_FORMAT CHIBURU_VM_EXPERIMENTS CHIBURU_STATIC_DIAGNOSTICS
                            CHIBURU_STATIC_PURE_SUMMARIES CHIBURU_STATIC_VERBOSE CHIBURU_STATIC_LOG_INTERVAL
-                           CHIBURU_STATIC_SHARE_EXCEPTION_ARGUMENTS CHIBURU_STATIC_SHARE_FRAME_FILES CHIBURU_JS_STRINGS
+                           CHIBURU_STATIC_SHARE_EXCEPTION_ARGUMENTS CHIBURU_STATIC_SHARE_FRAME_FILES CHIBURU_JS_STRINGS CHIBURU_REQUEST_GC
                            CHIBURU_STATIC_INLINE_INITIAL_ARRAYS
                            CHIBURU_STATIC_NATIVE_REUSE CHIBURU_PROJECTED_ARRAY_RESULTS
                            CHIBURU_TRIAL_ARRAY_DOMAIN_DEPENDENCIES CHIBURU_STATIC_METHOD_RESUME CHIBURU_TRIAL_METHOD_RESUME
@@ -180,9 +180,10 @@ module ChiburuBuild
     # Each Binaryen output is decoded once. Keep the winning compiler
     # process alive across selection, inlining and final layout.
     class OptimizerTrial
-      def initialize(compiler, input, root:)
+      def initialize(compiler, input, root:, request_gc:)
         @log = "#{input}.trial.log"
-        @pipe = IO.popen([compiler, '--optimizer-trial', input], 'r+', chdir: root, err: @log)
+        env = {'CHIBURU_REQUEST_GC' => request_gc ? '1' : '0'}
+        @pipe = IO.popen(env, [compiler, '--optimizer-trial', input], 'r+', chdir: root, err: @log)
       end
 
       def step(operation, output)
@@ -206,7 +207,7 @@ module ChiburuBuild
       ENV['CHIBURU_JS_STRINGS'] == '0' ? [] : %w[--enable-reference-types]
     end
 
-    def self.compact_after_inlining(compiler, optimizer, input, trial, directory, node:, root:, environment:,
+    def self.compact_after_inlining(compiler, optimizer, input, trial, directory, node:, root:, environment:, request_gc:,
                                     flags: LATE_INLINE_FLAGS, rounds: LATE_INLINE_ROUNDS, fallback_flags: nil)
       validator = File.join(__dir__, 'native_static_optimizer_validation.mjs')
       reports = []
@@ -219,7 +220,7 @@ module ChiburuBuild
           run([optimizer, input, *flags, *string_features, '-o', inlined],
               File.join(directory, "late-#{round}-inline.log"), root: root, environment: environment)
           # Inlining can grow the intermediate Wasm while exposing code that Chiburu can share.
-          attempt = OptimizerTrial.new(compiler, inlined, root: root)
+          attempt = OptimizerTrial.new(compiler, inlined, root: root, request_gc: request_gc)
           summary = attempt.step('compact', candidate)
           accepted = File.size(candidate) < File.size(input)
           if accepted
@@ -274,6 +275,11 @@ module ChiburuBuild
       at_exit { lock.close }
 
       vm_experiments = ENV['CHIBURU_VM_EXPERIMENTS'] == '1'
+      # VM operations can share the caller's linear memory. Native releases
+      # use an isolated GC activation even when JS strings are disabled.
+      vm_build = vm_experiments || Rake.application.top_level_tasks.include?('static:entry-dispatch')
+      request_storage = ENV.fetch('CHIBURU_REQUEST_GC', vm_build ? '0' : '1')
+      raise 'CHIBURU_REQUEST_GC must be 0 or 1' unless %w[0 1].include?(request_storage)
       check_vm_policy = lambda do |proof|
         next if vm_experiments
         if proof['returning_string'] || proof['vm_time_format'] ||
@@ -300,6 +306,7 @@ module ChiburuBuild
         settings['CHIBURU_STATIC_SHARE_EXCEPTION_ARGUMENTS'] ||= '1'
         settings['CHIBURU_STATIC_SHARE_FRAME_FILES'] ||= '1'
         settings['CHIBURU_JS_STRINGS'] ||= '1'
+        settings['CHIBURU_REQUEST_GC'] = request_storage
         settings['CHIBURU_STATIC_VERBOSE'] ||= ENV['STATIC_VERBOSE']
         # Resolve the Node binary just as the compiler does for source Regexp queries.
         settings['CHIBURU_REGEXP_NODE'] ||= ENV['NODE'] || ENV.fetch('PATH', '').split(File::PATH_SEPARATOR)
@@ -434,11 +441,14 @@ module ChiburuBuild
         validator = File.join(__dir__, 'native_static_optimizer_validation.mjs')
         proof = read_json(manifest)
         static_aot = proof['execution_backend'] == 'static-aot' && proof['schema'] != 'returning-operation-aot-v1'
+        raise 'request GC requires static AOT' if !static_aot && ENV['CHIBURU_REQUEST_GC'] == '1'
+        request_gc = static_aot && request_storage == '1'
+        verification = request_gc ? '--request-gc' : '--sealed'
         optimizer, optimizer_env = optimizer_identity(root)
         unless optimizer
           raise 'invalid native release artifacts' unless artifacts_valid.call(proof)
           selected_wasm = File.join(compiled, 'app.checked.wasm')
-          run([node, validator, wasm, selected_wasm, '--sealed'], File.join(static, 'optimize-validation.log'), root: root)
+          run([node, validator, wasm, selected_wasm, verification], File.join(static, 'optimize-validation.log'), root: root)
           run([node, measure, selected_wasm, File.join(compiled, 'app.size.json')], File.join(static, 'size.log'), root: root)
           next
         end
@@ -460,7 +470,7 @@ module ChiburuBuild
                     'share_frame_files' => ENV.fetch('CHIBURU_STATIC_SHARE_FRAME_FILES', '1'),
                     'binaryen_cores' => optimizer_env.fetch('BINARYEN_CORES', ENV['BINARYEN_CORES']),
                     'profiles' => profiles, 'compactor_sha256' => digest(compiler),
-                    'native_candidate' => static_aot,
+                    'native_candidate' => static_aot, 'request_gc' => request_gc,
                     'final_inline_calls' => static_aot ? 'size_nonincreasing' : false,
                     'late_inlining' => static_aot ? [LATE_INLINE_FLAGS, LATE_INLINE_ROUNDS] : nil,
                     'late_function_sharing' => static_aot ?
@@ -491,7 +501,7 @@ module ChiburuBuild
                   run([optimizer.fetch('executable'), input, *flags, '-o', binaryen],
                       File.join(static, "optimize-#{name}.log"), root: root, environment: optimizer_env)
                 end
-                session = OptimizerTrial.new(compiler, flags ? binaryen : input, root: root)
+                session = OptimizerTrial.new(compiler, flags ? binaryen : input, root: root, request_gc: request_gc)
                 sessions << session
                 summary = session.step('compact', candidate)
                 run([node, validator, wasm, candidate],
@@ -522,13 +532,13 @@ module ChiburuBuild
               candidate = final
               candidate, trial, details['late_inlining'] = compact_after_inlining(
                 compiler, optimizer.fetch('executable'), candidate, trial, temp,
-                node: node, root: root, environment: optimizer_env,
+                node: node, root: root, environment: optimizer_env, request_gc: request_gc,
               )
               sharing = File.join(temp, 'similar-functions')
               Dir.mkdir(sharing)
               candidate, trial, details['late_function_sharing'] = compact_after_inlining(
                 compiler, optimizer.fetch('executable'), candidate, trial, sharing,
-                node: node, root: root, environment: optimizer_env,
+                node: node, root: root, environment: optimizer_env, request_gc: request_gc,
                 flags: LATE_FUNCTION_SHARING_FLAGS, rounds: LATE_FUNCTION_SHARING_ROUNDS,
                 fallback_flags: LATE_SINGLE_CALLER_FLAGS,
               )
@@ -537,7 +547,7 @@ module ChiburuBuild
             checked = File.join(temp, 'checked.wasm')
             layout = File.join(temp, 'global-layout.json')
             result = trial.step(static_aot ? 'finish' : 'seal', checked)
-            run([node, validator, candidate, checked, '--sealed'], File.join(static, 'sealed-validation.log'), root: root)
+            run([node, validator, candidate, checked, verification], File.join(static, 'sealed-validation.log'), root: root)
             File.write(layout, JSON.generate(result.fetch('layout')) + "\n")
             details['finalization'] = result.fetch('report')
             File.write(report, JSON.generate(details.merge(
@@ -584,6 +594,7 @@ module ChiburuBuild
         begin
           Rake::Task['static:compile'].invoke
         rescue EntryVmRequired
+          raise if ENV['CHIBURU_REQUEST_GC'] == '1'
           build_reference.call('release', 'standalone-rack', '--full-rack-reference', 'wit_call',
                                ENTRY_VM_REQUIRED_REASON)
           next

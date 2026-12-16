@@ -101,14 +101,24 @@ function readImmediate(r, op) {
     r.u32();
     r.u32();
   } else if (op === 0x43 || op === 0x44) r.take(op === 0x43 ? 4 : 8);
-  else if (op === 0xfc) {
+  else if (op === 0xfb) {
+    // Request GC uses concrete struct and array types. The type section
+    // stays intact. Read only the immediates used by the generated subset.
+    const sub = r.u32();
+    if (sub === 15) return sub; // array.len
+    if (![0, 2, 5, 7, 11, 13, 14, 16, 17, 18].includes(sub)) throw Error('Unsupported GC opcode ' + sub);
+    const type = r.u32();
+    if ([2, 5, 17, 18].includes(sub)) r.u32();
+    // Only the packed arena (type 0) measures lengths in bytes.
+    return type === 0 ? sub : undefined;
+  } else if (op === 0xfc) {
     const sub = r.u32();
     if (sub === 15) { r.u32(); return sub; }
     if (sub < 8 || sub > 11) throw Error('Unsupported bulk opcode ' + sub);
     r.u32();
     if (sub === 8 || sub === 10) r.u32();
     return sub;
-  } else if (![0, 1, 5, 11, 15, 26, 27].includes(op) && !(op >= 0x45 && op <= 0xc4)) {
+  } else if (![0, 1, 5, 11, 15, 26, 27, 0xd1, 0xd4].includes(op) && !(op >= 0x45 && op <= 0xc4)) {
     throw Error('Unsupported Wasm opcode 0x' + op.toString(16));
   }
 }
@@ -118,6 +128,8 @@ const extraCounter = new Map([[0x11, 'indirect_calls'], [0x41, 'i32_constants'],
   [0x20, 'local_reads'], [0x21, 'local_writes'], [0x22, 'local_writes'],
   [0x23, 'global_reads'], [0x24, 'global_writes'], [0x40, 'grow_pages_requested']]);
 const bulk = new Map([[8, 'init_bytes'], [10, 'copy_bytes'], [11, 'fill_bytes']]);
+
+const arena = new Map([[13, 'loads'], [14, 'stores'], [16, 'fill_bytes'], [17, 'copy_bytes'], [18, 'init_bytes']]);
 
 function instrumentCode(payload, increment, imports, constants, textCalls) {
   const r = new Reader(payload);
@@ -129,7 +141,9 @@ function instrumentCode(payload, increment, imports, constants, textCalls) {
     const groups = body.u32();
     for (let j = 0; j < groups; j++) {
       body.u32();
-      assert.ok([0x7f, 0x7e, 0x7d, 0x7c, 0x6f].includes(body.byte()), 'Unsupported local type');
+      const type = body.byte();
+      if (type === 0x63 || type === 0x64) body.skipSigned();
+      else assert.ok([0x7f, 0x7e, 0x7d, 0x7c, 0x6f].includes(type), 'Unsupported local type');
     }
     const code = [original.subarray(0, body.pos)];
     while (body.pos < original.length) {
@@ -141,6 +155,7 @@ function instrumentCode(payload, increment, imports, constants, textCalls) {
       if (op === 0x10) field = imports[arg] ?? 'internal_calls';
       if (op >= 0x28 && op <= 0x3e) field = op < 0x36 ? 'loads' : 'stores';
       if (op === 0xfc) field = bulk.get(arg);
+      if (op === 0xfb) field = arena.get(arg);
       if (field) code.push(increment[field]);
       if (op === 0x10 && textCalls[arg]) code.push(increment[textCalls[arg]]);
       if (op === 0x23 && arg < constants) code.push(increment.string_constants);
@@ -151,6 +166,14 @@ function instrumentCode(payload, increment, imports, constants, textCalls) {
   }
   r.end();
   return Buffer.concat(bodies);
+}
+
+// Only for sequential measurements on an instrumented copy. A production
+// shared instance has no counter globals.
+export function resetCounters(exports) {
+  for (const [name, counter] of Object.entries(exports)) {
+    if (name.startsWith(prefix)) counter.value = 0n;
+  }
 }
 
 export function instrument(raw) {
@@ -169,11 +192,13 @@ export function instrument(raw) {
   const calls = imports.map(i => i.module === 'wasm:js-string' ? 'builtin_' + i.name : 'host_calls');
   const textCounters = new Map([['borrow-ref', 'string_borrows'], ['spill-ref', 'string_results'],
     ['response-ref', 'string_offers']]);
-  const textCalls = imports.map(i => i.module === 'chiburu:text/v2' && textCounters.get(i.name));
+  const textCalls = imports.map(i => i.module === 'chiburu:bridge/v1' && i.name === 'offer'
+    ? 'string_offers' : i.module === 'chiburu:text/v2' && textCounters.get(i.name));
   const counters = [...new Set([...commonCounters, ...calls, ...textCalls.filter(Boolean)])];
   if (constants) counters.push('string_constants');
   if (calls.includes('builtin_concat') && !counters.includes('string_results')) counters.push('string_results');
-  const first = constants + new Reader(sections.get(6)).u32();
+  const originalGlobals = sections.get(6) ?? uleb(0);
+  const first = constants + new Reader(originalGlobals).u32();
   const scratch = first + counters.length;
   const increment = {}, globals = [], exports = [];
   for (const [i, name] of counters.entries()) {
@@ -188,10 +213,16 @@ export function instrument(raw) {
       : Buffer.concat([indexed(0x23, id), Buffer.from([0x42, 1, 0x7c]), indexed(0x24, id)]);
   }
   globals.push(Buffer.from([0x7f, 1, 0x41, 0, 0x0b]));
-  sections.set(6, appendEntries(sections.get(6), globals));
+  const instrumentedGlobals = appendEntries(originalGlobals, globals);
+  if (sections.has(6)) sections.set(6, instrumentedGlobals);
   sections.set(7, appendEntries(sections.get(7), exports));
   sections.set(10, instrumentCode(sections.get(10), increment, calls, constants, textCalls));
-  const wasm = Buffer.concat([raw.subarray(0, 8), ...Array.from(sections, ([id, bytes]) => section(id, bytes))]);
+  const output = [raw.subarray(0, 8)];
+  for (const [id, bytes] of sections) {
+    if (id === 7 && !sections.has(6)) output.push(section(6, instrumentedGlobals));
+    output.push(section(id, bytes));
+  }
+  const wasm = Buffer.concat(output);
   assert.ok(WebAssembly.validate(wasm), 'Invalid instrumented module');
   return {wasm, metadata};
 }

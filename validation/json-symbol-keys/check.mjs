@@ -10,7 +10,9 @@ import {textStorage} from "../../compiler/ruby/host/text-storage.mjs";
 
 const path = resolve(process.argv[2]);
 const {instantiate} = await import(pathToFileURL(join(path, "app.mjs")));
-const module = await WebAssembly.compile(await readFile(join(path, "app.wasm")), stringOptions);
+const gc = process.argv.includes("--gc");
+const wasm = await readFile(join(path, "app.wasm"));
+const module = await WebAssembly.compile(wasm, stringOptions);
 const app = await instantiate(module);
 const decoder = new TextDecoder();
 
@@ -57,6 +59,13 @@ const writes = [], sizes = [], treeCopies = [];
 let heap;
 const useReferences = !process.argv.includes("--byte-strings");
 const restore = observeInstances({instance: value => { heap = value.exports; }, imports: imports => {
+  if (gc) {
+    const bridge = imports["chiburu:bridge/v1"];
+    const {write, reserve} = bridge;
+    bridge.write = (text, p, n, state) => { writes.push(n); return write(text, p, n, state); };
+    bridge.reserve = (p, n, state) => { sizes.push(n); return reserve(p, n, state); };
+    return;
+  }
   // Count copies only while the built-in serializer reads the guest tree.
   // The public Rack result still owns its bytes.
   const json = imports["chiburu:json-values/json@0.1.0"];
@@ -92,17 +101,19 @@ const restore = observeInstances({instance: value => { heap = value.exports; }, 
   }
 }});
 try {
-  const reply = await request("/strings", Buffer.from(payload));
+  // A shared instance is already linked for the original module.
+  const observed = gc ? await instantiate(wasm) : app;
+  const reply = await observed.call({...fields, PATH_INFO: "/strings", QUERY_STRING: Buffer.from(payload)});
   assert.equal(decoder.decode(reply.body), payload);
   assert.equal(sizes.includes(Buffer.byteLength(leaf)), useReferences, "JSON string reference");
   assert.ok(!writes.includes(Buffer.byteLength(leaf)), "JSON leaf materialized in Wasm");
   writes.length = 0;
-  const response = await app.fetch(new Request("https://example.org/strings"),
+  const response = await observed.fetch(new Request("https://example.org/strings"),
     {fields: {PATH_INFO: "/strings", QUERY_STRING: payload}});
   assert.equal(response.headers.get("content-type"), "application/json");
   assert.equal(await response.text(), payload);
   assert.ok(!writes.includes(Buffer.byteLength(payload)), "fetch materialized the JSON reply in Wasm");
-  assert.deepEqual(treeCopies, [0, 0], "built-in JSON generation copied guest bytes");
+  if (!gc) assert.deepEqual(treeCopies, [0, 0], "built-in JSON generation copied guest bytes");
 } finally {
   restore();
 }
@@ -141,7 +152,7 @@ assert.equal(decoder.decode(reply.body), payload);
   const override = async (storage, bytes) => {
     retained = bytes;
     await Promise.resolve();
-    memory.grow(0); // Detach the previous buffer without requiring extra pages.
+    if (!gc) memory.grow(0); // Detach the previous buffer without requiring extra pages.
     const generate = json["generate-value"];
     return storage ? generate.withTextStorage(storage, bytes) : generate(bytes);
   };
