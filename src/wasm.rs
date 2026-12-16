@@ -82,6 +82,7 @@ impl Transfers<'_> {
 }
 
 mod frozen_literals;
+mod js_text;
 mod array_tuples;
 mod request_index;
 use frozen_literals::FrozenLiterals;
@@ -132,6 +133,7 @@ pub(crate) struct Emitter<'a> {
     structured_heap_runtime: bool,
     scalar_header_loads: usize,
     pub(crate) wit_outputs: crate::wit_output::Outputs,
+    js_text: js_text::Text,
     pub(crate) js_target: bool,
     pub(crate) js_strings: bool,
     pub(crate) host_frames: crate::host_frames::Frames,
@@ -157,6 +159,7 @@ pub(crate) struct Emitter<'a> {
     needs_hash_merge: bool,
     needs_table_substitution: bool,
     needs_byte_substitution: bool,
+    pub(crate) needs_js_decode: bool,
     needs_js_byte_substitution: bool,
     pub(crate) needs_bulk_substitution: bool,
     needs_compact_substitution: bool,
@@ -180,6 +183,7 @@ pub(crate) struct Emitter<'a> {
     needs_sha256: bool,
     needs_ascii_case_variants: bool,
     needs_string_boundaries: bool,
+    needs_utf8_length: bool,
     needs_string_repeat: bool,
     needs_non_ascii_octet: bool,
     needs_string_padding: bool,
@@ -215,10 +219,11 @@ impl<'a> Emitter<'a> {
         data[24..28].copy_from_slice(&2u32.to_le_bytes());
         data[28..32].copy_from_slice(&1u32.to_le_bytes());
         for (p, s) in [(EMPTY_STRING_ADDRESS, ""), (TRUE_STRING_ADDRESS, "true"), (FALSE_STRING_ADDRESS, "false")] {
-            data[p..p + 4].copy_from_slice(&(3u32 | ((Encoding::Ascii as u32) << 8)).to_le_bytes());
+            data[p..p + 4].copy_from_slice(&(crate::string_mutability::literal_tag(s.as_bytes()) | ((Encoding::Ascii as u32) << 8)).to_le_bytes());
             data[p + 4..p + 8].copy_from_slice(&(s.len() as u32).to_le_bytes());
             data[p + 8..p + 8 + s.len()].copy_from_slice(s.as_bytes());
         }
+        let js_target = matches!(std::env::var("CHIBURU_JS_STRINGS").as_deref(), Ok("1" | "builtins"));
         let arena = app.plan.expressions.borrow();
         let parameters = expression_parameters(&arena);
         let observes_string_identity = arena.nodes.iter()
@@ -279,7 +284,8 @@ impl<'a> Emitter<'a> {
             structured_heap_runtime: false,
             scalar_header_loads: 0,
             wit_outputs: Default::default(),
-            js_target: std::env::var("CHIBURU_JS_STRINGS").as_deref() == Ok("1"),
+            js_text: js_text::Text::new(&arena, js_target),
+            js_target,
             js_strings: false,
             host_frames: Default::default(),
             host_decoders: HashMap::new(),
@@ -304,6 +310,7 @@ impl<'a> Emitter<'a> {
             needs_hash_merge: false,
             needs_table_substitution: false,
             needs_byte_substitution: false,
+            needs_js_decode: false,
             needs_js_byte_substitution: false,
             needs_bulk_substitution: false,
             needs_compact_substitution: false,
@@ -327,6 +334,7 @@ impl<'a> Emitter<'a> {
             needs_sha256: false,
             needs_ascii_case_variants: false,
             needs_string_boundaries: false,
+            needs_utf8_length: false,
             needs_string_repeat: false,
             needs_non_ascii_octet: false,
             needs_string_padding: false,
@@ -392,7 +400,7 @@ impl<'a> Emitter<'a> {
                 self.data.extend(name.as_bytes());
             }
             Value::Bytes(s) => {
-                self.data.extend(3u32.to_le_bytes());
+                self.data.extend(crate::string_mutability::literal_tag(s).to_le_bytes());
                 self.data.extend((s.len() as u32).to_le_bytes());
                 self.data.extend(s.as_slice());
             }
@@ -545,7 +553,8 @@ impl<'a> Emitter<'a> {
             let offset = index * 4;
             let lookup = if let Some(layout) = &self.request_index {
                 let Some(slot) = layout.slot(&key) else { return Ok(Some("(i32.const 0)".into())) };
-                format!("(call $lookup (i32.load offset={} (global.get $table))(i32.const {}))", slot * 4, encoding as u32)
+                let offset = layout.offset(slot, self.js_target);
+                format!("(call $lookup (i32.add (global.get $table)(i32.const {offset}))(i32.const {}))", encoding as u32)
             } else {
                 let slot = key.iter().fold(2_166_136_261u32, |hash, &byte| {
                     (hash ^ u32::from(byte)).wrapping_mul(16_777_619)
@@ -819,7 +828,10 @@ impl<'a> Emitter<'a> {
                 Scalar::Not(value) => format!("(i32.eqz {})", self.condition(&value)?),
                 Scalar::IsNil(value) => self.nil_test(&value)?,
                 Scalar::Equal(Value::Nil, value) | Scalar::Equal(value, Value::Nil) => self.nil_test(&value)?,
-                Scalar::Equal(left, right) => format!("(call $eq {} {})", self.value(&left)?, self.value(&right)?),
+                Scalar::Equal(left, right) => {
+                    let (a, b) = (self.value(&left)?, self.value(&right)?);
+                    self.text_equal(&left, &right, &a, &b)
+                }
                 Scalar::TypeTest(value, accepted) => self.class_condition(&value, accepted)?,
                 Scalar::EncodingIs(value, encoding) => {
                     let tag = 3 | ((encoding as u32) << 8);
@@ -830,7 +842,7 @@ impl<'a> Emitter<'a> {
                     self.scalar_header_loads += count;
                     format!("(i32.eqz (i32.load offset=4 {}))", self.value(&source)?)
                 }
-                Scalar::StringTest(value, function) => format!("(call ${function} {})", self.value(&value)?),
+                Scalar::StringTest(value, op) => self.string_test(&value, op, None)?,
                 Scalar::Contains(left, right, mode) => format!(
                     "(call $contains {} {} (i32.const {mode}))", self.value(&left)?, self.value(&right)?,
                 ),
@@ -889,6 +901,34 @@ impl<'a> Emitter<'a> {
             return Ok(format!("(i32.eqz (global.get $hr{event}))"));
         }
         Ok(format!("(i32.eqz {})", self.value(value)?))
+    }
+
+    fn string_test(&mut self, value: &Value, op: PureOp, input: Option<&Code>) -> R<Code> {
+        let facts = self.expressions().string_facts(value);
+        let function = match op {
+            PureOp::AsciiOnly if !facts.ascii() => "ascii",
+            PureOp::ValidEncoding if !facts.ruby_valid() => "valid_string",
+            PureOp::AsciiOnly | PureOp::ValidEncoding => return Ok("(i32.const 1)".into()),
+            _ => unreachable!(),
+        };
+        let lowered;
+        let input = if let Some(input) = input { input } else {
+            lowered = self.value(value)?;
+            &lowered
+        };
+        Ok(format!("(call ${function} {input})"))
+    }
+
+    fn character_length(&mut self, source: &Value, input: &Code) -> Code {
+        let facts = self.expressions().string_facts(source);
+        if facts.single_byte() {
+            format!("(i32.load offset=4 {input})")
+        } else if facts.counts_utf8() {
+            self.needs_utf8_length = true;
+            format!("(call $utf8_length {input})")
+        } else {
+            format!("(call $characters {input})")
+        }
     }
 
     fn character_position_source<'b>(arena: &'b Expressions, value: &Value) -> Option<&'b Expr> {
@@ -1776,6 +1816,19 @@ impl<'a> Emitter<'a> {
             }
             Expr::Apply { op, args } => if let Some(join) = self.backtrace_join(op, &args)? {
                 join
+            } else if op == PureOp::Concat && self.js_target && (self.js_strings || !self.input_fields.is_empty()) {
+                self.text_concat(&args, false)?
+            } else if let Some(width) = match op {
+                PureOp::ByteSize | PureOp::Empty => self.text_width(&args[0])?,
+                _ => None,
+            } {
+                if op == PureOp::Empty {
+                    format!("(call $bool (i32.eqz {width}))")
+                } else {
+                    format!("(call $integer (i64.extend_i32_u {width}))")
+                }
+            } else if let Some(length) = (op == PureOp::CharacterLength).then(|| self.text_length(&args[0])).flatten() {
+                format!("(call $integer (i64.extend_i32_u {length}))")
             } else if op == PureOp::StringRepeat {
                 self.needs_string_repeat = true;
                 let source = self.value(&args[0])?;
@@ -1820,7 +1873,7 @@ impl<'a> Emitter<'a> {
                 let a = &v[0];
                 let b = v.get(1).cloned().unwrap_or_default();
                 match op {
-                    PureOp::Equal => format!("(call $bool (call $eq {a} {b}))"),
+                    PureOp::Equal => format!("(call $bool {})", self.text_equal(&args[0], &args[1], a, &b)),
                     PureOp::Truth => format!("(call $bool (call $truth {a}))"),
                     PureOp::Not => format!("(call $bool (i32.eqz (call $truth {a})))"),
                     PureOp::IsNil => format!("(call $bool (i32.eqz {a}))"),
@@ -1868,7 +1921,8 @@ impl<'a> Emitter<'a> {
                         )
                     }
                     PureOp::CharacterLength => {
-                        format!("(call $integer (i64.extend_i32_u (call $characters {a})))")
+                        let count = self.character_length(&args[0], a);
+                        format!("(call $integer (i64.extend_i32_u {count}))")
                     }
                     PureOp::ByteSize | PureOp::ArrayLength => {
                         format!("(call $integer (i64.extend_i32_u (i32.load offset=4 {a})))")
@@ -1947,7 +2001,8 @@ impl<'a> Emitter<'a> {
                         self.unicode_case_modes[mode] = true;
                         format!("(call $unicode_case_mode_{mode} {a})")
                     }
-                    PureOp::ValidEncoding => format!("(call $bool (call $valid_string {a}))"),
+                    PureOp::ValidEncoding | PureOp::AsciiOnly =>
+                        format!("(call $bool {})", self.string_test(&args[0], op, Some(a))?),
                     PureOp::CapitalizeAscii | PureOp::SwapcaseAscii => {
                         self.needs_ascii_case_variants = true;
                         format!("(call $ascii_case_variant {a} (i32.const {}))",
@@ -1957,7 +2012,6 @@ impl<'a> Emitter<'a> {
                         self.needs_ascii_string_ops = true;
                         format!("(call $ascii_case {a} (i32.const {}))", u8::from(op == PureOp::Upcase))
                     }
-                    PureOp::AsciiOnly => format!("(call $bool (call $ascii {a}))"),
                     PureOp::StringOrder | PureOp::StringNeedleSlice => {
                         self.needs_string_search = true;
                         let function = if op == PureOp::StringOrder {
@@ -2856,8 +2910,11 @@ impl<'a> Emitter<'a> {
                     _ if self.app.plan.hash_promotion_guards.contains(&ExprId(*event)) => self.condition(value)?,
                     Some(Expr::StringIndex { value, needle, start, offset }) =>
                         self.string_index_position(&value, &needle, start, offset.as_deref())?,
-                    Some(Expr::Apply { args, .. }) =>
-                        format!("(i32.add (call $characters {}) (i32.const 1))", self.value(&args[0])?),
+                    Some(Expr::Apply { args, .. }) => {
+                        let input = self.value(&args[0])?;
+                        let count = self.character_length(&args[0], &input);
+                        format!("(i32.add {count} (i32.const 1))")
+                    }
                     _ => self.value(value)?,
                 };
                 self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))\n"));
@@ -3464,6 +3521,9 @@ fn lower_with_facts<'a>(
     e.presence = Default::default();
     let mut emitted = BTreeSet::new();
     loop {
+        while let Some(id) = e.js_text.pending.pop() {
+            emit_function(e.text_function(id)?, false)?;
+        }
         let pending = e.live.difference(&emitted).copied().collect::<Vec<_>>();
         if pending.is_empty() {
             break;
@@ -3523,7 +3583,7 @@ fn lower_with_facts<'a>(
     e.js_strings = js_request_fields;
     let mut request_field_checks = Code::new();
     let request_index = e.request_index.clone();
-    let table_bytes = request_index.as_ref().map_or(8192 * 4, |index| index.bytes());
+    let table_bytes = request_index.as_ref().map_or(8192 * 4, |index| index.bytes(js_request_fields));
     let fixed_index = request_index.as_ref().map(|index| index.validation(&mut e)).transpose()?;
     for (name, text) in &app.plan.expressions.borrow().optional_request_fields {
         let condition = if let Some(index) = &request_index {
@@ -3537,7 +3597,7 @@ fn lower_with_facts<'a>(
         let bytes = e.raw_bytes(text.as_bytes().to_vec())?;
         let size = text.len();
         let compare = if js_request_fields {
-            format!("(if (i32.eqz (call $request_value_equals (local.get $value){bytes}(i32.const {size})))
+            format!("(if (i32.eqz (call $request_value_equals (local.get $value){bytes}(i32.const {size})(local.get $cell)))
                 (then (return (i32.const 0))))")
         } else {
             format!("(if (i32.ne (i32.load (local.get $value))(i32.const {size}))(then (return (i32.const 0))))
@@ -3577,6 +3637,9 @@ fn lower_with_facts<'a>(
     let env_values_bytes = (env_fields_bytes + forwarded_bytes).next_multiple_of(8);
     let request_body_bytes = if e.needs_request_body { 16 } else { 0 };
     let string_view_tail = needs_views.then_some(lookup_scratch + table_bytes + env_values_bytes + request_body_bytes + reply_scratch + case_bytes);
+    // String payloads in this prefix are immutable compiler data. Finalize
+    // the bound before laying out lazy frames and writable view slots.
+    let literal_end = e.data.len();
     let frame_layout = e.frame_files.as_ref().map(|files| {
         files.layout(&mut e.data, &e.constants, string_view_tail)
     });
@@ -3711,31 +3774,35 @@ fn lower_with_facts<'a>(
             )
         })
         .collect::<Code>();
+    let view_pool = frame_layout.as_ref().is_some_and(|layout| !layout.string_view_range.is_empty());
     if js_request_fields {
-        e.host_functions.push_str(include_str!("js_request_fields.wat"));
+        e.host_functions.push_str(crate::js_string::request_fields(request_index.is_some()));
     }
     if e.js_strings {
         e.host_functions = e.host_functions.replace("(func $string_data ", "(func $byte_string_data ");
-        e.host_functions.push_str(crate::js_string::runtime());
+        e.host_functions.push_str(crate::js_string::runtime(view_pool, literal_end));
     } else if !e.imports.is_empty() {
-        e.host_functions.push_str("(func $host_text_valid (param $s i32)(result i32)
-          (call $utf8 (call $string_data (local.get $s))(i32.load offset=4 (local.get $s))))
-          (func $put_host_text (param $p i32)(param $s i32)(result i32)
+        e.host_functions.push_str("(func $put_host_text (param $p i32)(param $s i32)(result i32)
           (call $put_string (local.get $p)(local.get $s)))");
     }
     if !e.imports.is_empty() {
         e.host_functions.push_str(&crate::js_string::reader(e.js_strings));
     }
     let js_byte_substitution = e.js_strings && e.needs_js_byte_substitution;
-    let js_imports = match (e.js_strings, js_byte_substitution) {
+    let mut js_imports = match (e.js_strings, js_byte_substitution) {
         (_, true) => format!("{}{}", crate::js_string::imports(), crate::js_string::substitution_import()),
         (true, false) => crate::js_string::imports().to_owned(),
         (false, false) => Code::new(),
     };
+    if e.needs_js_decode {
+        js_imports.push_str(crate::js_string::decode_import());
+        e.host_functions.push_str(crate::js_string::prepare_text());
+    }
+    js_imports.push_str(e.js_text.imports());
     let host_functions = std::mem::take(&mut e.host_functions);
     let (host_frame_functions, host_frames) =
         std::mem::take(&mut e.host_frames).finish(!e.imports.is_empty());
-    let (wit_output_functions, wit_outputs) = std::mem::take(&mut e.wit_outputs).finish();
+    let (wit_output_functions, wit_outputs) = std::mem::take(&mut e.wit_outputs).finish(e.js_strings);
     let arrays = if e.needs_arrays {
         format!("{}{}", include_str!("array_runtime.wat"), include_str!("array_literal.wat"))
     } else {
@@ -3782,9 +3849,8 @@ fn lower_with_facts<'a>(
     } else {
         scalar_runtime
     };
-    let runtime = if let Some(layout) = frame_layout.as_ref().filter(|layout| !layout.string_view_range.is_empty()) {
-        let limit = layout.string_view_range.end - crate::frame_files::STRING_VIEW_HEADER_BYTES;
-        let view = include_str!("string_span_view.wat").replace("@LIMIT@", limit);
+    let runtime = if view_pool {
+        let view = include_str!("string_span_view.wat");
         let view = if e.string_replace_runtime {
             let (before, data) = view.split_once(";; BEGIN_STRING_VIEW_DATA").expect("String view data start");
             let (_, after) = data.split_once(";; END_STRING_VIEW_DATA").expect("String view data end");
@@ -3806,17 +3872,22 @@ fn lower_with_facts<'a>(
     } else {
         scalar_runtime
     };
+    let runtime = if e.needs_utf8_length {
+        Cow::Owned(format!("{runtime}{}", include_str!("utf8_length.wat")))
+    } else { runtime };
     let runtime = if e.js_strings {
         Cow::Owned(crate::js_string::scalar_runtime(&runtime))
     } else { runtime };
     let runtime = if js_request_fields {
-        Cow::Owned(runtime.replace(";; JS_REQUEST_VALUE", "(if (i32.lt_s (i32.load (local.get $record))(i32.const 0))(then
-          (return (call $request_text_header (local.get $record)(local.get $encoding)))))")
-            .replace("(; REQUEST_VALUE ;) (call $request_next", "(call $request_value_next"))
+        let cell = if request_index.is_some() { "(local.get $cell)" } else { "(i32.const 0)" };
+        Cow::Owned(runtime.replace(";; JS_REQUEST_VALUE", &format!("(if (i32.lt_s (i32.load (local.get $record))(i32.const 0))(then
+          (return (call $request_text_header (local.get $record)(local.get $encoding){cell}))))"))
+            .replace("(; REQUEST_VALUE ;) (call $request_next (local.get $at)(local.get $limit))",
+                "(call $request_value_next (local.get $at)(local.get $limit)(local.get $cell))"))
     } else {
         runtime
     };
-    let arrays = if e.needs_split_views && frame_layout.as_ref().is_some_and(|layout| !layout.string_view_range.is_empty()) {
+    let arrays = if e.needs_split_views && view_pool {
         // The other substring callers can produce results unrelated to split.
         let (before, rest) = arrays.split_once("(func $split ").expect("array split runtime");
         let (split, after) = rest.split_once("(func $split_spans ").expect("array split runtime end");
@@ -4012,7 +4083,7 @@ fn lower_with_facts<'a>(
         },
         json_values = if e.needs_json_values {
             let reader = include_str!("json_value_decode.wat");
-            let writer = include_str!("json_value.wat");
+            let writer = crate::js_string::json_writer(e.needs_js_decode);
             if e.needs_symbolized_json {
                 let symbol_reader = reader.replace("$read_json_value", "$read_symbolized_json_value")
                     .replace(";; JSON_OBJECT_KEY", "(i32.store8 (local.get $key)(i32.const 11))");
@@ -4174,6 +4245,9 @@ fn lower_with_facts<'a>(
     let placement = Plan { module, records, expressions };
     let frame_report = frame_layout.map(|layout| layout.report);
     let mut emission_facts = serde_json::Map::new();
+    if e.js_strings {
+        emission_facts.insert("js_text".into(), e.js_text.report());
+    }
     emission_facts.insert("elided_array_triples".into(), triples.into());
     emission_facts.insert("native_cfg".into(), serde_json::to_value(e.native_cfg)
         .map_err(|error| error.to_string())?);

@@ -118,11 +118,19 @@ sequenceDiagram
         D-->>H: Result
         H-->>W: Pass the result back
     end
-    W-->>H: Status, headers and body
+    W->>W: Check the size of the full response in bytes
+    opt Body includes text held by JavaScript
+        W-->>H: Text references and insertion points
+    end
+    W-->>H: Status, headers and remaining bytes
     H-->>C: HTTP response
 ```
 
-JavaScript reuses the compiled Wasm module and creates an instance for each request. The app receives input through `call(env)` and returns a Rack response. When the app uses D1, JavaScript makes the database call and passes the result back to Wasm.
+Modules that use string builtins resolve `wasm:js-string` and string constants [at compile time](development.md#host-strings). Concatenation can keep intermediate strings as Wasm `externref` values. Ruby heap objects can hold IDs into a JS array.
+
+The Worker reuses the compiled Wasm module. The [host binding](../compiler/ruby/host/binding.mjs) resolves import names and WIT argument order once per module. Each request binds its own services and gets a fresh Wasm instance and [text reference table](strings.md).
+
+The app receives input through `call(env)` and returns a Rack response. When the app uses D1, JavaScript makes the database call and passes the result back to Wasm.
 
 - [Web applications](app.md)
 - [Cloudflare D1](cloudflare-d1.md)

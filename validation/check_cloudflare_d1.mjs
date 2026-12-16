@@ -1,3 +1,4 @@
+import {stringOptions} from "./compile_options.mjs";
 import {strict as assert} from "node:assert";
 import {readFile} from "node:fs/promises";
 import {DatabaseSync} from "node:sqlite";
@@ -6,14 +7,14 @@ import {pathToFileURL} from "node:url";
 
 const release = process.argv[2];
 const {instantiate} = await import(pathToFileURL(join(release, "app.mjs")));
-const wasm = await WebAssembly.compile(await readFile(join(release, "app.wasm")));
+const wasm = await WebAssembly.compile(await readFile(join(release, "app.wasm")), stringOptions);
 const imports = WebAssembly.Module.imports(wasm);
-const text = imports.filter(item => item.module === "chiburu:text/v1");
-const services = imports.filter(item => item.module !== "chiburu:text/v1");
+const text = imports.filter(item => item.module === "chiburu:text/v2");
+const services = imports.filter(item => item.module !== "chiburu:text/v2");
 assert.deepEqual(services.map(item => item.name), ["execute"]);
 assert.match(services[0].module, /^chiburu:cloudflare\/d1@/);
 assert.deepEqual(text.map(item => item.name), process.argv.includes("--d1-only") ? [] : [
-  "size", "write", "characters", "equal", "trim-unchanged", "equal-bytes", "concat-bytes", "slice", "concat",
+  "size", "write", "response-body", "characters", "decode-ref", "borrow-ref", "spill-ref", "response-ref", "decode",
 ]);
 
 function databaseAdapter(firstTitle) {

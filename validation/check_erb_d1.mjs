@@ -1,3 +1,4 @@
+import {stringOptions} from "./compile_options.mjs";
 import assert from "node:assert/strict";
 import {DatabaseSync} from "node:sqlite";
 import {readFile} from "node:fs/promises";
@@ -6,7 +7,7 @@ import {join} from "node:path";
 
 const dir = process.argv[2];
 const {instantiate} = await import(pathToFileURL(join(dir, "app.mjs")));
-const wasm = await WebAssembly.compile(await readFile(join(dir, "app.wasm")));
+const wasm = await WebAssembly.compile(await readFile(join(dir, "app.wasm")), stringOptions);
 const db = new DatabaseSync(":memory:");
 db.exec("CREATE TABLE posts(id INTEGER PRIMARY KEY, slug TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL)");
 const DB = {

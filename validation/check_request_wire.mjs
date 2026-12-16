@@ -39,7 +39,7 @@ for (const filename of modules) {
     const imports = Object.create(null);
     for (const entry of WebAssembly.Module.imports(module)) {
       assert.equal(entry.kind, 'function');
-      if(entry.module==='chiburu:text/v1'){
+      if(entry.module==='chiburu:text/v2'){
         imports[entry.module] ??= textStorage(()=>exports.memory).imports;
         continue;
       }

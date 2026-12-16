@@ -1,3 +1,5 @@
+import {stringOptions} from "./compile_options.mjs";
+import {observeInstances} from "./observe_instances.mjs";
 import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
 import {readFile, writeFile} from "node:fs/promises";
@@ -9,7 +11,7 @@ import {createWorker} from "../examples/sinatra-blog/worker-runtime.mjs";
 const release = resolve(process.argv[2]);
 const workerd = process.argv[3] === "--workerd";
 const reportPath = workerd ? undefined : process.argv[3];
-const originalInstantiate = WebAssembly.instantiate;
+let restore;
 const bytes = await readFile(join(release, "app.wasm"));
 let counters, startup;
 const requests = [];
@@ -22,16 +24,14 @@ async function createSqliteHarness() {
   let wasm;
   if (reportPath) {
     const {instrument} = await import("./instrument_wasm.mjs");
-    wasm = await WebAssembly.compile(instrument(bytes).wasm);
-    WebAssembly.instantiate = async (...args) => {
-      const instance = await originalInstantiate(...args);
+    wasm = await WebAssembly.compile(instrument(bytes).wasm, stringOptions);
+    restore = observeInstances({instance(value) {
       assert.equal(counters, undefined, "Expected a single Wasm instance per request");
-      counters = instance.exports;
+      counters = value.exports;
       startup = Number(counters.__chiburu_count_instructions.value);
-      return instance;
-    };
+    }});
   } else {
-    wasm = await WebAssembly.compile(bytes);
+    wasm = await WebAssembly.compile(bytes, stringOptions);
   }
   const db = new DatabaseSync(":memory:");
   db.exec(schema);
@@ -95,7 +95,14 @@ async function request(path, status, {method = "GET", ctx = {}, form, from = ori
     const instantiation = counters ? startup : 0;
     assert.equal(instantiation, 0, "Wasm instructions executed during instantiation");
     const instructions = Number(counters?.__chiburu_count_instructions.value ?? 0);
+    const builtins = Object.entries(counters ?? {}).filter(([key]) => key.startsWith("__chiburu_count_builtin_"));
     requests.push({path, method, status, headers: Array.from(response.headers),
+      ...(builtins.length && {
+        builtin_calls: Object.fromEntries(builtins.map(([key, count]) =>
+          [key.slice("__chiburu_count_builtin_".length), Number(count.value)])),
+        string_constant_reads: Number(counters.__chiburu_count_string_constants?.value ?? 0),
+        string_results: Number(counters.__chiburu_count_string_results?.value ?? 0),
+      }),
       body_sha256: createHash("sha256").update(body).digest("hex"),
       instantiation_instructions: instantiation, request_instructions: instructions - instantiation,
       host_calls: Number(counters?.__chiburu_count_host_calls.value ?? 0)});
@@ -194,6 +201,6 @@ try {
   }
   console.log(count + " blog Worker requests passed with " + (workerd ? "workerd and local D1" : "SQLite"));
 } finally {
-  WebAssembly.instantiate = originalInstantiate;
+  restore?.();
   await harness.close();
 }

@@ -24,6 +24,7 @@ export async function startArticlesAPI({port = 0, persistencePath, releaseDirect
     workers: [{config: {
       name: "chiburu-articles-api",
       compatibilityDate: "2026-10-30",
+      compatibilityFlags: ["wasm_esm_integration_builtins"],
       env: {DB: {type: "d1", name: "articles", id: "00000000-0000-4000-8000-000000000001"}},
       manifest: {mainModule: "worker.mjs", modulesRoot: fileURLToPath(root), modules},
     }}],

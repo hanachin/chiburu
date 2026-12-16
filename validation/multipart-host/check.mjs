@@ -1,3 +1,4 @@
+import {stringOptions} from "../compile_options.mjs";
 import assert from "node:assert/strict";
 import {execFileSync} from "node:child_process";
 import {readFile} from "node:fs/promises";
@@ -68,7 +69,7 @@ if (process.argv[2]) {
   assert.equal(release.execution_backend, "static-aot");
   assert.ok(release.host_operations.includes("multipart.parse"));
   assert.equal(release.requires_jspi, true);
-  const wasm = await WebAssembly.compile(await readFile(resolve(directory, "app.wasm")));
+  const wasm = await WebAssembly.compile(await readFile(resolve(directory, "app.wasm")), stringOptions);
   let calls = 0;
   const app = await instantiate(wasm, {asyncHost: true, services: {multipart: {async parse(...args) {
     calls++;

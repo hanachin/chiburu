@@ -1,9 +1,10 @@
-//! The numeric, single-memory core Wasm subset used by the size passes.
+//! The single-memory core Wasm subset used by the size passes.
 use std::{borrow::Cow, collections::BTreeMap, ops::Range, sync::Arc};
 use wasmparser::BinaryReader;
 
 pub(super) type Result<T> = std::result::Result<T, String>;
 pub(super) type Signature = (Vec<u8>, Vec<u8>);
+pub(super) const STRING_CONSTANTS: &str = "wasm:js/string-constants";
 const HEADER: &[u8] = b"\0asm\x01\0\0\0";
 
 #[derive(Clone)]
@@ -53,6 +54,9 @@ pub(super) struct Module<'a> {
     pub imports: usize,
     pub exports: Vec<usize>,
     pub export_items: Vec<(String, u8, usize)>,
+    // The prefix has type/mutability only. It is encoded by the import
+    // section and stays pinned while numeric globals are reordered.
+    pub imported_globals: usize,
     pub initializers: Vec<Vec<u8>>,
     pub start: Option<usize>,
     pub elements: Vec<(Vec<u8>, Vec<usize>)>,
@@ -89,6 +93,30 @@ fn val(ty: u8) -> Result<u8> {
     }
 }
 
+fn local_type(ty: u8) -> Result<u8> {
+    if ty == 0x6f {
+        Ok(ty)
+    } else {
+        val(ty)
+    }
+}
+
+fn result_types(r: &mut BinaryReader<'_>) -> Result<Vec<u8>> {
+    let mut types = Vec::new();
+    for _ in 0..number(r)? {
+        let ty = byte(r)?;
+        if ty == NON_NULL_EXTERN {
+            if byte(r)? != 0x6f {
+                return Err("unsupported non-null result type".into());
+            }
+        } else {
+            local_type(ty)?;
+        }
+        types.push(ty);
+    }
+    Ok(types)
+}
+
 pub(super) fn instructions(bytes: &[u8], start: usize) -> Result<Vec<Op>> {
     let tail = bytes.get(start..).ok_or("invalid code offset")?;
     let mut reader = BinaryReader::new(tail, start as u64);
@@ -109,7 +137,7 @@ pub(super) fn instructions(bytes: &[u8], start: usize) -> Result<Vec<Op>> {
                     targets.push(number(&mut reader)?);
                 }
             }
-            0x10 | 0x20..=0x24 | 0xd2 => arg = number(&mut reader)? as i64,
+            0x10 | 0x20..=0x24 | 0xd0 | 0xd2 => arg = number(&mut reader)? as i64,
             0x3f | 0x40 => {
                 if number(&mut reader)? != 0 {
                     return Err("non-default memory index".into());
@@ -163,6 +191,19 @@ pub(super) fn instructions(bytes: &[u8], start: usize) -> Result<Vec<Op>> {
 
 impl<'a> Module<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self> {
+        Self::read_module(bytes, false)
+    }
+
+    // Binaryen without the GC proposal lowers (ref extern) to externref.
+    // Reapply the required builtin signatures while reading the optimizer
+    // output. Never change a shared type in place: ordinary imports and
+    // functions with the same nullable signature must stay nullable.
+    pub fn optimizer_output(bytes: &'a [u8]) -> Result<Self> {
+        Self::read_module(bytes, true)
+    }
+
+    fn read_module(bytes: &'a [u8], optimizer: bool) -> Result<Self> {
+        let mut builtin_types = Vec::new();
         let tail = bytes.strip_prefix(HEADER).ok_or("expected core Wasm module")?;
         let mut r = BinaryReader::new(tail, 8);
         let mut m = Self::default();
@@ -187,22 +228,33 @@ impl<'a> Module<'a> {
                             return Err("non-function type".into());
                         }
                         let params = vector(&mut s)?;
-                        let results = vector(&mut s)?;
-                        for &ty in params.iter().chain(results) {
-                            val(ty)?;
+                        for &ty in params {
+                            local_type(ty)?;
                         }
-                        m.types.push((params.to_vec(), results.to_vec()));
+                        m.types.push((params.to_vec(), result_types(&mut s)?));
                     }
                 }
                 2 => {
-                    m.imports = number(&mut s)?;
-                    for _ in 0..m.imports {
-                        read(s.read_string())?;
-                        read(s.read_string())?;
-                        if byte(&mut s)? != 0 {
+                    for _ in 0..number(&mut s)? {
+                        let namespace = read(s.read_string())?;
+                        let name = read(s.read_string())?;
+                        let kind = byte(&mut s)?;
+                        if kind == 3 && namespace == STRING_CONSTANTS && byte(&mut s)? == 0x6f && byte(&mut s)? == 0 {
+                            m.imported_globals += 1;
+                            m.initializers.push(vec![0x6f, 0]);
+                            m.globals.push(0x6f);
+                            continue;
+                        }
+                        if kind != 0 {
                             return Err("non-function import".into());
                         }
+                        let index = m.imports;
+                        m.imports += 1;
+                        let start = s.original_position() as usize;
                         m.ids.push(number(&mut s)?);
+                        if optimizer && namespace == "wasm:js-string" && matches!(name, "concat" | "substring") {
+                            builtin_types.push((index, start..s.original_position() as usize));
+                        }
                     }
                 }
                 3 => {
@@ -314,6 +366,32 @@ impl<'a> Module<'a> {
             }
             if !s.eof() {
                 return Err(format!("unsupported section {id} encoding"));
+            }
+        }
+        if optimizer && (m.bodies.is_empty() || m.size() != bytes.len()) {
+            return Err("empty or noncanonical module".into());
+        }
+        if !builtin_types.is_empty() {
+            let mut imports = None;
+            for (index, range) in builtin_types.into_iter().rev() {
+                let (params, results) = m.signature(index);
+                if results == &[0x6f] {
+                    let signature = (params.clone(), vec![NON_NULL_EXTERN]);
+                    let id = type_id(&mut m.types, signature);
+                    let mut encoded = Vec::new();
+                    push_leb(&mut encoded, id);
+                    imports.get_or_insert_with(|| m.section(2).unwrap().to_vec()).splice(range, encoded);
+                    m.ids[index] = id;
+                }
+            }
+            if let Some(imports) = imports {
+                m.set_section(2, imports);
+                let mut types = Vec::new();
+                push_leb(&mut types, m.types.len());
+                for ty in &m.types {
+                    type_entry(&mut types, ty);
+                }
+                m.set_section(1, types);
             }
         }
         Ok(m)
@@ -456,10 +534,20 @@ pub(super) fn signed_constant(out: &mut Vec<u8>, code: u8, mut value: i64) {
     }
 }
 
+// Keep a single slot per value in signatures. Only builtin results use
+// the two-byte (ref extern) form. Locals use nullable externref.
+pub(super) const NON_NULL_EXTERN: u8 = 0x64;
+
 pub(super) fn type_entry(out: &mut Vec<u8>, signature: &Signature) {
     out.push(0x60);
     push_vec(out, &signature.0);
-    push_vec(out, &signature.1);
+    push_leb(out, signature.1.len());
+    for &ty in &signature.1 {
+        out.push(ty);
+        if ty == NON_NULL_EXTERN {
+            out.push(0x6f);
+        }
+    }
 }
 
 pub(super) fn type_id(types: &mut Vec<Signature>, signature: Signature) -> usize {
@@ -545,7 +633,7 @@ impl Body<'_> {
         let mut locals = params.to_vec();
         for _ in 0..number(&mut r)? {
             let n = number(&mut r)?;
-            let ty = val(byte(&mut r)?)?;
+            let ty = local_type(byte(&mut r)?)?;
             if n > 100_000 || locals.len() + n > 100_000 {
                 return Err("function local count exceeds optimization bound".into());
             }
@@ -662,10 +750,14 @@ impl Module<'_> {
     }
     pub fn update_globals(&mut self) {
         let mut section = vec![];
-        self.globals.clear();
-        push_leb(&mut section, self.initializers.len());
-        for g in &self.initializers {
-            self.globals.push(g[0]);
+        self.globals = self.initializers.iter().map(|g| g[0]).collect();
+        let definitions = &self.initializers[self.imported_globals..];
+        if definitions.is_empty() && self.imported_globals != 0 {
+            self.sections.retain(|(id, _)| *id != 6);
+            return;
+        }
+        push_leb(&mut section, definitions.len());
+        for g in definitions {
             section.extend(g);
         }
         self.set_section(6, section);
@@ -690,5 +782,57 @@ impl Module<'_> {
         push_leb(&mut prefix, entries.len());
         self.elements = vec![(prefix, entries)];
         self.update_elements();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn string_imports_keep_global_indices_separate_from_function_indices() {
+        let bytes = wat::parse_str(r#"(module
+          (import "wasm:js/string-constants" "🍓" (global externref))
+          (import "wasm:js-string" "length" (func (param externref) (result i32)))
+          (global i32 (i32.const 2))
+          (func (export "test") (result i32) global.get 0 call 0 global.get 1 i32.eq))"#).unwrap();
+        let mut module = Module::parse(&bytes).unwrap();
+        assert_eq!((module.imports, module.imported_globals), (1, 1));
+        assert_eq!(module.globals, [0x6f, 0x7f]);
+        module.update_globals();
+        let output = module.encode();
+        wasmparser::Validator::new().validate_all(&output).unwrap();
+        assert_eq!(Module::parse(&output).unwrap().initializers, module.initializers);
+    }
+
+    #[test]
+    fn optimizer_restores_builtin_result_without_changing_shared_nullable_types() {
+        let bytes = wat::parse_str(r#"(module
+          (import "wasm:js-string" "concat" (func (param externref externref) (result externref)))
+          (func (param externref externref) (result externref) local.get 0 local.get 1 call 0))"#).unwrap();
+        let module = Module::optimizer_output(&bytes).unwrap();
+        let output = module.encode();
+        wasmparser::Validator::new().validate_all(&output).unwrap();
+        let parsed = Module::parse(&output).unwrap();
+        assert_eq!(parsed.signature(0).1, [NON_NULL_EXTERN]);
+        assert_eq!(parsed.signature(1).1, [0x6f]);
+        assert_eq!(Module::optimizer_output(&output).unwrap().encode(), output);
+    }
+
+    #[test]
+    fn js_string_result_is_one_value_and_retains_its_non_null_type() {
+        let bytes = wat::parse_str(r#"(module
+          (import "wasm:js-string" "concat" (func (param externref externref) (result (ref extern))))
+          (func (export "twice") (param externref) (result externref)
+            (local externref) local.get 0 local.tee 1 local.get 1 call 0))"#).unwrap();
+        let module = Module::parse(&bytes).unwrap();
+        assert_eq!(module.signature(0).1, [NON_NULL_EXTERN]);
+        assert_eq!(module.bodies[0].locals, [0x6f, 0x6f]);
+        let mut section = Vec::new();
+        push_leb(&mut section, module.types.len());
+        for signature in &module.types {
+            type_entry(&mut section, signature);
+        }
+        assert_eq!(module.section(1), Some(section.as_slice()));
     }
 }

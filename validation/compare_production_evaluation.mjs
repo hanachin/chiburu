@@ -1,3 +1,4 @@
+import {stringOptions} from "./compile_options.mjs";
 // Compare production class-entry releases with a CRuby Rack oracle.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -44,7 +45,7 @@ async function execute(directory, {env, body}, asyncHost, engine) {
       log:logs.join(''), effects};
   } catch (error) { return {error:error.message, log:logs.join(''), effects}; }
 }
-const engine = dir => new WebAssembly.Module(fs.readFileSync(path.join(dir, 'app.wasm')));
+const engine = dir => new WebAssembly.Module(fs.readFileSync(path.join(dir, 'app.wasm')), stringOptions);
 const r = engine(rustRelease);
 const response = ({status,headers,body_hex,error}) => error ? {error} : {status,headers:sorted(headers),body_hex};
 const equal = (a,b) => JSON.stringify(a) === JSON.stringify(b);

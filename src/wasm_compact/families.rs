@@ -413,6 +413,8 @@ pub(super) fn type_byte(ty: ValType) -> u8 {
         ValType::F32 => 0x7d,
         ValType::F64 => 0x7c,
         ValType::V128 => 0x7b,
+        ValType::Ref(wasmparser::RefType::EXTERNREF) => 0x6f,
+        ValType::Ref(wasmparser::RefType::EXTERN) => late::NON_NULL_EXTERN,
         ValType::Ref(_) => unreachable!(),
     }
 }
@@ -932,6 +934,7 @@ pub(super) fn share(
         module.imported_signatures.iter().copied(),
         functions.iter().copied(),
     );
+    output.imported_globals = module.imported_globals;
     output.initializers = initializers;
     output.update_globals();
     output.memory_minimum = Some(new_pages);

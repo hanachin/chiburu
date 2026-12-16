@@ -3,6 +3,12 @@ require "json"
 class JSONSymbolKeysApp
   def call(env)
     input = env["QUERY_STRING"]
+    if env["PATH_INFO"] == "/byte" || env["PATH_INFO"] == "/quote-byte"
+      byte = input.byteslice(0, 1)
+      return [200, {}, [byte]] if env["PATH_INFO"] == "/byte"
+
+      return [200, {}, [JSON.generate([byte])]]
+    end
     body = if env["PATH_INFO"] == "/symbols"
       symbol_keys(JSON.parse(input, symbolize_names: true))
     else

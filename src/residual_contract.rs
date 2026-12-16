@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 
 const SOURCES: &[(&str, &str, &str)] = &[
     ("scalar_runtime.wat", include_str!("scalar_runtime.wat"),
-     "d5172caf6f51f770353b47a989c83441bceac9e0f463b94cab5204d753833890"),
+     "ba62904b7d13635121a2cebc310e69ddbafc5272c27d8a758b0f5bf47a1bce98"),
     ("array_runtime.wat", include_str!("array_runtime.wat"),
      "50c278cae0d8936c0568f01e634ceccd96400e16c8efbeff2c3e7b4522acd33f"),
     ("array_equality.wat", include_str!("array_equality.wat"),
@@ -28,11 +28,11 @@ const SOURCES: &[(&str, &str, &str)] = &[
     ("string_encoding_error.wat", include_str!("string_encoding_error.wat"),
      "744791a41e8f4b0636ae7c0d17d96db71fe6de31dec7c57fdb0009ca5bb70181"),
     ("wit_output_array.wat", include_str!("wit_output_array.wat"),
-     "69169cc1fd8ee8a508ceeaa18982c723411c44545edff823b8a609cd12c1cfa3"),
+     "86ca3d4f7380a3cefce8f87560ae5a228b6ef31a3c28e638138c2e10f520e7e0"),
     ("wit_output_hash.wat", include_str!("wit_output_hash.wat"),
-     "48784001e9e0a063e5e46b15044af381ef4fbc676908211560a86525f5574acb"),
+     "861f4ead7c9b6893e81fdef8252c1f9df69d2e586f484240a69f180bdc2da1ea"),
     ("wit_output_hash_join.wat", include_str!("wit_output_hash_join.wat"),
-     "30f6ea67739e1f5f848cde3ae497a967cc60a781866edfa58b640ab4e7d5752e"),
+     "2e4b05cc36078c72e028682e4eb5d21f77875314a5ab9dc0f28239e01ea0d7dd"),
     ("wit_value_lower.wat", include_str!("wit_value_lower.wat"),
      "3519b19830ac1ae4097bdb39711a8095fcde54b50050850fc3cf2346ac2ce970"),
     ("string_case.wat", include_str!("string_case.wat"),
@@ -40,7 +40,7 @@ const SOURCES: &[(&str, &str, &str)] = &[
     ("string_replace_storage.wat", include_str!("string_replace_storage.wat"),
      "74b968f6043c2ac42735220ae894b299e4b55170d7a41eab617fc4fb6e79bd53"),
     ("string_replace.wat", include_str!("string_replace.wat"),
-     "0c9743428dbdbcd5e5048f739731841bbd791b82337bee06cdeb5d60a17200a8"),
+     "e37296cc574902703192d870aadff9fd291cf711c2d2ca0a4af4ac120ca25b39"),
     ("contracts/string_case_tables.json", include_str!("contracts/string_case_tables.json"),
      "38027d3800fcd27e69ad9f874b1fac68a63f89e1d81fd99c753efa8de7de8a29"),
 ];

@@ -2,6 +2,15 @@ class TextStorageCheck
   def call(env)
     s = env["QUERY_STRING"].to_s.dup.force_encoding(Encoding::UTF_8)
     case env["PATH_INFO"]
+    when "/mixed"
+      return [200, {}, ["<", s, "\xFF".b, s, ">"]] if s.ascii_only?
+      return [200, {}, ["<", s, "/", s, ">"]]
+    when "/staged"
+      return [200, {}, ["1", s, "2", s, "3", s, "4", s]]
+    when "/edit"
+      header = "valid".dup
+      header.setbyte(0, 255)
+      return [200, {header => s}, []]
     when "/length"
       out = [s.length, s.bytesize, s.valid_encoding?, s.ascii_only?].join("|")
     when "/copy"
@@ -10,6 +19,21 @@ class TextStorageCheck
     when "/text"
       joined = (s + "!")[0, 2]
       out = [joined, ("?" + s)[-1], s[1, 0], s[1] == "🍓", s[99_999]].join("|")
+    when "/chain"
+      out = "始[" + s + "]:" + s + ":🍓"
+    when "/chain-alias"
+      prefix = s + ":"
+      saved = prefix.dup
+      out = prefix + s + "|" + saved
+      prefix.setbyte(0, 33)
+      return [200, {}, [saved, out, prefix]]
+    when "/chain-mutate"
+      input = s + "x"
+      before = "[" + input + "]"
+      input.setbyte(0, 65)
+      out = before + ":" + input
+    when "/chain-byte"
+      out = "A" + s + "B" + "\xFF".b.force_encoding(Encoding::UTF_8) + "!"
     when "/slice"
       part = s.byteslice(0, 1)
       out = [part.getbyte(0), part.bytesize, part.valid_encoding?, part.encoding.name].join("|")
@@ -18,6 +42,22 @@ class TextStorageCheck
       a = d
       d.setbyte(0, 255)
       out = [s.getbyte(0), a.getbyte(0), d.valid_encoding?, s.valid_encoding?].join("|")
+    when "/retag"
+      first = s.getbyte(0)
+      copy = s.dup
+      ascii = copy.force_encoding(Encoding::US_ASCII)
+      out = [first, ascii.length, ascii.valid_encoding?, ascii.ascii_only?,
+             ascii.b.length, copy.force_encoding(Encoding::UTF_8).length, s.valid_encoding?].join("|")
+    when "/rejoin"
+      a = s.byteslice(0, 2)
+      b = s.byteslice(2, s.bytesize)
+      return [400, {}, []] unless a && b
+      joined = a + b
+      out = [a.valid_encoding?, b.valid_encoding?, joined.valid_encoding?, joined.length, joined == s].join("|")
+    when "/read-gsub"
+      first = s.getbyte(0)
+      escaped = s.b.gsub(/[&]/, {"&" => "&amp;"})
+      out = [first, escaped.force_encoding(Encoding::UTF_8).length, s.getbyte(-1)].join("|")
     when "/binary"
       d = s.dup.force_encoding(Encoding::BINARY)
       out = [d.length, d.bytesize, d.getbyte(-1), s.encoding.name].join("|")

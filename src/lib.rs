@@ -137,6 +137,7 @@ mod string_case;
 mod string_composition;
 mod string_edits;
 mod string_encoding;
+mod string_facts;
 mod heap_strings;
 mod heap_regions;
 mod scalar_objects;

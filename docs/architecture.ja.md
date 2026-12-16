@@ -118,11 +118,19 @@ sequenceDiagram
         D-->>H: 結果
         H-->>W: 結果を渡す
     end
-    W-->>H: ステータス・ヘッダー・本文
+    W->>W: 本文を含む応答のバイト数を確認
+    opt 本文に JS 上の文字列がある場合
+        W-->>H: 文字列の参照と挿入位置
+    end
+    W-->>H: ステータス・ヘッダー・残りのバイト列
     H-->>C: HTTP response
 ```
 
-JavaScript 側はコンパイル済みの Wasm モジュールを再利用し、リクエストごとにインスタンスを作ります。アプリは `call(env)` で入力を受け取り、Rack の応答を返します。D1 を使うときは、Ruby の呼び出しを JavaScript が受け取り、D1 の結果を Wasm に返します。
+文字列演算を使うモジュールは、エンジンの `wasm:js-string` と文字列定数を[コンパイル時に解決](development.ja.md#ホスト文字列)します。連結の途中では Wasm の `externref` を使い、Ruby のヒープに保存するときは JS 配列の ID を使えます。
+
+Worker はコンパイル済みの Wasm モジュールを再利用します。[ホストとの接続処理](../compiler/ruby/host/binding.mjs) は、インポート名と WIT の引数の並びをモジュールごとに一度だけ照合します。各リクエストでは、そのリクエストのサービスを接続して Wasm インスタンスと[文字列の参照表](strings.ja.md)を作ります。
+
+アプリは `call(env)` で入力を受け取り、Rack の応答を返します。D1 を使うときは、Ruby の呼び出しを JavaScript が受け取り、D1 の結果を Wasm に返します。
 
 - [Web アプリの作り方](app.ja.md)
 - [Cloudflare D1 の使い方](cloudflare-d1.ja.md)

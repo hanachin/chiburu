@@ -52,6 +52,8 @@ JS
 
 You should see `200 Hello, Chiburu!`. The entry point is in the [Hello Ruby source](examples/hello/app.rb).
 
+`instantiate(wasm)` enables WebAssembly JavaScript String Builtins when needed. If you pass a precompiled module, use the [host string compilation options](docs/development.md#host-strings).
+
 To run this sample on Cloudflare Workers, follow the [Hello deployment guide](examples/hello/README.md).
 
 ## More guides
@@ -65,5 +67,6 @@ To run this sample on Cloudflare Workers, follow the [Hello deployment guide](ex
 | Check Ruby and gem support | [Ruby compatibility](docs/ruby-compatibility.md) |
 | Understand builds and request handling | [Architecture](docs/architecture.md) |
 | Understand how type analysis determines what stays in Wasm | [Type analysis for request handling](docs/type-analysis.md) |
+| Follow a Ruby String between Wasm and JavaScript | [Ruby string architecture](docs/strings.md) |
 | Check license terms and notices | [Licenses and third-party software](docs/notices.md) |
 | Develop and validate the compiler | [Development and validation](docs/development.md) |

@@ -14,7 +14,7 @@
   (local.set $size (i32.add (i32.add (i32.const 8)(local.get $length))
                              (i32.load offset=4 (local.get $value))))
   (if (i32.gt_u (local.get $size)(local.get $limit))(then (return (i32.const -1))))
-  (if (i32.eqz (call $utf8 (call $string_data (local.get $key))(local.get $length)))
+  (if (i32.eqz (call $host_text_valid (local.get $key)))
    (then (return (i32.const -2))))
   (local.set $total (i32.add (local.get $total)(local.get $size)))
   (local.set $limit (i32.sub (local.get $limit)(local.get $size)))

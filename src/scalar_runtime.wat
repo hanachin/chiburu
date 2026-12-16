@@ -137,7 +137,8 @@
  (local.set $other (i32.load16_u (local.get $b)))
  (if (i32.ne (local.get $tag)(local.get $other))(then
   (if (i32.eqz (call $ascii (local.get $b)))(then (local.set $tag (local.get $other))))))
- (i32.store (local.get $p)(local.get $tag))
+ (i32.store (local.get $p)(i32.or (local.get $tag)
+  (i32.and (i32.const 0x10000)(i32.and (i32.load (local.get $a))(i32.load (local.get $b))))))
  (i32.store offset=4 (local.get $p)(i32.add (local.get $na)(local.get $nb)))
  (local.set $data (call $owned_string_data (local.get $p)))
  (memory.copy (local.get $data)(call $string_data (local.get $a))(local.get $na))
@@ -407,7 +408,8 @@
 (func $reencode_present (param $v i32)(param $encoding i32)(result i32)
  ;; JS_RETAG
  (call $string_from_span (call $string_data (local.get $v))(i32.load offset=4 (local.get $v))
-  (i32.or (i32.const 3)(i32.shl (local.get $encoding)(i32.const 8)))))
+  (i32.or (i32.and (i32.load (local.get $v))(i32.const 0x10000))
+          (i32.or (i32.const 3)(i32.shl (local.get $encoding)(i32.const 8))))))
 
 (func $ascii (param $s i32)(result i32)(local $p i32)(local $n i32)(local $last i32)
  ;; JS_ASCII
@@ -447,7 +449,8 @@
 (func $copy_present (param $v i32)(result i32)
  ;; JS_COPY
  (call $string_from_span (call $string_data (local.get $v))(i32.load offset=4 (local.get $v))
-  (i32.load16_u (local.get $v))))
+  ;; A complete copy (including Hash key duplication) drops frozen state.
+  (i32.and (i32.load (local.get $v))(i32.const 0x1ffff))))
 (func $byteslice (param $s i32)(param $start i64)(param $count i64)(result i32)(local $len i64)(local $n i64)
  (local.set $len (i64.extend_i32_u (i32.load offset=4 (local.get $s))))
  (if (i64.lt_s (local.get $start)(i64.const 0))(then (local.set $start (i64.add (local.get $start)(local.get $len)))))
@@ -556,7 +559,11 @@
 (func $valid_string (param $s i32) (result i32)
  (if (i32.eq (i32.load16_u (local.get $s))(i32.const 1027))(then (return (i32.const 1))))
  (if (i32.eq (i32.load16_u (local.get $s))(i32.const 2051))(then (return (call $ascii (local.get $s)))))
- ;; JS_VALID_UTF8
+ (call $host_text_valid (local.get $s)))
+;; WIT string and UTF-8 Ruby String observe the same byte property.
+;; Never apply this shortcut to Ruby's US-ASCII encoding check.
+(func $host_text_valid (param $s i32)(result i32)
+ (if (i32.load8_u offset=2 (local.get $s))(then (return (i32.const 1))))
  (call $utf8 (call $string_data (local.get $s))(i32.load offset=4 (local.get $s))))
 (func $class_bit (param $value i32)(result i32)
  (local $tag i32)(local $index i32)

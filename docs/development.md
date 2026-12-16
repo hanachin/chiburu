@@ -42,4 +42,18 @@ Set `APP` and `BUILD_DIR` for these commands. See also the [Ruby compiler layout
 
 ## Host strings
 
-Supported operations can refer to a request-local JavaScript string when passing strings between Ruby and JavaScript. Operations that need bytes convert the string. D1 BLOBs are passed as bytes.
+[Ruby string architecture](strings.md) describes how the compiler and runtime choose between JS references and Wasm bytes, check validity and build HTTP responses. Deploy `app.wasm` and `app.mjs` from the same build because they share the private `chiburu:text/v2` interface.
+
+The generated `instantiate(bytes)` in `app.mjs` enables WebAssembly JavaScript String Builtins and string constants when needed. If you compile and reuse the module yourself, enable both at compile time.
+
+```js
+const module = await WebAssembly.compile(bytes, {
+  builtins: ["js-string"],
+  importedStringConstants: "wasm:js/string-constants",
+});
+const app = await instantiate(module);
+```
+
+For Wasm imported as an ES module in Cloudflare Workers, enable `wasm_esm_integration_builtins` as in the [example configuration](../examples/hello/cloudflare.config.ts). To target an engine without these builtins, set `CHIBURU_JS_STRINGS=0` at build time to use byte strings only.
+
+`rake check:host_strings` compares both the JS reference and byte-only configurations with CRuby. For the JS configuration it also checks which operations materialize bytes in Wasm.

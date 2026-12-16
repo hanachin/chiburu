@@ -47,8 +47,11 @@
   (if (local.get $item)
    (then
     (local.set $n (i32.load offset=4 (local.get $item)))
-    (memory.copy (local.get $p)(call $string_data (local.get $item))(local.get $n))
-    (local.set $p (i32.add (local.get $p)(local.get $n)))))
+    (block $copied
+     (if (i32.eqz (local.get $header))(then
+      (br_if $copied (call $wit_offer_text (local.get $item)(local.get $p)))))
+     (memory.copy (local.get $p)(call $string_data (local.get $item))(local.get $n))
+     (local.set $p (i32.add (local.get $p)(local.get $n))))))
   (local.set $i (i32.add (local.get $i)(i32.const 1)))
   (br $copy)))
  (local.get $p))

@@ -9,14 +9,14 @@ export const maxItems = 4096;
 export const maxDepth = 32;
 const maxBytes = 1048572;
 
-export function encodeTree(value) {
+export function encodeTree(value, storage) {
   let buffer = new Uint8Array(256);
   let view = new DataView(buffer.buffer);
-  let offset = 0, items = 0;
+  let offset = 0, items = 0, referencedBytes = 0;
 
   const reserve = size => {
     const required = offset + size;
-    if (required > maxBytes) throw Error('JSON value exceeds the wire limit');
+    if (required + referencedBytes > maxBytes) throw Error('JSON value exceeds the wire limit');
     if (required > buffer.length) {
       const next = new Uint8Array(Math.min(maxBytes, Math.max(required, buffer.length * 2)));
       next.set(buffer);
@@ -38,9 +38,17 @@ export function encodeTree(value) {
     if (item === false || item === true) {
       buffer[tag] = item ? 2 : 1;
     } else if (typeof item === 'string') {
+      buffer[tag] = 5;
+      if (storage) {
+        // Match WIT strings. Charge the full UTF-8 width to the frame
+        // limit, but send only a binding-local ID to the guest.
+        const id = storage.keep(item);
+        referencedBytes += storage.lookup(id).bytes;
+        writeLength(0x80000000 + id);
+        return;
+      }
       if (!item.isWellFormed()) throw Error('WIT string');
       const bytes = utf8.encode(item);
-      buffer[tag] = 5;
       writeLength(bytes.length);
       const start = reserve(bytes.length);
       buffer.set(bytes, start);
@@ -71,4 +79,27 @@ export function encodeTree(value) {
   };
   write(value, 0);
   return buffer.subarray(0, offset);
+}
+
+// Restore inline bytes for custom JSON providers. The codec owns this
+// copy, and the guest has reserved exactly the width of each string.
+export function inlineTree(bytes, storage) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let p = 0;
+  while (p < bytes.length) {
+    const tag = bytes[p++];
+    if (tag === 3) p += 8;
+    else if (tag === 6 || tag === 7) p += 4;
+    else if (tag === 5) {
+      let n = view.getUint32(p, true);
+      if (n >= 0x80000000) {
+        const entry = storage.lookup(n - 0x80000000);
+        n = entry.bytes;
+        view.setUint32(p, n, true);
+        bytes.set(utf8.encode(entry.text), p + 4);
+      }
+      p += 4 + n;
+    } else if (tag > 2) throw Error('JSON value tag');
+    if (p > bytes.length) throw Error('JSON value is truncated');
+  }
 }

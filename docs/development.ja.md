@@ -42,4 +42,18 @@ rake check:regressions
 
 ## ホスト文字列
 
-Ruby と JavaScript の間で文字列を渡すとき、対応する処理はリクエスト内の JavaScript 文字列を参照できます。バイト列が必要な処理では変換します。D1 の BLOB はバイト列で扱います。
+[Ruby 文字列のアーキテクチャ](strings.ja.md) では、JS 参照と Wasm のバイト列の使い分け、妥当性の検査、HTTP 応答までの流れを説明します。内部インターフェース `chiburu:text/v2` を使う `app.wasm` と `app.mjs` は、同じビルドのものを一緒に配布してください。
+
+生成された `app.mjs` の `instantiate(bytes)` は、必要な WebAssembly JavaScript String Builtins と文字列定数を有効にします。自分で Wasm モジュールをコンパイルして再利用する場合は、コンパイル時に両方を指定します。
+
+```js
+const module = await WebAssembly.compile(bytes, {
+  builtins: ["js-string"],
+  importedStringConstants: "wasm:js/string-constants",
+});
+const app = await instantiate(module);
+```
+
+Cloudflare Workers で Wasm を ES モジュールとして読み込む場合は、[サンプルの設定](../examples/hello/cloudflare.config.ts)と同じく `wasm_esm_integration_builtins` を有効にします。対応していない環境向けには、ビルド時に `CHIBURU_JS_STRINGS=0` を指定すると文字列をバイト列だけで扱えます。
+
+`rake check:host_strings` は JS 参照を有効にした場合とバイト列だけを使った場合の結果を CRuby と比較します。参照を使う構成では、バイト列への書き出しがどの操作で起きたかも検証します。

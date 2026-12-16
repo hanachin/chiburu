@@ -22,10 +22,8 @@
   (local.set $count (i32.load offset=4 (local.get $v)))
   (if (i32.eq (; JSON_VALUE_TAG ;) (local.get $tag)(i32.const 3))(then
    (br_if $bad (i32.gt_u (local.get $count)(i32.sub (local.get $limit)(i32.const 5))))
-   (br_if $bad (i32.eqz (call $host_text_valid (local.get $v))))
-   (if (local.get $p)(then
-    (i32.store8 (local.get $p)(i32.const 5))
-    (drop (call $put_string (i32.add (local.get $p)(i32.const 1))(local.get $v)))))
+   (if (local.get $p)(then (i32.store8 (local.get $p)(i32.const 5))))
+   ;; JSON_WRITE_TEXT
    (return (i32.add (local.get $count)(i32.const 5)))))
   (br_if $bad (i32.and (i32.ne (local.get $tag)(i32.const 4))(i32.ne (local.get $tag)(i32.const 5))))
   (br_if $bad (i32.gt_u (local.get $count)(i32.const 4096)))

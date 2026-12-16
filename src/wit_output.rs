@@ -84,7 +84,12 @@ impl Outputs {
         outputs
     }
 
-    pub(crate) fn finish(mut self) -> (Code, Report) {
+    pub(crate) fn finish(mut self, js_strings: bool) -> (Code, Report) {
+        if js_strings {
+            self.functions.push_str(include_str!("wit_output_text.wat"));
+        } else {
+            self.functions.push_str("(func $wit_offer_text (param i32 i32)(result i32)(i32.const 0))");
+        }
         if self.report.staged_chunk_sites != 0 {
             self.functions.push_str(include_str!("wit_output_staged.wat"));
         }
@@ -127,7 +132,7 @@ impl Outputs {
         self.report.header_snapshots += 1;
     }
 
-    fn write(&mut self, shape: Shape, status: &Code, locals: &mut Code) -> Code {
+    fn write(&mut self, shape: Shape, status: &Code, locals: &mut Code, js: bool) -> Code {
         self.report.sites += 1;
         if shape.body == Body::Array {
             self.report.runtime_body_sites += 1;
@@ -149,7 +154,7 @@ impl Outputs {
         let writer_locals = "(local $out i32)(local $p i32)";
         if !share {
             locals.push_str(writer_locals);
-            return shape.writer(status);
+            return shape.writer(status, js);
         }
 
         self.report.shared_sites += 1;
@@ -162,7 +167,7 @@ impl Outputs {
             writeln!(
                 self.functions,
                 "(func $wit_output_{next} {params} (result i32 i32 i32) {writer_locals}{})",
-                shape.writer(&"(local.get $wire_status)")
+                shape.writer(&"(local.get $wire_status)", js)
             )
             .unwrap();
             self.report.functions += 1;
@@ -212,13 +217,21 @@ impl Shape {
         names
     }
 
-    fn writer(&self, status: &Code) -> Code {
+    fn writer(&self, status: &Code, js: bool) -> Code {
         let headers = self.field_count();
-        let mut code = format!(
-            "(local.set $out (call $alloc (local.get $size)))
+        let mut code = Code::new();
+        // Only the final writer can transfer ownership. Size, type, and
+        // encoding checks have already charged the complete wire payload.
+        let single = js && self.body == Body::Chunks(1);
+        if single {
+            let i = 2 * headers;
+            write!(code, "(if (call $wit_offer_text (local.get $s{i})(i32.const 0))(then
+                (local.set $size (i32.sub (local.get $size)(local.get $body)))
+                (local.set $body (i32.const 0))))").unwrap();
+        }
+        write!(code, "(local.set $out (call $alloc (local.get $size)))
              (i32.store (local.get $out){status})
-             (local.set $p (i32.add (local.get $out)(i32.const 8)))"
-        );
+             (local.set $p (i32.add (local.get $out)(i32.const 8)))").unwrap();
         if let Some(fields) = &self.fixed_headers {
             let count = if self.repeats() { "(local.get $header_count)".into() } else { format!("(i32.const {headers})") };
             write!(code, "(i32.store offset=4 (local.get $out){count})").unwrap();
@@ -257,20 +270,37 @@ impl Shape {
                  (local.set $p (call ${copy} (local.get $p)(local.get $header_hash)))"
             ).unwrap();
         }
-        code.push_str("(i32.store (local.get $p)(local.get $body))(local.set $p (i32.add (local.get $p)(i32.const 4)))");
+        let parts = js && !matches!(self.body, Body::Chunks(0 | 1));
+        if parts {
+            // Remember the length slot. Transferred chunks occupy no bytes
+            // in the private frame. The remaining byte spans stay contiguous.
+            code.push_str("(local.set $body (local.get $p))");
+        } else {
+            code.push_str("(i32.store (local.get $p)(local.get $body))");
+        }
+        code.push_str("(local.set $p (i32.add (local.get $p)(i32.const 4)))");
         match self.body {
             Body::Chunks(chunks) => {
                 for i in headers * 2..headers * 2 + chunks {
-                    write!(code, "(local.set $p (call $wit_output_copy_string (local.get $p)(local.get $s{i})(local.get $l{i})))").unwrap();
+                    if single {
+                        write!(code, "(if (local.get $body)(then
+                          (memory.copy (local.get $p)(call $string_data (local.get $s{i}))(local.get $body))))").unwrap();
+                    } else {
+                        write!(code, "(local.set $p (call $wit_output_copy_string (local.get $p)(local.get $s{i})(local.get $l{i})))").unwrap();
+                    }
                 }
             }
             Body::StagedChunks(count) => {
-                write!(code, "(call $wit_output_copy_staged (local.get $p)
-                  (i32.add (global.get $reply_parts) (i32.const {})))", 8 * count).unwrap();
+                write!(code, "(local.set $p (call $wit_output_copy_staged (local.get $p)
+                  (i32.add (global.get $reply_parts) (i32.const {}))))", 8 * count).unwrap();
             }
             Body::Array => {
-                code.push_str("(drop (call $wit_output_copy_chunks (local.get $p)(local.get $array)(i32.const 0)))")
+                code.push_str("(local.set $p (call $wit_output_copy_chunks (local.get $p)(local.get $array)(i32.const 0)))")
             }
+        }
+        if parts {
+            code.push_str("(i32.store (local.get $body)(i32.sub (i32.sub (local.get $p)(local.get $body))(i32.const 4)))
+                           (local.set $size (i32.sub (local.get $p)(local.get $out)))");
         }
         code.push_str("(i32.const 0)(local.get $out)(local.get $size)");
         code
@@ -456,9 +486,9 @@ impl Emitter<'_> {
                 ).unwrap();
             }
             write!(code, "(local.set $size (i32.add (local.get $size)(local.get $l{i})))").unwrap();
-            if i % 2 == 0 {
+            if i % 2 == 0 && !self.expressions().known_utf8_bytes(value) {
                 write!(code,
-                    "(if (i32.eqz (call $utf8 (call $string_data (local.get $s{i}))(local.get $l{i})))
+                    "(if (i32.eqz (call $host_text_valid (local.get $s{i})))
                       (then {invalid_name}))"
                 ).unwrap();
             }
@@ -476,8 +506,18 @@ impl Emitter<'_> {
                 let source = if check_encoding { chunk.clone() } else {
                     body_bytes_source(&self.expressions(), chunk).clone()
                 };
-                let expression = self.value(&source)?;
                 let check_type = crate::expr::types(chunk) != Some(crate::expr::Types::BYTES);
+                if !check_type && !check_encoding && chunks.len() == 1 {
+                    if let Some(text) = self.text_value(&source) {
+                        write!(locals, "(local $s{i} i32)(local $l{i} i32)").unwrap();
+                        write!(code, "(call $js_reply {text} (local.get $size))
+                            (local.set $l{i})(local.set $s{i})
+                            (br_if $response_too_large (i32.lt_s (local.tee $size
+                              (call $wit_output_add_length (local.get $size)(local.get $l{i})))(i32.const 0)))").unwrap();
+                        continue;
+                    }
+                }
+                let expression = self.value(&source)?;
                 let saved = !staged || check_type || check_encoding;
                 let value = if saved {
                     write!(locals, "(local $s{i} i32)").unwrap();
@@ -532,7 +572,7 @@ impl Emitter<'_> {
             let hash = self.value(hash)?;
             write!(code, "(if (i32.load offset=4 {hash})(then {reject}))").unwrap();
         }
-        code.push_str(&self.wit_outputs.write(shape, &status, locals));
+        code.push_str(&self.wit_outputs.write(shape, &status, locals, self.js_target));
         if !chunks.is_empty() {
             code.push_str("(return)) (i32.const 1)(i32.const 0)(i32.const 0)");
         }

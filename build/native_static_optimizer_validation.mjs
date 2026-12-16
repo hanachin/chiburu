@@ -7,6 +7,13 @@ function sameImport(a, b) {
 }
 
 export function compareImports(before, after) {
+  // Binaryen can discard an unused immutable string or group globals
+  // separately from functions. Match constants by their literal bytes.
+  const constant = i => i.kind === "global" && i.module === "wasm:js/string-constants";
+  const available = new Set(before.filter(constant).map(i => i.name));
+  for (const item of after.filter(constant)) assert.ok(available.delete(item.name), "unexpected string constant");
+  before = before.filter(i => !constant(i));
+  after = after.filter(i => !constant(i));
   const removed = [];
   let index = 0;
   for (const item of before) {
@@ -38,7 +45,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const removed = validateOptimizerInterfaces(before, after, markers);
   console.log(JSON.stringify({
     valid: true,
-    imports_and_exports_unchanged: removed.length === 0,
+    imports_and_exports_unchanged: markers.length === 0 &&
+      WebAssembly.Module.imports(before).length === WebAssembly.Module.imports(after).length && !removed.length,
     removed_function_imports: removed,
     request_execution_used: false,
   }));

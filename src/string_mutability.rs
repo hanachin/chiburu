@@ -251,7 +251,12 @@ pub(crate) fn node_freezes(node: &crate::plan::Node) -> bool {
 }
 
 // The first two bytes of a String header hold its kind and encoding.
-// Keep the frozen flag in byte 3 in both the inline and shared-body layouts.
+// Byte 2 records a UTF-8 proof independent of Ruby's encoding label.
+// Zero means unknown. Byte 3 remains the frozen flag.
+pub(crate) fn literal_tag(bytes: &[u8]) -> u32 {
+    3 | (u32::from(std::str::from_utf8(bytes).is_ok()) << 16)
+}
+
 pub(crate) const FROZEN_TAG: u32 = 1 << 24;
 
 #[chiburu_wasm_templates::lower]

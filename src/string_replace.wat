@@ -38,6 +38,9 @@
  ;; Static direct Strings are immutable templates. All writable allocations
  ;; use a slot with a prefix and enough space for both representations.
  (if (i32.eqz (i32.and (local.get $target)(i32.const 4)))(then unreachable))
+ ;; Replacement changes all aliases. Take the source's byte proof,
+ ;; including unknown for byte edits and potentially partial slices.
+ (i32.store8 offset=2 (local.get $target)(i32.load8_u offset=2 (local.get $source)))
  ;; JS_REPLACE
  (call $string_set_span (local.get $target)
   (call $string_data (local.get $source))(i32.load offset=4 (local.get $source))))

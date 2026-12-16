@@ -1,3 +1,4 @@
+import {stringOptions} from "../compile_options.mjs";
 import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
 import {join, resolve} from "node:path";
@@ -5,7 +6,7 @@ import {pathToFileURL} from "node:url";
 
 const release = resolve(process.argv[2]);
 const {instantiate} = await import(pathToFileURL(join(release, "app.mjs")));
-const wasm = await WebAssembly.compile(await readFile(join(release, "app.wasm")));
+const wasm = await WebAssembly.compile(await readFile(join(release, "app.wasm")), stringOptions);
 const cases = JSON.parse(await readFile(process.argv[3], "utf8"));
 
 for (const [path, authorized, status, contentType, body] of cases) {

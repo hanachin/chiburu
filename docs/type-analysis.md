@@ -33,6 +33,7 @@ Most of the Rust analysis modules sit directly under [src/](../src/). These file
 | Dispatch and location | `world.rs`, `flow.rs`, `machine.rs` | `World::lookup` searches for methods. An IREP record ID and instruction position identify a program point. |
 | Values and identity | `value.rs`, `state.rs` | `Value` distinguishes known integers and byte strings, references to saved objects (`Saved`), references to objects allocated during analysis (`Local`), and other values. Saved objects can change, so each path tracks heap writes. |
 | Runtime values | `expr.rs`, `request_environment.rs`, `integer_limits.rs` | `Value::Dynamic { id, types }` carries an expression ID and a set of possible types. `Expressions::intern` gives identical expressions the same ID. A `Domain` can also describe string encoding, collections, and finite sets or intervals of integers. |
+| Strings | `string_facts.rs`, `ascii_outputs.rs`, `heap_strings.rs` | Possible pairs of Ruby encoding and byte properties, path-specific ASCII proofs, and aliases and writes through the heap. |
 | Path conditions | `branch_facts.rs`, `predicate_type_phi.rs`, `symbolic.rs` | Truth tests, nil checks, and comparisons with literals establish facts along a path. When a condition remains unknown, analysis follows the feasible paths. |
 | Joins | `frame_liveness.rs`, `value_join.rs`, `local_join.rs`, `return_join.rs` | The analyzer identifies registers read later and merges values and continuations. Paths stay separate when a join cannot preserve aliasing, writes, or exceptions. |
 
@@ -43,6 +44,10 @@ For example, `ArticlesAPI#unmatched` in the [Articles API](../examples/articles-
 - If earlier conditions leave the comparison undecided, its expression and branch remain for runtime. Knowing the type of the path can still leave the response status open.
 
 In `total = 7; items.each { |s| total += s.bytesize }`, the number of items can vary at runtime. Only `total` needs to pass from one iteration to the next. [src/arrays.rs](../src/arrays.rs) replaces one local in the immediate caller with a formal parameter and reads its value at each normal block exit. When all other observable state is invariant and no effects or exceptions remain, `Expr::Fold` carries the value in a Wasm local. An empty array leaves the initial value intact, and `each` returns the original array. For integer addition and subtraction, [src/integer_limits.rs](../src/integer_limits.rs) checks that intermediate values within each iteration also fit the integer representation. For straight-line additions and subtractions of integer literals or item byte lengths, [src/wasm.rs](../src/wasm.rs) keeps the accumulator in an `i64` local and boxes it once at loop exit.
+
+[String analysis](../src/string_facts.rs) tracks three possible byte classes for each of UTF-8, US-ASCII and ASCII-8BIT. The classes are ASCII, valid UTF-8 containing non-ASCII characters, and invalid UTF-8. A branch joins the sets of pairs. In `flag ? "🍓" : "\xFF".b`, both arms satisfy Ruby’s `valid_encoding?`, but only the first can cross a WIT `string` boundary unchanged.
+
+Results are shared within a query. A retag preserves the bytes, while a possible write through an alias invalidates content proofs. When the character count always equals the byte count, generated code can load the header. For proven UTF-8 it can [count continuation bytes in Wasm](../src/utf8_length.wat). The general scan counts each invalid byte as one character. See [Ruby string architecture](strings.md) for the storage choices.
 
 ## What a method needs from its caller
 

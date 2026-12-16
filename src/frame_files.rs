@@ -8,7 +8,6 @@ const FRAME_BYTES: usize = 24;
 const INDIRECT_STRING_OFFSET: usize = 4;
 const STRING_VIEW_SLOT_BYTES: usize = 16;
 const STRING_VIEW_BYTES: usize = 170 * STRING_VIEW_SLOT_BYTES;
-pub(crate) const STRING_VIEW_HEADER_BYTES: usize = 12;
 
 pub(crate) fn enabled() -> bool {
     std::env::var_os("CHIBURU_STATIC_SHARE_FRAME_FILES").is_none_or(|value| value == "1")
@@ -205,7 +204,7 @@ impl Files {
         }
         data.resize(pool_base, 0);
         data.extend(&tables);
-        let runtime = (pool_base != low).then(|| accessor(frame_end, view_bytes != 0, !packed.is_empty()));
+        let runtime = (pool_base != low).then(|| accessor(frame_end..pool_base, !packed.is_empty()));
         let table_addresses = table_positions.into_iter().map(|position| pool_base + position).collect();
         let mut passive_data = Code::new();
         if !packed.is_empty() {
@@ -273,15 +272,16 @@ fn advance(value: &[u8], prefix: &[usize], mut matched: usize, byte: u8) -> usiz
 }
 
 #[chiburu_wasm_templates::lower]
-fn accessor(frame_end: usize, views: bool, lazy_frames: bool) -> Code {
+fn accessor(views: Range<usize>, lazy_frames: bool) -> Code {
     let mut runtime = if lazy_frames {
         include_str!("frame_string_data.wat").to_owned()
     } else {
         include_str!("span_string_data.wat").to_owned()
     };
-    if views {
+    if !views.is_empty() {
         runtime.push_str(&include_str!("split_views.wat")
-            .replace("@START@", frame_end + INDIRECT_STRING_OFFSET));
+            .replace("@START@", views.start + INDIRECT_STRING_OFFSET)
+            .replace("@END@", views.end + INDIRECT_STRING_OFFSET));
     }
     runtime
 }

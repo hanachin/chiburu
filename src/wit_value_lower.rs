@@ -10,14 +10,19 @@ pub(crate) fn aggregate(kind: &Scalar) -> bool {
 
 #[derive(Default)]
 pub(crate) struct Encoders {
-    names: HashMap<Scalar, usize>,
+    names: HashMap<(Scalar, bool), usize>,
 }
 
 #[chiburu_wasm_templates::lower]
 impl Encoders {
-    pub(crate) fn encode(&mut self, kind: &Scalar, functions: &mut Code) -> Result<usize, String> {
+    pub(crate) fn encode(&mut self, kind: &Scalar, proven_utf8: bool, functions: &mut Code) -> Result<usize, String> {
         let fail = "(return (i32.const -1))";
-        if let Some(&id) = self.names.get(kind) {
+        // A proven JSON string is a leaf at any admitted depth.
+        let key = match kind {
+            Scalar::JsonValue(_) if proven_utf8 => (Scalar::JsonValue(0), true),
+            _ => (kind.clone(), proven_utf8),
+        };
+        if let Some(&id) = self.names.get(&key) {
             return Ok(id);
         }
         let mut locals = Code::new();
@@ -52,9 +57,12 @@ impl Encoders {
                 locals.push_str("(local $length i32)");
                 let text = matches!(kind, Scalar::Bytes { utf8: true });
                 let put = if text { "$put_host_text" } else { "$put_string" };
-                let utf8 = if text {
+                // The sizing pass checks every leaf before allocation. The copy
+                // pass sees the same arguments with no intervening Ruby code.
+                let utf8 = if text && !proven_utf8 {
                     format!(
-                        "(if (i32.eqz (call $host_text_valid (local.get $value)))(then {fail}))"
+                        "(if (i32.eqz (local.get $p))(then
+                            (if (i32.eqz (call $host_text_valid (local.get $value)))(then {fail}))))"
                     )
                 } else {
                     Code::new()
@@ -75,7 +83,7 @@ impl Encoders {
                 if matches!(**inner, Scalar::Option(_)) {
                     return Err("WIT nested options need distinct presence tags".into());
                 }
-                let child = self.encode(inner, functions)?;
+                let child = self.encode(inner, false, functions)?;
                 locals.push_str("(local $size i32)(local $part i32)");
                 format!(
                     "(if (i32.eqz (local.get $limit))(then {fail}))
@@ -89,7 +97,7 @@ impl Encoders {
                 )
             }
             Scalar::List(inner) => {
-                let child = self.encode(inner, functions)?;
+                let child = self.encode(inner, false, functions)?;
                 locals.push_str("(local $count i32)(local $index i32)(local $size i32)(local $part i32)");
                 format!(
                     "{}
@@ -124,7 +132,7 @@ impl Encoders {
                 )
                 .unwrap();
                 for (index, kind) in fields.into_iter().enumerate() {
-                    let child = self.encode(kind, functions)?;
+                    let child = self.encode(kind, false, functions)?;
                     body.push_str(&field(
                         child, &format!("(call $array_item (local.get $value)(i32.const {index}))")
                     ));
@@ -133,6 +141,21 @@ impl Encoders {
                 body
             }
             Scalar::JsonSymbolized => return Err("Symbolized JSON is a Host output".into()),
+            Scalar::JsonValue(_) if proven_utf8 => {
+                locals.push_str("(local $length i32)");
+                format!(
+                    "{}
+                     (if (i32.lt_u (local.get $limit)(i32.const 5))(then {fail}))
+                     (local.set $length (i32.load offset=4 (local.get $value)))
+                     (if (i32.gt_u (local.get $length)(i32.sub (local.get $limit)(i32.const 5)))
+                       (then {fail}))
+                     (if (local.get $p)(then
+                       (i32.store8 (local.get $p)(i32.const 5))
+                       (drop (call $put_host_text (i32.add (local.get $p)(i32.const 1))(local.get $value)))))
+                     (i32.add (local.get $length)(i32.const 5))",
+                    require_tag(3)
+                )
+            }
             Scalar::JsonValue(depth) => format!(
                 "(call $write_json_value (local.get $value)(local.get $p)(local.get $limit)(i32.const {depth}))"
             ),
@@ -147,7 +170,7 @@ impl Encoders {
             Scalar::D1Row => return Err("D1 rows are Host outputs".into()),
         };
         let id = self.names.len();
-        self.names.insert(kind.clone(), id);
+        self.names.insert(key, id);
         writeln!(
             functions,
             "(func $wit_value_{id} (param $value i32)(param $p i32)(param $limit i32)(result i32)

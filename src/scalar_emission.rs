@@ -15,7 +15,7 @@ pub(crate) enum Scalar {
     TypeTest(Value, u16),
     EncodingIs(Value, Encoding),
     Empty(Value),
-    StringTest(Value, &'static str),
+    StringTest(Value, PureOp),
     Contains(Value, Value, u8),
     IntegerCompare(Value, Value, crate::wasm_commands::Code),
     Select { test: Value, yes: Value, no: Value },
@@ -36,8 +36,8 @@ impl Scalar {
                         })
                     }) => Self::Equal(left.clone(), right.clone()),
                 (PureOp::Empty, [value]) => Self::Empty(value.clone()),
-                (PureOp::ValidEncoding, [value]) => Self::StringTest(value.clone(), "valid_string"),
-                (PureOp::AsciiOnly, [value]) => Self::StringTest(value.clone(), "ascii"),
+                (op @ (PureOp::ValidEncoding | PureOp::AsciiOnly), [value]) =>
+                    Self::StringTest(value.clone(), *op),
                 (op @ (PureOp::StartsWith | PureOp::EndsWith | PureOp::Include), [a, b]) => {
                     let mode = match op { PureOp::StartsWith => 0, PureOp::EndsWith => 1, _ => 2 };
                     Self::Contains(a.clone(), b.clone(), mode)

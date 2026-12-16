@@ -158,9 +158,15 @@ export function createRegexpOperations(loadTranslator,loadParser,loadEmulatedReg
   if(mode===4&&!allowAsciiBinary)throw Error(`binary Regexp split ${label} is unsupported`);
   return mode;
  };
+ // A fatal decode already guarantees well-formed Unicode. Direct JS
+ // callers may still supply strings with an unpaired surrogate.
+ const unicode=(value,label)=>{
+  if(typeof value!=='string')return decoder.decode(value);
+  if(!value.isWellFormed())throw Error(label?`invalid Unicode Regexp split ${label}`:'invalid Unicode string');
+  return value;
+ };
  const splitText=(value,mode,label)=>{
-  const text=typeof value==='string'?value:decoder.decode(value);
-  if(!text.isWellFormed())throw Error(`invalid Unicode Regexp split ${label}`);
+  const text=unicode(value,label);
   if(mode===8&&[...text].some(char=>char.codePointAt(0)>127))throw Error(`invalid US-ASCII Regexp split ${label}`);
   return text;
  };
@@ -192,8 +198,7 @@ export function createRegexpOperations(loadTranslator,loadParser,loadEmulatedReg
  };
  const metadata=(...payload)=>{
    if(payload.length!==2)throw Error('invalid Regexp metadata request');
-   let [source,options]=payload;source=typeof source==='string'?source:decoder.decode(source);options=Number(options);
-   if(!source.isWellFormed())throw Error('invalid Unicode string');
+   let [source,options]=payload;source=unicode(source);options=Number(options);
    if(!Number.isInteger(options)||options<0||(options&~55)!==0||((options&16)!==0&&(options&32)!==0))throw Error('unsupported Regexp options');
    const ascii=[...source].every(char=>char.codePointAt(0)<128);
    if(!parser){const module=loadParser();parser=module.parse??module.default?.parse??module.default;}
@@ -278,10 +283,9 @@ export function createRegexpOperations(loadTranslator,loadParser,loadEmulatedReg
  };
  const match=(predicate,payload)=>{  if(payload.length!==4)throw Error('invalid Regexp request');
   let [source,options,input,start]=payload;
-  source=typeof source==='string'?source:decoder.decode(source);
-  input=typeof input==='string'?input:decoder.decode(input);
+  source=unicode(source);
+  input=unicode(input);
   options=Number(options);start=Number(start);
-  if(!source.isWellFormed()||!input.isWellFormed())throw Error('invalid Unicode string');
   if(!Number.isInteger(options)||options<0||(options&~55)!==0||((options&16)!==0&&(options&32)!==0))throw Error('unsupported Regexp options');
   if(!Number.isInteger(start))throw Error('invalid Regexp offset');
   const key=JSON.stringify([source,options]);let re=patterns.get(key);

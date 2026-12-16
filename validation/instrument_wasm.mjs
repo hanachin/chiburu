@@ -5,7 +5,7 @@ import {createHash} from 'node:crypto';
 import {readFileSync, writeFileSync} from 'node:fs';
 import {pathToFileURL} from 'node:url';
 
-const counters = ['instructions', 'internal_calls', 'host_calls', 'indirect_calls',
+const commonCounters = ['instructions', 'internal_calls', 'host_calls', 'indirect_calls',
   'branches', 'i32_constants', 'drops', 'local_reads', 'local_writes',
   'global_reads', 'global_writes', 'loads', 'stores', 'copy_bytes', 'init_bytes',
   'fill_bytes', 'grow_pages_requested'];
@@ -93,7 +93,7 @@ function dataInfo(payload) {
 // operations need their first operand to select the appropriate counter.
 function readImmediate(r, op) {
   if ([0x02, 0x03, 0x04, 0x41, 0x42].includes(op)) r.skipSigned();
-  else if ([0x0c, 0x0d, 0x10, 0x20, 0x21, 0x22, 0x23, 0x24, 0x3f, 0x40, 0xd2].includes(op)) return r.u32();
+  else if ([0x0c, 0x0d, 0x10, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x3f, 0x40, 0xd0, 0xd2].includes(op)) return r.u32();
   else if (op === 0x0e) {
     const length = r.u32();
     for (let i = 0; i <= length; i++) r.u32();
@@ -103,6 +103,7 @@ function readImmediate(r, op) {
   } else if (op === 0x43 || op === 0x44) r.take(op === 0x43 ? 4 : 8);
   else if (op === 0xfc) {
     const sub = r.u32();
+    if (sub === 15) { r.u32(); return sub; }
     if (sub < 8 || sub > 11) throw Error('Unsupported bulk opcode ' + sub);
     r.u32();
     if (sub === 8 || sub === 10) r.u32();
@@ -118,7 +119,7 @@ const extraCounter = new Map([[0x11, 'indirect_calls'], [0x41, 'i32_constants'],
   [0x23, 'global_reads'], [0x24, 'global_writes'], [0x40, 'grow_pages_requested']]);
 const bulk = new Map([[8, 'init_bytes'], [10, 'copy_bytes'], [11, 'fill_bytes']]);
 
-function instrumentCode(payload, increment, imports) {
+function instrumentCode(payload, increment, imports, constants, textCalls) {
   const r = new Reader(payload);
   const count = r.u32();
   const bodies = [uleb(count)];
@@ -128,7 +129,7 @@ function instrumentCode(payload, increment, imports) {
     const groups = body.u32();
     for (let j = 0; j < groups; j++) {
       body.u32();
-      assert.ok([0x7f, 0x7e, 0x7d, 0x7c].includes(body.byte()), 'Unsupported local type');
+      assert.ok([0x7f, 0x7e, 0x7d, 0x7c, 0x6f].includes(body.byte()), 'Unsupported local type');
     }
     const code = [original.subarray(0, body.pos)];
     while (body.pos < original.length) {
@@ -137,10 +138,13 @@ function instrumentCode(payload, increment, imports) {
       const arg = readImmediate(body, op);
       if (![2, 3, 5, 11].includes(op)) code.push(increment.instructions);
       let field = extraCounter.get(op);
-      if (op === 0x10) field = arg < imports ? 'host_calls' : 'internal_calls';
+      if (op === 0x10) field = imports[arg] ?? 'internal_calls';
       if (op >= 0x28 && op <= 0x3e) field = op < 0x36 ? 'loads' : 'stores';
       if (op === 0xfc) field = bulk.get(arg);
       if (field) code.push(increment[field]);
+      if (op === 0x10 && textCalls[arg]) code.push(increment[textCalls[arg]]);
+      if (op === 0x23 && arg < constants) code.push(increment.string_constants);
+      if (op === 0xfc && arg === 15 && increment.string_results) code.push(increment.string_results);
       code.push(original.subarray(start, body.pos));
     }
     bodies.push(vector(Buffer.concat(code)));
@@ -151,13 +155,25 @@ function instrumentCode(payload, increment, imports) {
 
 export function instrument(raw) {
   const module = new WebAssembly.Module(raw);
-  const imports = WebAssembly.Module.imports(module);
-  assert.ok(imports.every(entry => entry.kind === 'function'), 'Only function imports are supported');
+  const entries = WebAssembly.Module.imports(module);
+  const imports = entries.filter(entry => entry.kind === 'function');
+  const constants = entries.length - imports.length;
+  assert.ok(entries.every(entry => entry.kind === 'function' ||
+    (entry.kind === 'global' && entry.module === 'wasm:js/string-constants')), 'Unknown non-function import');
   assert.ok(!WebAssembly.Module.exports(module).some(entry => entry.name.startsWith(prefix)), 'Already instrumented');
   const sections = tableOfSections(raw);
   const metadata = {sha256: createHash('sha256').update(raw).digest('hex'), wasm_bytes: raw.length,
     original_imported_functions: imports.length, start: sections.has(8), ...dataInfo(sections.get(11))};
-  const first = new Reader(sections.get(6)).u32();
+  // Builtins are imports in the file, but do not cross into JS when
+  // compiled with builtins: ['js-string']. Count each operation separately.
+  const calls = imports.map(i => i.module === 'wasm:js-string' ? 'builtin_' + i.name : 'host_calls');
+  const textCounters = new Map([['borrow-ref', 'string_borrows'], ['spill-ref', 'string_results'],
+    ['response-ref', 'string_offers']]);
+  const textCalls = imports.map(i => i.module === 'chiburu:text/v2' && textCounters.get(i.name));
+  const counters = [...new Set([...commonCounters, ...calls, ...textCalls.filter(Boolean)])];
+  if (constants) counters.push('string_constants');
+  if (calls.includes('builtin_concat') && !counters.includes('string_results')) counters.push('string_results');
+  const first = constants + new Reader(sections.get(6)).u32();
   const scratch = first + counters.length;
   const increment = {}, globals = [], exports = [];
   for (const [i, name] of counters.entries()) {
@@ -174,7 +190,7 @@ export function instrument(raw) {
   globals.push(Buffer.from([0x7f, 1, 0x41, 0, 0x0b]));
   sections.set(6, appendEntries(sections.get(6), globals));
   sections.set(7, appendEntries(sections.get(7), exports));
-  sections.set(10, instrumentCode(sections.get(10), increment, imports.length));
+  sections.set(10, instrumentCode(sections.get(10), increment, calls, constants, textCalls));
   const wasm = Buffer.concat([raw.subarray(0, 8), ...Array.from(sections, ([id, bytes]) => section(id, bytes))]);
   assert.ok(WebAssembly.validate(wasm), 'Invalid instrumented module');
   return {wasm, metadata};

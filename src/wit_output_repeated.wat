@@ -11,7 +11,7 @@
   (else (local.set $count (i32.const 1))))
  (if (i32.gt_u (local.get $count)(local.get $slots))(then (return (i32.const -1)(i32.const 0))))
  (if (i32.eqz (local.get $count))(then (return (i32.const 0)(i32.const 0))))
- (if (i32.eqz (call $utf8 (call $string_data (local.get $name))(local.get $name_size)))
+ (if (i32.eqz (call $host_text_valid (local.get $name)))
   (then (return (i32.const -2)(i32.const 0))))
  (loop $next
   (local.set $item (if (result i32) (local.get $array)

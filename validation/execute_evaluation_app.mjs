@@ -1,3 +1,4 @@
+import {stringOptions} from "./compile_options.mjs";
 // Execute the original snapshot's output using the pinned WIT services.
 import fs from "node:fs";
 import path from "node:path";
@@ -32,7 +33,7 @@ const requests = cases ? JSON.parse(fs.readFileSync(cases, "utf8")) : [
   ["GET", "/missing", ""], ["POST", "/items", ""], ["GET", "/items", "q=%zz"],
 ];
 const encoder = new TextEncoder();
-const module = new WebAssembly.Module(fs.readFileSync(file));
+const module = new WebAssembly.Module(fs.readFileSync(file), stringOptions);
 const rows = [];
 const hex = bytes => Buffer.from(bytes).toString("hex");
 for (const [method, pathname, query, extra = {}, bodyHex = ""] of requests) {

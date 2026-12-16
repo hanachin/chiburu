@@ -1,3 +1,4 @@
+import {stringOptions} from "../compile_options.mjs";
 import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
 import {resolve} from "node:path";
@@ -9,7 +10,7 @@ async function load(directory, multipart) {
   assert.equal(release.execution_backend, "static-aot");
   assert.equal(release.requires_jspi, multipart);
   assert.ok(release.host_operations.includes("query.parse"));
-  const module = await WebAssembly.compile(await readFile(resolve(directory, "app.wasm")));
+  const module = await WebAssembly.compile(await readFile(resolve(directory, "app.wasm")), stringOptions);
   assert.ok(WebAssembly.Module.imports(module).some(({module, name}) =>
     module === "chiburu:query/query@0.1.0+typed-buffer-core-v2" && name === "parse"));
   const {instantiate} = await import(pathToFileURL(resolve(directory, "app.mjs")));

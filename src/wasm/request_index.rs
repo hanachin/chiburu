@@ -24,8 +24,14 @@ impl Index {
         self.slots.get(name).copied()
     }
 
-    pub(super) fn bytes(&self) -> usize {
-        (self.slots.len() * 4).next_multiple_of(8)
+    // A text-enabled instance keeps the validated byte count beside
+    // the value address. Slots are zeroed by instantiation, not a loop.
+    pub(super) fn offset(&self, slot: usize, text: bool) -> usize {
+        slot * if text { 8 } else { 4 }
+    }
+
+    pub(super) fn bytes(&self, text: bool) -> usize {
+        self.offset(self.slots.len(), text).next_multiple_of(8)
     }
 }
 
@@ -53,9 +59,10 @@ impl Index {
             format!("(local.set $required_seen (i32.add (local.get $required_seen)
                      (i32.lt_u (local.get $slot)(i32.const {}))))", self.required)
         };
+        let shift = if emitter.js_strings { 3 } else { 2 };
         Ok(format!(
             "(local.set $slot (block $matched (result i32) {choices} (return (i32.const 0))))
-             (local.set $cell (i32.add (global.get $table)(i32.shl (local.get $slot)(i32.const 2))))
+             (local.set $cell (i32.add (global.get $table)(i32.shl (local.get $slot)(i32.const {shift}))))
              (if (i32.load (local.get $cell))(then (return (i32.const 0))))
              (i32.store (local.get $cell)(local.get $at))
              {required}"
@@ -70,7 +77,8 @@ pub(super) fn install(runtime: &Code, validation: Code) -> Code {
     let (after, rest) = rest.split_once(";; BEGIN_REQUEST_LOOKUP").expect("request lookup");
     let (_, tail) = rest.split_once(";; END_REQUEST_LOOKUP").expect("request lookup end");
     format!("{before}{validation}{after}
-        (func $lookup (param $record i32)(param $encoding i32)(result i32)
+        (func $lookup (param $cell i32)(param $encoding i32)(result i32)(local $record i32)
+         (local.set $record (i32.load (local.get $cell)))
          (if (i32.eqz (local.get $record))(then (return (i32.const 0))))
          ;; JS_REQUEST_VALUE
          (call $string_from_span (i32.add (local.get $record)(i32.const 4))

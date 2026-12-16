@@ -22,7 +22,7 @@
      (then (return (i32.const -1))))
     (local.set $length (i32.load offset=4 (local.get $value)))))
   (if (i32.gt_u (local.get $length)(local.get $limit))(then (return (i32.const -1))))
-  (if (i32.eqz (call $utf8 (call $string_data (local.get $key))(local.get $name_len)))
+  (if (i32.eqz (call $host_text_valid (local.get $key)))
    (then (return (i32.const -2))))
   (local.set $total (i32.add (local.get $total)(i32.add (local.get $size)(local.get $length))))
   (local.set $limit (i32.sub (local.get $limit)(local.get $length)))

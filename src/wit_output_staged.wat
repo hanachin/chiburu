@@ -8,7 +8,7 @@
  (i32.store (local.get $slot) (local.get $s))
  (i32.store offset=4 (local.get $slot) (local.get $len))
  (i32.add (local.get $size) (local.get $len)))
-(func $wit_output_copy_staged (param $dest i32) (param $end i32)
+(func $wit_output_copy_staged (param $dest i32) (param $end i32)(result i32)
  (local $slot i32)
  (local.set $slot (global.get $reply_parts))
  (loop $next
@@ -16,4 +16,5 @@
     (i32.load (local.get $slot)) (i32.load offset=4 (local.get $slot))))
   (br_if $next (i32.ne
     (local.tee $slot (i32.add (local.get $slot) (i32.const 8)))
-    (local.get $end)))))
+    (local.get $end))))
+ (local.get $dest))

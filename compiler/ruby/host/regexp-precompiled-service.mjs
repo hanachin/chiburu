@@ -32,21 +32,26 @@ export function createPrecompiledRegexpService(definitions){
   const m=Number(value);if(!Number.isInteger(m)||![0,4,8].includes(m))throw Error(`invalid Regexp split ${label} encoding`);
   if(m===4&&!allowBinary)throw Error(`binary Regexp split ${label} is unsupported`);return m;
  };
+ // A fatal decode already guarantees well-formed Unicode. Direct JS
+ // callers may still supply strings with an unpaired surrogate.
+ const unicode=(value,label)=>{
+  if(typeof value!=='string')return decoder.decode(value);
+  if(!value.isWellFormed())throw Error(label?`invalid Unicode Regexp split ${label}`:'invalid Unicode string');
+  return value;
+ };
  const text=(value,m,label)=>{
-  const s=typeof value==='string'?value:decoder.decode(value);
-  if(!s.isWellFormed())throw Error(`invalid Unicode Regexp split ${label}`);
+  const s=unicode(value,label);
   if(m===8&&[...s].some(c=>c.codePointAt(0)>127))throw Error(`invalid US-ASCII Regexp split ${label}`);return s;
  };
  const validOptions=o=>Number.isInteger(o)&&o>=0&&(o&~55)===0&&!((o&16)!==0&&(o&32)!==0);
  const metadata=(source,options)=>{
-  source=typeof source==='string'?source:decoder.decode(source);options=Number(options);
-  if(!source.isWellFormed())throw Error('invalid Unicode string');if(!validOptions(options))throw Error('unsupported Regexp options');
+  source=unicode(source);options=Number(options);
+  if(!validOptions(options))throw Error('unsupported Regexp options');
   const [o,encoding,fixed,names,captures]=lookup(source,options).metadata;
   return {ok:{options:BigInt(o),encoding,fixed,names:[...names],captures:captures.map(([name,indices])=>({name,indices:indices.map(BigInt)}))}};
  };
  const match=(predicate,source,options,input,start)=>{
-  source=typeof source==='string'?source:decoder.decode(source);input=typeof input==='string'?input:decoder.decode(input);options=Number(options);start=Number(start);
-  if(!source.isWellFormed()||!input.isWellFormed())throw Error('invalid Unicode string');
+  source=unicode(source);input=unicode(input);options=Number(options);start=Number(start);
   if(!validOptions(options))throw Error('unsupported Regexp options');if(!Number.isInteger(start))throw Error('invalid Regexp offset');
   const row=lookup(source,options),re=row.match;
   if(predicate){const chars=[...input];if(start<0)start+=chars.length;if(start<0||start>chars.length)return false;re.lastIndex=chars.slice(0,start).join('').length;return re.test(input);}

@@ -63,6 +63,7 @@ impl<'a> Body<'a> {
 #[derive(Default, Clone)]
 pub(super) struct Module<'a> {
     pub imports: usize,
+    pub imported_globals: usize,
     pub imported_signatures: Vec<u32>,
     pub types: Vec<FuncType>,
     pub signatures: Vec<u32>,
@@ -92,7 +93,8 @@ impl<'a> Module<'a> {
                 + self
                     .types
                     .iter()
-                    .map(|t| 1 + vector_cost(t.params().len()) + vector_cost(t.results().len()))
+                    .map(|t| 1 + vector_cost(t.params().len()) + vector_cost(t.results().len())
+                        + t.results().iter().filter(|&&ty| ty == ValType::Ref(wasmparser::RefType::EXTERN)).count())
                     .sum::<usize>());
         }
         if !self.signatures.is_empty() {
@@ -101,8 +103,9 @@ impl<'a> Module<'a> {
             add(leb_size(self.bodies.len())
                 + self.bodies.iter().map(|b| vector_cost(b.bytes.len())).sum::<usize>());
         }
-        if !self.globals.is_empty() {
-            add(leb_size(self.globals.len()) + self.globals.iter().map(Vec::len).sum::<usize>());
+        let definitions = &self.globals[self.imported_globals..];
+        if !definitions.is_empty() {
+            add(leb_size(definitions.len()) + definitions.iter().map(Vec::len).sum::<usize>());
         }
         if !self.exports.is_empty() {
             add(leb_size(self.exports.len())
@@ -264,14 +267,23 @@ impl<'a> Module<'a> {
                     let w::ImportItems::Single { module, name, sig } = &i.items else {
                         return Err("group import".into());
                     };
-                    let w::ItemKind::Func(t) = &sig.kind else {
-                        return Err("non-function import".into());
-                    };
-                    let ty = index(t.index.ok_or("missing import type")?)?;
-                    m.imported_signatures.push(ty);
                     push_vec(&mut imports, module.as_bytes());
                     push_vec(&mut imports, name.as_bytes());
-                    indexed(&mut imports, 0, ty as usize);
+                    match &sig.kind {
+                        w::ItemKind::Func(t) => {
+                            let ty = index(t.index.ok_or("missing import type")?)?;
+                            m.imported_signatures.push(ty);
+                            indexed(&mut imports, 0, ty as usize);
+                        }
+                        w::ItemKind::Global(t) if *module == late::STRING_CONSTANTS && !t.mutable && !t.shared
+                            && t.ty == w::ValType::Ref(w::RefType::r#extern()) => {
+                            imports.extend([3, 0x6f, 0]);
+                            m.imported_globals += 1;
+                            m.globals.push(vec![0x6f, 0]);
+                            m.starts.push(None);
+                        }
+                        _ => return Err("unsupported generated import".into()),
+                    }
                 }
                 w::ModuleField::Func(f) => {
                     let w::FuncKind::Inline { locals, expression } = &f.kind else {
@@ -368,7 +380,7 @@ impl<'a> Module<'a> {
             range.end += leb_size(segments);
         }
         for (id, n, payload) in [
-            (2, m.imported_signatures.len(), imports),
+            (2, m.imported_signatures.len() + m.imported_globals, imports),
             (11, segments, data),
             (12, segments, vec![]),
         ] {
@@ -389,6 +401,9 @@ fn val(t: w::ValType<'_>) -> Result<ValType> {
         w::ValType::I64 => ValType::I64,
         w::ValType::F32 => ValType::F32,
         w::ValType::F64 => ValType::F64,
+        w::ValType::Ref(r) if r.heap == w::RefType::r#extern().heap => {
+            ValType::Ref(if r.nullable { wasmparser::RefType::EXTERNREF } else { wasmparser::RefType::EXTERN })
+        }
         _ => return Err("non-numeric type".into()),
     })
 }
@@ -493,6 +508,7 @@ fn instruction(i: &w::Instruction<'_>) -> Result<Instruction<'static>> {
         I::i64_add => Op::I64Add,
         I::i64_and => Op::I64And,
         I::i64_ctz => Op::I64Ctz,
+        I::i64_popcnt => Op::I64Popcnt,
         I::i64_div_s => Op::I64DivS,
         I::i64_div_u => Op::I64DivU,
         I::i64_eq => Op::I64Eq,
@@ -644,6 +660,7 @@ impl Module<'_> {
                 m.set_section(i as u8, bytes.to_vec());
             }
         }
+        m.imported_globals = self.imported_globals;
         m.initializers = self.globals.clone();
         if !m.initializers.is_empty() {
             m.update_globals();

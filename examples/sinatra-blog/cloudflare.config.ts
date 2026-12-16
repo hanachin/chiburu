@@ -14,6 +14,7 @@ export default defineConfig(({ mode }) => {
       name: "chiburu-sinatra-blog",
       entrypoint: "worker.mjs",
       compatibilityDate: "2026-10-30",
+      compatibilityFlags: ["wasm_esm_integration_builtins"],
       env: {
         DB: bindings.d1({ name: "chiburu-blog", id: databaseId }),
         ACCESS_AUD: audience ? bindings.text(audience) : undefined,

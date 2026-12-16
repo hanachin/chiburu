@@ -33,9 +33,15 @@ function parseNumbers(text) {
     typeof value === 'number' ? {[numeric]: context.source} : value);
 }
 
-function stringifyTree(bytes) {
+function stringifyTree(bytes, storage) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  let offset = 0, items = 0;
+  let offset = 0, items = 0, extraBytes = 0;
+  // JSON syntax and escapes for well-formed strings are ASCII. Quoting
+  // preserves the difference between UTF-8 bytes and UTF-16 code units.
+  const quote = (text, width) => {
+    extraBytes += width - text.length;
+    return JSON.stringify(text);
+  };
   const take = size => {
     if (size > bytes.length - offset) throw Error('JSON value is truncated');
     const start = offset;
@@ -53,8 +59,14 @@ function stringifyTree(bytes) {
     if (tag === 3) return view.getBigInt64(take(8), true).toString();
     if (tag === 5) {
       const size = length();
+      if (storage && size >= 0x80000000) {
+        const entry = storage.lookup(size - 0x80000000);
+        // Outgoing guest frames reserve the canonical payload width.
+        take(entry.bytes);
+        return quote(entry.text, entry.bytes);
+      }
       const start = take(size);
-      return JSON.stringify(decodeTreeText.decode(bytes.subarray(start, offset)));
+      return quote(decodeTreeText.decode(bytes.subarray(start, offset)), size);
     }
     if (tag !== 6 && tag !== 7) throw Error('JSON value tag');
     const n = length();
@@ -68,17 +80,20 @@ function stringifyTree(bytes) {
   };
   const result = read(0);
   if (offset !== bytes.length) throw Error('JSON trailing bytes');
-  return result;
+  return storage ? storage.measured(result, result.length + extraBytes) : result;
 }
 
 const decodeTreeText = new TextDecoder('utf-8', {fatal:true, ignoreBOM:true});
 
 export function createJSONService(){
   const parseValue = text=>({ok:encodeTree(parseNumbers(text))});
+  const generateValue = bytes=>({ok:stringifyTree(bytes)});
+  parseValue.withTextStorage = (storage, text)=>({ok:encodeTree(parseNumbers(text), storage)});
+  generateValue.withTextStorage = (storage, bytes)=>({ok:stringifyTree(bytes, storage)});
   return {
     'parse-value':parseValue,
     'parse-symbolized-value':parseValue,
-    'generate-value':bytes=>({ok:stringifyTree(bytes)}),
+    'generate-value':generateValue,
     'parse-tokens':text=>{
       // Retain integer source text instead of rounding through JS Number.
       const value=parseNumbers(text);

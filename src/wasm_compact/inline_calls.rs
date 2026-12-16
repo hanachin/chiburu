@@ -19,6 +19,11 @@ impl<'a> Inline<'a> {
     fn plan(module: &'a Module<'a>, function: usize, stack_only: bool) -> Option<Self> {
         let body = &module.bodies[function - module.imports];
         let (params, results) = module.signature(function);
+        // Scratch slots and their zero initializers are numeric. Keep
+        // helpers with externref locals or results as separate functions.
+        if body.locals.iter().chain(results).any(|ty| !matches!(*ty, 0x7c..=0x7f)) {
+            return None;
+        }
         let arity = params.len();
         let (_, ops) = body.ops.split_last()?;
 

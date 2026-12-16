@@ -398,8 +398,10 @@ impl<'m, 'a> Rewrite<'m, 'a> {
         for (id, &i) in order.iter().enumerate() {
             self.function_ids[i] = self.module.imports + id;
         }
-        let mut global_order: Vec<_> = (0..globals.len()).filter(|&i| globals[i] != 0).collect();
-        global_order.sort_by_key(|&i| std::cmp::Reverse(globals[i]));
+        // Imported string constants own the prefix of the global index space.
+        let imported = self.module.imported_globals;
+        let mut global_order: Vec<_> = (0..globals.len()).filter(|&i| i < imported || globals[i] != 0).collect();
+        global_order[imported..].sort_by_key(|&i| std::cmp::Reverse(globals[i]));
         self.global_ids = vec![usize::MAX; globals.len()];
         for (id, &i) in global_order.iter().enumerate() {
             self.global_ids[i] = id;

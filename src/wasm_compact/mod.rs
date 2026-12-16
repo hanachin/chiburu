@@ -715,12 +715,8 @@ impl<'a> Trial<'a> {
     pub fn compact(input: &'a [u8]) -> Result<(Self, Value)> {
         validate(input)?;
         let mut report = Report::new(input.len());
-        let mut module = match Module::parse(input) {
-            Ok(m) if !m.bodies.is_empty() && m.size() == input.len() => Some(m),
-            Ok(_) => {
-                report.skipped = Some("empty or noncanonical module".into());
-                None
-            }
+        let mut module = match Module::optimizer_output(input) {
+            Ok(m) => Some(m),
             Err(e) => {
                 report.skipped = Some(e);
                 None

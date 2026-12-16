@@ -236,6 +236,7 @@ fn val(s: &str) -> R<ValType<'static>> {
     match s {
         "i32" => Ok(ValType::I32),
         "i64" => Ok(ValType::I64),
+        "externref" => Ok(ValType::Ref(RefType::r#extern())),
         _ => Err(format!("unsupported value type {s:?}")),
     }
 }
@@ -352,6 +353,7 @@ fn instruction<'a>(arena: &'a Bump, op: Op, s: &[Part], span: Span) -> R<I<'a>> 
         I64Add => I::i64_add,
         I64And => I::i64_and,
         I64Ctz => I::i64_ctz,
+        I64Popcnt => I::i64_popcnt,
         I64DivS => I::i64_div_s,
         I64DivU => I::i64_div_u,
         I64Eq => I::i64_eq,
@@ -401,6 +403,7 @@ enum Action<'a> {
     Result(Box<BlockType<'a>>),
     End,
     Function,
+    FunctionResult,
     Global,
     Memory,
     Ignore,
@@ -502,7 +505,7 @@ impl<'a> Builder<'a> {
             names: std::mem::take(names),
         };
         match action {
-            Action::Ignore => (),
+            Action::Ignore | Action::FunctionResult => (),
             Action::Result(_) => return Err("incomplete conditional".into()),
             Action::Emit(i) => self.emit(i),
             Action::End => self.emit(I::end(None)),
@@ -540,7 +543,10 @@ impl<'a> Builder<'a> {
                     name: None,
                     exports: exports(&mut self.exports),
                     ty: self.global_type.take().ok_or("missing global type")?,
-                    kind: GlobalKind::Inline(expression_of(std::mem::take(&mut self.instructions))),
+                    kind: match self.import.take() {
+                        Some(import) => GlobalKind::Import(import),
+                        None => GlobalKind::Inline(expression_of(std::mem::take(&mut self.instructions))),
+                    },
                 }));
             }
             Action::Memory => self.fields.push(ModuleField::Memory(Memory {
@@ -627,6 +633,11 @@ impl<'a> Builder<'a> {
                 }
                 Action::Ignore
             }
+            // String builtins return (ref extern), not nullable externref.
+            Op::Ref if first()? == "extern" && matches!(self.pending.last(), Some(Action::FunctionResult)) => {
+                self.results.push(ValType::Ref(RefType { nullable: false, ..RefType::r#extern() }));
+                Action::Ignore
+            }
             Op::Result => {
                 let vals = args.iter().map(|p| val(word(Some(p))?)).collect::<R<Vec<_>>>()?;
                 match self.pending.last_mut() {
@@ -640,7 +651,11 @@ impl<'a> Builder<'a> {
                     Some(Action::Function) => self.results.extend(vals),
                     _ => return Err("unexpected result".into()),
                 }
-                Action::Ignore
+                if matches!(self.pending.last(), Some(Action::Function)) {
+                    Action::FunctionResult
+                } else {
+                    Action::Ignore
+                }
             }
             Op::If | Op::Loop | Op::Block => {
                 let label = if args.is_empty() {

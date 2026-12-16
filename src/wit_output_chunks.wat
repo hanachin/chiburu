@@ -3,5 +3,6 @@
    (then (return (i32.const -1))))
  (i32.add (local.get $size) (local.get $len)))
 (func $wit_output_copy_string (param $dest i32) (param $s i32) (param $len i32) (result i32)
+ (if (call $wit_offer_text (local.get $s)(local.get $dest))(then (return (local.get $dest))))
  (memory.copy (local.get $dest) (call $string_data (local.get $s)) (local.get $len))
  (i32.add (local.get $dest) (local.get $len)))

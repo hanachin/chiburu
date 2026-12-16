@@ -14,7 +14,7 @@ pub(super) fn compact<'a>(m: &Module<'a>) -> Result<(Option<Module<'a>>, Value)>
         }
     }
     let mut indices = BTreeMap::new();
-    for (i, g) in m.initializers.iter().enumerate() {
+    for (i, g) in m.initializers.iter().enumerate().skip(m.imported_globals) {
         let literal = &g[2..g.len() - 1];
         if g[1] == 0 && counts.contains_key(literal) && 1 + leb_size(i) < literal.len() {
             indices.entry(literal).or_insert(i);

@@ -1874,75 +1874,11 @@ impl Expressions {
             }
             Expr::TranslateAscii { unicode: true, .. } => Some(Encoding::Utf8),
             Expr::Copy { value } => self.non_ascii_encoding(value),
+            Expr::Select { .. } => self.string_facts(value).non_ascii_tag(),
             _ => None,
         }
     }
 
-    pub fn known_valid(&self, value: &Value) -> bool {
-        if self.mutable_string_content(value) {
-            return self.encoding(value) == Some(Encoding::Binary);
-        }
-        if self.shared_string_retags && self.may_alias_retagged_string(value) {
-            return self.ascii_known(value);
-        }
-        if let Some(source) = self.snapshot_source(value) {
-            return self.known_valid(source);
-        }
-        if self.encoding(value) == Some(Encoding::Binary) || self.ascii_known(value) {
-            return true;
-        }
-        if let Some((bytes, encoding)) = self.literal_content(value) {
-            return match encoding {
-                Encoding::Utf8 => std::str::from_utf8(&bytes).is_ok(),
-                Encoding::Ascii => bytes.is_ascii(),
-                Encoding::Binary => true,
-            };
-        }
-        let Value::Dynamic { id, .. } = value else {
-            return false;
-        };
-        match &self.nodes[id.0 as usize] {
-            Expr::Field(_) if self.request_fields_utf8 => true,
-            Expr::Parameter { valid, .. } => *valid,
-            Expr::WireField {
-                value: Value::Dynamic { id, .. },
-                index: 0,
-                ..
-            } if matches!(self.nodes[id.0 as usize], Expr::FirstSubstitute { .. }) => true,
-            Expr::HostSlot {
-                slot,
-                kind: crate::host::Scalar::Bytes { utf8: true },
-                ..
-            } if *slot != u32::MAX => true,
-            Expr::Copy { value } => self.known_valid(value),
-            Expr::StringRange {
-                value,
-                bytes: false,
-                ..
-            } => self.known_valid(value),
-            Expr::Apply {
-                op: PureOp::ArrayAt,
-                args,
-            } => self.element_valid(&args[0]),
-            Expr::StringCharacter { value } => self.known_valid(value),
-            Expr::Apply { op: PureOp::StringNeedleSlice, args } => self.known_valid(&args[1]),
-            Expr::DiagnosticText { value, byte_escapes, .. } =>
-                *byte_escapes || self.known_valid(value),
-            Expr::Apply {
-                op: PureOp::CharSlice | PureOp::StringReverse | PureOp::StringRepeat | PureOp::Strip
-                    | PureOp::StringDeleteEdge { .. }
-                    | PureOp::LStrip | PureOp::RStrip | PureOp::Downcase | PureOp::Upcase
-                    | PureOp::CapitalizeAscii | PureOp::SwapcaseAscii | PureOp::UnicodeCase { .. },
-                args,
-            } => self.known_valid(&args[0]),
-            Expr::Apply {
-                op: PureOp::ArrayJoin,
-                args,
-            } => self.element_valid(&args[0]) && self.known_valid(&args[1]),
-            Expr::Select { yes, no, .. } => self.known_valid(yes) && self.known_valid(no),
-            _ => false,
-        }
-    }
     pub fn element_valid(&self, value: &Value) -> bool {
         if let Some(source) = self.snapshot_source(value) {
             return self.element_valid(source);
@@ -2427,6 +2363,36 @@ impl Expressions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_text_requires_valid_bytes_even_after_retagging() {
+        let mut arena = Expressions::default();
+        let field = arena.intern(Expr::Field(b"X".to_vec()), Types::BYTES);
+        assert!(!arena.known_utf8_bytes(&field));
+        arena.request_fields_utf8 = true;
+        let binary = arena.encoded(field.clone(), Encoding::Binary, Types::BYTES);
+        let joined = arena.intern(Expr::Apply {
+            op: PureOp::Concat, args: vec![binary.clone(), Value::Bytes(Rc::new("沖縄".as_bytes().to_vec()))],
+        }, Types::BYTES);
+        assert!(arena.known_utf8_bytes(&joined));
+        for (value, bytes, valid) in [(field.clone(), false, true), (field, true, false), (binary, false, false)] {
+            let slice = arena.intern(Expr::StringRange {
+                value, start: Value::int(0), end: Rc::new(Value::int(1)), inclusive: false, bytes,
+            }, Types::BYTES);
+            assert_eq!(arena.known_utf8_bytes(&slice), valid);
+        }
+        let invalid = arena.encoded(Value::Bytes(Rc::new(vec![0xff])), Encoding::Binary, Types::BYTES);
+        assert!(arena.known_valid(&invalid));
+        assert!(!arena.known_utf8_bytes(&invalid));
+        let retagged = arena.encoded(invalid, Encoding::Utf8, Types::BYTES);
+        assert!(!arena.known_utf8_bytes(&retagged));
+        let altered = arena.intern(Expr::StringSetByte {
+            value: joined.clone(), index: Value::int(0), byte: Value::int(255),
+        }, Types::BYTES);
+        assert!(!arena.known_utf8_bytes(&altered));
+        arena.shared_string_writes = true;
+        assert!(!arena.known_utf8_bytes(&joined));
+    }
 
     #[test]
     fn integer_choices_preserve_overflow_and_string_identity() {

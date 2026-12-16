@@ -63,7 +63,8 @@ fn regexp_request(arena: &Expressions, call: &Invocation) -> Option<RegexpReques
                     request.operands.push(literal.clone());
                     request.literal_copies += copies;
                 } else {
-                    if request.frame.dynamic_string.replace((index, *utf8)).is_some() {
+                    let check = *utf8 && !arena.known_utf8_bytes(&arg.value);
+                    if request.frame.dynamic_string.replace((index, check)).is_some() {
                         return None;
                     }
                     request.operands.push(arg.value.clone());
@@ -301,10 +302,18 @@ impl Emitter<'_> {
                     if let Some(width) = width {
                         width
                     } else {
-                        let utf8 = i32::from(utf8);
+                        let check = utf8 && !self.expressions().known_utf8_bytes(value);
+                        let decode = check && self.js_target;
+                        let utf8 = i32::from(check && !decode);
                         write!(code, "(local.set $size (call $host_size_after_string
                                 (local.get $size)(local.get $a{index})(i32.const {utf8})))
                             (if (i32.lt_s (local.get $size)(i32.const 0))(then {range}))").unwrap();
+                        if decode {
+                            self.js_strings = true;
+                            self.needs_js_decode = true;
+                            write!(code, "(if (i32.eqz (local.tee $a{index}
+                                (call $prepare_host_text (local.get $a{index}))))(then {range}))").unwrap();
+                        }
                         maximum_size = None;
                         continue;
                     }
@@ -449,11 +458,16 @@ impl Emitter<'_> {
             locals.push_str("(local $written i32)(local $part i32)");
             let json_tree = c.owner == "Host::JSON" && c.name == "generate-value";
             if json_tree {
+                self.needs_js_decode |= self.js_target;
+                self.js_strings |= self.js_target;
                 code.push_str("(local.set $size (i32.const 4))");
             }
             let mut copy = Code::new();
             for (i, arg) in c.args.iter().enumerate() {
-                let encoder = self.wit_encoders.encode(&arg.kind, &mut writers)?;
+                let proven = matches!(arg.kind, Scalar::Bytes { utf8: true } | Scalar::JsonValue(0..=32))
+                    && crate::expr::types(&arg.value) == Some(crate::expr::Types::BYTES)
+                    && self.expressions().known_utf8_bytes(&arg.value);
+                let encoder = self.wit_encoders.encode(&arg.kind, proven, &mut writers)?;
                 locals.push_str(&format!("(local $a{i} i32)"));
                 let value = self.value(&arg.value)?;
                 code.push_str(&format!(

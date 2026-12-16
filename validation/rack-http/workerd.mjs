@@ -17,6 +17,7 @@ const modules = {
 };
 const mf = new Miniflare({host: "127.0.0.1", cf: false, workers: [{config: {
   name: "rack-http", compatibilityDate: "2026-10-30",
+  compatibilityFlags: ["wasm_esm_integration_builtins"],
   manifest: {mainModule: "worker.mjs", modulesRoot: dir, modules},
 }}]});
 try {

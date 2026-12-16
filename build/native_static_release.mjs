@@ -41,6 +41,14 @@ if (fullReference !== (proof.execution_backend === "full-vm") ||
 if (proof.wasm_sha256 !== hash(selectedBytes) || (fullReference && proof.wasm_sha256 !== hash(wasm))) throw Error("compiled Wasm hash mismatch");
 const selectedModule = new WebAssembly.Module(selectedBytes);
 const imports = WebAssembly.Module.imports(module);
+const stringImport = i => i.module === "wasm:js-string" || i.module === "wasm:js/string-constants";
+const stringBuiltins = imports.some(stringImport);
+if (stringBuiltins) {
+  const native = new WebAssembly.Module(wasm, {builtins: ["js-string"], importedStringConstants: "wasm:js/string-constants"});
+  if (WebAssembly.Module.imports(native).some(stringImport)) {
+    throw Error("WebAssembly JavaScript String Builtins unavailable");
+  }
+}
 if (fullReference) {
   const exports = WebAssembly.Module.exports(module);
   if (uriReference || stringReference || timeReference) {
@@ -121,7 +129,7 @@ if (!operationBoundary || dynamic) {
 if (returningString) catalog.push(proof.returning_string);
 if (vmTimeFormat) catalog.push(proof.vm_time_format);
 function operationsFor(wasmModule, image = false) {
-  return WebAssembly.Module.imports(wasmModule).filter(imp => imp.module !== "chiburu:text/v1" && !(image && imp.module === "chiburu:image/v1" &&
+  return WebAssembly.Module.imports(wasmModule).filter(imp => imp.module !== "chiburu:text/v2" && !stringImport(imp) && !(image && imp.module === "chiburu:image/v1" &&
     ({memory:"memory",base:"global",alloc:"function","call-string-method":"function"})[imp.name] === imp.kind)).map(imp => {
     const op = catalog.find(row => imp.kind === "function" && row.module === imp.module && row.name === imp.name);
     if (!op) throw Error(`unrecognized Host operation ${imp.module}.${imp.name}`);
@@ -206,7 +214,7 @@ if (vmTimeFormat) addProvider(path.join(referenceDir, "time-operation"), "time-v
 const operation = JSON.parse(fromHost("generated/application.json")).operations[0];
 const operations = operationBoundary ? [] : operationsFor(module);
 const uses = name => operations.some(op => op.interface === name);
-const usesText = imports.some(i=>i.module==="chiburu:text/v1");
+const usesText = imports.some(i=>i.module==="chiburu:text/v2");
 const hasHost = operations.length > 0 || usesText;
 if (returningURI && (!proof.uri_host_sources || !operations.some(op => op.interface === "uri" && op.name === "decode-component"))) {
   throw Error("AOT proof must admit the URI component decoder");
@@ -232,10 +240,14 @@ if (fs.existsSync(schemaBuilder)) {
   if (Buffer.byteLength(candidate) < Buffer.byteLength(wireSchemas)) wireSchemas = candidate;
 }
 let source = `const codec=${codec};\n${wireSchemas}`;
+if (uses("json") || uses("access")) {
+  const values = isolate(fs.readFileSync(path.join(runtimeRoot, "json/value-tree.mjs"), "utf8"), "encodeTree,numeric,maxItems,maxDepth,inlineTree");
+  source += `const values=${values};\n`;
+}
 if (hasHost) {
   const storage = usesText
     ? isolate(fromHost("text-storage.mjs"), "textStorage") + ".textStorage" : "undefined";
-  source += `const binder=${isolate(fromHost("binding.mjs"), "bind", `const {encode,decode}=codec;const textStorage=${storage};`)};\n`;
+  source += `const hostContract={operations,links:new WeakMap()};\nconst binder=${isolate(fromHost("binding.mjs"), "bind", `const {encode,decode}=codec;const textStorage=${storage};const inlineTree=${uses("json") ? "values.inlineTree" : "undefined"};`)};\n`;
 }
 const defaults = [];
 let regexpRuntime = null;
@@ -299,10 +311,6 @@ const cloudflareD1 = operations.some(op => op.interface === "d1" && op.name === 
 if (cloudflareD1) {
   source += `const cloudflare=${isolate(fs.readFileSync(path.join(runtimeRoot, "cloudflare/d1.mjs"), "utf8"), "createCloudflareD1Service")};\n`;
 }
-if (interfaces.has("json") || cloudflareAccess) {
-  const values = isolate(fs.readFileSync(path.join(runtimeRoot, "json/value-tree.mjs"), "utf8"), "encodeTree,numeric,maxItems,maxDepth");
-  source += `const values=${values};\n`;
-}
 if (cloudflareAccess) {
   const service = isolate(fs.readFileSync(path.join(runtimeRoot, "cloudflare/access.mjs"), "utf8"), "createAccessService",
     "const {encodeTree}=values;");
@@ -337,6 +345,10 @@ if (fullReference && !timeReference && interfaces.has("time")) {
 }
 if (interfaces.has("clock")) defaults.push("clock:{now:()=>({ok:BigInt(Date.now())})}");
 source += `const defaults={${defaults.join(",")}};\n`;
+if (operations.some(op => op.interface === "json" && op.name === "generate-value")) {
+  // Keep the synchronous serializer's identity private to this release.
+  source += 'hostContract.generateJSON=defaults.json["generate-value"];\n';
+}
 if (operationBoundary) {
   source += `const {instantiateReturning}=${isolate(fs.readFileSync(path.join(compiled, "app.mjs"), "utf8"), "instantiateReturning")};\n`;
   const manifest = Object.fromEntries(["schema", "returning_encoding_abi", "entry_fallback", "request_replay",
@@ -381,7 +393,7 @@ export async function instantiate(input, options={}) {
   const services={};
   const unexpected=()=>{throw Error("Unexpected Host operation in Time VM");};
   for(const op of operations)(services[op.interface]??={})[op.name]=unexpected;
-  const binding=binder.bind({operations},module,services);
+  const binding=binder.bind(hostContract,module,services);
   const instance=await WebAssembly.instantiate(module,binding.imports);
   binding.attach(instance);
   const vm=instance.exports;
@@ -402,7 +414,7 @@ export async function instantiate(input, options={}) {
   source += `export async function instantiate(input,options={}) {
   const module=input instanceof WebAssembly.Module?input:await WebAssembly.compile(input);
   const services={...defaults,...options.services${regexpRuntime === "deferred" ? ",regexp:await loadRegexp()" : ""}};
-  const binding=binder.bind({operations},module,services);
+  const binding=binder.bind(hostContract,module,services);
   const instance=await WebAssembly.instantiate(module,binding.imports);
   binding.attach(instance);
   const vm=instance.exports;
@@ -508,16 +520,21 @@ export async function instantiate(input, options={}) {
     services.access={...access.createAccessService(options.accessIdentity),...services.access};` : "";
   const d1Async = cloudflareD1 ? "!options.services?.d1?.execute||" : "";
   const multipartAsync = multipartHost ? "!options.services?.multipart?.parse||" : "";
+  // The Rack entry has already compiled the module. Only linking is
+  // synchronous. JSPI may still suspend the call on an async service.
   source += `export async function instantiate(input, options={}) {
-  const module=input instanceof WebAssembly.Module?input:await WebAssembly.compile(input);
-  ${entryLoader}${operationLoader}return rackApplication(async (bytes,rackInput)=>{
+  const module=input instanceof WebAssembly.Module?input:await WebAssembly.compile(input${stringBuiltins ? ',{builtins:["js-string"],importedStringConstants:"wasm:js/string-constants"}' : ""});
+  ${stringBuiltins ? `if(${hasHost ? "!hostContract.links.has(module)&&" : ""}WebAssembly.Module.imports(module).some(i=>i.module==="wasm:js-string"||i.module==="wasm:js/string-constants"))
+    throw Error('Compile with WebAssembly JavaScript String Builtins enabled (builtins: ["js-string"], importedStringConstants: "wasm:js/string-constants")');` : ""}
+  ${entryLoader}${operationLoader}return rackApplication(async (bytes,rackInput,http)=>{
     ${selectEntry}${hasHost ? `const services={...defaults,...options.services${regexpBinding}};${uriServices}${stringService}${timeService}${d1Service}${accessService}
-    const binding=binder.bind({operations},module,services,
+    const binding=binder.bind(hostContract,module,services,
       {asyncHost:${returningString || vmTimeFormat ? "true" : multipartAsync + d1Async + (returningURI ? "!options.services?.uri||options.asyncHost" : "options.asyncHost")}});
-    const instance=await WebAssembly.instantiate(module,binding.imports);
+    const instance=new WebAssembly.Instance(module,binding.imports);
     binding.attach(instance);
-    ${usesText && !entryDispatch ? "if(rackInput)bytes=binding.encodeRack(entry[0],rackInput);" : ""}
-    ${fullReference ? "return binding.callBytes(bytes).catch(error=>referenceError(instance.exports,error));" : "return binding.callBytes(bytes);"}` : `const wasm=(await WebAssembly.instantiate(module,{})).exports;
+    ${usesText && !entryDispatch ? `if(rackInput)bytes=binding.encodeRack(entry[0],rackInput,acceptedFields);
+    if(http)return binding.callHttp(bytes,entry[1]);` : ""}
+    ${fullReference ? "return binding.callBytes(bytes).catch(error=>referenceError(instance.exports,error));" : "return binding.callBytes(bytes);"}` : `const wasm=new WebAssembly.Instance(module,{}).exports;
     if(bytes.length>1048576)throw Error("WIT input limit");
     const p=wasm.alloc_input(bytes.length)>>>0;
     new Uint8Array(wasm.memory.buffer,p,bytes.length).set(bytes);
@@ -531,7 +548,14 @@ export async function instantiate(input, options={}) {
 }
 const httpAdapter = fs.readFileSync(new URL("./rack_http.mjs", import.meta.url), "utf8");
 source += httpAdapter + "\n";
-source += `const acceptedFields=${proof.request_field_names ? "new Set(" + JSON.stringify(proof.request_field_names) + ")" : "null"};
+// Rack names in the compiler's closed set are Unicode strings. Cache
+// their wire bytes once per module. Overrides outside the set are checked.
+const fieldNames = JSON.stringify(proof.request_field_names);
+const acceptedFields = !proof.request_field_names ? "null"
+  : usesText && !entryDispatch && !operationBoundary
+    ? `(()=>{const encoder=new TextEncoder();return new Map(${fieldNames}.map(name=>[name,encoder.encode(name)]));})()`
+    : `new Set(${fieldNames})`;
+source += `const acceptedFields=${acceptedFields};
 function rackApplication(run) {
   const callBytes=bytes=>run(bytes);
   const encoder=new TextEncoder(), decoder=new TextDecoder();
@@ -540,13 +564,14 @@ function rackApplication(run) {
     if(response.status<100||response.status>599)throw Error("Rack status");
     return response;
   };
-  async function callRack(env,body) {
+  async function callRack(env,body,http=false) {
     const bytes=value=>value instanceof Uint8Array?value:encoder.encode(String(value));
     ${usesText && !entryDispatch && !operationBoundary ? `const fields=Object.entries(env).map(([name,value])=>({
       name:name==='rack.url_scheme'?'CHIBURU_URL_SCHEME':name,
-      value:typeof value==="string" && value.isWellFormed()?value:bytes(value)
+      value:typeof value==="string"?value:bytes(value)
     }));
-    const response=codec.decode(entry[1],await run(null,{fields,body:bytes(body)}));
+    const result=await run(null,{fields,body:bytes(body)},http);
+    const response=http?result:codec.decode(entry[1],result);
     if(response.status<100||response.status>599)throw Error("Rack status");` : `const fields=Object.entries(env).map(([name,value])=>({name:name==='rack.url_scheme'?'CHIBURU_URL_SCHEME':name,value:bytes(value)}));
     const response=await handle({fields,body:bytes(body)});`}
     return response;
@@ -562,11 +587,14 @@ function rackApplication(run) {
   },async fetch(request,{fields={},body}={}) {
     if(body===undefined) body=await rackRequestBody(request.body);
     if(body===null) return new Response(null,{status:413});
-    const response=await callRack(rackRequestFields(request,acceptedFields,fields),body);
+    const response=await callRack(rackRequestFields(request,acceptedFields,fields),body,true);
     const headers=new Headers();
     for (const {name,value} of response.headers) headers.append(name,decoder.decode(value));
-    return new Response(request.method==="HEAD" || [204,205,304].includes(response.status)?null:response.body,
+    const result=new Response(request.method==="HEAD" || [204,205,304].includes(response.status)?null:response.body,
       {status:response.status,headers});
+    ${usesText && !entryDispatch && !operationBoundary ? `// Fetch supplies a default Content-Type for a string. Rack owns the headers.
+    if(typeof response.body==="string"&&!headers.has("content-type"))result.headers.delete("content-type");` : ""}
+    return result;
   }};
 }
 `;

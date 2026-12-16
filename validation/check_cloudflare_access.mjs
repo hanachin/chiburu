@@ -1,3 +1,4 @@
+import {stringOptions} from "./compile_options.mjs";
 import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
 import {join} from "node:path";
@@ -6,7 +7,7 @@ import {pathToFileURL} from "node:url";
 import {createWorker} from "../examples/sinatra-blog/worker-runtime.mjs";
 
 const location = process.argv[2];
-const wasm = await WebAssembly.compile(await readFile(join(location, "app.wasm")));
+const wasm = await WebAssembly.compile(await readFile(join(location, "app.wasm")), stringOptions);
 const {instantiate} = await import(pathToFileURL(join(location, "app.mjs")));
 const db = new DatabaseSync(":memory:");
 db.exec("CREATE TABLE posts (email TEXT, form TEXT)");

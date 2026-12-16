@@ -470,7 +470,7 @@ pub(super) fn optimize(input: &[u8], release_markers: bool) -> Result<(Vec<u8>, 
         Ok(module) => module,
         Err(reason) => return Ok((input.to_vec(), json!({"skipped": reason}))),
     };
-    if [0, 4, 8, 9].iter().any(|&id| module.section(id).is_some()) || !literal_offsets(&module)? {
+    if module.imported_globals != 0 || [0, 4, 8, 9].iter().any(|&id| module.section(id).is_some()) || !literal_offsets(&module)? {
         return skipped("requires direct calls and literal data offsets");
     }
     let Some(globals) = module.section(6) else {

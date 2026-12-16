@@ -200,6 +200,12 @@ module ChiburuBuild
       end
     end
 
+    # Reference types suffice for the table and externref operands. The
+    # optimizer trial restores the two non-null JS builtin return types.
+    def self.string_features
+      ENV['CHIBURU_JS_STRINGS'] == '0' ? [] : %w[--enable-reference-types]
+    end
+
     def self.compact_after_inlining(compiler, optimizer, input, trial, directory, node:, root:, environment:,
                                     flags: LATE_INLINE_FLAGS, rounds: LATE_INLINE_ROUNDS, fallback_flags: nil)
       validator = File.join(__dir__, 'native_static_optimizer_validation.mjs')
@@ -210,7 +216,7 @@ module ChiburuBuild
         candidate = File.join(directory, "late-#{round}.wasm")
         attempt = nil
         begin
-          run([optimizer, input, *flags, '-o', inlined],
+          run([optimizer, input, *flags, *string_features, '-o', inlined],
               File.join(directory, "late-#{round}-inline.log"), root: root, environment: environment)
           # Inlining can grow the intermediate Wasm while exposing code that Chiburu can share.
           attempt = OptimizerTrial.new(compiler, inlined, root: root)
@@ -441,7 +447,7 @@ module ChiburuBuild
         compaction_report = File.join(compiled, 'app.compaction.json')
         profiles = if static_aot
                      OPT_PROFILES.transform_values do |flags|
-                       flags.reject { |flag| flag.start_with?('--always-inline-max-function-size=') } + [STATIC_SMALL_INLINE]
+                       flags.reject { |flag| flag.start_with?('--always-inline-max-function-size=') } + [STATIC_SMALL_INLINE] + string_features
                      end
                    else
                      OPT_PROFILES

@@ -34,7 +34,7 @@ impl FrozenLiterals {
                 let offset = 8 * index;
                 let Some(bytes) = host[offset + 8..].get(..length) else { continue };
                 let Some(&(id, encoding)) = unique.get(bytes) else { continue };
-                if tag != Self::tag(encoding) || self.headers.contains_key(&id) { continue; }
+                if tag != Self::tag(encoding, bytes) || self.headers.contains_key(&id) { continue; }
                 let base = *address.get_or_insert_with(|| self.place(data, host.clone(), host_encoding));
                 self.headers.insert(host_id, base);
                 let nested = base + 8 + offset;
@@ -45,8 +45,8 @@ impl FrozenLiterals {
         }
     }
 
-    fn tag(encoding: Encoding) -> u32 {
-        crate::string_mutability::FROZEN_TAG | 3 | ((encoding as u32) << 8)
+    fn tag(encoding: Encoding, bytes: &[u8]) -> u32 {
+        crate::string_mutability::FROZEN_TAG | crate::string_mutability::literal_tag(bytes) | ((encoding as u32) << 8)
     }
 
     pub(super) fn literal(&mut self, data: &mut Vec<u8>, id: u32, bytes: Vec<u8>, encoding: Encoding, share: bool) -> usize {
@@ -66,7 +66,7 @@ impl FrozenLiterals {
 
     pub(super) fn place(&mut self, data: &mut Vec<u8>, bytes: Vec<u8>, encoding: Encoding) -> usize {
         let base = data.len();
-        let tag = Self::tag(encoding);
+        let tag = Self::tag(encoding, &bytes);
         let length = bytes.len() as u32;
         if let Some(body) = self.bodies.get(&bytes) {
             // The prefix word identifies an indirect string to the replace runtime.
@@ -137,7 +137,7 @@ mod tests {
     #[test]
     fn complete_aligned_header_reuses_bytes_without_an_indirect_load() {
         let nested = b"frozen bytes".to_vec();
-        let mut host = FrozenLiterals::tag(Encoding::Ascii).to_le_bytes().to_vec();
+        let mut host = FrozenLiterals::tag(Encoding::Ascii, &nested).to_le_bytes().to_vec();
         host.extend((nested.len() as u32).to_le_bytes());
         host.extend_from_slice(&nested);
         let mut data = vec![0; 8];
