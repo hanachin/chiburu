@@ -719,6 +719,9 @@ fn analyze_passes(
 ) -> Result<Application, Failure> {
     contracts.cache_analysis(world);
     let prepared_source = Machine::new(world.clone())?;
+    if std::env::var("CHIBURU_STATIC_MEMO_SUMMARIES").as_deref() != Ok("0") {
+        prepared_source.pure_summaries.borrow_mut().memos = Some(Default::default());
+    }
     // A later iteration may see an Array stored by an earlier iteration.
     // If a write expands the item domain, discard the narrow analysis.
     // Measure how much the Array-domain restart costs when discovery already

@@ -9,10 +9,6 @@ end
 require "chiburu/cloudflare"
 require_relative "app"
 
-if defined?(Chiburu)
-  Chiburu::Sinatra.resolve_lazy_route_states(ArticlesAPI)
-end
-
 # The Worker verifies the POST media type before forwarding the body.
 # Use that contract so Rack does not try to parse the JSON as form data.
 class ArticlesJSONInput

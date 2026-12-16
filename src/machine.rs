@@ -283,6 +283,7 @@ pub struct Machine {
     pub effects: Vec<crate::plan::Effect>,
     pub expressions: crate::expr::SharedExpressions,
     pub fresh_strings: bool,
+    isolated_summary: bool,
     pub rack_binary: bool,
     pub rack_resources: bool,
     pub(crate) rack_response_mode: crate::rack_response::Mode,
@@ -381,6 +382,7 @@ impl Machine {
             && self.outer_homes == other.outer_homes
             && self.rack_response_mode == other.rack_response_mode
             && self.fresh_strings == other.fresh_strings
+            && self.isolated_summary == other.isolated_summary
             && self.rack_binary == other.rack_binary
             && self.source_transfers_enabled == other.source_transfers_enabled
             && self.pure_array_callback == other.pure_array_callback
@@ -490,6 +492,7 @@ impl Machine {
             effects: vec![],
             expressions: Default::default(),
             fresh_strings: false,
+            isolated_summary: false,
             rack_binary: false,
             rack_resources: false,
             rack_response_mode: Default::default(),
@@ -516,6 +519,10 @@ impl Machine {
         let mut world = self.world.clone();
         world.collect_probe_facts();
         let mut probe = Self::with_records(world, self.records.clone(), Default::default());
+        probe.isolated_summary = true;
+        probe.fresh_strings = true;
+        probe.state.frozen_bytes.extend(["", "true", "false"].map(Value::text));
+        probe.region_materializations = Some(Default::default());
         probe.profile_run = self.profile_run.clone();
         probe.contracts = self.contracts.clone();
         probe.flows = self.flows.clone();
@@ -1192,6 +1199,14 @@ impl Machine {
                 return Err(Failure::Refusal(error));
             }
         };
+        if class == "ObjectSpace::WeakMap" && found.is_none() && matches!(name, "[]" | "[]=" | "delete") {
+            let (Value::Saved(map), "[]", [key], Value::Nil, []) =
+                (&receiver, name, args.as_slice(), &block, keywords.as_slice())
+            else { return Err("WeakMap requires a captured read-only lookup".into()) };
+            let value = self.saved_weak_lookup(*map, key)?;
+            return crate::arrays::returning(self, value, destination)?
+                .ok_or("saved WeakMap read continuation".into());
+        }
         if (matches!(&receiver, Value::Class(owner) if owner.as_ref() == "StringScanner") ||
             matches!(&receiver, Value::Local(id) if self.state.heap.get(id).is_some_and(|o| o.kind == "StringScanner")))
             && found.is_none() && block == Value::Nil
@@ -1515,6 +1530,7 @@ impl Machine {
         if name == "caller" && keywords.is_empty() && (matches!(&receiver, Value::Class(name) if name.as_ref() == "Kernel")
             || self.world.ancestor_chain(&class)?.iter().any(|owner| owner == "Kernel"))
         {
+            if self.isolated_summary { return Err("caller needs the source invocation stack".into()); }
             crate::dynamic::verify(self, &class, name, implicit)?;
             return crate::backtrace_values::caller(self, &args, destination);
         }
@@ -2396,6 +2412,14 @@ impl Machine {
                 return crate::reflection::missing(self, receiver, &class, name, args, block, keywords, destination);
             }
             Err(error) => return Err(error),
+        }
+        // A missing selector on a BasicObject proxy has no Object intrinsic
+        // to validate. Let the proxy forward the original block and arguments.
+        if found.is_none() && matches!(receiver, Value::Local(_) | Value::Saved(_))
+            && self.world.ancestor_chain(&class)?.last().is_some_and(|root| root == "BasicObject")
+            && !crate::reflection::presence(&self.world, &class, name)?.0
+        {
+            return crate::reflection::invoke_missing(self, receiver, &class, name, args, block, keywords, destination);
         }
         if let Some(contracts) = &mut self.contracts {
             contracts.intrinsic(&mut self.world, &class, name, implicit)?;

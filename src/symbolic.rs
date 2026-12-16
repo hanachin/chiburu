@@ -1562,7 +1562,8 @@ pub(crate) fn analyze_work(
                     };
                     let summarized = match leaf {
                         Some(value) => Ok(value),
-                        None => crate::pure_summaries::result(&mut m, &c, &mut visits)
+                        None => crate::memo_summaries::result(&mut m, &c, &mut visits)
+                            .map(Ok).unwrap_or_else(|| crate::pure_summaries::result(&mut m, &c, &mut visits))
                             .inspect(|_| m.profile_shortcut(c.rid, "source summary applied")),
                     };
                     plan.instruction_visits += visits;

@@ -48,7 +48,7 @@ get "/articles/:slug" do
 end
 ```
 
-At build time, `Chiburu::Sinatra.resolve_lazy_route_states(Blog)` and `resolve_lazy_filter_states(Blog)` prepare Mustermann's parameter conversion tables. Chiburu captures Sinatra's registered patterns and tables in the initialized state.
+Chiburu uses the syntax trees Mustermann builds when Sinatra registers routes and filters to determine which parameters need conversion. For example, the compiler can tell that `:slug` has no custom converter. The Worker extracts the actual slug from the request path.
 
 ## ERB views
 

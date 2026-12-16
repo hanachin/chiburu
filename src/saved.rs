@@ -334,6 +334,32 @@ impl Machine {
         crate::return_region::record_materialization(self, id, &v, object["frozen"] == true);
         Ok(v)
     }
+
+    pub(crate) fn saved_weak_lookup(&self, map: u64, key: &Value) -> Result<Value, Failure> {
+        let object = &self.world.objects[&map];
+        if !object["singleton_class"].is_null() || self.state.forbidden_saved_reads.contains(&Value::Saved(map)) {
+            return Err("WeakMap needs a visible saved receiver".into());
+        }
+        let entries = object["weak_entries"].as_array()
+            .ok_or("missing captured WeakMap entries")?;
+        for pair in entries {
+            let Some([reference, value]) = pair.as_array().map(Vec::as_slice) else {
+                return Err("invalid captured WeakMap entry".into());
+            };
+            // Follow request-local aliases, including a key obtained from
+            // another WeakMap. Only immediate integers have value identity.
+            let candidate = self.resolve(&self.world.decode(reference)?);
+            if &candidate == key && (matches!(key, Value::Saved(_) | Value::Local(_)
+                    | Value::Class(_) | Value::Symbol(_) | Value::Nil | Value::Bool(_))
+                || matches!(key, Value::Integer(n) if n.bits() < 63)
+                || crate::string_identity::allocation(&self.expressions.borrow(), key).is_some())
+            {
+                return Ok(self.world.decode(value)?);
+            }
+        }
+        Err("WeakMap requires a captured identity hit".into())
+    }
+
     pub(crate) fn saved_unchanged(&self, id: u64) -> bool {
         let saved = &self.world.objects[&id];
         let resolved = self.resolve(&Value::Saved(id));

@@ -168,6 +168,16 @@ The app receives input through `call(env)` and returns a Rack response. When the
 
 With linear memory, the Worker reuses the compiled Wasm module. The [host binding](../compiler/ruby/host/binding.mjs) resolves import names and WIT argument order once per module. Each request binds its own services and gets a fresh Wasm instance and [text reference table](strings.md).
 
+### Object lifetime in RubyState
+
+In `static-aot`, each Rack call runs the Ruby program once. **Objects in the initialization image remain alive for the entire execution of that RubyState.** All references to the same object see the same mutations within the request. Suspension while waiting for D1 preserves that lifetime. Whether the call returns or raises, the next call starts from the initialization image.
+
+For example, suppose initialization stores `cache[key] = parser` in an `ObjectSpace::WeakMap`. If the pair is present in the image, looking up the same key returns the same parser even if no other reference keeps it alive. This also applies when the key itself comes from another WeakMap. [Type analysis](type-analysis.md) uses this property to read caches populated during initialization. Programs that depend on collection evicting entries can behave differently on CRuby.
+
+This rule describes what Ruby code can observe. The compiler can omit unused objects and [materialize others on demand](../src/saved.rs). Objects created during the request can also be discarded when the call ends. The engine decides when WasmGC reclaims the storage.
+
+`GC.start` returns `nil` without forcing collection. Chiburu never runs callbacks passed to `ObjectSpace.define_finalizer` in the compiler process, during the request or at request termination. Use `ensure` for required cleanup such as releasing external resources. See [Ruby compatibility](ruby-compatibility.md).
+
 - [Web applications](app.md)
 - [Cloudflare D1](cloudflare-d1.md)
 - [Inspect build stages](development.md#inspect-build-stages)

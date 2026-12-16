@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'minitest/autorun'
+require 'open3'
 require_relative '../compiler/ruby/host/compiler_entry'
 
 class NativeRiteTest < Minitest::Test
@@ -430,6 +431,44 @@ class NativeRiteTest < Minitest::Test
                  result[:box].eval('NativeRiteRuntime.app.call({})')
   end
 
+  def test_lifetime_methods_do_not_register_finalizers_with_the_compiler
+    originals = [GC.method(:start), ObjectSpace.method(:define_finalizer), ObjectSpace.method(:undefine_finalizer)]
+    Dir.mktmpdir do |dir|
+      path = File.join(dir,'app.rb')
+      File.write(path, <<~'RUBY')
+        class App
+          attr_reader :registration, :callback
+          def initialize
+            @callback = proc { warn "guest finalizer ran" }
+            @registration = ObjectSpace.define_finalizer(self, @callback)
+            GC.start
+          end
+        end
+        Chiburu.run(App.new)
+      RUBY
+      box = capture(path).fetch(:box)
+      assert box.eval(<<~'RUBY')
+        app = NativeRiteRuntime.app
+        app.registration.frozen? && app.registration == [0, app.callback] &&
+          ObjectSpace.undefine_finalizer(app).equal?(app) &&
+          GC.start(full_mark: false, immediate_mark: false, immediate_sweep: false).nil?
+      RUBY
+      assert_raises(ArgumentError) { box.eval('ObjectSpace.define_finalizer(Object.new)') }
+      assert_raises(ArgumentError) { box.eval('ObjectSpace.define_finalizer(Object.new, nil)') }
+      assert_raises(ArgumentError) { box.eval('ObjectSpace.define_finalizer(1) {}') }
+      assert_raises(FrozenError) { box.eval('ObjectSpace.define_finalizer(Object.new.freeze) {}') }
+      assert_raises(FrozenError) { box.eval('ObjectSpace.undefine_finalizer(Object.new.freeze)') }
+
+      # A registration leaked to CRuby can run only at process exit.
+      # Capture again in a child without calling undefine_finalizer.
+      entry = File.expand_path('../compiler/ruby/host/compiler_entry',__dir__)
+      log, status = Open3.capture2e(RbConfig.ruby, '-r', entry, '-e', 'ChiburuWIT.capture_native_rack(ARGV[0])', path)
+      assert status.success?, log
+      refute_includes log, 'guest finalizer ran'
+    end
+    assert_equal originals, [GC.method(:start), ObjectSpace.method(:define_finalizer), ObjectSpace.method(:undefine_finalizer)]
+  end
+
   def test_rack_sinatra_and_mustermann
     %w[articles-api sinatra-blog].each do |name|
       dir = File.expand_path("../examples/#{name}",__dir__)
@@ -440,6 +479,16 @@ class NativeRiteTest < Minitest::Test
                        erb_views: blog ? {'app.rb'=>'views'} : {})
       %w[rack/builder sinatra/base mustermann/ast/parser].each do |feature|
         assert result[:loaded].any? { |path| path.end_with?("/#{feature}.rb") }, feature
+      end
+      nodes = result.fetch(:graph).fetch(:nodes)
+      patterns = nodes.values.select { |row| nodes.fetch(row[:class_id])[:name] == 'Mustermann::Sinatra' }
+      refute_empty patterns
+      patterns.each do |pattern|
+        fields = pattern.fetch(:ivars)
+        refute fields.key?(:@param_converters)
+        cache = nodes.fetch(fields.fetch(:@ast_cache))
+        map = nodes.fetch(cache.fetch(:ivars).fetch(:@map))
+        assert map.fetch(:weak_entries).to_h.key?(fields.fetch(:@string))
       end
       box = result.fetch(:box)
       if blog

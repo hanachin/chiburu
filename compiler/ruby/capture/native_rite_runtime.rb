@@ -73,6 +73,10 @@ module ::NativeRiteRuntime
   ANCESTORS = Module.instance_method(:ancestors)
   EACH = Array.instance_method(:each)
   PAIRS = Hash.instance_method(:each_pair)
+  WEAK_MAP = ObjectSpace::WeakMap
+  WEAK_PAIRS = WEAK_MAP.instance_method(:each_pair)
+  WEAK_GET = WEAK_MAP.instance_method(:[])
+  WEAK_METHODS = WEAK_MAP.instance_methods(false).sort
 
   # Start with a clean CRuby lexical scope. A binding made in dispatch
   # would expose the compiler's locals and install methods on this module.
@@ -340,6 +344,38 @@ module ::NativeRiteRuntime
     body.sub(/\Adef\s+self\./, 'def ')
   end
 
+  # These bodies live only in the application's Box. The same definitions
+  # are linked as Ruby methods for requests by the eval source recorder.
+  # Never give a guest callback to the compiler process's finalizer queue.
+  LIFETIME_OWNERS = [::GC.singleton_class, ::ObjectSpace.singleton_class]
+  ::GC.singleton_class.class_eval(<<~'RUBY')
+    def start(full_mark: true, immediate_mark: true, immediate_sweep: true)
+      nil
+    end
+  RUBY
+  ::ObjectSpace.singleton_class.class_eval(<<~'RUBY')
+    def define_finalizer(object, callable = (omitted = true), &block)
+      if ::Symbol === object || ::Integer === object || ::Float === object ||
+          ::NilClass === object || ::TrueClass === object || ::FalseClass === object
+        raise ::ArgumentError, "cannot define finalizer for #{object.class}"
+      end
+      raise ::FrozenError, "can't modify frozen #{object.class}" if object.frozen?
+      if omitted
+        raise ::ArgumentError, "tried to create Proc object without a block" unless block
+        callable = block
+      end
+      unless callable.respond_to?(:call)
+        raise ::ArgumentError, "wrong type argument #{callable.class} (should be callable)"
+      end
+      [0, callable].freeze
+    end
+
+    def undefine_finalizer(object)
+      raise ::FrozenError, "can't modify frozen #{object.class}" if object.frozen?
+      object
+    end
+  RUBY
+
   def class_body(type)
     visibility = @visibility.delete(type)
     exporting = @module_function.delete(type)
@@ -347,6 +383,22 @@ module ::NativeRiteRuntime
   ensure
     @visibility[type] = visibility || :public
     @module_function[type] = exporting
+  end
+
+  def weak_entries(map,ref)
+    # Live pairs are edges of the RubyState image, even when a key is
+    # reachable only through another map. Never call an overridden reader.
+    reader = begin
+      METHOD.bind_call(map,:[])
+    rescue NameError
+      return
+    end
+    return unless reader.unbind == WEAK_GET
+    pairs = []
+    WEAK_PAIRS.bind_call(map) do |key,value|
+      pairs << [ref.call(key),ref.call(value)]
+    end
+    pairs.sort_by!(&:first)
   end
 
   def graph
@@ -372,6 +424,7 @@ module ::NativeRiteRuntime
       end
       case obj
       when Module
+        node[:native_methods] = WEAK_METHODS if WEAK_MAP.equal?(obj)
         node[:name] = NAME.bind_call(obj)
         if @declared[obj] || node[:name] && @extension_roots.key?(node[:name].split('::',2).first)
           ref.call(SINGLETON.bind_call(obj))
@@ -467,6 +520,8 @@ module ::NativeRiteRuntime
         node[:default_proc] = ref.call(obj.default_proc) if obj.default_proc
         node[:entries] = []
         PAIRS.bind_call(obj) { |k,v| node[:entries] << [ref.call(k),ref.call(v)] }
+      when WEAK_MAP
+        node[:weak_entries] = weak_entries(obj,ref) if type.equal?(WEAK_MAP)
       when UnboundMethod
         if (definition = @unbound[obj])
           node[:method] = definition
@@ -524,6 +579,7 @@ module ::NativeRiteRuntime
 
   def result
     raise 'no registered application' unless @app
+    LIFETIME_OWNERS.each { |owner| token(owner) }
     [FrozenError, IOError, EOFError, SystemCallError, Errno, Errno::EMFILE].each { |klass| token(klass) }
     snapshot = graph
     [@app, @loaded.keys, @events.dup, @objects.dup, snapshot]

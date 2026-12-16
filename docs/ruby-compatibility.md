@@ -6,7 +6,22 @@ Chiburu supports basic features of mruby 4.0.0, including Array, Hash, String, b
 
 During initialization, `eval`, `Binding#eval`, `class_eval`, and `module_eval` can define methods and constants. Request handlers can call the saved methods, procs, and lambdas in Wasm. They cannot evaluate new Ruby strings or run a loaded C extension directly. See [the example and limits of generating methods](mruby.md#generate-methods-during-initialization).
 
-Request-time GC controls, C APIs, and backticks for external commands have limitations. The results below describe specific cases.
+Request-time GC controls, C APIs, and backticks for external commands have limitations.
+
+## Object lifetime and GC
+
+Static AOT [keeps objects from the initialization image alive for each RubyState](architecture.md#object-lifetime-in-rubystate). Mutations stay local to the request even when other requests share the Wasm instance.
+
+| Operation | Behavior |
+|---|---|
+| `ObjectSpace::WeakMap#[]` | Returns the saved value when analysis proves the key is identical to a captured key. A distinct string with the same bytes does not match. Compilation rejects missing or unproven keys, insertions, updates and deletions at request time. |
+| `GC.start` | Returns `nil`. WeakMap entries stay live. |
+| `ObjectSpace.define_finalizer(obj, callable)` or the block form | Returns a frozen `[0, callable]`. Chiburu keeps no callback queue and runs no finalizers, even at program exit. |
+| `ObjectSpace.undefine_finalizer(obj)` | Returns the target object. |
+
+Code that relies on collection or finalization at exit can behave differently on CRuby. Use `ensure` for required cleanup.
+
+## Compatibility test results
 
 As of November 26, 2026, static AOT matched mruby's expected results in 1,118 of 1,133 cases selected from mruby 4.0.0 core and 25 extensions. Two Range cases were checked separately against CRuby 4.0.0. **These results do not cover `ruby/spec`.**
 
@@ -60,7 +75,7 @@ Case IDs refer to the fourth validation report.
 | --- | --- | --- |
 | Core #461 | `Range#last` | Follows CRuby. `(1..10).last` returns `10`, and `(1..).last` raises `RangeError`. mruby expects `nil` in the second case. |
 | Extension #949 | `Range#cover?` | All 19 expressions with a Range argument matched CRuby. Three differed from mruby. For example, `("a".."c").cover?("b".."d")` returns `false` in Wasm and CRuby. |
-| Core #222 and #253–257, extension #1048 | GC during rescue, GC controls, and Enumerator with GC | Seven exclusions. Chiburu releases request memory together at the end of the request. These cases rely on controlling or triggering GC during a request. |
+| Core #222 and #253–257, extension #1048 | GC during rescue, GC controls, and Enumerator with GC | Seven exclusions. These cases rely on controlling GC or triggering actual collection during a request. |
 | Core #160 | Call register allocation | Excluded because it tests the mruby VM register window. AOT lowers operations to Wasm instructions. |
 | Core #611 | `mrb_vformat` | Excluded because it tests the mruby C API. The reference build ran the case with `TestVFormat`. |
 | Extension #818 | Argument forwarding through `instance_exec` from C | Skipped because the reference build lacks the `instance_exec_from_c` helper. A separate case checks calls from Ruby. |

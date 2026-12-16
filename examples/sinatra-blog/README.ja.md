@@ -48,7 +48,7 @@ get "/articles/:slug" do
 end
 ```
 
-Chiburuのビルド時に `Chiburu::Sinatra.resolve_lazy_route_states(Blog)` と `resolve_lazy_filter_states(Blog)` がMustermannのパラメーター変換表を準備します。Sinatraが登録したパターンと変換表を初期化済みの状態で保存します。
+Mustermannがルートやフィルターの登録時に作った構文木を使い、Chiburuはビルド時にパラメーターごとの変換処理を決めます。たとえば `:slug` に専用の変換がないことはこの時点で分かります。実際のスラッグはリクエストのパスから取り出します。
 
 ## ERBビュー
 

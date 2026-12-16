@@ -241,6 +241,27 @@ fn unused_method_changes_are_allowed_but_used_intrinsics_are_checked() {
         .is_err());
 }
 #[test]
+fn basic_object_identity_requires_an_unmodified_binding() {
+    use chiburu_analysis::admission::Contracts;
+    let baseline = json!({"objects":[], "classes":{"Object":{"id":1}}, "methods":{}, "ireps":[]});
+    let mut snapshot = baseline.clone();
+    snapshot["classes"]["BasicObject"] = json!({"id":2, "super":null});
+    snapshot["classes"]["Proxy"] = json!({"id":3, "super":2});
+    let admitted = |snapshot, selector| {
+        let mut contracts = Contracts::new(World::new(baseline.clone()).unwrap());
+        let mut world = World::new(snapshot).unwrap();
+        contracts.intrinsic(&mut world, "Proxy", selector, false).is_ok()
+    };
+    assert!(admitted(snapshot.clone(), "equal?"));
+    assert!(!admitted(snapshot.clone(), "class"));
+    let mut hidden = snapshot.clone();
+    hidden["classes"]["Proxy"]["undefined_methods"] = json!(["equal?"]);
+    assert!(!admitted(hidden, "equal?"));
+    snapshot["ireps"] = json!([{"id":1, "children":[], "instructions":[]}]);
+    snapshot["methods"]["BasicObject#equal?"] = json!(1);
+    assert!(!admitted(snapshot, "equal?"));
+}
+#[test]
 fn singleton_nil_type_is_known_before_dispatch() {
     let value = chiburu_analysis::value::Value::Dynamic {
         id: chiburu_analysis::ids::ExprId(0),

@@ -223,6 +223,7 @@ mod frame_liveness;
 
 mod local_join;
 mod pure_summaries;
+mod memo_summaries;
 mod return_join;
 mod value_join;
 mod return_region;

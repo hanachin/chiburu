@@ -266,6 +266,7 @@ module ChiburuPrototype
         return name if @classes.key?(name)
         parent = row['superclass'] && type(row['superclass'])
         entry = {'id'=>(@next_class += 1), 'super'=>parent && @classes.fetch(parent)['id']}
+        entry['native_methods'] = row['native_methods'] if row['native_methods']
         entry['module'] = true if row['module']
         @classes[name] = entry
         includes = row.fetch('includes',[]).map { |mod| type(mod) }
@@ -313,6 +314,9 @@ module ChiburuPrototype
           obj['opaque_extension_class'] = klass
         end
         ref = @values[id] = allocate_object(obj)
+        if row['weak_entries']
+          obj['weak_entries'] = row['weak_entries'].map { |key,child| [value(key),value(child)] }
+        end
         case klass
         when 'String'
           obj.merge!('kind'=>'String','bytes'=>row.fetch('bytes'),'encoding'=>'binary','string_mode'=>row.fetch('string_mode'))

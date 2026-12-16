@@ -3,7 +3,211 @@
 require_relative 'static_rack_checks'
 
 module StaticCoreChecks
+  def self.check_request_lifetime
+    cases = [['first', ''], ['second', ''], ['first', '']]
+    # The key and the mutable value have no strong path from the app.
+    # A CRuby oracle could lose either at any collection.
+    StaticRackChecks.compare('state-weak-chain', cases, oracle: ->(env) { "initial/#{env['PATH_INFO']}" }, body: <<~'RUBY')
+      class Item
+        attr_accessor :name
+        def initialize
+          @name = 'initial'
+        end
+      end
+
+      def initialize
+        @values = ObjectSpace::WeakMap.new
+        @keys = ObjectSpace::WeakMap.new
+        key = Object.new
+        @keys[:key] = key
+        @values[key] = Item.new
+      end
+
+      def call(env)
+        GC.start
+        item = @values[@keys[:key]]
+        before = item.name
+        item.name = env['PATH_INFO']
+        GC.start(full_mark: false, immediate_sweep: true)
+        [200, {}, [before, '/', @values[@keys[:key]].name]]
+      end
+    RUBY
+
+    StaticRackChecks.compare('state-finalizers', cases, oracle: ->(_) { '0/true/true/ensure' }, body: <<~'RUBY')
+      def initialize
+        @events = []
+        ObjectSpace.define_finalizer(self) { @events << 'init' }
+      end
+
+      def call(env)
+        object = Object.new
+        registration = ObjectSpace.define_finalizer(object) { @events << 'request' }
+        removed = ObjectSpace.undefine_finalizer(object)
+        begin
+          ObjectSpace.define_finalizer(Object.new, registration[1])
+          GC.start
+        ensure
+          @events << 'ensure'
+        end
+        [200, {}, [registration[0].to_s, '/', registration.frozen?.to_s, '/',
+                   removed.equal?(object).to_s, '/', @events.join]]
+      end
+    RUBY
+  end
+
+  def self.check_weak_cache
+    StaticRackChecks.compare('saved-weak-identity', [['', ''], ['new', '']], oracle: :cruby, body: <<~'RUBY') do |manifest|
+      class Item
+        attr_accessor :name
+        def initialize(name)
+          @name = name
+        end
+      end
+
+      def initialize
+        @left = 'key'.dup
+        @right = 'key'.dup
+        @item = Item.new('first')
+        @other = Item.new('other')
+        @table = ObjectSpace::WeakMap.new
+        @table[@left] = @other
+        @table[@right] = @other
+        @table[@left] = @item
+      end
+
+      def label
+        @label ||= @table[@left].name + @table[@right].name
+      end
+
+      def call(env)
+        path = env['PATH_INFO']
+        @item.name = path unless path.empty?
+        first = label
+        @item.name = 'later'
+        [200, {}, [first, '/', label, '/', @table[@left].name]]
+      end
+    RUBY
+      stats = manifest.dig('pure_summaries', 'memoized_writes')
+      raise 'expected a changed input to prevent memo reuse' unless stats['uses'].positive? && stats['context_misses'].positive?
+    end
+
+    {
+      'miss' => ['@table[@key.dup]', 'captured identity hit'],
+      'write' => ["@table[@key] = env['PATH_INFO']", 'captured read-only lookup'],
+      'delete' => ['@table.delete(@key)', 'captured read-only lookup']
+    }.each do |operation, (expression, refusal)|
+      StaticRackChecks.compare("saved-weak-#{operation}", [], refusal: refusal, body: <<~RUBY)
+        def initialize
+          @key = 'key'.dup
+          @table = ObjectSpace::WeakMap.new
+          @table[@key] = 'hit'
+        end
+        def call(env)
+          value = #{expression}
+          [200, {}, [value || 'missing']]
+        end
+      RUBY
+    end
+  end
+
+  def self.check_memoized_writes
+    cases = [['', ''], ['x', '']]
+    StaticRackChecks.compare('memo-graph', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+      def build
+        @list = ['prefix']
+        {first: @list, second: @list, fixed: 'ok'.freeze}
+      end
+
+      def table
+        @table ||= build
+      end
+
+      def call(env)
+        if env['PATH_INFO'].empty?
+          table[:first] << 'left'
+        else
+          table[:first] << 'right'
+        end
+        [200, {}, [table[:second].join('/'), @list.join('/'), @table[:fixed].frozen?.to_s]]
+      end
+    RUBY
+      stats = manifest.dig('pure_summaries', 'memoized_writes')
+      raise 'expected both branches to share one initializer' unless stats['proved'] == 1 && stats['hits'].positive?
+    end
+
+    StaticRackChecks.compare('memo-arguments', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+      def number(seed)
+        @number ||= seed + 1
+      end
+
+      def call(env)
+        first = env['PATH_INFO'].empty? ? number(1) : number(2)
+        [200, {}, [first.to_s, number(3).to_s, @number.to_s]]
+      end
+    RUBY
+      raise 'expected two initial argument signatures' unless manifest.dig('pure_summaries', 'memoized_writes', 'proved') == 2
+    end
+
+    StaticRackChecks.compare('memo-aliases', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+      def initialize
+        @input = ['first']
+      end
+
+      def build
+        ring = [@input, @input.first]
+        ring << ring
+        ring
+      end
+
+      def wrapped
+        @out ||= build
+      end
+
+      def call(env)
+        wrapped[2][0] << env['PATH_INFO']
+        [200, {}, [@input.join('/'), @out[1]]]
+      end
+    RUBY
+      raise 'expected a cyclic result with a saved input' unless manifest.dig('pure_summaries', 'memoized_writes', 'uses').positive?
+    end
+
+    StaticRackChecks.compare('memo-input-mutation', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+      def initialize
+        @input = []
+      end
+
+      def build
+        @input << 1
+        7
+      end
+
+      def result
+        @result ||= build
+      end
+
+      def call(env)
+        [200, {}, [result.to_s, @input.length.to_s]]
+      end
+    RUBY
+      raise 'a saved array was mutated' unless manifest.dig('pure_summaries', 'memoized_writes', 'proved').zero?
+    end
+
+    StaticRackChecks.compare('memo-caller', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+      def result
+        @result ||= caller.empty?
+      end
+      def call(env)
+        [200, {}, [result.to_s]]
+      end
+    RUBY
+      raise 'caller needs the full stack' unless manifest.dig('pure_summaries', 'memoized_writes', 'proved').zero?
+    end
+  end
+
   def self.run
+    check_request_lifetime
+    check_weak_cache
+    check_memoized_writes
     responses = [['', ''], ['x', 'text', nil, 'yes']]
     StaticRackChecks.compare('core-class-guards-and-arguments', responses, oracle: :cruby, body: <<~'RUBY')
       class ParentMatcher

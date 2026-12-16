@@ -284,6 +284,15 @@ impl Contracts {
         }
         let actual = world.lookup(owner, selector, implicit, true, false, None)?;
         let chain = world.ancestors(owner)?;
+        // The core image starts at Object. BasicObject subclasses such as
+        // Delegator inherit identity comparison without inheriting Object.
+        if selector == "equal?" && actual.is_none() && chain.last().is_some_and(|c| c == "BasicObject")
+            && !self.baseline_class("BasicObject")
+            && chain.iter().all(|class| world.snapshot["core_methods"][format!("{class}#{selector}")].is_null())
+        {
+            self.checked.insert(token);
+            return Ok(());
+        }
         let reference_owner = chain
             .iter()
             .find(|c| self.reference.classes.contains_key(*c))

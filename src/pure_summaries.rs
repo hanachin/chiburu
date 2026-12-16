@@ -24,6 +24,7 @@ enum Argument {
 
 #[derive(Debug, Default)]
 pub(crate) struct Summaries {
+    pub(crate) memos: Option<Rc<RefCell<crate::memo_summaries::Cache>>>,
     independent: HashMap<Signature, Candidate>,
     published: Rc<RefCell<HashMap<Signature, Proof>>>,
     independent_attempts: usize,
@@ -338,7 +339,7 @@ struct Proof {
 
 impl Summaries {
     pub(crate) fn next_pass(&self) -> Self {
-        Self { published: self.published.clone(), ..Self::default() }
+        Self { published: self.published.clone(), memos: self.memos.clone(), ..Self::default() }
     }
 
     pub(crate) fn report(&self) -> serde_json::Value {
@@ -366,11 +367,13 @@ impl Summaries {
             }))
         }).collect();
         proofs.sort_by_cached_key(serde_json::Value::to_string);
-        serde_json::json!({
+        let mut report = serde_json::json!({
             "enabled": self.independent_enabled.unwrap_or_else(independent_enabled),
             "attempts": self.independent_attempts, "stats": self.independent_stats,
             "proofs": proofs, "rejection_reasons": self.independent_rejections,
-        })
+        });
+        if let Some(cache) = &self.memos { report["memoized_writes"] = cache.borrow().report(); }
+        report
     }
 }
 
@@ -565,9 +568,6 @@ fn opaque(value: &Value) -> bool {
 
 fn probe(entry: &Machine, call: &Call, signature: &Signature, visits: &mut u64) -> Result<Proof, &'static str> {
     let mut m = entry.summary_probe(PROBE_LIMIT);
-    m.fresh_strings = true;
-    m.state.frozen_bytes.extend(["", "true", "false"].map(Value::text));
-    m.region_materializations = Some(Default::default());
     let receiver = match &signature.receiver {
         Receiver::Saved(id) => Value::Saved(*id),
         Receiver::Class(name) => Value::Class(name.clone()),
