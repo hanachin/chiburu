@@ -177,7 +177,7 @@ pub(crate) struct Function {
     rack_shape: Option<crate::rack_native::Shape>,
     environment_used: std::collections::BTreeSet<Rc<str>>,
     span: Option<Span>,
-    content_type: Option<crate::sinatra_content_type::Prefix>,
+    assignment: Option<crate::assignment_prefix::Prefix>,
     string_producer: bool,
     value_producer: bool,
     throw_targets: BTreeSet<Rc<str>>,
@@ -316,7 +316,7 @@ impl RestartEntry {
         if registry.solving || registry.visits != 0 || !caller.world.dispatch_unchanged()
             || arena.nodes.len() > MAX_RESTART_INPUT_EXPRESSIONS
             || function.environment || function.projection.is_some()
-            || function.span.is_some() || function.string_producer || function.value_producer || function.content_type.is_some()
+            || function.span.is_some() || function.string_producer || function.value_producer || function.assignment.is_some()
             || function.receiver_kind.is_some() || function.active_exception.is_some()
             || !function.ambient_independent || function.kinds.iter().any(|kind| matches!(kind, Kind::Exception(_)))
             || caller.native_admission.borrow().revision != 0
@@ -363,7 +363,7 @@ impl RestartEntry {
             || !matches!(function.receiver, Value::Saved(_) | Value::Class(_))
             || function.active_exception.is_some() || !function.ambient_independent
             || function.environment || function.projection.is_some() || function.span.is_some()
-            || function.string_producer || function.value_producer || function.content_type.is_some() || function.receiver_kind.is_some()
+            || function.string_producer || function.value_producer || function.assignment.is_some() || function.receiver_kind.is_some()
             || self.entry != function.entry || self.receiver != function.receiver
             || self.kinds != function.kinds || self.excluded_objects != function.excluded_objects
             || self.throw_targets != function.throw_targets
@@ -404,7 +404,7 @@ impl RestartEntry {
             || arena.nodes.len() > MAX_RESTART_OUTPUT_EXPRESSIONS || !registry.rejected_projections.is_empty()
             || !registry.rack_rejections.is_empty()
             || registry.functions.iter().any(|f| f.environment || f.projection.is_some()
-                || f.span.is_some() || f.string_producer || f.value_producer || f.content_type.is_some()
+                || f.span.is_some() || f.string_producer || f.value_producer || f.assignment.is_some()
                 || f.body.is_none() || f.kinds.iter().any(|kind| matches!(kind, Kind::Exception(_)))
                 || f.body.as_ref().is_some_and(|body| body.nodes.len() > MAX_RESTART_OUTPUT_EXPRESSIONS))
             || !(0..registry.functions.len()).all(|id|
@@ -558,7 +558,7 @@ struct RejectedProjection {
     rack_helper: Option<RackHelper>,
     rack_continuation: Option<usize>,
     span: Option<Span>,
-    content_type: Option<crate::sinatra_content_type::Prefix>,
+    assignment: Option<crate::assignment_prefix::Prefix>,
     string_producer: bool,
     value_producer: bool,
     throw_targets: BTreeSet<Rc<str>>,
@@ -572,7 +572,7 @@ struct RejectedProjection {
 impl Function {
     pub(crate) fn whole_source(&self, record: u64) -> bool {
         self.rid == record && self.span.is_none() && self.rack_continuation.is_none()
-            && self.content_type.is_none() && self.rack_helper.is_none()
+            && self.assignment.is_none() && self.rack_helper.is_none()
     }
 
     pub(crate) fn shares_receiver_fields(&self) -> bool {
@@ -585,7 +585,7 @@ impl Function {
         })
     }
 
-    pub(crate) fn report(&self) -> serde_json::Value {
+    pub(crate) fn report(&self, classes: &crate::runtime_classes::RuntimeClasses) -> serde_json::Value {
         let mut report = serde_json::json!({"id": self.id, "record": self.rid, "entry": self.entry,
             "arguments": self.kinds.iter().map(|kind| match kind {
                 Kind::Bytes { types: Types::BYTES, .. } => "bytes",
@@ -605,7 +605,7 @@ impl Function {
                 Kind::Exception(_) => "shared_exception",
                 Kind::ExceptionArray(_) => "exception_array",
             }).collect::<Vec<_>>(),
-            "receiver": self.receiver_kind.as_ref().map(|_| self.receiver.class()),
+            "receiver": self.receiver_kind.as_ref().map(|_| classes.class(&self.receiver)),
             "fixed_point_passes": self.passes, "instruction_visits": self.visits,
             "return_types": self.summary.types,
             "exceptions": self.summary.errors.iter().map(|error| &error.class).collect::<Vec<_>>(),
@@ -613,7 +613,7 @@ impl Function {
         if let Some(result) = self.summary.exact.description() {
             report["exact_result"] = result.into();
         }
-        let writes = self.postconditions.report(self.receiver_kind.is_some());
+        let writes = self.postconditions.report(self.receiver_kind.is_some(), classes);
         if !writes.is_empty() {
             report["normal_hash_writes"] = serde_json::json!(writes);
         }
@@ -654,8 +654,8 @@ impl Function {
             report["rack_continuation"] = serde_json::json!(pc);
             report["rack_response"] = serde_json::json!(self.rack_shape.is_some());
         }
-        if let Some(prefix) = self.content_type {
-            report["content_type_continuation"] = serde_json::json!(prefix.end);
+        if let Some(prefix) = self.assignment {
+            report["assignment_continuation"] = serde_json::json!(prefix.end);
         }
         if self.string_producer {
             report["source_string_producer"] = serde_json::json!(true);
@@ -691,7 +691,7 @@ pub(crate) struct Frame {
     pub(crate) string_producer: bool,
     pub(crate) value_producer: bool,
     pub(crate) throw_targets: BTreeSet<Rc<str>>,
-    pub(crate) content_type: Option<(crate::sinatra_content_type::Prefix, Value)>,
+    pub(crate) assignment: Option<(crate::assignment_prefix::Prefix, Value)>,
     borrow: Option<Formal>,
     request_receiver: Option<Value>,
     pub(crate) request_headers: Option<RequestHeaders>,
@@ -718,7 +718,7 @@ pub(crate) struct Invocation {
     pub binding: Option<Binding>,
     pub frame_options: Option<Value>,
     pub rack: Option<RackContinuation>,
-    pub content_type: Option<crate::sinatra_content_type::Prefix>,
+    pub assignment: Option<crate::assignment_prefix::Prefix>,
     pub rack_helper: Option<&'static str>,
 }
 
@@ -948,13 +948,13 @@ fn borrow_environment(m: &Machine, call: &Call) -> Option<Borrow> {
 fn rack_environment(m: &Machine, call: &Call, pc: Option<usize>) -> EnvironmentCall {
     // Header and mutable key classes are fixed by the admitted source method. The
     // native body refuses a read outside the representable part of that set.
-    const HEADERS: [&str; 24] = [
+    const HEADERS: [&str; 23] = [
         "CONTENT_LENGTH", "CONTENT_TYPE", "HTTPS", "HTTP_CLIENT_IP", "HTTP_FORWARDED",
         "HTTP_HOST", "HTTP_ORIGIN", "HTTP_REFERER", "HTTP_X_FORWARDED_FOR",
         "HTTP_X_FORWARDED_HOST", "HTTP_X_FORWARDED_PORT", "HTTP_X_FORWARDED_PROTO",
         "HTTP_X_FORWARDED_SCHEME", "HTTP_X_FORWARDED_SSL", "HTTP_X_ORIGIN", "HTTP_X_REAL_IP",
         "HTTP_X_REQUESTED_WITH", "QUERY_STRING", "REQUEST_METHOD", "SERVER_NAME", "SERVER_PORT",
-        "rack.methodoverride.original_method", "rack.session", "sinatra.static_file",
+        "rack.methodoverride.original_method", "rack.session",
     ];
     let mut out = EnvironmentCall { inputs: vec![], arguments: vec![], seeds: vec![],
         borrow: borrow_environment(m, call), request_receiver: false, rack_helper: None, rack_continuation: pc };
@@ -1626,7 +1626,7 @@ fn value_producer(m: &Machine, call: &Call) -> Option<Target> {
     // remaining String over its runtime header so encoding and validity
     // facts at separate call sites do not clone the producer's whole loop.
     let share_input = builds_array && m.expressions.borrow().shared_string_retags
-        && call.args.get(1).is_some_and(|value| media_argument(m, std::slice::from_ref(value))
+        && call.args.get(1).is_some_and(|value| literal_string_argument(m, std::slice::from_ref(value))
             .is_some_and(|(kind, _)| matches!(kind, Kind::LiteralBytes { bytes, .. } if bytes.len() == 1)));
     let mut dynamic = false;
     let mut arguments = Vec::with_capacity(call.args.len());
@@ -1645,7 +1645,7 @@ fn value_producer(m: &Machine, call: &Call) -> Option<Target> {
             Types::BYTES if share_input && index == 0 && matches!(value, Value::Dynamic { .. }) =>
                 Kind::BytesWithRuntimeEncoding { types: Types::BYTES, valid: false, non_binary: false },
             types if types.subset(Types::OPTIONAL_BYTES) => {
-                let separator = builds_array.then(|| media_argument(m, std::slice::from_ref(&value)))
+                let separator = builds_array.then(|| literal_string_argument(m, std::slice::from_ref(&value)))
                     .flatten().filter(|(kind, _)| matches!(kind, Kind::LiteralBytes { bytes, .. } if bytes.len() == 1));
                 match separator {
                     Some((kind, _)) => kind,
@@ -1659,7 +1659,7 @@ fn value_producer(m: &Machine, call: &Call) -> Option<Target> {
     dynamic.then_some(Target::ValueProducer(arguments))
 }
 
-fn media_argument(m: &Machine, arguments: &[Value]) -> Option<(Kind, Value)> {
+fn literal_string_argument(m: &Machine, arguments: &[Value]) -> Option<(Kind, Value)> {
     let [argument] = arguments else { return None };
     let value = m.resolve(argument);
     let arena = m.expressions.borrow();
@@ -2167,9 +2167,9 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
         }
         break;
     }
-    if let Some((prefix, formal)) = crate::sinatra_content_type::Prefix::candidate(m, call) {
-        if let Some((kind, value)) = media_argument(m, &call.args) {
-            return invoke_with(m, &formal, Target::ContentType(prefix, kind, value));
+    if let Some((prefix, formal)) = crate::assignment_prefix::Prefix::candidate(m, call) {
+        if let Some((kind, value)) = literal_string_argument(m, &call.args) {
+            return invoke_with(m, &formal, Target::Assignment(prefix, kind, value));
         }
     }
     if let Some(target) = string_producer(m, call) {
@@ -2418,7 +2418,7 @@ enum Target {
     Span(Span, Vec<(Kind, Value)>),
     StringProducer(Kind, Value),
     ValueProducer(Vec<(Kind, Value)>),
-    ContentType(crate::sinatra_content_type::Prefix, Kind, Value),
+    Assignment(crate::assignment_prefix::Prefix, Kind, Value),
 }
 
 fn shared_slot(slots: &mut Vec<Value>, value: Value) -> usize {
@@ -2486,8 +2486,8 @@ fn invoke_with_encoding(
     let ambient_independent = active == Value::Nil;
     let learned_environment = matches!(target, Target::LearnedEnvironment(_) | Target::ProjectedEnvironment(..));
     let environment = learned_environment || matches!(target, Target::Environment(_));
-    let content_type = match &target { Target::ContentType(prefix, ..) => Some(*prefix), _ => None };
-    let string_producer = matches!(target, Target::StringProducer(..)) || content_type.is_some();
+    let assignment = match &target { Target::Assignment(prefix, ..) => Some(*prefix), _ => None };
+    let string_producer = matches!(target, Target::StringProducer(..)) || assignment.is_some();
     let value_producer = matches!(target, Target::ValueProducer(..));
     let throw_targets = crate::native_transfers::targets(m);
     let source_arity = if projected_environment { call.args.len() } else { 0 };
@@ -2508,7 +2508,7 @@ fn invoke_with_encoding(
             field_arguments = fields;
             (Some(projection), None, vec![], Some(request))
         }
-        Target::StringProducer(kind, value) | Target::ContentType(_, kind, value) =>
+        Target::StringProducer(kind, value) | Target::Assignment(_, kind, value) =>
             (None, None, vec![(kind, value)], None),
         Target::Span(_, arguments) | Target::ValueProducer(arguments) => (None, None, arguments, None),
         Target::Environment(request) | Target::LearnedEnvironment(request) => (None, None, vec![], Some(request)),
@@ -2557,7 +2557,7 @@ fn invoke_with_encoding(
         } else if let Some(id) = recursive.then(|| crate::string_encoding::saved_name(m, value)).flatten() {
             (Kind::SavedArgument(id), Value::Nil, vec![])
         } else if let Some((kind, value)) = projected_environment.then(|| {
-            media_argument(m, std::slice::from_ref(value)).filter(|(kind, _)|
+            literal_string_argument(m, std::slice::from_ref(value)).filter(|(kind, _)|
                 matches!(kind, Kind::LiteralBytes { bytes, .. } if bytes.len() == 1))
         }).flatten() {
             (kind, value, vec![])
@@ -2709,7 +2709,7 @@ fn invoke_with_encoding(
             && f.rack_helper == rack_helper
             && f.rack_continuation == rack_continuation
             && f.span == span
-            && f.content_type == content_type
+            && f.assignment == assignment
             && f.string_producer == string_producer
             && f.value_producer == value_producer
             && f.throw_targets == throw_targets
@@ -2811,7 +2811,7 @@ fn invoke_with_encoding(
                 rack_helper: rack_helper.clone(),
                 rack_continuation,
                 span,
-                content_type,
+                assignment,
                 string_producer,
                 value_producer,
                 throw_targets: throw_targets.clone(),
@@ -2909,7 +2909,7 @@ fn invoke_with_encoding(
             rack_shape: None,
             environment_used: Default::default(),
             span,
-            content_type,
+            assignment,
             string_producer,
             value_producer,
             throw_targets,
@@ -3014,7 +3014,7 @@ fn invoke_with_encoding(
                 reads.borrow_mut().note(id, &function.summary);
             }
         }
-        let receiver = function.receiver_kind.as_ref().map(|_| function.receiver.class().to_owned());
+        let receiver = function.receiver_kind.as_ref().map(|_| m.world.runtime_classes.class(&function.receiver).to_owned());
         let rack = function.rack_continuation.map(|pc| RackContinuation {
             pc, shape: function.rack_shape.clone(),
             continues: Types(function.summary.types).contains(Types::NIL),
@@ -3031,7 +3031,7 @@ fn invoke_with_encoding(
         // A closed source body with a literal exit has no runtime work.
         // Preserve caller-side materialization and native boundary effects.
         let direct_constant = allocations.is_empty() && environment_seeds.is_empty()
-            && rack.is_none() && content_type.is_none() && binding.is_none()
+            && rack.is_none() && assignment.is_none() && binding.is_none()
             && summary.errors.is_empty() && summary.throws().next().is_none()
             && summary.normal_causes.as_slice() == [vec![]]
             && function.body.as_ref().is_some_and(|body| {
@@ -3046,7 +3046,7 @@ fn invoke_with_encoding(
         return Ok(Some(Invocation {
             action: None, result: Some(value), errors: vec![], throws: vec![], normal_hash_writes: vec![], normal_binding_writes: vec![],
             first_normal_status: None,
-            binding: None, frame_options: None, rack: None, content_type: None,
+            binding: None, frame_options: None, rack: None, assignment: None,
             normal_causes: vec![],
             rack_helper: matches!(rack_helper, Some(RackHelper::Warning)).then_some("native_rack_warn_constant"),
         }));
@@ -3299,7 +3299,7 @@ fn invoke_with_encoding(
         frame_options: rack_helper.as_ref().filter(|helper| helper.carries_frame_options())
             .map(|_| call.receiver.clone()),
         rack,
-        content_type,
+        assignment,
         rack_helper: rack_helper.as_ref().map(RackHelper::name),
     }))
 }
@@ -3519,7 +3519,7 @@ fn solve(caller: &mut Machine, first: usize, reuse: bool) -> Result<(), Failure>
                 let target = &registry.functions[id];
                 (target.learned_environment || (!target.environment && target.projection.is_none()))
                     && target.span.is_none() && !target.string_producer && !target.value_producer
-                    && target.content_type.is_none()
+                    && target.assignment.is_none()
             };
             let binding = id == first && caller.recursive_methods.borrow().functions[id]
                 .projection.as_ref().is_some_and(|projection| projection.field.is_some());
@@ -3716,8 +3716,8 @@ fn analyze_body(
         let (receiver, state) = child.state.allocate("Rack::Request", "Instance", request_fields(), vec![]);
         child.state = state;
         receiver
-    } else if f.content_type.is_some() {
-        let Value::Class(class) = &f.receiver else { return Err("missing Sinatra receiver class".into()) };
+    } else if f.assignment.is_some() {
+        let Value::Class(class) = &f.receiver else { return Err("missing assignment receiver class".into()) };
         let (receiver, state) = child.state.allocate(class, "Instance", Default::default(), vec![]);
         child.state = state;
         child.state.forbidden_saved_reads.insert(receiver.clone());
@@ -3828,7 +3828,7 @@ fn analyze_body(
         string_producer: f.string_producer,
         value_producer: f.value_producer,
         throw_targets: f.throw_targets.clone(),
-        content_type: f.content_type.map(|prefix| (prefix, receiver.clone())),
+        assignment: f.assignment.map(|prefix| (prefix, receiver.clone())),
         borrow,
         request_receiver,
         request_headers,
@@ -3992,7 +3992,7 @@ fn analyze_body(
                         Some(crate::native_results::Exact::Constant(value.clone()))
                     } else if (!f.environment || f.learned_environment) && f.span.is_none()
                         && f.projection.is_none() && !f.string_producer && !f.value_producer
-                        && f.content_type.is_none()
+                        && f.assignment.is_none()
                     {
                         crate::native_results::identify(&f.arguments, value)
                     } else {
@@ -4032,10 +4032,10 @@ fn analyze_body(
                             None
                         };
                     }
-                    if f.span.is_some() || f.content_type.is_some() {
+                    if f.span.is_some() || f.assignment.is_some() {
                         let literal = (types == Types::BYTES).then(|| {
                             let expressions = caller.expressions.borrow();
-                            if f.content_type.is_some() {
+                            if f.assignment.is_some() {
                                 expressions.literal_content(value).map(|(bytes, _)| bytes)
                             } else {
                                 expressions.literal_bytes(value)
@@ -4387,15 +4387,15 @@ pub(crate) fn finish(
         return Err("native header tail loses the ASCII key contract".into());
     }
     let source_span = m.recursive_methods.borrow().functions[frame.function].span;
-    if let Some((prefix, receiver)) = &frame.content_type {
+    if let Some((prefix, receiver)) = &frame.assignment {
         if !m.state.object(receiver)?.ivars.is_empty() || m.state.frozen.contains(&receiver.local()?) {
-            return Err("Sinatra header computation changes the response receiver".into());
+            return Err("String computation changes its receiver".into());
         }
         if let Completion::Return(value) = &completion {
             if !m.stack.last().is_some_and(|activation| activation.pc == prefix.end)
                 || expr::types(value) != Some(Types::BYTES)
             {
-                return Err("Sinatra header computation did not reach the assignment".into());
+                return Err("String computation did not reach the assignment".into());
             }
         }
     }

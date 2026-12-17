@@ -151,6 +151,7 @@ pub(crate) fn analyze_with_log(
         .then(|| crate::analysis_profile::Profile::configured(log.take(), initial.profile_run.clone()))
         .flatten();
     let mut plan = Plan::default();
+    plan.runtime_classes = initial.world.runtime_classes.clone();
     plan.expressions = initial.expressions.clone();
     plan.analysis_limits = Some(analysis_limits::limits(&initial));
     plan.analysis_diagnostics = rack_entry.then(crate::analysis_details::Details::configured).flatten();
@@ -397,7 +398,7 @@ fn schedule_native(
     }
     if let Some(result) = invocation.result {
         if invocation.normal_causes.len() > 1
-            && (invocation.rack.is_some() || invocation.content_type.is_some()
+            && (invocation.rack.is_some() || invocation.assignment.is_some()
                 || invocation.binding.is_some() || invocation.frame_options.is_some())
         {
             return Err("native continuation cannot publish multiple exception cause cases".into());
@@ -467,9 +468,9 @@ fn schedule_native(
             }
             return Ok(());
         }
-        if let Some(prefix) = invocation.content_type {
-            machine.enter(source_call.ok_or("Sinatra continuation needs a source call")?)?;
-            let frame = machine.stack.last_mut().ok_or("missing Sinatra header assignment")?;
+        if let Some(prefix) = invocation.assignment {
+            machine.enter(source_call.ok_or("assignment continuation needs a source call")?)?;
+            let frame = machine.stack.last_mut().ok_or("missing assignment continuation")?;
             frame.pc = prefix.end;
             frame.registers[prefix.value] = result;
             machine.flush()?;
@@ -910,10 +911,10 @@ pub(crate) fn analyze_work(
                 }
             }
             let prefix = m.native_frame.as_ref()
-                .and_then(|native| native.content_type.as_ref().map(|(prefix, _)| *prefix))
+                .and_then(|native| native.assignment.as_ref().map(|(prefix, _)| *prefix))
                 .filter(|_| m.stack.len() == 1);
             if let Some(prefix) = prefix {
-                let frame = m.stack.last().ok_or("missing native header computation")?;
+                let frame = m.stack.last().ok_or("missing native assignment computation")?;
                 if frame.pc == prefix.end {
                     let value = m.resolve(&frame.registers[prefix.value]);
                     finish(plan, slot, m, Completion::Return(value), &mut region)?;
@@ -1162,25 +1163,21 @@ pub(crate) fn analyze_work(
                             break;
                         }
                     }
-                    let async_guard = crate::rack_native::extended_rack_guard(&mut m, &test, transfer_stop);
-                    if let (Some(Err(reason)), Some(profile)) = (&async_guard, profile.as_mut()) {
-                        profile.join(site, reason, 0);
-                    }
-                    if let Some(Ok(guard)) = async_guard {
+                    if let Some(guard) = crate::guarded_call::splat(&mut m, &test, transfer_stop) {
                         if let Some(profile) = profile {
-                            profile.join(site, "shared_extended_rack_guard", 0);
+                            profile.join(site, "shared_splat_guard", 0);
                         }
-                        let enter_async = |machine: &mut Machine| {
+                        let enter_taken = |machine: &mut Machine| {
                             refine(machine, &value, &test, false, true);
-                            machine.state.assume(guard.response_is_async.clone(), true);
-                            machine.stack.last_mut().unwrap().pc = guard.asynchronous;
+                            machine.state.assume(guard.predicate.clone(), true);
+                            machine.stack.last_mut().unwrap().pc = guard.taken;
                         };
                         let known = crate::branch_facts::known(&m, &guard.test);
                         if known != Some(false) && region.is_none()
-                            && crate::rack_native::terminal_async(&mut m, guard.asynchronous)
+                            && crate::guarded_call::uncaught_raise(&mut m, guard.taken)
                         {
                             if let Some(profile) = profile {
-                                profile.join(site, "terminal_extended_rack_async", 0);
+                                profile.join(site, "uncaught_guard_raise", 0);
                             }
                             let error = plan.rack_failure();
                             if known == Some(true) {
@@ -1188,16 +1185,16 @@ pub(crate) fn analyze_work(
                             } else {
                                 let normal = plan.push(placeholder());
                                 plan.nodes[slot.0 as usize] = Node::Branch { test: guard.test, yes: error, no: normal };
-                                m.stack.last_mut().unwrap().pc = guard.normal;
+                                m.stack.last_mut().unwrap().pc = guard.fallthrough;
                                 work.push((normal, m));
                             }
                             break;
                         }
-                        if let Some(asynchronous) = known {
-                            if asynchronous {
-                                enter_async(&mut m);
+                        if let Some(taken) = known {
+                            if taken {
+                                enter_taken(&mut m);
                             } else {
-                                m.stack.last_mut().unwrap().pc = guard.normal;
+                                m.stack.last_mut().unwrap().pc = guard.fallthrough;
                             }
                             continue;
                         }
@@ -1205,26 +1202,26 @@ pub(crate) fn analyze_work(
                             profile.fork(site, "condition");
                         }
                         forks.expand(root, &m, 1)?;
-                        let mut asynchronous = m.clone();
-                        enter_async(&mut asynchronous);
-                        m.stack.last_mut().unwrap().pc = guard.normal;
+                        let mut taken = m.clone();
+                        enter_taken(&mut taken);
+                        m.stack.last_mut().unwrap().pc = guard.fallthrough;
                         let yes = plan.push(placeholder());
                         let no = plan.push(placeholder());
                         plan.nodes[slot.0 as usize] = Node::Branch { test: guard.test, yes, no };
                         work.push((no, m));
-                        work.push((yes, asynchronous));
+                        work.push((yes, taken));
                         break;
                     }
-                    let (after_joined, after_visits) = crate::sinatra_filters::join_after(&mut m, transfer_stop)?;
-                    plan.instruction_visits += after_visits;
-                    plan.join_probe_visits += after_visits;
-                    if after_joined {
+                    let (call_discarded, call_visits) = crate::empty_iteration::join_dead_call(&mut m, transfer_stop)?;
+                    plan.instruction_visits += call_visits;
+                    plan.join_probe_visits += call_visits;
+                    if call_discarded {
                         plan.merged_forward_regions += 1;
                         plan.continuation_boundary_diagnostics.record(
-                            site, Status::Joined, "joined_empty_after_filter", &[m.stack.last().unwrap().pc],
+                            site, Status::Joined, "joined_dead_iteration", &[m.stack.last().unwrap().pc],
                         );
                         if let Some(profile) = profile {
-                            profile.join(site, "joined_empty_after_filter", after_visits);
+                            profile.join(site, "joined_dead_iteration", call_visits);
                         }
                         continue;
                     }
@@ -1513,9 +1510,9 @@ pub(crate) fn analyze_work(
                         if store.is_some_and(|arm| arm.native_result(&m, &c, &mut invocation)) {
                             if let Some(profile) = profile { profile.join(site, "native_guarded_store", 0); }
                         }
-                        if invocation.content_type.is_some() {
+                        if invocation.assignment.is_some() {
                             if let (Some(profile), Some(frame)) = (profile.as_mut(), m.stack.last()) {
-                                profile.join((frame.record.id, frame.pc), "native_sinatra_content_type", 0);
+                                profile.join((frame.record.id, frame.pc), "native_assignment_prefix", 0);
                             }
                         }
                         if let Some(rack) = &invocation.rack {
@@ -1552,9 +1549,9 @@ pub(crate) fn analyze_work(
                         continue;
                     }
                     let mut visits = 0;
-                    let (hits, length_hits) = {
+                    let (hits, predicate_hits) = {
                         let cache = m.pure_summaries.borrow();
-                        (cache.hits, cache.response_length_hits)
+                        (cache.hits, cache.predicate_hits)
                     };
                     let leaf = match crate::call_prefix::guarded_result(&mut m, &c) {
                         value @ Some(_) => value,
@@ -1570,16 +1567,11 @@ pub(crate) fn analyze_work(
                     if let Some(profile) = profile {
                         let cache = m.pure_summaries.borrow();
                         profile.source_summary_hits += cache.hits - hits;
-                        if cache.response_length_hits > length_hits {
-                            profile.join(site, "response_length_summary", 0);
+                        if cache.predicate_hits > predicate_hits {
+                            profile.join(site, "read_predicate_summary", 0);
                         }
                     }
                     if let Ok(value) = summarized {
-                        if c.entry.as_deref() == Some("Sinatra::Base#filter!") {
-                            if let Some(profile) = profile {
-                                profile.join(site, "empty_sinatra_filters", 0);
-                            }
-                        }
                         m.reload()?;
                         let caller = m.stack.last_mut().ok_or("summary caller")?;
                         caller.registers[c.destination] = value;

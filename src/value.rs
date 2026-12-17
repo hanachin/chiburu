@@ -241,7 +241,7 @@ impl Value {
                 crate::expr::Types::ARRAY => "Array",
                 crate::expr::Types::HASH => "Hash",
                 crate::expr::Types::QUERY_PARAMS => crate::runtime_hashes::PARAMS_CLASS,
-                crate::expr::Types::INDIFFERENT_HASH => crate::runtime_hashes::INDIFFERENT_CLASS,
+                crate::expr::Types::INDIFFERENT_HASH => "<Hash subclass>",
                 _ => "Object",
             },
             Self::Nil => "NilClass",

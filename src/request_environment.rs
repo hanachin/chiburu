@@ -132,8 +132,8 @@ fn shared_collection(machine: &Machine, id: u64) -> Result<Option<&Value>, Failu
     let Some(pointer) = machine.state.runtime_hashes.get(&id).or_else(|| machine.state.runtime_arrays.get(&id))
         else { return Ok(None) };
     let object = machine.state.heap.get(&id).ok_or("runtime object binding is missing")?;
-    if !matches!(object.class.as_str(), "Hash" | "Array" |
-        crate::runtime_hashes::PARAMS_CLASS | crate::runtime_hashes::INDIFFERENT_CLASS)
+    if !matches!(object.class.as_str(), "Hash" | "Array")
+        && !machine.world.runtime_classes.represented_hash(&object.class)
     {
         return Err("shared value has an unrepresented collection subclass".into());
     }

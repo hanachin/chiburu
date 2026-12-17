@@ -47,6 +47,7 @@ struct AnalysisCaches {
 #[derive(Clone, Debug)]
 pub struct World {
     pub snapshot: Rc<J>,
+    pub(crate) runtime_classes: crate::runtime_classes::RuntimeClasses,
     pub(crate) repeated_header_fields: bool,
     pub(crate) request_method_owners: im_rc::HashMap<String, String>,
     pub(crate) request_classes: im_rc::HashSet<String>,
@@ -182,6 +183,7 @@ impl World {
         }
         Ok(Self {
             snapshot: Rc::new(snapshot),
+            runtime_classes: Default::default(),
             repeated_header_fields: false,
             request_method_owners: Default::default(),
             request_classes: Default::default(),
@@ -938,7 +940,7 @@ impl World {
                     .ok_or("unsupported saved receiver".into())
             }
             Value::Class(name) => self.class_dispatch_owner(name),
-            _ => Ok(value.class().into()),
+            _ => Ok(self.runtime_classes.class(value).into()),
         }
     }
 }

@@ -35,13 +35,13 @@ pub(crate) struct Summaries {
     saved: HashMap<u64, Option<Vec<u64>>>,
     logger: HashMap<(u64, Borrow), bool>,
     saved_reads: Option<im_rc::HashSet<Value>>,
-    response_status: HashMap<u64, Option<crate::sinatra_response_status::Classifier>>,
-    response_length: HashMap<u64, Option<crate::sinatra_content_length::Predicate>>,
-    pub(crate) response_length_hits: usize,
+    pub(crate) predicates: HashMap<(u64, String), Option<Rc<crate::read_predicates::Predicate>>>,
+    pub(crate) predicate_hits: usize,
+    pub(crate) iteration_hits: usize,
+    pub(crate) guard_hits: usize,
     pub(crate) saved_hashes: HashMap<u64, Option<crate::saved::HashIndex>>,
     pub(crate) rack_header_tables: HashMap<u64, Option<Value>>,
     pub(crate) hash_key_normalizers: HashMap<u64, Option<std::rc::Rc<crate::hash_delegate_prefix::Normalizer>>>,
-    pub(crate) terminal_async: HashMap<u64, bool>,
     pub(crate) hits: u64,
 }
 
@@ -82,8 +82,7 @@ pub(crate) fn result(m: &mut Machine, call: &Call, visits: &mut u64) -> Result<V
 }
 
 fn narrow_result(m: &mut Machine, call: &Call, visits: &mut u64) -> Option<Value> {
-    if call.entry.as_deref() == Some("Sinatra::Base#filter!") {
-        let value = crate::sinatra_filters::empty(m, call)?;
+    if let Some(value) = crate::empty_iteration::result(m, call) {
         m.pure_summaries.borrow_mut().hits += 1;
         return Some(value);
     }
@@ -91,51 +90,7 @@ fn narrow_result(m: &mut Machine, call: &Call, visits: &mut u64) -> Option<Value
     if call.entry.as_deref() == Some("Logger#warn") {
         return logger_result(m, call, visits);
     }
-    if call.entry.as_deref() == Some("Sinatra::Response#calculate_content_length?")
-        && std::env::var("CHIBURU_INLINE_CONTENT_LENGTH").as_deref() != Ok("0")
-        && call.args.is_empty() && m.rack_resources && m.contracts.is_some()
-        && !m.world.request_dispatch_changed && !m.world.request_constants_changed
-        && !m.world.request_lexical.contains_key(&call.rid) && m.world.dispatch_unchanged()
-        && m.state.object(&call.receiver).is_ok_and(|object| {
-            object.kind == "Instance" && object.class == "Sinatra::Response" && object.site.is_empty()
-        })
-    {
-        let cached = m.pure_summaries.borrow().response_length.get(&call.rid).cloned();
-        let proof = match cached {
-            Some(proof) => proof,
-            None => {
-                let proof = crate::sinatra_content_length::Predicate::prove(m, call);
-                m.pure_summaries.borrow_mut().response_length.insert(call.rid, proof.clone());
-                proof
-            }
-        }?;
-        if let Some(value) = proof.evaluate(m, &call.receiver) {
-            let mut cache = m.pure_summaries.borrow_mut();
-            cache.hits += 1;
-            cache.response_length_hits += 1;
-            return Some(value);
-        }
-    }
-    if matches!(call.entry.as_deref(), Some("Sinatra::Response#drop_body?"
-        | "Sinatra::Response#drop_content_info?" | "Rack::Response::Helpers#informational?"))
-        && call.args.is_empty() && m.rack_resources && m.contracts.is_some()
-        && m.state.object(&call.receiver).is_ok_and(|object| {
-            object.kind == "Instance" && object.class == "Sinatra::Response" && object.site.is_empty()
-        })
-    {
-        let cached = m.pure_summaries.borrow().response_status.get(&call.rid).cloned();
-        let classifier = match cached {
-            Some(classifier) => classifier,
-            None => {
-                let classifier = crate::sinatra_response_status::Classifier::prove(m, call);
-                m.pure_summaries.borrow_mut().response_status.insert(call.rid, classifier.clone());
-                classifier
-            }
-        }?;
-        let value = classifier.evaluate(m, &call.receiver)?;
-        m.pure_summaries.borrow_mut().hits += 1;
-        return Some(value);
-    }
+    if let Some(result) = crate::read_predicates::result(m, call) { return Some(result); }
     let record = m.records.get(&call.rid)?;
     if record.instructions.len() > LIMIT
         || record.instructions.first()?.op != Enter
@@ -368,6 +323,8 @@ impl Summaries {
         }).collect();
         proofs.sort_by_cached_key(serde_json::Value::to_string);
         let mut report = serde_json::json!({
+            "read_predicate_hits": self.predicate_hits, "empty_iteration_hits": self.iteration_hits,
+            "splat_guard_hits": self.guard_hits,
             "enabled": self.independent_enabled.unwrap_or_else(independent_enabled),
             "attempts": self.independent_attempts, "stats": self.independent_stats,
             "proofs": proofs, "rejection_reasons": self.independent_rejections,

@@ -408,7 +408,7 @@ fn replacement(m: &mut Machine, value: &Value) -> Result<Value, Failure> {
     }
     let types = expr::types(value).filter(|types| types.subset(Types(15)))
         .ok_or("runtime Array splice needs an Array or represented scalar")?;
-    for (kind, _, class) in expr::CLASS_DOMAINS {
+    for (kind, _, class) in m.world.runtime_classes.clone().iter() {
         if types.contains(kind) && crate::reflection::presence(&m.world, class, "to_ary")?.0 {
             return Err("runtime Array splice needs analyzed to_ary conversion".into());
         }

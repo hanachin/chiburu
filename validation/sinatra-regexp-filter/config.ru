@@ -25,11 +25,4 @@ class FilterExample < Sinatra::Base
   get("/admin/test") { "ok" }
   not_found { [404, {"content-type" => "text/plain"}, ["missing"]] }
 end
-if defined?(Chiburu)
-  (FilterExample.routes.values + FilterExample.filters.values).each do |entries|
-    entries.each do |pattern, _, _|
-      pattern.instance_eval { param_converters } if pattern.is_a?(Mustermann::AST::Pattern)
-    end
-  end
-end
 run FilterExample.new!

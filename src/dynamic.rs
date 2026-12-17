@@ -79,7 +79,7 @@ fn class_test(m: &Machine, value: &Value, target: &str) -> R<Value> {
     if let Value::Dynamic { types, .. } = value {
         let mut possible = 0;
         let mut accepted = 0;
-        for (domain, tag, class) in expr::CLASS_DOMAINS {
+        for (domain, tag, class) in m.world.runtime_classes.clone().iter() {
             if types.contains(domain) {
                 possible |= tag;
                 if matches(class)? {
@@ -143,7 +143,7 @@ pub(crate) fn class_union_test(
     if types.0.count_ones() < 2 {
         return Ok(None);
     }
-    for (domain, _, owner) in expr::CLASS_DOMAINS {
+    for (domain, _, owner) in m.world.runtime_classes.clone().iter() {
         if types.contains(domain) {
             verify(m, owner, name, implicit)?;
         }
@@ -869,7 +869,7 @@ pub fn send(
             } else if *types == Types::QUERY_PARAMS {
                 crate::runtime_hashes::PARAMS_CLASS
             } else if *types == Types::INDIFFERENT_HASH {
-                crate::runtime_hashes::INDIFFERENT_CLASS
+                m.world.runtime_classes.hash_subclass().ok_or("unbound runtime Hash subclass")?
             } else if *types == Types::ARRAY {
                 "Array"
             } else if *types == Types::INT {
@@ -1252,7 +1252,7 @@ pub fn send(
     if matches!(name, "nil?" | "!") && args.is_empty()
         && rt.contains(Types::ARRAY.union(Types::HASH).union(Types::INDIFFERENT_HASH).union(Types::QUERY_PARAMS))
     {
-        for (domain, _, class) in expr::CLASS_DOMAINS {
+        for (domain, _, class) in m.world.runtime_classes.clone().iter() {
             if rt.contains(domain) {
                 verify(m, class, name, implicit)?;
             }

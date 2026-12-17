@@ -44,7 +44,7 @@ pub(crate) const CLASS_DOMAINS: [(Types, u16, &str); 10] = [
         128,
         crate::runtime_hashes::PARAMS_CLASS,
     ),
-    (Types::INDIFFERENT_HASH, 1024, crate::runtime_hashes::INDIFFERENT_CLASS),
+    (Types::INDIFFERENT_HASH, 1024, "<Hash subclass>"),
     (Types::SYMBOL, 2048, "Symbol"),
 ];
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

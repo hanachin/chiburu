@@ -204,7 +204,125 @@ module StaticCoreChecks
     end
   end
 
+  def self.check_read_summaries
+    cases = [['', ''], ['x', ''], ['xxxx', ''], ['xxxxxx', '']]
+    StaticRackChecks.compare('field-predicates', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+      class Ticket
+        BONUS = [4, 9].freeze
+        def initialize(points)
+          @points = points
+          @rules = {'enabled' => true}
+          @items = []
+        end
+        def points; @points; end
+        def window?; points >= 1 && points < 3; end
+        def bonus?; BONUS.include?(points); end
+        def accepted?; window? || bonus?; end
+        def rules; @rules; end
+        def items; @items; end
+        def active?; rules['enabled'] && !rules['blocked'] && Array === items; end
+        def change
+          @points = 9
+          @rules['blocked'] = true
+        end
+      end
+      class Audited < Ticket
+        def points
+          @reads = (@reads || 0) + 1
+          @points
+        end
+        def reads; @reads; end
+      end
+      def call(env)
+        n = env['PATH_INFO'].length
+        ticket = Ticket.new(n)
+        audit = Audited.new(n)
+        before = [ticket.accepted?.to_s, ticket.active?.to_s]
+        ticket.change
+        [200, {}, before + [ticket.accepted?.to_s, ticket.active?.to_s,
+                          audit.accepted?.to_s, audit.reads.to_s]]
+      end
+    RUBY
+      raise 'expected a field predicate' unless manifest.dig('pure_summaries', 'read_predicate_hits').positive?
+    end
+
+    StaticRackChecks.compare('inherited-empty-iteration', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+      class Parent
+        @lists = {idle: [], busy: ['parent']}
+        def self.lists; @lists; end
+      end
+      class Child < Parent
+        @lists = {idle: [], busy: []}
+      end
+      def initialize
+        @root = Child
+      end
+      def root; @root; end
+      def visit(key, node = root, &block)
+        visit(key, node.superclass, &block) if node.superclass.respond_to?(:lists)
+        node.lists[key].each { |item| @seen << item }
+      end
+      def call(env)
+        @seen = []
+        idle = visit(:idle)
+        visit(:busy)
+        Child.lists[:idle] << env['PATH_INFO']
+        visit(:idle)
+        length = idle.length
+        Child.lists[:idle].pop # The CRuby oracle keeps classes between requests.
+        [200, {}, [length.to_s, @seen.join('/')]]
+      end
+    RUBY
+      raise 'expected an empty iteration' unless manifest.dig('pure_summaries', 'empty_iteration_hits').positive?
+    end
+
+    StaticRackChecks.compare('string-assignment', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+      class Ledger
+        def initialize
+          @entries = {}
+          @writes = 0
+        end
+        def entries
+          @writes += 1
+          @entries
+        end
+        def publish(label)
+          text = label.dup
+          text << '-ok'
+          entries['label'] = text
+        end
+        def report; @entries['label'] + @writes.to_s; end
+      end
+      def call(env)
+        ledger = Ledger.new
+        value = ledger.publish('first')
+        value << '!' unless env['PATH_INFO'].empty?
+        [200, {}, [ledger.report]]
+      end
+    RUBY
+      unless manifest.fetch('native_recursive_functions', []).any? { |f| f['assignment_continuation'] }
+        raise 'expected a shared string computation with a source assignment'
+      end
+    end
+
+    StaticRackChecks.compare('tuple-guard', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+      def match?(size, text)
+        return true if size == 1
+        text.respond_to?(:upcase) && text.respond_to?(:missing)
+      end
+      def call(env)
+        path = env['PATH_INFO']
+        pair = [path.length, path]
+        return [200, {}, ['skip']] unless path.length < 5 && match?(*pair)
+        [200, {}, ['match']]
+      end
+    RUBY
+      raise 'expected a shared splat guard' unless manifest.dig('pure_summaries', 'splat_guard_hits').positive?
+    end
+  end
+
   def self.run
+    check_read_summaries
     check_request_lifetime
     check_weak_cache
     check_memoized_writes

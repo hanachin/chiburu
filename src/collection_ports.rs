@@ -157,7 +157,7 @@ fn flatten(
     };
     if depth != 0 || pair.is_none() {
         let scalars = pair.map_or_else(|| element.unwrap().0, |[a,b]| a.0.union(b.0));
-        for (domain, _, class) in expr::CLASS_DOMAINS {
+        for (domain, _, class) in m.world.runtime_classes.clone().iter() {
             if scalars.contains(domain) && crate::reflection::presence(&m.world, class, "to_ary")?.0 {
                 return Ok(None);
             }
@@ -183,7 +183,7 @@ fn flatten_shared_child(m: &mut Machine, source: &Value, depth: i64, destination
     if depth != 1 {
         let elements = runtime_hashes::array_domain(m, &array);
         if !elements.subset(Types(15)) { return Ok(None); }
-        for (domain, _, class) in expr::CLASS_DOMAINS {
+        for (domain, _, class) in m.world.runtime_classes.clone().iter() {
             if elements.contains(domain) {
                 verify(m, class, "__array_try_to_ary", true)?;
                 if crate::reflection::presence(&m.world, class, "to_ary")?.0 { return Ok(None); }
@@ -232,7 +232,7 @@ fn compare(
     let values = left_types.union(right_types);
     verify_comparison(m, name, implicit)?;
     let comparison = if name == "eql?" { "eql?" } else { "==" };
-    for (domain, _, class) in expr::CLASS_DOMAINS {
+    for (domain, _, class) in m.world.runtime_classes.clone().iter() {
         if values.contains(domain) {
             verify(m, class, comparison, false)?;
         }

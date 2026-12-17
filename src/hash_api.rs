@@ -168,7 +168,7 @@ pub(crate) fn runtime(
         Lookup::Rassoc => values,
         Lookup::Key | Lookup::HasValue => query_types,
     };
-    for (domain, _, class) in expr::CLASS_DOMAINS {
+    for (domain, _, class) in m.world.runtime_classes.clone().iter() {
         if compared.contains(domain) {
             verify(m, class, kind.selector(), false)?;
         }

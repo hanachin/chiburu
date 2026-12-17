@@ -221,7 +221,7 @@ pub(crate) fn defined_method(
     let receiver = m.resolve(receiver);
     if let Value::Dynamic { types, .. } = &receiver {
         let mut answers = Vec::new();
-        for (domain, accepted, owner) in crate::expr::CLASS_DOMAINS {
+        for (domain, accepted, owner) in m.world.runtime_classes.clone().iter() {
             if types.contains(domain) {
                 answers.push((accepted, method_visible(&mut m.world, owner, selector)?));
             }

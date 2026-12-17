@@ -147,15 +147,13 @@ fn leaf_reader(record: &Record, ops: &[crate::flow::Instruction]) -> Option<Read
             ReturnSelf => Reader::SelfValue,
             _ => return None,
         },
-        [read, ret]
-            if read.op == GetIvar
-                && ret.op == Return
-                && ret.args.as_ref() == [1]
-                && record.nregs >= 2 =>
-        {
-            let [1, symbol] = read.args.as_ref() else {
+        [read, ret] if read.op == GetIvar && ret.op == Return => {
+            let [dst, symbol] = read.args.as_ref() else {
                 return None;
             };
+            if *dst <= 0 || *dst as usize >= record.nregs || ret.args.as_ref() != [*dst] {
+                return None;
+            }
             let symbol = index(*symbol)?;
             if !record.symbols[symbol].starts_with('@') {
                 return None;

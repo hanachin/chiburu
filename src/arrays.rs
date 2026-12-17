@@ -731,7 +731,7 @@ pub fn send(
                 [value] if expr::types(value) == Some(Types::BYTES) => value.clone(),
                 _ => return Ok(None),
             };
-            for (domain, _, owner) in expr::CLASS_DOMAINS {
+            for (domain, _, owner) in m.world.runtime_classes.clone().iter() {
                 if !element.contains(domain) || domain == Types::BYTES { continue; }
                 for conversion in ["to_str", "to_ary"] {
                     if crate::reflection::presence(&m.world, owner, conversion)?.0 {
@@ -1031,7 +1031,7 @@ pub(crate) fn scan_shared(
         verify(m, "Array", "<<", false)?;
     }
     if include {
-        for (types, _, class) in expr::CLASS_DOMAINS {
+        for (types, _, class) in m.world.runtime_classes.clone().iter() {
             if element.contains(types) {
                 verify(m, class, "==", false)?;
             }

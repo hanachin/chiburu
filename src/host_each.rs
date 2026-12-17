@@ -636,7 +636,7 @@ fn analyze_loop_with_storage(
             HashInitializer::New(_) => Types::HASH,
         };
         let value = arena.fresh(Expr::EachHash { event: parameter, values: Some(values) }, types);
-        let slot = heap_strings::hash_class(&m.state.heap[&target.expect("Hash target")].class);
+        let slot = heap_strings::hash_class(&m.world, &m.state.heap[&target.expect("Hash target")].class);
         heap_strings::annotate(&mut arena, &value, slot);
         value
     });

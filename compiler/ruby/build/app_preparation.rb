@@ -10,13 +10,12 @@ module ChiburuBuild
     include Rake::DSL
     attr_reader :manifest
 
-    def initialize(pipeline, views:, gemfile:, routes: nil)
+    def initialize(pipeline, views:, gemfile:)
       @pipeline = pipeline
       @entry = File.realpath(pipeline.entry)
       @root = File.dirname(@entry)
       @directory = File.join(pipeline.directory, 'app-prepare')
       @views = views
-      @routes = routes
       @gemfile = gemfile
       @sources = {}
     end
@@ -31,13 +30,6 @@ module ChiburuBuild
         install_views('sinatra')
       elsif !@views.empty?
         install_views('erb')
-      end
-      if @routes
-        require_relative 'sinatra_routes'
-        transform('sinatra_routes', {@routes => [SinatraRoutes::ADAPTER]}, settings: Prism::VERSION,
-                  implementation: File.expand_path('sinatra_routes.rb', __dir__)) do |source, origin|
-          SinatraRoutes.expand(source, origin)
-        end
       end
       install_rack_builder if File.extname(@pipeline.entry) == '.ru'
 

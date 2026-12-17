@@ -32,10 +32,10 @@ pub(crate) fn hash_slot(arena: &Expressions, hash: &Value) -> Slot {
     }
 }
 
-pub(crate) fn hash_class(class: &str) -> Slot {
+pub(crate) fn hash_class(world: &crate::world::World, class: &str) -> Slot {
     match class {
         crate::runtime_hashes::PARAMS_CLASS => Slot::Params,
-        crate::runtime_hashes::INDIFFERENT_CLASS => Slot::IndifferentHash,
+        _ if world.runtime_classes.is_subclass(class) => Slot::IndifferentHash,
         _ => Slot::Hash,
     }
 }

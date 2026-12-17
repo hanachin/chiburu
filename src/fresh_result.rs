@@ -127,7 +127,7 @@ impl Graph<'_> {
             if let Value::Local(id) = &value {
                 if let Some(shared) = self.m.state.runtime_arrays.get(id).or_else(|| self.m.state.runtime_hashes.get(id)) {
                     let class = self.m.state.heap.get(id).ok_or("runtime collection object missing")?.class.as_str();
-                    if !matches!(class, "Array" | "Hash" | crate::runtime_hashes::PARAMS_CLASS | crate::runtime_hashes::INDIFFERENT_CLASS) {
+                    if !matches!(class, "Array" | "Hash") && !self.m.world.runtime_classes.represented_hash(class) {
                         return Err("shared collection element needs its receiver class".into());
                     }
                     shared.clone()
@@ -237,7 +237,7 @@ impl Graph<'_> {
                     return Err("native collection result Hash needs String keys".into());
                 }
                 let item = self.value(item, depth + 1)?;
-                self.strings.push((crate::heap_strings::hash_class("Hash"), item.clone()));
+                self.strings.push((crate::heap_strings::Slot::Hash, item.clone()));
                 observe(&item)?;
                 if let Some(key_bytes) = self.m.expressions.borrow().literal_bytes(&key).filter(|bytes| bytes.is_ascii()) {
                     known_keys.push((key_bytes, item.clone()));

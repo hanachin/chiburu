@@ -34,7 +34,9 @@ APP="$PWD/app.rb" BUILD_DIR="$PWD/build/my-app" rake static:release
 
 Rack の `config.ru` がある場合は、`APP` にそのファイルを指定します。Gem はアプリの `Gemfile` を使って Bundler でインストールします。入口と別の場所に Gemfile がある場合は、`CHIBURU_BUILD_OPTIONS` の `capture.gemfile` で指定します。
 
-Sinatra アプリでは、ルートやフィルターの初期化、セッションの設定が必要な場合があります。実際の設定は各サンプルの `config.ru` を参照してください。
+Sinatra のルートやフィルターは、[ブログの例](../examples/sinatra-blog/app.rb)のように `get`、`post`、`before` で宣言します。ビルド時に Sinatra が宣言を実行し、Chiburu が登録済みのルートとフィルターを使ってリクエスト処理を解析します。パスの照合と名前付きパラメーターの取り出しはリクエストごとに行います。
+
+両サンプルともセッションを無効にしています。Chiburu でビルドするときは、`config.ru` で `chiburu/rack` と `chiburu/sinatra` を読み込みます。ブログではさらに `capture.erb_views` でテンプレートのディレクトリを指定します。
 
 - [記事 API の config.ru](../examples/articles-api/config.ru)
 - [Sinatra ブログの config.ru](../examples/sinatra-blog/config.ru)

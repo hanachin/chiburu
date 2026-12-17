@@ -207,7 +207,7 @@ pub(crate) fn scalar_response(m: &mut Machine, receiver: &RubyValue, args: &[Rub
     if !types.subset(scalars) || types.0.count_ones() < 2 && *types != Types::BOOL { return None; }
     let mut possible = 0;
     let mut accepted = 0;
-    for (domain, tag, owner) in crate::expr::CLASS_DOMAINS {
+    for (domain, tag, owner) in m.world.runtime_classes.clone().iter() {
         if !types.contains(domain) { continue; }
         if !crate::exception_union::intrinsic(m, owner, "respond_to?", implicit).ok()? { return None; }
         crate::dynamic::verify(m, owner, "respond_to?", implicit).ok()?;

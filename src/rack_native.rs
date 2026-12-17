@@ -3,7 +3,7 @@ use crate::{
     builtins::Failure,
     expr::{self, Encoding, Expr, Types},
     flow::{Flow, Record},
-    machine::{Machine, Step},
+    machine::Machine,
     opcode::Opcode,
     value::Value,
 };
@@ -11,13 +11,6 @@ use std::rc::Rc;
 
 pub(crate) const AFTER_ACCEPTS: usize = 3;
 pub(crate) const FRAME_OPTIONS: &str = "@frame_options";
-
-pub(crate) struct AsyncGuard {
-    pub(crate) test: Value,
-    pub(crate) response_is_async: Value,
-    pub(crate) normal: usize,
-    pub(crate) asynchronous: usize,
-}
 
 fn matches_code(record: &Record, start: usize, code: &[(Opcode, &[i64])]) -> bool {
     record.instructions.get(start..start + code.len()).is_some_and(|instructions| {
@@ -186,7 +179,7 @@ pub(crate) fn head_does_not_close(m: &mut Machine, body: &Value, args: &[Value])
 fn head_close_absent(m: &mut Machine, body: &Value, args: &[Value]) -> bool {
     let Some(types) = expr::types(body) else { return false };
     let mut remaining = types.0;
-    for (domain, _, owner) in expr::CLASS_DOMAINS {
+    for (domain, _, owner) in m.world.runtime_classes.clone().iter() {
         if !types.contains(domain) {
             continue;
         }
@@ -201,238 +194,6 @@ fn head_close_absent(m: &mut Machine, body: &Value, args: &[Value]) -> bool {
 fn class_close_absent(m: &mut Machine, owner: &str, args: &[Value]) -> bool {
     crate::dynamic::verify(m, owner, "respond_to?", false).is_ok()
         && crate::reflection::static_response(m, owner, args) == Ok(Value::Bool(false))
-}
-
-pub(crate) fn extended_rack_guard(
-    m: &mut Machine, callback: &Value, stop: Option<usize>,
-) -> Option<Result<AsyncGuard, &'static str>> {
-    m.stack.last().filter(|frame| {
-        frame.pc == 10 && frame.entry.as_deref() == Some("Sinatra::ExtendedRack#call")
-    })?;
-    Some(check_extended_rack_guard(m, callback, stop))
-}
-
-/// The stock callback can always raise before running its block. An
-/// uncaught Ruby error then produces the same absent Rack response at the
-/// boundary. The handler path still needs ordinary source analysis.
-pub(crate) fn terminal_async(m: &mut Machine, start: usize) -> bool {
-    if !m.world.dispatch_unchanged() || !crate::rack_response::uncaught_error(m) {
-        return false;
-    }
-    let Some((receiver, id)) = (|| {
-        use Opcode::*;
-        let frame = m.stack.last()?;
-        if frame.record.symbols.get(4)?.as_str() != "after_response"
-            || !matches_code(&frame.record, start, &[(Block, &[6, 0]), (SendSelfBlock, &[5, 4, 0])])
-            || !m.records.contains_key(frame.record.children.first()?)
-        {
-            return None;
-        }
-        let receiver = m.resolve(&frame.receiver);
-        let owner = m.world.owner(&receiver, &m.state).ok()?;
-        if owner != "Sinatra::ExtendedRack" {
-            return None;
-        }
-        let (id, closure, entry) = m.world.lookup(&owner, "after_response", true, true, false, None).ok()??;
-        (closure.is_null() && entry == "Sinatra::ExtendedRack#after_response").then_some((receiver, id))
-    })() else { return false };
-    let known = m.pure_summaries.borrow().terminal_async.get(&id).copied();
-    if let Some(known) = known {
-        return known;
-    }
-    let mut probe = m.clone();
-    probe.stack.last_mut().expect("async activation").pc = start;
-    let proved = prove_terminal_async(&mut probe, receiver, id).is_some();
-    m.pure_summaries.borrow_mut().terminal_async.insert(id, proved);
-    proved
-}
-
-fn prove_terminal_async(m: &mut Machine, receiver: Value, id: u64) -> Option<()> {
-    use Opcode::*;
-    let record = m.records.get(&id)?;
-    let prefix: &[(Opcode, &[i64])] = &[
-        (Enter, &[1]), (Move, &[2, 1]), (StringLiteral, &[4, 0]), (StringLiteral, &[5, 1]),
-        (SendSelf, &[3, 0, 2]), (JumpIf, &[3, 10]), (GetConstant, &[4, 1]),
-        (StringLiteral, &[5, 2]), (SendSelf, &[3, 2, 2]),
-    ];
-    if !record.children.is_empty() || !record.catch_handlers.is_empty()
-        || !matches_code(record, 0, prefix)
-        || !record.symbols.first()?.starts_with("__chiburu_defined_const_")
-        || record.symbols.get(1)?.as_str() != "NotImplementedError"
-        || record.symbols.get(2)?.as_str() != "raise"
-        || record.pool.first()?["bytes"] != "4576656e744d616368696e65"
-    {
-        return None;
-    }
-    m.contracts.as_ref()?;
-    m.enter(crate::machine::Call {
-        rid: id, receiver, args: Vec::new(), closure: Value::Nil, block: Value::Nil,
-        entry: Some("Sinatra::ExtendedRack#after_response".into()), keywords: Vec::new(), destination: 5,
-    }).ok()?;
-    for (expected, _) in prefix.iter().enumerate() {
-        if m.stack.last()?.pc != expected {
-            return None;
-        }
-        match m.step().ok()? {
-            Step::Continue if m.effects.is_empty() => {}
-            Step::Complete(crate::machine::Completion::Raise(Value::Error { class, .. }))
-                if expected == 8 && m.effects.is_empty() && class.as_ref() == "NotImplementedError" => return Some(()),
-            _ => return None,
-        }
-    }
-    None
-}
-
-/// The stock ExtendedRack guard only inspects the status and body when its
-/// callback is present. Share the two synchronous edges through a single test.
-fn check_extended_rack_guard(
-    m: &mut Machine, callback: &Value, stop: Option<usize>,
-) -> Result<AsyncGuard, &'static str> {
-    use Opcode::*;
-    let frame = m.stack.last().ok_or("extended_rack_activation")?;
-    let record = &frame.record;
-    let (start, normal, asynchronous) = (10, 16, 18);
-    let guard: &[(Opcode, &[i64])] = &[
-        (JumpNot, &[5, 11]), (LoadNil, &[6]), (Move, &[7, 3]), (ArrayConcat, &[6]),
-        (SendSelf, &[5, 3, 15]), (JumpIf, &[5, 5]), (Move, &[5, 3]), (Return, &[5]),
-    ];
-    if !m.rack_resources || m.array_callback_depth != 0
-        || stop.is_some_and(|stop| stop <= asynchronous)
-    {
-        return Err("extended_rack_guard_cut");
-    }
-    if !matches_code(record, start, guard)
-        || !frame.flow.valid || !record.catch_handlers.is_empty()
-        || record.symbols.get(3).map(String::as_str) != Some("async?")
-        || frame.flow.targets[start] != Some(15) || frame.flow.targets[15] != Some(asynchronous)
-    {
-        return Err("extended_rack_guard_source");
-    }
-    let live = m.register_liveness(frame).ok_or("extended_rack_guard_liveness")?;
-    if [normal, asynchronous].into_iter().any(|pc| {
-        let mask = &live.before[pc];
-        (5..=7).any(|slot| mask.bit(slot))
-    }) {
-        return Err("extended_rack_guard_liveness");
-    }
-    let receiver = m.resolve(&frame.receiver);
-    let owner = m.world.owner(&receiver, &m.state).map_err(|_| "extended_rack_guard_receiver")?;
-    let response = m.resolve(frame.registers.get(3).ok_or("extended_rack_guard_response")?);
-    let response_id = response.local().map_err(|_| "extended_rack_guard_response")?;
-    let tuple = m.state.object(&response).map_err(|_| "extended_rack_guard_response")?;
-    let [status, _, body] = tuple.data.as_slice() else { return Err("extended_rack_guard_response") };
-    if tuple.class != "Array" || tuple.kind != "Array"
-        || m.state.runtime_arrays.contains_key(&response_id)
-        || m.state.escaped_arrays.contains(&response_id)
-    {
-        return Err("extended_rack_guard_shared_response");
-    }
-    let status = m.resolve(status);
-    let body = m.resolve(body);
-    // Keep source lookup and intrinsic facts only after the whole proof holds.
-    let mut world = m.world.clone();
-    let (id, closure, entry) = world.lookup(&owner, "async?", true, true, false, None)
-        .map_err(|_| "extended_rack_guard_dispatch")?.ok_or("extended_rack_guard_dispatch")?;
-    let predicate = m.records.get(&id).ok_or("extended_rack_guard_dispatch")?;
-    let code: &[(Opcode, &[i64])] = &[
-        (Enter, &[786432]), (Move, &[5, 1]), (LoadIM1, &[6]), (Send, &[5, 0, 1]),
-        (JumpNot, &[5, 4]), (LoadTrue, &[5]), (Return, &[5]),
-        (Move, &[5, 3]), (LoadSymbol, &[6, 1]), (Send, &[5, 2, 1]), (JumpNot, &[5, 10]),
-        (Move, &[5, 3]), (LoadSymbol, &[6, 3]), (Send, &[5, 2, 1]), (Return, &[5]),
-    ];
-    if entry != "Sinatra::ExtendedRack#async?" || !closure.is_null()
-        || !predicate.children.is_empty() || !predicate.catch_handlers.is_empty()
-        || predicate.symbols != ["==", "callback", "respond_to?", "errback"]
-        || predicate.instructions.len() != code.len() || !matches_code(predicate, 0, code)
-    {
-        return Err("extended_rack_guard_dispatch");
-    }
-    let flow = Flow::decode(predicate);
-    if !flow.valid || flow.targets[4] != Some(7) || flow.targets[10] != Some(14) {
-        return Err("extended_rack_guard_dispatch");
-    }
-    let mut proof = m.clone();
-    proof.world = world;
-    proof.contracts.as_ref().ok_or("extended_rack_guard_intrinsic")?;
-    let status_reason = match &status {
-        Value::Dynamic { types: Types::INT, .. } => "extended_rack_guard_status_integer",
-        Value::Dynamic { .. } => "extended_rack_guard_status_union",
-        Value::Local(_) | Value::Saved(_) => "extended_rack_guard_status_object",
-        Value::Record(..) => "extended_rack_guard_status_record",
-        _ => "extended_rack_guard_status_literal",
-    };
-    let async_status = async_status(&mut proof, status).ok_or(status_reason)?;
-    let body_is_async = async_body(&mut proof, &body).ok_or("extended_rack_guard_body")?;
-    m.world = proof.world;
-    m.contracts = proof.contracts;
-    let mut arena = m.expressions.borrow_mut();
-    let response_is_async = if body_is_async { Value::Bool(true) } else { async_status };
-    let test = match response_is_async {
-        Value::Bool(true) => callback.clone(),
-        Value::Bool(false) => Value::Bool(false),
-        _ => arena.select(callback.clone(), response_is_async.clone(), Value::Bool(false))
-            .map_err(|_| "extended_rack_guard_predicate")?,
-    };
-    Ok(AsyncGuard { test, response_is_async, normal, asynchronous })
-}
-
-fn async_status(m: &mut Machine, status: Value) -> Option<Value> {
-    if let Some(types) = expr::types(&status) {
-        let scalar = Types::NIL.union(Types::BOOL).union(Types::INT).union(Types::BYTES);
-        if types == Types(0) || !types.subset(scalar) {
-            return None;
-        }
-        for (domain, _, class) in expr::CLASS_DOMAINS {
-            if types.contains(domain) {
-                crate::dynamic::verify(m, class, "==", false).ok()?;
-            }
-        }
-        if !types.contains(Types::INT) {
-            return Some(Value::Bool(false));
-        }
-    }
-    // Use the ordinary comparison on a probe, including deferred Integers.
-    // Any call with a continuation, effect or new state stays in the source.
-    m.flush().ok()?;
-    let before = m.state.clone();
-    let pending_effects = m.effects.len();
-    let destination = 5;
-    let step = m.call(status, "==", vec![Value::int(-1)], Value::Nil, false, vec![], destination).ok()?;
-    if !matches!(step, Step::Continue) || m.state != before || m.effects.len() != pending_effects {
-        return None;
-    }
-    let result = m.stack.last()?.registers.get(destination)?.clone();
-    (expr::types(&result) == Some(Types::BOOL)).then_some(result)
-}
-
-fn async_body(m: &mut Machine, body: &Value) -> Option<bool> {
-    let class_support = |m: &mut Machine, class: &str| {
-        crate::dynamic::verify(m, class, "respond_to?", false).ok()?;
-        let has = |m: &mut Machine, name: &str| {
-            crate::reflection::static_response(m, class, &[Value::Symbol(name.into())])
-                .ok()?.truth_known()
-        };
-        if !has(m, "callback")? {
-            return Some(false);
-        }
-        has(m, "errback")
-    };
-    if let Value::Dynamic { types, .. } = body {
-        let mut support = None;
-        for (domain, _, class) in expr::CLASS_DOMAINS {
-            if types.contains(domain) {
-                let has = class_support(m, class)?;
-                if support.is_some_and(|old| old != has) {
-                    return None;
-                }
-                support = Some(has);
-            }
-        }
-        support
-    } else {
-        let class = m.world.owner(body, &m.state).ok()?;
-        class_support(m, &class)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

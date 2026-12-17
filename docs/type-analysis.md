@@ -63,6 +63,18 @@ A `native` function in [src/recursive_methods.rs](../src/recursive_methods.rs) i
 
 The analyzer retries locally when it can supply missing information there. When changes to function boundaries or shared representations invalidate the assumptions of a pass, `analyze_passes` starts again from the entry point. [src/recursive_methods/restart.rs](../src/recursive_methods/restart.rs) checks dependencies to determine which groups of functions remain reusable. [src/pure_summaries.rs](../src/pure_summaries.rs) reuses results of calls proven free of side effects.
 
+For `points >= 1 && points < 3`, [src/read_predicates.rs](../src/read_predicates.rs) resolves `points` for each receiver class and records the field and comparison expression. Each call reads the field from the current state. If all possible integers agree on the result of the whole expression, the analyzer can fold it. A subclass that overrides `points` to count reads takes the ordinary method path.
+
+For Sinatra filters and responses, the analyzer inspects the Ruby method body and the values known on the current path. If it cannot establish the conditions below, it follows the instructions normally. The [regression tests](../validation/static_core_checks.rb) reproduce these patterns in small Ruby classes and compare the results with CRuby.
+
+| Ruby operation | What the analyzer checks | What it can skip or share |
+| --- | --- | --- |
+| [`each` in a recursive walk through superclasses](../src/empty_iteration.rs) | Every array visited is empty and the walk has no other effects | Skip the block and preserve the original array as the return value of `each` |
+| [`condition && predicate(*tuple)`](../src/guarded_call.rs) | The arguments can be expanded and the predicate returns a Boolean without side effects | Share the continuation of the short-circuit path and the path where the predicate returns false |
+| [String computation followed by `entries[key] = text`](../src/assignment_prefix.rs) | The string can be computed independently of the receiver's state | Extract the computation into a shared function and run `entries` and `[]=` at the original call site |
+
+[src/runtime_classes.rs](../src/runtime_classes.rs) considers direct subclasses of Hash that delegate key operations to `super`. One extra runtime tag is available for a shared Hash subclass. Classes using the same key conversion for reads and writes take priority. Only a unique candidate gets the tag. Key conversion and method lookup still use that class's Ruby definitions.
+
 [src/heap_strings.rs](../src/heap_strings.rs) tracks the possible encodings of strings stored in shared arrays, hashes, function arguments and return values. If these facts narrow the possible encodings at a read, `heap_encoding_replay` can analyze the entry once more after convergence. The compiler accepts the result only if no unresolved dependencies remain and the observed encodings stay within the inferred bounds.
 
 ## Reusing analysis results across specializations

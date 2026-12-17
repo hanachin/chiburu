@@ -34,7 +34,9 @@ The build writes release files to `build/my-app/static/release/`. Use `app.wasm`
 
 For a Rack app with a `config.ru`, set `APP` to that file. Install the app's gems with Bundler. If the Gemfile is in a different directory from the entry point, set `capture.gemfile` in `CHIBURU_BUILD_OPTIONS`.
 
-Sinatra apps may require setup for routes, filters, and sessions. See the sample configurations.
+Declare routes and filters with Sinatra’s `get`, `post`, and `before`, as in the [blog example](../examples/sinatra-blog/app.rb). Sinatra runs these declarations at build time. Chiburu uses the registered routes and filters to analyze request handling. Path matching and extraction of named parameters happen on each request.
+
+Both examples disable sessions and load `chiburu/rack` and `chiburu/sinatra` in `config.ru` when building with Chiburu. The blog also specifies the template directory in `capture.erb_views`.
 
 - [Articles API config.ru](../examples/articles-api/config.ru)
 - [Sinatra blog config.ru](../examples/sinatra-blog/config.ru)

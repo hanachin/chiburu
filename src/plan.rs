@@ -153,6 +153,7 @@ pub enum EachNode {
 }
 #[derive(Clone, Debug, Default)]
 pub struct Plan {
+    pub(crate) runtime_classes: crate::runtime_classes::RuntimeClasses,
     pub(crate) native_exit_array_shapes: BTreeMap<NodeId, crate::array_facts::Shape>,
     pub(crate) native_exit_hash_keys: BTreeMap<NodeId, crate::hash_read_facts::Keys>,
     pub(crate) native_functions: Vec<crate::recursive_methods::Function>,
@@ -208,7 +209,7 @@ impl Plan {
     }
 
     pub fn native_function_report(&self) -> serde_json::Value {
-        serde_json::Value::Array(self.native_functions.iter().map(|function| function.report()).collect())
+        serde_json::Value::Array(self.native_functions.iter().map(|function| function.report(&self.runtime_classes)).collect())
     }
     pub fn push(&mut self, node: Node) -> NodeId {
         let id = NodeId(self.nodes.len().try_into().expect("plan too large"));

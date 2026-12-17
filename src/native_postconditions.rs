@@ -152,25 +152,25 @@ impl Writes {
         }).collect()
     }
 
-    pub(crate) fn report(&self, receiver: bool) -> Vec<Fact> {
+    pub(crate) fn report<'a>(&self, receiver: bool, classes: &'a crate::runtime_classes::RuntimeClasses) -> Vec<Fact<'a>> {
         self.0.iter().map(|((slot, key), types)| Fact {
             argument: slot.checked_sub(usize::from(receiver)),
             key_hex: match key {
                 Key::Nil => None,
                 Key::Bytes(bytes) | Key::Utf8(bytes) => Some(crate::value::hex(bytes)),
             },
-            classes: expr::CLASS_DOMAINS.iter()
-                .filter_map(|(kind, _, class)| types.contains(*kind).then_some(*class))
+            classes: classes.iter()
+                .filter_map(|(kind, _, class)| types.contains(kind).then_some(class))
                 .collect(),
         }).collect()
     }
 }
 
 #[derive(Serialize)]
-pub(crate) struct Fact {
+pub(crate) struct Fact<'a> {
     argument: Option<usize>,
     key_hex: Option<String>,
-    classes: Vec<&'static str>,
+    classes: Vec<&'a str>,
 }
 
 #[cfg(test)]

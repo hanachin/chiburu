@@ -1,7 +1,7 @@
 //! Source-validated fixed calls and linked core operations.
 use crate::{
     builtins::Failure,
-    expr::{self, Encoding, Types, CLASS_DOMAINS},
+    expr::{self, Encoding, Types},
     flow::{FixedCoreCall, Record},
     machine::{Call, Machine, Step},
     opcode::Opcode,
@@ -133,7 +133,7 @@ fn primitive(
         _ => return string_primitive(m, operation, receiver, &args, destination),
     };
     if let Value::Dynamic { types, .. } = &receiver {
-        for (domain, _, owner) in CLASS_DOMAINS {
+        for (domain, _, owner) in m.world.runtime_classes.clone().iter() {
             if types.contains(domain) {
                 crate::dynamic::verify(m, owner, selector, true)?;
             }

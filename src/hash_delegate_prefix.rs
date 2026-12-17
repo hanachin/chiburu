@@ -175,3 +175,18 @@ pub(crate) fn apply(m: &mut Machine, call: &Call, record: &Record, flow: &Flow, 
 }
 
 pub(crate) type Cache = OnceCell<Option<Prefix>>;
+
+/// A read and a write that both delegate the first argument through the
+/// same Ruby method are candidates for the shared subclass tag. This is
+/// a storage choice only. It cannot justify skipping either conversion.
+pub(crate) fn paired(read: &Record, write: &Record) -> bool {
+    let Some(Prefix { key: Lookup::Method(key), .. }) = Prefix::decode(read, &Flow::decode(read))
+        else { return false };
+    let [enter, copy, send, .., delegate, ret] = write.instructions.as_slice() else { return false };
+    let (Super, [dst, 2]) = (&delegate.op, delegate.args.as_ref()) else { return false };
+    let (SendSelf, [slot, selector, 1]) = (&send.op, send.args.as_ref()) else { return false };
+    plain(write) && enter.op == Enter && enter.args.as_ref() == [2 << 18]
+        && copy.op == Move && slot.checked_add(1).is_some_and(|src| copy.args.as_ref() == [src, 1])
+        && dst.checked_add(1) == Some(*slot) && symbol(write, *selector) == Some(key.as_str())
+        && ret.op == Return && ret.args.as_ref() == [*dst]
+}

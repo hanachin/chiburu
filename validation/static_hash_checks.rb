@@ -238,20 +238,19 @@ module StaticHashChecks
     RUBY
 
     StaticRackChecks.compare('hash-super-key', [['', 'hit'], ['hit', 'hit'], ['hit,other', 'miss']], oracle: :cruby, body: <<~'RUBY')
-      module ::Sinatra
-        class IndifferentHash < Hash
-          def key?(key)
-            super(key.to_s)
-          end
+      class FieldMap < Hash
+        def key?(key)
+          super(key.to_s)
         end
       end
 
       def call(env)
-        known = Sinatra::IndifferentHash.new
+        known = FieldMap.new
         known['seed'] = nil
-        hash = Sinatra::IndifferentHash.new
+        hash = FieldMap.new
         env['PATH_INFO'].to_s.split(',').each { |key| hash[key] = nil }
-        [200, {}, [known.key?(:seed).to_s, ':', hash.key?(env['QUERY_STRING']).to_s]]
+        [200, {}, [known.key?(:seed).to_s, ':', hash.key?(env['QUERY_STRING']).to_s,
+                   ':', (hash.class == FieldMap).to_s, ':', (FieldMap === hash).to_s]]
       end
     RUBY
 

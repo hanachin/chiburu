@@ -184,7 +184,7 @@ fn runtime_array(m: &mut Machine, owner: &str, value: &Value) -> R<Value> {
     if types.subset(Types::NIL) {
         return Ok(Value::int(i64::from(SEED)));
     }
-    for (domain, _, class) in expr::CLASS_DOMAINS {
+    for (domain, _, class) in m.world.runtime_classes.clone().iter() {
         if types.contains(domain) {
             verify(m, class, "hash", false)?;
         }

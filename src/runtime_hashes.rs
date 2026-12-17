@@ -11,7 +11,6 @@ use crate::{
     value::Value,
 };
 
-pub(crate) const INDIFFERENT_CLASS: &str = "Sinatra::IndifferentHash";
 pub(crate) const PARAMS_CLASS: &str = "Rack::QueryParser::Params";
 pub(crate) const PARAMS_VALUE: Types =
     Types(Types::OPTIONAL_BYTES.0 | Types::ARRAY.0 | Types::QUERY_PARAMS.0);
@@ -454,7 +453,7 @@ fn write_to(
     if invalid_region {
         return Err(store_error(m, &stored, "fresh Hash write exceeds its allocation bounds"));
     }
-    let slot = heap_strings::hash_class(&m.world.owner(receiver, &m.state)?);
+    let slot = heap_strings::hash_class(&m.world, &m.world.owner(receiver, &m.state)?);
     heap_strings::store(m, slot, &stored);
     let pair = pair(m, key.clone(), stored);
     let cache_key = Key::new(&m.expressions.borrow(), key);
@@ -476,7 +475,7 @@ pub(crate) fn initializer(m: &mut Machine, id: u64) -> Result<HashInitializer, F
     if object.site.contains_key(crate::class_objects::SINGLETON_SLOT) {
         return Err("Hash promotion needs plain method dispatch".into());
     }
-    let slot = heap_strings::hash_class(&object.class);
+    let slot = heap_strings::hash_class(&m.world, &object.class);
     let initial = object.pairs.clone();
     let mut pairs = Vec::with_capacity(initial.len());
     for (key, value) in initial {
@@ -493,7 +492,7 @@ pub(crate) fn initializer(m: &mut Machine, id: u64) -> Result<HashInitializer, F
     }
     Ok(match m.state.heap[&id].class.as_str() {
         PARAMS_CLASS => HashInitializer::NewParams(pairs),
-        INDIFFERENT_CLASS => HashInitializer::NewIndifferent(pairs),
+        class if m.world.runtime_classes.is_subclass(class) => HashInitializer::NewIndifferent(pairs),
         _ => HashInitializer::New(pairs),
     })
 }
@@ -511,7 +510,7 @@ pub(crate) fn response_headers(m: &mut Machine, fields: Vec<(Value, Value)>) -> 
     let pairs = fields.into_iter().map(|(key, value)| {
         mark_escape(m, &key);
         mark_escape(m, &value);
-        heap_strings::store(m, heap_strings::hash_class("Hash"), &value);
+        heap_strings::store(m, heap_strings::hash_class(&m.world, "Hash"), &value);
         pair(m, key, value)
     }).collect();
     let (event, value) = collection_slot(m, Types::HASH, Some(Types::OPTIONAL_BYTES));
@@ -536,7 +535,7 @@ pub(crate) fn native_receiver(m: &Machine, receiver: &Value) -> Option<(Types, b
         let represented = m.state.runtime_hashes.contains_key(id);
         let types = match object.class.as_str() {
             PARAMS_CLASS => Types::QUERY_PARAMS,
-            INDIFFERENT_CLASS => Types::INDIFFERENT_HASH,
+            class if m.world.runtime_classes.is_subclass(class) => Types::INDIFFERENT_HASH,
             "Hash" if represented => Types::HASH,
             _ => return None,
         };
@@ -554,7 +553,7 @@ pub(crate) fn identity(m: &Machine, receiver: &Value) -> Option<(String, Value)>
     }
     let class = match expr::types(receiver)? {
         Types::QUERY_PARAMS => PARAMS_CLASS,
-        Types::INDIFFERENT_HASH => INDIFFERENT_CLASS,
+        Types::INDIFFERENT_HASH => m.world.runtime_classes.hash_subclass()?,
         Types::HASH if collection_origin(m, receiver) => "Hash",
         _ => return None,
     };
@@ -808,7 +807,7 @@ pub(crate) fn merge(
         );
         (hash, Some((id, event, pairs, params)))
     };
-    let slot = heap_strings::hash_class(&m.world.owner(receiver, &m.state)?);
+    let slot = heap_strings::hash_class(&m.world, &m.world.owner(receiver, &m.state)?);
     let mut promotion = Promotion::new(&hash);
     let fresh = initial.is_some();
     if let Some((id, event, pairs, params)) = initial {
@@ -1024,7 +1023,7 @@ impl<'a> Promotion<'a> {
             return Ok(array);
         }
         if let Some((class, hash)) = identity(m, value) {
-            if matches!(class.as_str(), PARAMS_CLASS | INDIFFERENT_CLASS) && &hash != self.root {
+            if m.world.runtime_classes.represented_hash(&class) && &hash != self.root {
                 return Ok(hash);
             }
             return Err("iterator Hash values need shared collection lowering".into());
@@ -1043,7 +1042,7 @@ impl<'a> Promotion<'a> {
         let frozen = m.state.frozen.contains(id);
         if !object.ivars.is_empty() || object.site.contains_key(crate::class_objects::SINGLETON_SLOT)
             || m.iterator_local_start.is_none_or(|first| *id < first)
-                && !(matches!(object.class.as_str(), INDIFFERENT_CLASS | PARAMS_CLASS) && object.pairs.is_empty())
+                && !(m.world.runtime_classes.represented_hash(&object.class) && object.pairs.is_empty())
         {
             return Err("iterator Hash values need shared collection lowering".into());
         }
@@ -1066,7 +1065,7 @@ impl<'a> Promotion<'a> {
                 self.allocations.push(Allocation::Array { event, items, frozen });
                 slot
             }
-            ("Hash", PARAMS_CLASS | INDIFFERENT_CLASS) if object.default == Value::Nil => {
+            ("Hash", class) if m.world.runtime_classes.represented_hash(class) && object.default == Value::Nil => {
                 let (types, domain) = if object.class == PARAMS_CLASS {
                     (Types::QUERY_PARAMS, PARAMS_VALUE)
                 } else {
@@ -1082,7 +1081,7 @@ impl<'a> Promotion<'a> {
                     if !expr::types(&item).is_some_and(|types| types.subset(domain)) {
                         return Err("native Hash initializer exceeds its value domain".into());
                     }
-                    heap_strings::store(m, heap_strings::hash_class(&object.class), &item);
+                    heap_strings::store(m, heap_strings::hash_class(&m.world, &object.class), &item);
                     pairs.push(pair(m, key, item));
                 }
                 let (event, slot) = collection_slot(m, types, None);
@@ -1117,7 +1116,7 @@ fn copy(
 ) -> Result<Step, Failure> {
     let domain = match class {
         PARAMS_CLASS => Types::QUERY_PARAMS,
-        INDIFFERENT_CLASS => Types::INDIFFERENT_HASH,
+        class if m.world.runtime_classes.is_subclass(class) => Types::INDIFFERENT_HASH,
         _ => Types::HASH,
     };
     let site = m.stack.last().filter(|_| domain != Types::QUERY_PARAMS).map(|activation| CopySite {
@@ -1128,7 +1127,7 @@ fn copy(
         .filter(|incoming| original.union(*incoming).subset(COPY_SCALAR_VALUES));
     let values = original.union(widened.unwrap_or(Types(0)));
     let source = heap_strings::hash_slot(&m.expressions.borrow(), &hash);
-    heap_strings::flow(m, source, heap_strings::hash_class(class));
+    heap_strings::flow(m, source, heap_strings::hash_class(&m.world, class));
     let (event, slot) = collection_slot(m, domain, Some(values));
     let mut arena = m.expressions.borrow_mut();
     if let (Some(site), Value::Dynamic { id, .. }) = (site, &slot) {
@@ -1156,7 +1155,7 @@ pub(crate) fn bracket_copy(
     destination: usize,
 ) -> Result<Option<Step>, Failure> {
     let Some((_, hash)) = identity(m, source) else { return Ok(None) };
-    if !matches!(class, "Hash" | PARAMS_CLASS | INDIFFERENT_CLASS) {
+    if class != "Hash" && !m.world.runtime_classes.represented_hash(class) {
         return Err("shared Hash bracket subclass needs a class-specific runtime representation".into());
     }
     copy(m, hash, class, Default::default(), destination).map(Some)
@@ -1322,7 +1321,7 @@ pub(crate) fn union_empty(
     if types.0.count_ones() < 2 || !types.subset(supported) {
         return Ok(None);
     }
-    for (domain, _, owner) in expr::CLASS_DOMAINS {
+    for (domain, _, owner) in m.world.runtime_classes.clone().iter() {
         if types.contains(domain) {
             verify(m, owner, "empty?", implicit)?;
         }

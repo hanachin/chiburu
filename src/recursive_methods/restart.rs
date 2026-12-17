@@ -176,7 +176,7 @@ fn same_signature(first: &Function, second: &Function) -> bool {
     equal!(
         id, rid, entry, kinds, receiver, receiver_kind, projection, environment, learned_environment,
         source_arity, environment_inputs, borrow, request_receiver, rack_helper, rack_continuation,
-        span, content_type, string_producer, value_producer, throw_targets, active_exception,
+        span, assignment, string_producer, value_producer, throw_targets, active_exception,
         distinct_exception_roots, ambient_independent, excluded_objects, parameters, arguments, trace,
     )
 }

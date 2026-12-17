@@ -415,7 +415,7 @@ impl Machine {
         self.nested_shared_arrays || self.method_resume.as_ref().is_some_and(|resume| resume.active())
     }
 
-    pub fn new(world: World) -> Result<Self, String> {
+    pub fn new(mut world: World) -> Result<Self, String> {
         let mut records = im_rc::HashMap::new();
         let mut ivar_readers = im_rc::HashMap::new();
         for (id, r) in &world.records {
@@ -427,6 +427,7 @@ impl Machine {
             }
             records.insert(*id, Rc::new(record));
         }
+        world.runtime_classes = crate::runtime_classes::RuntimeClasses::discover(&world, &records);
         Ok(Self::with_records(world, records, ivar_readers))
     }
 

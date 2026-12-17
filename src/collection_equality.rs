@@ -71,7 +71,7 @@ pub(crate) fn residual_array(
     verify(m, "Array", selector, implicit)?;
     let element_selector = if selector == "!=" { "==" } else { selector };
     if selector == "!=" { verify(m, "Array", element_selector, false)?; }
-    for (domain, _, owner) in expr::CLASS_DOMAINS {
+    for (domain, _, owner) in m.world.runtime_classes.clone().iter() {
         if left_types.contains(domain) {
             verify(m, owner, element_selector, false)?;
         }
@@ -107,7 +107,7 @@ pub(crate) fn shared_send(
         if operands.is_empty() {
             let selector = if name == "!=" { "==" } else { name };
             verify(m, "Array", selector, implicit && selector == name)?;
-            for (domain, _, owner) in expr::CLASS_DOMAINS {
+            for (domain, _, owner) in m.world.runtime_classes.clone().iter() {
                 if types.contains(domain) { verify(m, owner, selector, false)?; }
             }
         }
@@ -329,7 +329,7 @@ fn scalar(m: &mut Machine, left: &Value, right: &Value, selector: &str) -> Resul
         return Err("collection equality needs a checked element comparison".into());
     }
     if let Value::Dynamic { types, .. } = left {
-        for (domain, _, owner) in expr::CLASS_DOMAINS {
+        for (domain, _, owner) in m.world.runtime_classes.clone().iter() {
             if types.contains(domain) {
                 verify(m, owner, selector, false)?;
             }

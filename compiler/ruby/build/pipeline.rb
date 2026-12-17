@@ -37,12 +37,9 @@ module ChiburuBuild
         raise ArgumentError, 'request_field_names must include optional and required request fields'
       end
       @capture_options = @options.fetch('capture', {})
-      raise ArgumentError, 'invalid capture options' unless @capture_options.instance_of?(Hash) && (@capture_options.keys-%w[gemfile bootstrap_features load_path environment erb_views sinatra_routes preload_constants]).empty?
+      raise ArgumentError, 'invalid capture options' unless @capture_options.instance_of?(Hash) && (@capture_options.keys-%w[gemfile bootstrap_features load_path environment erb_views preload_constants]).empty?
 
       @capture_options['gemfile'] = File.expand_path(@capture_options['gemfile']) if @capture_options['gemfile']
-      if (routes = @capture_options['sinatra_routes'])
-        @capture_options['sinatra_routes'] = File.realpath(routes, File.dirname(@entry))
-      end
       if @capture_options.key?('erb_views')
         require_relative '../capture/erb_views'
         @capture_options['erb_views'] = ChiburuPrototype::RubyIR::ErbViews.resolve(@entry, @capture_options['erb_views'])
@@ -162,7 +159,7 @@ module ChiburuBuild
       gemfile = @capture_options['gemfile']
       adjacent = File.join(File.dirname(entry), 'Gemfile')
       gemfile ||= adjacent if File.file?(adjacent)
-      @application = AppPreparation.new(self, views: @capture_options.fetch('erb_views', {}), gemfile: gemfile, routes: @capture_options['sinatra_routes'])
+      @application = AppPreparation.new(self, views: @capture_options.fetch('erb_views', {}), gemfile: gemfile)
       @application.install
       sources = source_files
       capture_sources = sources.reject { |path| path.start_with?(File.join(root,'emission/')) }
@@ -255,7 +252,7 @@ module ChiburuBuild
     end
     def capture
       with_reference do
-        options = @capture_options.reject { |key, _| %w[erb_views sinatra_routes].include?(key) }.transform_keys(&:to_sym)
+        options = @capture_options.except('erb_views').transform_keys(&:to_sym)
         @captured = ChiburuWIT.capture_rack(entry, output: :draft, source_units: @source_units, prepared_sources: @application.prepared_sources, **options)
         # Refresh the dynamic file list before publishing its dependent output.
         json_write(@app_inventory, app_dependencies(plan:@captured.fetch('plan')),only_if_changed:true)

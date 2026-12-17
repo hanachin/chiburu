@@ -37,7 +37,7 @@ fn owner(m: &Machine, value: &Value) -> Result<String, Failure> {
 
 fn guard_classes(m: &mut Machine, value: &Value, method: &str) -> Result<(), Failure> {
     if let Value::Dynamic { types, .. } = value {
-        for (domain, _, class) in expr::CLASS_DOMAINS {
+        for (domain, _, class) in m.world.runtime_classes.clone().iter() {
             if types.contains(domain) {
                 guard(m, class, &[method])?;
             }
@@ -69,7 +69,7 @@ fn guard_chunk_types(m: &mut Machine, types: Types, joining: bool) -> Result<(),
     if joining && !types.subset(Types::OPTIONAL_BYTES) {
         return Err("response header join needs source-analyzed conversions".into());
     }
-    for (domain, _, class) in expr::CLASS_DOMAINS {
+    for (domain, _, class) in m.world.runtime_classes.clone().iter() {
         if types.contains(domain) {
             guard(m, class, &["is_a?"])?;
         }
@@ -180,7 +180,7 @@ fn fields(
     let body = m.resolve(body);
     guard_classes(m, &body, "is_a?")?;
     if let Value::Dynamic { types, .. } = &body {
-        for (domain, _, class) in expr::CLASS_DOMAINS {
+        for (domain, _, class) in m.world.runtime_classes.clone().iter() {
             if types.contains(domain) {
                 close_guard(m, class)?;
             }
@@ -202,7 +202,7 @@ fn fields(
     let hashes = [Types::HASH, Types::QUERY_PARAMS, Types::INDIFFERENT_HASH];
     let bodies = [Types::ARRAY, Types::HASH, Types::QUERY_PARAMS, Types::INDIFFERENT_HASH];
     if let Value::Dynamic { types, .. } = &body {
-        for (domain, _, class) in expr::CLASS_DOMAINS {
+        for (domain, _, class) in m.world.runtime_classes.clone().iter() {
             if types.contains(domain) && !bodies.contains(&domain) {
                 if reflection::presence(&m.world, class, "each")?.0 {
                     return Err("response body each requires effect analysis".into());
@@ -297,7 +297,7 @@ fn headers_output(m: &mut Machine, headers: &Value, owner: &str) -> Result<Optio
                 .and_then(|region| region.whole.next().values(Types::ARRAY));
             guard_chunk_types(m, chunks.unwrap_or(Types::OPTIONAL_BYTES), !m.world.repeated_header_fields)?;
         }
-        for (types, _, class) in expr::CLASS_DOMAINS {
+        for (types, _, class) in m.world.runtime_classes.clone().iter() {
             if domain.contains(types) {
                 guard(m, class, &["is_a?"])?;
             }
