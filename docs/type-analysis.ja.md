@@ -63,6 +63,14 @@ Rust の解析実装は主に [src/](../src/) 直下にあります。次のフ�
 
 不足した情報をその場で補える場合は局所的に再試行します。関数境界や共有する値の表現が変わり、解析の前提が変わった場合は `analyze_passes` がエントリからやり直します。[src/recursive_methods/restart.rs](../src/recursive_methods/restart.rs) は再利用できる関数群を依存関係から判定します。[src/pure_summaries.rs](../src/pure_summaries.rs) は副作用がないと確認できた呼び出しの結果を再利用します。
 
+`dispatch(error)` が `handle([error])` を呼び、両方の本体が `error.message` だけを使うとします。`error.cause` のクラスが違っても、二つのメソッドはそれぞれ同じ関数を共有できます。[src/native_arguments.rs](../src/native_arguments.rs) は、例外を直接受け取る場合と、ほかに参照のない要素数 1 の配列で受け取る場合に、原因があることだけを仮引数の型に残します。`nil` は再送出時に原因を設定できるため別に扱います。
+
+別の例外で包んで送出したときは、呼び出し元が結果の要約を複製し、元の原因の型を当てはめます。実行時には既存の例外への参照を使います。本体が原因を読んだり、原因の型がないと書き込みの影響を判定できなかったりする場合は、具体的な型で解析し直します。
+
+例えば `env['app.error'] = error` で引数の例外をそのまま保存するとします。エントリから呼ぶ関数が上書き前の値を必要としなければ、[解析器](../src/recursive_methods.rs)はこのセルを書き込み先として扱い、以前の例外の型が異なる呼び出しでも関数を共有できます。呼び出し元は原因の連鎖を含む具体的な型を識別するタグを渡し、関数は元の例外への参照とタグをセルに保存します。マニフェストの `forwarded_exception_stores` に対象のキーが残ります。
+
+条件付きの書き込みや例外終了に備え、呼び出し元は以前の型と引数の型の両方を候補に残します。[通常終了の全経路で同じ書き込みを確認](../src/binding_postconditions.rs)できれば、戻った後の読み取りを引数の型に絞れます。上書き前の値を読む場合は具体的な型で解析します。関数を共有できず、既存の共有セルに例外のタグだけを追加する必要がある場合は、その呼び出しを局所的に展開して追います。
+
 例えば `points >= 1 && points < 3` では、[src/read_predicates.rs](../src/read_predicates.rs) がレシーバーのクラスごとに `points` の呼び出し先を調べ、読み出すインスタンス変数と比較式を記録します。値は呼び出すたびに現在の状態から読みます。候補の整数すべてで式の真偽が一致すれば、その結果を使えます。サブクラスが `points` を再定義して読み出し回数を記録している場合は、通常どおりメソッドをたどります。
 
 Sinatra のフィルターやレスポンスの処理でも、解析器は呼び出し先の Ruby コードと現在の経路で分かる値を調べます。次の条件を確認できなければ、通常どおり命令をたどります。[回帰テスト](../validation/static_core_checks.rb)では同じ処理を小さな Ruby クラスで再現し、結果を CRuby と比較しています。
@@ -99,11 +107,13 @@ p manifest.fetch("native_admission").fetch("fields").fetch("reads").fetch(record
 
 読み取り経路には `["@request", "@env"]` や `["@response", "@headers"]` が含まれます。後者はレシーバーの `@response` が指すオブジェクトの `@headers` まで読むという意味です。レコード ID はビルド間で固定されません。
 
+`CHIBURU_STATIC_VERBOSE=1` でビルドすると、`pass_end` の `updates.environment_exception_shapes` から、環境キーごとに原因の連鎖を含む例外の型が何種類に増えたかをレコード ID で追えます。解析全体の作業量を比べるには、最後の `pass_end` の `total_instruction_visits` を確認します。マニフェストの `analysis_instruction_visits` は最終パスの値です。
+
 | マニフェストの項目 | 読み方 |
 | --- | --- |
 | `execution_backend`、`entry_fallback`、`runtime_dynamic_imports` | まず実行方式を確認します。`--auto` では静的解析が処理を扱えない場合や解析予算を超えた場合に [src/returning_boundary/](../src/returning_boundary/) で別の実行方式を検討します。通常のホスト呼び出しは `host_imports` に記録されます。 |
 | `native_admission` | `passes` は解析パス数、`fields.reads` と `fields.writes` は読み書きの経路です。`projection_retries` と `environment_batches` から依存を補った状況が分かります。 |
-| `native_recursive_functions[]` | `record` ごとに `arguments`、`instance_projection`、`environment_dependencies`、`return_types`、`exceptions`、`fixed_point_passes` を比較できます。解析上の関数と最終 Wasm の関数は一対一に対応しません。 |
+| `native_recursive_functions[]` | `record` ごとに `arguments`、`instance_projection`、`environment_dependencies`、`return_types`、`exceptions`、`fixed_point_passes` を比較できます。`forwarded_exception_cause` があれば、原因の型を呼び出し元に残した引数の添字（0 始まり）です。解析上の関数と最終 Wasm の関数は一対一に対応しません。 |
 | `control_nodes` と `emitted_control_nodes`、`expression_nodes` と `live_expression_nodes` | 解析で作ったグラフと出力に必要な部分の規模を比較できます。[src/cfg_sharing.rs](../src/cfg_sharing.rs) では同一の後続処理を共有します。 |
 | `wasm_bytes` | この段階の `application.wasm` のサイズです。配布サイズは後段の最適化を経た `static/release/app.wasm` で確認します。 |
 

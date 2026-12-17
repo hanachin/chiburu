@@ -11,6 +11,9 @@ use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Shape {
+    // A non-nil tail of the sole exception parameter. The pointer already
+    // carries this chain. Only its caller knows the concrete field types.
+    CallerCause,
     Alternatives(Vec<ArgumentCase>),
     Concrete {
         class: Rc<str>,
@@ -37,6 +40,18 @@ pub(crate) struct Actual {
 
 pub(crate) fn exception(value: &Value) -> bool {
     matches!(value, Value::Error { .. }) || Alternatives::exception(value).is_some()
+}
+
+pub(crate) fn has_cause(m: &Machine, value: &Value) -> bool {
+    let error = if let Some(cases) = Alternatives::exception(value) {
+        let possible = cases.possible(m);
+        let [(_, only)] = possible.as_slice() else { return false };
+        *only
+    } else {
+        value
+    };
+    matches!(error, Value::Error { cause, .. } if **cause != Value::Nil
+        || crate::shared_exceptions::cause(m, error, cause) != Value::Nil)
 }
 
 pub(crate) fn prepare(
@@ -139,7 +154,14 @@ fn concrete(
         return Err("native exception argument needs a represented message".into());
     }
     let cause = crate::shared_exceptions::cause(m, value, cause);
-    let (cause_pointer, cause_shape) = if cause == Value::Nil {
+    let (cause_pointer, cause_shape) = if caller_cause(&cause) {
+        if crate::exceptions::native_parts(identity).is_none() {
+            return Err("a forwarded cause needs its original exception pointer".into());
+        }
+        // No allocation consumes this field. The native pointer below
+        // still identifies the original object with its cause attached.
+        (Value::Nil, Some(Box::new(Shape::CallerCause)))
+    } else if cause == Value::Nil {
         (Value::Nil, None)
     } else {
         let cause = if let Some(alternatives) = Alternatives::exception(&cause) {
@@ -230,6 +252,9 @@ pub(crate) fn describe_cause(
     if depth == 64 {
         return Err("native exception cause chain exceeds analysis limit".into());
     }
+    if caller_cause(value) {
+        return Ok(Some(Box::new(Shape::CallerCause)));
+    }
     let value = if let Some(alternatives) = Alternatives::exception(value) {
         let possible = alternatives.possible_in(arena, state);
         let [(_, value)] = possible.as_slice() else {
@@ -268,7 +293,38 @@ pub(crate) fn join_cause_encodings(
     }
 }
 
+const CALLER_CAUSE: &str = "native-caller-cause";
+
+// Only a formal or a rethrown exception can contain this marker. It is
+// never a Ruby value and must not become a shared binding or case tag.
+pub(crate) fn caller_cause(value: &Value) -> bool {
+    matches!(value, Value::Record(kind, _) if kind.as_ref() == CALLER_CAUSE)
+}
+
 impl Shape {
+    // The runtime header already points at this tail. Keep nil distinct:
+    // Ruby can install a cause on re-raise only when it is absent.
+    pub(crate) fn forward_cause(&mut self) -> Option<Self> {
+        let Self::Concrete { cause: Some(tail), .. } = self else { return None };
+        Some(std::mem::replace(tail.as_mut(), Self::CallerCause))
+    }
+
+    pub(crate) fn depends_on_caller(&self) -> bool {
+        match self {
+            Self::Concrete { cause, .. } => cause.as_deref().is_some_and(Self::depends_on_caller),
+            Self::Alternatives(cases) => cases.iter().any(|case| case.cause.as_deref().is_some_and(Self::depends_on_caller)),
+            Self::CallerCause => true,
+        }
+    }
+
+    pub(crate) fn bind_cause(&mut self, actual: &Shape) {
+        match self {
+            Self::Concrete { cause: Some(cause), .. } => cause.bind_cause(actual),
+            Self::CallerCause => *self = actual.clone(),
+            _ => {}
+        }
+    }
+
     pub(crate) fn use_runtime_message_encoding(&mut self) {
         if let Self::Concrete { encoding, .. } = self {
             *encoding = None;
@@ -296,6 +352,9 @@ impl Shape {
     }
 
     fn join_encoding(self, other: Self) -> Option<Self> {
+        if matches!((&self, &other), (Self::CallerCause, Self::CallerCause)) {
+            return Some(Self::CallerCause);
+        }
         let Self::Concrete { class, encoding, frozen, message, trace, cause } = self else { return None };
         let Self::Concrete {
             class: other_class, encoding: other_encoding, frozen: other_frozen,
@@ -321,17 +380,23 @@ impl Shape {
     }
 
     pub(crate) fn view(&self, arena: &mut expr::Expressions, pointer: Value) -> Value {
+        let marker = || Value::Record(CALLER_CAUSE.into(), Rc::new(vec![]));
+        if matches!(self, Self::CallerCause) {
+            return marker();
+        }
         let Self::Concrete { class, encoding, frozen, message, trace, cause } = self else { unreachable!() };
         let mut field = |field, encoding, frozen, types| arena.fresh(
             Expr::NativeErrorField { pointer: pointer.clone(), field, encoding, frozen }, types,
         );
         let message = if *message { field(2, *encoding, *frozen, Types::BYTES) } else { Value::Nil };
         let backtrace = if *trace { field(3, None, false, Types::ARRAY) } else { Value::Nil };
-        let cause = if let Some(cause) = cause {
-            let pointer = field(4, None, false, Types(0));
-            cause.view(arena, pointer)
-        } else {
-            Value::Nil
+        let cause = match cause.as_deref() {
+            None => Value::Nil,
+            Some(Self::CallerCause) => marker(),
+            Some(shape) => {
+                let pointer = field(4, None, false, Types(0));
+                shape.view(arena, pointer)
+            }
         };
         Value::Error {
             class: class.clone(), message: Box::new(message), backtrace: Box::new(backtrace),
@@ -361,6 +426,33 @@ pub(crate) fn protect(m: &mut Machine, value: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forwarded_causes_are_local_to_one_call_and_never_alias_nil() {
+        let error = |class: &str, cause| Shape::Concrete {
+            class: class.into(), encoding: Some(Encoding::Utf8), frozen: true, message: true, trace: true, cause,
+        };
+        let mut absent = error("ArgumentError", None);
+        assert_eq!(absent.forward_cause(), None);
+
+        let mut first = error("ArgumentError", Some(Box::new(error("TypeError", None))));
+        let mut second = error("ArgumentError", Some(Box::new(error("RangeError", None))));
+        let a = first.forward_cause().unwrap();
+        let b = second.forward_cause().unwrap();
+        assert_eq!(first, second);
+        assert!(!first.accepts(&absent));
+        assert!(ArgumentCase::from_concrete(&first, 1).is_none());
+
+        let summary = error("RuntimeError", Some(Box::new(first)));
+        for tail in [a, b] {
+            let mut result = summary.clone();
+            result.bind_cause(&tail);
+            let inner = error("ArgumentError", Some(Box::new(tail)));
+            assert_eq!(result, error("RuntimeError", Some(Box::new(inner))));
+            assert!(!result.depends_on_caller());
+        }
+        assert!(summary.depends_on_caller());
+    }
 
     #[test]
     fn concrete_exception_contract_can_accept_more_precise_encodings() {

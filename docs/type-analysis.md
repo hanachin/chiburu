@@ -63,6 +63,14 @@ A `native` function in [src/recursive_methods.rs](../src/recursive_methods.rs) i
 
 The analyzer retries locally when it can supply missing information there. When changes to function boundaries or shared representations invalidate the assumptions of a pass, `analyze_passes` starts again from the entry point. [src/recursive_methods/restart.rs](../src/recursive_methods/restart.rs) checks dependencies to determine which groups of functions remain reusable. [src/pure_summaries.rs](../src/pure_summaries.rs) reuses results of calls proven free of side effects.
 
+Suppose `dispatch(error)` calls `handle([error])` and both methods only use `error.message`. Calls with different classes of `error.cause` can share one function for each method. For a single exception argument, passed directly or in a private one-element array, [src/native_arguments.rs](../src/native_arguments.rs) keeps only the presence of a cause in the parameter type. A nil cause stays distinct because re-raising can set it.
+
+If the method raises a new exception wrapping the original, the caller substitutes the original cause type into its copy of the result summary. The runtime uses the existing exception pointer. When the body reads the cause or needs its type to prove a write safe, the analyzer retries with the concrete type.
+
+Consider a method that stores its exception argument directly with `env['app.error'] = error`. If the entry calls it and the method does not need the old value, the [analyzer](../src/recursive_methods.rs) can treat the cell as a destination and share the function across calls with different previous exception types. The caller passes a tag identifying the concrete type including its cause chain. The function stores that tag alongside the original exception pointer. The manifest lists the keys under `forwarded_exception_stores`.
+
+The caller keeps both the previous type and the argument type as possibilities for conditional writes and exceptional exits. When [every normal return establishes the same write](../src/binding_postconditions.rs), subsequent reads on the normal path can use the argument type alone. Reading the old value requires a concrete proof. If sharing fails and the only missing information is extra exception tags for already tagged cells, the analyzer inlines that call locally.
+
 For `points >= 1 && points < 3`, [src/read_predicates.rs](../src/read_predicates.rs) resolves `points` for each receiver class and records the field and comparison expression. Each call reads the field from the current state. If all possible integers agree on the result of the whole expression, the analyzer can fold it. A subclass that overrides `points` to count reads takes the ordinary method path.
 
 For Sinatra filters and responses, the analyzer inspects the Ruby method body and the values known on the current path. If it cannot establish the conditions below, it follows the instructions normally. The [regression tests](../validation/static_core_checks.rb) reproduce these patterns in small Ruby classes and compare the results with CRuby.
@@ -99,11 +107,13 @@ p manifest.fetch("native_admission").fetch("fields").fetch("reads").fetch(record
 
 The read paths include `["@request", "@env"]` and `["@response", "@headers"]`. The latter means the method reads `@headers` on the object referenced by the receiver's `@response`. Record IDs can change between builds.
 
+Build with `CHIBURU_STATIC_VERBOSE=1` to trace changes in the number of exception types, including cause chains, by record ID and environment key in `updates.environment_exception_shapes` on `pass_end` events. To compare total analysis work, check `total_instruction_visits` on the last `pass_end` event. The manifest's `analysis_instruction_visits` covers the final pass.
+
 | Manifest fields | Interpretation |
 | --- | --- |
 | `execution_backend`, `entry_fallback`, `runtime_dynamic_imports` | Check the backend first. With `--auto`, a static analysis refusal or exhausted budget can lead to another execution strategy in [src/returning_boundary/](../src/returning_boundary/). Ordinary host calls appear in `host_imports`. |
 | `native_admission` | `passes` counts analysis passes. `fields.reads` and `fields.writes` record paths. `projection_retries` and `environment_batches` describe work to supply missing dependencies. |
-| `native_recursive_functions[]` | Compare `arguments`, `instance_projection`, `environment_dependencies`, `return_types`, `exceptions`, and `fixed_point_passes` by `record`. Analysis functions need not correspond one-to-one to final Wasm functions. |
+| `native_recursive_functions[]` | Compare `arguments`, `instance_projection`, `environment_dependencies`, `return_types`, `exceptions`, and `fixed_point_passes` by `record`. When present, `forwarded_exception_cause` is the zero-based index of the argument whose cause type stays with the caller. Analysis functions need not correspond one-to-one to final Wasm functions. |
 | `control_nodes` and `emitted_control_nodes`, `expression_nodes` and `live_expression_nodes` | Compare the graph constructed during analysis with the portion needed for emission. [src/cfg_sharing.rs](../src/cfg_sharing.rs) shares identical continuations. |
 | `wasm_bytes` | This measures `application.wasm` at this stage. Measure `static/release/app.wasm` for the deployed size after further optimization. |
 

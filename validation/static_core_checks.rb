@@ -321,7 +321,198 @@ module StaticCoreChecks
     end
   end
 
+  def self.check_exception_cause
+    cases = %w[one two three].product(['', 'pass']).map { |shift, query| ['a', query, shift] }
+    counts = {}
+    actions = { wrap: 'raise RuntimeError, "outer"', rethrow: 'raise errors.first', read: 'errors.first.cause.message' }
+    actions.each do |mode, action|
+      StaticRackChecks.compare("exception-cause-#{mode}", cases, oracle: :cruby, body: <<~RUBY) do |manifest|
+        class Handler
+          def initialize(env)
+            @env = env
+          end
+
+          def dispatch(error)
+            return 'gone' if @env['PATH_INFO'] == 'gone'
+            handle([error])
+          end
+
+          def handle(errors)
+            path = @env['PATH_INFO'].to_s
+            query = @env['QUERY_STRING']
+            return errors.first.message if query == 'pass' || path == 'missing'
+            #{action}
+          end
+        end
+
+        def call(env)
+          handler = Handler.new(env)
+          begin
+            begin
+              if env['HTTP_X_SHIFT'] == 'one'
+                raise TypeError, 'first'
+              elsif env['HTTP_X_SHIFT'] == 'two'
+                raise RangeError, 'second'
+              else
+                raise NoMethodError, 'third'
+              end
+            rescue StandardError
+              raise ArgumentError, 'middle'
+            end
+          rescue ArgumentError => error
+            begin
+              result = handler.dispatch(error)
+            rescue ArgumentError => again
+              result = again.equal?(error) ? again.cause.message : 'wrong identity'
+            rescue RuntimeError => outer
+              inner = outer.cause.cause
+              result = inner.is_a?(RangeError) ? 'range' : inner.message
+              result = 'wrong identity' unless outer.cause.equal?(error)
+            end
+          end
+          [200, {}, [result]]
+        end
+      RUBY
+        functions = manifest.fetch('native_recursive_functions')
+        %w[dispatch handle].each do |name|
+          handlers = functions.select { |f| f['entry'].to_s.end_with?("Handler##{name}") }
+          counts[[mode, name]] = handlers.size
+          raise "expected a native #{name}" if handlers.empty?
+          kind = name == 'dispatch' ? 'shared_exception' : 'exception_array'
+          handlers.each do |function|
+            index = function.fetch('arguments').index(kind)
+            raise "expected #{kind}" unless index
+            expected = mode == :read ? nil : index
+            raise "unexpected cause sharing for #{mode}" unless function['forwarded_exception_cause'] == expected
+          end
+        end
+      end
+    end
+    %w[dispatch handle].each do |name|
+      %i[wrap rethrow].each do |mode|
+        raise "unused cause specialized in #{name}" unless counts[[mode, name]] < counts[[:read, name]]
+      end
+    end
+  end
+
+  def self.check_exception_environment
+    cases = %w[one two three].product(['keep', 'replace'])
+    StaticRackChecks.compare('exception-environment', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+      class Reporter
+        def initialize(env)
+          @env = env
+        end
+
+        def save(error)
+          @env['app.error'] = error
+          @env['PATH_INFO'] == 'one' ? 'one' : error.message
+        end
+      end
+
+      def call(env)
+        reporter = Reporter.new(env)
+        begin
+          begin
+            if env['PATH_INFO'] == 'one'
+              raise RangeError, 'range'
+            elsif env['PATH_INFO'] == 'two'
+              raise TypeError, 'type'
+            else
+              raise NoMethodError, 'method'
+            end
+          rescue StandardError
+            raise ArgumentError, 'wrapped'
+          end
+        rescue ArgumentError => error
+          reporter.save(error)
+          first = env['app.error']
+          expected = error
+          if env['QUERY_STRING'] == 'replace'
+            begin
+              raise RuntimeError, 'second'
+            rescue RuntimeError => second
+              reporter.save(second)
+              expected = second
+            end
+          end
+          result = env['app.error']
+          text = first.cause.message + '/' + result.cause.message + '/' + result.message
+          text = 'wrong identity' unless first.equal?(error) && result.equal?(expected)
+        end
+        [200, {}, [text]]
+      end
+    RUBY
+      unless manifest.fetch('native_recursive_functions').any? { |f| f['forwarded_exception_stores'] == ['app.error'] }
+        raise 'expected the reporter to store the exception parameter'
+      end
+      raise 'exception replacement restarted the entry' if manifest.dig('native_admission', 'passes') > 3
+    end
+  end
+
+  def self.check_conditional_exception_store
+    cases = %w[one two three].product(%w[save keep raise]).map { |shift, query| ['a', query, shift] }
+    counts = {}
+    %i[write_only read_before read_cause].each do |mode|
+      StaticRackChecks.compare("exception-store-#{mode}", cases, oracle: :cruby, body: <<~RUBY) do |manifest|
+        class Reporter
+          def initialize(env)
+            @env = env
+          end
+
+          def save(error)
+            #{"return 'already' if @env['app.error']" if mode == :read_before}
+            return 'unchanged' if @env['QUERY_STRING'] == 'keep'
+            @env['app.error'] = error
+            raise error if @env['QUERY_STRING'] == 'raise'
+            #{mode == :read_cause ? "@env['app.error'].cause.message" : 'error.message'}
+          end
+        end
+
+        def call(env)
+          reporter = Reporter.new(env)
+          begin
+            begin
+              if env['HTTP_X_SHIFT'] == 'one'
+                raise RangeError, 'range'
+              elsif env['HTTP_X_SHIFT'] == 'two'
+                raise TypeError, 'type'
+              else
+                raise NoMethodError, 'method'
+              end
+            rescue StandardError
+              raise ArgumentError, 'wrapped'
+            end
+          rescue ArgumentError => error
+            begin
+              text = reporter.save(error)
+            rescue ArgumentError => caught
+              text = caught.equal?(error) ? 'caught' : 'different'
+            end
+            result = env['app.error']
+            if result
+              text = text + '/' + result.cause.message
+              text = 'wrong object' unless result.equal?(error)
+            end
+          end
+          [200, {}, [text]]
+        end
+      RUBY
+        functions = manifest.fetch('native_recursive_functions').select { |f| f['entry'].to_s.end_with?('Reporter#save') }
+        counts[mode] = functions.size
+        raise 'missing native reporter' if functions.empty?
+        functions.each do |function|
+          expected = mode == :write_only ? ['app.error'] : nil
+          raise "unexpected exception store for #{mode}" unless function['forwarded_exception_stores'] == expected
+        end
+      end
+    end
+    raise 'exception store did not share causes' unless counts[:write_only] < counts[:read_cause]
+  end
+
   def self.run
+    check_exception_cause
+    check_exception_environment
+    check_conditional_exception_store
     check_read_summaries
     check_request_lifetime
     check_weak_cache

@@ -470,6 +470,9 @@ class NativeRiteTest < Minitest::Test
   end
 
   def test_rack_sinatra_and_mustermann
+    # Bundler.setup changes the gem paths and RUBYOPT inherited by later
+    # tests' child processes, including the finalizer check.
+    original_env = ENV.to_h
     %w[articles-api sinatra-blog].each do |name|
       dir = File.expand_path("../examples/#{name}",__dir__)
       blog = name == 'sinatra-blog'
@@ -506,5 +509,7 @@ class NativeRiteTest < Minitest::Test
       end
       assert box.eval('Rack.const_defined?(:Multipart, false)')
     end
+  ensure
+    ENV.replace(original_env)
   end
 end

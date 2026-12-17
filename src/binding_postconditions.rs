@@ -11,6 +11,7 @@ pub(crate) enum Stored { Exact(Value), ErrorTag(u32) }
 enum Fact {
     Stored(Stored),
     TagMap(TagMap),
+    ArgumentTag(usize),
 }
 
 /// A conditional cell tag selected from a single native status parameter.
@@ -155,8 +156,10 @@ impl Summary {
                                 u32::try_from(tag).ok().map(|tag| Fact::Stored(Stored::ErrorTag(tag))),
                             None | Some(Ok(0)) if matches!(value, Value::Nil | Value::Integer(_) | Value::Bool(_)) =>
                                 Some(Fact::Stored(Stored::Exact(value.clone()))),
-                            Some(Err(_)) => tag.as_ref()
-                                .and_then(|tag| TagMap::collect(&arena, parameters, tag)).map(Fact::TagMap),
+                            Some(Err(_)) => tag.as_ref().and_then(|tag| {
+                                slot(tag).map(Fact::ArgumentTag)
+                                    .or_else(|| TagMap::collect(&arena, parameters, tag).map(Fact::TagMap))
+                            }),
                             _ => None,
                         };
                         if let Some(fact) = fact { facts.insert(index, fact); }
@@ -194,6 +197,11 @@ impl Summary {
             let stored = match fact {
                 Fact::Stored(value) => value.clone(),
                 Fact::TagMap(map) => map.bind(args)?,
+                Fact::ArgumentTag(slot) => {
+                    let tag = u32::try_from(args.get(*slot)?.small().ok()?).ok()?;
+                    if tag == 0 { return None; }
+                    Stored::ErrorTag(tag)
+                }
             };
             Some((binding.clone(), stored))
         }).collect()
@@ -250,6 +258,28 @@ mod tests {
         assert_eq!(summary.bind(&arena, &[binding.clone(), Value::int(3)]), [(binding.clone(), Stored::ErrorTag(7))]);
         assert_eq!(summary.bind(&arena, &[binding.clone(), Value::int(2)]), [(binding.clone(), Stored::ErrorTag(9))]);
         assert!(summary.bind(&arena, &[binding, status]).is_empty());
+    }
+
+    #[test]
+    fn a_direct_tag_parameter_refines_only_the_callers_copy() {
+        let mut plan = Plan::default();
+        let binding = cell(&plan);
+        let tag = plan.expressions.borrow_mut().fresh(
+            Expr::Parameter { encoding: None, valid: false, pair: None, private_pair: false },
+            Types::INT,
+        );
+        let params = [&binding, &tag].map(|v| match v {
+            Value::Dynamic { id, .. } => *id,
+            _ => unreachable!(),
+        });
+        plan.root = Some(plan.push(store(&binding, Value::int(88), Some(tag.clone()), 1)));
+        plan.push(exit(Completion::Return(Value::Nil)));
+        let summary = Summary::collect(&plan, &params, &[]);
+        let bind = |actual| summary.bind(&plan.expressions.borrow(), &[binding.clone(), actual]);
+        assert_eq!(bind(Value::int(3)), [(binding.clone(), Stored::ErrorTag(3))]);
+        assert_eq!(bind(Value::int(7)), [(binding.clone(), Stored::ErrorTag(7))]);
+        assert!(bind(Value::int(0)).is_empty());
+        assert!(bind(tag).is_empty());
     }
 
     #[test]

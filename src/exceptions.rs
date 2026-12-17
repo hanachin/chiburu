@@ -242,6 +242,8 @@ pub(crate) fn field(
             backtrace.as_ref().clone()
         }
         ("backtrace", []) if expr::types(backtrace) == Some(Types::ARRAY) => backtrace.as_ref().clone(),
+        ("cause", []) if crate::native_arguments::caller_cause(cause) =>
+            return Err("native body reads the caller's exception cause".into()),
         ("cause", []) if matches!(cause.as_ref(), Value::Nil | Value::Error { .. })
             || crate::exception_union::Alternatives::exception(cause).is_some() => {
             crate::shared_exceptions::cause(m, receiver, cause)

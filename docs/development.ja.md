@@ -25,8 +25,9 @@ rake check:regressions
 | C 拡張と Wasm 互換実装 | `rake check:extension_adapters` |
 | Wasm の最適化と分岐の合流 | `rake check:optimizer` |
 | Articles API と Sinatra ブログのリリースビルドと HTTP 応答 | `rake check:box_sinatra` |
+| Worker の起動、Wasm インスタンスの共有とリクエストの分離 | `rake check:request_gc` |
 
-`check:box_sinatra` は `check:regressions` とは別に実行します。
+`check:box_sinatra` と `check:request_gc` は `check:regressions` とは別に実行します。
 
 ## ビルドの途中を確認する
 
@@ -66,6 +67,6 @@ Cloudflare Workers で Wasm を ES モジュールとして読み込む場合は
 
 `release.json` の `request_storage` は `wasm-gc`、`mutable_globals` は空配列になります。`host_operations` は WIT 操作の一覧です。そのうち、外部サービスへのアクセスが必要な操作を `external_operations`、渡されたデータを処理する操作を `library_operations` に記録します。標準の D1 接続と multipart の解析には JSPI が必要です。
 
-`rake check:request_gc` は記事 API で中断中の呼び出しの再開順を変え、workerd でも複数の HTTP リクエストがインスタンスを共有することを確認します。
+`rake check:request_gc` は、記事 API の Worker が最初の `fetch` の前にインスタンスを一つ作り、並行するリクエストごとに異なる RubyState を使うことを workerd で確認します。D1 の応答順を入れ替えた場合の再開処理や、Sinatra ブログでの Access 認証情報の分離も検証します。
 
 WasmGC を使えない環境では、ビルド時に `CHIBURU_REQUEST_GC=0` を指定します。線形メモリを使い、リクエストごとにインスタンスを生成します。JS 文字列を使うかどうかは `CHIBURU_JS_STRINGS` で独立に指定できます。VM と連携する構成では線形メモリを維持します。`CHIBURU_REQUEST_GC=1` を明示すると、WasmGC を使えない実行方式が必要なときにビルドが失敗します。

@@ -46,6 +46,8 @@ run Notes.new
 import wasm from "./build/static/release/app.wasm";
 import { instantiate } from "./build/static/release/app.mjs";
 
+await instantiate(wasm);
+
 export default {
   async fetch(request, env) {
     const app = await instantiate(wasm, { databases: { DB: env.DB } });
@@ -54,7 +56,9 @@ export default {
 };
 ```
 
-標準の[WasmGC 構成](development.ja.md#wasmgc-でのインスタンス共有)では、上の例のように同じ `wasm` を `instantiate` に渡すと、Wasm インスタンスを共有できます。`env.DB` は各リクエストの `fetch` 内で渡します。返された `app` はその接続先を使うので、別の接続先を使うリクエストには専用の `app` を作ります。
+標準の [WasmGC 構成](development.ja.md#wasmgc-でのインスタンス共有)では、モジュール直下の `await instantiate(wasm)` が最初の `fetch` の前に共有インスタンスを作ります。この時点では D1 への接続も RubyState の作成も行いません。
+
+`fetch` 内で同じ `wasm` と今回の `env.DB` を渡すと、共有インスタンスを使う `app` が返ります。`app` は渡された D1 バインディングを保持するため、リクエストごとに作ります。
 
 `app.fetch` は呼び出すたびに新しい [RubyState](architecture.ja.md#ruby-の実行状態とホストの分離) を作ります。D1 の結果を待つ間も、同じインスタンスで別のリクエストを処理できます。結果が戻ると、問い合わせを行った呼び出しが元の RubyState と D1 バインディングで再開します。
 

@@ -187,6 +187,7 @@ fn same_published(first: &Function, second: &Function) -> bool {
         && first.postconditions == second.postconditions
         && first.rack_shape == second.rack_shape
         && first.environment_used == second.environment_used
+        && first.forwarded_stores == second.forwarded_stores
         && first.body.is_some() == second.body.is_some()
 }
 

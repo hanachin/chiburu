@@ -108,6 +108,9 @@ sequenceDiagram
     participant H as Worker / app.mjs
     participant W as app.wasm
     participant D as D1
+    opt WasmGC（isolate の初期化時に一度）
+        H->>W: 共有インスタンスを作成
+    end
     C->>H: HTTP request
     alt WasmGC（標準）
         H->>W: new_ruby_state()
@@ -136,6 +139,10 @@ sequenceDiagram
     W-->>H: ステータス・ヘッダー・残りのバイト列
     H-->>C: HTTP response
 ```
+
+[記事 API](../examples/articles-api/worker.mjs) は Worker のモジュール直下で `await instantiate(wasm)` を実行します。最初の `fetch` が呼ばれる時点で、共有インスタンスは作成済みです。`fetch` 内で同じモジュールと今回の D1 バインディングを渡すと、ホストはインスタンスを再利用します。RubyState は Rack の呼び出しごとに作成します。
+
+Cloudflare はリクエストを受けてから新しい isolate を起動することもあります。この場合、初回応答にはモジュールの評価時間も含まれます。インスタンスの作成は [Worker の起動時間の上限](https://developers.cloudflare.com/workers/platform/limits/#worker-startup-time)に含まれます。
 
 文字列演算を使うモジュールは、エンジンの `wasm:js-string` と文字列定数を[コンパイル時に解決](development.ja.md#ホスト文字列)します。連結の途中では Wasm のローカル変数や引数に `externref` を保持します。
 

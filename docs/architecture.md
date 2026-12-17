@@ -108,6 +108,9 @@ sequenceDiagram
     participant H as Worker / app.mjs
     participant W as app.wasm
     participant D as D1
+    opt WasmGC (once at isolate startup)
+        H->>W: Create the shared instance
+    end
     C->>H: HTTP request
     alt WasmGC (default)
         H->>W: new_ruby_state()
@@ -136,6 +139,10 @@ sequenceDiagram
     W-->>H: Status, headers and remaining bytes
     H-->>C: HTTP response
 ```
+
+The [articles API](../examples/articles-api/worker.mjs) runs `await instantiate(wasm)` at Worker module scope. The shared instance is ready before the first `fetch` handler runs. Inside `fetch`, passing the same module with the current D1 binding reuses the instance. Each Rack call gets a fresh RubyState.
+
+Cloudflare can start a new isolate in response to a request. In that case the first response includes module evaluation time. Creating the instance counts toward the [Worker startup time limit](https://developers.cloudflare.com/workers/platform/limits/#worker-startup-time).
 
 Modules that use string builtins resolve `wasm:js-string` and string constants [at compile time](development.md#host-strings). Concatenation can keep intermediate strings as Wasm `externref` values.
 

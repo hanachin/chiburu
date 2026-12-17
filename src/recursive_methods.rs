@@ -199,6 +199,10 @@ pub(crate) struct Function {
     pub(crate) hash_insertions: Option<crate::hash_read_facts::Insertions>,
     postconditions: crate::native_postconditions::Writes,
     binding_postconditions: crate::binding_postconditions::Summary,
+    // All writes of the sole forwarded exception share one tag parameter.
+    // Its value is supplied at the call site, never part of the signature.
+    store_tag: Option<ExprId>,
+    forwarded_stores: BTreeSet<Rc<str>>,
     pub(crate) proof: Option<crate::native_admission::Proof>,
     pub passes: usize,
     pub visits: u64,
@@ -610,6 +614,14 @@ impl Function {
             "return_types": self.summary.types,
             "exceptions": self.summary.errors.iter().map(|error| &error.class).collect::<Vec<_>>(),
             "stable": self.body.is_some()});
+        if let Some(index) = self.kinds.iter().position(|kind| matches!(kind,
+            Kind::Exception(arg) | Kind::ExceptionArray(arg) if arg.shape.depends_on_caller()))
+        {
+            report["forwarded_exception_cause"] = index.into();
+        }
+        if !self.forwarded_stores.is_empty() {
+            report["forwarded_exception_stores"] = serde_json::json!(self.forwarded_stores);
+        }
         if let Some(result) = self.summary.exact.description() {
             report["exact_result"] = result.into();
         }
@@ -636,7 +648,7 @@ impl Function {
                 .filter(|input| !matches!(input, Input::Presence(_))).map(Input::key).collect();
             report["environment_dependencies"] = serde_json::json!(keys);
             let shared: Vec<_> = self.environment_inputs.iter().filter(used)
-                .filter(|input| matches!(input, Input::Cell(..))).map(Input::key).collect();
+                .filter(|input| matches!(input, Input::Cell(..) | Input::ExceptionSlot(..))).map(Input::key).collect();
             if !shared.is_empty() {
                 report["environment_cells"] = serde_json::json!(shared);
             }
@@ -910,6 +922,23 @@ pub(crate) fn note_environment(m: &Machine, key: &[u8]) {
     if let Some(input) = function.environment_inputs.iter().find(|input| input.key().as_bytes() == key) {
         function.environment_used.insert(input.key().into());
     }
+}
+
+/// Only the original formal can use the caller's tag. A new exception
+/// wrapping the same cause has a different layout and needs its own proof.
+pub(crate) fn exception_store_tag(m: &Machine, key: &[u8], value: &Value) -> Result<Value, Failure> {
+    let frame = m.native_frame.as_ref().ok_or("exception store outside a native call")?;
+    let mut registry = m.recursive_methods.borrow_mut();
+    let function = &mut registry.functions[frame.function];
+    let id = function.store_tag.ok_or("missing exception tag parameter")?;
+    if !matches!(value, Value::Error { cause, .. } if crate::native_arguments::caller_cause(cause))
+        || !function.arguments[..function.source_arity].contains(value)
+    {
+        return Err("exception store needs the unmodified exception argument".into());
+    }
+    let key = std::str::from_utf8(key).map_err(|_| "exception binding key is not UTF-8")?;
+    function.forwarded_stores.insert(key.into());
+    Ok(Value::Dynamic { id, types: Types::INT })
 }
 
 fn header_kind(m: &Machine, value: &Value) -> Option<Kind> {
@@ -1839,6 +1868,11 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
                     continue;
                 }
             }
+            // The slot has no input type. Keep a nested access in the
+            // current proof so it cannot reinterpret the cell as a value.
+            if m.state.env.get(&name).and_then(request_environment::exception_slot).is_some() {
+                return Ok(None);
+            }
             if let Some((pointer, domain)) = m.state.env.get(&name).and_then(request_environment::shared) {
                 if declined && domain.broad_exception_domain() { return Ok(None); }
                 if let Some(observed) = observed.filter(|observed| domain.union(*observed) != domain) {
@@ -1944,7 +1978,7 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
             Target::LearnedEnvironment(out)
         };
         let function = m.recursive_methods.borrow().functions.len();
-        let result = invoke_with_runtime_exception_encoding(candidate.as_mut().unwrap_or(m), call, target)
+        let result = invoke_with_shared_exceptions(candidate.as_mut().unwrap_or(m), call, target)
             .map_err(|error| match error {
                 Failure::NeedEnvironment(demand) if demand.function == function =>
                     Failure::NeedEnvironmentBatch(request_environment::DemandBatch::single(demand)),
@@ -2428,32 +2462,48 @@ fn shared_slot(slots: &mut Vec<Value>, value: Value) -> usize {
     })
 }
 
-fn invoke_with(m: &mut Machine, call: &Call, target: Target) -> Result<Option<Invocation>, Failure> {
-    invoke_with_encoding(m, call, target, false, false)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExceptionSharing {
+    Exact,
+    ForwardCause,
+    KnownCases,
 }
 
-fn invoke_with_runtime_exception_encoding(
+fn invoke_with(m: &mut Machine, call: &Call, target: Target) -> Result<Option<Invocation>, Failure> {
+    invoke_with_encoding(m, call, target, false, ExceptionSharing::Exact)
+}
+
+fn invoke_with_shared_exceptions(
     m: &mut Machine, call: &Call, target: Target,
 ) -> Result<Option<Invocation>, Failure> {
-    if matches!(target, Target::ProjectedEnvironment(..)) && m.expressions.borrow().shared_string_retags {
+    if matches!(target, Target::ProjectedEnvironment(..)) {
         let mut errors = call.args.iter().enumerate().filter_map(|(index, arg)| {
             if crate::native_arguments::exception(arg) { Some(arg) } else { exception_array(m, &call.args, index) }
         });
-        let runtime_encoding = matches!((errors.next(), errors.next()), (Some(Value::Error { message, .. }), None)
+        // A single exception gives the symbolic cause an unambiguous owner.
+        // The same rule applies after narrowing a status to a single case.
+        let single = errors.next().filter(|_| errors.next().is_none());
+        let forward = single.is_some_and(|error| crate::native_arguments::has_cause(m, error));
+        let retag = m.expressions.borrow().shared_string_retags;
+        let runtime_encoding = retag && matches!(single, Some(Value::Error { message, .. })
             if m.expressions.borrow().encoding(&m.resolve(message)).is_some());
-        let early_sharing = m.native_admission.borrow().early_exception_arguments.contains_key(&call.rid);
-        for (enabled, early) in [(early_sharing, true), (runtime_encoding, false)] {
+        let known_cases = retag && m.native_admission.borrow().early_exception_arguments.contains_key(&call.rid);
+        for (enabled, sharing) in [
+            (forward, ExceptionSharing::ForwardCause),
+            (known_cases, ExceptionSharing::KnownCases),
+            (runtime_encoding, ExceptionSharing::Exact),
+        ] {
             if !enabled { continue; }
             // Prove the wider body before publishing the caller's aliases.
             let mut probe = m.clone();
-            match invoke_with_encoding(&mut probe, call, target.clone(), runtime_encoding, early) {
+            match invoke_with_encoding(&mut probe, call, target.clone(), runtime_encoding, sharing) {
                 Ok(Some(invocation)) => {
                     *m = probe;
                     return Ok(Some(invocation));
                 }
                 Ok(None) | Err(Failure::Refusal(_)) => {}
                 Err(Failure::NeedProjection(_) | Failure::NeedEnvironment(_) | Failure::NeedEnvironmentBatch(_))
-                    if early => {}
+                    if sharing == ExceptionSharing::KnownCases => {}
                 result => return result,
             }
         }
@@ -2462,7 +2512,7 @@ fn invoke_with_runtime_exception_encoding(
 }
 
 fn invoke_with_encoding(
-    m: &mut Machine, call: &Call, target: Target, runtime_exception_encoding: bool, early_exception_sharing: bool,
+    m: &mut Machine, call: &Call, target: Target, runtime_exception_encoding: bool, sharing: ExceptionSharing,
 ) -> Result<Option<Invocation>, Failure> {
     let active = crate::control_context::active(&m.stack);
     let recursive = matches!(target, Target::Recursive);
@@ -2528,6 +2578,8 @@ fn invoke_with_encoding(
     };
     let mut statuses = Vec::new();
     let mut exception_pointers = Vec::new();
+    let mut caller_cause = None;
+    let mut store_shape = None;
     for (index, value) in call.args.iter().filter(|_| !environment || projected_environment).enumerate() {
         let tuple = projected_environment.then(|| exception_array(m, &call.args, index)).flatten().cloned();
         if let Some(error) = tuple.as_ref().or_else(|| crate::native_arguments::exception(value).then_some(value)) {
@@ -2535,8 +2587,19 @@ fn invoke_with_encoding(
             let status = actual.status.map(|value| shared_slot(&mut statuses, value));
             let alias = shared_slot(&mut exception_pointers, actual.pointer.clone());
             let mut shape = crate::native_arguments::Argument { alias, status, shape: actual.shape };
+            if sharing == ExceptionSharing::ForwardCause {
+                store_shape = Some(shape.shape.clone());
+            }
             if runtime_exception_encoding {
                 shape.shape.use_runtime_message_encoding();
+            }
+            if sharing == ExceptionSharing::ForwardCause {
+                let Some(tail) = shape.shape.forward_cause() else { return Ok(None) };
+                caller_cause = Some(tail);
+            } else if shape.shape.depends_on_caller() {
+                // Nested calls may forward the parameter again. An exact
+                // read instead requires the owning caller to specialize.
+                return Err("native exception argument needs the caller's cause".into());
             }
             kinds.push(if tuple.is_some() { Kind::ExceptionArray(shape) } else { Kind::Exception(shape) });
             args.push(actual.pointer);
@@ -2595,11 +2658,23 @@ fn invoke_with_encoding(
         rack_helper = request.rack_helper;
         rack_continuation = request.rack_continuation;
     }
+    // At the entry we can bind the effect to a concrete cause. Erase
+    // previous tags only for a trial with an opaque destination. Reading
+    // the old value declines this trial and retains the ordinary proof.
+    if caller_cause.is_some() && m.native_frame.is_none() {
+        for input in &mut environment_inputs {
+            if let Input::Cell(key, domain, _) = input {
+                if domain.types.subset(Types::OPTIONAL_BYTES) {
+                    *input = Input::ExceptionSlot(key.clone());
+                }
+            }
+        }
+    }
     let mut shared_early_exception = false;
     if let Some(projection) = &projection {
         kinds.extend(projection.graph.parameters.iter().cloned());
         args.extend(field_arguments);
-        if projected_environment && early_exception_sharing {
+        if projected_environment && sharing == ExceptionSharing::KnownCases {
             let admission = m.native_admission.borrow();
             if let Some(groups) = admission.early_exception_arguments.get(&call.rid) {
                 shared_early_exception = share_exception_argument(
@@ -2876,6 +2951,8 @@ fn invoke_with_encoding(
         } else {
             Value::Nil
         };
+        let store_tag = environment_inputs.iter().any(|input| matches!(input, Input::ExceptionSlot(_)))
+            .then(|| formal(m, &Kind::Int).0);
         let trace_id = ExprId(m.expressions.borrow().nodes.len() as u32);
         let trace = m.expressions.borrow_mut().fresh(
             Expr::ArrayParameter {
@@ -2928,6 +3005,7 @@ fn invoke_with_encoding(
             body_entry_expression: None,
             private_string_parameters: BTreeSet::new(),
             postconditions: Default::default(), binding_postconditions: Default::default(),
+            store_tag, forwarded_stores: Default::default(),
             proof: None,
             passes: 0,
             visits: 0,
@@ -2982,10 +3060,13 @@ fn invoke_with_encoding(
                 *m.heap_strings.borrow_mut() = heap_strings;
                 let mut registry = m.recursive_methods.borrow_mut();
                 registry.functions.truncate(id);
-                // A speculative union must not discover a dependency on
-                // every call to the same projection. The exact call can
-                // still learn it, which produces a different signature.
-                if !dependency_demand || shared_early_exception {
+                // Neither a speculative union nor a tag missing from an
+                // existing entry cell requires replaying the entire entry.
+                // Keep this signature inline. A different cell domain or
+                // argument shape gets its own proof.
+                let bound_tags = matches!(&error, Failure::NeedEnvironmentBatch(batch)
+                    if batch.function == id && batch.only_adds_bound_exception_tags(m));
+                if !dependency_demand || shared_early_exception || bound_tags {
                     registry.rejected_projections.push(signature);
                     return Ok(None);
                 }
@@ -3027,6 +3108,15 @@ fn invoke_with_encoding(
                     Node::Exit(_) | Node::Jump(_) | Node::Branch { .. }))
             });
         let mut summary = function.summary.clone();
+        // Bind only the call site's copy. The cached summary is parametric
+        // even when a fresh exception wraps the original one several times.
+        if let Some(actual) = &caller_cause {
+            for error in &mut summary.errors {
+                if let Some(shape) = &mut error.cause {
+                    shape.bind_cause(actual);
+                }
+            }
+        }
         summary.keeps_string_arguments_private &= function.body.is_some();
         // A closed source body with a literal exit has no runtime work.
         // Preserve caller-side materialization and native boundary effects.
@@ -3071,6 +3161,13 @@ fn invoke_with_encoding(
             m.state.escaped_bytes.insert(seed.initial);
         }
         allocations.push(seed.allocation);
+    }
+    if let Some(shape) = store_shape {
+        let stores = m.recursive_methods.borrow().functions[id].forwarded_stores.clone();
+        if !stores.is_empty() {
+            let tag = request_environment::bind_store(m, &stores, shape)?;
+            args.push(Value::int(i64::from(tag)));
+        }
     }
     let writes = crate::effect_properties::HeapWrites::native(&m.recursive_methods.borrow().functions, id);
     if writes.strings {
@@ -3620,6 +3717,12 @@ fn solve(caller: &mut Machine, first: usize, reuse: bool) -> Result<(), Failure>
                     private = crate::native_string_use::private_parameters(&plan, strings, &registry.functions);
                 }
                 let function = &mut registry.functions[id];
+                // Only a body that actually writes the argument needs
+                // the extra ABI slot. The trace remains the last parameter.
+                if !function.forwarded_stores.is_empty() {
+                    let tag = function.store_tag.ok_or("missing exception store parameter")?;
+                    function.parameters.insert(function.parameters.len() - 1, tag);
+                }
                 function.private_string_parameters = private;
                 function.hash_insertions = crate::hash_read_facts::Insertions::from_body(&plan, entry_expression);
                 function.array_writes = crate::argument_writes::Writes::from_body(&plan, &function.parameters, entry_expression, crate::argument_writes::Family::Array);

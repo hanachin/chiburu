@@ -190,6 +190,10 @@ pub(crate) fn send(
             crate::exceptions::same(m, first, other).unwrap_or(Value::Bool(false))
         }
         ("message" | "to_s" | "backtrace" | "cause", []) => {
+            if name == "cause" && variants.iter().any(|(_, error)|
+                matches!(error, Value::Error { cause, .. } if crate::native_arguments::caller_cause(cause))) {
+                return Err("native body reads the caller's exception cause".into());
+            }
             let field = |error: &Value| -> Option<Value> {
                 let Value::Error { message, backtrace, cause, .. } = error else { return None };
                 Some(match name {
@@ -258,7 +262,7 @@ pub(crate) struct ArgumentCase {
     class: Rc<str>,
     encoding: Option<crate::expr::Encoding>,
     frozen: bool,
-    cause: Option<Box<crate::native_arguments::Shape>>,
+    pub(crate) cause: Option<Box<crate::native_arguments::Shape>>,
 }
 
 impl ArgumentCase {
@@ -267,6 +271,7 @@ impl ArgumentCase {
     }
 
     pub(crate) fn from_concrete(shape: &crate::native_arguments::Shape, code: u32) -> Option<Self> {
+        if shape.depends_on_caller() { return None; }
         let crate::native_arguments::Shape::Concrete {
             class, encoding, frozen, cause, message: true, trace: true,
         } = shape else { return None };

@@ -11,16 +11,31 @@ const dir = resolve(process.argv[2]);
 const require = createRequire(new URL("../../examples/articles-api/package.json", import.meta.url));
 const {Miniflare} = require("miniflare");
 const modules = {
-  "worker.mjs": {type: "esm", contents: `
-    import wasm from "./app.wasm";
-    import {instantiate} from "./app.mjs";
-    let instances = 0, active = 0, peak = 0, isolate;
+  "observe.mjs": {type: "esm", contents: `
+    import wasm from "./build/static/release/app.wasm";
+    export let instances = 0, states = 0;
+    const seen = new WeakSet();
     WebAssembly.Instance = new Proxy(WebAssembly.Instance, {
       construct(target, args) {
-        if (args[0] === wasm) instances++;
-        return Reflect.construct(target, args);
+        const instance = Reflect.construct(target, args);
+        if (args[0] !== wasm) return instance;
+        instances++;
+        return {exports: {...instance.exports, new_ruby_state() {
+          const state = instance.exports.new_ruby_state();
+          if (seen.has(state)) throw Error("RubyState reused");
+          seen.add(state);
+          states++;
+          return state;
+        }}};
       }
     });
+  `},
+  "test.mjs": {type: "esm", contents: `
+    // Install the observer before evaluating the example's actual entry point.
+    import {instances, states} from "./observe.mjs";
+    import worker from "./worker.mjs";
+    let active = 0, peak = 0, isolate;
+    if (instances !== 1 || states !== 0) throw Error("expected only the shared instance at startup");
     export default { async fetch(request) {
       isolate ??= crypto.randomUUID();
       const key = new URL(request.url).searchParams.get("key");
@@ -30,34 +45,37 @@ const modules = {
         active--;
         return {success: true, results: [{slug: key, title: "沖縄 " + key}], meta: {changes: 0}};
       }}; }};
-      const app = await instantiate(wasm, {databases: {DB}});
-      const result = await app.fetch(request);
-      return Response.json({isolate, instances, peak, value: await result.json()});
+      const result = await worker.fetch(request, {DB});
+      return Response.json({isolate, instances, states, peak, value: await result.json()});
     }};
   `},
-  "app.mjs": {type: "esm", contents: await readFile(join(dir, "app.mjs"), "utf8")},
-  "app.wasm": {type: "wasm", contents: new Uint8Array(await readFile(join(dir, "app.wasm")))},
+  "worker.mjs": {type: "esm", contents: await readFile(new URL("../../examples/articles-api/worker.mjs", import.meta.url), "utf8")},
+  "build/static/release/app.mjs": {type: "esm", contents: await readFile(join(dir, "app.mjs"), "utf8")},
+  "build/static/release/app.wasm": {type: "wasm", contents: new Uint8Array(await readFile(join(dir, "app.wasm")))},
 };
 const mf = new Miniflare({host: "127.0.0.1", cf: false, workers: [{config: {
   compatibilityFlags: ["wasm_esm_integration_builtins"],
   name: "articles-gc", compatibilityDate: "2026-10-30",
-  manifest: {mainModule: "worker.mjs", modulesRoot: dir, modules},
+  manifest: {mainModule: "test.mjs", modulesRoot: dir, modules},
 }}]});
 try {
   const send = async key => {
     const response = await mf.dispatchFetch("https://blog.example/api/articles?key=" + key);
     assert.equal(response.status, 200);
-    const {instances, isolate, value, peak} = await response.json();
+    const {instances, isolate, states, value, peak} = await response.json();
     assert.deepEqual(value, [{slug: key, title: "沖縄 " + key}]);
     assert.equal(instances, 1);
-    return {isolate, peak};
+    return {isolate, peak, states};
   };
   const first = await send("first");
+  assert.equal(first.states, 1);
   const batch = await Promise.all(Array.from({length: 16}, (_, i) => send("post-" + i)));
   assert.ok(batch.every(r => r.isolate === first.isolate));
-  const peak = (await send("last")).peak;
+  const {peak, states, isolate} = await send("last");
+  assert.equal(isolate, first.isolate);
+  assert.equal(states, 18);
   assert.ok(peak > 1, "HTTP requests did not overlap");
-  console.log("workerd: 18 HTTP requests, 1 instance, peak concurrency " + peak);
+  console.log("workerd: 1 instance before fetch, 18 requests, 18 Ruby states, peak concurrency " + peak);
 } finally {
   await mf.dispose();
 }

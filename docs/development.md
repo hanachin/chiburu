@@ -25,8 +25,9 @@ Source builds use CRuby 4.0’s experimental `Ruby::Box` feature. The Nix develo
 | C extensions and their Wasm implementations | `rake check:extension_adapters` |
 | Wasm optimization and control flow joins | `rake check:optimizer` |
 | Articles API and Sinatra blog release builds and HTTP responses | `rake check:box_sinatra` |
+| Worker startup, Wasm instance sharing and request isolation | `rake check:request_gc` |
 
-Run `check:box_sinatra` separately from `check:regressions`.
+Run `check:box_sinatra` and `check:request_gc` separately from `check:regressions`.
 
 ## Inspect build stages
 
@@ -66,6 +67,6 @@ This configuration uses no linear memory or mutable globals. The generated JS cr
 
 In `release.json`, `request_storage` is `wasm-gc` and `mutable_globals` is empty. The `host_operations` list covers all WIT operations. The `external_operations` list identifies those that access external services. The `library_operations` list covers operations on the supplied data. The default D1 binding and multipart parser require JSPI.
 
-Run `rake check:request_gc` to resume suspended Articles API requests out of order and verify instance sharing across HTTP requests in workerd.
+Run `rake check:request_gc` to verify in workerd that the Articles API Worker creates one instance before the first `fetch` and uses a distinct RubyState for each concurrent request. The task also tests resuming suspended D1 calls out of order and keeping Access identities separate in the Sinatra blog.
 
 For engines without WasmGC, set `CHIBURU_REQUEST_GC=0` when building. This selects linear memory and one instance per request. The `CHIBURU_JS_STRINGS` setting is independent. Builds that integrate with the VM retain linear memory. Set `CHIBURU_REQUEST_GC=1` explicitly to reject builds that require an incompatible execution mode.

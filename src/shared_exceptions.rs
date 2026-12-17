@@ -31,6 +31,9 @@ impl CauseWrite {
                 if let Some(cause) = state.exception_causes.get(pointer).filter(|_| seen.insert(pointer)) {
                     let shape = crate::native_arguments::describe_cause(arena, state, cause, 0)?
                         .ok_or("native exception cause write lost its value")?;
+                    if shape.depends_on_caller() {
+                        return Err("native cause write depends on caller's exception".into());
+                    }
                     writes.push(Self { argument, depth, shape });
                 }
                 let Value::Error { cause, .. } = value else { break };
@@ -250,6 +253,11 @@ fn check_write_target(m: &Machine, error: &Value, identity: &Value) -> Result<()
                     && chain.iter().any(|value| argument_pointer(value) == target));
             if covered_chain {
                 continue;
+            }
+            // A hidden ancestor could alias the write target. Retry with
+            // the full chain before proving this write independent.
+            if crate::native_arguments::caller_cause(borrowed) {
+                return Err("exception write needs the caller's cause chain".into());
             }
             for borrowed in chain {
                 let known_distinct = target.zip(argument_pointer(borrowed))

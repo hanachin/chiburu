@@ -17,6 +17,7 @@ pub(crate) const REFERRER_HEADERS: [&str; 6] = [
 ];
 
 const CELL: &str = "request-environment-cell";
+const EXCEPTION_SLOT: &str = "request-exception-slot";
 const ANY_INTEGER: IntegerDomain = IntegerDomain::Range(MINIMUM as i64, MAXIMUM as i64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,10 +104,13 @@ impl Domain {
         crate::recursive_methods::Kind::Heap(Types::HASH, Some(self.types))
     }
 
-    pub(crate) fn broad_exception_domain(self) -> bool {
-        self.errors.count_ones() > 2
+    pub(crate) fn exception_shapes(self) -> u32 {
+        self.errors.count_ones()
     }
 
+    pub(crate) fn broad_exception_domain(self) -> bool {
+        self.exception_shapes() > 2
+    }
 }
 
 /// A projected store may learn its field path and the element types of its
@@ -169,13 +173,16 @@ pub(crate) enum Input {
     Header(Rc<str>, Option<Rc<Vec<u8>>>),
     Presence(Rc<str>),
     Cell(Rc<str>, Domain, bool),
+    // A destination for a forwarded exception, with no assumptions about
+    // the previous value. Only the caller owns its concrete type domain.
+    ExceptionSlot(Rc<str>),
     Resource(crate::request_resources::Resource),
 }
 
 impl Input {
     pub(crate) fn key(&self) -> &str {
         match self {
-            Self::Header(key, _) | Self::Presence(key) | Self::Cell(key, _, _) => key,
+            Self::Header(key, _) | Self::Presence(key) | Self::Cell(key, _, _) | Self::ExceptionSlot(key) => key,
             Self::Resource(resource) => resource.key(),
         }
     }
@@ -191,6 +198,9 @@ impl Input {
                 state.env.insert(key, parameter);
             }
             Self::Presence(_) => { state.env_presence.insert(key, parameter); }
+            Self::ExceptionSlot(_) => {
+                state.env.insert(key, Value::Record(EXCEPTION_SLOT.into(), Rc::new(vec![parameter])));
+            }
             Self::Cell(_, domain, non_nil) => {
                 state.env.insert(key, cell(parameter.clone(), *domain));
                 if *non_nil && domain.errors == 0 {
@@ -315,6 +325,21 @@ impl DemandBatch {
             other => return Err(other),
         }
         Ok(())
+    }
+
+    /// A shared cell at the entry already has its representation. Retrying
+    /// this call with a larger exception mask cannot change the cell it was
+    /// given. A nested caller, however, can still learn a wider parameter.
+    pub(crate) fn only_adds_bound_exception_tags(&self, caller: &Machine) -> bool {
+        caller.native_frame.is_none() && !self.keys.is_empty() && self.keys.iter().all(|(key, entry)| {
+            let (true, Some(observed)) = *entry else { return false };
+            let Some((_, prior)) = caller.state.env.get(&Value::text(key)).and_then(shared) else {
+                return false;
+            };
+            let joined = prior.union(observed);
+            prior.errors != 0 && joined.errors != prior.errors
+                && joined == Domain { errors: joined.errors, ..prior }
+        })
     }
 
     pub(crate) fn single(demand: Demand) -> Self {
@@ -550,6 +575,10 @@ pub(crate) fn present_cell(machine: &Machine, pointer: Value) -> (Value, Action)
 
 /// Store the global cell tag, which need not equal the source call's status.
 fn cell_tag(machine: &Machine, shape: crate::native_arguments::Shape) -> Result<u32, Failure> {
+    // Binding tags outlive the function that owns a forwarded cause.
+    if shape.depends_on_caller() {
+        return Err("shared binding needs a concrete exception cause".into());
+    }
     let mut arena = machine.expressions.borrow_mut();
     if let Some(index) = arena.binding_error_shapes.iter().position(|known| *known == shape) {
         return Ok(index as u32 + 1);
@@ -560,6 +589,31 @@ fn cell_tag(machine: &Machine, shape: crate::native_arguments::Shape) -> Result<
     arena.binding_error_shapes.push(shape);
     machine.native_admission.borrow_mut().binding_error_shapes = arena.binding_error_shapes.clone();
     Ok(arena.binding_error_shapes.len() as u32)
+}
+
+pub(crate) fn exception_slot(binding: &Value) -> Option<&Value> {
+    match binding {
+        Value::Record(kind, fields) if kind.as_ref() == EXCEPTION_SLOT => fields.first(),
+        _ => None,
+    }
+}
+
+// A conditional write or a raise can leave either the old value or the
+// argument in the cell. Widen the caller's domain on all paths. Definite
+// writes on normal exits are refined separately by binding_postconditions.
+pub(crate) fn bind_store(
+    machine: &mut Machine, keys: &std::collections::BTreeSet<Rc<str>>,
+    shape: crate::native_arguments::Shape,
+) -> Result<u32, Failure> {
+    let tag = cell_tag(machine, shape)?;
+    for key in keys {
+        let key = Value::text(key);
+        let (pointer, mut domain) = machine.state.env.get(&key).and_then(shared)
+            .ok_or("missing forwarded exception cell")?;
+        domain.errors |= 1 << (tag - 1);
+        machine.state.env.insert(key, cell(pointer.clone(), domain));
+    }
+    Ok(tag)
 }
 
 /// A native result can already carry several classes in one exception pointer.
@@ -673,7 +727,12 @@ pub(crate) fn send_cell(
         return Ok(None);
     };
     let key = Rc::new(key);
-    let Some((pointer, domain)) = machine.state.env.get(&Value::Bytes(key.clone())).and_then(shared) else {
+    let Some(binding) = machine.state.env.get(&Value::Bytes(key.clone())) else { return Ok(None) };
+    let (pointer, domain) = if let Some(pointer) = exception_slot(binding) {
+        (pointer, None)
+    } else if let Some((pointer, domain)) = shared(binding) {
+        (pointer, Some(domain))
+    } else {
         return Ok(None);
     };
     let pointer = pointer.clone();
@@ -691,6 +750,7 @@ pub(crate) fn send_cell(
                 crate::arrays::returning(machine, value, destination)?;
                 return Ok(Some(Step::Continue));
             }
+            let domain = domain.ok_or("exception destination needs an ordered read")?;
             // Without a path-local value this read would reopen every
             // exception alternative in a saved-receiver specialization.
             if !contains && domain.broad_exception_domain() && machine.iterator_hash_reads.binding_error_tag(&pointer).is_none()
@@ -707,7 +767,17 @@ pub(crate) fn send_cell(
             machine.iterator_hash_reads.observe(pointer, key, contains, value.clone());
             (value, action)
         }
+        ("[]=" | "store", [_, value]) if domain.is_none() => {
+            let value = machine.resolve(value);
+            let tag = crate::recursive_methods::exception_store_tag(machine, &key, &value)?;
+            let mut allocations = vec![];
+            let error = crate::native_arguments::prepare_cause(machine, &value, &mut allocations, 0)?;
+            crate::runtime_hashes::mark_escape(machine, &error.pointer);
+            machine.iterator_hash_reads.edit_cell(&machine.expressions.borrow(), pointer.clone(), value.clone(), true);
+            (value, Action::WriteBinding { binding: pointer, value: error.pointer, tag: Some(tag), allocations })
+        }
         ("[]=" | "store", [_, value]) => {
+            let domain = domain.expect("ordinary cell");
             let value = machine.resolve(value);
             let extension = machine.native_frame.as_ref().and_then(|frame| {
                 let key = std::str::from_utf8(&key).ok()?;
@@ -739,6 +809,7 @@ pub(crate) fn send_cell(
             (value, action)
         }
         ("delete", [_]) => {
+            let domain = domain.ok_or("delete needs the previous exception type")?;
             if domain.errors != 0 {
                 return Err("delete of a shared exception needs a tagged read before removal".into());
             }
@@ -1024,6 +1095,30 @@ mod tests {
         let regions = arena.heap_regions(&cached).unwrap();
         assert_eq!(regions.whole.values(Types::ARRAY), Some(Types::ARRAY.union(Types::NIL)));
         assert_eq!(regions.tail().whole.values(Types::ARRAY), Some(Types::OPTIONAL_BYTES));
+    }
+
+    #[test]
+    fn only_extra_exception_tags_on_existing_tagged_cells_are_local() {
+        let world = World::new(serde_json::json!({"objects":[],"ireps":[],"classes":{},"methods":{}})).unwrap();
+        let mut m = Machine::new(world).unwrap();
+        let initial = Domain::of(&m, &Value::Nil).unwrap();
+        let tagged = Domain { errors: 1, ..initial };
+        let extra = Domain { errors: 2, ..initial };
+        let demand = |domain| DemandBatch::single(Demand {
+            function: 7, key: "error".into(), writable: true, domain: Some(domain),
+        });
+        let key = Value::text("error");
+        assert!(!demand(extra).only_adds_bound_exception_tags(&m));
+        m.state.env.insert(key.clone(), cell(Value::int(1), initial));
+        assert!(!demand(extra).only_adds_bound_exception_tags(&m));
+        m.state.env.insert(key, cell(Value::int(1), tagged));
+        assert!(demand(extra).only_adds_bound_exception_tags(&m));
+        assert!(!demand(tagged).only_adds_bound_exception_tags(&m));
+        let mixed = Domain { errors: 2, ..Domain::from(Encoding::Utf8) };
+        assert!(!demand(mixed).only_adds_bound_exception_tags(&m));
+        let mut batch = demand(extra);
+        batch.insert("second".into(), false, None);
+        assert!(!batch.only_adds_bound_exception_tags(&m));
     }
 
     #[test]

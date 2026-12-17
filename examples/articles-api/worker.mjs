@@ -1,6 +1,9 @@
 import wasm from "./build/static/release/app.wasm";
 import {instantiate} from "./build/static/release/app.mjs";
 
+// Link the shared instance now. Each fetch supplies its own D1 binding.
+await instantiate(wasm);
+
 const articlesPath = "/api/articles";
 const bodyLimit = 32 * 1024;
 

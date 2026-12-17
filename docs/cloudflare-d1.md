@@ -46,6 +46,8 @@ Add `bindings.d1(...)` to `worker.env` in `cloudflare.config.ts` under the name 
 import wasm from "./build/static/release/app.wasm";
 import { instantiate } from "./build/static/release/app.mjs";
 
+await instantiate(wasm);
+
 export default {
   async fetch(request, env) {
     const app = await instantiate(wasm, { databases: { DB: env.DB } });
@@ -54,7 +56,9 @@ export default {
 };
 ```
 
-With [WasmGC instance sharing](development.md#wasmgc-instance-sharing), passing the same `wasm` module to `instantiate` reuses the Wasm instance. Pass `env.DB` inside the Worker's `fetch` handler as shown above. The returned `app` uses that binding, so create a separate `app` for requests that use a different database.
+With [WasmGC instance sharing](development.md#wasmgc-instance-sharing), the module-level `await instantiate(wasm)` creates the shared instance before the first `fetch`. This step requires no D1 binding and allocates no RubyState.
+
+Inside `fetch`, pass the same `wasm` module and the current request's `env.DB` to reuse the instance. Create an `app` for each request because it retains the D1 binding you pass in.
 
 Each call to `app.fetch` creates a fresh [RubyState](architecture.md#ruby-execution-state-and-host-bindings). While one request waits for D1, another can run on the same instance. When D1 returns, the suspended call resumes with its original RubyState and database binding.
 

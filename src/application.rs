@@ -754,6 +754,16 @@ fn analyze_passes(
     let mut completed_visits = 0;
     let facts = |methods: &std::collections::BTreeSet<u64>, app: Option<&Application>| {
         let mut fields = admission.borrow().fields.report();
+        // Counts identify growth without serializing exception payloads or
+        // comparing pass-local tag numbers.
+        let shapes = admission.borrow().environment.iter().filter_map(|(record, keys)| {
+            let entries = keys.iter().filter_map(|(key, (_, domain))| {
+                let count = domain.as_ref()?.exception_shapes();
+                (count > 0).then(|| serde_json::json!({"key": key, "count": count}))
+            }).collect::<Vec<_>>();
+            (!entries.is_empty()).then(|| (record.to_string(), entries.into()))
+        }).collect::<serde_json::Map<_, _>>();
+        fields["environment_exception_shapes"] = shapes.into();
         fields["native_boundaries"] = serde_json::json!(methods);
         fields["shared_saved_arrays"] = serde_json::json!(admission.borrow().shared_saved_arrays);
         fields["shared_saved_arrays_disabled"] = admission.borrow().shared_saved_arrays_disabled.into();
