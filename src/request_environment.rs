@@ -497,6 +497,7 @@ pub(crate) fn prepare_cell(
 }
 
 pub(crate) fn read_cell(machine: &Machine, pointer: Value, domain: Domain) -> (Value, Action) {
+    if let Some(frame) = &machine.native_frame { frame.cell_demands.read(&pointer); }
     let mut arena = machine.expressions.borrow_mut();
     let event = arena.nodes.len() as u32;
     if domain.errors != 0 {
@@ -698,6 +699,7 @@ fn write_with_learning(
             .ok_or("shared binding value exceeds the native representation")?;
         (value, actual, None, allocations)
     };
+    if let Some(frame) = &target.native_frame { frame.cell_demands.write(&pointer, actual); }
     let joined = domain.union(actual);
     if joined != domain {
         learn(joined)?;

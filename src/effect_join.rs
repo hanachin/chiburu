@@ -439,6 +439,7 @@ impl Boundary {
         let Some(live) = liveness.at_join.get(frame.pc) else { return false };
         self.arrivals[1..].iter().any(|(_, arm)| {
             first.region_materializations != arm.region_materializations
+                || first.state.captures.len() != arm.state.captures.len()
                 || first.state.aliases != arm.state.aliases
                     && [&first.state, &arm.state].iter().any(|state| state.aliases.keys().any(|key|
                         matches!(key, Value::Saved(_)) && first.state.aliases.get(key) != arm.state.aliases.get(key)))
@@ -577,10 +578,13 @@ impl Boundary {
         base.assumptions.retain(|k, v| m.state.assumptions.get(k) == Some(v) && self.stable(&arena, k));
         crate::handler_flow::common_predicates(&mut m.state, &base);
         crate::handler_flow::common_predicates(&mut base, &m.state);
-        if compact && self.materializations.is_none() && m.region_materializations.is_none()
+        // Reading a captured variable may restore a lexical frame on just
+        // one path. Prove that it is a cache before comparing exit states,
+        // even at a two-way join. Outlined calls use their own log above.
+        if self.materializations.is_none() && m.region_materializations.is_none()
             && m.state.captures.len() > base.captures.len()
         {
-            if let Some(state) = self.discard_private_saved_strings(&m, &base, &arena, nodes, scan) {
+            if let Some(state) = self.discard_restored_captures(&m, &base, &arena, nodes, scan) {
                 m.state = state;
             }
         }
@@ -612,7 +616,7 @@ impl Boundary {
         Ok(m)
     }
 
-    fn discard_private_saved_strings(
+    fn discard_restored_captures(
         &self, machine: &Machine, entry: &State, arena: &Expressions, nodes: &[Node],
         scan: &mut crate::reference_scan::Scan,
     ) -> Option<State> {
@@ -635,7 +639,6 @@ impl Boundary {
             (!entry.aliases.contains_key(saved) && (allocation.0 as usize) >= self.first_expression)
                 .then_some((*id, *allocation, value.clone()))
         }).collect();
-        let mut removed = false;
         for (saved, allocation, value) in fresh {
             let object = machine.world.objects.get(&saved)?;
             if object["kind"] != "String" || object["frozen"] != false
@@ -663,11 +666,9 @@ impl Boundary {
             state.aliases.remove(&key);
             if proof.retained_by_state(&state, true) {
                 state.aliases.insert(key, value);
-            } else {
-                removed = true;
             }
         }
-        removed.then_some(state)
+        Some(state)
     }
 
 

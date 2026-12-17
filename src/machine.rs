@@ -954,12 +954,20 @@ impl Machine {
                         self.world.saved_method(*id, false).is_ok(),
                     _ => false,
                 };
-            if (!source_callback && args.iter().any(|value| projected.contains(value)))
+            // Pass a projected object only to a closed source method. The
+            // ordinary proof checks its field accesses in the same activation
+            // or rebases them at the next projected boundary.
+            let borrowed = !source_callback && args.iter().any(|value| projected.contains(value));
+            let forward = borrowed && shared_projection && block == Value::Nil && keywords.is_empty()
+                && projection.object_inputs
+                && (projected.contains(&receiver) || crate::projection_reads::instance(&self.state, &receiver)
+                    || matches!(receiver, Value::Class(_)));
+            if (borrowed && !forward)
                 || keywords.iter().any(|(key, value)| projected.contains(key) || projected.contains(value))
             {
                 return Err("native binding receiver escapes its projection".into());
             }
-            if projected.contains(&receiver) {
+            if forward || projected.contains(&receiver) {
                 let local_block = shared_projection && matches!(&block, Value::Block { frame, .. }
                     if self.stack.iter().any(|activation| activation.frame.local().ok() == Some(*frame)));
                 let local_transfer = shared_projection && match name {
@@ -974,12 +982,12 @@ impl Machine {
                         | ("is_a?" | "kind_of?" | "instance_of?", [Value::Class(_)]));
                 let verified = shape_query || implicit && (name == "raise" || name == "fail"
                     || local_transfer || name.starts_with("__chiburu_regexp_literal_"));
-                if !verified {
+                if forward || !verified {
                     // A known source body can keep using the same projected
                     // receiver. Keyword arguments already passed the escape
                     // check above and are bound by the normal Ruby prologue.
                     if (block == Value::Nil || local_block) && (keywords.is_empty() || shared_projection) {
-                        if name.starts_with("__chiburu_defined_") {
+                        if !forward && name.starts_with("__chiburu_defined_") {
                             if let Some(step) = crate::queries::send(self, &receiver, name, &args, &block, &keywords, destination)? {
                                 return Ok(step);
                             }

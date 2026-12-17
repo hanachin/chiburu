@@ -378,6 +378,11 @@ module StaticCoreChecks
           handlers = functions.select { |f| f['entry'].to_s.end_with?("Handler##{name}") }
           counts[[mode, name]] = handlers.size
           raise "expected a native #{name}" if handlers.empty?
+          # Reading a cause through [error] can share the body as long
+          # as it retains the three possible causes in the input domain.
+          if name == 'handle' && mode == :read
+            raise 'lost cause alternatives' unless handlers.any? { |f| f['input_partitions'] == 3 }
+          end
           kind = name == 'dispatch' ? 'shared_exception' : 'exception_array'
           handlers.each do |function|
             index = function.fetch('arguments').index(kind)
@@ -388,9 +393,94 @@ module StaticCoreChecks
         end
       end
     end
-    %w[dispatch handle].each do |name|
-      %i[wrap rethrow].each do |mode|
-        raise "unused cause specialized in #{name}" unless counts[[mode, name]] < counts[[:read, name]]
+    %i[wrap rethrow].each do |mode|
+      raise 'unused cause specialized in dispatch' unless counts[[mode, 'dispatch']] < counts[[:read, 'dispatch']]
+      raise 'unused cause specialized in handle' unless counts[[mode, 'handle']] <= counts[[mode, 'dispatch']]
+    end
+  end
+
+  def self.check_partitioned_inputs
+    cases = %w[one two three].product(%w[q pass other])
+    actions = {
+      read: 'error.message',
+      classify: 'error.is_a?(RangeError) ? error.message : false',
+      rethrow: 'raise error',
+      wrap: 'raise RuntimeError, "wrapped"',
+      split: 'raise TypeError, "conditional" if query == "other"; raise error'
+    }
+    source_body = <<~'RUBY'
+      if env['PATH_INFO'] == 'one'
+        raise TypeError, 'first'
+      elsif env['PATH_INFO'] == 'two'
+        raise RangeError, 'second'
+      else
+        raise ArgumentError, 'third'
+      end
+    RUBY
+    actions.each do |mode, action|
+      # Exercise both known singleton inputs and a dynamic status from
+      # another native method with its own ordering of the three codes.
+      from_call = %i[wrap split].include?(mode)
+      StaticRackChecks.compare("partitioned-#{mode}", cases, oracle: :cruby, body: <<~RUBY) do |manifest|
+        class Handler
+          def initialize(env)
+            @env = env
+          end
+
+          def source
+            env = @env
+            #{source_body}
+          end
+
+          def handle(errors)
+            path = @env['PATH_INFO'].to_s
+            query = @env['QUERY_STRING']
+            error = errors.first
+            return error.message if query == 'pass' || path == 'missing'
+            #{action}
+          end
+        end
+
+        def call(env)
+          handler = Handler.new(env)
+          begin
+            #{from_call ? 'handler.source' : source_body}
+          rescue StandardError => error
+            begin
+              result = handler.handle([error])
+            rescue StandardError => again
+              result = if again.equal?(error)
+                again.class.name + ':' + again.message
+              elsif again.cause.equal?(error)
+                again.class.name + ':' + again.cause.class.name + ':' + again.cause.message
+              else
+                'wrong identity'
+              end
+            end
+          end
+          [200, {}, [result.to_s]]
+        end
+      RUBY
+        functions = manifest.fetch('native_recursive_functions')
+        if from_call
+          source = functions.find { |f| f['entry'].to_s.end_with?('Handler#source') }
+          raise 'expected a dynamic exception input' unless source && source['exceptions'].size == 3
+        end
+        handlers = functions.select { |f| f['entry'].to_s.end_with?('Handler#handle') }
+        raise 'expected a shared input domain' unless handlers.size.between?(1, 2) &&
+          handlers.all? { |f| f['input_partitions'] == 3 }
+        case mode
+        when :rethrow, :wrap
+          raise 'lost logical exception results' unless handlers.all? { |f| f['exceptions'].size == 3 }
+          raise 'redundant exception status' unless handlers.all? { |f| f['exception_statuses'] == 1 }
+        when :split
+          raise 'independent result choice lost' unless handlers.all? do |f|
+            f['exceptions'].size == 6 && f['exception_statuses'] == 2
+          end
+        when :classify
+          rows = handlers.filter_map { |f| f['return_partitions'] }.first
+          raise 'expected a narrower return for RangeError' unless rows && rows.map(&:last).uniq.size == 2
+        end
       end
     end
   end
@@ -509,8 +599,330 @@ module StaticCoreChecks
     raise 'exception store did not share causes' unless counts[:write_only] < counts[:read_cause]
   end
 
+  def self.check_context_fields
+    scenarios = %w[a skip].product(%w[read update other fail stop predicate])
+    StaticRackChecks.compare('forwarded-fields', scenarios, oracle: :cruby, body: <<~'APP') do |manifest|
+      class Handler
+        def initialize(env, value)
+          @env = env
+          @value = value
+        end
+
+        def outer(keep)
+          return -1 if @env['PATH_INFO'] == 'skip'
+          return -2 if @env['QUERY_STRING'] == 'stop'
+          inner(keep)
+        rescue ArgumentError
+          7
+        end
+
+        def inner(keep)
+          key = @env['QUERY_STRING'].to_s
+          if keep == :read
+            return @value if key == 'read'
+            return check ? 1 : 2 if key == 'predicate'
+          end
+          @value = 4
+          raise ArgumentError if key == 'fail'
+          return @value if key == 'update'
+          42
+        end
+
+        def check
+          @value == 10
+        end
+
+        def value
+          @value
+        end
+      end
+
+      def call(env)
+        a = Handler.new(env, 10)
+        b = Handler.new(env, 20)
+        c = Handler.new(env, 30)
+        d = Handler.new(env, 40)
+        x = a.outer(:read)
+        y = b.outer(:read)
+        z = c.outer(:write)
+        w = d.outer(:write)
+        [200, {}, [x.to_s, y.to_s, z.to_s, w.to_s, a.value.to_s, b.value.to_s, c.value.to_s, d.value.to_s, a.check.to_s]]
+      end
+    APP
+      # Reads distinguish a and b. Only the write to 4 matters for c and d,
+      # including when inner raises and outer catches it.
+      functions = manifest.fetch('native_recursive_functions')
+      %w[inner outer].each do |name|
+        count = functions.count { |f| f['entry'].to_s.end_with?("Handler##{name}") }
+        raise "missing shared write-only context for #{name}" unless count.between?(1, 3)
+      end
+    end
+  end
+
+  def self.check_context_errors
+    cases = %w[type range arg other].product(%w[plain skip raise])
+    StaticRackChecks.compare('shared-error-rows', cases, oracle: :cruby, body: <<~'APP') do |manifest|
+      class Reporter
+        def initialize(env)
+          @env = env
+        end
+
+        def ignore?(kind, error)
+          return false if kind == ArgumentError
+          return false if kind == TypeError
+          return false if kind == RangeError
+          @env['QUERY_STRING'] == 'skip'
+        end
+
+        def rethrow(error)
+          return error.message if @env['QUERY_STRING'] == 'plain'
+          raise error if @env['QUERY_STRING'] == 'raise'
+          error.class.to_s
+        end
+      end
+
+      def call(env)
+        reporter = Reporter.new(env)
+        begin
+          case env['PATH_INFO']
+          when 'type' then raise TypeError, 'type'
+          when 'range' then raise RangeError, 'range'
+          when 'arg' then raise ArgumentError, 'arg'
+          else raise RuntimeError, 'other'
+          end
+        rescue StandardError => error
+          flag = reporter.ignore?(error.class, error)
+          begin
+            text = reporter.rethrow(error)
+          rescue StandardError => again
+            text = again.equal?(error) ? again.message : 'wrong'
+          end
+          [200, {}, [flag.to_s, text]]
+        end
+      end
+    APP
+      functions = manifest.fetch('native_recursive_functions')
+      grouped = functions.select { |f| f['entry'].to_s.end_with?('Reporter#ignore?') }
+      raise 'expected shared constant exits' unless grouped.size.between?(1, 3)
+    end
+  end
+
+  def self.check_object_inputs
+    depth = 5
+    cases = %w[first second].product(%w[plain raw stop2 quick1])
+    links = (0...depth).map do |i|
+      <<~RUBY
+        def step#{i}(left, right, key)
+          return 'skip' if key == 'skip#{i}'
+          return 'quick' if key == 'quick#{i}'
+          return 'stop' if key == 'stop#{i}'
+          #{i + 1 == depth ? 'render(left.profile, right, key)' : "step#{i + 1}(right, left, key)"}
+        end
+      RUBY
+    end.join
+    model = <<~RUBY
+      class Profile
+        attr_accessor :name
+        def initialize(name, unused)
+          @name = name
+          @unused = unused
+        end
+      end
+      class Person
+        attr_reader :profile
+        def initialize(profile)
+          @profile = profile
+        end
+      end
+      class Walk
+        #{links}
+        def render(profile, person, key)
+          name = profile.name
+          other = person.profile.name
+          return name if key == 'raw'
+          name + ':' + other
+        end
+      end
+    RUBY
+    StaticRackChecks.compare('transitive-object-inputs', cases, oracle: :cruby, body: <<~RUBY) do |manifest|
+      #{model}
+      def call(env)
+        a = Person.new(Profile.new(env['PATH_INFO'].to_s, :x))
+        b = Person.new(Profile.new(env['QUERY_STRING'].to_s, :y))
+        walk = Walk.new
+        key = env['QUERY_STRING'].to_s
+        c = Person.new(Profile.new('third:' + key, :z))
+        result = walk.step0(a, b, key) + '/' + walk.step0(b, a, key)
+        result += '/' + walk.step0(b, c, key) + '/' + walk.step0(c, b, key)
+        result += '/' + walk.step0(a, a, key)
+        [200, {}, [result]]
+      end
+    RUBY
+      admission = manifest.fetch('native_admission')
+      inputs = admission.fetch('fields').fetch('argument_reads')
+      functions = manifest.fetch('native_recursive_functions')
+      entry = functions.find { |f| f['entry'].to_s.end_with?('Walk#step0') }
+      raise 'missing object argument projection' unless entry && entry.fetch('arguments').count('instance_argument') == 2
+      raise 'single-use delegates should remain inline' if functions.any? { |f| f['entry'].to_s.match?(/Walk#step[1-9]/) }
+      fields = inputs.fetch(entry.fetch('record').to_s)
+      %w[0 1].each do |slot|
+        paths = fields.fetch(slot)
+        raise 'missing transitive read' unless paths.include?(%w[@profile @name])
+        raise 'unread field became an input' if paths.flatten.include?('@unused')
+      end
+      raise 'expected one object demand walk' unless admission.fetch('projection_retries').zero?
+    end
+
+    # Different conditions at each site prevent the caller from reusing a
+    # previous branch outcome. Inlining all four copies exhausts the fork budget.
+    sites = 4.times.map do |i|
+      <<~RUBY
+        left = Person.new(Profile.new(env['PATH_INFO'].to_s + '/#{i}', :x#{i}))
+        right = Person.new(Profile.new(env['QUERY_STRING'].to_s + ':#{i}', :y#{i}))
+        result += walk.step0(left, right, key + '#{i}')
+      RUBY
+    end.join
+    cases = %w[first second].product(%w[plain skip quick stop])
+    StaticRackChecks.compare('independent-object-inputs', cases, oracle: :cruby, body: <<~RUBY)
+      #{model}
+      def call(env)
+        walk = Walk.new
+        key = env['QUERY_STRING'].to_s
+        result = ''
+        #{sites}
+        [200, {}, [result]]
+      end
+    RUBY
+
+    cases = %w[first second].product(%w[plain raw early other])
+    guards = (0...16).map { |i| "return node.next_node if query == 'pick#{i}'" }.join("\n")
+    StaticRackChecks.compare('object-edges', cases, oracle: :cruby, body: <<~RUBY) do |manifest|
+      class Node
+        attr_accessor :next_node, :name
+        def initialize(name, unused)
+          @name = name
+          @unused = unused
+          @next_node = self
+        end
+      end
+      class Tagged < Node
+        def name
+          'tag:' + @name
+        end
+      end
+      class Printer
+        def print(left, right, query)
+          return left.name if query == 'early'
+          return right.name if query == 'other'
+          format(right.next_node, left, query)
+        end
+        def format(first, second, query)
+          return first.name if query == 'raw'
+          first.name + '/' + second.next_node.name
+        end
+        def pick(node, query)
+          #{guards}
+          node.next_node
+        end
+        def update(node, other, query)
+          other.name = 'updated:' + query
+          return node.name if query == 'other'
+          node.name + '|' + other.name
+        end
+      end
+      def call(env)
+        key = env['QUERY_STRING'].to_s
+        first = Node.new(env['PATH_INFO'].to_s, :first)
+        second = Node.new(key, :second)
+        third = Tagged.new(key, :third)
+        first.next_node = second
+        printer = Printer.new
+        text = printer.print(first, second, key) + ':' + printer.print(second, first, key)
+        text += ':' + printer.print(first, first, key) + ':' + printer.print(first, third, key)
+        child = printer.pick(first, key)
+        child.name = 'new'
+        text += ':' + printer.pick(second, key).name
+        text += ':' + printer.pick(third, key).name
+        first.next_node = third
+        printer.pick(first, key).name = 'after'
+        text += ':' + printer.pick(third, key).name + ':' + second.name
+        text += ':' + printer.update(second, second, key)
+        [200, {}, [text, ':', first.next_node.name]]
+      end
+    RUBY
+      functions = manifest.fetch('native_recursive_functions')
+      raise 'missing caller-relative return' unless functions.any? { |f|
+        f['entry'].to_s.end_with?('Printer#pick') && f['exact_result'] == 'projected_object'
+      }
+      raise 'small repeated methods should stay inline' if functions.any? { |f| f['entry'].to_s.end_with?('Printer#print') }
+      raise 'borrowed inputs cannot absorb a write' if functions.any? { |f| f['entry'].to_s.end_with?('Printer#update') }
+    end
+  end
+
+  def self.check_object_input_fallback
+    prefix = (0...18).map { |i| "return node.label if key == 'alt#{i}'" }.join("\n")
+    %w[public write reflect].each do |mode|
+      edit = mode == 'write' ? "node.label = 'written' + key" : ''
+      body = mode == 'reflect' ? "node.instance_variable_get(:@label)" : 'Access.display(node)'
+      cases = %w[a b].product(%w[plain alt1 alt14])
+      StaticRackChecks.compare("object-input-#{mode}", cases, oracle: :cruby, body: <<~RUBY) do |manifest|
+        class Access
+          def self.display(item)
+            item.label
+          end
+        end
+        class Text
+          attr_accessor :label
+          def initialize(text, extra)
+            @label = text
+            @extra = extra
+          end
+        end
+        class Special < Text
+          def label
+            'secret:' + @extra
+          end
+        end
+        class Printer
+          def output(node, key)
+            #{edit}
+            #{prefix}
+            #{body}
+          end
+        end
+        def call(env)
+          key = env['QUERY_STRING'].to_s
+          p = Printer.new
+          a = Text.new(env['PATH_INFO'].to_s, 'unused')
+          b = Special.new('hidden', key)
+          c = Text.new('body:' + key, 'unused')
+          value = p.output(a, key) + '/' + p.output(b, key)
+          value += '/' + p.output(c, key) + '/' + p.output(b, key)
+          value += '/' + p.output(a, key) + '/' + a.label
+          [200, {}, [value]]
+        end
+      RUBY
+        methods = manifest.fetch('native_recursive_functions').select { |fn| fn['entry'].to_s.end_with?('Printer#output') }
+        admission = manifest.fetch('native_admission')
+        reads = admission.fetch('fields').fetch('argument_reads')
+        if mode == 'public'
+          raise 'missing projected body' if methods.empty?
+          paths = reads.fetch(methods.first.fetch('record').to_s).fetch('0')
+          raise 'missed a subclass read' unless paths.include?(['@extra']) && paths.include?(['@label'])
+        else
+          raise "unsafe object input for #{mode}" unless methods.empty?
+        end
+      end
+    end
+  end
+
   def self.run
+    check_context_fields
+    check_context_errors
+    check_object_inputs
+    check_object_input_fallback
     check_exception_cause
+    check_partitioned_inputs
     check_exception_environment
     check_conditional_exception_store
     check_read_summaries

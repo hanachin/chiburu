@@ -58,6 +58,7 @@ pub(crate) fn prepare(
     machine: &mut Machine,
     value: &Value,
     allocations: &mut Vec<Allocation>,
+    keep_codes: bool,
 ) -> Result<Actual, Failure> {
     if let Some(alternatives) = Alternatives::exception(value) {
         if let [(_, only)] = alternatives.possible(machine).as_slice() {
@@ -65,7 +66,7 @@ pub(crate) fn prepare(
             // Use the same ABI as a concrete exception and keep its pointer.
             return prepare_cause(machine, only, allocations, 0);
         }
-        let (status, pointer, shape) = exception_union::argument(machine, &alternatives)?;
+        let (status, pointer, shape) = exception_union::argument(machine, &alternatives, keep_codes)?;
         return Ok(Actual { pointer, status: Some(status), shape: Shape::Alternatives(shape) });
     }
     prepare_cause(machine, value, allocations, 0)

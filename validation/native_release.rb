@@ -29,7 +29,6 @@ module NativeReleaseCheck
     env = {'RUBY_BOX'=>'1', 'APP'=>File.join(ROOT,'examples',name,name=='hello' ? 'app.rb' : 'config.ru'),
            'BUILD_DIR'=>directory, 'PREPARED'=>nil, 'CHIBURU_BUILD_OPTIONS'=>JSON.generate(config)}
     env['CHIBURU_URI_HOST']='1' unless name=='hello'
-    env['CHIBURU_STATIC_SHARE_EXCEPTION_ARGUMENTS']='0' if name=='sinatra-blog'
     env
   end
 

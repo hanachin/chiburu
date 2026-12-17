@@ -123,6 +123,90 @@ module StaticCoreProfileChecks
     RUBY
   end
 
+  def self.check_captured_continuations
+    paths = ['', 'read'].product([''])
+    StaticRackChecks.compare('restored-frame', paths, oracle: :cruby, join: 'joined_caller_state', body: <<~'RUBY')
+      limit = 7
+      define_method(:read_limit) { limit }
+      def call(env)
+        path = env['PATH_INFO']
+        read_limit if path.empty?
+        [200, {}, [read_limit.to_s, path]]
+      end
+    RUBY
+
+    StaticRackChecks.compare('restored-reader', paths, oracle: :cruby, join: 'joined_caller_state', body: <<~'RUBY')
+      setting = 'start'
+      define_method(:read_setting) { setting }
+      def call(env)
+        path = env['PATH_INFO']
+        read_setting.size if path.empty?
+        [200, {}, [read_setting, path]]
+      end
+    RUBY
+
+    cases = %w[read mutate freeze replace raise].product([''])
+    StaticRackChecks.compare('restored-effects', cases, oracle: :cruby, body: <<~'RUBY')
+      setting = 'start'
+      define_method(:read_setting) { setting }
+      define_method(:write_setting) { |text| setting = text }
+
+      def call(env)
+        path = env['PATH_INFO']
+        begin
+          read_setting.freeze if path == 'freeze'
+          write_setting(path) if path == 'replace'
+          if path == 'mutate'
+            other = read_setting
+            other << '!'
+          end
+          raise ArgumentError, read_setting if path == 'raise'
+        rescue ArgumentError => error
+          write_setting(error.message + '?')
+        ensure
+          current = read_setting
+          write_setting('start')
+        end
+        [200, {}, [current, '/', current.frozen?.to_s]]
+      end
+    RUBY
+
+    cases = %w[normal break return raise].product([''])
+    StaticRackChecks.compare('restored-exits', cases, oracle: :cruby, body: <<~'RUBY')
+      count = 7
+      define_method(:count_now) { count }
+      define_method(:set_count) { |n| count = n }
+
+      def step
+        yield
+        'normal'
+      end
+
+      def run(path)
+        result = step do
+          begin
+            count_now if path == 'normal'
+            break 'break' if path == 'break'
+            return 'return' if path == 'return'
+            raise ArgumentError if path == 'raise'
+          ensure
+            set_count(count_now + 1)
+          end
+        end
+        result + '!'
+      rescue ArgumentError
+        'rescue'
+      end
+
+      def call(env)
+        result = run(env['PATH_INFO'])
+        n = count_now
+        set_count(7)
+        [200, {}, [result, '/', n.to_s]]
+      end
+    RUBY
+  end
+
   def self.check_guarded_store
     [
       ['guarded-store', %w[/array /wrap /error /side-effect /frozen /override], 'guarded_store'],
@@ -456,6 +540,7 @@ module StaticCoreProfileChecks
     check_callback_recursion
     check_array_first_dispatch
     check_captured_reader
+    check_captured_continuations
     check_tail_returns
     check_source_return_continuation
     check_guarded_store

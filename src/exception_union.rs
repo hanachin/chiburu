@@ -266,6 +266,8 @@ pub(crate) struct ArgumentCase {
 }
 
 impl ArgumentCase {
+    pub(crate) fn code(&self) -> u32 { self.code }
+
     pub(crate) fn with_code(&self, code: u32) -> Self {
         Self { code, ..self.clone() }
     }
@@ -281,7 +283,7 @@ impl ArgumentCase {
 }
 
 pub(crate) fn argument(
-    m: &Machine, alternatives: &Alternatives<'_>,
+    m: &Machine, alternatives: &Alternatives<'_>, keep_codes: bool,
 ) -> Result<(Value, Value, Vec<ArgumentCase>), Failure> {
     let mut pointer = None;
     let mut shape = Vec::new();
@@ -302,7 +304,9 @@ pub(crate) fn argument(
         });
     }
     let pointer = pointer.ok_or("empty native exception argument")?.clone();
-    if shape.len() > 16 {
+    // A partitioned formal already has a local numbering. Bind directly
+    // to the original status rather than building two consecutive maps.
+    if keep_codes || shape.len() > 16 {
         return Ok((alternatives.status.clone(), pointer, shape));
     }
 
@@ -413,8 +417,8 @@ mod tests {
         ]);
         let first = make(11, 12);
         let second = make(9, 11);
-        let (status_a, pointer_a, shape_a) = argument(&m, &Alternatives::exception(&first).unwrap()).unwrap();
-        let (status_b, pointer_b, shape_b) = argument(&m, &Alternatives::exception(&second).unwrap()).unwrap();
+        let (status_a, pointer_a, shape_a) = argument(&m, &Alternatives::exception(&first).unwrap(), false).unwrap();
+        let (status_b, pointer_b, shape_b) = argument(&m, &Alternatives::exception(&second).unwrap(), false).unwrap();
         assert_eq!(pointer_a, pointer);
         assert_eq!(pointer_a, pointer_b);
         assert_eq!(shape_a, shape_b);

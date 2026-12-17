@@ -18,6 +18,9 @@ use crate::{
 use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}, rc::Rc};
 
 mod callback_inputs;
+mod cell_demands;
+pub(crate) use callback_inputs::entry_key;
+pub(crate) mod partitions;
 mod restart;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +37,8 @@ pub(crate) enum Kind {
     LiteralSymbol(Rc<str>),
     LiteralClass(Rc<str>),
     SavedArgument(u64),
+    // Index in the receiver/arguments graph, never a caller allocation ID.
+    InstanceArgument(usize),
     ExceptionClass(usize),
     Params,
     Heap(Types, Option<Types>),
@@ -90,6 +95,7 @@ pub(crate) struct Summary {
     normal_causes: Vec<Vec<crate::shared_exceptions::CauseWrite>>,
     pub errors: Vec<Raised>,
     last_error_status: u32,
+    errors_by_input: bool,
     throws: crate::native_transfers::Throws,
 }
 
@@ -101,9 +107,33 @@ impl Summary {
             && self.errors.is_empty() && self.throws.cases().next().is_none()
     }
 
+    // The caller observes (input tag, returned status). Two logical
+    // outcomes can use one status when their possible inputs are disjoint
+    // and the payload has the same alias. Keep the full rows for analysis.
+    // Group only singleton inputs, so first-fit needs exactly the maximum
+    // number of outcomes for any one input within each alias group.
+    fn share_error_status(&mut self) {
+        if self.errors.len() < 2 || self.errors.iter().any(|e| !e.cause_writes.is_empty()) { return; }
+        let mut groups = Vec::<(u32, Option<usize>, BTreeSet<u32>)>::new();
+        for error in &mut self.errors {
+            let Some(tags) = &error.input_tags else { continue };
+            if tags.len() != 1 { continue; }
+            if let Some((code, _, occupied)) = groups.iter_mut().find(|(_, argument, seen)|
+                *argument == error.argument && seen.is_disjoint(tags))
+            {
+                occupied.extend(tags.iter().copied());
+                error.status = *code;
+                self.errors_by_input = true;
+            } else {
+                groups.push((error.status, error.argument, tags.clone()));
+            }
+        }
+    }
+
     // Share class statuses across methods when this body needs only one
     // result contract for that class. All other contracts stay private.
     fn assign_error_statuses(&mut self, classes: &std::collections::HashMap<String, u32>) {
+        self.errors_by_input = false;
         let mut counts = BTreeMap::<Rc<str>, usize>::new();
         for error in &self.errors {
             *counts.entry(error.class.clone()).or_default() += 1;
@@ -191,9 +221,11 @@ pub(crate) struct Function {
     pub arguments: Vec<Value>,
     pub trace: Value,
     pub summary: Summary,
+    returns_by_input: std::cell::OnceCell<Option<Rc<partitions::Returns>>>,
     pub body: Option<Rc<Plan>>,
     pub(crate) body_entry_expression: Option<usize>,
     pub(crate) private_string_parameters: BTreeSet<usize>,
+    cell_demands: cell_demands::Demands,
     pub(crate) cell_writes: Option<crate::argument_writes::Writes>,
     pub(crate) array_writes: Option<crate::argument_writes::Writes>,
     pub(crate) hash_insertions: Option<crate::hash_read_facts::Insertions>,
@@ -593,6 +625,7 @@ impl Function {
                 Kind::LiteralSymbol(_) => "literal_symbol",
                 Kind::LiteralClass(_) => "literal_class",
                 Kind::SavedArgument(_) => "saved_argument",
+                Kind::InstanceArgument(_) => "instance_argument",
                 Kind::ExceptionClass(_) => "exception_class",
                 Kind::Heap(..) | Kind::FreshHeap(..) => "shared_heap",
                 Kind::Exception(_) => "shared_exception",
@@ -608,8 +641,21 @@ impl Function {
         {
             report["forwarded_exception_cause"] = index.into();
         }
+        if self.summary.errors_by_input {
+            report["exception_statuses"] = self.summary.errors.iter().map(|e| e.status).collect::<BTreeSet<_>>().len().into();
+        }
         if !self.forwarded_stores.is_empty() {
             report["forwarded_exception_stores"] = serde_json::json!(self.forwarded_stores);
+        }
+        for kind in &self.kinds {
+            if let Kind::ExceptionArray(crate::native_arguments::Argument {
+                shape: crate::native_arguments::Shape::Alternatives(cases), ..
+            }) = kind {
+                report["input_partitions"] = cases.len().into();
+            }
+        }
+        if let Some(Some(result)) = self.returns_by_input.get() {
+            report["return_partitions"] = serde_json::json!(&result.rows);
         }
         if let Some(result) = self.summary.exact.description() {
             report["exact_result"] = result.into();
@@ -678,6 +724,7 @@ impl Function {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Frame {
     pub function: usize,
+    pub(crate) cell_demands: cell_demands::Demands,
     pub receiver: Option<Value>,
     pub arguments: Vec<Value>,
     pub distinct_exception_roots: bool,
@@ -1339,7 +1386,7 @@ fn formal(m: &Machine, kind: &Kind) -> (ExprId, Value) {
         Kind::Int => Types::INT,
         Kind::ProjectedInt { types, .. } => *types,
         Kind::Bool | Kind::LiteralBool(_) => Types::BOOL,
-        Kind::LiteralSymbol(_) | Kind::LiteralClass(_) | Kind::ExceptionClass(_) | Kind::SavedArgument(_) => Types::NIL,
+        Kind::LiteralSymbol(_) | Kind::LiteralClass(_) | Kind::ExceptionClass(_) | Kind::SavedArgument(_) | Kind::InstanceArgument(_) => Types::NIL,
         Kind::Params => Types::QUERY_PARAMS,
         Kind::Heap(types, _) | Kind::FreshHeap(types, _) => *types,
         Kind::Exception(_) | Kind::ExceptionArray(_) => Types(0),
@@ -1733,19 +1780,32 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
     let Some(record) = m.records.get(&call.rid) else { return Ok(None) };
     let active = crate::control_context::active(&m.stack);
     let writes_receiver = record.instructions.iter().any(|ins| ins.op == Opcode::SetIvar);
-    let projected = m.environment_projections && m.rack_resources
+    let eligible = m.environment_projections && m.rack_resources
         && call.closure == Value::Nil && call.block == Value::Nil && call.keywords.is_empty()
-        && (active == Value::Nil || active_exception_argument(m, &call.args, &active).is_some())
-        && (m.state.object(&call.receiver).is_ok_and(|object| {
-            object.kind == "Instance" && (Projection::array_result(m, call, record, object) || record.instructions.iter()
+        && (active == Value::Nil || active_exception_argument(m, &call.args, &active).is_some());
+    let receiver = m.state.object(&call.receiver).ok().filter(|object| object.kind == "Instance");
+    let inputs = receiver.filter(|object| eligible && m.native_frame.is_none()
+        && record.instructions.len() <= 256
+        && call.args.iter().chain(object.ivars.values()).any(|v| crate::projection_reads::instance(&m.state, v)))
+        .and_then(|_| crate::projection_reads::callees::plan(m, call));
+    let projected = eligible && (inputs.is_some() || receiver.is_some_and(|object| {
+        Projection::array_result(m, call, record, object)
+            || record.instructions.iter()
                 .filter(|ins| ins.op == Opcode::GetIvar)
                 .filter_map(|ins| ins.args.get(1).and_then(|index| record.symbols.get(*index as usize)))
                 .any(|name| object.ivars.get(name) == Some(&Value::Environment))
-                || call.args.is_empty() && object.ivars.values().any(|value| value == &Value::Environment)
-                    && (writes_receiver || record.instructions.iter().any(|ins| ins.op == Opcode::Super)))
-        }) || m.native_frame.as_ref().is_some_and(|frame| {
-            frame.projection.as_ref().is_some_and(|(formal, _)| formal.contains(&call.receiver))
-        }));
+            || call.args.is_empty() && object.ivars.values().any(|value| value == &Value::Environment)
+                && (writes_receiver || record.instructions.iter().any(|ins| ins.op == Opcode::Super))
+    }) || m.native_frame.as_ref().is_some_and(|frame| {
+        frame.projection.as_ref().is_some_and(|(formal, _)| formal.contains(&call.receiver))
+    }));
+    // A delegate receiving the caller's borrowed objects is part of that
+    // proof. It needs no separate runtime entry for a single forwarded call.
+    if projected && m.native_frame.as_ref().is_some_and(|frame| frame.projection.as_ref()
+        .is_some_and(|(formal, p)| p.object_inputs && call.args.iter().any(|a| formal.contains(a))))
+    {
+        return Ok(None);
+    }
     // An isolated handler can rebuild its callees for each new request
     // binding. Inline short protected methods with the caller's actual
     // bindings, retaining normal Ruby rescue and ensure handling.
@@ -1756,7 +1816,7 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
     } else {
         64
     };
-    if projected && !writes_receiver && record.instructions.len() <= inline_limit {
+    if projected && inputs.is_none() && !writes_receiver && record.instructions.len() <= inline_limit {
         if record.instructions.len() > 8 {
             m.native_admission.borrow_mut().used_discovery_inlining = true;
         }
@@ -1796,6 +1856,8 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
     if saved && m.native_frame.is_none() {
         crate::middleware_reads::seed(m, call);
     }
+    let object_inputs = inputs.is_some();
+    if let Some(inputs) = inputs { inputs.seed(m, call.rid); }
     observe_restart_admission(m, call.rid);
     if let Some(frame) = &m.native_frame {
         let owner = m.recursive_methods.borrow().functions[frame.function].rid;
@@ -1948,7 +2010,7 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
                 }
                 Err(error) => return Err(error),
             }
-            let Some((projection, fields)) = Projection::shared(candidate, call, &paths) else {
+            let Some((projection, fields)) = Projection::shared(candidate, call, &paths, object_inputs) else {
                 let reason = format!("{}: unrepresented field inputs {paths:?}", call.entry.as_deref().unwrap_or("request projection"));
                 *m.recursive_methods.borrow_mut().rack_rejections.entry(reason).or_default() += 1;
                 return Ok(None);
@@ -2476,7 +2538,8 @@ fn invoke_with_shared_exceptions(
         let retag = m.expressions.borrow().shared_string_retags;
         let runtime_encoding = retag && matches!(single, Some(Value::Error { message, .. })
             if m.expressions.borrow().encoding(&m.resolve(message)).is_some());
-        let known_cases = retag && m.native_admission.borrow().early_exception_arguments.contains_key(&call.rid);
+        let known_cases = retag && (m.native_admission.borrow().early_exception_arguments.contains_key(&call.rid)
+            || m.native_admission.borrow().partitions.contains_key(&call.rid));
         for (enabled, sharing) in [
             (forward, ExceptionSharing::ForwardCause),
             (known_cases, ExceptionSharing::KnownCases),
@@ -2572,7 +2635,8 @@ fn invoke_with_encoding(
     for (index, value) in call.args.iter().filter(|_| !environment || projected_environment).enumerate() {
         let tuple = projected_environment.then(|| exception_array(m, &call.args, index)).flatten().cloned();
         if let Some(error) = tuple.as_ref().or_else(|| crate::native_arguments::exception(value).then_some(value)) {
-            let actual = crate::native_arguments::prepare(m, error, &mut allocations)?;
+            let keep_codes = sharing == ExceptionSharing::KnownCases && tuple.is_some();
+            let actual = crate::native_arguments::prepare(m, error, &mut allocations, keep_codes)?;
             let status = actual.status.map(|value| shared_slot(&mut statuses, value));
             let alias = shared_slot(&mut exception_pointers, actual.pointer.clone());
             let mut shape = crate::native_arguments::Argument { alias, status, shape: actual.shape };
@@ -2596,6 +2660,8 @@ fn invoke_with_encoding(
         }
         let (kind, arg, mut allocate) = if let Some((kind, value)) = projected_arguments.get(index) {
             (kind.clone(), value.clone(), vec![])
+        } else if let Some(root) = projection.as_ref().and_then(|p| p.graph.argument_root(index)) {
+            (Kind::InstanceArgument(root), Value::Nil, vec![])
         } else if let (true, Value::Symbol(symbol)) = (projected_environment, value) {
             (Kind::LiteralSymbol(symbol.clone()), Value::Nil, vec![])
         } else if let Some(source) = projected_environment
@@ -2660,18 +2726,26 @@ fn invoke_with_encoding(
         }
     }
     let field_inputs = args.len()..args.len() + field_arguments.len();
+    let mut incoming_cases = None;
     let mut shared_early_exception = false;
     if let Some(projection) = &projection {
         kinds.extend(projection.graph.parameters.iter().cloned());
         args.extend(field_arguments);
         if projected_environment && sharing == ExceptionSharing::KnownCases {
             let admission = m.native_admission.borrow();
+            if let Some(groups) = admission.partitions.get(&call.rid) {
+                incoming_cases = groups.bind(m, &mut kinds[..source_arity], &mut statuses);
+                shared_early_exception = incoming_cases.is_some();
+            }
             if let Some(groups) = admission.early_exception_arguments.get(&call.rid) {
-                shared_early_exception = share_exception_argument(
+                shared_early_exception |= share_exception_argument(
                     groups, projection, &environment_inputs, &mut kinds, &mut statuses,
                 );
             }
         }
+    }
+    if sharing == ExceptionSharing::KnownCases && !shared_early_exception {
+        return Ok(None);
     }
     let share_recursive_bytes = recursive && direct_self_call(m, call)
         && kinds.iter().any(Kind::collection) && kinds.iter().any(|kind| kind.bytes().is_some())
@@ -2719,6 +2793,7 @@ fn invoke_with_encoding(
     } else {
         None
     };
+    let status_start = args.len();
     args.extend(statuses);
     let mut excluded_objects = im_rc::HashSet::new();
     if span.is_none() {
@@ -2758,7 +2833,10 @@ fn invoke_with_encoding(
             && (f.projection == projection || projected_environment && f.body.is_some()
                 && f.projection.as_ref().zip(projection.as_ref()).is_some_and(|(formal, actual)|
                     formal.class == actual.class && formal.field == actual.field && formal.observed == actual.observed
-                    && formal.graph.accepts_cells(&actual.graph, m, &args[field_inputs.clone()])))
+                    && formal.object_inputs == actual.object_inputs
+                    && formal.graph.accepts_cells(&actual.graph, m, &args[field_inputs.clone()], |slot, domain| {
+                        f.parameters.get(field_inputs.start + slot).is_some_and(|&id| f.cell_demands.permits(id, domain))
+                    })))
             && f.environment == environment
             && f.learned_environment == learned_environment
             && f.source_arity == source_arity
@@ -2952,7 +3030,11 @@ fn invoke_with_encoding(
         let id = registry.functions.len();
         let incarnation = registry.next_incarnation;
         registry.next_incarnation += 1;
+        let cell_demands = cell_demands::Demands::new(projection.iter()
+            .flat_map(|p| p.graph.integer_cells())
+            .map(|slot| parameters[field_inputs.start + slot]));
         registry.functions.push(Function {
+            cell_demands,
             id,
             incarnation,
             rid: call.rid,
@@ -2984,6 +3066,7 @@ fn invoke_with_encoding(
             arguments,
             trace,
             summary: Summary::default(),
+            returns_by_input: Default::default(),
             body: None,
             array_writes: None, cell_writes: None, hash_insertions: None,
             body_entry_expression: None,
@@ -3074,6 +3157,7 @@ fn invoke_with_encoding(
     let (summary, native_receiver, rack, environment_used, pure_warning) = {
         let registry = m.recursive_methods.borrow();
         let function = &registry.functions[id];
+        cell_demands::Demands::forward(m, function, &args);
         if let Some(reads) = &m.native_dependencies {
             if function.body.is_none() {
                 reads.borrow_mut().note(id, &function.summary);
@@ -3092,6 +3176,17 @@ fn invoke_with_encoding(
                     Node::Exit(_) | Node::Jump(_) | Node::Branch { .. }))
             });
         let mut summary = function.summary.clone();
+        // Query a closed body only when a caller can use a narrower
+        // result. Refining this copy leaves the recursive summary intact.
+        if let Some((binding, body)) = incoming_cases.as_ref().zip(function.body.as_ref())
+            .filter(|_| summary.types.count_ones() > 1)
+        {
+            let result = function.returns_by_input.get_or_init(||
+                partitions::Returns::analyze(function, body).map(Rc::new));
+            if let Some(result) = result {
+                summary.types = result.narrow(&binding.tags, summary.types);
+            }
+        }
         // Bind only the call site's copy. The cached summary is parametric
         // even when a fresh exception wraps the original one several times.
         if let Some(actual) = &caller_cause {
@@ -3108,12 +3203,7 @@ fn invoke_with_encoding(
             && rack.is_none() && assignment.is_none() && binding.is_none()
             && summary.errors.is_empty() && summary.throws().next().is_none()
             && summary.normal_causes.as_slice() == [vec![]]
-            && function.body.as_ref().is_some_and(|body| {
-                let Some(root) = body.root else { return false };
-                matches!(&body.nodes[root.0 as usize], Node::Exit(exit)
-                    if exit.effects.is_empty() && matches!(&exit.completion,
-                        Completion::Return(Value::Nil | Value::Bool(_) | Value::Integer(_))))
-            });
+            && partitions::constant_exit(function).is_some();
         (summary, receiver, rack, function.environment_used.clone(), pure_warning || direct_constant)
     };
     if let Some(value) = summary.constant.clone().filter(|_| pure_warning) {
@@ -3191,6 +3281,8 @@ fn invoke_with_encoding(
     let normal_causes = summary.normal_causes.iter().map(|writes| bind_causes(writes))
         .collect::<Result<Vec<_>, _>>()?;
     let raised_errors: Vec<_> = summary.errors.iter()
+        .filter(|error| incoming_cases.as_ref().zip(error.input_tags.as_ref())
+            .is_none_or(|(binding, allowed)| !binding.tags.is_disjoint(allowed)))
         .filter(|error| known_input_tag.zip(error.input_tags.as_ref())
             .is_none_or(|(tag, allowed)| allowed.contains(&tag)))
         .map(|error| (error.status, error)).collect();
@@ -3327,6 +3419,31 @@ fn invoke_with_encoding(
             let (code, error) = alternatives.into_iter().next().unwrap();
             let test = arena.intern(Expr::NativeErrorIn { status, accepted: vec![code] }, Types::BOOL);
             errors.push((test, error, cause_writes.into_iter().next().unwrap()));
+        } else if summary.errors_by_input {
+            // Branch on the returned status once per group. Reconstruct
+            // its logical exceptions with the selector from this call.
+            let mut groups = BTreeMap::<u32, Vec<(Value, &Raised)>>::new();
+            for ((code, value), (_, error)) in alternatives.into_iter().zip(raised_errors) {
+                groups.entry(code).or_default().push((value, error));
+            }
+            for (code, mut group) in groups {
+                let error = if group.len() == 1 {
+                    group.pop().unwrap().0
+                } else {
+                    let rows = group.into_iter().map(|(value, error)| {
+                        let tag = *error.input_tags.as_ref()?.first()?;
+                        Some((tag, value))
+                    }).collect::<Option<Vec<_>>>().ok_or("missing exception input row")?;
+                    if let Some(binding) = &incoming_cases {
+                        binding.recover(rows).ok_or("missing exception input selector")?
+                    } else {
+                        let source = args.get(status_start).ok_or("missing exception input status")?;
+                        crate::exception_union::Alternatives::indexed_errors(source.clone(), rows)
+                    }
+                };
+                let test = arena.intern(Expr::NativeErrorIn { status: status.clone(), accepted: vec![code] }, Types::BOOL);
+                errors.push((test, error, vec![]));
+            }
         } else if cause_writes.iter().any(|writes| !writes.is_empty())
             || raised_errors.iter().any(|(_, error)| error.argument != raised_errors[0].1.argument)
         {
@@ -3345,7 +3462,7 @@ fn invoke_with_encoding(
         }
     }
     let exact_result = summary.exact.resolve(if learned_environment { &args } else { &call.args })
-        .map(|value| crate::native_results::restore_projected_array(&mut m.state, &call.receiver, value))
+        .map(|value| crate::native_results::restore_projection(&mut m.state, call, value))
         .transpose()?;
     Ok(Some(Invocation {
         action: Some(Action::NativeCall {
@@ -3708,6 +3825,7 @@ fn solve(caller: &mut Machine, first: usize, reuse: bool) -> Result<(), Failure>
                     function.parameters.insert(function.parameters.len() - 1, tag);
                 }
                 function.private_string_parameters = private;
+                function.returns_by_input.take();
                 function.hash_insertions = crate::hash_read_facts::Insertions::from_body(&plan, entry_expression);
                 function.array_writes = crate::argument_writes::Writes::from_body(&plan, &function.parameters, entry_expression, crate::argument_writes::Family::Array);
                 function.cell_writes = crate::argument_writes::Writes::from_body(&plan, &function.parameters, entry_expression, crate::argument_writes::Family::Cell);
@@ -3891,7 +4009,9 @@ fn analyze_body(
         .then(|| Rc::new(RefCell::new(request_environment::DemandBatch::new(id))));
     let mut exception_arrays = vec![];
     for (argument, kind) in args.iter_mut().zip(&f.kinds) {
-        if matches!(kind, Kind::ExceptionArray(_)) {
+        if let Kind::InstanceArgument(index) = kind {
+            *argument = projection_formal.as_ref().ok_or("missing object argument graph")?.reference(*index);
+        } else if matches!(kind, Kind::ExceptionArray(_)) {
             let error = argument.clone();
             let (array, state) = child.state.allocate("Array", "Array", Default::default(), vec![error.clone()]);
             child.state = state;
@@ -3900,6 +4020,7 @@ fn analyze_body(
         }
     }
     child.native_frame = Some(Frame {
+        cell_demands: f.cell_demands.clone(),
         function: id,
         receiver: f.receiver_kind.as_ref().map(|_| f.receiver.clone()),
         arguments: f.arguments.clone(),
@@ -4048,7 +4169,8 @@ fn analyze_body(
         summary.writes_receiver |= writes_receiver(&plan, &f.receiver);
     }
     let mut input_exceptions = f.kinds.iter().zip(&f.arguments).filter_map(|(kind, value)| {
-        if matches!(kind, Kind::Exception(crate::native_arguments::Argument { status: Some(0), .. })) {
+        if matches!(kind, Kind::Exception(crate::native_arguments::Argument { status: Some(0), .. })
+            | Kind::ExceptionArray(crate::native_arguments::Argument { status: Some(0), .. })) {
             crate::exception_union::Alternatives::exception(value)
         } else {
             None
@@ -4075,7 +4197,7 @@ fn analyze_body(
                     }
                     let opaque = crate::native_results::opaque(value);
                     let projected_array = crate::native_results::is_projected_array(value);
-                    let exact = if projected_array {
+                    let exact = if projected_array || crate::native_results::is_projected_object(value) {
                         Some(crate::native_results::Exact::Constant(value.clone()))
                     } else if (!f.environment || f.learned_environment) && f.span.is_none()
                         && f.projection.is_none() && !f.string_producer && !f.value_producer
@@ -4227,7 +4349,10 @@ fn analyze_body(
                                     // cannot change, even through a nested call.
                                     let same_cause = cause_pointer.is_some_and(|pointer|
                                         crate::shared_exceptions::argument_pointer(candidate) == Some(pointer));
-                                    (!same_cause || concrete_cause.is_some_and(|value| candidate.class() == value.class()))
+                                    let forwarded = crate::shared_exceptions::argument_pointer(error)
+                                        .is_some_and(|pointer| crate::shared_exceptions::argument_pointer(candidate) == Some(pointer));
+                                    (!forwarded || candidate.class() == class.as_ref())
+                                        && (!same_cause || concrete_cause.is_some_and(|value| candidate.class() == value.class()))
                                         && alternatives.as_ref().is_none_or(|raised|
                                             raised.status != input.status || *tag == code)
                                 })
@@ -4308,6 +4433,9 @@ fn analyze_body(
         }
     }
     summary.assign_error_statuses(&caller.world.native_exception_codes);
+    if input_exception.is_some() && f.kinds.iter().any(|k| matches!(k, Kind::ExceptionArray(_))) {
+        summary.share_error_status();
+    }
     if f.value_producer && !Types(summary.types).contains(Types::ARRAY.union(Types::HASH)) {
         return Err("native value producer needs a collection return".into());
     }
@@ -4520,6 +4648,11 @@ pub(crate) fn finish(
                     *value = template;
                 }
             }
+            if let Some((formal, _)) = frame.projection.as_ref().filter(|(_, p)| projected_request && p.object_inputs) {
+                if let Some(result) = formal.result(value) {
+                    *value = result;
+                }
+            }
             if shared_result || projected_request && matches!(value, Value::Local(_)) {
                 let (represented, pending) = request_environment::represented(&mut m, value)?;
                 allocations.extend(pending);
@@ -4554,7 +4687,8 @@ pub(crate) fn finish(
                 && !crate::return_region::private_string(&m.expressions.borrow(), value, 0, &frame.arguments, 0)
             {
                 return Err("native String producer result must have private identity".into());
-            } else if !(crate::native_results::is_projected_array(value) || expr::types(value).is_some_and(|types| types.subset(
+            } else if !(crate::native_results::is_projected_array(value) || crate::native_results::is_projected_object(value)
+                || expr::types(value).is_some_and(|types| types.subset(
                 if frame.request_receiver.is_some() { Types::OPTIONAL_BYTES.union(Types::ARRAY).union(Types::INT) }
                 else if projected_request { Types(511) }
                 else if shared_result { Types::OPTIONAL_BYTES.union(Types::BOOL).union(Types::INT).union(crate::heap_regions::COLLECTIONS) }
@@ -4804,7 +4938,7 @@ mod tests {
         let (graph, _) = crate::projection_reads::Graph::capture(
             &machine.state, &receiver, [], |_| None,
         ).unwrap();
-        let projection = Projection { class: "App".into(), graph, observed: false, field: None };
+        let projection = Projection { class: "App".into(), graph, observed: false, object_inputs: false, field: None };
         let shape = |class: &str| Shape::Concrete {
             class: class.into(), encoding: None, frozen: false, message: true, trace: true, cause: None,
         };
@@ -4848,6 +4982,30 @@ mod tests {
         assert!(matches!(kind, Kind::BytesWithRuntimeEncoding { types: Types::BYTES, .. }));
         assert_eq!(transported, value);
         assert!(allocations.is_empty());
+    }
+
+    #[test]
+    fn only_unambiguous_exception_rows_can_share_a_status() {
+        let error = |status, input| Raised {
+            status, class: "ArgumentError".into(), encoding: None, private_message: false,
+            frozen_message: None, cause: None, cause_writes: vec![], argument: None, cause_argument: None,
+            input_tags: Some([input].into()),
+        };
+        let check = |second| {
+            let mut s = Summary { errors: vec![error(5, 1), second], ..Summary::default() };
+            s.share_error_status();
+            (s.errors_by_input, s.errors[1].status)
+        };
+        let mut split = Summary {
+            errors: vec![error(5, 1), error(6, 1), error(7, 2), error(8, 2)],
+            ..Summary::default()
+        };
+        split.share_error_status();
+        assert_eq!(split.errors.iter().map(|e| e.status).collect::<Vec<_>>(), [5, 6, 5, 6]);
+        assert_eq!(check(error(7, 2)), (true, 5));
+        assert_eq!(check(error(7, 1)), (false, 7));
+        assert_eq!(check(Raised { input_tags: None, ..error(7, 2) }), (false, 7));
+        assert_eq!(check(Raised { argument: Some(0), ..error(7, 2) }), (false, 7));
     }
 
     #[test]

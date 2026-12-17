@@ -57,6 +57,8 @@ flowchart TD
 
 [World::lookup](../src/world.rs) looks up the method definitions captured at initialization. If the [intrinsic checks](../src/admission.rs) pass, the compiler can choose how to compare strings at build time. Whether it can predict the outcome is a separate question. When earlier conditions leave both outcomes possible, [symbolic execution](../src/symbolic.rs) explores both paths and records the test in the [Plan](../src/plan.rs) for each request to evaluate.
 
+Across a method call, the analyzer also checks which values the callee needs. For example, if a delegate always overwrites `@status` before reading it, callers with different initial values may share a function. [Type analysis at method boundaries](type-analysis.md#what-a-method-needs-from-its-caller) traces reads and writes back through receivers and arguments to decide when callers can reuse a body.
+
 ## Wasm generation and deployment size
 
 Chiburu turns the request handling plan into Wasm functions. For example, different argument types can produce several functions for one Ruby method. The compiler merges identical bodies. When only constants or other operands differ, it checks whether passing those values as arguments would save space.

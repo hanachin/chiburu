@@ -1854,6 +1854,26 @@ pub(crate) fn super_access(
     write_to(m, receiver, "Hash", hash, name, args, true, destination).map(Some)
 }
 
+/// A joined lookup can have a known type without a common value. Keep
+/// the branch and its control-flow boundaries. A boolean may stand in for
+/// the result only if the selected successor cannot observe the object.
+fn truth_only(m: &Machine, destination: usize, types: Types) -> Option<()> {
+    use crate::opcode::Opcode::*;
+    if types == Types(0) || types.contains(Types::NIL) { return None; }
+    let frame = m.stack.last()?;
+    let pc = frame.pc + 1;
+    let test = frame.record.instructions.get(pc)?;
+    if test.args.first() != Some(&(destination as i64)) { return None; }
+    let successor = match test.op {
+        JumpNil => pc + 1,
+        JumpNot if !types.contains(Types::BOOL) => pc + 1,
+        JumpIf if !types.contains(Types::BOOL) => frame.flow.targets[pc]?,
+        _ => return None,
+    };
+    let live = m.register_liveness(frame)?;
+    (!live.before.get(successor)?.bit(destination as u64)).then_some(())
+}
+
 fn finish_read(
     m: &mut Machine, hash: Value, key: &Value, cache_key: Key, types: Types,
     contains: bool, destination: usize,
@@ -1867,6 +1887,10 @@ fn finish_read(
         m.iterator_hash_reads.postcondition(&hash, &cache_key)
             .filter(|known| known.subset(types)).unwrap_or(types)
     };
+    if !contains && truth_only(m, destination, types).is_some() {
+        // Never cache the boolean. Later users of the value still need a read.
+        return returning(m, Value::Bool(true), destination)?.ok_or("Hash test continuation".into());
+    }
     let mut arena = m.expressions.borrow_mut();
     let event = arena.nodes.len() as u32;
     let result = arena.fresh(Expr::HashReadSlot { event, types, encoding: None, environment_string: false, owned_string: false }, types);
@@ -2132,6 +2156,57 @@ mod tests {
     use super::*;
     use crate::{heap_regions::Regions, world::World};
     use serde_json::json;
+
+    fn lookup_then_test(op: &str, locals: usize) -> Machine {
+        let world = World::new(json!({
+            "classes": {}, "methods": {}, "objects": [],
+            "ireps": [{
+                "id": 1, "nlocals": locals, "nregs": 4, "ilen": 4,
+                "symbols": ["[]"],
+                "instructions": [
+                    {"pc": 0, "op": "SEND", "args": [2, 0, 1]},
+                    {"pc": 1, "op": op, "args": [2, 1]},
+                    {"pc": 2, "op": "RETNIL"},
+                    {"pc": 3, "op": "RETURN", "args": [2]}
+                ]
+            }]
+        })).unwrap();
+        let mut m = Machine::new(world).unwrap();
+        m.enter(Call {
+            rid: 1, receiver: Value::Nil, args: vec![], closure: Value::Nil,
+            block: Value::Nil, entry: None, keywords: vec![], destination: 0,
+        }).unwrap();
+        m
+    }
+
+    #[test]
+    fn a_guard_can_consume_a_joined_type_but_must_not_cache_its_truth_as_the_value() {
+        let mut m = lookup_then_test("JMPNOT", 2);
+        let (hash, _) = response_headers(&mut m, vec![]);
+        let key = Value::text("flag");
+        let literal = crate::native_postconditions::Key::Bytes(b"flag".to_vec());
+        m.iterator_hash_reads.install(vec![(hash.clone(), literal.clone(), Types::BYTES)]);
+        let cache_key = Key::Literal(literal);
+        let read = |m: &mut Machine| finish_read(m, hash.clone(), &key, cache_key.clone(),
+            Types::OPTIONAL_BYTES, false, 2).unwrap();
+        assert!(matches!(read(&mut m), Step::Continue));
+        assert_eq!(m.iterator_hash_reads.get(&hash, &cache_key, false), None);
+        assert!(matches!(read(&mut m), Step::IteratorHash(Action::Read { .. })));
+    }
+
+    #[test]
+    fn lookup_elision_requires_a_known_branch_and_a_dead_temporary_on_that_edge() {
+        let m = lookup_then_test("JMPNOT", 2);
+        assert!(truth_only(&m, 2, Types::BYTES).is_some());
+        assert!(truth_only(&m, 3, Types::BYTES).is_none());
+        for domain in [Types(0), Types::BOOL, Types::OPTIONAL_BYTES] {
+            assert!(truth_only(&m, 2, domain).is_none());
+        }
+        assert!(truth_only(&lookup_then_test("JMPNOT", 3), 2, Types::BYTES).is_none());
+        // With || the truthy edge returns the actual object.
+        assert!(truth_only(&lookup_then_test("JMPIF", 2), 2, Types::BYTES).is_none());
+        assert!(truth_only(&lookup_then_test("JMPNIL", 2), 2, Types::BOOL).is_some());
+    }
 
     #[test]
     fn copy_widening_replays_the_allocation_without_widening_its_source() {

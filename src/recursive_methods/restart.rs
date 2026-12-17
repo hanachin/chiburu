@@ -180,6 +180,7 @@ fn same_signature(first: &Function, second: &Function) -> bool {
 fn same_published(first: &Function, second: &Function) -> bool {
     same_signature(first, second)
         && first.summary == second.summary
+        && first.cell_demands == second.cell_demands
         && first.postconditions == second.postconditions
         && first.rack_shape == second.rack_shape
         && first.environment_used == second.environment_used

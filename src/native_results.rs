@@ -1,6 +1,7 @@
 //! Exact identities returned by every normal exit of a native activation.
 use crate::{builtins::Failure, machine::Machine, state::State, value::Value};
 
+const PROJECTED_OBJECT: &str = "native projected object";
 const PROJECTED_ARRAY: &str = "native projected Array";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +53,7 @@ impl ResultFact {
         match self.exact.as_ref()? {
             Exact::Argument(_) => Some("argument"),
             Exact::Constant(Value::Saved(_) | Value::Class(_)) => Some("saved_identity"),
+            Exact::Constant(value) if is_projected_object(value) => Some("projected_object"),
             Exact::Constant(value) if is_projected_array(value) => Some("projected_array"),
             Exact::Constant(_) => Some("literal"),
         }
@@ -124,10 +126,40 @@ pub(crate) fn restore_projected_array(
     Ok(array)
 }
 
+// A result can name an input by a stable root and path. Allocation IDs
+// belong to one activation and must never enter a reusable result fact.
+pub(crate) fn projected_object(argument: Option<usize>, path: &[String]) -> Value {
+    let root = argument.map_or(Value::Nil, |index| Value::int(index as i64));
+    let fields = std::iter::once(root).chain(path.iter().map(|s| Value::Symbol(s.as_str().into()))).collect();
+    Value::Record(PROJECTED_OBJECT.into(), std::rc::Rc::new(fields))
+}
+
+pub(crate) fn is_projected_object(value: &Value) -> bool {
+    matches!(value, Value::Record(name, _) if name.as_ref() == PROJECTED_OBJECT)
+}
+
+pub(crate) fn restore_projection(
+    state: &mut State, call: &crate::machine::Call, template: Value,
+) -> Result<Value, Failure> {
+    if !is_projected_object(&template) {
+        return restore_projected_array(state, &call.receiver, template);
+    }
+    let Value::Record(_, parts) = &template else { unreachable!() };
+    let mut current = match &parts[0] {
+        Value::Nil => &call.receiver,
+        index => call.args.get(index.small()? as usize).ok_or("missing projected result argument")?,
+    };
+    for field in &parts[1..] {
+        let Value::Symbol(name) = field else { return Err("invalid projected result path".into()) };
+        current = state.object(current)?.ivars.get(name.as_ref()).ok_or("missing projected result field")?;
+    }
+    Ok(current.clone())
+}
+
 pub(crate) fn opaque(value: &Value) -> bool {
     matches!(value, Value::Saved(_) | Value::Class(_) | Value::Symbol(_) | Value::Environment)
         || matches!(value, Value::Integer(_) if value.small().is_err())
-        || is_projected_array(value)
+        || is_projected_array(value) || is_projected_object(value)
 }
 
 #[cfg(test)]

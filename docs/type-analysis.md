@@ -63,9 +63,29 @@ A `native` function in [src/recursive_methods.rs](../src/recursive_methods.rs) i
 
 The analyzer retries locally when it can supply missing information there. When changes to function boundaries or shared representations invalidate the assumptions of a pass, `analyze_passes` starts again from the entry point. [src/recursive_methods/restart.rs](../src/recursive_methods/restart.rs) checks dependencies to determine which groups of functions remain reusable. [src/pure_summaries.rs](../src/pure_summaries.rs) reuses results of calls proven free of side effects.
 
+### Object fields needed by delegated calls
+
+Suppose `show(a, b)` calls `render(b.profile, a)` and `render` reads `@name` on its first argument. If `profile` reads `@profile`, then `show` needs `@profile.@name` on its second argument. The [callee analysis](../src/projection_reads/callees.rs) follows Ruby methods forward using the actual receiver classes. It then traces reads back through the argument and field mappings at each call to find the paths needed at the entry.
+
+The compiler decides how far to trace reads separately from where to extract a function. For repeated calls along a single path, it weighs the decisions duplicated by inlining against the cost of calling a function and passing its inputs. A shared entry can still inline its delegates. Mutually exclusive arms and repeated iterations of a loop do not add copies of the same body. When each call copies the same local directly into the same scalar argument slot, the compiler leaves the first call inline so the caller can retain branch outcomes. It estimates savings on the remaining calls. The normal analysis checks whether the value is still the same.
+
+The receiver and positional arguments share a graph of request-local instances that preserves aliases and cycles. If every normal exit returns the same input or one of its children, a path identifies the original object in each caller. The inferred paths are hints. Ordinary analysis checks the actual reads, writes and return values, requesting additional inputs as needed. If a call requires an effect that cannot cross the boundary, such as an unrepresented write through an argument, the compiler can analyze it inline.
+
+### When calls can reuse an analyzed function
+
 A method that takes a collection and a string and calls itself directly may receive `nil` on a recursive call. An alias can also change the string’s encoding with `force_encoding`. When runtime encodings are enabled, the analyzer checks one body that accepts either `nil` or a reference to the original String header at both the initial and recursive calls. If this proof succeeds, differences in the encoding known at each call site do not require separate functions.
 
-A shared instance variable is both an input and a destination for writes. When [matching projected fields](../src/projection_reads.rs), the analyzer can reuse a function with a different set of possible integers if the current value fits the function’s input domain and every permitted write fits the caller’s domain. For example, a caller that allows `1, 2, 3` and has just stored `1` can use a function proved for `1, 2`. A function that might store `4` is ineligible, even if that write only occurs on an exceptional exit. If an aliasing write or a control-flow join invalidates the current value, this reuse rule no longer applies.
+[Integer field demand](../src/recursive_methods/cell_demands.rs) records which shared instance variables a method reads, which comparisons it folds and which values it may store. Each caller maps these requirements back from the callee’s parameters to the actual cells, even if constant folding removes the call.
+
+For example, a method that starts by setting `@status = 500` can ignore whether the previous value was 201 or 409. A method that only tests `@status >= 400` can share a folded comparison when every candidate gives the same answer. Reading the value itself requires [checking the input range](../src/projection_reads.rs). All possible writes must fit the caller’s domain, including writes on exceptional exits. A recursive call whose proof is still open cannot establish that the old value is unused.
+
+Suppose a field in the caller admits `1, 2, 3` and the last assignment set it to `1`. A body proved for `1, 2` can read that field if its writes also fit the caller’s range. A write through an alias or a branch join can invalidate the known value. The analyzer looks for a compatible body among those already checked when it encounters each call. The order of calls can therefore affect the number of specializations even for the same set of inputs.
+
+### Exception types and per-call results
+
+For an exception passed directly, the analyzer [groups previously observed inputs](../src/recursive_methods/partitions.rs) whose effect-free exits return the same constant. For example, a handler lookup may return `false` for several exception classes. When another analysis pass is needed, it checks the body again over the combined inputs. If only tests of the exception selector remain and every path returns the same constant, the caller can use that result while preserving argument evaluation and required writes.
+
+When the caller passes a private `[error]` array, a body can also handle inputs with different return types. For example, `error.is_a?(RangeError) ? error.message : false` returns only a string at a call known to pass a `RangeError`. The [return analysis](../src/recursive_methods/partitions.rs) works backward from normal exits to find which results each input can reach. It narrows the alternatives only at tests of the relevant exception selector and keeps both edges for unknown tests. The caller uses the types for the alternatives it passes, falling back to the full return type when the mapping is unknown.
 
 Suppose `dispatch(error)` calls `handle([error])` and both methods only use `error.message`. Calls with different classes of `error.cause` can share one function for each method. For a single exception argument, passed directly or in a private one-element array, [src/native_arguments.rs](../src/native_arguments.rs) keeps only the presence of a cause in the parameter type. A nil cause stays distinct because re-raising can set it.
 
@@ -74,6 +94,8 @@ If the method raises a new exception wrapping the original, the caller substitut
 Consider a method that stores its exception argument directly with `env['app.error'] = error`. If the entry calls it and the method does not need the old value, the [analyzer](../src/recursive_methods.rs) can treat the cell as a destination and share the function across calls with different previous exception types. The caller passes a tag identifying the concrete type including its cause chain. The function stores that tag alongside the original exception pointer. The manifest lists the keys under `forwarded_exception_stores`.
 
 The caller keeps both the previous type and the argument type as possibilities for conditional writes and exceptional exits. When [every normal return establishes the same write](../src/binding_postconditions.rs), subsequent reads on the normal path can use the argument type alone. Reading the old value requires a concrete proof. If sharing fails and the only missing information is extra exception tags for already tagged cells, the analyzer inlines that call locally.
+
+### Simplifying calls from Ruby method definitions
 
 For `points >= 1 && points < 3`, [src/read_predicates.rs](../src/read_predicates.rs) resolves `points` for each receiver class and records the field and comparison expression. Each call reads the field from the current state. If all possible integers agree on the result of the whole expression, the analyzer can fold it. A subclass that overrides `points` to count reads takes the ordinary method path.
 
@@ -93,6 +115,10 @@ For Sinatra filters and responses, the analyzer inspects the Ruby method body an
 
 When the initialization snapshot and IREP map are unchanged, [src/admission.rs](../src/admission.rs) shares the results of comparing method bodies against the reference implementations of built-in operations. It records dependencies on child IREPs and fixed call targets. Each path checks those dependencies before using the operation.
 
+[src/effect_join.rs](../src/effect_join.rs) shares the continuation after a branch. For example, calling a closure on just one path can restore a frame for variables saved at initialization. If [src/capture.rs](../src/capture.rs) verifies that the cells still hold their original values and no reference to the frame survives, the paths can agree even though only one restored the frame. Discarding a restored string reference also requires proof that the string was neither mutated nor frozen and that no callee retained it. Writes stay on their original paths. Different exception or block exit targets keep paths separate.
+
+A join can preserve a type without preserving a value. For example, if each path gives `h[key]` a different string, [src/hash_read_facts.rs](../src/hash_read_facts.rs) can retain the String type. In `h[key] && f()`, evaluation always proceeds to the right operand. If the left operand is dead there, [src/runtime_hashes.rs](../src/runtime_hashes.rs) can skip the lookup. Returning `h[key] || f()` still requires the actual string.
+
 [src/handler_flow.rs](../src/handler_flow.rs) suspends paths arriving at an exception handler while it looks for compatible paths to merge. Repeated merge attempts reuse a projection that drops dead registers and unreachable objects. The original state remains available for resumption. Two paths reaching the same handler can reference different objects, so each suspended path owns its projection and discards it when a merge changes its state.
 
 ## Tracing an artifact back to the source
@@ -107,9 +133,14 @@ snapshot = JSON.parse(File.read(File.join(dir, "prepared.json"))).fetch("snapsho
 manifest = JSON.parse(File.read(File.join(dir, "static/compiled/manifest.json")))
 record = snapshot.fetch("methods").fetch("Sinatra::Base#process_route")
 p manifest.fetch("native_admission").fetch("fields").fetch("reads").fetch(record.to_s)
+
+bodies = manifest.fetch("native_recursive_functions").select { |f| f.fetch("record") == record }
+p specializations: bodies.size, visits: bodies.sum { |f| f.fetch("instruction_visits") }
 ```
 
 The read paths include `["@request", "@env"]` and `["@response", "@headers"]`. The latter means the method reads `@headers` on the object referenced by the receiver's `@response`. Record IDs can change between builds.
+
+`specializations` counts the analyzed bodies for this method. `visits` sums the instruction visits recorded for those bodies. A shared body can explore more branches, so fewer specializations can still mean more analysis work. For an exception in a single-element array, `input_partitions`, when present, counts the input alternatives. Each pair in `return_partitions` maps an input tag to a bitmask of possible normal return types.
 
 Build with `CHIBURU_STATIC_VERBOSE=1` to trace changes in the number of exception types, including cause chains, by record ID and environment key in `updates.environment_exception_shapes` on `pass_end` events. To compare total analysis work, check `total_instruction_visits` on the last `pass_end` event. The manifest's `analysis_instruction_visits` covers the final pass.
 

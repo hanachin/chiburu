@@ -68,6 +68,7 @@ pub(crate) struct Projection {
     pub(crate) class: String,
     pub(crate) graph: crate::projection_reads::Graph,
     pub(crate) observed: bool,
+    pub(crate) object_inputs: bool,
     pub(crate) field: Option<String>,
 }
 
@@ -110,7 +111,7 @@ impl Projection {
             &machine.state, &call.receiver, &paths,
             |value| crate::recursive_methods::projected_field(machine, value),
         )?;
-        Some((Self { class: receiver.class.clone(), graph, field: Some(binding.field.clone()), observed: selected }, binding, arguments))
+        Some((Self { class: receiver.class.clone(), graph, field: Some(binding.field.clone()), observed: selected, object_inputs: false }, binding, arguments))
     }
 
     pub(crate) fn array_result_mode() -> &'static str {
@@ -155,12 +156,14 @@ impl Projection {
 
     pub(crate) fn shared(
         machine: &Machine, call: &Call, paths: &std::collections::BTreeSet<crate::projection_reads::Path>,
+        object_inputs: bool,
     ) -> Option<(Self, Vec<Value>)> {
         let receiver = machine.state.object(&call.receiver).ok()?;
         let lift_scalars = Self::array_result_mode() == "late"
             && machine.records.get(&call.rid).is_some_and(|record| Self::array_result(machine, call, record, receiver));
-        let (graph, arguments) = crate::projection_reads::Graph::capture_with_scalar_inputs(
-            &machine.state, &call.receiver, paths,
+        let (graph, arguments) = crate::projection_reads::Graph::capture_inputs(
+            &machine.state, &call.receiver, paths, if object_inputs { &call.args } else { &[] },
+            machine.native_admission.borrow().fields.arguments(call.rid),
             lift_scalars,
             |value| {
                 use crate::recursive_methods::Kind;
@@ -177,7 +180,7 @@ impl Projection {
                 Some((kind, actual))
             },
         )?;
-        Some((Self { class: receiver.class.clone(), graph, field: None, observed: false }, arguments))
+        Some((Self { class: receiver.class.clone(), graph, field: None, observed: false, object_inputs }, arguments))
     }
 
     pub(crate) fn observe(

@@ -108,10 +108,10 @@ In the same directory, run the following.
 
 ```sh
 BUNDLE_GEMFILE="$PWD/examples/sinatra-blog/Gemfile" BUNDLE_FROZEN=true bundle install
-CHIBURU_STATIC_SHARE_EXCEPTION_ARGUMENTS=0 rake check:sinatra_blog
+rake check:sinatra_blog
 ```
 
-This command disables optional exception-argument sharing. The task runs CRuby request checks and builds `app.wasm` and `app.mjs` from the same `config.ru` into `examples/sinatra-blog/build/static/release/`. It applies the included migration to SQLite and checks authentication, posting, redisplay, duplicates, and invalid input. See [Web applications](../../docs/app.md#switch-between-apps) for the build command without checks.
+The task runs CRuby request checks and builds `app.wasm` and `app.mjs` from the same `config.ru` into `examples/sinatra-blog/build/static/release/`. It applies the included migration to SQLite and checks authentication, posting, redisplay, duplicates, and invalid input. See [Web applications](../../docs/app.md#switch-between-apps) for the build command without checks.
 
 Run the following from the repository root to check the built Worker with workerd.
 

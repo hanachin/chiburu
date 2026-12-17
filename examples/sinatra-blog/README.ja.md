@@ -108,10 +108,10 @@ BUNDLE_GEMFILE="$PWD/examples/sinatra-blog/Gemfile" bundle config set --local pa
 
 ```sh
 BUNDLE_GEMFILE="$PWD/examples/sinatra-blog/Gemfile" BUNDLE_FROZEN=true bundle install
-CHIBURU_STATIC_SHARE_EXCEPTION_ARGUMENTS=0 rake check:sinatra_blog
+rake check:sinatra_blog
 ```
 
-この例では任意の例外引数共有を省略してビルドします。このタスクはCRubyのリクエスト試験を実行し、同じ `config.ru` から `examples/sinatra-blog/build/static/release/` に `app.wasm` と `app.mjs` を生成します。生成したWorkerの試験は、同梱のマイグレーションをSQLiteに適用し、認証・投稿・再表示・重複・不正入力を確認します。コンパイルだけを行う設定は[Web アプリの作り方](../../docs/app.ja.md#ビルド対象のアプリを切り替える)にあります。
+このタスクはCRubyのリクエスト試験を実行し、同じ `config.ru` から `examples/sinatra-blog/build/static/release/` に `app.wasm` と `app.mjs` を生成します。生成したWorkerの試験は、同梱のマイグレーションをSQLiteに適用し、認証・投稿・再表示・重複・不正入力を確認します。コンパイルだけを行う設定は[Web アプリの作り方](../../docs/app.ja.md#ビルド対象のアプリを切り替える)にあります。
 
 ビルド済みのWorkerをworkerdでも検証するには、リポジトリのルートで次を実行します。
 

@@ -11,12 +11,12 @@ fn ordinary(instruction: &Instruction) -> bool {
     instruction.aot_jump_target.is_none() && instruction.core_fixed.is_none() && instruction.core_operation.is_none()
 }
 
-fn entry_key(m: &Machine, call: &Call, record: &Record) -> Option<Rc<str>> {
+pub(crate) fn entry_key(m: &Machine, receiver: &Value, record: &Record) -> Option<Rc<str>> {
     use Opcode::*;
     let [enter, load, literal, read, ..] = record.instructions.as_slice() else { return None };
     if enter.op != Enter || literal.op != StringLiteral || !record.catch_handlers.is_empty()
         || ![enter, load, literal, read].into_iter().all(ordinary) { return None; }
-    let receiver = m.state.object(&call.receiver).ok()?;
+    let receiver = m.state.object(receiver).ok()?;
     let [base, operand] = load.args.as_ref() else { return None };
     let name = record.symbols.get(usize::try_from(*operand).ok()?)?;
     let field = match load.op {
@@ -51,7 +51,7 @@ fn saved_key(m: &Machine, call: &Call, id: u64) -> Option<Rc<str>> {
     let method = |id| {
         let method = m.world.saved_method(id, false).ok()?;
         m.world.bind_owner(&receiver.kind, &receiver.class, method.owner).ok()?;
-        entry_key(m, call, m.records.get(&method.rid)?)
+        entry_key(m, &call.receiver, m.records.get(&method.rid)?)
     };
     if object["kind"] != "Closure" { return method(id); }
     let record = m.records.get(&object["irep"].as_u64()?)?;
@@ -150,7 +150,7 @@ mod tests {
         assert!(candidate(&machine, &call, record).is_none());
         let path = vec![String::from("@items")];
         machine.native_admission.borrow_mut().fields.learn(&Demand {
-            record: 1, function: 0, path: path.clone(), writable: false, domain: None, token: Rc::new(()),
+            record: 1, function: 0, argument: None, path: path.clone(), writable: false, domain: None, token: Rc::new(()),
         }).unwrap();
         let expected = (BTreeSet::from([path]), Keys::from([(Rc::from("tenant"), (false, None))]));
         assert_eq!(candidate(&machine, &call, record), Some(expected.clone()));

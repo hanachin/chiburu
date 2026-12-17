@@ -20,7 +20,7 @@ pub(crate) enum Predicate {
     Chain(bool, Vec<Self>),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum IntegerTest {
     Compare(PureOp, i64),
     Member(u64, Vec<i64>),
@@ -240,8 +240,10 @@ impl Predicate {
             Self::Integer(key, test) => {
                 if !test.valid(m) { return None; }
                 let binding = m.ivar_binding(receiver, key).ok()?;
-                if let Some((_, domain)) = crate::request_environment::shared(&binding) {
-                    return domain.finite_integer_predicate(|n| test.matches(n)).map(Value::Bool);
+                if let Some((pointer, domain)) = crate::request_environment::shared(&binding) {
+                    let result = domain.finite_integer_predicate(|n| test.matches(n))?;
+                    if let Some(frame) = &m.native_frame { frame.cell_demands.predicate(pointer, test, result); }
+                    return Some(Value::Bool(result));
                 }
                 let value = crate::ivar_decimal::read(m, crate::instance_projection::slot_value(&binding).clone()).ok()?;
                 let value = m.resolve(&value);
@@ -266,7 +268,7 @@ impl IntegerTest {
         }
     }
 
-    fn matches(&self, n: i64) -> bool {
+    pub(crate) fn matches(&self, n: i64) -> bool {
         match self {
             Self::Member(_, values) => values.contains(&n),
             Self::Compare(op, k) => match op {

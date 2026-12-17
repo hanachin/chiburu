@@ -1,0 +1,345 @@
+//! Preflight object inputs before isolating the first activation. Follow the
+//! actual receiver classes forward, then pull reads back across the argument
+//! mapping of each send. Only paths survive this walk. A hint is never evidence
+//! of a dispatch target, a field value, the absence of a write or a return.
+use super::{instance, ArgumentReads, Path, LIMIT};
+use crate::{flow::{self, Flow, Record}, ivar_getter::Reader, machine::{Call, Machine}, opcode::Opcode, value::Value};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet, VecDeque};
+
+// Slot zero is self. Object IDs are local to this preflight, including when
+// multiple formals refer to the same Ruby object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Root { record: u64, slot: usize, object: u64 }
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Origin { root: Root, path: Path, object: u64 }
+
+#[derive(Default)]
+struct Walk {
+    callers: BTreeMap<Root, BTreeSet<Origin>>,
+    reads: BTreeSet<(Root, Path)>,
+    decisions: usize,
+    pending: VecDeque<(u64, Vec<Option<u64>>)>,
+}
+
+impl Walk {
+    fn read(&mut self, m: &Machine, mut origin: Origin, field: &str) -> Option<Origin> {
+        if origin.path.len() >= LIMIT { return None; }
+        origin.path.push(field.into());
+        self.reads.insert((origin.root, origin.path.clone()));
+        let child = m.state.heap.get(&origin.object)?.ivars.get(field)?;
+        if !instance(&m.state, child) { return None; }
+        origin.object = child.local().ok()?;
+        Some(origin)
+    }
+
+    fn send(
+        &mut self, m: &Machine, receiver: Origin, name: &str, implicit: bool, args: &[Option<Origin>],
+    ) -> Option<Origin> {
+        let owner = m.world.owner(&Value::Local(receiver.object), &m.state).ok()?;
+        let (rid, closure, entry) = m.world.clone().lookup(&owner, name, implicit, true, false, None).ok()??;
+        if !closure.is_null() || m.world.snapshot["core_methods"][entry].as_u64() == Some(rid) {
+            return None;
+        }
+        if args.is_empty() {
+            match m.ivar_readers.get(&rid) {
+                Some(Reader::Instance(index)) => return self.read(m, receiver, m.records.get(&rid)?.symbols.get(*index)?),
+                Some(Reader::SelfValue) => return Some(receiver),
+                _ => {}
+            }
+        }
+        let mut inputs = Vec::with_capacity(1 + args.len());
+        for (slot, origin) in std::iter::once(Some(&receiver)).chain(args.iter().map(Option::as_ref)).enumerate() {
+            inputs.push(origin.map(|o| o.object));
+            if let Some(actual) = origin {
+                let root = Root { record: rid, slot, object: actual.object };
+                self.callers.entry(root).or_default().insert(actual.clone());
+            }
+        }
+        self.pending.push_back((rid, inputs));
+        None
+    }
+
+    fn scan(&mut self, m: &Machine, rid: u64, inputs: &[Option<u64>]) -> Option<()> {
+        use Opcode::*;
+        let record = m.records.get(&rid)?.clone();
+        let enter = record.instructions.first()?;
+        if enter.op != Enter || enter.args.as_ref() != [((inputs.len() - 1) as i64) << 18]
+            || record.instructions.len() > 256 || record.nregs > 256 || !record.catch_handlers.is_empty()
+        { return None; }
+        let flow = m.flow_for(&record);
+        if !flow.valid { return None; }
+        let mut entry = vec![None; record.nregs];
+        for (slot, &input) in inputs.iter().enumerate() {
+            *entry.get_mut(slot)? = input.map(|object| Origin {
+                root: Root { record: rid, slot, object }, path: vec![], object,
+            });
+        }
+        // Intersect provenance at joins. Loops, unknown results and unsupported
+        // operations can leave holes, filled by the normal projection proof.
+        let mut incoming = vec![None; record.instructions.len()];
+        incoming[0] = Some(entry);
+        for (pc, ins) in record.instructions.iter().enumerate() {
+            let Some(mut regs) = incoming[pc].take() else { continue };
+            if ins.aot_jump_target.is_some() || ins.core_operation.is_some() || ins.core_fixed.is_some() { continue; }
+            self.decisions += usize::from(flow::conditional(&ins.op));
+            if !matches!(ins.op, Enter | Jump | JumpIf | JumpNot | JumpNil) && !crate::flow::terminal(&ins.op) {
+                let dst = *ins.args.first()? as usize;
+                let value = match (&ins.op, ins.args.as_ref()) {
+                    (Move, [_, from]) => regs.get(*from as usize)?.clone(),
+                    (LoadSelf, _) => regs.first()?.clone(),
+                    (GetIvar, [_, sym]) => self.read(m, regs.first()?.clone()?, record.symbols.get(*sym as usize)?),
+                    (Send | SendSelf | SendZero | SendSelfZero, [_, sym, rest @ ..]) => {
+                        let implicit = matches!(ins.op, SendSelf | SendSelfZero);
+                        let count = rest.first().copied().unwrap_or(0) as usize;
+                        let receiver = regs.get(if implicit { 0 } else { dst })?.clone();
+                        match receiver {
+                            Some(receiver) if count < 15 => self.send(m, receiver, record.symbols.get(*sym as usize)?,
+                                implicit, regs.get(dst + 1..dst + 1 + count)?),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                *regs.get_mut(dst)? = value;
+            }
+            for &next in &flow.normal[pc] {
+                if next <= pc || next == incoming.len() { continue; }
+                match incoming.get_mut(next)? {
+                    Some(previous) => for (old, new) in previous.iter_mut().zip(&regs) {
+                        if old != new { *old = None; }
+                    },
+                    empty => *empty = Some(regs.clone()),
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn demands(&self, entry: u64) -> (BTreeSet<Path>, ArgumentReads) {
+        let mut receiver = BTreeSet::new();
+        let mut arguments = ArgumentReads::new();
+        for (leaf, path) in &self.reads {
+            // A repeated root denotes the same actual object. One witness per
+            // leaf and root suffices, even when recursion grows an access path.
+            let mut seen = BTreeSet::from([*leaf]);
+            let mut work = VecDeque::from([(*leaf, path.clone())]);
+            while let Some((root, path)) = work.pop_front() {
+                if root.record == entry {
+                    if root.slot == 0 {
+                        receiver.insert(path.clone());
+                    } else {
+                        arguments.entry(root.slot - 1).or_default().insert(path.clone());
+                    }
+                }
+                for edge in self.callers.get(&root).into_iter().flatten() {
+                    if edge.path.len() + path.len() <= LIMIT && seen.insert(edge.root) {
+                        work.push_back((edge.root, edge.path.iter().chain(&path).cloned().collect()));
+                    }
+                }
+            }
+        }
+        (receiver, arguments)
+    }
+}
+
+/// Count matching sends along *one* forward path. Mutually exclusive arms
+/// and repeated execution of one loop site do not duplicate the callee body.
+/// A name match predicts cost only. Dispatch and aliases are checked per call.
+fn sites(record: &Record, flow: &Flow, selector: &str, args: &[Option<u64>], current: usize) -> usize {
+    let arity = args.len();
+    use Opcode::*;
+    let send = |ins: &flow::Instruction| {
+        matches!(ins.op, Send | SendSelf | SendZero | SendSelfZero)
+            && ins.args.get(2).copied().unwrap_or_default() as usize == arity
+            && ins.args.get(1).and_then(|i| record.symbols.get(*i as usize)).is_some_and(|s| s == selector)
+    };
+    if !flow.valid || arity >= 15 || record.instructions.iter().filter(|ins| send(ins)).nth(1).is_none() {
+        return 0;
+    }
+    let mut paths = vec![None; record.instructions.len() + 1];
+    paths[0] = Some(0usize);
+    // An unchanged local feeding a scalar parameter can let the caller
+    // reuse branch outcomes. Look for the same direct MOVE at each send.
+    // This only predicts reuse: it never proves the local is unchanged.
+    let mut common = None::<BTreeSet<(usize, i64)>>;
+    let mut best = 0;
+    for (pc, ins) in record.instructions.iter().enumerate() {
+        let Some(prior) = paths[pc] else { continue };
+        let matched = send(ins);
+        if matched && common.as_ref().is_none_or(|set| !set.is_empty()) {
+            let sources = record.instructions[..pc].iter().rev().take_while(|i| i.op == Move)
+                .filter_map(|i| {
+                    let [dst, src] = *i.args else { return None };
+                    let slot = dst.checked_sub(*ins.args.first()?)?.checked_sub(1)? as usize;
+                    (args.get(slot)?.is_none() && (src as usize) < record.nlocals).then_some((slot, src))
+                }).collect::<BTreeSet<_>>();
+            match &mut common {
+                None => common = Some(sources),
+                Some(set) => set.retain(|source| sources.contains(source)),
+            }
+        }
+        let count = prior + usize::from(matched);
+        best = best.max(count);
+        for &next in &flow.normal[pc] {
+            if next > pc { paths[next] = paths[next].max(Some(count)); }
+        }
+    }
+    if common.is_some_and(|set| !set.is_empty()) {
+        // Inline the first use. Only the remaining copies can pay for a
+        // boundary, even when this particular call is the last one.
+        if paths.get(current).copied().flatten().unwrap_or_default() == 0 { return 0; }
+        return best.saturating_sub(1);
+    }
+    best
+}
+
+/// Compare duplicated decisions with a fixed allowance for the standalone
+/// body and return handling, plus the operands at each call. These are cost
+/// estimates, never a condition for correctness.
+fn profitable(sites: usize, decisions: usize, operands: usize) -> bool {
+    const BOUNDARY_COST: usize = 32;
+    sites.saturating_sub(1) * decisions >= BOUNDARY_COST + sites * operands
+}
+
+pub(crate) struct Inputs {
+    receiver: BTreeSet<Path>,
+    arguments: ArgumentReads,
+    environment: Option<std::rc::Rc<str>>,
+}
+
+impl Inputs {
+    /// Hints only belong to the selected boundary. Inlined callees need no
+    /// persistent contracts. Actual reads can still widen this contract.
+    pub(crate) fn seed(self, m: &Machine, rid: u64) {
+        let mut pass = m.native_admission.borrow_mut();
+        if !self.receiver.is_empty() {
+            if let Entry::Vacant(entry) = pass.fields.reads.entry(rid) {
+                entry.insert(self.receiver);
+                pass.revision += 1;
+            }
+        }
+        if !self.arguments.is_empty() {
+            if let Entry::Vacant(entry) = pass.fields.arguments.entry(rid) {
+                entry.insert(self.arguments);
+                pass.revision += 1;
+            }
+        }
+        if let Some(key) = self.environment {
+            if let Entry::Vacant(entry) = pass.environment.entry(rid) {
+                entry.insert(crate::request_environment::Keys::from([(key, (false, None))]));
+                pass.revision += 1;
+            }
+        }
+    }
+}
+
+pub(crate) fn plan(m: &Machine, call: &Call) -> Option<Inputs> {
+    let caller = m.stack.last()?;
+    let (_, selector) = call.entry.as_deref()?.rsplit_once('#')?;
+    let inputs = std::iter::once(&call.receiver).chain(&call.args)
+        .map(|v| v.local().ok().filter(|_| instance(&m.state, v))).collect::<Vec<_>>();
+    let sites = sites(&caller.record, &caller.flow, selector, &inputs[1..], caller.pc);
+    if sites < 2 { return None; }
+    let scalars = inputs.iter().filter(|v| v.is_none()).count();
+    let mut walk = Walk::default();
+    walk.pending.push_back((call.rid, inputs));
+    let mut visited = BTreeSet::new();
+    while let Some((rid, inputs)) = walk.pending.pop_front() {
+        if !visited.insert((rid, inputs.clone())) { continue; }
+        if visited.len() > LIMIT { return None; }
+        walk.scan(m, rid, &inputs);
+        if walk.reads.len() > LIMIT || walk.callers.len() > LIMIT * 4 { return None; }
+    }
+    if !profitable(sites, walk.decisions, 1 + scalars) { return None; }
+    let (receiver, arguments) = walk.demands(call.rid);
+    // Intermediate objects are graph nodes, not runtime parameters. Charge
+    // for the leaves, the ordinary scalar arguments and the result.
+    fn leaves(paths: &BTreeSet<Path>) -> usize {
+        // Lexicographic order puts every non-leaf next to a descendant.
+        paths.len() - paths.iter().zip(paths.iter().skip(1))
+            .filter(|(path, next)| next.starts_with(path)).count()
+    }
+    let fields = leaves(&receiver) + arguments.values().map(leaves).sum::<usize>();
+    if fields == 0 || !profitable(sites, walk.decisions, 1 + scalars + fields) { return None; }
+    let environment = crate::recursive_methods::entry_key(m, &call.receiver, m.records.get(&call.rid)?);
+    Some(Inputs { receiver, arguments, environment })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transitive_reads_follow_slots_fields_and_recursive_edges() {
+        let outer = Root { record: 1, slot: 2, object: 10 };
+        let inner = Root { record: 2, slot: 1, object: 11 };
+        let leaf = Root { record: 3, slot: 0, object: 11 };
+        let mut walk = Walk::default();
+        walk.reads.insert((leaf, vec!["@name".into()]));
+        for (callee, caller, prefix) in [
+            (leaf, inner, vec![]),
+            (inner, outer, vec!["@profile".into()]),
+            (outer, inner, vec!["@parent".into()]),
+        ] {
+            walk.callers.entry(callee).or_default().insert(Origin {
+                root: caller, path: prefix, object: callee.object,
+            });
+        }
+        let (receiver, _) = walk.demands(3);
+        assert_eq!(receiver, BTreeSet::from([vec!["@name".into()]]));
+        assert_eq!(walk.demands(2).1[&0], receiver);
+        assert_eq!(walk.demands(1).1, BTreeMap::from([
+            (1, BTreeSet::from([vec!["@profile".into(), "@name".into()]])),
+        ]));
+    }
+
+    #[test]
+    fn exclusive_sends_and_backedges_do_not_multiply_call_sites() {
+        let record: Record = serde_json::from_value(serde_json::json!({
+            "id": 7, "nregs": 5, "ilen": 8, "symbols": ["work", "other"],
+            "instructions": [
+                {"pc":0, "op":"JMPIF", "args":[1,2]},
+                {"pc":1, "op":"SEND", "args":[2,0,1]},
+                {"pc":2, "op":"JMP", "args":[1]},
+                {"pc":3, "op":"SSEND", "args":[2,0,1]},
+                {"pc":4, "op":"SEND", "args":[2,0,1]},
+                {"pc":5, "op":"JMPNOT", "args":[1,-2]},
+                {"pc":6, "op":"SEND", "args":[2,0,2]},
+                {"pc":7, "op":"RETURN", "args":[2]}
+            ]
+        })).unwrap();
+        let flow = Flow::decode(&record);
+        assert_eq!(sites(&record, &flow, "work", &[None], 4), 2);
+        assert_eq!(sites(&record, &flow, "work", &[None, None], 4), 0);
+        assert_eq!(sites(&record, &flow, "other", &[None], 4), 0);
+    }
+
+    #[test]
+    fn reserve_one_inline_use_for_a_repeated_scalar_source() {
+        let mut record: Record = serde_json::from_value(serde_json::json!({
+            "id": 7, "nregs": 5, "nlocals": 3, "ilen": 5, "symbols": ["work"],
+            "instructions": [
+                {"pc":0, "op":"MOVE", "args":[4,1]},
+                {"pc":1, "op":"SEND", "args":[3,0,1]},
+                {"pc":2, "op":"MOVE", "args":[4,1]},
+                {"pc":3, "op":"SEND", "args":[3,0,1]},
+                {"pc":4, "op":"RETURN", "args":[3]}
+            ]
+        })).unwrap();
+        let flow = Flow::decode(&record);
+        assert_eq!(sites(&record, &flow, "work", &[None], 1), 0);
+        assert_eq!(sites(&record, &flow, "work", &[None], 3), 1);
+        assert_eq!(sites(&record, &flow, "work", &[Some(7)], 1), 2);
+        record.instructions[2].args = [4, 2].into();
+        assert_eq!(sites(&record, &flow, "work", &[None], 1), 2);
+    }
+
+    #[test]
+    fn duplication_must_pay_for_the_boundary_and_its_inputs() {
+        assert!(!profitable(1, 100, 1));
+        assert!(!profitable(8, 2, 1));
+        assert!(profitable(8, 16, 3));
+        assert!(!profitable(8, 16, 16));
+    }
+}

@@ -1100,12 +1100,13 @@ fn analyze_entry(
     let mut visits = 0;
     let result = crate::symbolic::analyze_with_log(m, log, &mut visits);
     total_work.charge(visits);
-    if (result.is_err() || admission.borrow().dirty) && shared_string_retags
-        && !admission.borrow().early_exception_sharing_disabled
-        && std::env::var("CHIBURU_STATIC_SHARE_EXCEPTION_ARGUMENTS").as_deref() != Ok("0")
-    {
-        restart_reuse.borrow_mut().observed_exception_arguments =
-            crate::recursive_methods::observed_exception_arguments(&native.borrow());
+    if (result.is_err() || admission.borrow().dirty) && !admission.borrow().early_exception_sharing_disabled {
+        let direct = std::env::var("CHIBURU_STATIC_SHARE_EXCEPTION_ARGUMENTS").as_deref() != Ok("0");
+        crate::recursive_methods::partitions::observe(&mut admission.borrow_mut().partitions, &native.borrow(), direct);
+        if direct && shared_string_retags {
+            restart_reuse.borrow_mut().observed_exception_arguments =
+                crate::recursive_methods::observed_exception_arguments(&native.borrow());
+        }
     }
     let mut plan = result?;
     heap_strings.borrow().validate()?;

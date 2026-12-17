@@ -105,7 +105,7 @@ mod tests {
             let mut verified = Pass::default();
             verified.field_domains.entry(17).or_default().insert(key.clone(), Some(old));
             let mut speculative = verified.clone();
-            speculative.learn(&Demand { record: 17, function: 0, path: key.clone(),
+            speculative.learn(&Demand { record: 17, function: 0, argument: None, path: key.clone(),
                 writable: true, domain: None, token: Rc::new(()) }).unwrap();
             speculative.field_domains.get_mut(&17).unwrap().insert(key.clone(), Some(new));
             speculative.select(17);

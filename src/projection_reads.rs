@@ -1,21 +1,26 @@
-//! Source field dependencies of an isolated Instance receiver.
+//! Source field dependencies of an isolated receiver and its Instance arguments.
 use crate::{builtins::Failure, recursive_methods::Kind,
     state::{Instance, State}, value::Value};
 use indexmap::IndexMap;
 use std::{collections::{BTreeMap, BTreeSet, HashMap}, rc::Rc};
 
+pub(crate) mod callees;
+
 pub(crate) type Path = Vec<String>;
+pub(crate) type ArgumentReads = BTreeMap<usize, BTreeSet<Path>>;
 const LIMIT: usize = 128;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Contracts {
     reads: BTreeMap<u64, BTreeSet<Path>>,
+    arguments: BTreeMap<u64, ArgumentReads>,
     writes: BTreeMap<u64, BTreeSet<Path>>,
 }
 
 impl Contracts {
     pub(crate) fn same_record(&self, other: &Self, record: u64) -> bool {
         self.reads.get(&record) == other.reads.get(&record)
+            && self.arguments.get(&record) == other.arguments.get(&record)
             && self.writes.get(&record) == other.writes.get(&record)
     }
 
@@ -23,8 +28,16 @@ impl Contracts {
         self.reads.get(&record).into_iter().flatten()
     }
 
+    pub(crate) fn arguments(&self, record: u64) -> Option<&ArgumentReads> {
+        self.arguments.get(&record)
+    }
+
     pub(crate) fn report(&self) -> serde_json::Value {
-        serde_json::json!({"reads": self.reads, "writes": self.writes})
+        let mut report = serde_json::json!({"reads": self.reads, "writes": self.writes});
+        if !self.arguments.is_empty() {
+            report["argument_reads"] = serde_json::json!(&self.arguments);
+        }
+        report
     }
 
     pub(crate) fn writable(&self, record: u64) -> impl Iterator<Item = &Path> {
@@ -42,7 +55,13 @@ impl Contracts {
         if demand.path.is_empty() || demand.path.len() > LIMIT {
             return Err("source field path exceeds projection limit".into());
         }
-        let learned_read = self.reads.entry(demand.record).or_default().insert(demand.path.clone());
+        let paths = if let Some(index) = demand.argument {
+            if demand.writable { return Err("cannot borrow a writable object argument".into()); }
+            self.arguments.entry(demand.record).or_default().entry(index).or_default()
+        } else {
+            self.reads.entry(demand.record).or_default()
+        };
+        let learned_read = paths.insert(demand.path.clone());
         let learned_write = demand.writable
             && self.writes.entry(demand.record).or_default().insert(demand.path.clone());
         if !learned_read && !learned_write {
@@ -58,6 +77,7 @@ impl Contracts {
 pub struct Demand {
     pub(crate) record: u64,
     pub(crate) function: usize,
+    pub(crate) argument: Option<usize>,
     pub(crate) path: Path,
     pub(crate) writable: bool,
     pub(crate) domain: Option<crate::request_environment::Domain>,
@@ -67,7 +87,7 @@ pub struct Demand {
 impl PartialEq for Demand {
     fn eq(&self, other: &Self) -> bool {
         self.record == other.record && self.function == other.function
-            && self.path == other.path && self.writable == other.writable && self.domain == other.domain
+            && self.argument == other.argument && self.path == other.path && self.writable == other.writable && self.domain == other.domain
             && Rc::ptr_eq(&self.token, &other.token)
     }
 }
@@ -83,6 +103,7 @@ enum Field {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Object {
+    argument: Option<usize>,
     class: String,
     path: Path,
     frozen: bool,
@@ -91,12 +112,15 @@ struct Object {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Graph {
+    // All roots use one index space, including aliases of self and cycles.
+    argument_roots: Vec<(usize, usize)>,
     objects: Vec<Object>,
     pub(crate) parameters: Vec<Kind>,
 }
 
 #[derive(Clone, Debug)]
 struct FormalObject {
+    argument: Option<usize>,
     id: u64,
     object: Rc<Instance>,
     frozen: bool,
@@ -126,11 +150,16 @@ impl Graph {
         state: &State, receiver: &Value, paths: impl IntoIterator<Item = &'a Path>,
         describe: impl Fn(&Value) -> Option<(Kind, Value)>,
     ) -> Option<(Self, Vec<Value>)> {
-        Self::capture_with_scalar_inputs(state, receiver, paths, false, describe)
+        Self::capture_inputs(state, receiver, paths, &[], None, false, describe)
     }
 
-    pub(crate) fn capture_with_scalar_inputs<'a>(
+    pub(crate) fn argument_root(&self, index: usize) -> Option<usize> {
+        self.argument_roots.iter().find_map(|&(i, root)| (index == i).then_some(root))
+    }
+
+    pub(crate) fn capture_inputs<'a>(
         state: &State, receiver: &Value, paths: impl IntoIterator<Item = &'a Path>,
+        args: &[Value], reads: Option<&'a ArgumentReads>,
         lift_scalars: bool, describe: impl Fn(&Value) -> Option<(Kind, Value)>,
     ) -> Option<(Self, Vec<Value>)> {
         let mut objects = Vec::new();
@@ -147,10 +176,20 @@ impl Graph {
                 })
         };
         let mut indices = HashMap::new();
-        register(state, receiver, &[], &mut objects, &mut indices)?;
-        for path in paths {
-            let mut index = 0;
-            let mut target = receiver.clone();
+        register(state, receiver, None, &[], &mut objects, &mut indices)?;
+        let mut argument_roots = Vec::new();
+        for (position, value) in args.iter().enumerate() {
+            if instance(state, value) {
+                let index = register(state, value, Some(position), &[], &mut objects, &mut indices)?;
+                argument_roots.push((position, index));
+            }
+        }
+        let selected = argument_roots.iter().flat_map(|&(position, index)| {
+            reads.and_then(|r| r.get(&position)).into_iter().flatten()
+                .map(move |path| (index, &args[position], path))
+        });
+        for (mut index, root, path) in paths.into_iter().map(|path| (0, receiver, path)).chain(selected) {
+            let mut target = root.clone();
             for field in path {
                 let object = state.object(&target).ok()?;
                 let (represented, child) = match object.ivars.get(field) {
@@ -159,7 +198,7 @@ impl Graph {
                     {
                         let mut path = objects[index].path.clone();
                         path.push(field.clone());
-                        let next = register(state, value, &path, &mut objects, &mut indices)?;
+                        let next = register(state, value, objects[index].argument, &path, &mut objects, &mut indices)?;
                         (Some(Field::Instance(next)), Some((next, value.clone())))
                     }
                     Some(value @ (Value::Environment | Value::Nil | Value::Symbol(_) | Value::Class(_))) =>
@@ -188,20 +227,31 @@ impl Graph {
                 target = value;
             }
         }
-        Some((Self { objects, parameters }, arguments))
+        Some((Self { objects, parameters, argument_roots }, arguments))
+    }
+
+    pub(crate) fn integer_cells(&self) -> impl Iterator<Item = usize> + '_ {
+        self.objects.iter().flat_map(|object| object.fields.values()).filter_map(|field| match field {
+            Some(Field::Cell(index, domain)) if domain.types == crate::expr::Types::INT
+                && domain.exception_shapes() == 0 => Some(*index),
+            _ => None,
+        })
     }
 
     // A shared field is an input and an output. Its current value must fit
     // the callee's proof, and every permitted store must fit the caller's
     // cell, even if the callee raises. Keep the alias graph identical.
-    pub(crate) fn accepts_cells(&self, actual: &Self, machine: &crate::machine::Machine, args: &[Value]) -> bool {
+    pub(crate) fn accepts_cells(
+        &self, actual: &Self, machine: &crate::machine::Machine, args: &[Value],
+        permits: impl Fn(usize, crate::request_environment::Domain) -> bool,
+    ) -> bool {
         use crate::{expr::Types, hash_read_facts::Key, request_environment::Domain};
 
-        if self.parameters != actual.parameters || self.objects.len() != actual.objects.len() {
+        if self.argument_roots != actual.argument_roots || self.parameters != actual.parameters || self.objects.len() != actual.objects.len() {
             return false;
         }
         for (formal, object) in self.objects.iter().zip(&actual.objects) {
-            if formal.class != object.class || formal.path != object.path || formal.frozen != object.frozen
+            if formal.argument != object.argument || formal.class != object.class || formal.path != object.path || formal.frozen != object.frozen
                 || formal.fields.len() != object.fields.len()
             {
                 return false;
@@ -212,10 +262,12 @@ impl Graph {
                 let (Some(Field::Cell(i, expected)), Some(Field::Cell(j, domain))) = (field, provided)
                     else { return false };
                 if i != j || domain.types != Types::INT || domain.exception_shapes() != 0
-                    || domain.union(*expected) != *domain
+                    || expected.types != Types::INT || expected.exception_shapes() != 0
                 {
                     return false;
                 }
+                if permits(*i, *domain) { continue; }
+                if domain.union(*expected) != *domain { return false; }
                 let Some(value) = machine.iterator_hash_reads.get(&args[*i], &Key::Binding, false)
                     else { return false };
                 let Some(current) = Domain::for_field(machine, value, &Value::Bool(true)) else { return false };
@@ -271,7 +323,7 @@ impl Graph {
                 state.frozen.insert(id);
             }
             FormalObject {
-                id, object: state.heap[&id].clone(), frozen: object.frozen, path: object.path.clone(),
+                argument: object.argument, id, object: state.heap[&id].clone(), frozen: object.frozen, path: object.path.clone(),
                 fields: object.fields.keys().cloned().collect(),
             }
         }).collect();
@@ -279,8 +331,12 @@ impl Graph {
     }
 }
 
+pub(crate) fn instance(state: &State, value: &Value) -> bool {
+    matches!(value, Value::Local(_)) && state.object(value).is_ok_and(|object| object.kind == "Instance")
+}
+
 fn register(
-    state: &State, reference: &Value, path: &[String], objects: &mut Vec<Object>,
+    state: &State, reference: &Value, argument: Option<usize>, path: &[String], objects: &mut Vec<Object>,
     indices: &mut HashMap<u64, usize>,
 ) -> Option<usize> {
     let id = reference.local().ok()?;
@@ -297,7 +353,7 @@ fn register(
     }
     let index = objects.len();
     objects.push(Object {
-        class: object.class.clone(), path: path.to_vec(), frozen: state.frozen.contains(&id),
+        argument, class: object.class.clone(), path: path.to_vec(), frozen: state.frozen.contains(&id),
         fields: BTreeMap::new(),
     });
     indices.insert(id, index);
@@ -316,6 +372,15 @@ impl Formal {
 
     pub(crate) fn receiver(&self) -> Value {
         Value::Local(self.objects[0].id)
+    }
+
+    pub(crate) fn reference(&self, index: usize) -> Value {
+        Value::Local(self.objects[index].id)
+    }
+
+    pub(crate) fn result(&self, value: &Value) -> Option<Value> {
+        let object = self.object(value)?;
+        Some(crate::native_results::projected_object(object.argument, &object.path))
     }
 
     pub(crate) fn is_root(&self, reference: &Value) -> bool {
@@ -347,10 +412,13 @@ impl Formal {
         &self, object: &FormalObject, field: &str, writable: bool,
         domain: Option<crate::request_environment::Domain>,
     ) -> Failure {
+        if writable && object.argument.is_some() {
+            return "native projection needs a writable object argument".into();
+        }
         let mut path = object.path.clone();
         path.push(field.into());
         Failure::NeedProjection(Demand {
-            record: self.record, function: self.function, path, writable, domain, token: self.token.clone(),
+            record: self.record, function: self.function, argument: object.argument, path, writable, domain, token: self.token.clone(),
         })
     }
 
@@ -434,22 +502,22 @@ mod tests {
         let (actual, args) = capture(caller);
         let (formal, _) = capture(common);
         let (writes_four, _) = capture(other);
-        assert!(!formal.accepts_cells(&actual, &m, &args));
+        assert!(!formal.accepts_cells(&actual, &m, &args, |_, _| false));
         m.iterator_hash_reads.edit_cell(&m.expressions.borrow(), pointer.clone(), Value::int(1), true);
-        assert!(formal.accepts_cells(&actual, &m, &args));
-        assert!(!writes_four.accepts_cells(&actual, &m, &args));
+        assert!(formal.accepts_cells(&actual, &m, &args, |_, _| false));
+        assert!(!writes_four.accepts_cells(&actual, &m, &args, |_, _| false));
 
         let after_one = m.iterator_hash_reads.clone();
         m.iterator_hash_reads.edit_cell(&m.expressions.borrow(), pointer.clone(), Value::int(3), true);
-        assert!(!formal.accepts_cells(&actual, &m, &args));
+        assert!(!formal.accepts_cells(&actual, &m, &args, |_, _| false));
 
         // One branch still has 1, but the other stored 3. Neither the join
         // nor a write through another parameter can rely on the first store.
         m.iterator_hash_reads.intersect(&after_one);
-        assert!(!formal.accepts_cells(&actual, &m, &args));
+        assert!(!formal.accepts_cells(&actual, &m, &args, |_, _| false));
         m.iterator_hash_reads = after_one;
         m.iterator_hash_reads.edit_cell(&m.expressions.borrow(), possible_alias, Value::int(3), true);
-        assert!(!formal.accepts_cells(&actual, &m, &args));
+        assert!(!formal.accepts_cells(&actual, &m, &args, |_, _| false));
     }
 
     #[test]
@@ -491,5 +559,31 @@ mod tests {
         };
         assert!(contracts.learn(&write).is_ok());
         assert_eq!(contracts.writable(7).next(), Some(&write.path));
+    }
+
+    #[test]
+    fn argument_aliases_use_one_graph_and_keep_their_own_demand_roots() {
+        let (root, state) = State::default().allocate("Owner", "Instance", IndexMap::new(), vec![]);
+        let (child, state) = state.allocate("Item", "Instance", IndexMap::new(), vec![]);
+        let state = state.write(&root, "@child", child.clone()).unwrap()
+            .write(&child, "@owner", root.clone()).unwrap();
+        let args = [child.clone(), root.clone(), child.clone()];
+        let reads = BTreeMap::from([(2, BTreeSet::from([vec!["@owner".into()]]))]);
+        let (graph, inputs) = Graph::capture_inputs(
+            &state, &root, &[vec!["@child".into()]], &args, Some(&reads), false, |_| None,
+        ).unwrap();
+        assert_eq!(graph.argument_roots, [(0, 1), (1, 0), (2, 1)]);
+        let mut isolated = State::default();
+        let (parent, formal) = graph.bind(&mut isolated, 10, 1, &inputs);
+        let item = formal.reference(1);
+        assert_eq!(isolated.object(&parent).unwrap().ivars["@child"], item);
+        assert_eq!(isolated.object(&item).unwrap().ivars["@owner"], parent);
+        let Err(Failure::NeedProjection(demand)) = formal.check(&item, "@value", false) else {
+            panic!("read did not reach the actual argument");
+        };
+        assert_eq!(demand.argument, Some(0));
+        assert_eq!(demand.path, ["@value"]);
+        assert!(matches!(formal.check(&item, "@value", true), Err(Failure::Refusal(_))));
+        assert_eq!(formal.result(&item), Some(crate::native_results::projected_object(Some(0), &[])));
     }
 }
