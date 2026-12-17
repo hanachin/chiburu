@@ -298,7 +298,6 @@ struct RestartEntry {
     throw_targets: BTreeSet<Rc<str>>,
     limits: (u64, usize),
     nested_arrays: bool,
-    share_recursive_headers_in_discovery: bool,
     heap: heap_strings::Facts,
     discovered: BTreeMap<u64, bool>,
     before: expr::Expressions,
@@ -306,7 +305,6 @@ struct RestartEntry {
     functions: Vec<Function>,
     visits: u64,
     byte_sharing_used: bool,
-    recursive_headers_used: bool,
 }
 
 const MAX_RESTART_INPUT_EXPRESSIONS: usize = 256;
@@ -337,7 +335,6 @@ impl RestartEntry {
             throw_targets: function.throw_targets.clone(),
             limits: (caller.node_budget, caller.branch_budget),
             nested_arrays: caller.nested_shared_arrays,
-            share_recursive_headers_in_discovery: caller.share_recursive_headers_in_discovery,
             heap: caller.heap_strings.borrow().clone(),
             discovered: BTreeMap::new(),
             before: arena.clone(),
@@ -345,7 +342,6 @@ impl RestartEntry {
             functions: Vec::new(),
             visits: 0,
             byte_sharing_used: false,
-            recursive_headers_used: false,
         })
     }
 
@@ -353,7 +349,6 @@ impl RestartEntry {
         if !Rc::ptr_eq(&self.world, &caller.world.snapshot) || !caller.world.dispatch_unchanged()
             || self.limits != (caller.node_budget, caller.branch_budget)
             || self.nested_arrays != caller.nested_shared_arrays
-            || self.share_recursive_headers_in_discovery != caller.share_recursive_headers_in_discovery
             || caller.native_admission.borrow().revision != 0
             || self.heap != *caller.heap_strings.borrow()
             || self.discovered.iter().any(|(rid, found)| caller.discovered_native_methods.contains(rid) != *found)
@@ -395,9 +390,7 @@ impl RestartEntry {
         registry.functions = functions;
         registry.reuse.restart_hits += 1;
         registry.reuse.instruction_visits_saved += self.visits;
-        let mut admission = caller.native_admission.borrow_mut();
-        admission.recursive_byte_sharing_used |= self.byte_sharing_used;
-        admission.shared_recursive_headers_used |= self.recursive_headers_used;
+        caller.native_admission.borrow_mut().recursive_byte_sharing_used |= self.byte_sharing_used;
         true
     }
 
@@ -419,11 +412,7 @@ impl RestartEntry {
         self.after = arena.clone();
         self.discovered = discovered;
         self.visits = registry.visits;
-        {
-            let admission = caller.native_admission.borrow();
-            self.byte_sharing_used = admission.recursive_byte_sharing_used;
-            self.recursive_headers_used = admission.shared_recursive_headers_used;
-        }
+        self.byte_sharing_used = caller.native_admission.borrow().recursive_byte_sharing_used;
         self.functions = registry.functions.clone();
         // The cached plans own disjoint read-only expression storage and do
         // not retain the source pass's live arena.
@@ -2691,23 +2680,14 @@ fn invoke_with_encoding(
         // Keep the original reference and prove the body with its widened
         // types, including a runtime encoding when it is already supported.
         let runtime_encoding = m.expressions.borrow().shared_string_retags;
-        // Discovery can analyze both kinds with a shared String header.
-        // The compact pass rechecks the ordinary call signatures for code generation.
-        let shared_discovery_header = m.share_recursive_headers_in_discovery;
+        // The entry and its recursive calls can see the same String via
+        // different aliases. Borrow its live header at both boundaries,
+        // including when this call happens to know its encoding.
         let mut widened = false;
         for kind in &mut kinds {
             let shared = match *kind {
-                Kind::RetaggableBytes(_) if runtime_encoding => Kind::RetaggableBytes(Types::OPTIONAL_BYTES),
-                Kind::Bytes { .. } | Kind::BytesWithRuntimeEncoding { .. }
-                    if runtime_encoding && shared_discovery_header =>
-                {
-                    m.native_admission.borrow_mut().shared_recursive_headers_used = true;
-                    Kind::RetaggableBytes(Types::OPTIONAL_BYTES)
-                }
-                Kind::Bytes { .. } | Kind::BytesWithRuntimeEncoding { .. }
-                    if runtime_encoding => Kind::BytesWithRuntimeEncoding {
-                        types: Types::OPTIONAL_BYTES, valid: false, non_binary: false,
-                    },
+                Kind::RetaggableBytes(_) | Kind::Bytes { .. } | Kind::BytesWithRuntimeEncoding { .. }
+                    if runtime_encoding => Kind::RetaggableBytes(Types::OPTIONAL_BYTES),
                 Kind::Bytes { encoding, .. } =>
                     Kind::Bytes { types: Types::OPTIONAL_BYTES, encoding },
                 _ => continue,

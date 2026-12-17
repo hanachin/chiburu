@@ -16,7 +16,6 @@ pub(crate) struct Pass {
     // must be checked with the normal native boundaries before publication.
     pub(crate) compact_request_methods: bool,
     pub(crate) used_discovery_inlining: bool,
-    pub(crate) shared_recursive_headers_used: bool,
     pub(crate) fields: Contracts,
     pub(crate) callback_input_hints: Option<Rc<Cell<usize>>>,
     pub(crate) producer_site_hints: Option<Rc<Cell<usize>>>,
@@ -153,7 +152,6 @@ impl Pass {
 
     pub(crate) fn begin(&mut self) {
         self.observed_recursive_inputs.clear();
-        self.shared_recursive_headers_used = false;
         self.dirty = false;
         self.value_producers_used = false;
         self.environment_projections_used = false;

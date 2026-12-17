@@ -441,6 +441,28 @@ module StaticStringChecks
       end
     RUBY
 
+    cases = ['abc', '海', '', "\xff".b].product(['', '1'])
+    StaticRackChecks.compare('recursive-header', cases, oracle: :cruby, body: <<~'APP') do |manifest|
+      def collect(out, key, depth)
+        if depth == 0
+          key || out['fallback']
+        else
+          collect(out, key[1, key.length], depth - 1)
+        end
+      end
+      def call(env)
+        text = env['PATH_INFO'].b
+        text.force_encoding(Encoding::UTF_8) unless env['QUERY_STRING'].empty?
+        result = collect({'fallback' => text}, text, 1)
+        [200, {}, [result.nil?.to_s, ':', result.to_s.encoding.name, ':', result.to_s.b]]
+      end
+    APP
+      functions = manifest.fetch('native_recursive_functions').select { |f| f['entry'].to_s.end_with?('#collect') }
+      unless functions.one? && functions.first.fetch('arguments')[1] == 'retaggable_string'
+        raise "expected one recursive body borrowing the String header, got #{functions.inspect}"
+      end
+    end
+
     StaticRackChecks.compare('recursive-retag', [['ok', ''], ["\xff".b, ''], ['', '']], oracle: :cruby, body: <<~'APP')
       def retag(value)
         case value

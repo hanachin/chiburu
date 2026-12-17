@@ -36,7 +36,7 @@ struct Group {
     records: im_rc::HashMap<u64, Rc<crate::flow::Record>>,
     end: expr::ArenaCheckpoint,
     heap: heap_strings::Facts,
-    admission_flags: [bool; 6],
+    admission_flags: [bool; 5],
     rejections: Vec<RejectedProjection>,
     functions: Vec<Function>,
     previous_functions: Vec<Function>,
@@ -61,7 +61,6 @@ struct Options {
     projections: bool,
     value_producers: bool,
     compact_request_methods: bool,
-    share_recursive_headers_in_discovery: bool,
 }
 
 #[cfg(test)]
@@ -78,7 +77,6 @@ mod tests {
             projections: true,
             value_producers: true,
             compact_request_methods: true,
-            share_recursive_headers_in_discovery: true,
         };
         let mut new = Options { nested_arrays: true, ..old.clone() };
         assert_eq!(old.mismatch(new.clone(), false, false), Some("analysis_options"));
@@ -89,7 +87,7 @@ mod tests {
         new.value_producers = false;
         assert_eq!(old.mismatch(new, false, true), Some("value_producer_mode"));
 
-        let discovery = Options { share_recursive_headers_in_discovery: false, ..old.clone() };
+        let discovery = Options { compact_request_methods: false, ..old.clone() };
         assert_eq!(discovery.mismatch(old, false, true), Some("analysis_options"));
     }
 
@@ -98,7 +96,6 @@ mod tests {
         let original = Options {
             budgets: (100, 20), work_window: Some(50), rack_binary: false, nested_arrays: false,
             projections: true, value_producers: true, compact_request_methods: true,
-            share_recursive_headers_in_discovery: true,
         };
         let compatible = |nodes, branches, window, spent, visits| {
             let mut later = Options { budgets: (nodes, branches), work_window: window, ..original.clone() };
@@ -125,7 +122,6 @@ impl Options {
             projections: m.environment_projections,
             value_producers: m.value_producers,
             compact_request_methods: m.native_admission.borrow().compact_request_methods,
-            share_recursive_headers_in_discovery: m.share_recursive_headers_in_discovery,
         }
     }
 
@@ -158,9 +154,9 @@ impl Options {
     }
 }
 
-fn admission_flags(pass: &native_admission::Pass) -> [bool; 6] {
+fn admission_flags(pass: &native_admission::Pass) -> [bool; 5] {
     [pass.value_producers_used, pass.environment_projections_used, pass.recursive_byte_sharing_used,
-        pass.early_exception_sharing_used, pass.used_discovery_inlining, pass.shared_recursive_headers_used]
+        pass.early_exception_sharing_used, pass.used_discovery_inlining]
 }
 
 fn speculative_counts(pass: &native_admission::Pass) -> [Option<usize>; 3] {
@@ -397,13 +393,12 @@ impl Group {
         arena.replay_tail(&old, &self.end);
         *m.heap_strings.borrow_mut() = self.heap.clone();
         let mut admission = m.native_admission.borrow_mut();
-        let [producer, projection, byte_sharing, exception_sharing, discovery, headers] = self.admission_flags;
+        let [producer, projection, byte_sharing, exception_sharing, discovery] = self.admission_flags;
         admission.value_producers_used |= producer;
         admission.environment_projections_used |= projection;
         admission.recursive_byte_sharing_used |= byte_sharing;
         admission.early_exception_sharing_used |= exception_sharing;
         admission.used_discovery_inlining |= discovery;
-        admission.shared_recursive_headers_used |= headers;
         registry.next_incarnation = incarnation;
         registry.functions = functions;
         registry.rejected_projections.clone_from(&self.rejections);

@@ -807,8 +807,7 @@ fn analyze_passes(
         // happened to finish without a deferred branch, verify it once too.
         let verify_boundaries = result.is_ok() && {
             let pass = admission.borrow();
-            pass.shared_recursive_headers_used
-                || (!pass.compact_request_methods && pass.used_discovery_inlining)
+            !pass.compact_request_methods && pass.used_discovery_inlining
         };
         if verify_boundaries {
             admission.borrow_mut().compact_request_methods = true;
@@ -1012,10 +1011,6 @@ fn analyze_entry(
     m.expressions.borrow_mut().shared_string_writes = shared_string_writes;
     m.expressions.borrow_mut().shared_string_retags = shared_string_retags;
     m.expressions.borrow_mut().shared_collection_freeze = shared_collection_freeze;
-    // Keep one signature policy for the entire pass. Deferring a branch can
-    // request compact admission for the next pass while this one is still running.
-    m.share_recursive_headers_in_discovery = !native_methods.is_empty()
-        && !admission.borrow().compact_request_methods;
     m.discovered_native_methods = native_methods;
     m.expressions.borrow_mut().binding_error_shapes = admission.borrow().binding_error_shapes.clone();
     crate::saved::bind_shared_arrays(&mut m, &admission.borrow().shared_saved_arrays);
