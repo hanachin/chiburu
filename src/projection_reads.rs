@@ -191,6 +191,40 @@ impl Graph {
         Some((Self { objects, parameters }, arguments))
     }
 
+    // A shared field is an input and an output. Its current value must fit
+    // the callee's proof, and every permitted store must fit the caller's
+    // cell, even if the callee raises. Keep the alias graph identical.
+    pub(crate) fn accepts_cells(&self, actual: &Self, machine: &crate::machine::Machine, args: &[Value]) -> bool {
+        use crate::{expr::Types, hash_read_facts::Key, request_environment::Domain};
+
+        if self.parameters != actual.parameters || self.objects.len() != actual.objects.len() {
+            return false;
+        }
+        for (formal, object) in self.objects.iter().zip(&actual.objects) {
+            if formal.class != object.class || formal.path != object.path || formal.frozen != object.frozen
+                || formal.fields.len() != object.fields.len()
+            {
+                return false;
+            }
+            for ((name, field), (key, provided)) in formal.fields.iter().zip(&object.fields) {
+                if name != key { return false; }
+                if field == provided { continue; }
+                let (Some(Field::Cell(i, expected)), Some(Field::Cell(j, domain))) = (field, provided)
+                    else { return false };
+                if i != j || domain.types != Types::INT || domain.exception_shapes() != 0
+                    || domain.union(*expected) != *domain
+                {
+                    return false;
+                }
+                let Some(value) = machine.iterator_hash_reads.get(&args[*i], &Key::Binding, false)
+                    else { return false };
+                let Some(current) = Domain::for_field(machine, value, &Value::Bool(true)) else { return false };
+                if expected.union(current) != *expected { return false; }
+            }
+        }
+        true
+    }
+
     pub(crate) fn fields(&self) -> impl Iterator<Item = &String> {
         self.objects[0].fields.keys()
     }
@@ -380,6 +414,43 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_cells_check_both_the_incoming_value_and_the_allowed_writes() {
+        use crate::{expr::{Expr, Types}, machine::Machine, request_environment::{self, Domain}, world::World};
+        let world = World::new(serde_json::json!({"objects":[],"ireps":[],"classes":{},"methods":{}})).unwrap();
+        let mut m = Machine::new(world).unwrap();
+        let integer = |n| Domain::for_field(&m, &Value::int(n), &Value::Bool(true)).unwrap();
+        let common = integer(1).union(integer(2));
+        let caller = common.union(integer(3));
+        let other = common.union(integer(4));
+        let (root, state) = m.state.allocate("Counter", "Instance", IndexMap::new(), vec![]);
+        let parameter = || m.expressions.borrow_mut().fresh(Expr::HeapParameter { values: Types::INT }, Types::HASH);
+        let (pointer, possible_alias) = (parameter(), parameter());
+        let capture = |domain| {
+            let state = state.write(&root, "@n", request_environment::cell(pointer.clone(), domain)).unwrap();
+            Graph::capture(&state, &root, &[vec!["@n".to_owned()]], |_| None).unwrap()
+        };
+        let (actual, args) = capture(caller);
+        let (formal, _) = capture(common);
+        let (writes_four, _) = capture(other);
+        assert!(!formal.accepts_cells(&actual, &m, &args));
+        m.iterator_hash_reads.edit_cell(&m.expressions.borrow(), pointer.clone(), Value::int(1), true);
+        assert!(formal.accepts_cells(&actual, &m, &args));
+        assert!(!writes_four.accepts_cells(&actual, &m, &args));
+
+        let after_one = m.iterator_hash_reads.clone();
+        m.iterator_hash_reads.edit_cell(&m.expressions.borrow(), pointer.clone(), Value::int(3), true);
+        assert!(!formal.accepts_cells(&actual, &m, &args));
+
+        // One branch still has 1, but the other stored 3. Neither the join
+        // nor a write through another parameter can rely on the first store.
+        m.iterator_hash_reads.intersect(&after_one);
+        assert!(!formal.accepts_cells(&actual, &m, &args));
+        m.iterator_hash_reads = after_one;
+        m.iterator_hash_reads.edit_cell(&m.expressions.borrow(), possible_alias, Value::int(3), true);
+        assert!(!formal.accepts_cells(&actual, &m, &args));
+    }
 
     #[test]
     fn omitted_fields_are_not_missing_fields_and_activations_own_demands() {

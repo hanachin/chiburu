@@ -2659,6 +2659,7 @@ fn invoke_with_encoding(
             }
         }
     }
+    let field_inputs = args.len()..args.len() + field_arguments.len();
     let mut shared_early_exception = false;
     if let Some(projection) = &projection {
         kinds.extend(projection.graph.parameters.iter().cloned());
@@ -2754,7 +2755,10 @@ fn invoke_with_encoding(
         f.rid == call.rid
             && f.entry == call.entry
             && f.receiver_kind == receiver_kind
-            && f.projection == projection
+            && (f.projection == projection || projected_environment && f.body.is_some()
+                && f.projection.as_ref().zip(projection.as_ref()).is_some_and(|(formal, actual)|
+                    formal.class == actual.class && formal.field == actual.field && formal.observed == actual.observed
+                    && formal.graph.accepts_cells(&actual.graph, m, &args[field_inputs.clone()])))
             && f.environment == environment
             && f.learned_environment == learned_environment
             && f.source_arity == source_arity
@@ -2775,7 +2779,7 @@ fn invoke_with_encoding(
     };
     let (found, previous_exclusions) = {
         let registry = m.recursive_methods.borrow();
-        let mut matches = registry.functions.iter().filter(|f| compatible(f) && f.kinds == kinds);
+        let mut matches = registry.functions.iter().filter(|f| f.kinds == kinds && compatible(f));
         let first = matches.next();
         // An already analyzed body is usable only if it excluded every
         // snapshot object whose contents the caller cannot rely on.
