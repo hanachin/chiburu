@@ -62,6 +62,15 @@ impl Demands {
         self.0.as_ref()?.borrow().get(&id).cloned()
     }
 
+    pub(super) fn collect_tests(&self, id: ExprId, out: &mut Vec<IntegerTest>) {
+        let Some(slots) = &self.0 else { return };
+        let slots = slots.borrow();
+        let Some(access) = slots.get(&id) else { return };
+        for (test, _) in &access.tests {
+            if !out.contains(test) { out.push(test.clone()); }
+        }
+    }
+
     pub(crate) fn permits(&self, id: ExprId, actual: Domain) -> bool {
         let Some(slots) = &self.0 else { return false };
         slots.borrow().get(&id).is_some_and(|access| !access.read

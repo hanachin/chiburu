@@ -79,7 +79,25 @@ A method that takes a collection and a string and calls itself directly may rece
 
 For example, a method that starts by setting `@status = 500` can ignore whether the previous value was 201 or 409. A method that only tests `@status >= 400` can share a folded comparison when every candidate gives the same answer. Reading the value itself requires [checking the input range](../src/projection_reads.rs). All possible writes must fit the caller’s domain, including writes on exceptional exits. A recursive call whose proof is still open cannot establish that the old value is unused.
 
-Suppose a field in the caller admits `1, 2, 3` and the last assignment set it to `1`. A body proved for `1, 2` can read that field if its writes also fit the caller’s range. A write through an alias or a branch join can invalidate the known value. The analyzer looks for a compatible body among those already checked when it encounters each call. The order of calls can therefore affect the number of specializations even for the same set of inputs.
+Suppose a field in the caller admits `1, 2, 3` and the last assignment set it to `1`. A body proved for `1, 2` can read that field if its writes also fit the caller’s range. A write through an alias or a branch join can invalidate the known value.
+
+### Partitioning specializations by object graph
+
+[Input set analysis](../src/recursive_methods/input_sets.rs) records the receiver and arguments of each call together, including calls that reused a body. [Graph normalization](../src/projection_reads/inputs.rs) uses the paths the method reads or writes and the indices assigned to objects within that call. For example, `f(a, a)` and `f(a, b)` have different graphs when `a` and `b` are distinct, even with equal field values. Cycles, classes, frozen state, missing fields and explicit `nil` are also significant.
+
+For a fixed graph structure and call context, each row holds the values that can vary together. Read-only integer and boolean fields become parameters only when they differ within the group. More than six read-only integers can use a bounded interval. Strings with different encodings can share a body when the runtime can read the encoding. Existing shared cells retain their contracts.
+
+Suppose a method tests `@status >= 400` and assigns `500` on another path. With initial values of `409` and `411`, the test is true both before and after the write. For fresh cells, the analyzer can check both calls with the candidate set `409, 411, 500`. An initial value of `201` stays in a separate group because the test can give either result. Each object keeps its own value and storage.
+
+The [partition search](../src/recursive_methods/input_sets/minimum.rs) separates rows by the outcomes of observed cell comparisons. Within each such set, it finds the fewest groups that keep every cell within six candidate integers. The search starts at the largest lower bound across columns and tries assigning whole rows with increasing group counts. Identical input sets and tests give the same search order. The solver skips sets exceeding 64 rows or exhausting its search budget.
+
+Minimality applies to the observed input set under the fixed graph structure, call context, comparison tests and available representations. The analyzer verifies calls, returns, writes and exceptions against the proposed body. The number of specializations in other methods and final Wasm size are outside this objective.
+
+Arrays and hashes retain their proven boundary types and sharing relationships without recursively expanding their contents. Integer and String positional arguments participate in the row when [callee preflight](../src/projection_reads/callees.rs) selects object inputs. Other boundaries keep the positional argument kinds fixed.
+
+[Pass scheduling](../src/application.rs) tries the proposed partitions on the next pass. Even a completed entry can get one more analysis when a proposal could reduce the observed body count. This can share a pass with heap encoding refinement. The compiler accepts this extra analysis only when dependencies close, the application has fewer native bodies, and the new pass visits no more instructions than the completed pass. Cumulative analysis work includes both passes.
+
+The manifest lists the record, observed row count and proposed group count for each plan in `native_admission.graph_partitions`. Count the bodies in `native_recursive_functions` to measure actual specialization. When present, `graph_partition_replay` reports instruction visits before and after an accepted replay.
 
 ### Exception types and per-call results
 

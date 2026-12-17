@@ -19,6 +19,7 @@ use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}, rc::Rc};
 
 mod callback_inputs;
 mod cell_demands;
+pub(crate) mod input_sets;
 pub(crate) use callback_inputs::entry_key;
 pub(crate) mod partitions;
 mod restart;
@@ -31,6 +32,7 @@ pub(crate) enum Kind {
     BytesWithRuntimeEncoding { types: Types, valid: bool, non_binary: bool },
     RetaggableBytes(Types),
     Int,
+    FiniteInt(crate::projection_reads::inputs::Values),
     ProjectedInt { types: Types, low: i64, high: i64 },
     Bool,
     LiteralBool(bool),
@@ -52,7 +54,7 @@ impl Kind {
         matches!(self, Self::Params | Self::Heap(..) | Self::FreshHeap(..))
     }
 
-    fn bytes(&self) -> Option<Types> {
+    pub(crate) fn bytes(&self) -> Option<Types> {
         match self {
             Self::Bytes { types, .. } | Self::ProjectedBytes { types, .. } => Some(*types),
             Self::LiteralBytes { .. } => Some(Types::BYTES),
@@ -243,6 +245,7 @@ pub(crate) struct Function {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Registry {
     pub functions: Vec<Function>,
+    pub(crate) input_samples: input_sets::Samples,
     pub visits: u64,
     pub budget: u64,
     // Monotone evidence across the whole solve, including unsuccessful probes.
@@ -616,6 +619,7 @@ impl Function {
                 Kind::Bytes { types: Types::BYTES, .. } => "bytes",
                 Kind::Bytes { types: Types::NIL, .. } => "nil",
                 Kind::Bytes { .. } => "optional_bytes",
+                Kind::FiniteInt(_) => "finite_integer",
                 Kind::Int | Kind::ProjectedInt { .. } => "bounded_integer",
                 Kind::ProjectedBytes { .. } => "projected_bytes",
                 Kind::LiteralBytes { .. } => "literal_bytes",
@@ -1383,7 +1387,7 @@ fn formal(m: &Machine, kind: &Kind) -> (ExprId, Value) {
         Kind::Bytes { types, .. } | Kind::ProjectedBytes { types, .. } => *types,
         Kind::LiteralBytes { .. } => Types::BYTES,
         Kind::BytesWithRuntimeEncoding { types, .. } | Kind::RetaggableBytes(types) => *types,
-        Kind::Int => Types::INT,
+        Kind::Int | Kind::FiniteInt(_) => Types::INT,
         Kind::ProjectedInt { types, .. } => *types,
         Kind::Bool | Kind::LiteralBool(_) => Types::BOOL,
         Kind::LiteralSymbol(_) | Kind::LiteralClass(_) | Kind::ExceptionClass(_) | Kind::SavedArgument(_) | Kind::InstanceArgument(_) => Types::NIL,
@@ -1421,6 +1425,8 @@ fn formal(m: &Machine, kind: &Kind) -> (ExprId, Value) {
             vec![value],
             types,
         )
+    } else if let Kind::FiniteInt(values) = kind {
+        crate::integer_limits::IntegerDomain::Finite(*values).annotate(&mut arena, value, types)
     } else if let Kind::ProjectedInt { low, high, .. } = kind {
         arena.apply(expr::PureOp::BoundedInteger { low: *low, high: *high }, vec![value], types)
     } else if let Kind::LiteralBytes { encoding, bytes } = kind {
@@ -2001,7 +2007,8 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
                 field_domains.entry(path.clone()).or_insert(None);
             }
             drop(admission);
-            match crate::instance_projection::prepare_fields(candidate, &call.receiver, &paths, &field_domains) {
+            let mut fresh = Vec::new();
+            match crate::instance_projection::prepare_fields(candidate, &call.receiver, &paths, &mut fresh, &field_domains) {
                 Ok(pending) => pending_allocations.extend(pending),
                 Err(Failure::Refusal(error)) => {
                     let reason = format!("{}: source field transport: {error}", call.entry.as_deref().unwrap_or("request projection"));
@@ -2024,7 +2031,15 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
                 }
                 return Ok(None);
             }
-            Target::ProjectedEnvironment(projection, out, fields)
+            if candidate.expressions.borrow().shared_string_retags {
+                let admission = m.native_admission.borrow();
+                if let Some(plan) = admission.input_sets.get(&call.rid) {
+                    for (input, (kind, _)) in out.inputs.iter().zip(&mut out.arguments) {
+                        if let Input::Header(key, _) = input { plan.apply_header(key, kind); }
+                    }
+                }
+            }
+            Target::ProjectedEnvironment(projection, out, fields, fresh)
         } else {
             Target::LearnedEnvironment(out)
         };
@@ -2499,7 +2514,7 @@ enum Target {
     Instance(Projection, Binding, Kind, Value, Vec<Value>),
     Environment(EnvironmentCall),
     LearnedEnvironment(EnvironmentCall),
-    ProjectedEnvironment(Projection, EnvironmentCall, Vec<Value>),
+    ProjectedEnvironment(Projection, EnvironmentCall, Vec<Value>, Vec<crate::projection_reads::inputs::Fresh>),
     Span(Span, Vec<(Kind, Value)>),
     StringProducer(Kind, Value),
     ValueProducer(Vec<(Kind, Value)>),
@@ -2601,12 +2616,14 @@ fn invoke_with_encoding(
     let mut rack_continuation = None;
     let span = match &target { Target::Span(span, ..) => Some(*span), _ => None };
     let mut field_arguments = Vec::new();
-    let (projection, binding, projected_arguments, request) = match target {
+    let mut fresh = Vec::new();
+    let (mut projection, binding, projected_arguments, request) = match target {
         Target::Instance(projection, binding, kind, value, fields) => {
             field_arguments = fields;
             (Some(projection), Some(binding), vec![(kind, value)], None)
         }
-        Target::ProjectedEnvironment(projection, request, fields) => {
+        Target::ProjectedEnvironment(projection, request, fields, cells) => {
+            fresh = cells;
             field_arguments = fields;
             (Some(projection), None, vec![], Some(request))
         }
@@ -2725,6 +2742,11 @@ fn invoke_with_encoding(
             }
         }
     }
+    let sample = if let Some(p) = projection.as_mut().filter(|_| projected_environment && receiver_kind.is_none()) {
+        input_sets::Sample::prepare(m, call, p, &mut field_arguments, &fresh, &mut kinds, &args,
+            &environment_inputs, &borrow, active_exception, distinct_exception_roots,
+            !exception_arguments || ambient_independent, &throw_targets)?
+    } else { None };
     let field_inputs = args.len()..args.len() + field_arguments.len();
     let mut incoming_cases = None;
     let mut shared_early_exception = false;
@@ -3150,6 +3172,11 @@ fn invoke_with_encoding(
             }
             return Ok(None);
         }
+    }
+    if let Some(sample) = sample {
+        let mut registry = m.recursive_methods.borrow_mut();
+        let Registry { functions, input_samples, .. } = &mut *registry;
+        input_samples.add(sample, &functions[id]);
     }
     if shared_early_exception {
         m.native_admission.borrow_mut().early_exception_sharing_used = true;

@@ -17,7 +17,7 @@ pub(crate) const MINIMUM: i128 = -(1 << 60);
 pub(crate) const MAXIMUM: i128 = (1 << 60) - 1;
 pub(crate) const FINITE_LIMIT: usize = 6;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum IntegerDomain {
     Range(i64, i64),
     // Sorted distinct choices, padded with copies of the last choice.

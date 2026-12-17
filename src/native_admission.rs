@@ -32,6 +32,9 @@ pub(crate) struct Pass {
     pub(crate) environment: std::collections::BTreeMap<u64, crate::request_environment::Keys>,
     environment_callers: BTreeMap<u64, BTreeSet<u64>>,
     pub(crate) declined_wide_environment: BTreeSet<u64>,
+    pub(crate) input_sets_disabled: bool,
+    pub(crate) graph_replay: Option<crate::recursive_methods::input_sets::Table>,
+    pub(crate) input_sets: crate::recursive_methods::input_sets::Table,
     pub(crate) partitions: crate::recursive_methods::partitions::Table,
     pub(crate) early_exception_arguments: crate::recursive_methods::ExceptionGroups,
     pub(crate) early_exception_sharing_used: bool,
@@ -94,6 +97,8 @@ impl Pass {
             && self.environment == other.environment
             && self.environment_callers == other.environment_callers
             && self.declined_wide_environment == other.declined_wide_environment
+            && self.input_sets_disabled == other.input_sets_disabled
+            && self.input_sets == other.input_sets
             && self.partitions == other.partitions
             && self.early_exception_arguments == other.early_exception_arguments
             && self.early_exception_sharing_disabled == other.early_exception_sharing_disabled
@@ -123,6 +128,7 @@ impl Pass {
                     && self.environment.get(&id) == recorded.environment.get(&id)
                     && self.recursive_saved_exclusions.get(&id) == recorded.recursive_saved_exclusions.get(&id)
                     && self.declined_wide_environment.contains(&id) == recorded.declined_wide_environment.contains(&id)
+                    && self.input_sets.get(&id) == recorded.input_sets.get(&id)
                     && self.partitions.get(&id) == recorded.partitions.get(&id)
                     && self.early_exception_arguments.get(&id) == recorded.early_exception_arguments.get(&id)
                     && self.field_domains.get(&id) == recorded.field_domains.get(&id)
@@ -154,12 +160,23 @@ impl Pass {
     }
 
     pub(crate) fn begin(&mut self) {
+        self.graph_replay = None;
         self.observed_recursive_inputs.clear();
         self.dirty = false;
         self.value_producers_used = false;
         self.environment_projections_used = false;
         self.recursive_byte_sharing_used = false;
         self.early_exception_sharing_used = false;
+    }
+
+    pub(crate) fn retry_without_input_sets(&mut self, error: &Failure) -> bool {
+        if self.input_sets.is_empty() || !matches!(error, Failure::Refusal(_) | Failure::Budget(_)) {
+            return false;
+        }
+        self.input_sets.clear();
+        self.input_sets_disabled = true;
+        self.revision += 1;
+        true
     }
 
     pub(crate) fn retry_without_early_exception_sharing(&mut self, error: &Failure) -> bool {
@@ -361,6 +378,7 @@ impl Pass {
                 .map(|(&record, values)| (record, values.len())).collect::<BTreeMap<_, _>>(),
             "recursive_saved_sharing_disabled": self.recursive_saved_sharing_disabled,
             "inlined_producer_sites": self.inlined_producer_sites,
+            "graph_partitions": crate::recursive_methods::input_sets::report(&self.input_sets),
             "fields": self.fields.report()})
     }
 

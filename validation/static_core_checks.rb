@@ -659,6 +659,122 @@ module StaticCoreChecks
     end
   end
 
+  def self.check_ordered_inputs
+    scenarios = %w[a skip].product(%w[read update other fail stop predicate])
+    # One input straddles the threshold after the store. The other three
+    # may share a body while retaining their different values on reads.
+    %w[abcd dbca abcdefgh hgfedcba].each do |order|
+      values = [201, 409, 411, 503, 420, 430, 440, 450].first(order.size)
+      init = order.chars.sort.zip(values).map { |name, n| "#{name} = Handler.new(env, #{n})" }
+      calls = order.chars.map { |name| "result_#{name} = #{name}.outer(:read)" }
+      results = order.chars.sort.flat_map { |name| ["result_#{name}.to_s", "#{name}.value.to_s"] }
+      StaticRackChecks.compare("field-order-#{order}", scenarios, oracle: :cruby, body: <<~APP) do |manifest|
+        class Handler
+          def initialize(env, value)
+            @env = env
+            @value = value
+          end
+
+          def outer(keep)
+            return -1 if @env['PATH_INFO'] == 'skip'
+            return -2 if @env['QUERY_STRING'] == 'stop'
+            inner(keep)
+          rescue ArgumentError
+            7
+          end
+
+          def inner(keep)
+            key = @env['QUERY_STRING'].to_s
+            return @value if keep == :read && key == 'read'
+            return check ? 1 : 2 if key == 'predicate'
+            @value = 500
+            raise ArgumentError if key == 'fail'
+            return @value if key == 'update'
+            42
+          end
+
+          def check
+            @value >= 400
+          end
+
+          def value
+            @value
+          end
+        end
+
+        def call(env)
+          #{init.join("\n")}
+          #{calls.join("\n")}
+          [200, {}, [#{results.join(', ')}, a.check.to_s]]
+        end
+      APP
+        functions = manifest.fetch('native_recursive_functions')
+        %w[outer inner].each do |name|
+          count = functions.count { |f| f.fetch('entry').end_with?("Handler##{name}") }
+          # With seven high values and a common store, two finite sets
+          # are necessary even though all comparisons fold the same way.
+          expected = order.size == 4 ? 2 : 3
+          raise "#{order} #{name} expected #{expected} input groups, got #{count}" unless count == expected
+        end
+      end
+    end
+  end
+
+  def self.check_graph_inputs
+    # Eight different int values exceed the finite-set capacity. Traversing
+    # a cycle must find the original node. Equal roots are a separate shape.
+    [%w[01234567 distinct], %w[76543210 distinct], %w[37250614 mixed]].each do |order, mode|
+      calls = order.chars.map(&:to_i).map do |i|
+        right = mode == 'mixed' && i.odd? ? 'a' : 'b'
+        <<~RUBY
+          a = Link.new(#{10 + i}, #{i.even?})
+          b = Link.new(#{20 + (i * 3 + 1) % 8}, #{i.odd?})
+          a.link(b)
+          b.link(a)
+          y#{i} = visit.run(a, #{right}, key, #{i + 1})
+        RUBY
+      end
+      # Make outlining profitable even after charging for all inputs.
+      branches = 12.times.map { |i| "return #{i} if key == 'skip#{i}'" }
+      cases = %w[path].product(%w[first second flag other skip7])
+      StaticRackChecks.compare("graph-#{order}", cases, oracle: :cruby, body: <<~APP) do |manifest|
+        class Link
+          attr_reader :value, :flag, :child
+          def initialize(value, flag)
+            @value = value
+            @flag = flag
+          end
+
+          def link(other)
+            @child = other
+          end
+        end
+        class Visit
+          def run(left, right, key, n)
+            #{branches.join("\n")}
+            return left.child.child.value if key == 'first'
+            return right.value if key == 'second'
+            return left.flag ? 1 : 0 if key == 'flag'
+            left.value + right.value + n
+          end
+        end
+        def call(env)
+          key = env['QUERY_STRING'].to_s
+          visit = Visit.new
+          #{calls.join("\n")}
+          [200, {}, [#{8.times.map { |i| "y#{i}.to_s" }.join(', ')}]]
+        end
+      APP
+        functions = manifest.fetch('native_recursive_functions')
+        bodies = functions.select { |f| f['entry'].to_s.end_with?('Visit#run') }
+        expected = mode == 'mixed' ? 2 : 1
+        raise "#{order} expected #{expected} graph groups, got #{bodies.size}" unless bodies.size == expected
+        groups = manifest.fetch('native_admission').fetch('graph_partitions')
+        raise "#{order} missing graph partition proof" unless groups.sum { |g| g.fetch('groups') } == expected
+      end
+    end
+  end
+
   def self.check_context_errors
     cases = %w[type range arg other].product(%w[plain skip raise])
     StaticRackChecks.compare('shared-error-rows', cases, oracle: :cruby, body: <<~'APP') do |manifest|
@@ -918,6 +1034,8 @@ module StaticCoreChecks
 
   def self.run
     check_context_fields
+    check_ordered_inputs
+    check_graph_inputs
     check_context_errors
     check_object_inputs
     check_object_input_fallback

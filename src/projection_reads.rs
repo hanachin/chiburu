@@ -5,6 +5,7 @@ use indexmap::IndexMap;
 use std::{collections::{BTreeMap, BTreeSet, HashMap}, rc::Rc};
 
 pub(crate) mod callees;
+pub(crate) mod inputs;
 
 pub(crate) type Path = Vec<String>;
 pub(crate) type ArgumentReads = BTreeMap<usize, BTreeSet<Path>>;

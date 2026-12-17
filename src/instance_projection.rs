@@ -242,6 +242,7 @@ impl Projection {
 /// demanded by the analyzed source may be replaced by runtime cells.
 pub(crate) fn prepare_fields(
     machine: &mut Machine, receiver: &Value, paths: impl IntoIterator<Item = impl AsRef<[String]>>,
+    fresh: &mut Vec<crate::projection_reads::inputs::Fresh>,
     domains: &std::collections::BTreeMap<crate::projection_reads::Path, Option<crate::request_environment::Domain>>,
 ) -> Result<Vec<crate::runtime_hashes::Allocation>, crate::builtins::Failure> {
     let mut allocations = Vec::new();
@@ -300,6 +301,12 @@ pub(crate) fn prepare_fields(
         let (binding, allocation) = crate::request_environment::prepare_cell(
             machine, &value, present, domain,
         );
+        if domain.candidates().is_some() {
+            let (pointer, _) = crate::request_environment::shared(&binding).unwrap();
+            fresh.push(crate::projection_reads::inputs::Fresh {
+                pointer: pointer.clone(), owner: owner.clone(), field: field.clone(),
+            });
+        }
         crate::runtime_hashes::mark_escape(machine, &value);
         machine.state = machine.state.write(&owner, field, binding)?;
         allocations.push(allocation);

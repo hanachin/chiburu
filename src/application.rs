@@ -854,6 +854,8 @@ fn analyze_passes(
             // A shared result may be too broad for an operation the inline
             // caller could prove separately on each source path.
             Err(error @ Failure::Refusal(_))
+                if admission.borrow_mut().retry_without_input_sets(error) => true,
+            Err(error @ Failure::Refusal(_))
                 if admission.borrow_mut().retry_without_early_exception_sharing(error) => true,
             Err(Failure::Refusal(_)) if value_producers && admission.borrow().value_producers_used => {
                 value_producers = false;
@@ -880,7 +882,8 @@ fn analyze_passes(
         let sharing_restart = !source_restart && !reuse_restart && !inline_saved_array_on_refusal
             && result.as_ref().is_err_and(|error| {
                 let mut state = admission.borrow_mut();
-                state.retry_without_early_exception_sharing(error)
+                state.retry_without_input_sets(error)
+                    || state.retry_without_early_exception_sharing(error)
                     || state.retry_without_recursive_saved_sharing(error)
                     || state.retry_without_recursive_byte_sharing(error)
             });
@@ -957,23 +960,39 @@ fn analyze_passes(
         if !restart {
             let mut application = result?;
             let mut report = admission.borrow().report(pass);
-            // Only retry when a string encoding query can use a narrower domain.
+            // Reuse an encoding replay when possible. A completed entry
+            // remains available if the proposed grouping cannot be proved.
             let bounds = heap_strings.borrow().replay();
-            if let Some(bounds) = bounds {
+            let graphs = admission.borrow_mut().graph_replay.take();
+            if bounds.is_some() || graphs.is_some() {
                 if let Ok(replay_policy) = total_work.constrain_pass(policy) {
-                    let narrowed = Rc::new(std::cell::RefCell::new(bounds));
+                    let encoding = bounds.is_some();
+                    let grouping = graphs.is_some();
+                    let phase = if encoding { "heap_encoding_replay" } else { "graph_partition_replay" };
+                    let narrowed = Rc::new(std::cell::RefCell::new(bounds.unwrap_or_default()));
                     let replay = Rc::new(std::cell::RefCell::new(admission.borrow().clone()));
-                    let candidate = crate::analysis_log::phase(reporter, "heap_encoding_replay", || analyze_entry(
-                        replay_policy, total_work, profiles.for_pass(pass, "heap_encoding_replay"),
+                    if let Some(graphs) = graphs { replay.borrow_mut().input_sets = graphs; }
+                    let candidate = crate::analysis_log::phase(reporter, phase, || analyze_entry(
+                        replay_policy, total_work, profiles.for_pass(pass, phase),
                         &prepared_source, contracts.clone(), receiver.clone(), rack_binary, nested_shared_arrays,
                         shared_string_writes, shared_string_retags, shared_collection_freeze,
                         Rc::new(native_methods.clone()), replay.clone(), narrowed.clone(), reuse.clone(),
                         value_producers, environment_projections, None, &mut None,
                     ));
                     if let Ok(candidate) = candidate {
-                        if !replay.borrow().dirty && narrowed.borrow().respects_bounds() {
+                        if !replay.borrow().dirty && (!encoding || narrowed.borrow().respects_bounds())
+                            && (!grouping || (candidate.plan.native_functions.len() < application.plan.native_functions.len()
+                                && candidate.plan.instruction_visits <= application.plan.instruction_visits))
+                        {
+                            if encoding { report["heap_encoding_replay"] = true.into(); }
+                            if grouping {
+                                report["graph_partition_replay"] = serde_json::json!({
+                                    "before_visits": application.plan.instruction_visits,
+                                    "after_visits": candidate.plan.instruction_visits,
+                                });
+                                report["graph_partitions"] = crate::recursive_methods::input_sets::report(&replay.borrow().input_sets);
+                            }
                             application = candidate;
-                            report["heap_encoding_replay"] = true.into();
                         }
                     }
                 }
@@ -1100,6 +1119,17 @@ fn analyze_entry(
     let mut visits = 0;
     let result = crate::symbolic::analyze_with_log(m, log, &mut visits);
     total_work.charge(visits);
+    if !admission.borrow().input_sets_disabled {
+        let mut pass = admission.borrow_mut();
+        if pass.dirty || result.is_ok() && !pass.compact_request_methods && pass.used_discovery_inlining {
+            crate::recursive_methods::input_sets::observe(&mut pass.input_sets, &native.borrow(), false);
+        } else if result.is_ok() {
+            let mut table = pass.input_sets.clone();
+            if crate::recursive_methods::input_sets::observe(&mut table, &native.borrow(), true) {
+                pass.graph_replay = Some(table);
+            }
+        }
+    }
     if (result.is_err() || admission.borrow().dirty) && !admission.borrow().early_exception_sharing_disabled {
         let direct = std::env::var("CHIBURU_STATIC_SHARE_EXCEPTION_ARGUMENTS").as_deref() != Ok("0");
         crate::recursive_methods::partitions::observe(&mut admission.borrow_mut().partitions, &native.borrow(), direct);

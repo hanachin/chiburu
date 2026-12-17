@@ -36,9 +36,20 @@ impl From<Encoding> for Domain {
 }
 
 impl Domain {
+    pub(crate) fn integers(values: [i64; FINITE_LIMIT]) -> Self {
+        Self { integers: Some(IntegerDomain::Finite(values)), ..Self::cursor() }
+    }
+
+    pub(crate) fn candidates(self) -> Option<[i64; FINITE_LIMIT]> {
+        if self.types != Types::INT || self.errors != 0 { return None; }
+        match self.integers? {
+            IntegerDomain::Finite(values) => Some(values),
+            _ => None,
+        }
+    }
+
     pub(crate) fn finite_integer_predicate(self, predicate: impl Fn(i64) -> bool) -> Option<bool> {
-        if self.types != Types::INT { return None; }
-        let IntegerDomain::Finite(values) = self.integers? else { return None; };
+        let values = self.candidates()?;
         let result = predicate(values[0]);
         values[1..].iter().all(|&v| predicate(v) == result).then_some(result)
     }
@@ -653,7 +664,13 @@ fn shared_error_cases(
 pub(crate) fn write_cell(
     machine: &mut Machine, pointer: Value, value: &Value, domain: Domain, widen: impl FnOnce(Domain) -> Failure,
 ) -> Result<Action, Failure> {
-    write_with_learning(machine, pointer, value, domain, |domain| Err(widen(domain)))
+    // prepare_fields combines the learned writes with each receiver's
+    // own initial value. Including the first receiver here would make
+    // every subsequent comparison depend on the order of callers.
+    write_with_learning(machine, pointer, value, domain, |actual| {
+        let joined = domain.union(actual);
+        Err(widen(if joined.types == Types::INT && joined.errors == 0 { actual } else { joined }))
+    })
 }
 
 fn write_with_learning(
@@ -702,7 +719,7 @@ fn write_with_learning(
     if let Some(frame) = &target.native_frame { frame.cell_demands.write(&pointer, actual); }
     let joined = domain.union(actual);
     if joined != domain {
-        learn(joined)?;
+        learn(actual)?;
     }
     crate::runtime_hashes::mark_escape(target, &value);
     // The original exception now names the same runtime object through
@@ -788,7 +805,8 @@ pub(crate) fn send_cell(
                     .then(|| (frame.function, Rc::<str>::from(key), frame.environment_learning.clone()))
             });
             let mut provisional = None;
-            let action = match write_with_learning(machine, pointer.clone(), &value, domain, |joined| {
+            let action = match write_with_learning(machine, pointer.clone(), &value, domain, |actual| {
+                let joined = domain.union(actual);
                 let Some((function, key, learning)) = extension else {
                     return Err("shared environment value domain changed".into());
                 };

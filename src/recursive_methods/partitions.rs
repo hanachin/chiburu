@@ -93,7 +93,10 @@ pub(crate) fn observe(table: &mut Table, registry: &Registry, direct: bool) {
         });
         let group = &mut groups[at];
         for case in cases {
-            if group.cases.len() < 16 { group.cases.insert(case.with_code(0)); }
+            // Choose a deterministic subset when a group exceeds the
+            // selector budget, independent of the order of callers.
+            group.cases.insert(case.with_code(0));
+            if group.cases.len() > 16 { group.cases.pop_last(); }
         }
     }
 }
@@ -125,8 +128,9 @@ impl Partitions {
     ) -> Option<Binding> {
         let (index, argument) = column(kinds)?;
         let cases = rows(&argument.shape)?;
-        let group = self.0.iter().find(|g| g.cases.len() >= 2 && g.matches(kinds, index)
-            && cases.iter().all(|c| g.cases.contains(&c.with_code(0))))?;
+        let group = self.0.iter().filter(|g| g.cases.len() >= 2 && g.matches(kinds, index)
+            && cases.iter().all(|c| g.cases.contains(&c.with_code(0))))
+            .min_by_key(|g| (g.cases.len(), &g.cases))?;
         // The incoming status belongs to the caller. Keep its exact
         // subset when mapping it to this body's dense local numbering.
         let map = cases.iter().map(|case| {
