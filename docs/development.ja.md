@@ -24,10 +24,12 @@ rake check:regressions
 | 動的に定義したメソッドの Wasm と CRuby での動作 | `rake check:core` |
 | C 拡張と Wasm 互換実装 | `rake check:extension_adapters` |
 | Wasm の最適化と分岐の合流 | `rake check:optimizer` |
+| 最適化の規則を有限の入力で検査する | `rake 'check:tlc[optimizations]'` |
+| 最適化の前提とコストの関係を証明する | `rake check:tlaps` |
 | Articles API と Sinatra ブログのリリースビルドと HTTP 応答 | `rake check:box_sinatra` |
 | Worker の起動、Wasm インスタンスの共有とリクエストの分離 | `rake check:request_gc` |
 
-`check:box_sinatra` と `check:request_gc` は `check:regressions` とは別に実行します。
+`check:box_sinatra`、`check:request_gc`、`check:tlc`、`check:tlaps` は `check:regressions` とは別に実行します。最後のタスクには別途 TLAPS が必要です。[最適化で何が減り、何が増えるか](optimization-models.ja.md) に、規則を一つ選んで検査し、結果を読む手順があります。
 
 ## ビルドの途中を確認する
 

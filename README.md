@@ -69,6 +69,7 @@ To run this sample on Cloudflare Workers, follow the [Hello deployment guide](ex
 | Check Ruby and gem support | [Ruby compatibility](docs/ruby-compatibility.md) |
 | Understand builds and request handling | [Architecture](docs/architecture.md) |
 | Understand how type analysis determines what stays in Wasm | [Type analysis for request handling](docs/type-analysis.md) |
+| See why a larger Wasm file can execute fewer instructions | [Optimization trade-offs](docs/optimization-models.md) |
 | Follow a Ruby String between Wasm and JavaScript | [Ruby string architecture](docs/strings.md) |
 | Check license terms and notices | [Licenses and third-party software](docs/notices.md) |
 | Develop and validate the compiler | [Development and validation](docs/development.md) |

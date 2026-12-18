@@ -185,8 +185,16 @@ pub(crate) fn analyze_with_log(
         }));
     }
     if let Some((run, rid)) = native_profile { run.native_body(rid, plan.instruction_visits); }
-    if count_native_body {
-        native_registry.borrow_mut().visits += plan.instruction_visits;
+    // Charge expansions even when this body fails or gets discarded.
+    // Callback plans have their own fork counters. Their instruction
+    // visits already flow into the parent plan via nested_analysis_visits.
+    {
+        let mut registry = native_registry.borrow_mut();
+        registry.branch_forks += branches.total as u64;
+        if count_native_body {
+            registry.visits += plan.instruction_visits;
+            registry.body_analyses += 1;
+        }
     }
     let total_visits = plan.instruction_visits + if rack_entry { native_registry.borrow().visits } else { 0 };
     *visits = total_visits;

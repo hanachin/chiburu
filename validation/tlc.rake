@@ -47,6 +47,10 @@ module TlcChecks
     suites = JSON.parse(File.read(MODELS))
     all = suites.values.flatten.uniq
     return all unless selector
+    if selector == 'optimizations'
+      bounds = %w[NativeLocalMoves NativeGraphPartition NativeRecursiveDiscovery NativeRequestDiscovery]
+      return all.select { |model| model.key?('costs') || bounds.include?(model['module']) }
+    end
 
     suites[selector] || all.select { |model| model.values_at('name', 'module').include?(selector) }
   end
@@ -57,21 +61,44 @@ module TlcChecks
     directory = File.join(output, "#{name}-tlc")
     FileUtils.mkdir_p(directory)
     trace = model['trace']
-    trace_report = {}
+    details = {}
     cases = Dir.mktmpdir("chiburu-tlc-") do |working|
       FileUtils.cp(source, working)
-      trace_report = TlcTrace.generate(trace, ROOT, working) if trace
-      ['none', *faults].map { |fault| run_case(working, directory, model, fault, tools) }
+      model.fetch('dependencies', []).each do |dependency|
+        file = File.join(ROOT, 'spec', "#{dependency}.tla")
+        FileUtils.cp(file, working)
+        (details[:dependencies] ||= {})[dependency] = Digest::SHA256.file(file).hexdigest
+      end
+      details.merge!(TlcTrace.generate(trace, ROOT, working)) if trace
+      ['none', *faults].map do |fault|
+        run_case(working, directory, model, fault, tools) { |costs| details[:costs] = costs }
+      end
     end
     report = {
       passed: cases.all? { |test| test.fetch(:passed) },
       cases: cases,
       spec_sha256: Digest::SHA256.file(source).hexdigest,
       scope: scope
-    }.merge(trace_report)
+    }.merge(details)
     File.write(File.join(output, "#{name}-tlc-summary.json"), JSON.pretty_generate(report) + "\n")
     puts "#{name} #{JSON.generate(report)}"
     report.fetch(:passed)
+  end
+
+  # Keep a witness of growth for each coordinate in the unmodified model.
+  # Only faults and correctness assertions determine the test outcome.
+  def self.summarize_costs(log)
+    rows = log.scan(/<<\s*"cost",\s*"([^"]+)",\s*"([^"]+)",\s*([\d,\s]+)>>/)
+    rows.each_with_object({}) do |(rule, metric, values), result|
+      before, after, *input = values.split(',').map { |n| Integer(n) }
+      delta = after - before
+      entry = ((result[rule] ||= {})[metric] ||= { min: delta, max: delta })
+      entry[:min] = [entry[:min], delta].min
+      entry[:max] = [entry[:max], delta].max
+      if delta.positive? && delta == entry[:max]
+        entry[:witness] = { input: input, before: before, after: after }
+      end
+    end
   end
 
   def self.run_case(working, output, model, fault, tools)
@@ -101,12 +128,32 @@ module TlcChecks
     else
       status.success? && log.include?('No error has been found')
     end
+    if !negative && model['costs']
+      results = summarize_costs(log)
+      yield results
+      passed &&= model.fetch('costs').all? { |rule| results.key?(rule) }
+    end
     counts = log.scan(/([\d,]+) distinct states found/).last
     { fault: fault, negative: negative, passed: passed, distinct_states: counts&.first&.delete(',')&.to_i }
   end
 end
 
 namespace :check do
+  desc 'Prove the unbounded optimization lemmas with TLAPS'
+  task :tlaps do
+    Dir.mktmpdir('chiburu-tlaps-') do |working|
+      proofs = Dir[File.join(TlcChecks::ROOT, 'spec/proofs/*.tla')].sort
+      abort 'Missing optimization proofs' if proofs.empty?
+      FileUtils.cp(proofs, working)
+      proofs.each do |source|
+        name = File.basename(source)
+        out, status = Open3.capture2e(ENV.fetch('TLAPM', 'tlapm'), '--threads', '2', '--nofp', name, chdir: working)
+        puts out
+        abort "Incomplete proof for #{name}" unless status.success? && out.match?(/All [1-9]\d* obligations proved/)
+      end
+    end
+  end
+
   desc 'Run bounded TLC models and their expected counterexamples'
   task :tlc, [:model] do |_, arguments|
     models = TlcChecks.models(arguments[:model])

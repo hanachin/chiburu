@@ -314,6 +314,9 @@ module ChiburuBuild
         direct_release = optimizer_identity(root).nil?
         identity = {'prepared' => digest(prepared), 'baseline' => digest(baseline), 'compiler' => digest(compiler),
                     'settings' => settings, 'release_global_markers' => true, 'direct_release' => direct_release}
+        partitions = ENV.fetch('CHIBURU_GRAPH_PARTITIONS', '1')
+        raise 'CHIBURU_GRAPH_PARTITIONS must be 0 or 1' unless %w[0 1].include?(partitions)
+        identity['graph_partitions'] = partitions
         stamp = File.join(compiled, 'identity.json')
         files = %w[application.wasm manifest.json]
         if !ENV['CHIBURU_NATIVE_ANALYSIS_PROFILE'] && File.file?(stamp) && read_json(stamp) == identity && files.all? { |name| File.file?(File.join(compiled, name)) }
@@ -328,6 +331,7 @@ module ChiburuBuild
         Dir.mktmpdir('.compile-', static) do |temp|
           output = File.join(temp, 'compiled')
           command = [settings, compiler, '--auto', direct_release ? '--static-release' : '--release-global-markers']
+          command << '--no-graph-partitions' if partitions == '0'
           log = File.join(static, 'compile.log')
           begin
             run(command + [prepared, baseline, output], log, root: root)

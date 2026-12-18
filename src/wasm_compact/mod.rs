@@ -323,6 +323,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_tee_saves_one_indexed_instruction_at_either_width() {
+        for (slot, saved) in [(0, 2), (128, 3)] {
+            let locals = "i32 ".repeat(slot + 1);
+            let input = wat::parse_str(format!(
+                r#"(module (func (export "wit_call") (result i32) (local {locals})
+                    i32.const 42 local.set {slot} local.get {slot}))"#
+            ))
+            .unwrap();
+            let module = Module::parse(&input).unwrap();
+            let (output, _) = locals::moves(&module).unwrap();
+            let bytes = output.encode();
+            validate(&bytes).unwrap();
+            assert_eq!(input.len() - bytes.len(), saved);
+            assert_eq!(module.bodies[0].ops.len() - output.bodies[0].ops.len(), 1);
+            assert_eq!(output.bodies[0].ops[1].code, 0x22);
+        }
+    }
+
+    #[test]
+    fn predicate_key_width_is_paid_at_each_consumer() {
+        // NativeBoxedPredicate. Eight one-byte thresholds become five-byte keys.
+        let uses = "i32.const 0 call 0 i32.const 2 i32.gt_u drop ".repeat(8);
+        let input = wat::parse_str(format!(
+            r#"(module (memory 1)
+                (func (param i32) (result i32)
+                  i32.const 4 i32.const 0 local.get 0 i64.load i32.wrap_i64
+                  i32.const 1073741824 i32.eq select)
+                (func (export "wit_call") {uses}))"#
+        ))
+        .unwrap();
+        let module = Module::parse(&input).unwrap();
+        let (candidate, _) = predicates::compact(&module).unwrap();
+        let candidate = candidate.unwrap();
+        let bytes = candidate.encode();
+        validate(&bytes).unwrap();
+        assert_eq!(bytes.len(), input.len() + 20);
+        assert_eq!(candidate.bodies.iter().map(|body| body.ops.len()).min(), Some(4));
+    }
+
+    #[test]
     fn localized_writes_preserve_multi_value_exits() {
         let input = wat::parse_str(
             r#"(module

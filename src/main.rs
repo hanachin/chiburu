@@ -197,6 +197,7 @@ fn run() -> Result<(), String> {
             return fs::write(target, output).map_err(|error| error.to_string());
         }
     }
+    let mut skip_graph_partitions = false;
     let mut capture = false;
     let mut returning = false;
     let mut auto = false;
@@ -209,6 +210,7 @@ fn run() -> Result<(), String> {
     while let Some(arg) = options.next() {
         match arg.as_str() {
             "--capture" => capture = true,
+            "--no-graph-partitions" => skip_graph_partitions = true,
             "--returning" => returning = true,
             "--auto" => auto = true,
             "--static-release" => {
@@ -223,7 +225,7 @@ fn run() -> Result<(), String> {
     }
     let [source, baseline, output] = positional.as_slice() else {
         return Err(
-            "usage: chiburu-analysis [--release-global-markers|--static-release] [--capture] [--auto|--returning] [--verbose] [--log-interval SECONDS] SNAPSHOT.json BASELINE.json OUTPUT_DIRECTORY\n       chiburu-analysis --review-pack|--review-expand SOURCE.json TARGET.json\n       chiburu-analysis --compact-wasm|--compact-generated-wasm|--inline-wasm-calls|--coalesce-wasm-locals|--compact-wasm-dispatch|--compact-wasm-joins|--localize-wasm-globals|--localize-release-globals|--seal-release-globals INPUT.wasm OUTPUT.wasm"
+            "usage: chiburu-analysis [--release-global-markers|--static-release] [--capture] [--auto|--returning] [--no-graph-partitions] [--verbose] [--log-interval SECONDS] SNAPSHOT.json BASELINE.json OUTPUT_DIRECTORY\n       chiburu-analysis --review-pack|--review-expand SOURCE.json TARGET.json\n       chiburu-analysis --compact-wasm|--compact-generated-wasm|--inline-wasm-calls|--coalesce-wasm-locals|--compact-wasm-dispatch|--compact-wasm-joins|--localize-wasm-globals|--localize-release-globals|--seal-release-globals INPUT.wasm OUTPUT.wasm"
                 .into(),
         );
     };
@@ -266,7 +268,9 @@ fn run() -> Result<(), String> {
         .map_err(|error| format!("returning boundary refused: {error}"))?;
         return emit_returning(&dir, reporter, result, None, release);
     }
-    let app = match chiburu_analysis::application::analyze_with_log(snapshot, baseline, reporter) {
+    let app = match chiburu_analysis::application::analyze_with_partitions(
+        snapshot, baseline, reporter, skip_graph_partitions,
+    ) {
         Ok(app) => app,
         Err(Failure::Refusal(reason) | Failure::Budget(reason)) if auto => {
             let (snapshot, baseline) = parse_program()?;
@@ -297,7 +301,9 @@ fn run() -> Result<(), String> {
         let symbols = chiburu_analysis::wasm::Symbols::default();
         let module = chiburu_analysis::wasm::lower(&app, reporter, &symbols)?;
         let manifest = phase(reporter, "release_analysis_storage", || {
-            application_manifest(app, auto, input_hash, baseline_hash)
+            let mut manifest = application_manifest(app, auto, input_hash, baseline_hash)?;
+            manifest["graph_partitions_enabled"] = (!skip_graph_partitions).into();
+            Ok::<_, String>(manifest)
         })?;
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         phase(reporter, "release_allocator_pages", || {

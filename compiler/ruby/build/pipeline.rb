@@ -46,7 +46,7 @@ module ChiburuBuild
       end
       @flags = @options.fetch('flags', {})
       raise ArgumentError, 'compiler flags must be an object' unless @flags.instance_of?(Hash)
-      static_settings=%w[CHIBURU_STATIC_VERBOSE CHIBURU_STATIC_LOG_INTERVAL CHIBURU_STATIC_DIAGNOSTICS CHIBURU_STATIC_PURE_SUMMARIES CHIBURU_STATIC_VALUE_JOINS CHIBURU_STATIC_BLOCK_JOINS CHIBURU_STATIC_HANDLER_JOINS CHIBURU_STATIC_NATIVE_REUSE CHIBURU_STATIC_MAX_NODES CHIBURU_STATIC_MAX_BRANCHES]
+      static_settings=%w[CHIBURU_GRAPH_PARTITIONS CHIBURU_STATIC_VERBOSE CHIBURU_STATIC_LOG_INTERVAL CHIBURU_STATIC_DIAGNOSTICS CHIBURU_STATIC_PURE_SUMMARIES CHIBURU_STATIC_VALUE_JOINS CHIBURU_STATIC_BLOCK_JOINS CHIBURU_STATIC_HANDLER_JOINS CHIBURU_STATIC_NATIVE_REUSE CHIBURU_STATIC_MAX_NODES CHIBURU_STATIC_MAX_BRANCHES]
       @settings = environment.to_h.select { |key,_| key.start_with?('CHIBURU_') && !(%w[CHIBURU_BUILD_OPTIONS CHIBURU_BUILD_PROGRESS]+static_settings).include?(key) }
       @settings.merge!('RUBYOPT'=>environment['RUBYOPT'], 'LANG'=>environment['LANG'], 'LC_ALL'=>environment['LC_ALL'], 'TZ'=>environment['TZ'])
       @paths = %w[core capture prepared checked wat manifest wasm].to_h do |kind|

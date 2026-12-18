@@ -89,6 +89,8 @@ After name resolution, [resolved.rs](../src/wasm_compact/resolved.rs) converts t
 
 [src/wasm_compact/](../src/wasm_compact/) retains instructions, branch targets, locals, and encoded fragments for each function. Candidates share unchanged functions. Rewrites update instruction offsets in the affected regions. Size comparisons account for variable-length integers and section lengths.
 
+For example, moving repeated code into a shared function can save space. Each request that reaches one of those sites now pays for a call. [Optimization trade-offs](optimization-models.md) explains how to distinguish analysis work, deployment size and work per request.
+
 ### Selecting the deployment module
 
 In a standard static build, `ReleasePlan` carries the generated instructions through local coalescing and branch optimization. When Binaryen is enabled, Chiburu optimizes the original module and each `wasm-opt` candidate in Rust and compares their sizes. Each candidate retains its decoded instructions so the compiler can continue optimizing the selected module in memory.

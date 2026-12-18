@@ -47,7 +47,10 @@ impl Sample {
         borrow: &Option<Borrow>, active_exception: Option<usize>, distinct_roots: bool,
         ambient_independent: bool, throw_targets: &BTreeSet<Rc<str>>,
     ) -> Result<Option<Self>, Failure> {
-        if m.native_admission.borrow().input_sets_disabled { return Ok(None); }
+        {
+            let pass = m.native_admission.borrow();
+            if pass.input_sets_disabled || pass.skip_graph_partitions { return Ok(None); }
+        }
         let mut skeleton = projection.clone();
         let mut row = Row::new();
         let retags = m.expressions.borrow().shared_string_retags;

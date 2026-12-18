@@ -139,6 +139,12 @@ A join can preserve a type without preserving a value. For example, if each path
 
 [src/handler_flow.rs](../src/handler_flow.rs) suspends paths arriving at an exception handler while it looks for compatible paths to merge. Repeated merge attempts reuse a projection that drops dead registers and unreachable objects. The original state remains available for resumption. Two paths reaching the same handler can reference different objects, so each suspended path owns its projection and discards it when a merge changes its state.
 
+## Measuring analysis work
+
+A smaller partition can take more work to discover. The [work ledger](../src/convergence.rs) in `native_admission.work` counts every entry pass, including retries and optional replays even when the compiler discards the result. `work_attempts` gives the breakdown by pass. `analysis_instruction_visits` covers only the selected pass.
+
+Set `CHIBURU_GRAPH_PARTITIONS=0` to build with input graph partitioning disabled. The manifest records this setting in `graph_partitions_enabled`. [Optimization models](optimization-models.md) describes the bounds on partitions and analysis work and gives examples of increases in Wasm size or executed instructions.
+
 ## Tracing an artifact back to the source
 
 For an [Articles API build](../examples/articles-api/README.md#build-from-ruby-source), join `prepared.json` and `static/compiled/manifest.json` from the same `BUILD_DIR` by record ID. This Ruby snippet shows the fields Sinatra's routing depends on.
@@ -160,12 +166,12 @@ The read paths include `["@request", "@env"]` and `["@response", "@headers"]`. T
 
 `specializations` counts the analyzed bodies for this method. `visits` sums the instruction visits recorded for those bodies. A shared body can explore more branches, so fewer specializations can still mean more analysis work. For an exception in a single-element array, `input_partitions`, when present, counts the input alternatives. Each pair in `return_partitions` maps an input tag to a bitmask of possible normal return types.
 
-Build with `CHIBURU_STATIC_VERBOSE=1` to trace changes in the number of exception types, including cause chains, by record ID and environment key in `updates.environment_exception_shapes` on `pass_end` events. To compare total analysis work, check `total_instruction_visits` on the last `pass_end` event. The manifest's `analysis_instruction_visits` covers the final pass.
+Build with `CHIBURU_STATIC_VERBOSE=1` to trace changes in the number of exception types, including cause chains, by record ID and environment key in `updates.environment_exception_shapes` on `pass_end` events.
 
 | Manifest fields | Interpretation |
 | --- | --- |
 | `execution_backend`, `entry_fallback`, `runtime_dynamic_imports` | Check the backend first. With `--auto`, a static analysis refusal or exhausted budget can lead to another execution strategy in [src/returning_boundary/](../src/returning_boundary/). Ordinary host calls appear in `host_imports`. |
-| `native_admission` | `passes` counts analysis passes. `fields.reads` and `fields.writes` record paths. `projection_retries` and `environment_batches` describe work to supply missing dependencies. |
+| `native_admission` | `passes` counts passes in the selected admission round. `fields.reads` and `fields.writes` record paths. `projection_retries` and `environment_batches` describe work to supply missing dependencies. |
 | `native_recursive_functions[]` | Compare `arguments`, `instance_projection`, `environment_dependencies`, `return_types`, `exceptions`, and `fixed_point_passes` by `record`. When present, `forwarded_exception_cause` is the zero-based index of the argument whose cause type stays with the caller. Analysis functions need not correspond one-to-one to final Wasm functions. |
 | `control_nodes` and `emitted_control_nodes`, `expression_nodes` and `live_expression_nodes` | Compare the graph constructed during analysis with the portion needed for emission. [src/cfg_sharing.rs](../src/cfg_sharing.rs) shares identical continuations. |
 | `wasm_bytes` | This measures `application.wasm` at this stage. Measure `static/release/app.wasm` for the deployed size after further optimization. |

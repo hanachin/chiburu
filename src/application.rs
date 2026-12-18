@@ -224,6 +224,13 @@ pub fn analyze(snapshot: J, baseline: J) -> Result<Application, Failure> {
 pub fn analyze_with_log(
     snapshot: J, baseline: J, reporter: Option<crate::analysis_log::Reporter>,
 ) -> Result<Application, Failure> {
+    analyze_with_partitions(snapshot, baseline, reporter, false)
+}
+
+pub fn analyze_with_partitions(
+    snapshot: J, baseline: J, reporter: Option<crate::analysis_log::Reporter>,
+    skip_graph_partitions: bool,
+) -> Result<Application, Failure> {
     let _texts = crate::value::TextScope::new();
     let (world, contracts, receiver, rack_binary) = crate::analysis_log::phase(reporter, "admission", || {
         admit_entry(snapshot, baseline)
@@ -233,8 +240,9 @@ pub fn analyze_with_log(
         Err(std::env::VarError::NotPresent) => 256,
         Err(_) => return Err("invalid Hash merge budget".into()),
     };
-    let policy = crate::convergence::Policy::configured(&world)?;
+    let mut policy = crate::convergence::Policy::configured(&world)?;
     let total_work = crate::convergence::TotalWork::configured()?;
+    policy.skip_graph_partitions = skip_graph_partitions;
     let profiles = crate::analysis_profile::Run::configured(&world, reporter.is_some());
     crate::analysis_log::phase(reporter, "analysis", || {
         let analyze = |initial_string_retags| with_representation_retry(|extended| {
@@ -291,6 +299,7 @@ pub fn analyze_with_log(
                 "attempted_joins": attempts, "replayed_separate_paths": replayed,
             });
         }
+        total_work.finish(app.plan.native_admission.as_mut().ok_or("missing admission report")?);
         if let Some(report) = &mut app.plan.pure_summaries {
             report["initialized_program_sha256"] = world.initialized_program_sha256()?.into();
         }
@@ -743,6 +752,7 @@ fn analyze_passes(
     admission.borrow_mut().producer_site_hints = callback_hints.as_ref().map(|h| h.producer_sites.clone());
     admission.borrow_mut().callback_input_hints = callback_hints.as_ref().map(|h| h.callback_inputs.clone());
     admission.borrow_mut().hash_merge_budget = hash_merge_budget;
+    admission.borrow_mut().skip_graph_partitions = policy.skip_graph_partitions;
     admission.borrow_mut().mixed_reference_attempts = mixed_reference_attempts;
     admission.borrow_mut().extended_continuation_joins = extended_continuation_joins;
     let reuse = std::rc::Rc::new(std::cell::RefCell::new(crate::recursive_methods::RestartCache::default()));
@@ -785,6 +795,7 @@ fn analyze_passes(
         let heap_strings = std::rc::Rc::new(std::cell::RefCell::new(crate::heap_strings::Facts::default()));
         let resume = (resume_enabled && !nested_shared_arrays)
             .then(crate::method_resume::Discovery::default);
+        total_work.begin("admission");
         let mut result = analyze_entry(
             pass_policy, total_work, pass_profile, &prepared_source, contracts.clone(), receiver.clone(), rack_binary, nested_shared_arrays, shared_string_writes, shared_string_retags, shared_collection_freeze,
             std::rc::Rc::new(native_methods.clone()), admission.clone(), heap_strings.clone(), reuse.clone(), value_producers, environment_projections, resume.clone(), &mut log,
@@ -972,6 +983,7 @@ fn analyze_passes(
                     let narrowed = Rc::new(std::cell::RefCell::new(bounds.unwrap_or_default()));
                     let replay = Rc::new(std::cell::RefCell::new(admission.borrow().clone()));
                     if let Some(graphs) = graphs { replay.borrow_mut().input_sets = graphs; }
+                    total_work.begin(phase);
                     let candidate = crate::analysis_log::phase(reporter, phase, || analyze_entry(
                         replay_policy, total_work, profiles.for_pass(pass, phase),
                         &prepared_source, contracts.clone(), receiver.clone(), rack_binary, nested_shared_arrays,
@@ -1118,7 +1130,10 @@ fn analyze_entry(
     let native = m.recursive_methods.clone();
     let mut visits = 0;
     let result = crate::symbolic::analyze_with_log(m, log, &mut visits);
-    total_work.charge(visits);
+    {
+        let registry = native.borrow();
+        total_work.charge(visits, registry.branch_forks, registry.body_analyses);
+    }
     if !admission.borrow().input_sets_disabled {
         let mut pass = admission.borrow_mut();
         if pass.dirty || result.is_ok() && !pass.compact_request_methods && pass.used_discovery_inlining {

@@ -226,6 +226,25 @@ mod tests {
     use crate::wasm_compact::generated::validator;
 
     #[test]
+    fn shift_fold_crosses_signed_leb_widths() {
+        // Replay the NativeNumericFolding witness through the actual encoder.
+        // Two short immediates and a shift can be smaller than one literal.
+        let input = wat::parse_str(
+            r#"(module (func (export "wit_call") (result i32) i32.const 1 i32.const 30 i32.shl))"#,
+        )
+        .unwrap();
+        let module = Module::parse(&input).unwrap();
+        let (output, report) = simplify(&module).unwrap();
+        let encoded = output.encode();
+        validator().validate_all(&encoded).unwrap();
+        let parsed = Module::parse(&encoded).unwrap();
+        assert_eq!(report.folds, 1);
+        assert!(matches!(parsed.bodies[0].ops[0], Operator::I32Const(1_073_741_824)));
+        assert_eq!(parsed.bodies[0].ops.len() + 2, module.bodies[0].ops.len());
+        assert_eq!(encoded.len(), input.len() + 1);
+    }
+
+    #[test]
     fn selects_constant_arms_without_losing_labels_or_effects() {
         let input = wat::parse_str(
             r#"(module

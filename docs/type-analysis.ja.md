@@ -139,6 +139,12 @@ Sinatra のフィルターやレスポンスの処理でも、解析器は呼び
 
 [src/handler_flow.rs](../src/handler_flow.rs) は、例外ハンドラーに到達した経路をいったん待機させ、ほかの経路との合流を試みます。同じ経路で合流を何度も試すときは、使わないレジスタや到達不能なオブジェクトを除いた状態を再利用します。元の状態は再開用に保持します。同じハンドラーに到達しても経路ごとに参照先が異なるため、この結果は待機中の経路ごとに保存し、合流で状態が変わると破棄します。
 
+## 解析量を確認する
+
+特殊化数が減っても、分割を決めるために解析をやり直すと総作業量は増えます。マニフェストの [`native_admission.work`](../src/convergence.rs) は、再試行や結果を破棄した追加解析を含む全パスの累計です。パスごとの内訳は `work_attempts`、採用したパスの命令訪問数は `analysis_instruction_visits` で確認できます。
+
+`CHIBURU_GRAPH_PARTITIONS=0` でビルドすると、入力オブジェクトグラフの分割を無効にできます。設定は `graph_partitions_enabled` に記録されます。[最適化の検証](optimization-models.ja.md)では、分割数や解析量に関して証明できる性質と、Wasm のサイズや実行命令数が増える入力例を示します。
+
 ## 成果物から実装をたどる
 
 [記事 API のビルド](../examples/articles-api/README.ja.md#rubyを変更してビルドする)では、同じ `BUILD_DIR` の `prepared.json` と `static/compiled/manifest.json` をレコード ID で対応付けられます。たとえば次の Ruby コードで Sinatra のルーティングが依存するフィールドを確認できます。
@@ -160,12 +166,12 @@ p specializations: bodies.size, visits: bodies.sum { |f| f.fetch("instruction_vi
 
 `specializations` はこのメソッドの解析済み本体の数、`visits` はそれらに記録された命令訪問数の合計です。一つの本体で多くの分岐を調べると、特殊化が減っても解析量が増えることがあります。例外を要素数 1 の配列で受け取る場合、`input_partitions` があれば入力候補の数を示します。`return_partitions` は入力の識別値と、正常終了で返し得る型のビットマスクの組です。
 
-`CHIBURU_STATIC_VERBOSE=1` でビルドすると、`pass_end` の `updates.environment_exception_shapes` から、環境キーごとに原因の連鎖を含む例外の型が何種類に増えたかをレコード ID で追えます。解析全体の作業量を比べるには、最後の `pass_end` の `total_instruction_visits` を確認します。マニフェストの `analysis_instruction_visits` は最終パスの値です。
+`CHIBURU_STATIC_VERBOSE=1` でビルドすると、`pass_end` の `updates.environment_exception_shapes` から、環境キーごとに原因の連鎖を含む例外の型が何種類に増えたかをレコード ID で追えます。
 
 | マニフェストの項目 | 読み方 |
 | --- | --- |
 | `execution_backend`、`entry_fallback`、`runtime_dynamic_imports` | まず実行方式を確認します。`--auto` では静的解析が処理を扱えない場合や解析予算を超えた場合に [src/returning_boundary/](../src/returning_boundary/) で別の実行方式を検討します。通常のホスト呼び出しは `host_imports` に記録されます。 |
-| `native_admission` | `passes` は解析パス数、`fields.reads` と `fields.writes` は読み書きの経路です。`projection_retries` と `environment_batches` から依存を補った状況が分かります。 |
+| `native_admission` | `passes` は採用した判定ラウンド内のパス数、`fields.reads` と `fields.writes` は読み書きの経路です。`projection_retries` と `environment_batches` から依存を補った状況が分かります。 |
 | `native_recursive_functions[]` | `record` ごとに `arguments`、`instance_projection`、`environment_dependencies`、`return_types`、`exceptions`、`fixed_point_passes` を比較できます。`forwarded_exception_cause` があれば、原因の型を呼び出し元に残した引数の添字（0 始まり）です。解析上の関数と最終 Wasm の関数は一対一に対応しません。 |
 | `control_nodes` と `emitted_control_nodes`、`expression_nodes` と `live_expression_nodes` | 解析で作ったグラフと出力に必要な部分の規模を比較できます。[src/cfg_sharing.rs](../src/cfg_sharing.rs) では同一の後続処理を共有します。 |
 | `wasm_bytes` | この段階の `application.wasm` のサイズです。配布サイズは後段の最適化を経た `static/release/app.wasm` で確認します。 |

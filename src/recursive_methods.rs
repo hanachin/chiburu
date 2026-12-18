@@ -246,6 +246,8 @@ pub(crate) struct Function {
 pub(crate) struct Registry {
     pub functions: Vec<Function>,
     pub(crate) input_samples: input_sets::Samples,
+    pub(crate) branch_forks: u64,
+    pub(crate) body_analyses: u64,
     pub visits: u64,
     pub budget: u64,
     // Monotone evidence across the whole solve, including unsuccessful probes.

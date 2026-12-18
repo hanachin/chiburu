@@ -18,15 +18,17 @@ EmptySite == [revision |-> 0, visits |-> 0, encounters |-> 0]
 EmptyLedger == [site \in Sites |-> EmptySite]
 
 VARIABLES fullForks, budget, known, passKnown, cursor, ledger, graph, deferred,
-          work, closedWork, phase, output, last
+          work, closedWork, fullPasses, passes, edges, phase, output, last
 vars == <<fullForks, budget, known, passKnown, cursor, ledger, graph, deferred,
-          work, closedWork, phase, output, last>>
+          work, closedWork, fullPasses, passes, edges, phase, output, last>>
 
 Init ==
     /\ fullForks \in {0, 2}
     /\ budget \in {3, Len(Program) + 2, 2 * Len(Program)}
     /\ known \in SUBSET {1, 2} /\ passKnown = known
     /\ cursor = 1 /\ ledger = EmptyLedger /\ graph = {} /\ deferred = 0
+    /\ fullPasses = IF known = {1,2} THEN 1 ELSE 2
+    /\ passes = 1 /\ edges = 0
     /\ work = 0 /\ closedWork = 0 /\ phase = "pass" /\ output = {} /\ last = <<>>
 
 ExpectedSides(eligible, dirty, visits, encounters) ==
@@ -56,32 +58,34 @@ Visit ==
                         ELSE [ledger EXCEPT ![row.name] =
                               [revision |-> revision, visits |-> cached + 1,
                                encounters |-> previous.encounters + 1]]
+          /\ edges' = edges + Cardinality(sides) + (IF Fault = "repeat-edge" THEN 1 ELSE 0)
           /\ graph' = graph \cup ({cursor} \X sides)
           /\ deferred' = deferred + (IF sides = Sides THEN 0 ELSE 1)
           /\ last' = <<eligible, dirty, visits, previous.encounters, sides>>
     /\ cursor' = cursor + 1 /\ work' = work + 1
-    /\ UNCHANGED <<fullForks, budget, passKnown, closedWork, phase, output>>
+    /\ UNCHANGED <<fullForks, budget, passKnown, closedWork, fullPasses, passes, phase, output>>
 
 Restart ==
     /\ phase = "pass" /\ cursor = Len(Program) + 1 /\ known # passKnown
     /\ passKnown' = known /\ cursor' = 1 /\ ledger' = EmptyLedger /\ deferred' = 0
     /\ graph' = IF Fault = "retain-discarded-graph" THEN graph ELSE {}
+    /\ passes' = passes + (IF Fault = "repeat-pass" THEN 2 ELSE 1)
     /\ closedWork' = work /\ work' = IF Fault = "reset-total-work" THEN 0 ELSE work
     /\ last' = <<>>
-    /\ UNCHANGED <<fullForks, budget, known, phase, output>>
+    /\ UNCHANGED <<fullForks, budget, known, fullPasses, edges, phase, output>>
 
 Publish ==
     /\ phase = "pass" /\ cursor = Len(Program) + 1
     /\ ((known = passKnown /\ deferred = 0) \/ Fault = "publish-probe")
     /\ phase' = "done" /\ output' = graph
     /\ UNCHANGED <<fullForks, budget, known, passKnown, cursor, ledger, graph, deferred,
-                   work, closedWork, last>>
+                   work, closedWork, fullPasses, passes, edges, last>>
 
 Exhaust ==
     /\ phase = "pass" /\ cursor \in Positions /\ work = budget
     /\ phase' = "exhausted"
     /\ UNCHANGED <<fullForks, budget, known, passKnown, cursor, ledger, graph, deferred,
-                   work, closedWork, output, last>>
+                   work, closedWork, fullPasses, passes, edges, output, last>>
 
 Next == Visit \/ Restart \/ Publish \/ Exhaust
      \/ (phase \in {"done", "exhausted"} /\ UNCHANGED vars)
@@ -90,6 +94,12 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 CurrentFacts == last # <<>> => last[5] = ExpectedSides(last[1], last[2], last[3], last[4])
 LocalGraph == graph \subseteq ((1..(cursor - 1)) \X Sides)
 TotalBudget == /\ work = closedWork + cursor - 1 /\ work <= budget
+\* An unsampled traversal from the same initial facts visits all sites,
+\* then repeats once if it learned either fact. Charge every edge in
+\* discarded passes as well as those left in the published graph.
+NoRegression == /\ passes <= fullPasses
+                /\ work <= fullPasses * Len(Program)
+                /\ edges <= work * Cardinality(Sides)
 Publication == /\ (deferred > 0 => known # passKnown)
                /\ (phase = "done" => known = passKnown /\ deferred = 0 /\ output = FullGraph)
                /\ (phase # "done" => output = {})

@@ -24,10 +24,12 @@ Source builds use CRuby 4.0’s experimental `Ruby::Box` feature. The Nix develo
 | Dynamically defined methods in Wasm compared with CRuby | `rake check:core` |
 | C extensions and their Wasm implementations | `rake check:extension_adapters` |
 | Wasm optimization and control flow joins | `rake check:optimizer` |
+| Check optimization rules on bounded inputs | `rake 'check:tlc[optimizations]'` |
+| Prove cost properties under explicit assumptions | `rake check:tlaps` |
 | Articles API and Sinatra blog release builds and HTTP responses | `rake check:box_sinatra` |
 | Worker startup, Wasm instance sharing and request isolation | `rake check:request_gc` |
 
-Run `check:box_sinatra` and `check:request_gc` separately from `check:regressions`.
+Run `check:box_sinatra`, `check:request_gc`, `check:tlc` and `check:tlaps` separately from `check:regressions`. The last task requires a separate TLAPS installation. [Optimization trade-offs](optimization-models.md) shows how to check one rule and read the result.
 
 ## Inspect build stages
 

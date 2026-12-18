@@ -12,36 +12,79 @@ fn positive_setting(name: &str) -> Result<Option<u64>, Failure> {
     }).transpose()
 }
 
-/// Charge all attempts against the same request analysis budget.
+/// Work done by entry analysis, including failed attempts and optional
+/// replays. No work is subtracted on rollback or on a cache hit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+struct AnalysisWork {
+    passes: u64,
+    instruction_visits: u64,
+    branch_forks: u64,
+    native_body_analyses: u64,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct Attempt {
+    phase: &'static str,
+    instruction_visits: u64,
+    branch_forks: u64,
+    native_body_analyses: u64,
+}
+
+#[derive(Default)]
 pub(crate) struct TotalWork {
     limit: Option<u64>,
-    visits: Cell<u64>,
+    cost: Cell<AnalysisWork>,
+    attempts: std::cell::RefCell<Vec<Attempt>>,
 }
 
 impl TotalWork {
     pub(crate) fn configured() -> Result<Self, Failure> {
         Ok(Self {
             limit: positive_setting("CHIBURU_NATIVE_ANALYSIS_TOTAL_BUDGET")?,
-            visits: Cell::new(0),
+            ..Self::default()
         })
     }
 
-    pub(crate) fn charge(&self, visits: u64) {
-        self.visits.set(self.visits.get().saturating_add(visits));
+    pub(crate) fn begin(&self, phase: &'static str) {
+        let mut cost = self.cost.get();
+        cost.passes += 1;
+        self.cost.set(cost);
+        self.attempts.borrow_mut().push(Attempt {
+            phase, instruction_visits: 0, branch_forks: 0, native_body_analyses: 0,
+        });
+    }
+
+    pub(crate) fn charge(&self, visits: u64, forks: u64, bodies: u64) {
+        let mut cost = self.cost.get();
+        cost.instruction_visits = cost.instruction_visits.saturating_add(visits);
+        cost.branch_forks += forks;
+        cost.native_body_analyses += bodies;
+        self.cost.set(cost);
+        let mut attempts = self.attempts.borrow_mut();
+        let attempt = attempts.last_mut().unwrap();
+        attempt.instruction_visits += visits;
+        attempt.branch_forks += forks;
+        attempt.native_body_analyses += bodies;
+    }
+
+    pub(crate) fn finish(&self, report: &mut serde_json::Value) {
+        let cost = self.cost.get();
+        report["work"] = serde_json::json!(cost);
+        report["work_attempts"] = serde_json::json!(self.attempts.borrow().as_slice());
     }
 
     pub(crate) fn exhausted(&self) -> Option<Failure> {
-        self.limit.filter(|&limit| self.visits.get() >= limit).map(|limit| {
-            Failure::Budget(format!(
-                "request analysis total budget after {} instruction visits (limit {limit})", self.visits.get()
-            ))
+        let visits = self.cost.get().instruction_visits;
+        self.limit.filter(|&limit| visits >= limit).map(|limit| {
+            Failure::Budget(format!("request analysis total budget after {visits} instruction visits (limit {limit})"))
         })
     }
 
     pub(crate) fn constrain_pass(&self, mut policy: Policy) -> Result<Policy, Failure> {
         if let Some(error) = self.exhausted() { return Err(error); }
+        let cost = self.cost.get();
         if let Some(limit) = self.limit {
-            policy.ceiling = policy.ceiling.min(limit - self.visits.get());
+            policy.ceiling = policy.ceiling.min(limit - cost.instruction_visits);
         }
         Ok(policy)
     }
@@ -85,6 +128,7 @@ pub(crate) struct Policy {
     pub(crate) window: Option<u64>,
     pub(crate) ceiling: u64,
     pub(crate) slots: usize,
+    pub(crate) skip_graph_partitions: bool,
     pub(crate) block_versions: crate::effect_join::BlockVersions,
 }
 
@@ -99,11 +143,11 @@ impl Policy {
         let block_versions = crate::effect_join::BlockVersions::configured(
             positive_setting("CHIBURU_BLOCK_VERSION_LIMIT")?.unwrap_or(0), mode)?;
         Ok(if let Some(ceiling) = positive_setting("CHIBURU_NATIVE_ANALYSIS_BUDGET")? {
-            Self { window: None, ceiling, slots, block_versions }
+            Self { window: None, ceiling, slots, block_versions, skip_graph_partitions: false }
         } else {
             let window = positive_setting("CHIBURU_NATIVE_ANALYSIS_WINDOW")?.unwrap_or(DEFAULT_WINDOW);
             let windows = (slots as u64).saturating_mul(4).saturating_add(1);
-            Self { window: Some(window), ceiling: window.saturating_mul(windows), slots, block_versions }
+            Self { window: Some(window), ceiling: window.saturating_mul(windows), slots, block_versions, skip_graph_partitions: false }
         })
     }
 }
@@ -257,15 +301,32 @@ mod tests {
 
     #[test]
     fn request_work_budget_follows_visits_across_passes() {
-        let total = TotalWork { limit: Some(45), visits: Cell::new(0) };
-        let policy = Policy { window: Some(16), ceiling: 30, slots: 2, block_versions: Default::default() };
+        let total = TotalWork { limit: Some(45), ..Default::default() };
+        let policy = Policy { window: Some(16), ceiling: 30, slots: 2, block_versions: Default::default(), skip_graph_partitions: false };
         let first = total.constrain_pass(policy).unwrap();
         assert_eq!(first.ceiling, 30);
-        total.charge(21);
+        total.begin("admission");
+        total.charge(21, 0, 0);
         let next = total.constrain_pass(policy).unwrap();
         assert_eq!((next.window, next.ceiling), (Some(16), 24));
-        total.charge(24);
+        total.begin("admission");
+        total.charge(24, 0, 0);
         assert!(matches!(total.constrain_pass(policy), Err(Failure::Budget(_))));
+    }
+
+    #[test]
+    fn entry_work_includes_each_attempt_even_when_the_result_is_discarded() {
+        let total = TotalWork::default();
+        total.begin("admission");
+        total.charge(300, 14, 3);
+        total.begin("graph_partition_replay");
+        total.charge(90, 8, 1);
+        let mut report = serde_json::json!({});
+        total.finish(&mut report);
+        assert_eq!(report["work"], serde_json::json!({
+            "passes": 2, "instruction_visits": 390, "branch_forks": 22, "native_body_analyses": 4,
+        }));
+        assert_eq!(report["work_attempts"][1]["phase"], "graph_partition_replay");
     }
 
     #[test]

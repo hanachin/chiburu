@@ -33,6 +33,7 @@ pub(crate) struct Pass {
     environment_callers: BTreeMap<u64, BTreeSet<u64>>,
     pub(crate) declined_wide_environment: BTreeSet<u64>,
     pub(crate) input_sets_disabled: bool,
+    pub(crate) skip_graph_partitions: bool,
     pub(crate) graph_replay: Option<crate::recursive_methods::input_sets::Table>,
     pub(crate) input_sets: crate::recursive_methods::input_sets::Table,
     pub(crate) partitions: crate::recursive_methods::partitions::Table,
