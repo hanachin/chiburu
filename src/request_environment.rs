@@ -10,12 +10,6 @@ use crate::{
 };
 use std::{collections::BTreeMap, rc::Rc};
 
-// Request headers read by the admitted Rack source method.
-pub(crate) const REFERRER_HEADERS: [&str; 6] = [
-    "HTTP_FORWARDED", "HTTP_HOST", "HTTP_REFERER", "HTTP_X_FORWARDED_HOST",
-    "SERVER_NAME", "SERVER_PORT",
-];
-
 const CELL: &str = "request-environment-cell";
 const EXCEPTION_SLOT: &str = "request-exception-slot";
 const ANY_INTEGER: IntegerDomain = IntegerDomain::Range(MINIMUM as i64, MAXIMUM as i64);
@@ -757,7 +751,7 @@ pub(crate) fn send_cell(
     let pointer = pointer.clone();
     crate::recursive_methods::note_environment(machine, &key);
     crate::dynamic::verify(machine, "Hash", name, implicit)?;
-    if machine.native_frame.as_ref().is_some_and(|frame| frame.learned_environment) && name == "[]" {
+    if machine.native_frame.as_ref().is_some_and(|frame| frame.environment) && name == "[]" {
         crate::dynamic::verify(machine, "Hash", "default", false)?;
     }
     let (value, action) = match (name, args) {
@@ -774,7 +768,7 @@ pub(crate) fn send_cell(
             // exception alternative in a saved-receiver specialization.
             if !contains && domain.broad_exception_domain() && machine.iterator_hash_reads.binding_error_tag(&pointer).is_none()
                 && machine.native_frame.as_ref()
-                .is_some_and(|frame| frame.learned_environment && frame.projection.is_none())
+                .is_some_and(|frame| frame.environment && frame.projection.is_none())
             {
                 return Err("saved receiver reads a shared exception without a path-local value".into());
             }
@@ -801,7 +795,7 @@ pub(crate) fn send_cell(
             let extension = machine.native_frame.as_ref().and_then(|frame| {
                 let key = std::str::from_utf8(&key).ok()?;
                 let projected = frame.projection.as_ref().is_some_and(|(_, projection)| projection.field.is_none());
-                (frame.learned_environment || projected)
+                (frame.environment || projected)
                     .then(|| (frame.function, Rc::<str>::from(key), frame.environment_learning.clone()))
             });
             let mut provisional = None;

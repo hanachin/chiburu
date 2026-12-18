@@ -94,28 +94,6 @@
   (then (i32.load offset=8 (local.get $entry)))
   (else (i32.const 0))))
 
-;; Only emitted for a table whose keys have all been proved ASCII Strings.
-;; Walk insertion order so differently cased keys keep Ruby detect's priority.
-(func $runtime_hash_content_type (param $hash i32)(param $name i32)(result i32)
- (local $entry i32)(local $key i32)(local $pair i32)
- (local $size i32)(local $name_bytes i32)
- (local.set $entry (i32.load offset=16 (local.get $hash)))
- (local.set $size (i32.load offset=4 (local.get $name)))
- (local.set $name_bytes (call $string_data (local.get $name)))
- (block $done (loop $entries
-  (br_if $done (i32.eqz (local.get $entry)))
-  (local.set $key (i32.load offset=4 (local.get $entry)))
-  (if (i32.eq (local.get $size) (i32.load offset=4 (local.get $key))) (then
-   (if (call $match_ascii (call $string_data (local.get $key)) (local.get $name_bytes) (local.get $size) (i32.const 1)) (then
-    (local.set $pair (call $array_new (i32.const 2)))
-    (i32.store offset=4 (local.get $pair) (i32.const 2))
-    (call $array_put (local.get $pair) (i32.const 0) (local.get $key))
-    (call $array_put (local.get $pair) (i32.const 1) (i32.load offset=8 (local.get $entry)))
-    (return (local.get $pair))))))
-  (local.set $entry (i32.load offset=12 (local.get $entry)))
-  (br $entries)))
- (i32.const 0))
-
 ;; A shared Array retains its pointer as its stack grows.
 (func $runtime_shared_array_init (param $array i32)
  (i32.store (local.get $array)(i32.const 8))

@@ -525,10 +525,6 @@ fn native_action_globals(action: &crate::runtime_hashes::Action, globals: &mut B
             globals.extend((0..values.len()).map(|field| format!("handler{event}_{field}")));
             (None, &[])
         }
-        Action::FindContentType { event, .. } => {
-            globals.insert(format!("handler{event}_0"));
-            (None, &[])
-        }
         Action::ReadExceptionBinding { event, .. } => {
             globals.insert(format!("handler{event}_0"));
             globals.insert(format!("handler{event}_1"));

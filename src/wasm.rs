@@ -1367,6 +1367,11 @@ impl<'a> Emitter<'a> {
                     u8::from(bytes)
                 )
             }
+            Expr::SharedEmptyArray => {
+                self.needs_runtime_hashes = true;
+                self.needs_arrays = true;
+                format!("(call $runtime_shared_array_new)")
+            }
             Expr::ArrayLiteral { items } => {
                 self.needs_arrays = true;
                 let size = items.len();
@@ -2935,12 +2940,6 @@ impl<'a> Emitter<'a> {
                 let lookup = self.hash_lookup(hash, key, *contains)?;
                 self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))\n"));
                 Ok(format!("(global.set $hr{event} {lookup})"))
-            }
-            Action::FindContentType { event, hash } => {
-                let hash = self.value(hash)?;
-                let key = self.value(&Value::text("content-type"))?;
-                self.host_functions.push_str(&format!("(global $handler{event}_0 (mut i32)(i32.const 0))\n"));
-                Ok(format!("(global.set $handler{event}_0 (call $runtime_hash_content_type {hash} {key}))"))
             }
             Action::Delete { event, hash, key } => {
                 self.needs_hash_edits = true;

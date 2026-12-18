@@ -193,9 +193,8 @@ pub(super) fn same_inputs(first: &Function, second: &Function) -> bool {
         ($($field:ident),+ $(,)?) => { $(first.$field == second.$field)&&+ };
     }
     equal!(
-        id, rid, entry, kinds, receiver, receiver_kind, projection, environment, learned_environment,
-        source_arity, environment_inputs, borrow, request_receiver, rack_helper, rack_continuation,
-        span, assignment, string_producer, value_producer, throw_targets, active_exception,
+        id, rid, entry, kinds, receiver, receiver_kind, projection, environment,
+        source_arity, environment_inputs, assignment, string_producer, value_producer, throw_targets, active_exception,
         distinct_exception_roots, ambient_independent, excluded_objects,
     )
 }
@@ -210,7 +209,6 @@ fn same_published(first: &Function, second: &Function) -> bool {
         && first.summary == second.summary
         && first.cell_demands == second.cell_demands
         && first.postconditions == second.postconditions
-        && first.rack_shape == second.rack_shape
         && first.environment_used == second.environment_used
         && first.forwarded_stores == second.forwarded_stores
         && first.body.is_some() == second.body.is_some()

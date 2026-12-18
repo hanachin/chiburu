@@ -16,7 +16,7 @@ const SOURCES: &[(&str, &str, &str)] = &[
     ("array_prefix.wat", include_str!("array_prefix.wat"),
      "9c1ccf58c9fe5ba413f02b08bb5bebe4fd310e672bb553aa2fa0c781af772445"),
     ("runtime_hashes.wat", include_str!("runtime_hashes.wat"),
-     "bbc450b7a1341401e82b981bdbe668b59e0de3ae7ee2deb4d6a5d98a8ed5444e"),
+     "199b69e2c30f6e85f8feefcb6217f75dd0349554de15e0f9337e7a58894123ad"),
     ("runtime_hash_merge.wat", include_str!("runtime_hash_merge.wat"),
      "0b6974ed4de932903b1310cda0a9ceff0efb8b802a2bde6e7049f057cb667980"),
     ("runtime_hash_edits.wat", include_str!("runtime_hash_edits.wat"),

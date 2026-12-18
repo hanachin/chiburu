@@ -99,7 +99,8 @@ pub(crate) fn snapshot_headers(
     let Some(hash) = m.state.runtime_hashes.get(id).cloned() else { return Ok(None) };
     let owner = m.world.owner(receiver, &m.state)?;
     if expr::types(&hash) != Some(Types::HASH)
-        || !matches!(owner.as_str(), "Hash" | "Rack::Headers")
+        || !m.world.ancestors(&owner)?.iter().any(|class| class == "Hash")
+        || !crate::exception_union::intrinsic(m, &owner, "each", false)?
         || !crate::runtime_hashes::value_domain(&m.expressions.borrow(), &hash).subset(Types::OPTIONAL_BYTES)
     {
         return Err("response runtime headers need a plain Hash".into());

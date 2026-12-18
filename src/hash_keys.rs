@@ -123,16 +123,7 @@ pub(crate) fn access_key(m: &mut Machine, class: &str, key: Value, selector: &st
             verify(m, class, selector, false).ok()?;
             Some(key)
         }
-        "Rack::Headers" => {
-            let (rid, closure, entry) = m.world.lookup(class, selector, false, true, false, None).ok()??;
-            if !closure.is_null() { return None; }
-            let mut inputs = vec![key];
-            if selector == "[]=" { inputs.push(Value::Nil); }
-            let (op, args) = crate::rack_native::header_access(m, rid, &entry, &inputs)?;
-            if op != selector { return None; }
-            args.into_iter().next()
-        }
-        _ => None,
+        _ => crate::hash_delegate_prefix::access_key(m, class, selector, &key),
     }
 }
 

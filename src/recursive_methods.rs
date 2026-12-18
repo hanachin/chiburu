@@ -3,13 +3,11 @@
 //! either the signature or the fixed point.
 use crate::{
     builtins::Failure,
-    environment_instances::{Borrow, Formal},
     expr::{self, Encoding, Expr, Types},
     heap_strings::{self, Slot},
-    html_content_type::Span,
     ids::{ExprId, NodeId},
     instance_projection::{Binding, Projection},
-    machine::{Call, Completion, Machine, Step},
+    machine::{Call, Completion, Machine},
     plan::{Node, Plan},
     request_environment::{self, Input},
     runtime_hashes::{Action, Allocation},
@@ -94,7 +92,6 @@ pub(crate) struct Summary {
     unknown_collection_result: bool,
     dense_array: bool,
     fresh_string: bool,
-    preserves_header_content_type: bool,
     keeps_string_arguments_private: bool,
     normal_causes: Vec<Vec<crate::shared_exceptions::CauseWrite>>,
     pub errors: Vec<Raised>,
@@ -201,16 +198,9 @@ pub(crate) struct Function {
     receiver_kind: Option<Kind>,
     projection: Option<Projection>,
     pub(crate) environment: bool,
-    learned_environment: bool,
     source_arity: usize,
     environment_inputs: Vec<Input>,
-    borrow: Option<Borrow>,
-    request_receiver: bool,
-    rack_helper: Option<RackHelper>,
-    rack_continuation: Option<usize>,
-    rack_shape: Option<crate::rack_native::Shape>,
     environment_used: std::collections::BTreeSet<Rc<str>>,
-    span: Option<Span>,
     assignment: Option<crate::assignment_prefix::Prefix>,
     string_producer: bool,
     value_producer: bool,
@@ -370,7 +360,7 @@ impl RestartEntry {
         if registry.solving || registry.visits != 0 || !caller.world.dispatch_unchanged()
             || arena.nodes.len() > MAX_RESTART_INPUT_EXPRESSIONS
             || function.environment || function.projection.is_some()
-            || function.span.is_some() || function.string_producer || function.value_producer || function.assignment.is_some()
+            || function.string_producer || function.value_producer || function.assignment.is_some()
             || function.receiver_kind.is_some() || function.active_exception.is_some()
             || !function.ambient_independent || function.kinds.iter().any(|kind| matches!(kind, Kind::Exception(_)))
             || caller.native_admission.borrow().revision != 0
@@ -413,7 +403,7 @@ impl RestartEntry {
             || function.rid != self.record
             || !matches!(function.receiver, Value::Saved(_) | Value::Class(_))
             || function.active_exception.is_some() || !function.ambient_independent
-            || function.environment || function.projection.is_some() || function.span.is_some()
+            || function.environment || function.projection.is_some()
             || function.string_producer || function.value_producer || function.assignment.is_some() || function.receiver_kind.is_some()
             || self.entry != function.entry || self.receiver != function.receiver
             || self.kinds != function.kinds || self.excluded_objects != function.excluded_objects
@@ -453,7 +443,7 @@ impl RestartEntry {
             || arena.nodes.len() > MAX_RESTART_OUTPUT_EXPRESSIONS || !registry.rejected_projections.is_empty()
             || !registry.rack_rejections.is_empty()
             || registry.functions.iter().any(|f| f.environment || f.projection.is_some()
-                || f.span.is_some() || f.string_producer || f.value_producer || f.assignment.is_some()
+                || f.string_producer || f.value_producer || f.assignment.is_some()
                 || f.body.is_none() || f.kinds.iter().any(|kind| matches!(kind, Kind::Exception(_)))
                 || f.body.as_ref().is_some_and(|body| body.nodes.len() > MAX_RESTART_OUTPUT_EXPRESSIONS))
             || !(0..registry.functions.len()).all(|id|
@@ -505,7 +495,6 @@ struct ObservedResult {
     summary: Summary,
     environment: BTreeSet<Rc<str>>,
     stores: BTreeSet<Rc<str>>,
-    rack: Option<crate::rack_native::Shape>,
     cells: cell_demands::Demands,
 }
 
@@ -513,14 +502,14 @@ impl ObservedResult {
     fn of(f: &Function) -> Self {
         Self {
             summary: f.summary.clone(), environment: f.environment_used.clone(),
-            stores: f.forwarded_stores.clone(), rack: f.rack_shape.clone(),
+            stores: f.forwarded_stores.clone(),
             cells: f.cell_demands.snapshot(),
         }
     }
 
     fn matches(&self, f: &Function) -> bool {
         self.summary == f.summary && self.environment == f.environment_used
-            && self.stores == f.forwarded_stores && self.rack == f.rack_shape
+            && self.stores == f.forwarded_stores
             && self.cells == f.cell_demands
     }
 }
@@ -638,14 +627,9 @@ struct RejectedProjection {
     entry: Option<String>,
     projection: Option<Projection>,
     environment_receiver: Option<Value>,
-    learned_environment: bool,
+    environment: bool,
     source_arity: usize,
     environment_inputs: Vec<Input>,
-    borrow: Option<Borrow>,
-    request_receiver: bool,
-    rack_helper: Option<RackHelper>,
-    rack_continuation: Option<usize>,
-    span: Option<Span>,
     assignment: Option<crate::assignment_prefix::Prefix>,
     string_producer: bool,
     value_producer: bool,
@@ -659,16 +643,15 @@ struct RejectedProjection {
 
 impl Function {
     pub(crate) fn whole_source(&self, record: u64) -> bool {
-        self.rid == record && self.span.is_none() && self.rack_continuation.is_none()
-            && self.assignment.is_none() && self.rack_helper.is_none()
+        self.rid == record && self.assignment.is_none()
     }
 
     pub(crate) fn projected_object_inputs(&self) -> bool {
-        self.learned_environment && self.projection.as_ref().is_some_and(|p| p.object_inputs)
+        self.environment && self.projection.as_ref().is_some_and(|p| p.object_inputs)
     }
 
     pub(crate) fn shares_receiver_fields(&self) -> bool {
-        self.learned_environment && self.projection.as_ref().is_some_and(|p| p.field.is_none())
+        self.environment && self.projection.as_ref().is_some_and(|p| p.field.is_none())
     }
 
     pub(crate) fn byte_arguments(&self) -> impl Iterator<Item = crate::native_byte_facts::Argument> + '_ {
@@ -742,32 +725,16 @@ impl Function {
                 report["instance_projection"]["field_parameters"] = projection.graph.parameters.len().into();
             }
         }
-        if self.learned_environment {
-            report["source_environment"] = true.into();
-        }
         if self.environment {
-            let used = |input: &&Input| self.rack_continuation.is_none() || self.environment_used.contains(input.key());
-            let keys: Vec<_> = self.environment_inputs.iter().filter(used)
+            report["source_environment"] = true.into();
+            let keys: Vec<_> = self.environment_inputs.iter()
                 .filter(|input| !matches!(input, Input::Presence(_))).map(Input::key).collect();
             report["environment_dependencies"] = serde_json::json!(keys);
-            let shared: Vec<_> = self.environment_inputs.iter().filter(used)
+            let shared: Vec<_> = self.environment_inputs.iter()
                 .filter(|input| matches!(input, Input::Cell(..) | Input::ExceptionSlot(..))).map(Input::key).collect();
             if !shared.is_empty() {
                 report["environment_cells"] = serde_json::json!(shared);
             }
-        }
-        if let Some(helper) = &self.rack_helper {
-            report["rack_helper"] = serde_json::json!(helper.name());
-        }
-        if self.request_receiver {
-            report["request_instance_projection"] = serde_json::json!("@env");
-        }
-        if let Some(borrow) = &self.borrow {
-            report["borrowed_environment"] = serde_json::json!(borrow.keys());
-        }
-        if let Some(pc) = self.rack_continuation {
-            report["rack_continuation"] = serde_json::json!(pc);
-            report["rack_response"] = serde_json::json!(self.rack_shape.is_some());
         }
         if let Some(prefix) = self.assignment {
             report["assignment_continuation"] = serde_json::json!(prefix.end);
@@ -781,9 +748,6 @@ impl Function {
         let throws: Vec<_> = self.summary.throws().map(|(_, tag, _)| tag).collect();
         if !throws.is_empty() {
             report["throws"] = serde_json::json!(throws);
-        }
-        if let Some(span) = self.span {
-            report["source_span"] = serde_json::json!([span.start, span.end]);
         }
         report
     }
@@ -802,24 +766,11 @@ pub(crate) struct Frame {
     exception_arrays: Vec<(Value, Value)>,
     pub(crate) projection: Option<(crate::projection_reads::Formal, Projection)>,
     pub(crate) environment: bool,
-    pub(crate) learned_environment: bool,
     pub(crate) environment_learning: Option<Rc<RefCell<request_environment::DemandBatch>>>,
     pub(crate) string_producer: bool,
     pub(crate) value_producer: bool,
     pub(crate) throw_targets: BTreeSet<Rc<str>>,
     pub(crate) assignment: Option<(crate::assignment_prefix::Prefix, Value)>,
-    borrow: Option<Formal>,
-    request_receiver: Option<Value>,
-    pub(crate) request_headers: Option<RequestHeaders>,
-    rack_helper: Option<RackHelper>,
-    pub(crate) rack_continuation: Option<(u64, usize)>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RequestHeaders {
-    pub(crate) receiver: Value,
-    initial: Rc<crate::state::Instance>,
-    runtime: Option<Value>,
 }
 
 pub(crate) struct Invocation {
@@ -832,58 +783,14 @@ pub(crate) struct Invocation {
     pub normal_binding_writes: Vec<(Value, crate::binding_postconditions::Stored)>,
     pub normal_hash_writes: Vec<(Value, crate::native_postconditions::Key, Types)>,
     pub binding: Option<Binding>,
-    pub frame_options: Option<Value>,
-    pub rack: Option<RackContinuation>,
     pub assignment: Option<crate::assignment_prefix::Prefix>,
-    pub rack_helper: Option<&'static str>,
-}
-
-pub(crate) struct RackContinuation {
-    pub pc: usize,
-    pub shape: Option<crate::rack_native::Shape>,
-    pub continues: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum RackHelper {
-    Warning,
-    PathCleanup,
-    JsonVector { class: String, headers: JsonHeaders },
-    HeaderTail { class: String, span: crate::rack_native::HeaderTail },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum JsonHeaders {
-    Empty,
-    ContentType,
-    Shared,
-}
-
-impl RackHelper {
-    fn carries_frame_options(&self) -> bool {
-        matches!(self, Self::HeaderTail { span, .. } if span.frame_options)
-    }
-
-    fn name(&self) -> &'static str {
-        match self {
-            Self::Warning => "native_rack_warn",
-            Self::PathCleanup => "native_rack_path_cleanup",
-            Self::JsonVector { .. } => "native_rack_json_vector",
-            Self::HeaderTail { span, .. } if span.frame_options => "native_frame_options_tail",
-            Self::HeaderTail { .. } => "native_rack_header_tail",
-        }
-    }
 }
 
 #[derive(Clone)]
 struct EnvironmentCall {
     inputs: Vec<Input>,
-    borrow: Option<Borrow>,
-    request_receiver: bool,
-    rack_helper: Option<RackHelper>,
     arguments: Vec<(Kind, Value)>,
     seeds: Vec<(usize, Rc<str>, Value, request_environment::Domain)>,
-    rack_continuation: Option<usize>,
 }
 
 pub(crate) type ExceptionGroups = BTreeMap<u64, Vec<ExceptionArgumentSharing>>;
@@ -950,7 +857,7 @@ pub(crate) fn observed_exception_arguments(registry: &Registry) -> ExceptionGrou
     let functions = &registry.functions;
     let mut sharing = ExceptionGroups::new();
     let mut by_record = BTreeMap::<u64, Vec<_>>::new();
-    for function in functions.iter().filter(|f| f.learned_environment && f.projection.is_some() && f.body.is_some()) {
+    for function in functions.iter().filter(|f| f.environment && f.projection.is_some() && f.body.is_some()) {
         if !function.kinds.iter().any(|kind| matches!(kind,
             Kind::Exception(crate::native_arguments::Argument { shape: crate::native_arguments::Shape::Concrete { .. }, .. })
         )) {
@@ -958,11 +865,11 @@ pub(crate) fn observed_exception_arguments(registry: &Registry) -> ExceptionGrou
         }
         by_record.entry(function.rid).or_default().push(function);
     }
-    for narrow in functions.iter().filter(|f| f.learned_environment && f.projection.is_some() && f.body.is_some()) {
+    for narrow in functions.iter().filter(|f| f.environment && f.projection.is_some() && f.body.is_some()) {
         let Some(projected) = by_record.get(&narrow.rid) else { continue };
         for wide in projected.iter().copied().filter(|wide| wide.id != narrow.id) {
             if wide.entry != narrow.entry || wide.projection != narrow.projection
-                || wide.environment_inputs != narrow.environment_inputs || wide.borrow != narrow.borrow
+                || wide.environment_inputs != narrow.environment_inputs
                 || wide.source_arity != narrow.source_arity || wide.kinds.len() != narrow.kinds.len()
                 || wide.receiver_kind != narrow.receiver_kind || wide.active_exception != narrow.active_exception
                 || wide.distinct_exception_roots != narrow.distinct_exception_roots
@@ -1070,51 +977,6 @@ fn presence_kind(present: &Value) -> Kind {
         Value::Bool(value) => Kind::LiteralBool(*value),
         _ => Kind::Bool,
     }
-}
-
-fn borrow_environment(m: &Machine, call: &Call) -> Option<Borrow> {
-    let inputs = std::iter::once(&call.receiver).chain(&call.args)
-        .chain([&call.closure, &call.block]).collect::<Vec<_>>();
-    Borrow::environment(&m.state, &inputs)
-}
-
-fn rack_environment(m: &Machine, call: &Call, pc: Option<usize>) -> EnvironmentCall {
-    // Header and mutable key classes are fixed by the admitted source method. The
-    // native body refuses a read outside the representable part of that set.
-    const HEADERS: [&str; 23] = [
-        "CONTENT_LENGTH", "CONTENT_TYPE", "HTTPS", "HTTP_CLIENT_IP", "HTTP_FORWARDED",
-        "HTTP_HOST", "HTTP_ORIGIN", "HTTP_REFERER", "HTTP_X_FORWARDED_FOR",
-        "HTTP_X_FORWARDED_HOST", "HTTP_X_FORWARDED_PORT", "HTTP_X_FORWARDED_PROTO",
-        "HTTP_X_FORWARDED_SCHEME", "HTTP_X_FORWARDED_SSL", "HTTP_X_ORIGIN", "HTTP_X_REAL_IP",
-        "HTTP_X_REQUESTED_WITH", "QUERY_STRING", "REQUEST_METHOD", "SERVER_NAME", "SERVER_PORT",
-        "rack.methodoverride.original_method", "rack.session",
-    ];
-    let mut out = EnvironmentCall { inputs: vec![], arguments: vec![], seeds: vec![],
-        borrow: borrow_environment(m, call), request_receiver: false, rack_helper: None, rack_continuation: pc };
-    for key in HEADERS {
-        let value = m.resolve(&request_environment::value(m, key.as_bytes()));
-        if let Some(kind) = header_kind(m, &value) {
-            let present = request_environment::presence(m, &Value::text(key), &value);
-            out.inputs.extend([request_environment::header_input(m, key.into(), &value), Input::Presence(key.into())]);
-            out.arguments.extend([(kind, value), (presence_kind(&present), present)]);
-        }
-    }
-    for key in ["PATH_INFO", "rack.url_scheme"] {
-        let key_value = Value::text(key);
-        let (pointer, encoding) = if let Some((pointer, encoding)) = m.state.env.get(&key_value)
-            .and_then(request_environment::shared)
-        {
-            (pointer.clone(), encoding)
-        } else {
-            let value = m.resolve(&request_environment::value(m, key.as_bytes()));
-            let Some(Kind::ProjectedBytes { encoding, .. }) = header_kind(m, &value) else { continue };
-            out.seeds.push((out.arguments.len(), key.into(), value, encoding.into()));
-            (Value::Nil, encoding.into())
-        };
-        out.inputs.push(Input::Cell(key.into(), encoding, false));
-        out.arguments.push((encoding.kind(), pointer));
-    }
-    out
 }
 
 fn independent(m: &Machine, call: &Call) -> bool {
@@ -1312,7 +1174,7 @@ fn argument(m: &mut Machine, value: &Value, projected_slot: Option<(u64, usize)>
         // unbounded series of native signatures.
         if range.0 == range.1 && projected_slot.is_some_and(|(rid, slot)| {
             let registry = m.recursive_methods.borrow();
-            let previous = registry.functions.iter().filter(|f| f.rid == rid && f.learned_environment)
+            let previous = registry.functions.iter().filter(|f| f.rid == rid && f.environment)
                 .filter_map(|f| f.kinds.get(slot));
             admit_integer_constant(range.0 as i64, previous)
         }) {
@@ -1501,213 +1363,31 @@ fn formal(m: &Machine, kind: &Kind) -> (ExprId, Value) {
     (id, value)
 }
 
-fn request_fields() -> indexmap::IndexMap<String, Value> {
-    [("@env".into(), Value::Environment), ("@ip".into(), Value::Nil),
-        ("@params".into(), Value::Nil)].into_iter().collect()
-}
-
-fn request_method_environment(m: &Machine, call: &Call) -> Option<EnvironmentCall> {
-    const AUTHORITY: &[&str] = &[
-        "HTTP_FORWARDED", "HTTP_HOST", "HTTP_X_FORWARDED_HOST", "SERVER_NAME", "SERVER_PORT",
-    ];
-    const SCHEME: &[&str] = &[
-        "HTTPS", "HTTP_FORWARDED", "HTTP_X_FORWARDED_PROTO",
-        "HTTP_X_FORWARDED_SCHEME", "HTTP_X_FORWARDED_SSL",
-    ];
-    const PORT: &[&str] = &[
-        "HTTPS", "HTTP_FORWARDED", "HTTP_HOST", "HTTP_X_FORWARDED_HOST",
-        "HTTP_X_FORWARDED_PORT", "HTTP_X_FORWARDED_PROTO", "HTTP_X_FORWARDED_SCHEME",
-        "HTTP_X_FORWARDED_SSL", "SERVER_NAME", "SERVER_PORT",
-    ];
-    let (headers, scheme) = match call.entry.as_deref()? {
-        "Rack::Request::Helpers#forwarded_port" => (&["HTTP_FORWARDED", "HTTP_X_FORWARDED_PORT"][..], false),
-        "Rack::Request::Helpers#forwarded_authority" => (&["HTTP_FORWARDED", "HTTP_X_FORWARDED_HOST"][..], false),
-        "Rack::Request::Helpers#forwarded_scheme" => (&[
-            "HTTP_FORWARDED", "HTTP_X_FORWARDED_PROTO", "HTTP_X_FORWARDED_SCHEME",
-        ][..], false),
-        "Rack::Request::Helpers#authority" | "Rack::Request::Helpers#host" => (AUTHORITY, false),
-        "Rack::Request::Helpers#scheme" => (SCHEME, true),
-        "Rack::Request::Helpers#port" => (PORT, true),
-        _ => return None,
-    };
-    if !m.rack_resources || call.block != Value::Nil || call.closure != Value::Nil
-        || !call.args.is_empty() || !call.keywords.is_empty()
-        || crate::control_context::active(&m.stack) != Value::Nil
-        || m.array_callback_depth > u8::from(m.native_frame.is_some())
-        || m.stack.iter().any(|frame| frame.record.id == call.rid)
-    {
-        return None;
-    }
-    if !rack_request(m, &call.receiver) {
-        return None;
-    }
-    let mut out = EnvironmentCall {
-        inputs: vec![], arguments: vec![], seeds: vec![], borrow: None,
-        request_receiver: true, rack_helper: None,
-        rack_continuation: None,
-    };
-    for &key in headers {
-        let key_value = Value::text(key);
-        let value = if m.native_frame.is_some() {
-            m.resolve(m.state.env.get(&key_value)?)
-        } else {
-            m.resolve(&request_environment::value(m, key.as_bytes()))
-        };
-        let kind = header_kind(m, &value)?;
-        let present = request_environment::presence(m, &key_value, &value);
-        out.inputs.extend([request_environment::header_input(m, key.into(), &value), Input::Presence(key.into())]);
-        out.arguments.extend([(kind, value), (presence_kind(&present), present)]);
-    }
-    if scheme {
-        // Keep a shared binding when the enclosing Rack body owns one.
-        // A standalone scheme call can read the current value directly.
-        const SCHEME_KEY: &str = "rack.url_scheme";
-        let key = Value::text(SCHEME_KEY);
-        let binding = m.state.env.get(&key)?;
-        if let Some((pointer, encoding)) = request_environment::shared(binding) {
-            out.inputs.push(Input::Cell(SCHEME_KEY.into(), encoding, false));
-            out.arguments.push((encoding.kind(), pointer.clone()));
-        } else if call.entry.as_deref() == Some("Rack::Request::Helpers#scheme") {
-            let value = m.resolve(binding);
-            let kind = header_kind(m, &value)?;
-            let present = request_environment::presence(m, &key, &value);
-            out.inputs.extend([Input::Header(SCHEME_KEY.into(), None), Input::Presence(SCHEME_KEY.into())]);
-            out.arguments.extend([(kind, value), (presence_kind(&present), present)]);
-        } else {
-            return None;
-        }
-    }
-    Some(out)
-}
-
-fn rack_request(m: &Machine, value: &Value) -> bool {
-    let Ok(object) = m.state.object(value) else { return false };
-    object.class == "Rack::Request" && object.kind == "Instance"
-        && object.ivars == request_fields() && object.data.is_empty() && object.pairs.is_empty()
-        && value.local().is_ok_and(|id| !m.state.frozen.contains(&id))
-}
-
-fn rack_helper_environment(m: &mut Machine, call: &Call) -> Option<EnvironmentCall> {
-    let entry = call.entry.as_deref()?;
-    if !matches!(entry, "Rack::Protection::Base#warn" | "Rack::Protection::JsonCsrf#has_vector?"
-        | "Rack::Protection::PathTraversal#cleanup")
-        || m.native_frame.is_some() || m.array_callback_depth != 0
-        || !independent(m, call) || !matches!(call.receiver, Value::Saved(_))
-    {
-        return None;
-    }
-    if entry == "Rack::Protection::PathTraversal#cleanup" {
-        let [path] = call.args.as_slice() else { return None };
-        let value = m.resolve(path);
-        let kind = header_kind(m, &value)?;
-        if expr::types(&value) != Some(Types::BYTES) {
-            return None;
-        }
-        return Some(EnvironmentCall {
-            inputs: vec![], seeds: vec![], borrow: None, request_receiver: false,
-            rack_helper: Some(RackHelper::PathCleanup),
-            arguments: vec![(kind, value)], rack_continuation: None,
-        });
-    }
-    let [first, second] = call.args.as_slice() else { return None };
-    if entry == "Rack::Protection::Base#warn" {
-        if first != &Value::Environment {
-            return None;
-        }
-        let value = m.resolve(second);
-        let kind = header_kind(m, &value)?;
-        return Some(EnvironmentCall {
-            inputs: vec![], seeds: vec![], borrow: borrow_environment(m, call),
-            request_receiver: false, rack_helper: Some(RackHelper::Warning),
-            arguments: vec![(kind, value)], rack_continuation: None,
-        });
-    }
-    if !rack_request(m, first) {
-        return None;
-    }
-    let id = second.local().ok()?;
-    let headers = m.state.heap.get(&id)?;
-    if headers.kind != "Hash" || !matches!(headers.class.as_str(), "Hash" | "Rack::Headers")
-        || !headers.ivars.is_empty() || !headers.data.is_empty() || headers.default != Value::Nil
-        || m.state.frozen.contains(&id)
-    {
-        return None;
-    }
-    let class = headers.class.clone();
-    let runtime_hash = m.state.runtime_hashes.get(&id).cloned();
-    let (content_type, shared) = if let Some(hash) = runtime_hash {
-        use crate::{hash_read_facts::Key, native_postconditions};
-        let key = Key::Literal(native_postconditions::Key::Bytes(b"content-type".to_vec()));
-        if let Some(value) = m.iterator_hash_reads.get(&hash, &key, false) {
-            let value = m.resolve(value);
-            ((value != Value::Nil).then_some(value), None)
-        } else {
-            let types = crate::runtime_hashes::value_domain(&m.expressions.borrow(), &hash);
-            if !types.subset(Types::OPTIONAL_BYTES) {
-                return None;
-            }
-            (None, Some((Kind::Heap(Types::HASH, Some(types)), hash)))
-        }
-    } else {
-        let mut content_type = None;
-        for (key, value) in &headers.pairs {
-            let key = m.expressions.borrow().literal_bytes(&m.resolve(key))?;
-            if key == b"content-type" {
-                content_type = Some(m.resolve(value));
-            }
-        }
-        (content_type, None)
-    };
-    if !crate::rack_native::content_type_lookup(m, &class) {
-        return None;
-    }
-    let headers = if shared.is_some() {
-        JsonHeaders::Shared
-    } else if content_type.is_some() {
-        JsonHeaders::ContentType
-    } else {
-        JsonHeaders::Empty
-    };
-    let mut request = EnvironmentCall {
-        inputs: vec![], arguments: vec![], seeds: vec![], borrow: None,
-        request_receiver: false, rack_helper: Some(RackHelper::JsonVector { class, headers }),
-        rack_continuation: None,
-    };
-    for key in request_environment::REFERRER_HEADERS.into_iter().chain([
-        "HTTP_ORIGIN", "HTTP_X_ORIGIN", "HTTP_X_REQUESTED_WITH",
-    ]) {
-        let value = m.resolve(&request_environment::value(m, key.as_bytes()));
-        let kind = header_kind(m, &value)?;
-        request.inputs.push(Input::Header(key.into(), None));
-        request.arguments.push((kind, value));
-    }
-    if let Some(value) = content_type {
-        let mut kind = header_kind(m, &value)?;
-        if let Some((bytes, encoding)) = m.expressions.borrow().literal_content(&value)
-            .filter(|(bytes, _)| bytes.len() <= 128 && bytes.is_ascii())
-        {
-            kind = Kind::LiteralBytes { bytes: bytes.into(), encoding };
-        }
-        request.arguments.push((kind, value));
-    }
-    request.arguments.extend(shared);
-    Some(request)
-}
-
 fn string_producer(m: &Machine, call: &Call) -> Option<Target> {
-    if !matches!(call.entry.as_deref(), Some(
-        "CGI::Escape#escapeHTML" | "CGI::Escape#escape_html" | "CGI::Escape#h" | "SingletonClass:Rack::MediaType#type"
-    )) || !independent_source(m, call)
-        || !matches!(call.receiver, Value::Saved(_) | Value::Class(_))
+    let [argument] = call.args.as_slice() else { return None };
+    if !matches!(call.receiver, Value::Saved(_) | Value::Class(_)) || !independent_source(m, call)
         || m.stack.iter().any(|frame| frame.record.id == call.rid)
     {
         return None;
     }
-    let [argument] = call.args.as_slice() else { return None };
+    // A branchy conversion that edits an intermediate String can be expensive
+    // to inline. This only schedules a probe. Each exit must still prove a
+    // private result (or nil) and leave the caller's String unchanged.
+    let record = m.records.get(&call.rid)?;
+    let mut creates = false;
+    let mut edits = false;
+    let mut branches = false;
+    for row in &record.instructions {
+        use crate::opcode::Opcode::*;
+        branches |= crate::flow::conditional(&row.op);
+        if matches!(row.op, Send | SendZero) {
+            let name = record.symbols.get(*row.args.get(1)? as usize)?.as_str();
+            creates |= matches!(name, "split" | "dup" | "b" | "encode" | "byteslice" | "slice" | "gsub" | "sub");
+            edits |= name.ends_with('!') && name != "!" || name == "force_encoding";
+        }
+    }
+    if !creates || !edits || !branches { return None; }
     let value = m.resolve(argument);
-    // These source bodies prove that the returned String is private and
-    // that the caller's String is unchanged. The argument tag can be read
-    // inside the body, even when the caller cannot name its encoding.
     let kind = string_kind(m, &value, true)?;
     (matches!(value, Value::Dynamic { .. }) && m.expressions.borrow().literal_bytes(&value).is_none())
         .then_some(Target::StringProducer(kind, value))
@@ -1858,7 +1538,16 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
         && record.instructions.len() <= 256
         && call.args.iter().chain(object.ivars.values()).any(|v| crate::projection_reads::instance(&m.state, v)))
         .and_then(|_| crate::projection_reads::callees::plan(m, call));
-    let projected = eligible && (inputs.is_some() || receiver.is_some_and(|object| {
+    // A wrapper need not read the environment itself. Its methods can
+    // select between several other readers, on different branches.
+    // Analyze such choices once, even for a short forwarding method, and
+    // discover the actual fields from the sends made on each path.
+    let delegated = eligible && m.native_frame.is_none() && call.args.is_empty() && !writes_receiver
+        && receiver.is_some_and(|o| o.ivars.values().any(|v| v == &Value::Environment)
+            && o.ivars.values().all(|v| matches!(v, Value::Environment | Value::Nil)))
+        && record.instructions.iter().filter(|i| i.op == Opcode::SendSelfZero).nth(1).is_some()
+        && record.instructions.iter().any(|i| crate::flow::conditional(&i.op));
+    let projected = eligible && (delegated || inputs.is_some() || receiver.is_some_and(|object| {
         Projection::array_result(m, call, record, object)
             || record.instructions.iter()
                 .filter(|ins| ins.op == Opcode::GetIvar)
@@ -1886,7 +1575,7 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
     } else {
         64
     };
-    if projected && inputs.is_none() && !writes_receiver && record.instructions.len() <= inline_limit {
+    if projected && inputs.is_none() && !writes_receiver && !delegated && record.instructions.len() <= inline_limit {
         if record.instructions.len() > 8 {
             m.native_admission.borrow_mut().used_discovery_inlining = true;
         }
@@ -1895,7 +1584,7 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
     let saved = matches!(call.receiver, Value::Saved(_) | Value::Class(_))
         && call.args == [Value::Environment] && independent(m, call);
     if !(projected || saved) || m.array_callback_depth != u8::from(m.native_frame.is_some())
-        || m.native_frame.as_ref().is_some_and(|frame| !frame.learned_environment)
+        || m.native_frame.as_ref().is_some_and(|frame| !frame.environment)
         || m.stack.iter().any(|frame| frame.record.id == call.rid)
     {
         return Ok(None);
@@ -1960,8 +1649,7 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
         }
         let mut candidate = shared_environment.then(|| m.clone());
         let mut pending_allocations = vec![];
-        let mut out = EnvironmentCall { inputs: vec![], arguments: vec![], seeds: vec![],
-            borrow: None, request_receiver: false, rack_helper: None, rack_continuation: None };
+        let mut out = EnvironmentCall { inputs: vec![], arguments: vec![], seeds: vec![] };
         for (key, &(writable, observed)) in &keys {
             let name = Value::text(key);
             if shared_environment {
@@ -2189,77 +1877,6 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
     Ok(None)
 }
 
-fn referrer_independent(m: &Machine, call: &Call) -> bool {
-    call.entry.as_deref() == Some("Rack::Protection::Base#referrer")
-        && m.native_frame.as_ref().is_none_or(|frame|
-            matches!(frame.rack_helper, Some(RackHelper::JsonVector { .. })))
-        && independent(m, call) && call.args == [Value::Environment]
-        && !m.stack.iter().any(|frame| frame.record.id == call.rid)
-}
-
-fn referrer_arguments(m: &Machine) -> Option<Vec<(Kind, Value)>> {
-    request_environment::REFERRER_HEADERS.into_iter().map(|key| {
-        let value = if m.native_frame.is_some() {
-            m.state.env.get(&Value::text(key))?.clone()
-        } else {
-            request_environment::value(m, key.as_bytes())
-        };
-        let value = m.resolve(&value);
-        Some((header_kind(m, &value)?, value))
-    }).collect()
-}
-
-/// Split only when one runtime String mode is preventing reuse of an
-/// established header specialization. All represented modes remain reachable.
-fn header_mode(
-    m: &Machine, call: &Call, headers: &[(Kind, Value)],
-) -> Option<(usize, Result<Encoding, Value>)> {
-    let registry = m.recursive_methods.borrow();
-    let mut replacements = registry.functions.iter().filter_map(|f| {
-        if f.rid != call.rid || f.receiver != call.receiver || f.body.is_none()
-            || f.kinds.len() != headers.len() || f.environment_inputs.len() != headers.len()
-            || !f.environment_inputs.iter().zip(request_environment::REFERRER_HEADERS)
-                .all(|(input, key)| matches!(input, Input::Header(actual, _) if actual.as_ref() == key))
-        {
-            return None;
-        }
-        let mut replacement = None;
-        for (index, ((actual, _), formal)) in headers.iter().zip(&f.kinds).enumerate() {
-            if actual == formal {
-                continue;
-            }
-            match (actual, formal) {
-                (Kind::BytesWithRuntimeEncoding { types, .. },
-                    Kind::ProjectedBytes { types: expected, encoding, .. })
-                    if types == expected && replacement.is_none() => replacement = Some((index, *encoding)),
-                _ => return None,
-            }
-        }
-        replacement
-    });
-    let (index, preferred) = replacements.next()?;
-    drop(replacements);
-    drop(registry);
-    let value = &headers[index].1;
-    let test = crate::string_encoding::is_encoding(m, value, preferred);
-    let mode = match crate::branch_facts::known(m, &test) {
-        Some(true) => Ok(preferred),
-        Some(false) => crate::string_encoding::resolve_mode(m, value).map_err(|step| {
-            let Step::Refine { value, .. } = step else { unreachable!("encoding refinement") };
-            value
-        }),
-        None => Err(test),
-    };
-    Some((index, mode))
-}
-
-pub(crate) fn header_argument_case(m: &Machine, call: &Call) -> Option<Value> {
-    if !referrer_independent(m, call) {
-        return None;
-    }
-    let headers = referrer_arguments(m)?;
-    header_mode(m, call, &headers)?.1.err()
-}
 
 pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>, Failure> {
     if m.world.request_dispatch_changed {
@@ -2273,42 +1890,6 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
         {
             m.native_admission.borrow_mut().observe_recursive_input(site);
         }
-    }
-    if let Some(environment) = rack_helper_environment(m, call) {
-        return invoke_with(m, call, Target::Environment(environment));
-    }
-    if let Some(environment) = request_method_environment(m, call) {
-        for input in &environment.inputs {
-            note_environment(m, input.key().as_bytes());
-        }
-        return invoke_with(m, call, Target::Environment(environment));
-    }
-    if call.entry.as_deref() == Some("Rack::Protection::Base#call")
-        && m.native_frame.is_none() && m.array_callback_depth == 0 && independent(m, call)
-        && call.args == [Value::Environment] && matches!(call.receiver, Value::Saved(_))
-    {
-        if let Some(pc) = m.records.get(&call.rid).and_then(|record| crate::rack_native::continuation(record)) {
-            let environment = rack_environment(m, call, Some(pc));
-            if let Some(invocation) = invoke_with(m, call, Target::Environment(environment))? {
-                return Ok(Some(invocation));
-            }
-            let environment = rack_environment(m, call, Some(crate::rack_native::AFTER_ACCEPTS));
-            return invoke_with(m, call, Target::Environment(environment));
-        }
-    }
-    if referrer_independent(m, call) {
-        let Some(mut headers) = referrer_arguments(m) else { return Ok(None) };
-        if let Some((index, Ok(encoding))) = header_mode(m, call, &headers) {
-            if let Kind::BytesWithRuntimeEncoding { types, valid, .. } = headers[index].0 {
-                headers[index].0 = Kind::ProjectedBytes { types, encoding, valid: valid || encoding == Encoding::Binary };
-            }
-        }
-        for key in request_environment::REFERRER_HEADERS {
-            note_environment(m, key.as_bytes());
-        }
-        let inputs = request_environment::REFERRER_HEADERS.into_iter().map(|key| Input::Header(key.into(), None)).collect();
-        let environment = EnvironmentCall { inputs, arguments: headers, seeds: vec![], borrow: None, request_receiver: false, rack_helper: None, rack_continuation: None };
-        return invoke_with(m, call, Target::Environment(environment));
     }
     if let Some(invocation) = learned_environment(m, call)? {
         return Ok(Some(invocation));
@@ -2396,199 +1977,12 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
     invoke_with(m, call, Target::Recursive)
 }
 
-pub(crate) fn invoke_header_tail(
-    m: &mut Machine, stop: Option<usize>,
-) -> Result<Option<(crate::rack_native::HeaderTail, Invocation)>, Failure> {
-    if m.world.request_dispatch_changed {
-        return Ok(None);
-    }
-    if !m.rack_resources || m.array_callback_depth != 0 {
-        return Ok(None);
-    }
-    let Some((span, class, headers)) = crate::rack_native::header_tail(m) else { return Ok(None) };
-    if crate::control_context::active(&m.stack) != Value::Nil || stop.is_some_and(|stop| stop <= span.end) {
-        return Ok(None);
-    }
-    let id = headers.local()?;
-    if let Some(hash) = m.state.runtime_hashes.get(&id).cloned() {
-        return call_header_tail(m, span, class, hash).map(|result| result.map(|call| (span, call)));
-    }
-    let Some(fields) = crate::rack_native::represented_headers(m, &headers) else { return Ok(None) };
-    let has_media_type = {
-        let arena = m.expressions.borrow();
-        fields.iter().any(|(key, _)| {
-            arena.literal_bytes(key).is_some_and(|key| key.eq_ignore_ascii_case(b"content-type"))
-        })
-    };
-    if !span.frame_options && !has_media_type {
-        return Ok(None);
-    }
-    let mut promoted = m.clone();
-    let (hash, allocation) = crate::runtime_hashes::response_headers(&mut promoted, fields.clone());
-    promoted.state.runtime_hashes.insert(id, hash.clone());
-    crate::rack_native::common_header_reads(&mut promoted, &hash, std::iter::once(fields.as_slice()));
-    let Some(mut call) = call_header_tail(&mut promoted, span, class, hash)? else { return Ok(None) };
-    let Some(Action::NativeCall { allocations, .. }) = &mut call.action else { unreachable!("Rack header tail action") };
-    allocations.insert(0, allocation);
-    *m = promoted;
-    Ok(Some((span, call)))
-}
-
-fn call_header_tail(
-    m: &mut Machine, span: crate::rack_native::HeaderTail, class: String, hash: Value,
-) -> Result<Option<Invocation>, Failure> {
-    use crate::hash_read_facts::Key;
-    use crate::native_postconditions::Key as HashKey;
-    // FrameOptions starts after HTML detection and accesses a single
-    // literal key. Only the XSS helper still needs to inspect Content-Type.
-    let ascii_keys = m.iterator_hash_reads.get(&hash, &Key::AsciiHeaderKeys, false) == Some(&Value::Bool(true));
-    if expr::types(&hash) != Some(Types::HASH)
-        || (!span.frame_options && !ascii_keys)
-        || !crate::runtime_hashes::value_domain(&m.expressions.borrow(), &hash).subset(Types::OPTIONAL_BYTES) {
-        return Ok(None);
-    }
-    let reads = [Key::AsciiHeaderKeys, Key::RackContentType, Key::Literal(HashKey::Bytes(b"content-type".to_vec()))]
-        .into_iter().filter_map(|key| {
-            let value = m.iterator_hash_reads.get(&hash, &key, false)?.clone();
-            Some((key, value))
-        }).collect::<Vec<_>>();
-    let frame = m.stack.last().ok_or("Rack header tail activation")?;
-    let call = Call {
-        rid: frame.record.id, receiver: frame.receiver.clone(), args: vec![],
-        closure: Value::Nil, block: Value::Nil, entry: frame.entry.clone(),
-        keywords: vec![], destination: 6,
-    };
-    let mut arguments = vec![(Kind::Heap(Types::HASH, Some(Types::OPTIONAL_BYTES)), hash.clone())];
-    if span.frame_options {
-        let Some((value, present)) = crate::rack_native::frame_options_value(m, &call.receiver) else {
-            return Ok(None);
-        };
-        let html = crate::symbolic::condition(m, &m.resolve(&frame.registers[6]), false);
-        arguments.extend([
-            (Kind::BytesWithRuntimeEncoding { types: Types::OPTIONAL_BYTES, valid: false, non_binary: false }, value),
-            (Kind::Bool, present),
-            (Kind::Bool, html),
-        ]);
-    }
-    let environment = EnvironmentCall {
-        inputs: vec![], borrow: None, request_receiver: false, seeds: vec![], rack_continuation: None,
-        rack_helper: Some(RackHelper::HeaderTail { class, span }),
-        arguments,
-    };
-    let Some(result) = invoke_with(m, &call, Target::Environment(environment))? else { return Ok(None) };
-    let Some(Action::NativeCall { function, .. }) = &result.action else { unreachable!("Rack header tail action") };
-    let preserves = m.recursive_methods.borrow().functions[*function].summary.preserves_header_content_type;
-    for (key, value) in reads {
-        if preserves || (!span.frame_options && key == Key::AsciiHeaderKeys) {
-            m.iterator_hash_reads.observe(hash.clone(), key, false, value);
-        }
-    }
-    Ok(Some(result))
-}
-
-pub(crate) fn invoke_html_slice(m: &mut Machine, span: Span) -> Result<Option<(Span, Invocation)>, Failure> {
-    if m.world.request_dispatch_changed {
-        return Ok(None);
-    }
-    let Some(frame) = m.stack.last() else { return Ok(None) };
-    if !m.rack_resources || m.array_callback_depth != 0
-        || crate::control_context::active(&m.stack) != Value::Nil
-        || !matches!(frame.receiver, Value::Saved(_))
-        || m.resolve(&frame.receiver) != frame.receiver
-        || m.state.forbidden_saved_reads.contains(&frame.receiver)
-        || m.state.world_ivars.contains_key(&frame.receiver)
-    {
-        return Ok(None);
-    }
-    let value = m.resolve(&frame.registers[span.subject]);
-    let Some(types) = expr::types(&value) else { return Ok(None) };
-    if !types.contains(Types::BYTES) || !types.subset(Types::OPTIONAL_BYTES) {
-        return Ok(None);
-    }
-    let kind = {
-        let arena = m.expressions.borrow();
-        if crate::string_encoding::known_frozen(&arena, &value, &m.state) {
-            return Ok(None);
-        }
-        let valid = arena.known_valid(&value);
-        if let Some(encoding) = arena.encoding(&value) {
-            match (types == Types::BYTES).then(|| arena.literal_bytes(&value)).flatten()
-                .filter(|bytes| bytes.len() <= 128 && bytes.iter().all(|byte| (0x20..=0x7e).contains(byte)))
-            {
-                Some(bytes) => Kind::LiteralBytes { bytes: bytes.into(), encoding },
-                None => Kind::ProjectedBytes { types, encoding, valid },
-            }
-        } else if arena.shared_string_retags || arena.text_encoding_only(&value) {
-            Kind::BytesWithRuntimeEncoding {
-                types, valid, non_binary: arena.text_encoding_only(&value),
-            }
-        } else {
-            return Ok(None);
-        }
-    };
-    let members = frame.registers[4].clone();
-    let mut call = Call {
-        rid: frame.record.id,
-        receiver: frame.receiver.clone(),
-        args: vec![value.clone()],
-        closure: Value::Nil,
-        block: Value::Nil,
-        entry: frame.entry.clone(),
-        keywords: vec![],
-        destination: span.subject,
-    };
-    for (owner, name) in [
-        ("String", "[]"), ("Regexp", "match"), ("Regexp", "__search"),
-        ("MatchData", "[]"), ("MatchData", "initialize"),
-    ] {
-        if crate::dynamic::verify(m, owner, name, true).is_err() {
-            return Ok(None);
-        }
-    }
-    // Keep the membership test inside the function when all accepted types
-    // and the subject are known. A single normal Boolean can then be reused
-    // without rebranching on the Regexp slice in each caller.
-    if matches!(kind, Kind::LiteralBytes { .. }) {
-        if let Some(accepted) = literal_html_types(m, &members) {
-            let extended = Span { end: span.end + 1, result: 4, membership: true, ..span };
-            let mut arguments = vec![(kind.clone(), value.clone())];
-            call.args.extend(accepted.iter().map(|(_, value)| value.clone()));
-            arguments.extend(accepted);
-            if let Some(invocation) = invoke_with(m, &call, Target::Span(extended, arguments))? {
-                return Ok(Some((extended, invocation)));
-            }
-            call.args.truncate(1);
-        }
-    }
-    Ok(invoke_with(m, &call, Target::Span(span, vec![(kind, value)]))?
-        .map(|invocation| (span, invocation)))
-}
-
-fn literal_html_types(m: &mut Machine, members: &Value) -> Option<Vec<(Kind, Value)>> {
-    let members = m.materialize(members).ok()?;
-    let array = m.state.object(&members).ok()?;
-    if array.kind != "Array" || array.class != "Array" || array.data.len() > 8 {
-        return None;
-    }
-    let values = array.data.clone();
-    crate::dynamic::verify(m, "Array", "include?", false).ok()?;
-    crate::dynamic::verify(m, "String", "==", false).ok()?;
-    values.into_iter().map(|value| {
-        let value = m.materialize(&value).ok()?;
-        let (bytes, encoding) = m.expressions.borrow().literal_content(&value)?;
-        (bytes.len() <= 128 && bytes.is_ascii())
-            .then_some((Kind::LiteralBytes { encoding, bytes: bytes.into() }, value))
-    }).collect()
-}
-
 #[derive(Clone)]
 enum Target {
     Recursive,
     Instance(Projection, Binding, Kind, Value, Vec<Value>),
-    Environment(EnvironmentCall),
     LearnedEnvironment(EnvironmentCall),
     ProjectedEnvironment(Projection, EnvironmentCall, Vec<Value>, Vec<crate::projection_reads::inputs::Fresh>),
-    Span(Span, Vec<(Kind, Value)>),
     StringProducer(Kind, Value),
     ValueProducer(Vec<(Kind, Value)>),
     Assignment(crate::assignment_prefix::Prefix, Kind, Value),
@@ -2674,8 +2068,7 @@ fn invoke_with_encoding(
         return Ok(None);
     }
     let ambient_independent = active == Value::Nil;
-    let learned_environment = matches!(target, Target::LearnedEnvironment(_) | Target::ProjectedEnvironment(..));
-    let environment = learned_environment || matches!(target, Target::Environment(_));
+    let environment = matches!(target, Target::LearnedEnvironment(_) | Target::ProjectedEnvironment(..));
     let assignment = match &target { Target::Assignment(prefix, ..) => Some(*prefix), _ => None };
     let string_producer = matches!(target, Target::StringProducer(..)) || assignment.is_some();
     let value_producer = matches!(target, Target::ValueProducer(..));
@@ -2683,11 +2076,6 @@ fn invoke_with_encoding(
     let source_arity = if projected_environment { call.args.len() } else { 0 };
     let mut environment_inputs = Vec::new();
     let mut environment_seeds = Vec::new();
-    let mut borrow = None;
-    let mut request_receiver = false;
-    let mut rack_helper = None;
-    let mut rack_continuation = None;
-    let span = match &target { Target::Span(span, ..) => Some(*span), _ => None };
     let mut field_arguments = Vec::new();
     let mut fresh = Vec::new();
     let (mut projection, binding, projected_arguments, request) = match target {
@@ -2702,8 +2090,8 @@ fn invoke_with_encoding(
         }
         Target::StringProducer(kind, value) | Target::Assignment(_, kind, value) =>
             (None, None, vec![(kind, value)], None),
-        Target::Span(_, arguments) | Target::ValueProducer(arguments) => (None, None, arguments, None),
-        Target::Environment(request) | Target::LearnedEnvironment(request) => (None, None, vec![], Some(request)),
+        Target::ValueProducer(arguments) => (None, None, arguments, None),
+        Target::LearnedEnvironment(request) => (None, None, vec![], Some(request)),
         Target::Recursive => (None, None, vec![], None),
     };
     let mut kinds = Vec::new();
@@ -2798,10 +2186,6 @@ fn invoke_with_encoding(
         args.extend(values);
         environment_inputs = request.inputs;
         environment_seeds = request.seeds;
-        borrow = request.borrow;
-        request_receiver = request.request_receiver;
-        rack_helper = request.rack_helper;
-        rack_continuation = request.rack_continuation;
     }
     // At the entry we can bind the effect to a concrete cause. Erase
     // previous tags only for a trial with an opaque destination. Reading
@@ -2817,7 +2201,7 @@ fn invoke_with_encoding(
     }
     let sample = if let Some(p) = projection.as_mut().filter(|_| projected_environment && receiver_kind.is_none()) {
         input_sets::Sample::prepare(m, call, p, &mut field_arguments, &fresh, &mut kinds, &args,
-            &environment_inputs, &borrow, active_exception, distinct_exception_roots,
+            &environment_inputs, active_exception, distinct_exception_roots,
             !exception_arguments || ambient_independent, &throw_targets)?
     } else { None };
     let field_inputs = args.len()..args.len() + field_arguments.len();
@@ -2891,12 +2275,10 @@ fn invoke_with_encoding(
     let status_start = args.len();
     args.extend(statuses);
     let mut excluded_objects = im_rc::HashSet::new();
-    if span.is_none() {
+    {
         excluded_objects.extend(m.state.forbidden_saved_reads.iter()
             .filter(|value| !matches!(value, Value::Local(_))).cloned());
-        let memo = rack_helper.as_ref().is_some_and(RackHelper::carries_frame_options);
-        excluded_objects.extend(m.state.world_ivars.keys()
-            .filter(|value| !memo || *value != &call.receiver).cloned());
+        excluded_objects.extend(m.state.world_ivars.keys().cloned());
         excluded_objects.extend(
             m.state.aliases.keys()
                 .filter(|key| matches!(key, Value::Saved(id) if m.world.objects[id]["frozen"] != true
@@ -2933,19 +2315,14 @@ fn invoke_with_encoding(
                         f.parameters.get(field_inputs.start + slot).is_some_and(|&id| f.cell_demands.permits(id, domain))
                     })))
             && f.environment == environment
-            && f.learned_environment == learned_environment
+            && f.environment == environment
             && f.source_arity == source_arity
             && f.environment_inputs == environment_inputs
-            && f.borrow == borrow
-            && f.request_receiver == request_receiver
-            && f.rack_helper == rack_helper
-            && f.rack_continuation == rack_continuation
-            && f.span == span
             && f.assignment == assignment
             && f.string_producer == string_producer
             && f.value_producer == value_producer
             && f.throw_targets == throw_targets
-            && (request_receiver || receiver_kind.is_some() || projection.is_some() || f.receiver == call.receiver)
+            && (receiver_kind.is_some() || projection.is_some() || f.receiver == call.receiver)
             && f.active_exception == active_exception
             && f.distinct_exception_roots == distinct_exception_roots
             && (!exception_arguments || f.ambient_independent == ambient_independent)
@@ -3030,19 +2407,14 @@ fn invoke_with_encoding(
                 || registry.functions.iter().filter(|f| f.rid == call.rid)
                     .nth(SOURCE_SIGNATURE_LIMIT - 1).is_some()
         };
-        if projection.is_some() || environment || span.is_some() || string_producer || value_producer {
+        if projection.is_some() || environment || string_producer || value_producer {
             let signature = RejectedProjection {
                 record: call.rid, entry: call.entry.clone(), projection: projection.clone(),
-                environment_receiver: ((environment && !request_receiver && projection.is_none()) || span.is_some()
+                environment_receiver: ((environment && projection.is_none())
                     || string_producer || value_producer).then(|| call.receiver.clone()),
-                learned_environment,
+                environment,
                 source_arity,
                 environment_inputs: environment_inputs.clone(),
-                borrow: borrow.clone(),
-                request_receiver,
-                rack_helper: rack_helper.clone(),
-                rack_continuation,
-                span,
                 assignment,
                 string_producer,
                 value_producer,
@@ -3103,7 +2475,7 @@ fn invoke_with_encoding(
                 m.expressions.borrow_mut().set_heap_regions(&receiver, domains.clone());
             }
             receiver
-        } else if projection.is_none() && !request_receiver {
+        } else if projection.is_none() {
             call.receiver.clone()
         } else {
             Value::Nil
@@ -3137,16 +2509,9 @@ fn invoke_with_encoding(
             receiver_kind,
             projection,
             environment,
-            learned_environment,
             source_arity,
             environment_inputs,
-            borrow,
-            request_receiver,
-            rack_helper: rack_helper.clone(),
-            rack_continuation,
-            rack_shape: None,
             environment_used: Default::default(),
-            span,
             assignment,
             string_producer,
             value_producer,
@@ -3178,12 +2543,11 @@ fn invoke_with_encoding(
         let registry = m.recursive_methods.borrow();
         registry.functions[id].body.is_none()
             && (!registry.solving || (attempt.is_some()
-                && (binding.is_some() || learned_environment || request_receiver || value_producer
-                || call.entry.as_deref() == Some("Rack::Protection::Base#referrer"))))
+                && (binding.is_some() || environment || value_producer)))
     };
     if needs_build && !attempt.as_ref().is_some_and(|(_, start, _)| retry::restore(m, id, *start)) {
         if let Err(error) = build(m, id) {
-            if learned_environment && matches!(error, Failure::Budget(_)) {
+            if environment && matches!(error, Failure::Budget(_)) {
                 let registry = m.recursive_methods.borrow();
                 let function = &registry.functions[id];
                 if function.projection.is_none() && function.environment_inputs.iter().any(|input|
@@ -3200,15 +2564,15 @@ fn invoke_with_encoding(
                     trace.native_rejection(call, || format!("{error:?}"));
                 }
             }
-            if rack_continuation.is_some() || request_receiver || rack_helper.is_some() || string_producer || span.is_some()
-                || learned_environment && m.recursive_methods.borrow().functions[id].projection.is_some()
+            if string_producer
+                || environment && m.recursive_methods.borrow().functions[id].projection.is_some()
             {
                 let mut registry = m.recursive_methods.borrow_mut();
                 if !matches!(error, Failure::NeedProjection(_) | Failure::NeedEnvironment(_) | Failure::NeedEnvironmentBatch(_)) {
                     *registry.rack_rejections.entry(format!("{error:?}")).or_default() += 1;
                 }
             }
-            let local_budget = (learned_environment || rack_continuation.is_some() || request_receiver || rack_helper.is_some() || string_producer || value_producer)
+            let local_budget = (environment || string_producer || value_producer)
                 && matches!(&error, Failure::Budget(_))
                 && {
                     let registry = m.recursive_methods.borrow();
@@ -3245,7 +2609,7 @@ fn invoke_with_encoding(
             return Err(error);
         }
     }
-    if binding.is_some() || learned_environment || value_producer {
+    if binding.is_some() || environment || value_producer {
         let registry = m.recursive_methods.borrow();
         if !crate::native_admission::proven(id, &m.records, &registry.functions, true) {
             if let Some(trace) = &m.trace_log {
@@ -3262,7 +2626,7 @@ fn invoke_with_encoding(
     if shared_early_exception {
         m.native_admission.borrow_mut().early_exception_sharing_used = true;
     }
-    let (summary, native_receiver, rack, environment_used, pure_warning) = {
+    let (summary, native_receiver, environment_used, direct_constant) = {
         let registry = m.recursive_methods.borrow();
         let function = &registry.functions[id];
         retry::observe_call(&registry, id);
@@ -3273,17 +2637,6 @@ fn invoke_with_encoding(
             }
         }
         let receiver = function.receiver_kind.as_ref().map(|_| m.world.runtime_classes.class(&function.receiver).to_owned());
-        let rack = function.rack_continuation.map(|pc| RackContinuation {
-            pc, shape: function.rack_shape.clone(),
-            continues: Types(function.summary.types).contains(Types::NIL),
-        });
-        let pure_warning = matches!(function.rack_helper, Some(RackHelper::Warning))
-            && function.summary.errors.is_empty()
-            && function.summary.throws().next().is_none()
-            && function.body.as_ref().is_some_and(|body| {
-                body.nodes.iter().all(|node| matches!(node,
-                    Node::Exit(_) | Node::Jump(_) | Node::Branch { .. }))
-            });
         let mut summary = function.summary.clone();
         // Query a closed body only when a caller can use a narrower
         // result. Refining this copy leaves the recursive summary intact.
@@ -3309,27 +2662,19 @@ fn invoke_with_encoding(
         // A closed source body with a literal exit has no runtime work.
         // Preserve caller-side materialization and native boundary effects.
         let direct_constant = allocations.is_empty() && environment_seeds.is_empty()
-            && rack.is_none() && assignment.is_none() && binding.is_none()
+            && assignment.is_none() && binding.is_none()
             && summary.errors.is_empty() && summary.throws().next().is_none()
             && summary.normal_causes.as_slice() == [vec![]]
             && partitions::constant_exit(function).is_some();
-        (summary, receiver, rack, function.environment_used.clone(), pure_warning || direct_constant)
+        (summary, receiver, function.environment_used.clone(), direct_constant)
     };
-    if let Some(value) = summary.constant.clone().filter(|_| pure_warning) {
+    if let Some(value) = summary.constant.clone().filter(|_| direct_constant) {
         return Ok(Some(Invocation {
             action: None, result: Some(value), errors: vec![], throws: vec![], normal_hash_writes: vec![], normal_binding_writes: vec![],
             first_normal_status: None,
-            binding: None, frame_options: None, rack: None, assignment: None,
+            binding: None, assignment: None,
             normal_causes: vec![],
-            rack_helper: matches!(rack_helper, Some(RackHelper::Warning)).then_some("native_rack_warn_constant"),
         }));
-    }
-    if rack.is_some() || rack_helper.is_some() {
-        for (input, argument) in m.recursive_methods.borrow().functions[id].environment_inputs.iter().zip(&mut args) {
-            if !environment_used.contains(input.key()) {
-                *argument = Value::Nil;
-            }
-        }
     }
     for (index, key, value, encoding) in environment_seeds {
         if !environment_used.contains(key.as_ref()) {
@@ -3356,18 +2701,17 @@ fn invoke_with_encoding(
     if writes.strings {
         crate::string_replace::invalidate(m);
     }
-    if learned_environment && m.recursive_methods.borrow().functions[id].projection.is_some() {
+    if environment && m.recursive_methods.borrow().functions[id].projection.is_some() {
         crate::runtime_hashes::forget_frozen_checks(m);
     }
     if writes.hashes {
-        let keep_reads = span.is_some() || matches!(rack_helper, Some(RackHelper::JsonVector { .. }));
-        m.iterator_hash_reads.after_native_write(&m.recursive_methods.borrow().functions, id, &args, &m.expressions.borrow(), keep_reads);
+        m.iterator_hash_reads.after_native_write(&m.recursive_methods.borrow().functions, id, &args, &m.expressions.borrow());
     }
     if writes.arrays {
         crate::array_facts::after_native_call(&mut m.array_facts, &m.expressions.borrow(),
             &m.recursive_methods.borrow().functions, id, &args);
     }
-    if binding.is_none() && span.is_none() && !summary.keeps_string_arguments_private {
+    if binding.is_none() && !summary.keeps_string_arguments_private {
         let registry = m.recursive_methods.borrow();
         let function = &registry.functions[id];
         let first = usize::from(native_receiver.is_some());
@@ -3397,8 +2741,7 @@ fn invoke_with_encoding(
         .map(|error| (error.status, error)).collect();
     let cause_writes = raised_errors.iter().map(|(_, error)| bind_causes(&error.cause_writes))
         .collect::<Result<Vec<_>, _>>()?;
-    let replaces_frame = span.is_some() || matches!(rack_helper, Some(RackHelper::HeaderTail { .. }));
-    let trace = trace(m, usize::from(replaces_frame))?;
+    let trace = trace(m)?;
     let mut arena = m.expressions.borrow_mut();
     let event = arena.nodes.len() as u32;
     let payload = arena.fresh(
@@ -3570,7 +2913,7 @@ fn invoke_with_encoding(
             errors.push((test, crate::exception_union::Alternatives::indexed_errors(status, alternatives), vec![]));
         }
     }
-    let exact_result = summary.exact.resolve(if learned_environment { &args } else { &call.args })
+    let exact_result = summary.exact.resolve(if environment { &args } else { &call.args })
         .map(|value| crate::native_results::restore_projection(&mut m.state, call, value))
         .transpose()?;
     Ok(Some(Invocation {
@@ -3603,16 +2946,12 @@ fn invoke_with_encoding(
         normal_hash_writes,
         normal_binding_writes,
         binding,
-        frame_options: rack_helper.as_ref().filter(|helper| helper.carries_frame_options())
-            .map(|_| call.receiver.clone()),
-        rack,
         assignment,
-        rack_helper: rack_helper.as_ref().map(RackHelper::name),
     }))
 }
 
-fn trace(m: &mut Machine, skip: usize) -> Result<Value, Failure> {
-    let frames = crate::backtrace_values::frames(m)?.into_iter().skip(skip).collect();
+fn trace(m: &mut Machine) -> Result<Value, Failure> {
+    let frames = crate::backtrace_values::frames(m)?;
     let caller = m.native_frame.as_ref().map(|frame| frame.trace.clone());
     Ok(crate::backtrace_values::prepend(m, frames, caller))
 }
@@ -3647,7 +2986,6 @@ pub(crate) fn export_error(m: &mut Machine, error: &Value) -> Result<Value, Fail
         encoding,
         hash_values,
         array_values,
-        dense_array,
         ..
     } = arena.nodes[id.0 as usize]
     else {
@@ -3676,8 +3014,7 @@ pub(crate) fn export_error(m: &mut Machine, error: &Value) -> Result<Value, Fail
                 encoding,
                 hash_values: None,
                 array_values: None,
-                dense_array: false,
-                fresh_string: false,
+                dense_array: false, fresh_string: false,
             },
             types,
         ))
@@ -3691,8 +3028,7 @@ pub(crate) fn export_error(m: &mut Machine, error: &Value) -> Result<Value, Fail
             encoding,
             hash_values,
             array_values,
-            dense_array,
-            fresh_string: false,
+            dense_array: false, fresh_string: false,
         },
         *types,
     );
@@ -3899,7 +3235,7 @@ fn solve(caller: &mut Machine, first: usize, reuse: bool) -> Result<(), Failure>
         let closed = plans.len() == 1 && {
             let registry = caller.recursive_methods.borrow();
             let function = &registry.functions[first];
-            function.environment || function.span.is_some() || function.string_producer || function.value_producer
+            function.environment || function.string_producer || function.value_producer
         };
         if heap_changed {
             let heap = caller.heap_strings.borrow();
@@ -3935,7 +3271,7 @@ fn solve(caller: &mut Machine, first: usize, reuse: bool) -> Result<(), Failure>
                 let function = &registry.functions[id];
                 let literal = function.kinds[..function.source_arity].iter()
                     .any(|kind| matches!(kind, Kind::LiteralBytes { .. }));
-                if function.learned_environment && (literal || function.projection.as_ref()
+                if function.environment && (literal || function.projection.as_ref()
                     .is_some_and(|projection| projection.graph.borrows_collection()))
                 {
                     let candidate = |callee| plans.get(&callee).map(|pending| (&pending.plan, pending.entry_expression));
@@ -4032,18 +3368,9 @@ fn analyze_body(
         }
     }
     child.projection_capture = None;
-    child.state.forbidden_saved_reads = if f.span.is_some() {
-        // The only use of self is the structurally checked Regexp literal
-        // send. Refuse all other saved state reads when analyzing this span.
-        child.world.objects.keys().copied().map(Value::Saved)
-            .filter(|value| value != &f.receiver)
-            .chain(child.world.classes.keys().map(|name| Value::Class(name.as_str().into())))
-            .collect()
-    } else {
-        f.excluded_objects.clone()
-    };
+    child.state.forbidden_saved_reads = f.excluded_objects.clone();
     child.counts = Default::default();
-    child.node_budget = if f.learned_environment && f.projection.is_none() {
+    child.node_budget = if f.environment && f.projection.is_none() {
         4_096
     } else if f.environment {
         // Keep the default per-body cap and let a larger request-analysis budget
@@ -4069,11 +3396,7 @@ fn analyze_body(
     let mut projection_formal = None;
     let projection_offset = f.arguments.len() - f.projection.as_ref()
         .map_or(0, |projection| projection.graph.parameters.len());
-    let receiver = if f.request_receiver {
-        let (receiver, state) = child.state.allocate("Rack::Request", "Instance", request_fields(), vec![]);
-        child.state = state;
-        receiver
-    } else if f.assignment.is_some() {
+    let receiver = if f.assignment.is_some() {
         let Value::Class(class) = &f.receiver else { return Err("missing assignment receiver class".into()) };
         let (receiver, state) = child.state.allocate(class, "Instance", Default::default(), vec![]);
         child.state = state;
@@ -4093,71 +3416,14 @@ fn analyze_body(
             input.bind(&mut child, value)?;
         }
     }
-    let borrow = if let Some(borrow) = &f.borrow {
-        let body = crate::request_resources::body(&mut child.expressions.borrow_mut(), child.rack_binary);
-        Some(borrow.bind(&mut child.state, true, Some(&body))?.1)
+    let mut args = if f.environment {
+        if f.projection.is_some() { f.arguments[..f.source_arity].to_vec() } else { vec![Value::Environment] }
     } else {
-        None
-    };
-    let mut request_receiver = f.request_receiver.then(|| receiver.clone());
-    let mut request_headers = None;
-    let header_tail = if let Some(RackHelper::HeaderTail { class, span }) = &f.rack_helper {
-        let (headers, state) = child.state.allocate(class, "Hash", Default::default(), vec![]);
-        child.state = state;
-        let hash = f.arguments[0].clone();
-        child.state.runtime_hashes.insert(headers.local()?, hash.clone());
-        if !span.frame_options {
-            child.iterator_hash_reads.observe(hash, crate::hash_read_facts::Key::AsciiHeaderKeys, false, Value::Bool(true));
-        }
-        if span.frame_options {
-            crate::rack_native::bind_frame_options(
-                &mut child, receiver.clone(), f.arguments[1].clone(), f.arguments[2].clone(),
-            );
-        }
-        Some((*span, headers))
-    } else {
-        None
-    };
-    let mut args = match &f.rack_helper {
-        Some(RackHelper::Warning) => vec![Value::Environment, f.arguments[0].clone()],
-        Some(RackHelper::PathCleanup) => f.arguments.clone(),
-        Some(RackHelper::HeaderTail { .. }) => vec![Value::Nil],
-        Some(RackHelper::JsonVector { class, headers: source }) => {
-            let (request, state) = child.state.allocate("Rack::Request", "Instance", request_fields(), vec![]);
-            let (headers, state) = state.allocate(class, "Hash", Default::default(), vec![]);
-            child.state = state;
-            let id = headers.local()?;
-            let mut runtime = None;
-            match source {
-                JsonHeaders::Empty => {}
-                JsonHeaders::ContentType => {
-                    let value = f.arguments[f.environment_inputs.len()].clone();
-                    child.state = child.state.update(&headers, |object| {
-                        object.pairs.push((Value::text("content-type"), value));
-                    })?;
-                }
-                JsonHeaders::Shared => {
-                    let hash = f.arguments[f.environment_inputs.len()].clone();
-                    child.state.runtime_hashes.insert(id, hash.clone());
-                    runtime = Some(hash);
-                }
-            }
-            request_receiver = Some(request.clone());
-            request_headers = Some(RequestHeaders {
-                receiver: headers.clone(),
-                initial: child.state.heap[&id].clone(),
-                runtime,
-            });
-            vec![request, headers]
-        }
-        None if f.request_receiver => vec![],
-        None if f.learned_environment && f.projection.is_some() => f.arguments[..f.source_arity].to_vec(),
-        None if f.environment => vec![Value::Environment],
-        None => f.arguments[..projection_offset].to_vec(),
+        f.arguments[..projection_offset].to_vec()
     };
     // A discovery run can continue after recording missing inputs or wider
     // cell shapes. Only a subsequent proof with no new demands may be published.
-    let environment_learning = f.learned_environment
+    let environment_learning = f.environment
         .then(|| Rc::new(RefCell::new(request_environment::DemandBatch::new(id))));
     let mut exception_arrays = vec![];
     for (argument, kind) in args.iter_mut().zip(&f.kinds) {
@@ -4183,17 +3449,11 @@ fn analyze_body(
         exception_arrays,
         projection: projection_formal.clone().zip(f.projection.clone()),
         environment: f.environment,
-        learned_environment: f.learned_environment,
         environment_learning: environment_learning.clone(),
         string_producer: f.string_producer,
         value_producer: f.value_producer,
         throw_targets: f.throw_targets.clone(),
         assignment: f.assignment.map(|prefix| (prefix, receiver.clone())),
-        borrow,
-        request_receiver,
-        request_headers,
-        rack_helper: f.rack_helper.clone(),
-        rack_continuation: f.rack_continuation.map(|pc| (f.rid, pc)),
     });
     child.enter_for(Call {
         rid: f.rid,
@@ -4205,17 +3465,6 @@ fn analyze_body(
         keywords: vec![],
         destination: 0,
     }, reason)?;
-    if let Some((span, headers)) = header_tail {
-        let frame = child.stack.last_mut().ok_or("native Rack header tail activation")?;
-        frame.pc = span.start;
-        frame.registers[4] = headers.clone();
-        frame.registers[7] = headers;
-        if span.frame_options {
-            frame.registers[6] = f.arguments[3].clone();
-        }
-        child.iterator_return = Some((frame.frame.local()?, span.end, 2));
-        child.flush()?;
-    }
     for value in &f.arguments {
         crate::native_arguments::protect(&mut child, value);
     }
@@ -4227,27 +3476,6 @@ fn analyze_body(
     {
         let frame = child.stack.last_mut().ok_or("native producer activation")?;
         crate::native_ambient::require_independent(frame);
-    }
-    if let Some(span) = f.span {
-        if matches!(f.kinds.as_slice(), [Kind::BytesWithRuntimeEncoding { non_binary: true, .. }]) {
-            let binary = crate::string_encoding::is_encoding(&child, &f.arguments[0], Encoding::Binary);
-            child.state.assume(binary, false);
-        }
-        let members = if span.membership {
-            let (members, state) = child.state.allocate("Array", "Array", Default::default(), f.arguments[1..].to_vec());
-            child.state = state;
-            Some(members)
-        } else {
-            None
-        };
-        let frame = child.stack.last_mut().ok_or("native source span activation")?;
-        frame.pc = span.start;
-        frame.registers[span.subject] = f.arguments[0].clone();
-        if let Some(members) = members {
-            frame.registers[span.result] = members;
-        }
-        child.iterator_return = Some((frame.frame.local()?, span.end, span.result));
-        child.flush()?;
     }
     let entry_expression = child.stack.last().ok_or("native entry activation")?.entry_expression;
     let result = crate::symbolic::analyze(child);
@@ -4266,22 +3494,10 @@ fn analyze_body(
                 return Err("native projection demand belongs to a different activation".into()),
         result => result?,
     };
-    if f.learned_environment && f.projection.is_none() && f.environment_inputs.is_empty() {
+    if f.environment && f.projection.is_none() && f.environment_inputs.is_empty() {
         return Err("source body has no request environment dependencies".into());
     }
-    if f.span.is_some() && !plan.nodes.iter().all(|node| match node {
-        Node::Exit(_) | Node::Jump(_) | Node::Branch { .. } | Node::RegionExit(usize::MAX) => true,
-        Node::Host { call, .. } => call.owner == "Host::Regexp"
-            && matches!(call.name.as_str(), "metadata" | "search"),
-        Node::IteratorHash { action, .. } => matches!(action.as_ref(), Action::FreezeString { value, .. }
-            if crate::return_region::private_string(
-                &caller.expressions.borrow(), value, entry_expression as usize, &[], 0,
-            )),
-        _ => false,
-    }) {
-        return Err("native Regexp slice has an escaping effect".into());
-    }
-    if !f.learned_environment && f.projection.as_ref().is_some_and(|projection| !projection.graph.parameters.is_empty()) {
+    if !f.environment && f.projection.as_ref().is_some_and(|projection| !projection.graph.parameters.is_empty()) {
         let (hash, array) = crate::effect_properties::callback_writes(&plan.nodes);
         if hash || array || crate::string_replace::nodes_may_write(&plan.nodes)
             || plan.nodes.iter().any(crate::string_mutability::node_freezes)
@@ -4314,9 +3530,6 @@ fn analyze_body(
         }
     }
     let mut summary = f.summary.clone();
-    if let Some(RackHelper::HeaderTail { span, .. }) = f.rack_helper {
-        summary.preserves_header_content_type = crate::rack_native::header_tail_effects(&plan, &f.arguments[0], span);
-    }
     if f.receiver_kind.is_some() {
         summary.writes_receiver |= writes_receiver(&plan, &f.receiver);
     }
@@ -4351,8 +3564,7 @@ fn analyze_body(
                     let projected_array = crate::native_results::is_projected_array(value);
                     let exact = if projected_array || crate::native_results::is_projected_object(value) {
                         Some(crate::native_results::Exact::Constant(value.clone()))
-                    } else if (!f.environment || f.learned_environment) && f.span.is_none()
-                        && f.projection.is_none() && !f.string_producer && !f.value_producer
+                    } else if f.projection.is_none() && !f.string_producer && !f.value_producer
                         && f.assignment.is_none()
                     {
                         crate::native_results::identify(&f.arguments, value)
@@ -4393,14 +3605,10 @@ fn analyze_body(
                             None
                         };
                     }
-                    if f.span.is_some() || f.assignment.is_some() {
+                    if f.assignment.is_some() {
                         let literal = (types == Types::BYTES).then(|| {
                             let expressions = caller.expressions.borrow();
-                            if f.assignment.is_some() {
-                                expressions.literal_content(value).map(|(bytes, _)| bytes)
-                            } else {
-                                expressions.literal_bytes(value)
-                            }
+                            expressions.literal_content(value).map(|(bytes, _)| bytes)
                         }).flatten().map(Rc::new);
                         if summary.types == 0 {
                             summary.literal = literal;
@@ -4439,12 +3647,24 @@ fn analyze_body(
                             summary.array_shape = summary.array_shape.as_ref().zip(shape)
                                 .and_then(|(left, right)| left.join(right));
                         }
-                        if f.request_receiver {
-                            if crate::runtime_hashes::collection_origin(caller, value) {
-                                return Err("native Rack request result needs a dense Array".into());
+                        // A split returns a dense Array, while an escaping local
+                        // uses a shared header. The caller needs one proven
+                        // layout across every return and fixed-point pass.
+                        let dense = !crate::runtime_hashes::collection_origin(caller, value);
+                        if dense {
+                            let arena = caller.expressions.borrow();
+                            if arena.split_result(value).is_none()
+                                && !matches!(value, Value::Dynamic { id, .. }
+                                    if matches!(arena.nodes[id.0 as usize],
+                                        Expr::NativeValue { dense_array: true, .. } | Expr::ArrayLiteral { .. }))
+                            {
+                                return Err("native Array result has no proven layout".into());
                             }
-                            summary.dense_array = true;
                         }
+                        if summary.types & Types::ARRAY.0 != 0 && summary.dense_array != dense {
+                            return Err("native Array results have different layouts".into());
+                        }
+                        summary.dense_array = dense;
                         let explicit = caller.expressions.borrow().element(value).map(|(types, _)| types);
                         let values = explicit.unwrap_or_else(|| {
                             if f.receiver_kind.is_some() {
@@ -4596,8 +3816,8 @@ fn analyze_body(
     // alias when the only outgoing values are scalars or private exceptions.
     let scalar = Types::NIL.union(Types::BOOL).union(Types::INT);
     let header_only = f.environment && f.projection.is_none()
-        && f.source_arity == 0 && f.receiver_kind.is_none() && f.borrow.is_none()
-        && f.rack_continuation.is_none() && f.ambient_independent
+        && f.source_arity == 0 && f.receiver_kind.is_none()
+        && f.ambient_independent
         && f.environment_inputs.iter().all(|input| matches!(input, Input::Header(..) | Input::Presence(_)))
         && f.arguments.iter().all(|value| expr::types(value).is_some_and(|types| types.subset(scalar.union(Types::BYTES))));
     summary.keeps_string_arguments_private = header_only
@@ -4611,12 +3831,6 @@ fn analyze_body(
     plan.native_functions.clear();
     // Wasm carries the original String header through a native return. A
     // mixed return loses the static encoding fact, while retaining its tag.
-    // Path cleanup writes to an environment cell with a fixed encoding.
-    if matches!(f.rack_helper, Some(RackHelper::PathCleanup))
-        && Types(summary.types).contains(Types::BYTES) && summary.encoding.is_none()
-    {
-        return Err("native request method returns Strings with differing encodings".into());
-    }
     Ok((plan, summary, entry_expression as usize))
 }
 
@@ -4675,29 +3889,11 @@ pub(crate) fn finish(
             return Err("native exception array changes or escapes its argument".into());
         }
     }
-    let memo_receiver = frame.rack_helper.as_ref().filter(|helper| helper.carries_frame_options())
-        .map(|_| m.recursive_methods.borrow().functions[frame.function].receiver.clone());
     if (!frame.environment && (!m.state.env.is_empty() || !m.state.env_presence.is_empty()))
-        || m.state.world_ivars.iter().any(|(receiver, fields)| {
-            memo_receiver.as_ref() != Some(receiver)
-                || fields.keys().any(|name| name != crate::rack_native::FRAME_OPTIONS)
-        })
+        || !m.state.world_ivars.is_empty()
     {
         return Err("recursive call changes an unrepresented environment or saved object".into());
     }
-    let memo = if let Some(receiver) = memo_receiver {
-        let (value, present) = crate::rack_native::frame_options_value(&m, &receiver)
-            .ok_or("native FrameOptions memo needs a String or nil and its presence")?;
-        if matches!(completion, Completion::Return(_)) {
-            Some((value, present))
-        } else if value != m.resolve(&frame.arguments[1]) || present != m.resolve(&frame.arguments[2]) {
-            return Err("native FrameOptions changes its memo before an abrupt exit".into());
-        } else {
-            None
-        }
-    } else {
-        None
-    };
     if let Some((formal, projection)) = &frame.projection {
         projection.verify_exit(&m, formal, &completion, &frame.arguments)?;
         let materializations = m.region_materializations.as_ref().ok_or("native saved object tracking")?;
@@ -4708,13 +3904,7 @@ pub(crate) fn finish(
             return Err("native binding returns a saved String".into());
         }
     }
-    if let Some(borrow) = &frame.borrow {
-        let value = match &completion {
-            Completion::Return(value) | Completion::Raise(value) | Completion::Control(value) => value,
-        };
-        borrow.verify(&m.state, value)?;
-    }
-    if frame.learned_environment {
+    if frame.environment {
         use crate::request_resources::Resource;
         let registry = m.recursive_methods.borrow();
         let function = &registry.functions[frame.function];
@@ -4732,28 +3922,6 @@ pub(crate) fn finish(
             }
         }
     }
-    if let Some(receiver) = &frame.request_receiver {
-        let instance = m.state.object(receiver)?;
-        if instance.ivars != request_fields() || m.state.frozen.contains(&receiver.local()?) {
-            return Err("native request method changes its projected receiver".into());
-        }
-    }
-    if let Some(headers) = &frame.request_headers {
-        let id = headers.receiver.local()?;
-        if m.state.heap.get(&id) != Some(&headers.initial)
-            || m.state.runtime_hashes.get(&id) != headers.runtime.as_ref()
-            || m.state.frozen.contains(&id)
-        {
-            return Err("native Rack helper changes its projected headers".into());
-        }
-    }
-    if matches!(frame.rack_helper, Some(RackHelper::HeaderTail { span, .. }) if !span.frame_options)
-        && m.iterator_hash_reads.get(&frame.arguments[0], &crate::hash_read_facts::Key::AsciiHeaderKeys, false)
-            != Some(&Value::Bool(true))
-    {
-        return Err("native header tail loses the ASCII key contract".into());
-    }
-    let source_span = m.recursive_methods.borrow().functions[frame.function].span;
     if let Some((prefix, receiver)) = &frame.assignment {
         if !m.state.object(receiver)?.ivars.is_empty() || m.state.frozen.contains(&receiver.local()?) {
             return Err("String computation changes its receiver".into());
@@ -4766,7 +3934,7 @@ pub(crate) fn finish(
             }
         }
     }
-    if frame.value_producer || (!frame.environment && !frame.string_producer && source_span.is_none()) {
+    if frame.value_producer || (!frame.environment && !frame.string_producer) {
         let materializations = m.region_materializations.as_ref().ok_or("native saved object tracking")?;
         if !materializations.is_empty() {
             let saved_strings = crate::return_region::discard_materializations(
@@ -4778,14 +3946,14 @@ pub(crate) fn finish(
         }
     }
     let mut allocations = vec![];
-    if frame.environment || source_span.is_some() || frame.string_producer {
+    if frame.environment || frame.string_producer {
         let materializations = m.region_materializations.as_ref().ok_or("native saved object tracking")?;
         let saved_strings = crate::return_region::discard_materializations(
             &Default::default(), &mut m.state.clone(), materializations,
         ).ok_or("native projected body changes a saved collection or String")?;
         if let Completion::Return(value) = &mut completion {
-            let projected_request = frame.learned_environment && frame.projection.is_some();
-            let shared_result = !projected_request && frame.learned_environment && m.environment_projections
+            let projected_request = frame.environment && frame.projection.is_some();
+            let shared_result = !projected_request && frame.environment && m.environment_projections
                 && (matches!(value, Value::Local(_)) || expr::types(value)
                     .is_some_and(|types| types.contains(crate::heap_regions::COLLECTIONS)));
             // A saved receiver may delegate the entire request to another
@@ -4810,42 +3978,15 @@ pub(crate) fn finish(
                 allocations.extend(pending);
                 *value = represented;
             }
-            let guard = frame.rack_continuation.is_some_and(|(_, pc)| pc == crate::rack_native::AFTER_ACCEPTS);
-            if let Some((memo_value, present)) = memo {
-                if saved_strings.contains(&memo_value) {
-                    return Err("native FrameOptions memo aliases a saved String".into());
-                }
-                *value = m.expressions.borrow_mut().fresh(
-                    Expr::ArrayLiteral { items: vec![memo_value, present] }, Types::ARRAY,
-                );
-            } else if source_span.is_some_and(|span| span.membership) {
-                if expr::types(value) != Some(Types::BOOL) {
-                    return Err("Rack HTML membership needs a Boolean result".into());
-                }
-            } else if guard || matches!(frame.rack_helper, Some(RackHelper::JsonVector { .. })) {
-                if expr::types(value) != Some(Types::BOOL) {
-                    return Err("native Rack accepts? needs a Boolean result".into());
-                }
-            } else if frame.rack_continuation.is_some() && *value != Value::Nil {
-                let (shape, packed) = crate::rack_native::pack(&m, value, &saved_strings)?;
-                let mut registry = m.recursive_methods.borrow_mut();
-                let function = &mut registry.functions[frame.function];
-                if function.rack_shape.as_ref().is_some_and(|prior| prior != &shape) {
-                    return Err("native Rack reactions need a common response shape".into());
-                }
-                function.rack_shape = Some(shape);
-                *value = packed;
-            } else if (frame.string_producer || source_span.is_some())
+            if frame.string_producer
                 && !crate::return_region::private_string(&m.expressions.borrow(), value, 0, &frame.arguments, 0)
             {
                 return Err("native String producer result must have private identity".into());
             } else if !(crate::native_results::is_projected_array(value) || crate::native_results::is_projected_object(value)
                 || expr::types(value).is_some_and(|types| types.subset(
-                if frame.request_receiver.is_some() { Types::OPTIONAL_BYTES.union(Types::ARRAY).union(Types::INT) }
-                else if projected_request { Types(511) }
+                if projected_request { Types(511) }
                 else if shared_result { Types::OPTIONAL_BYTES.union(Types::BOOL).union(Types::INT).union(crate::heap_regions::COLLECTIONS) }
-                else if frame.learned_environment { Types::OPTIONAL_BYTES.union(Types::BOOL).union(Types::INT) }
-                else if matches!(frame.rack_helper, Some(RackHelper::Warning)) { Types::NIL.union(Types::BOOL) }
+                else if frame.environment { Types::OPTIONAL_BYTES.union(Types::BOOL).union(Types::INT) }
                 else { Types::OPTIONAL_BYTES }
             ))) || saved_strings.contains(value)
             {

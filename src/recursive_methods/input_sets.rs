@@ -1,6 +1,6 @@
 //! Plan signatures for complete projected calls. A proposal may forget
 //! facts, but never replaces the ordinary body, alias and exit proofs.
-use super::{Borrow, Call, Failure, Function, Kind, Machine, Projection, Registry, Value};
+use super::{Call, Failure, Function, Kind, Machine, Projection, Registry, Value};
 use crate::{
     expr::Types,
     projection_reads::inputs::{Column, Fresh, Leaf, Row},
@@ -29,7 +29,6 @@ struct Shape {
     arguments: Vec<Argument>,
     kinds: Vec<Kind>,
     environment: Vec<Input>,
-    borrow: Option<Borrow>,
     active_exception: Option<usize>,
     distinct_roots: bool,
     ambient_independent: bool,
@@ -45,7 +44,7 @@ impl Sample {
     pub(super) fn prepare(
         m: &mut Machine, call: &Call, projection: &mut Projection, fields: &mut Vec<Value>,
         fresh: &[Fresh], kinds: &mut [Kind], args: &[Value], environment: &[Input],
-        borrow: &Option<Borrow>, active_exception: Option<usize>, distinct_roots: bool,
+        active_exception: Option<usize>, distinct_roots: bool,
         ambient_independent: bool, throw_targets: &BTreeSet<Rc<str>>,
     ) -> Result<Option<Self>, Failure> {
         {
@@ -86,7 +85,7 @@ impl Sample {
         if row.is_empty() { return Ok(None); }
         let shape = Shape {
             entry: call.entry.clone(), projection: skeleton, columns, arguments, kinds: signature,
-            environment: environment.to_vec(), borrow: borrow.clone(), active_exception,
+            environment: environment.to_vec(), active_exception,
             distinct_roots, ambient_independent, throw_targets: throw_targets.clone(),
         };
         let admission = m.native_admission.borrow();
@@ -202,7 +201,7 @@ pub(crate) fn observe(table: &mut Table, registry: &Registry, replay: bool) -> b
     let mut reduces = false;
     let mut methods = BTreeMap::<u64, Headers>::new();
     for f in &registry.functions {
-        if !f.learned_environment || f.body.is_none() || f.projection.is_none() { continue; }
+        if !f.environment || f.body.is_none() || f.projection.is_none() { continue; }
         let facts = methods.entry(f.rid).or_default();
         for (input, kind) in f.environment_inputs.iter().zip(&f.kinds[f.source_arity..]) {
             if let Input::Header(key, _) = input {

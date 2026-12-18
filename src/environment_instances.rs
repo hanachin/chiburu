@@ -38,21 +38,6 @@ pub(crate) struct Formal {
 }
 
 impl Borrow {
-    pub(crate) fn environment(state: &State, other_inputs: &[&Value]) -> Option<Self> {
-        let mut roots = state.env.iter().filter_map(|(key, value)| {
-            let Value::Bytes(key) = key else { return None };
-            let object = state.object(value).ok()?;
-            (object.kind == "Instance" && !object.class.starts_with("Host::")
-                && state.env_presence.get(&Value::Bytes(key.clone())) == Some(&Value::Bool(true)))
-                .then_some((key.as_slice(), value))
-        }).collect::<Vec<_>>();
-        roots.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-        if roots.is_empty() || roots.len() > LIMIT {
-            return None;
-        }
-        Self::capture_roots(state, &roots, other_inputs)
-    }
-
     /// A source proof may borrow an ordinary request-local graph. It must
     /// not see native resources or depend on an environment binding.
     pub(crate) fn capture(state: &State, root: &Value, other_inputs: &[&Value]) -> Option<Self> {
@@ -141,12 +126,6 @@ impl Borrow {
             objects.push((id, state.heap[&id].clone(), object.frozen));
         }
         Ok((refs[self.roots[0].1].clone(), Formal { objects, roots }))
-    }
-
-    pub(crate) fn keys(&self) -> Vec<String> {
-        let mut keys = self.roots.iter().map(|(key, _)| String::from_utf8_lossy(key).into_owned()).collect::<Vec<_>>();
-        keys.extend(self.objects.iter().filter_map(|node| Some(node.resource?.key().to_owned())));
-        keys
     }
 }
 
@@ -255,6 +234,21 @@ fn reaches<'a>(roots: impl Iterator<Item = &'a Value>, state: &State, borrowed: 
 mod tests {
     use super::*;
 
+    fn environment(state: &State, other_inputs: &[&Value]) -> Option<Borrow> {
+        let mut roots = state.env.iter().filter_map(|(key, value)| {
+            let Value::Bytes(key) = key else { return None };
+            let object = state.object(value).ok()?;
+            (object.kind == "Instance" && !object.class.starts_with("Host::")
+                && state.env_presence.get(&Value::Bytes(key.clone())) == Some(&Value::Bool(true)))
+                .then_some((key.as_slice(), value))
+        }).collect::<Vec<_>>();
+        roots.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        if roots.is_empty() || roots.len() > LIMIT {
+            return None;
+        }
+        Borrow::capture_roots(state, &roots, other_inputs)
+    }
+
     fn bind(state: &mut State, key: &str, value: &Value) {
         let key = Value::text(key);
         state.bind_env(key, value.clone(), true);
@@ -283,8 +277,8 @@ mod tests {
         let (state, ..) = graph(State::default());
         let (_, offset) = State::default().allocate("Offset", "Instance", Default::default(), vec![]);
         let (shifted, ..) = graph(offset);
-        let borrow = Borrow::environment(&state, &[]).unwrap();
-        assert_eq!(borrow, Borrow::environment(&shifted, &[]).unwrap());
+        let borrow = environment(&state, &[]).unwrap();
+        assert_eq!(borrow, environment(&shifted, &[]).unwrap());
 
         let (_, mut child) = State::default().allocate("Offset", "Instance", Default::default(), vec![]);
         let body = Value::text("child request bytes");
@@ -313,18 +307,18 @@ mod tests {
     fn declines_external_aliases_noncanonical_resources_and_unrepresented_storage() {
         let (state, left, right, input) = graph(State::default());
         let (array, with_array) = state.allocate("Array", "Array", Default::default(), vec![left.clone()]);
-        assert!(Borrow::environment(&with_array, &[&array]).is_none());
+        assert!(environment(&with_array, &[&array]).is_none());
         let mut captured = state.clone();
         captured.capture_cells.insert(0, right);
-        assert!(Borrow::environment(&captured, &[]).is_none());
+        assert!(environment(&captured, &[]).is_none());
         let mut modified = state.write(&input, "@position", Value::int(1)).unwrap();
-        assert!(Borrow::environment(&modified, &[]).is_none());
+        assert!(environment(&modified, &[]).is_none());
         bind(&mut modified, "rack.input", &Value::Nil);
-        assert!(Borrow::environment(&modified, &[]).is_none());
+        assert!(environment(&modified, &[]).is_none());
         let invalid = state.write(&left, "@field", Value::text("non-scalar")).unwrap();
-        assert!(Borrow::environment(&invalid, &[]).is_none());
+        assert!(environment(&invalid, &[]).is_none());
         let mut external = state;
         bind(&mut external, "outside", &input);
-        assert!(Borrow::environment(&external, &[]).is_none());
+        assert!(environment(&external, &[]).is_none());
     }
 }

@@ -1,5 +1,6 @@
 //! Bind the operands of a Hash delegation from an initialized key table or
-//! a proved unchanged callback key. The ordinary `super` runs in the Ruby frame.
+//! a proved unchanged callback key. Only a verified built-in Hash target
+//! can bypass the frame that normally executes `super`.
 use crate::{flow::{Flow, Record}, machine::{Call, Machine}, opcode::Opcode::*, value::Value};
 use std::{cell::OnceCell, rc::Rc};
 
@@ -134,6 +135,58 @@ fn lookup_hit(m: &mut Machine, record: u64, name: &str, key: &Value) -> Option<V
     let table = m.world.resolve_constant(record, name, None).ok()?;
     let value = m.saved_hash_lookup(&table, key, false).ok()??;
     (value.truth_known() == Some(true)).then_some(value)
+}
+
+/// Keep the source frame when the superclass could invoke a callback or
+/// raise on a write. In particular, a Hash default can observe its caller.
+pub(crate) fn direct_receiver(m: &Machine, receiver: &Value, selector: &str) -> bool {
+    let Value::Local(id) = receiver else { return false };
+    let Some(object) = m.state.heap.get(id) else { return false };
+    if object.kind != "Hash" || m.iterator_append_target.is_some() || m.hash_callback
+        || crate::hash_keys::custom(object) || object.default != Value::Nil
+    { return false; }
+    let storage = m.state.runtime_hashes.get(id);
+    selector == "[]" || (selector != "delete" || storage.is_some())
+        && crate::runtime_hashes::mutable(m, receiver).is_ok()
+        && storage.is_none_or(|hash| crate::runtime_hashes::check_frozen(m, hash, "Hash").is_ok())
+}
+
+/// Prove the *entire* delegation for a lookup in a partially evaluated
+/// method. Unlike apply(), this skips the super send, so verify the method
+/// owner, original selector (including aliases) and built-in implementation.
+/// A miss, an extra ancestor or a user hook leaves the source call intact.
+pub(crate) fn access_key(m: &mut Machine, class: &str, selector: &str, key: &Value) -> Option<Value> {
+    if m.native_frame.is_some() || !crate::projection_reads::dependencies::stable_dispatch(m)
+        || crate::expr::types(key) != Some(crate::expr::Types::BYTES)
+    {
+        return None;
+    }
+    let (rid, closure, entry) = m.world.lookup(class, selector, false, true, false, None).ok()??;
+    let (owner, name) = entry.split_once('#')?;
+    let definition = m.world.snapshot["method_definition_names"][&entry].as_str().unwrap_or(name);
+    if !closure.is_null() || owner != class || definition != selector { return None; }
+    let record = m.records.get(&rid)?.clone();
+    let flow = m.flow_for(&record);
+    let prefix = flow.hash_delegate_prefix.get_or_init(|| Prefix::decode(&record, &flow)).as_ref()?;
+    let chain = m.world.ancestor_chain(class).ok()?;
+    let rest = chain.get(1..)?;
+    if rest.first()?.as_str() != "Hash"
+        || m.world.lookup(class, selector, true, true, true, Some(rest)).ok()?.is_some()
+    {
+        return None;
+    }
+    crate::dynamic::verify(m, "Hash", selector, true).ok()?;
+    if selector == "[]" && !crate::exception_union::intrinsic(m, class, "default", false).ok()? {
+        return None;
+    }
+    let normalized = match (selector, &prefix.key) {
+        ("[]" | "delete", Lookup::Method(name)) => normalizer(m, class, name, key)?,
+        ("[]=", Lookup::Table(table)) => lookup_hit(m, rid, table, key)?,
+        _ => return None,
+    };
+    if m.world.owner(&normalized, &m.state).ok()? != "String" { return None; }
+    if selector == "delete" { crate::dynamic::verify(m, class, "__delete", true).ok()?; }
+    Some(normalized)
 }
 
 /// Skip only the hit path. A miss can execute arbitrary Ruby code.

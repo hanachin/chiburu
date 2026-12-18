@@ -154,9 +154,6 @@ pub(crate) fn candidate<'a>(m: &Machine, call: &'a Call) -> Option<Target<'a>> {
         return None;
     }
     let entry = call.entry.as_deref()?;
-    if call.block == Value::Nil && entry == "Rack::Protection::Base#referrer" {
-        return Some(Target::Call(call));
-    }
     let record = m.records.get(&call.rid)?;
     if m.world.snapshot["core_methods"][entry].as_u64() == Some(call.rid)
         || record.instructions.len() > 64 || !record.children.is_empty()
@@ -232,7 +229,6 @@ pub(crate) fn uri_host_span(m: &Machine) -> Option<Span> {
     // the intermediate URI object or access this method's registers.
     if !m.rack_resources
         || (m.array_callback_depth != 0 && !native_body(m))
-        || frame.entry.as_deref() != Some("Rack::Protection::Base#referrer")
         || !frame.record.children.is_empty()
         || !frame.handled.is_empty()
         || !frame.exception_contexts.is_empty()

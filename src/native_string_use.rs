@@ -160,7 +160,7 @@ impl<'a> Proof<'a> {
             Action::Snapshot { value, .. } => self.contains(value),
             Action::FreezeCollection { .. } | Action::JoinArray { .. }
             | Action::ReadBinding { .. } | Action::ReadExceptionBinding { .. } | Action::DeleteBinding { .. }
-            | Action::Count { .. } | Action::Read { .. } | Action::FindContentType { .. }
+            | Action::Count { .. } | Action::Read { .. }
             | Action::Delete { .. } | Action::Clear { .. } | Action::ShiftHash { .. } | Action::Copy { .. }
             | Action::LastArray { .. } | Action::ArrayAt { .. } | Action::PopArray { .. }
             | Action::ShiftArray { .. } | Action::CompactArray { .. } => false,

@@ -198,13 +198,16 @@ pub(crate) fn static_response(m: &mut Machine, owner: &str, args: &[RubyValue]) 
     }
 }
 
-/// Evaluate the built-in query once for a union of represented scalar
+/// Evaluate the built-in query once for a union of represented
 /// classes. A source override or a hook must still run on its own path.
-pub(crate) fn scalar_response(m: &mut Machine, receiver: &RubyValue, args: &[RubyValue], implicit: bool)
+pub(crate) fn union_response(m: &mut Machine, receiver: &RubyValue, args: &[RubyValue], implicit: bool)
     -> Option<RubyValue> {
     let RubyValue::Dynamic { types, .. } = receiver else { return None };
     let scalars = Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL);
-    if !types.subset(scalars) || types.0.count_ones() < 2 && *types != Types::BOOL { return None; }
+    if types.0.count_ones() < 2 && *types != Types::BOOL { return None; }
+    if types.contains(Types::INDIFFERENT_HASH) && m.world.runtime_classes.hash_subclass().is_none() { return None; }
+    if types.contains(Types::QUERY_PARAMS) && m.world.runtime_classes.nested_hash().is_none() { return None; }
+    let mut remaining = types.0;
     let mut possible = 0;
     let mut accepted = 0;
     for (domain, tag, owner) in m.world.runtime_classes.clone().iter() {
@@ -212,16 +215,20 @@ pub(crate) fn scalar_response(m: &mut Machine, receiver: &RubyValue, args: &[Rub
         if !crate::exception_union::intrinsic(m, owner, "respond_to?", implicit).ok()? { return None; }
         crate::dynamic::verify(m, owner, "respond_to?", implicit).ok()?;
         let Response::Immediate(found) = response(m, None, owner, args).ok()? else { return None };
+        remaining &= !domain.0;
         possible |= tag;
         if found { accepted |= tag; }
     }
+    // For collections we can skip dispatch when all owners agree. Leave
+    // heterogeneous answers to the normal split, preserving object identity.
+    if remaining != 0 { return None; }
     if accepted == 0 || accepted == possible {
         Some(RubyValue::Bool(accepted != 0))
-    } else {
+    } else if types.subset(scalars) {
         Some(m.expressions.borrow_mut().intern(crate::expr::Expr::TypeTest {
             value: receiver.clone(), accepted,
         }, Types::BOOL))
-    }
+    } else { None }
 }
 
 /// Read an adjacent literal-symbol protocol check before returning to the analysis queue.

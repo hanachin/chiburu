@@ -88,7 +88,7 @@ pub(crate) fn capture_with_prefix(
         frame.flow.handler(&frame.record, frame.pc, &frame.handled, false, None).is_some()
     });
     if **identity == Value::Nil && (rescued
-        || m.native_frame.as_ref().is_some_and(|frame| frame.learned_environment && frame.projection.is_some()))
+        || m.native_frame.as_ref().is_some_and(|frame| frame.environment && frame.projection.is_some()))
     {
         // A rescued built-in failure can cross a native exception argument
         // or a shared field. Assign its identity before any rescued copy.

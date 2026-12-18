@@ -6,7 +6,10 @@ import {fileURLToPath, pathToFileURL} from "node:url";
 
 const release = resolve(process.argv[2]);
 const manifest = JSON.parse(await readFile(resolve(release, "../compiled/manifest.json"), "utf8"));
-assert.ok(manifest.joined_source_returns >= 4, "Each escape call should share its continuation");
+assert.ok(manifest.joined_source_returns >= 4, "Each request-local escape call should share its continuation");
+const producers = manifest.native_recursive_functions.filter(fn => fn.entry === "EscapeJoin#escape_text");
+assert.equal(producers.length, 1, "Calls on the saved receiver should share one function");
+assert.ok(producers[0].source_string_producer && producers[0].stable);
 
 const keys = ["HTTP_X_FIRST", "HTTP_X_SECOND", "HTTP_X_THIRD", "HTTP_X_FOURTH"];
 const values = ["沖縄<&🍓", '"second"', "", "fourth >"];

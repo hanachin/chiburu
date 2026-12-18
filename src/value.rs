@@ -240,7 +240,7 @@ impl Value {
                 crate::expr::Types::SYMBOL => "Symbol",
                 crate::expr::Types::ARRAY => "Array",
                 crate::expr::Types::HASH => "Hash",
-                crate::expr::Types::QUERY_PARAMS => crate::runtime_hashes::PARAMS_CLASS,
+                crate::expr::Types::QUERY_PARAMS => "<nested Hash subclass>",
                 crate::expr::Types::INDIFFERENT_HASH => "<Hash subclass>",
                 _ => "Object",
             },

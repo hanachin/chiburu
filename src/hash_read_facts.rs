@@ -6,8 +6,6 @@ pub(crate) enum Key {
     Literal(native_postconditions::Key),
     Expression(Value),
     Binding,
-    RackContentType,
-    AsciiHeaderKeys,
 }
 
 impl Key {
@@ -21,9 +19,6 @@ impl Key {
             (Self::Binding, Self::Binding) => false,
             (Self::Binding, _) | (_, Self::Binding) => true,
             (Self::Literal(left), Self::Literal(right)) => left != right,
-            (Self::RackContentType, Self::Literal(native_postconditions::Key::Bytes(bytes))) =>
-                !bytes.eq_ignore_ascii_case(b"content-type"),
-            (Self::AsciiHeaderKeys, Self::Literal(native_postconditions::Key::Bytes(bytes))) => bytes.is_ascii(),
             _ => false,
         }
     }
@@ -86,31 +81,31 @@ impl Facts {
         self.possible_keys.insert(hash.clone(), known);
     }
 
-    pub(crate) fn after_native_write(&mut self, functions: &[crate::recursive_methods::Function], id: usize, args: &[Value], arena: &Expressions, keep_reads: bool) {
+    pub(crate) fn after_native_write(&mut self, functions: &[crate::recursive_methods::Function], id: usize, args: &[Value], arena: &Expressions) {
         let insertions = || Insertions::default().with_call(id).reachable(functions);
-        let written = (!keep_reads && self.reads.keys().any(|(_, k)| *k == Key::Binding)).then(||
+        let written = self.reads.keys().any(|(_, k)| *k == Key::Binding).then(||
             crate::argument_writes::Writes::collect(functions, id, args.len(), crate::argument_writes::Family::Cell)).flatten();
-        let tables = (!self.possible_keys.is_empty() || !keep_reads &&
+        let tables = (!self.possible_keys.is_empty() ||
             self.reads.keys().any(|(_, key)| matches!(key, Key::Literal(_)))).then(||
             crate::argument_writes::Writes::collect(functions, id, args.len(), crate::argument_writes::Family::Hash)).flatten();
         let separate = |pointer: &Value, slots: &Option<std::collections::BTreeSet<usize>>|
             slots.as_ref().is_some_and(|slots| slots.iter().all(|i|
                 crate::binding_postconditions::separate(arena, pointer, &args[*i])));
-        self.after_write(keep_reads, |cell| separate(cell, &written), |table| separate(table, &tables), insertions);
+        self.after_write(|cell| separate(cell, &written), |table| separate(table, &tables), insertions);
     }
 
     pub(crate) fn after_callback_write(&mut self, plan: &crate::plan::Plan, first_expression: usize,
         functions: &[crate::recursive_methods::Function]) {
         let untouched = self.reads.keys().any(|(_, k)| *k == Key::Binding) &&
             !crate::binding_postconditions::callback_may_write(plan, functions);
-        self.after_write(false, |_| untouched, |_| false,
+        self.after_write(|_| untouched, |_| false,
             || Insertions::from_body(plan, first_expression)?.reachable(functions));
     }
 
-    fn after_write(&mut self, keep_reads: bool, keeps_cell: impl Fn(&Value) -> bool,
+    fn after_write(&mut self, keeps_cell: impl Fn(&Value) -> bool,
         keeps_table: impl Fn(&Value) -> bool, insertions: impl FnOnce() ->
         Option<std::collections::BTreeSet<native_postconditions::Key>>) {
-        if !keep_reads && !self.reads.is_empty() {
+        if !self.reads.is_empty() {
             self.reads.retain(|(pointer, key), read| {
                 let immutable = matches!(read.value, Some(Value::Nil | Value::Bool(_) | Value::Integer(_)));
                 match key {
@@ -339,11 +334,6 @@ impl Facts {
         self.reads.clear();
         self.forget_keys();
     }
-
-    pub(crate) fn forget_values(&mut self) {
-        self.reads.retain(|(_, key), _| *key == Key::AsciiHeaderKeys);
-        self.forget_keys();
-    }
 }
 
 /// Keys a native activation may insert into tables that existed on entry.
@@ -465,7 +455,7 @@ mod tests {
             facts.observe(table.clone(), key.clone(), false, Value::Nil);
             facts.observe(table.clone(), key.clone(), true, Value::Bool(true));
         }
-        facts.after_write(false, |_| false,
+        facts.after_write(|_| false,
             |table| crate::binding_postconditions::separate(&arena, table, &written), || None);
         assert_eq!(facts.get(&untouched, &key, false), Some(&Value::Nil));
         assert_eq!(facts.get(&untouched, &key, true), Some(&Value::Bool(true)));
@@ -631,22 +621,5 @@ mod tests {
         ].into_iter().collect()));
         let unknown = arena.fresh(Expr::HeapParameter { values: Types::BYTES }, Types::BYTES);
         assert!(Literal::candidates(&arena, &unknown).is_none());
-    }
-
-    #[test]
-    fn unknown_key_write_invalidates_ascii_header_shape() {
-        let hash = Value::text("header identity");
-        let mut facts = Facts::default();
-        facts.observe(hash.clone(), Key::AsciiHeaderKeys, false, Value::Bool(true));
-        facts.edit(hash.clone(), Key::Literal(native_postconditions::Key::Bytes(b"x-frame-options".to_vec())),
-                   Value::text("DENY"), true);
-        facts.forget_values();
-        assert_eq!(facts.get(&hash, &Key::AsciiHeaderKeys, false), Some(&Value::Bool(true)));
-        let mut non_ascii = facts.clone();
-        non_ascii.edit(hash.clone(), Key::Literal(native_postconditions::Key::Bytes(vec![0xff])),
-                       Value::text("value"), true);
-        assert!(non_ascii.get(&hash, &Key::AsciiHeaderKeys, false).is_none());
-        facts.edit(hash.clone(), Key::Literal(native_postconditions::Key::Nil), Value::Nil, true);
-        assert!(facts.get(&hash, &Key::AsciiHeaderKeys, false).is_none());
     }
 }

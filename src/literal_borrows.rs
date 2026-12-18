@@ -300,7 +300,7 @@ impl Uses {
                 for value in values { self.bind(slot, value); }
                 return;
             }
-            Read { event, hash, contains: false, .. } | FindContentType { event, hash }
+            Read { event, hash, contains: false, .. }
             | Delete { event, hash, .. } | ShiftHash { event, hash } | Copy { event, hash, .. } => { self.event_value(*event, hash); return; }
             ReadBinding { event, binding, .. } | ReadExceptionBinding { event, binding }
             | DeleteBinding { event, binding } => { self.event_value(*event, binding); return; }

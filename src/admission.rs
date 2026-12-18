@@ -129,7 +129,7 @@ impl Contracts {
     fn intrinsic_body(&mut self, world: &World, rid: u64, original: u64, entry: &str) -> Result<(), String> {
         match self.body(world, rid, original) {
             Err(_) if matches!(entry, "Array#insert" | "Array#values_at" | "Enumerable#to_h" | "Set#divide"
-                | "String#count" | "String#__core_ruby_string_sets") =>
+                | "String#count" | "String#tr" | "String#__core_ruby_string_sets") =>
                 self.source_variant(world, rid, entry),
             result => result,
         }

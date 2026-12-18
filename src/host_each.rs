@@ -1123,7 +1123,13 @@ fn analyze_loop_with_storage(
                     Completion::Control(Value::Transfer { kind, target, value })
                         if kind.as_ref() == "nonlocal_return" && return_home.as_ref() == Some(target.as_ref()) =>
                     {
-                        if !excludes_materialized_strings(&m.expressions.borrow(), &value, first_expression, &public) {
+                        // The element was supplied by the caller before this callback
+                        // materialized any saved strings. Keep its shared identity.
+                        let input_string = matches!(value.as_ref(), Value::Dynamic { id, types }
+                            if *id == parameter && *types == Types::BYTES && !public.contains(value.as_ref()));
+                        if !input_string
+                            && !excludes_materialized_strings(&m.expressions.borrow(), &value, first_expression, &public)
+                        {
                             return Err("iterator return exposes a saved String identity".into());
                         }
                         let mut arena = m.expressions.borrow_mut();

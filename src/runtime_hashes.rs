@@ -11,7 +11,6 @@ use crate::{
     value::Value,
 };
 
-pub(crate) const PARAMS_CLASS: &str = "Rack::QueryParser::Params";
 pub(crate) const PARAMS_VALUE: Types =
     Types(Types::OPTIONAL_BYTES.0 | Types::ARRAY.0 | Types::QUERY_PARAMS.0);
 pub(crate) const NATIVE_COLLECTION_VALUE: Types = Types(PARAMS_VALUE.0 | Types::INDIFFERENT_HASH.0);
@@ -91,7 +90,6 @@ pub enum Action {
         key: Value,
         contains: bool,
     },
-    FindContentType { event: u32, hash: Value },
     Delete {
         event: u32,
         hash: Value,
@@ -495,7 +493,7 @@ pub(crate) fn initializer(m: &mut Machine, id: u64) -> Result<HashInitializer, F
         pairs.push(pair(m, key, value));
     }
     Ok(match m.state.heap[&id].class.as_str() {
-        PARAMS_CLASS => HashInitializer::NewParams(pairs),
+        class if m.world.runtime_classes.is_nested(class) => HashInitializer::NewParams(pairs),
         class if m.world.runtime_classes.is_subclass(class) => HashInitializer::NewIndifferent(pairs),
         _ => HashInitializer::New(pairs),
     })
@@ -508,17 +506,6 @@ fn pair(m: &mut Machine, key: Value, value: Value) -> Value {
         },
         Types::ARRAY,
     )
-}
-
-pub(crate) fn response_headers(m: &mut Machine, fields: Vec<(Value, Value)>) -> (Value, Allocation) {
-    let pairs = fields.into_iter().map(|(key, value)| {
-        mark_escape(m, &key);
-        mark_escape(m, &value);
-        heap_strings::store(m, heap_strings::hash_class(&m.world, "Hash"), &value);
-        pair(m, key, value)
-    }).collect();
-    let (event, value) = collection_slot(m, Types::HASH, Some(Types::OPTIONAL_BYTES));
-    (value, Allocation::Hash { event, pairs, types: Types::HASH, frozen: false })
 }
 
 fn iterator_root(m: &Machine) -> Result<Value, Failure> {
@@ -538,7 +525,7 @@ pub(crate) fn native_receiver(m: &Machine, receiver: &Value) -> Option<(Types, b
         }
         let represented = m.state.runtime_hashes.contains_key(id);
         let types = match object.class.as_str() {
-            PARAMS_CLASS => Types::QUERY_PARAMS,
+            class if m.world.runtime_classes.is_nested(class) => Types::QUERY_PARAMS,
             class if m.world.runtime_classes.is_subclass(class) => Types::INDIFFERENT_HASH,
             "Hash" if represented => Types::HASH,
             _ => return None,
@@ -556,7 +543,7 @@ pub(crate) fn identity(m: &Machine, receiver: &Value) -> Option<(String, Value)>
         return Some((m.state.heap.get(id)?.class.clone(), hash.clone()));
     }
     let class = match expr::types(receiver)? {
-        Types::QUERY_PARAMS => PARAMS_CLASS,
+        Types::QUERY_PARAMS => m.world.runtime_classes.nested_hash()?,
         Types::INDIFFERENT_HASH => m.world.runtime_classes.hash_subclass()?,
         Types::HASH if collection_origin(m, receiver) => "Hash",
         _ => return None,
@@ -798,7 +785,7 @@ pub(crate) fn merge(
         } else {
             input_domain
         };
-        let params = object.class == PARAMS_CLASS;
+        let params = m.world.runtime_classes.is_nested(&object.class);
         let pairs = object.pairs.clone();
         let (event, hash) = collection_slot(
             m,
@@ -1070,7 +1057,7 @@ impl<'a> Promotion<'a> {
                 slot
             }
             ("Hash", class) if m.world.runtime_classes.represented_hash(class) && object.default == Value::Nil => {
-                let (types, domain) = if object.class == PARAMS_CLASS {
+                let (types, domain) = if m.world.runtime_classes.is_nested(&object.class) {
                     (Types::QUERY_PARAMS, PARAMS_VALUE)
                 } else {
                     (Types::INDIFFERENT_HASH, INDIFFERENT_VALUE)
@@ -1105,7 +1092,7 @@ fn is_array(m: &Machine, value: &Value) -> bool {
         || matches!(value, Value::Local(id) if m.state.heap.get(id).is_some_and(|o| o.class == "Array"))
 }
 
-fn collection_slot(m: &mut Machine, types: Types, values: Option<Types>) -> (u32, Value) {
+pub(crate) fn collection_slot(m: &mut Machine, types: Types, values: Option<Types>) -> (u32, Value) {
     let mut arena = m.expressions.borrow_mut();
     let event = arena.nodes.len() as u32;
     (event, arena.fresh(Expr::CollectionSlot { event, values }, types))
@@ -1119,7 +1106,7 @@ fn copy(
     destination: usize,
 ) -> Result<Step, Failure> {
     let domain = match class {
-        PARAMS_CLASS => Types::QUERY_PARAMS,
+        class if m.world.runtime_classes.is_nested(class) => Types::QUERY_PARAMS,
         class if m.world.runtime_classes.is_subclass(class) => Types::INDIFFERENT_HASH,
         _ => Types::HASH,
     };
@@ -2003,10 +1990,11 @@ pub(crate) fn send(
             if runtime_key && scalar(key)
                 && matches!(receiver, Value::Local(id)
                     if m.iterator_local_start.is_some_and(|first| *id >= first)
-                    && m.state.heap.get(id).is_some_and(|object| object.class == PARAMS_CLASS))
+                    && m.state.heap.get(id).is_some_and(|object| m.world.runtime_classes.is_nested(&object.class)))
             {
                 if let Ok(root) = iterator_root(m) {
-                    verify(m, PARAMS_CLASS, name, implicit)?;
+                    let owner = m.world.owner(receiver, &m.state)?;
+                    verify(m, &owner, name, implicit)?;
                     mutable(m, receiver)?;
                     let mut promotion = Promotion::new(&root);
                     promotion.value(m, receiver)?;
@@ -2217,7 +2205,7 @@ mod tests {
     #[test]
     fn a_guard_can_consume_a_joined_type_but_must_not_cache_its_truth_as_the_value() {
         let mut m = lookup_then_test("JMPNOT", 2);
-        let (hash, _) = response_headers(&mut m, vec![]);
+        let (_, hash) = collection_slot(&mut m, Types::HASH, Some(Types::OPTIONAL_BYTES));
         let key = Value::text("flag");
         let literal = crate::native_postconditions::Key::Bytes(b"flag".to_vec());
         m.iterator_hash_reads.install(vec![(hash.clone(), literal.clone(), Types::BYTES)]);

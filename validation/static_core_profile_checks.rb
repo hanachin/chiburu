@@ -536,7 +536,199 @@ module StaticCoreProfileChecks
     end
   end
 
+  def self.check_delegated_array_read
+    cases = [['/default', '', nil], ['/single', '', 'one'], ['/many', '', 'one, two'], ['/blank', '', '  ']]
+    StaticRackChecks.compare('delegated-array-read', cases, oracle: :cruby, body: <<~'APP') do |manifest|
+      class Chooser
+        def initialize(fields)
+          @fields = fields
+        end
+        def fields(value)
+          value.strip.split(/[, \t]+/)
+        end
+        def preferred
+          value = @fields['HTTP_X_SHIFT']
+          fields(value).last if value
+        end
+        def fallback
+          @fields['PATH_INFO']
+        end
+        def choose
+          preferred || fallback
+        end
+      end
+      def call(env)
+        [200, {}, [Chooser.new(env).choose]]
+      end
+    APP
+      functions = manifest.fetch('native_recursive_functions')
+      unless functions.any? { |f| f['source_environment'] && f['entry'].end_with?('#fields') }
+        raise 'expected a shared method returning split fields'
+      end
+    end
+  end
+
+  def self.check_conditional_array_replacement
+    cases = [['keep', 'one'], ['clear', 'two']]
+    Dir.mktmpdir('chiburu-conditional-array') do |directory|
+      profile = File.join(directory, 'profile.json')
+      StaticRackChecks.compare('conditional-array-replacement', cases, oracle: :cruby,
+                               environment: {'CHIBURU_NATIVE_ANALYSIS_PROFILE' => profile}, body: <<~'APP')
+        def replace(pair, clear)
+          previous = pair[1]
+          if clear
+            previous.release if previous.respond_to?(:release)
+            pair[1] = []
+          end
+          pair
+        end
+        def call(env)
+          previous = [env['QUERY_STRING'].to_s]
+          pair = ['name', previous]
+          result = replace(pair, env['PATH_INFO'] == 'clear')
+          result[1] << '!'
+          [200, {}, [result[0], '/', result[1].join, '/', previous.join, '/', pair[1].join]]
+        end
+      APP
+      counts = JSON.parse(File.read(profile)).fetch('passes').last.fetch('join_decisions')
+      raise 'expected a conditional Array store' unless counts.fetch('conditional_array_replacement', 0).positive?
+    end
+
+    StaticRackChecks.compare('conditional-array-hook', cases, oracle: :cruby, body: <<~'APP')
+      class Observer
+        attr_reader :events
+        def initialize
+          @events = []
+        end
+        def respond_to_missing?(name, all = false)
+          @events << name.to_s
+          false
+        end
+      end
+      def call(env)
+        observer = Observer.new
+        values = [observer]
+        if env['PATH_INFO'] == 'clear'
+          observer.release if observer.respond_to?(:release)
+          values[0] = []
+        end
+        [200, {}, [observer.events.join, '/', values[0].equal?(observer).to_s]]
+      end
+    APP
+  end
+
+  def self.check_key_delegation
+    StaticRackChecks.compare('delegated-key-effects', [['known', ''], ['other', '']], oracle: :cruby, body: <<~'APP')
+      class Labels < Hash
+        TABLE = {'A' => 'a', 'B' => false}.freeze
+        attr_reader :misses
+        def initialize
+          @misses = []
+        end
+        def [](key)
+          super(normalize(key))
+        end
+        def []=(key, value)
+          super(TABLE[key] || miss(key), value)
+        end
+        def delete(key)
+          super(normalize(key))
+        end
+        def normalize(key)
+          TABLE[key] || miss(key)
+        end
+        def miss(key)
+          @misses << key
+          key.downcase
+        end
+      end
+      def call(env)
+        labels = Labels.new
+        labels['A'] = env['PATH_INFO']
+        labels['B'] = 'other'
+        labels['C'] = 'third'
+        a = labels['A']
+        b = labels['B']
+        labels.delete('A')
+        [200, {}, [a, '/', b, '/', labels['C'], '/', labels['A'].nil?.to_s, '/', labels.misses.join]]
+      end
+    APP
+  end
+
+  def self.check_delegated_collection
+    cases = [['a,b', 'one'], ['a', 'two'], ['', 'three']]
+    StaticRackChecks.compare('delegated-collection', cases, oracle: :cruby, body: <<~'APP')
+      class Catalog < Hash
+        def entries_by_name
+          self
+        end
+      end
+      class Builder
+        def add(index, name, value)
+          index[name] = name + value
+        end
+      end
+      def call(env)
+        catalog = Catalog.new
+        builder = Builder.new
+        value = env['QUERY_STRING'].to_s
+        env['PATH_INFO'].to_s.split(',').each do |name|
+          builder.add(catalog, name, value)
+        end
+        index = catalog.entries_by_name
+        [200, {}, [index['a'].to_s, '/', index['b'].to_s, '/', index.class.name]]
+      end
+    APP
+
+    StaticRackChecks.compare('map-decimal', [['1,23', ''], ['0,-2,x', ''], ['', '']], oracle: :cruby, body: <<~'APP')
+      def call(env)
+        words = env['PATH_INFO'].to_s.split(',')
+        numbers = words.map(&:to_i)
+        [200, {}, [numbers.join('/')]]
+      end
+    APP
+
+    StaticRackChecks.compare('reverse-protocol', cases, oracle: :cruby, body: <<~'APP')
+      def choose(words)
+        words.reverse_each { |word| return word if word == 'b' }
+        'none'
+      end
+      def call(env)
+        [200, {}, [choose(env['PATH_INFO'].to_s.split(','))]]
+      end
+    APP
+  end
+
+  def self.check_string_conversion
+    StaticRackChecks.compare('derived-string', [['EXAMPLE', ''], ['hello  ', ''], ['', '']],
+                             oracle: :cruby, body: <<~'APP') do |manifest|
+      class Canonical
+        def self.name_of(value)
+          return nil if value.empty?
+          copy = value.dup
+          copy.rstrip!
+          copy.downcase!
+          copy
+        end
+      end
+      def call(env)
+        text = env['PATH_INFO'].to_s
+        [200, {}, [Canonical.name_of(text).to_s, '/', text]]
+      end
+    APP
+      functions = manifest.fetch('native_recursive_functions')
+      unless functions.any? { |f| f['source_string_producer'] && f['entry'].end_with?('#name_of') }
+        raise 'expected an independently analyzed String conversion'
+      end
+    end
+  end
+
   def self.run
+    check_delegated_array_read
+    check_delegated_collection
+    check_string_conversion
+    check_conditional_array_replacement
+    check_key_delegation
     check_callback_recursion
     check_array_first_dispatch
     check_captured_reader

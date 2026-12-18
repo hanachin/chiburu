@@ -43,12 +43,6 @@ struct Arrival {
     projected: Option<Machine>,
 }
 
-struct RackArrival {
-    fields: Vec<(Value, Value)>,
-    binding: Option<(Value, Value)>,
-    saved_keys: Vec<(Value, Value)>,
-}
-
 pub(crate) struct Boundary {
     pub(crate) floor: usize,
     pub(crate) handlers: crate::handler_flow::Queue,
@@ -65,8 +59,6 @@ pub(crate) struct Boundary {
     materializations: Option<crate::return_region::Materializations>,
     inherited_arrays: crate::array_facts::Facts,
     inherited_hashes: crate::hash_read_facts::Facts,
-    headers: Option<Value>,
-    frame_options: Option<Value>,
     arrivals: Vec<(NodeId, Machine)>,
     compact_exhausted: bool,
     pub(crate) trial_inputs: Option<usize>,
@@ -98,9 +90,6 @@ impl Boundary {
         // The CFG proves an unchanged protection context across the region.
         // Liveness also retains locals captured by child blocks and handlers.
         m.register_liveness(frame)?;
-        let headers = (m.array_callback_depth == 0)
-            .then(|| crate::rack_native::continuation_headers(m, target)).flatten();
-        let frame_options = headers.as_ref().and_then(|_| crate::rack_native::frame_options_receiver(m));
         Some(Self {
             floor,
             handlers: Default::default(),
@@ -117,8 +106,6 @@ impl Boundary {
             materializations: m.region_materializations.clone(),
             inherited_arrays: m.array_facts.clone(),
             inherited_hashes: m.iterator_hash_reads.clone(),
-            headers,
-            frame_options,
             arrivals: Vec::new(),
             compact_exhausted: false,
             trial_inputs: None,
@@ -177,8 +164,6 @@ impl Boundary {
             materializations: m.region_materializations.clone(),
             inherited_arrays: m.array_facts.clone(),
             inherited_hashes: m.iterator_hash_reads.clone(),
-            headers: None,
-            frame_options: None,
             arrivals: Vec::new(),
             compact_exhausted: false,
             trial_inputs: None,
@@ -274,19 +259,6 @@ impl Boundary {
         Some(boundary)
     }
 
-    pub(crate) fn covers_rack_arrivals(&self, inner: &Self) -> bool {
-        if self.depth != inner.depth || !std::rc::Rc::ptr_eq(&self.frame, &inner.frame)
-            || self.target != inner.target || self.headers != inner.headers
-            || self.frame_options != inner.frame_options
-        {
-            return false;
-        }
-        self.headers.as_ref().and_then(|header| header.local().ok()).is_some_and(|id| {
-            let hash = self.state.runtime_hashes.get(&id);
-            hash.is_some() && hash == inner.state.runtime_hashes.get(&id)
-        })
-    }
-
     pub(crate) fn stop(&self, m: &Machine) -> Option<usize> {
         (m.stack.len() == self.depth
             && m.stack.last().is_some_and(|frame| {
@@ -320,7 +292,7 @@ impl Boundary {
         work: &mut Vec<(NodeId, Machine)>,
         profile: &mut Option<Profile>,
     ) {
-        if self.arrivals.len() > 1 && self.headers.is_none() {
+        if self.arrivals.len() > 1 {
             if let Some([unknown, yes, no]) = self.branch_successors() {
                 let mut arrivals = [Vec::new(), Vec::new(), Vec::new()];
                 for (edge, mut m) in std::mem::take(&mut self.arrivals) {
@@ -349,10 +321,6 @@ impl Boundary {
 
     fn resume_at(&mut self, plan: &mut Plan, work: &mut Vec<(NodeId, Machine)>, profile: &mut Option<Profile>, compact: bool) {
         if self.arrivals.is_empty() {
-            return;
-        }
-        if self.share_response_headers(plan, work, profile) {
-            self.record_extended_join(false);
             return;
         }
         // Edges retain their effects. Only the continuation is shared.
@@ -699,144 +667,6 @@ impl Boundary {
         Some([origin, yes, no])
     }
 
-    fn share_response_headers(
-        &self, plan: &mut Plan, work: &mut Vec<(NodeId, Machine)>, profile: &mut Option<Profile>,
-    ) -> bool {
-        let Some(headers) = &self.headers else { return false };
-        if self.arrivals.len() < 2 {
-            return false;
-        }
-        if let Some(hash) = headers.local().ok().and_then(|id| self.state.runtime_hashes.get(&id)) {
-            return self.share_runtime_headers(plan, work, profile, hash);
-        }
-        if crate::effect_properties::join_effects(&plan.nodes[self.first_node..]) != Some(JoinEffects::Readonly) {
-            return false;
-        }
-        let (mut common, mut incoming, id) = match self.response_arrivals(headers) {
-            Ok(joined) => joined,
-            Err(reason) => {
-                plan.continuation_boundary_diagnostics.record(
-                    self.site, Status::KeepSeparate, reason, &[self.target],
-                );
-                if let Some(profile) = profile {
-                    profile.join(self.site, reason, 0);
-                }
-                return false;
-            }
-        };
-        Self::bind_saved_header_keys(&mut common, &mut incoming);
-        let (event, shared, binding) = {
-            let mut arena = common.expressions.borrow_mut();
-            let event = arena.nodes.len() as u32;
-            let mut field = |field, types| arena.fresh(Expr::HandlerValue {
-                event, field, encoding: None, modes: None, element: None,
-                joined_string: false, shared_heap_read: false,
-            }, types);
-            let shared = field(0, Types::HASH);
-            let binding = self.frame_options.as_ref().map(|receiver| {
-                (receiver, field(1, Types::OPTIONAL_BYTES), field(2, Types::BOOL))
-            });
-            (event, shared, binding)
-        };
-        if let Some((receiver, value, present)) = binding {
-            common.expressions.borrow_mut().note_string_escape(&value);
-            common.state.escaped_bytes.insert(value.clone());
-            let slot = crate::instance_projection::slot(value, present).unwrap();
-            common.state.world_ivars.entry(receiver.clone()).or_default()
-                .insert(crate::rack_native::FRAME_OPTIONS.into(), slot);
-        }
-        common.state.runtime_hashes.insert(id, shared.clone());
-        common.iterator_hash_reads.clear();
-        crate::rack_native::common_header_reads(&mut common, &shared, incoming.iter().map(|arm| arm.fields.as_slice()));
-        let assignments: Vec<_> = incoming.iter().map(|_| plan.push(Node::Response)).collect();
-        let target = plan.push(Node::Response);
-        for (((edge, _), arrival), assign) in self.arrivals.iter().zip(incoming).zip(assignments) {
-            let (value, allocation) = crate::runtime_hashes::response_headers(&mut common, arrival.fields);
-            let mut values = vec![value];
-            if let Some((value, present)) = arrival.binding {
-                values.extend([value, present]);
-            }
-            plan.nodes[assign.0 as usize] = Node::IteratorHash {
-                action: (crate::runtime_hashes::Action::HandlerValues { event, values }).into(),
-                next: target,
-            };
-            plan.nodes[edge.0 as usize] = Node::IteratorHash {
-                action: (crate::runtime_hashes::Action::FreshCollection { allocations: vec![allocation] }).into(),
-                next: assign,
-            };
-        }
-        common.flush().expect("joined response continuation frame");
-        plan.continuation_boundary_diagnostics.record(
-            self.site, Status::Joined, "shared_rack_headers", &[self.target],
-        );
-        if let Some(profile) = profile {
-            profile.join(self.site, "shared_rack_headers", 0);
-        }
-        work.push((target, common));
-        true
-    }
-
-    fn share_runtime_headers(
-        &self, plan: &mut Plan, work: &mut Vec<(NodeId, Machine)>, profile: &mut Option<Profile>,
-        hash: &Value,
-    ) -> bool {
-        use crate::runtime_hashes::Action;
-        let mut has_write = false;
-        for node in &plan.nodes[self.first_node..] {
-            if let Some(Action::Write { hash: written, allocations, .. }) = node.hash_operation() {
-                if written != hash || !allocations.is_empty() {
-                    return false;
-                }
-                has_write = true;
-            } else if crate::effect_properties::join_effects(std::slice::from_ref(node)) != Some(JoinEffects::Readonly) {
-                return false;
-            }
-        }
-        if !has_write {
-            return false;
-        }
-        let Some((mut common, mut incoming)) = self.runtime_arrivals() else { return false };
-        self.include_joined_read_types(&mut common.iterator_hash_reads);
-        Self::bind_saved_header_keys(&mut common, &mut incoming);
-        let binding_event = self.frame_options.as_ref().map(|receiver| {
-            let mut arena = common.expressions.borrow_mut();
-            let event = arena.nodes.len() as u32;
-            let mut field = |field, types| arena.fresh(Expr::HandlerValue {
-                event, field, encoding: None, modes: None, element: None,
-                joined_string: false, shared_heap_read: false,
-            }, types);
-            let value = field(0, Types::OPTIONAL_BYTES);
-            let present = field(1, Types::BOOL);
-            drop(arena);
-            crate::runtime_hashes::mark_escape(&mut common, &value);
-            let slot = crate::instance_projection::slot(value, present).expect("dynamic ivar presence");
-            common.state.world_ivars.entry(receiver.clone()).or_default()
-                .insert(crate::rack_native::FRAME_OPTIONS.into(), slot);
-            event
-        });
-        let target = plan.push(Node::Response);
-        for ((edge, _), arm) in self.arrivals.iter().zip(incoming) {
-            plan.nodes[edge.0 as usize] = match binding_event {
-                Some(event) => {
-                    let (value, present) = arm.binding.expect("incoming frame options");
-                    Node::IteratorHash {
-                        action: (Action::HandlerValues { event, values: vec![value, present] }).into(),
-                        next: target,
-                    }
-                }
-                None => Node::Jump(target),
-            };
-        }
-        common.flush().expect("joined runtime response continuation frame");
-        let reason = "shared_runtime_rack_headers";
-        plan.continuation_boundary_diagnostics.record(self.site, Status::Joined, reason, &[self.target]);
-        if let Some(profile) = profile {
-            profile.join(self.site, reason, 0);
-        }
-        work.push((target, common));
-        true
-    }
-
     fn include_joined_read_types(&self, hashes: &mut crate::hash_read_facts::Facts) {
         // A guard can establish the same lookup type as a write on
         // another arm, such as a read followed by a lazy default.
@@ -846,184 +676,6 @@ impl Boundary {
             self.arrivals[1..].iter().map(|(_, arm)| &arm.iterator_hash_reads),
             |hash| self.stable(&arena, hash),
             |index, value| self.arrivals[index].1.resolve(value));
-    }
-
-    fn runtime_arrivals(&self) -> Option<(Machine, Vec<RackArrival>)> {
-        let mut common: Option<Machine> = None;
-        let mut incoming = Vec::with_capacity(self.arrivals.len());
-        let mut escapes = self.state.escaped_bytes.clone();
-        let mut scan = crate::reference_scan::Scan::default();
-        for (_, machine) in &self.arrivals {
-            let mut normalized = machine.clone();
-            let binding = if let Some(receiver) = &self.frame_options {
-                Some(crate::rack_native::restore_frame_options(&self.state, &mut normalized, receiver)?)
-            } else {
-                None
-            };
-            let saved_keys = self.restore_saved_header_keys(&mut normalized, |m, value| {
-                matches!(m.expressions.borrow().literal_bytes(value).as_deref(),
-                    Some(b"x-frame-options" | b"x-xss-protection" | b"x-content-type-options"))
-            });
-            // Runtime writes have already captured the actual String references.
-            // Preserve the union of escaped identities but discard path-local
-            // observations of the Hash after a possible write.
-            escapes.extend(normalized.state.escaped_bytes.iter().cloned());
-            normalized.state.escaped_bytes = self.state.escaped_bytes.clone();
-            normalized.iterator_hash_reads.forget_values();
-            normalized.forget_array_reads();
-            let mut projected = self.project(&normalized, JoinEffects::Readonly, &self.inherited_hashes, &mut scan)?;
-            if !projected.stack.last()?.registers.iter().all(|value| self.prior(value)) {
-                return None;
-            }
-            projected.state.next_id = machine.state.next_id;
-            if let Some(previous) = &mut common {
-                projected.state.next_id = projected.state.next_id.max(previous.state.next_id);
-                previous.state.next_id = projected.state.next_id;
-                if !previous.same_forward_continuation(&projected) || previous.state != projected.state {
-                    return None;
-                }
-                crate::handler_flow::merge_visits(previous, &projected);
-            } else {
-                common = Some(projected);
-            }
-            incoming.push(RackArrival { fields: Vec::new(), binding, saved_keys });
-        }
-        let mut common = common?;
-        common.state.escaped_bytes = escapes;
-        Some((common, incoming))
-    }
-
-    fn restore_saved_header_keys(
-        &self, machine: &mut Machine, matches: impl Fn(&Machine, &Value) -> bool,
-    ) -> Vec<(Value, Value)> {
-        let keys = machine.state.aliases.iter().filter_map(|(saved, literal)| {
-            let Value::Saved(id) = saved else { return None };
-            if self.state.aliases.contains_key(saved)
-                || !matches(machine, literal)
-                || machine.world.objects[id]["kind"] != "String"
-                || machine.world.objects[id]["frozen"] != true
-                || !machine.saved_unchanged(*id)
-            {
-                return None;
-            }
-            Some((saved.clone(), literal.clone()))
-        }).collect::<Vec<_>>();
-        for (saved, literal) in &keys {
-            machine.state.aliases.remove(saved);
-            machine.state.frozen_bytes.remove(literal);
-        }
-        keys
-    }
-
-    fn response_arrivals(
-        &self, headers: &Value,
-    ) -> Result<(Machine, Vec<RackArrival>, u64), &'static str> {
-        let original = self.state.object(headers).map_err(|_| "missing_rack_headers")?;
-        let mut incoming = Vec::with_capacity(self.arrivals.len());
-        let mut common: Option<Machine> = None;
-        let mut scan = crate::reference_scan::Scan::default();
-        for (_, machine) in &self.arrivals {
-            let mut normalized = machine.clone();
-            // Keep the object identity and compare every other visible field.
-            // Each edge constructs its own ordered table from its exact pairs.
-            let after = normalized.state.object(headers).map_err(|_| "changed_rack_headers")?;
-            if after.class != original.class || after.default != Value::Nil
-                || normalized.state.frozen != self.state.frozen
-            {
-                return Err("changed_rack_header_shape");
-            }
-            let fields = crate::rack_native::represented_headers(&mut normalized, headers)
-                .ok_or("unrepresented_rack_header_fields")?;
-            normalized.state = normalized.state.update(headers, |object| {
-                object.pairs = original.pairs.clone();
-            }).map_err(|_| "changed_rack_headers")?;
-            let binding = self.frame_options.as_ref().map(|receiver| {
-                crate::rack_native::restore_frame_options(&self.state, &mut normalized, receiver)
-                    .ok_or("unrepresented_rack_frame_options")
-            }).transpose()?;
-            let saved_keys = self.restore_saved_header_keys(&mut normalized,
-                |_, literal| fields.iter().any(|(key, _)| key == literal));
-            // Hash assignment also freezes freshly copied keys. Other
-            // roots of a new key are rejected by the store/liveness proof.
-            for (key, _) in &fields {
-                if !self.prior(key) {
-                    normalized.state.frozen_bytes.remove(key);
-                }
-            }
-            // The outgoing header and ivar values already resolve aliases.
-            // The store comparison and liveness check below reject any
-            // other escape of an expression created within this branch.
-            normalized.state.aliases.retain(|key, _| {
-                !matches!(key, Value::Dynamic { id, types }
-                    if id.0 as usize >= self.first_expression && types.subset(Types::OPTIONAL_BYTES))
-            });
-            let mut projected = self.project(&normalized, JoinEffects::Readonly, &self.inherited_hashes, &mut scan).ok_or_else(|| {
-                if normalized.state.world_ivars != self.state.world_ivars {
-                    "rack_headers_change_saved_ivars"
-                } else if normalized.state.frozen_bytes != self.state.frozen_bytes {
-                    "rack_headers_change_string_freeze"
-                } else if normalized.state.aliases != self.state.aliases {
-                    normalized.state.aliases.iter().find_map(|(key, value)| {
-                        let Value::Saved(id) = key else { return None };
-                        if self.state.aliases.get(key) == Some(value) {
-                            return None;
-                        }
-                        Some(match normalized.world.objects[id]["kind"].as_str() {
-                            Some("String") => "rack_headers_saved_string_alias",
-                            Some("Hash") => "rack_headers_saved_hash_alias",
-                            Some("Array") => "rack_headers_saved_array_alias",
-                            _ => "rack_headers_change_aliases",
-                        })
-                    }).unwrap_or("rack_headers_change_aliases")
-                } else {
-                    "changed_rack_header_store"
-                }
-            })?;
-            if !projected.stack.last().unwrap().registers.iter().all(|value| self.prior(value)) {
-                return Err("new_live_rack_header_values");
-            }
-            projected.state.next_id = machine.state.next_id;
-            if let Some(previous) = &mut common {
-                projected.state.next_id = projected.state.next_id.max(previous.state.next_id);
-                previous.state.next_id = projected.state.next_id;
-                if !previous.same_forward_continuation(&projected) || previous.state != projected.state {
-                    return Err("different_rack_header_continuations");
-                }
-                crate::handler_flow::merge_visits(previous, &projected);
-            } else {
-                common = Some(projected);
-            }
-            incoming.push(RackArrival { fields, binding, saved_keys });
-        }
-        if incoming[1..].iter().all(|arm| arm.fields == incoming[0].fields && arm.binding == incoming[0].binding) {
-            return Err("same_rack_header_fields");
-        }
-        Ok((common.unwrap(), incoming, headers.local().map_err(|_| "missing_rack_headers")?))
-    }
-
-    fn bind_saved_header_keys(common: &mut Machine, incoming: &mut [RackArrival]) {
-        // Rack's known-header table supplies the same frozen String on every
-        // path. Reuse the first materialization even where the source never
-        // accessed the table. Its literal has no branch-specific inputs.
-        for arm in incoming {
-            for (saved, materialized) in &arm.saved_keys {
-                let canonical = common.state.aliases
-                    .get_or_insert_with(saved.clone(), || materialized.clone());
-                common.state.frozen_bytes.insert(canonical.clone());
-                let replace = |value: &mut Value| {
-                    if value == materialized {
-                        *value = canonical.clone();
-                    }
-                };
-                for (key, value) in &mut arm.fields {
-                    replace(key);
-                    replace(value);
-                }
-                if let Some((value, _)) = &mut arm.binding {
-                    replace(value);
-                }
-            }
-        }
     }
 
     fn join_values(

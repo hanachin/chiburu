@@ -181,8 +181,8 @@ impl Profile {
     }
     pub(crate) fn join(&mut self, site: (u64, usize), outcome: &'static str, visits: u64) {
         *self.join_decisions.entry(outcome).or_default() += 1;
-        if matches!(outcome, "joined_effects" | "joined_values" | "shared_rack_headers"
-            | "shared_runtime_rack_headers" | "joined_dispatch_effects" | "joined_dispatch_values"
+        if matches!(outcome, "joined_effects" | "joined_values" | "conditional_array_replacement"
+            | "joined_dispatch_effects" | "joined_dispatch_values"
             | "joined_values_after_writes" | "joined_caller_state" | "joined_caller_values")
         {
             *self.shared_continuations.entry((site.0, site.1, outcome)).or_default() += 1;

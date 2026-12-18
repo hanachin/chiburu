@@ -10,6 +10,7 @@ use crate::{
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 pub(crate) mod effects;
+pub(crate) mod conditional_array;
 
 pub(crate) type SharedCache = Rc<RefCell<Cache>>;
 
@@ -745,7 +746,7 @@ pub(crate) fn finish_writes(
         let resolved = match input {
             Input::Register(_) if enabled.copies => None,
             Input::Constant(_) if enabled.literals => None,
-            Input::String(_) if enabled.literals && crate::html_content_type::Span::at(m).is_none() => None,
+            Input::String(_) if enabled.literals => None,
             Input::Receiver | Input::Cell { .. } | Input::Ivar(_) if enabled.references => {
                 let Some(value) = current_reference(m, input) else { break; };
                 Some(value)

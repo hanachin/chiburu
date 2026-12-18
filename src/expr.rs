@@ -39,11 +39,7 @@ pub(crate) const CLASS_DOMAINS: [(Types, u16, &str); 10] = [
     (Types::ARRAY, 16, "Array"),
     (Types::BOOL, 32, "TrueClass"),
     (Types::HASH, 64, "Hash"),
-    (
-        Types::QUERY_PARAMS,
-        128,
-        crate::runtime_hashes::PARAMS_CLASS,
-    ),
+    (Types::QUERY_PARAMS, 128, "<nested Hash subclass>"),
     (Types::INDIFFERENT_HASH, 1024, "<Hash subclass>"),
     (Types::SYMBOL, 2048, "Symbol"),
 ];
@@ -312,6 +308,7 @@ pub enum Expr {
     ArrayLiteral {
         items: Vec<Value>,
     },
+    SharedEmptyArray,
     HeapParameter { values: Types },
     HashPairParameter {
         values: Types,
@@ -856,6 +853,7 @@ impl Expr {
             Self::AddressText(_)
             | Self::Field(_)
             | Self::Body
+            | Self::SharedEmptyArray
             | Self::SavedArray(_)
             | Self::ClassName { .. }
             | Self::Clock { .. }

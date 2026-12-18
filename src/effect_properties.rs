@@ -18,7 +18,7 @@ pub(crate) fn writes(action: &Action) -> Option<Writes<'_>> {
         | Action::ShiftArray { array, .. } | Action::CompactArray { array, .. } => Some(Writes::Array(array)),
         Action::Snapshot { .. } | Action::Count { .. } | Action::Read { .. }
         | Action::Copy { .. } | Action::LastArray { .. } | Action::ArrayAt { .. }
-        | Action::JoinArray { .. } | Action::FindContentType { .. }
+        | Action::JoinArray { .. }
         | Action::ReadBinding { .. } | Action::ReadExceptionBinding { .. } => None,
     }
 }
@@ -156,7 +156,7 @@ pub(crate) fn join_effects(nodes: &[Node]) -> Option<JoinEffects> {
                 }
                 Action::Snapshot { .. } | Action::Count { .. } | Action::Read { .. }
                 | Action::LastArray { .. } | Action::ArrayAt { .. } | Action::HandlerValues { .. }
-                | Action::JoinArray { .. } | Action::FindContentType { .. }
+                | Action::JoinArray { .. }
                 | Action::ReadBinding { .. } | Action::ReadExceptionBinding { .. } => {}
                 _ => return None,
             },

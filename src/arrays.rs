@@ -802,7 +802,8 @@ pub fn send(
             }
         }
         ("reverse_each", [], false) if m.rack_resources
-            && crate::rack_forwarded::scheme_block(m, block) =>
+            && matches!(block, Value::Block { rid, strict: false, .. }
+                if m.records.get(rid).is_some_and(|r| r.instructions.iter().any(|row| row.op == Opcode::ReturnBlock))) =>
         {
             return reverse_return(m, r, block, element, encoding, destination);
         }
@@ -826,7 +827,7 @@ pub fn send(
             if matches!(name, "map" | "collect")
                 && m.rack_resources
                 && (m.array_callback_depth == 0 || crate::return_region::native_body(m))
-                && crate::rack_forwarded::authority_port_block(m, block)
+                && indexes_call_result(m, block)
             {
                 return crate::host_each::analyze_block_map(
                     m, r, block, name, (element, encoding), destination,
@@ -835,7 +836,7 @@ pub fn send(
             if name == "each"
                 && m.rack_resources
                 && matches!(block, Value::Block { rid, .. } if m.records[rid].symbols.iter()
-                    .any(|name| matches!(name.as_str(), "[]=" | "store" | "normalize_params" | "slice!" | "delete" | "__delete" | "clear")))
+                    .any(|name| matches!(name.as_str(), "[]=" | "store" | "slice!" | "delete" | "__delete" | "clear")))
             {
                 let target = captured_collection(m, block, "Hash")?;
                 return crate::host_each::analyze(
@@ -843,6 +844,13 @@ pub fn send(
                 ).map(Some);
             }
             if name == "each" && m.rack_resources {
+                // An outer Hash passed to a Ruby helper can be mutated by
+                // the callee. Preserve the collector across iterations.
+                if let Some(target) = captured_collection_where(m, block, "Hash", passes_capture)? {
+                    return crate::host_each::analyze(
+                        m, r, block, Some(target), element, encoding, valid, destination,
+                    ).map(Some);
+                }
                 if let Some(target) = captured_merge_target(m, block)? {
                     return crate::host_each::analyze(
                         m, r, block, Some(target), element, encoding, valid, destination,
@@ -890,7 +898,7 @@ pub fn send(
                 }
             }
             let checked_map = (name == "map" || name == "collect"
-                && matches!(block, Value::Symbol(name) if name.as_ref() == "bytesize"))
+                && matches!(block, Value::Symbol(name) if matches!(name.as_ref(), "bytesize" | "to_i")))
                 && m.array_callback_depth == 0 && m.rack_resources;
             if checked_map {
                 verify(m, "Array", "<<", false)?;
@@ -947,7 +955,7 @@ pub fn send(
                 return checked_map_result(m, result, failure, name, destination, !m.pure_array_callback);
             }
             if mode == Iteration::Map && m.rack_resources && !m.pure_array_callback
-                && matches!(block, Value::Symbol(name) if name.as_ref() == "bytesize")
+                && matches!(block, Value::Symbol(name) if matches!(name.as_ref(), "bytesize" | "to_i"))
             {
                 return ordered_fold(m, result, destination);
             }
@@ -1053,9 +1061,9 @@ pub(crate) fn scan_shared(
             let callback = if *block == Value::Nil {
                 CallbackBody::total(argument)
             } else {
-                let checked_bytesize = mode == Iteration::Map && !m.pure_array_callback
-                    && matches!(block, Value::Symbol(name) if name.as_ref() == "bytesize");
-                let callback = if checked_bytesize { CallbackMode::Map { checked: true } }
+                let checked_conversion = mode == Iteration::Map && !m.pure_array_callback
+                    && matches!(block, Value::Symbol(name) if matches!(name.as_ref(), "bytesize" | "to_i"));
+                let callback = if checked_conversion { CallbackMode::Map { checked: true } }
                     else { CallbackMode::Total };
                 summarize(m, block, vec![argument], parameter, None, callback)?
             };
@@ -1688,6 +1696,23 @@ pub(crate) fn formal_with_pair(
     (*id, value)
 }
 
+/// A call followed by a subscript may have checked exits. Analyze the
+/// block in order so those exits precede the next iteration. This only
+/// chooses an analysis strategy: both sends still use Ruby dispatch.
+fn indexes_call_result(m: &Machine, block: &Value) -> bool {
+    let Value::Block { rid, strict: false, .. } = block else { return false };
+    let Some(record) = m.records.get(rid) else { return false };
+    record.instructions.windows(3).any(|rows| {
+        let [call, index, read] = rows else { return false };
+        let [slot, name, 1] = read.args.as_ref() else { return false };
+        matches!(call.op, Opcode::SendSelf | Opcode::Send | Opcode::SendZero)
+            && call.args.first() == Some(slot) && index.args.first() == Some(&(slot + 1))
+            && matches!(index.op, Opcode::LoadI0 | Opcode::LoadI1 | Opcode::LoadI2 | Opcode::LoadI3
+                | Opcode::LoadI4 | Opcode::LoadI5 | Opcode::LoadI6 | Opcode::LoadI7 | Opcode::LoadI8)
+            && read.op == Opcode::Send && record.symbols.get(*name as usize).is_some_and(|name| name == "[]")
+    })
+}
+
 fn reverse_return(
     m: &mut Machine, array: Value, block: &Value, element: Types,
     encoding: Option<Encoding>, destination: usize,
@@ -2017,6 +2042,16 @@ fn summarize_entry(
                 // Reuse ordinary dispatch, including overrides, with a fresh
                 // dummy frame for the return destination of Symbol#to_proc.
                 verify(&mut child, "Symbol", "to_proc", false)?;
+                // The ordered map consumes the current element before any
+                // later mutation. It needs no separate per-item snapshot.
+                if name.as_ref() == "to_i" && matches!(mode, CallbackMode::Map { checked: true })
+                    && !m.pure_array_callback && expr::types(&args[0]) == Some(Types::BYTES)
+                    && crate::exception_union::intrinsic(&mut child, "String", name, false)?
+                {
+                    if let Some(value) = crate::numeric::send(&mut child, &args[0], name, &[], false)? {
+                        return Ok((CallbackBody::returned(&m.expressions, value, mode), 1));
+                    }
+                }
                 if name.as_ref() == "bytesize" {
                     let types = expr::types(&args[0]);
                     let checked = matches!(mode, CallbackMode::Map { checked: true });
@@ -2445,6 +2480,17 @@ pub(crate) fn captured_array(m: &Machine, block: &Value) -> R<Option<u64>> {
     captured_collection(m, block, "Array")
 }
 
+fn passes_capture(record: &crate::flow::Record, pc: usize) -> bool {
+    let Some(&slot) = record.instructions[pc].args.first() else { return false };
+    for next in &record.instructions[pc + 1..] {
+        if let (Opcode::Send | Opcode::SendSelf, [base, _, count]) = (&next.op, next.args.as_ref()) {
+            return slot > *base && slot <= *base + (*count & 15);
+        }
+        if !matches!(next.op, Opcode::Move | Opcode::GetUpvar) || next.args.first() == Some(&slot) { break; }
+    }
+    false
+}
+
 /// Recognize a collector reached through a lexically forwarded block.
 fn forwarded_hash_target(m: &Machine, block: &Value) -> R<Option<u64>> {
     let Value::Block { rid, frame, .. } = block else { return Ok(None) };
@@ -2504,13 +2550,19 @@ fn captured_merge_target(m: &mut Machine, block: &Value) -> R<Option<u64>> {
 }
 
 fn captured_collection(m: &Machine, block: &Value, kind: &str) -> R<Option<u64>> {
+    captured_collection_where(m, block, kind, |_, _| true)
+}
+
+fn captured_collection_where(
+    m: &Machine, block: &Value, kind: &str, select: impl Fn(&crate::flow::Record, usize) -> bool,
+) -> R<Option<u64>> {
     let Value::Block { rid, frame, .. } = block else {
         return Ok(None);
     };
     let record = m.records.get(rid).ok_or("iterator block body missing")?;
     let mut candidate = None;
-    for ins in &record.instructions {
-        if ins.op != crate::opcode::Opcode::GetUpvar {
+    for (pc, ins) in record.instructions.iter().enumerate() {
+        if ins.op != Opcode::GetUpvar || !select(record, pc) {
             continue;
         }
         let mut parent = Value::Local(*frame);

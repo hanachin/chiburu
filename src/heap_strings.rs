@@ -34,7 +34,7 @@ pub(crate) fn hash_slot(arena: &Expressions, hash: &Value) -> Slot {
 
 pub(crate) fn hash_class(world: &crate::world::World, class: &str) -> Slot {
     match class {
-        crate::runtime_hashes::PARAMS_CLASS => Slot::Params,
+        _ if world.runtime_classes.is_nested(class) => Slot::Params,
         _ if world.runtime_classes.is_subclass(class) => Slot::IndifferentHash,
         _ => Slot::Hash,
     }

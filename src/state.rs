@@ -51,10 +51,6 @@ impl SharedValues {
         self.0.values().map(Rc::as_ref)
     }
 
-    pub(crate) fn get_or_insert_with(&mut self, key: Value, value: impl FnOnce() -> Value) -> Value {
-        self.0.entry(Rc::new(key)).or_insert_with(|| Rc::new(value())).as_ref().clone()
-    }
-
     pub fn remove(&mut self, key: &Value) -> Option<Value> {
         self.0.remove(key).map(Rc::unwrap_or_clone)
     }

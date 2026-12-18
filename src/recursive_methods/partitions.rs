@@ -73,7 +73,7 @@ pub(super) fn constant_exit(f: &super::Function) -> Option<&Value> {
 
 pub(crate) fn observe(table: &mut Table, registry: &Registry, direct: bool) {
     for f in &registry.functions {
-        if !f.learned_environment || f.projection.is_none() || f.body.is_none() { continue; }
+        if !f.environment || f.projection.is_none() || f.body.is_none() { continue; }
         let kinds = &f.kinds[..f.source_arity];
         let Some((index, argument)) = column(kinds) else { continue };
         let constant = if matches!(kinds[index], Kind::ExceptionArray(_)) {

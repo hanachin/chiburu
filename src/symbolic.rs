@@ -364,9 +364,8 @@ fn schedule_native(
     root: NodeId,
     mut machine: Machine,
     destination: usize,
-    advance: usize,
     invocation: crate::recursive_methods::Invocation,
-    source_call: Option<Call>,
+    source_call: Call,
     forks: &mut Branches,
     region: &mut Option<&mut Region<'_>>,
     unwind: &impl Fn(&mut Machine, Completion) -> R<Option<Completion>>,
@@ -421,8 +420,8 @@ fn schedule_native(
     }
     if let Some(result) = invocation.result {
         if invocation.normal_causes.len() > 1
-            && (invocation.rack.is_some() || invocation.assignment.is_some()
-                || invocation.binding.is_some() || invocation.frame_options.is_some())
+            && (invocation.assignment.is_some()
+                || invocation.binding.is_some())
         {
             return Err("native continuation cannot publish multiple exception cause cases".into());
         }
@@ -441,7 +440,6 @@ fn schedule_native(
             branch.iterator_hash_reads.install_bindings(&invocation.normal_binding_writes);
             branch.iterator_hash_reads.install(invocation.normal_hash_writes.clone());
             crate::arrays::returning(&mut branch, result.clone(), destination)?;
-            branch.stack.last_mut().ok_or("native continuation")?.pc += advance - 1;
             work.push((yes, branch));
             tail = no;
         }
@@ -450,49 +448,8 @@ fn schedule_native(
         }
         machine.iterator_hash_reads.install_bindings(&invocation.normal_binding_writes);
         machine.iterator_hash_reads.install(invocation.normal_hash_writes);
-        if let Some(rack) = invocation.rack {
-            let source = source_call.ok_or("native Rack continuation needs a source call")?;
-            let schedule_downstream = |mut machine: Machine| -> R<Machine> {
-                machine.enter(source)?;
-                let frame = machine.stack.last_mut().ok_or("native Rack continuation")?;
-                frame.pc = rack.pc;
-                frame.registers[1] = Value::Environment;
-                if rack.pc == crate::rack_native::AFTER_ACCEPTS {
-                    frame.registers[4] = result.clone();
-                }
-                machine.flush()?;
-                Ok(machine)
-            };
-            if rack.pc == crate::rack_native::AFTER_ACCEPTS {
-                work.push((tail, schedule_downstream(machine)?));
-                return Ok(());
-            }
-            match (rack.continues, rack.shape) {
-                (true, Some(shape)) => {
-                    forks.expand(root, &machine, 1)?;
-                    let yes = plan.push(Node::Response);
-                    let no = plan.push(Node::Response);
-                    let test = machine.expressions.borrow_mut().apply(
-                        crate::expr::PureOp::IsNil, vec![result.clone()], crate::expr::Types::BOOL,
-                    );
-                    plan.nodes[tail.0 as usize] = Node::Branch { test, yes, no };
-                    work.push((yes, schedule_downstream(machine.clone())?));
-                    let value = shape.unpack(&mut machine, &result)?;
-                    crate::arrays::returning(&mut machine, value, destination)?;
-                    work.push((no, machine));
-                }
-                (true, None) => work.push((tail, schedule_downstream(machine)?)),
-                (false, Some(shape)) => {
-                    let value = shape.unpack(&mut machine, &result)?;
-                    crate::arrays::returning(&mut machine, value, destination)?;
-                    work.push((tail, machine));
-                }
-                (false, None) => return Err("native Rack reaction has no response shape".into()),
-            }
-            return Ok(());
-        }
         if let Some(prefix) = invocation.assignment {
-            machine.enter(source_call.ok_or("assignment continuation needs a source call")?)?;
+            machine.enter(source_call)?;
             let frame = machine.stack.last_mut().ok_or("missing assignment continuation")?;
             frame.pc = prefix.end;
             frame.registers[prefix.value] = result;
@@ -503,11 +460,7 @@ fn schedule_native(
         if let Some(binding) = invocation.binding {
             machine.state = binding.store(&machine.state, result.clone())?;
         }
-        if let Some(receiver) = invocation.frame_options {
-            crate::rack_native::receive_frame_options(&mut machine, receiver, &result);
-        }
         crate::arrays::returning(&mut machine, result, destination)?;
-        machine.stack.last_mut().ok_or("native continuation")?.pc += advance - 1;
         work.push((tail, machine));
     } else {
         plan.nodes[tail.0 as usize] = Node::RegionExit(usize::MAX);
@@ -560,7 +513,7 @@ pub(crate) fn analyze_work(
         copies_before_constants: writes.copies_before_constants,
     };
     let continue_source_returns = std::env::var_os("CHIBURU_CONTINUE_SOURCE_RETURNS").as_deref() != Some("0".as_ref());
-    let mut domains = initial.native_frame.as_ref().filter(|frame| frame.learned_environment)
+    let mut domains = initial.native_frame.as_ref().filter(|frame| frame.environment)
         .map(|frame| crate::request_environment::DemandBatch::new(frame.function));
     forks.enter(root);
     let boundary = region.as_ref().map_or_else(|| initial.source_loop.as_ref()
@@ -969,27 +922,6 @@ pub(crate) fn analyze_work(
                     break;
                 }
             }
-            if region.is_none() {
-                if let Some(target) = crate::html_content_type::Span::at(&m) {
-                    if let Some((span, invocation)) = crate::recursive_methods::invoke_html_slice(&mut m, target)? {
-                        if let Some(profile) = profile {
-                            let rid = m.stack.last().unwrap().record.id;
-                            let decision = if span.membership { "native_html_membership" } else { "native_html_content_type" };
-                            profile.join((rid, target.start), decision, 0);
-                        }
-                        m.flush()?;
-                        schedule_native(
-                            plan, &mut work, slot, root, m, span.result, span.end - span.start,
-                            invocation, None, forks, &mut region, &unwind,
-                        )?;
-                        break;
-                    }
-                    if let Some(profile) = profile {
-                        let rid = m.stack.last().unwrap().record.id;
-                        profile.join((rid, target.start), "native_html_content_type_unavailable", 0);
-                    }
-                }
-            }
             let visits = plan.instruction_visits + if m.rack_resources && m.array_callback_depth == 0 {
                 m.recursive_methods.borrow().visits
             } else { 0 };
@@ -1009,38 +941,13 @@ pub(crate) fn analyze_work(
                 )));
             }
             let transfer_rid = m.stack.last().ok_or("missing activation")?.record.id;
-            let native_stop = m.native_frame.as_ref().and_then(|frame| frame.rack_continuation)
-                .filter(|(rid, _)| m.stack.len() == 1 && *rid == transfer_rid).map(|(_, pc)| pc);
             let transfer_stop = span.filter(|_| m.stack.len() == boundary).map(|span| span.end)
                 .into_iter().chain(effect_boundaries.iter().filter_map(|join| join.stop(&m)))
-                .chain(native_stop)
                 .chain(m.source_loop.as_ref().filter(|stop| m.stack.last().is_some_and(|frame| frame.frame == stop.frame)).map(|stop| stop.pc))
                 .chain(prefix.map(|prefix| prefix.end))
                 .chain(m.iterator_return.and_then(|(frame, stop, _)| {
                     (m.stack.last()?.frame == Value::Local(frame)).then_some(stop)
                 })).min();
-            if region.is_none() && crate::rack_native::project_head_tuple(&mut m, transfer_stop) {
-                plan.instruction_visits += 1;
-                if let Some(profile) = profile {
-                    profile.visit(transfer_rid, m.stack.len());
-                    profile.join((transfer_rid, 4), "projected_rack_head_tuple", 0);
-                }
-                continue;
-            }
-            if region.is_none() {
-                if let Some((span, invocation)) = crate::recursive_methods::invoke_header_tail(&mut m, transfer_stop)? {
-                    if let (Some(profile), Some(frame)) = (profile.as_mut(), m.stack.last()) {
-                        profile.join((frame.record.id, span.start),
-                            invocation.rack_helper.unwrap_or("native_rack_header_tail"), 0);
-                    }
-                    m.flush()?;
-                    schedule_native(
-                        plan, &mut work, slot, root, m, 6, span.end - span.start,
-                        invocation, None, forks, &mut region, &unwind,
-                    )?;
-                    break;
-                }
-            }
             let array_reads = if combine_array_reads {
                 crate::block_reuse::project_array_reads(&mut m, transfer_stop)?
             } else { 0 };
@@ -1171,24 +1078,24 @@ pub(crate) fn analyze_work(
                         continue;
                     }
                     if region.is_none() {
-                        if let Some(head) = crate::rack_native::join_head_body(&mut m, &test, transfer_stop) {
+                        if let Some(replacement) = crate::block_reuse::conditional_array::join(&mut m, &test, transfer_stop) {
                             use crate::runtime_hashes::Action;
                             if let Some(profile) = profile {
-                                profile.join(site, "shared_rack_head_body", 0);
+                                profile.join(site, "conditional_array_replacement", 0);
                             }
                             m.flush()?;
-                            let join = if head.allocations.is_empty() {
+                            let join = if replacement.allocations.is_empty() {
                                 slot
                             } else {
                                 let next = plan.push(placeholder());
                                 plan.nodes[slot.0 as usize] = Node::IteratorHash {
-                                    action: (Action::FreshCollection { allocations: head.allocations }).into(), next,
+                                    action: (Action::FreshCollection { allocations: replacement.allocations }).into(), next,
                                 };
                                 next
                             };
                             let next = plan.push(placeholder());
                             plan.nodes[join.0 as usize] = Node::IteratorHash {
-                                action: (Action::HandlerValues { event: head.event, values: vec![head.selected] }).into(), next,
+                                action: (Action::HandlerValues { event: replacement.event, values: vec![replacement.selected] }).into(), next,
                             };
                             work.push((next, m));
                             break;
@@ -1350,7 +1257,7 @@ pub(crate) fn analyze_work(
                     if effect_boundaries.len() < EFFECT_DEPTH_LIMIT {
                         if let Some(boundary) = crate::effect_join::Boundary::new(
                             &m, plan, work.len(), transfer_stop,
-                        ).filter(|boundary| !effect_boundaries.last().is_some_and(|outer| outer.covers_rack_arrivals(boundary))) {
+                        ) {
                             if let Some(profile) = profile {
                                 profile.join(site, "forward_continuation_cut", 0);
                             }
@@ -1444,7 +1351,6 @@ pub(crate) fn analyze_work(
             let step = match m.step() {
                 Ok(Step::Call(call)) => {
                     match crate::recursive_methods::exception_argument_case(&m, &call)
-                        .or_else(|| crate::recursive_methods::header_argument_case(&m, &call))
                     {
                         Some(value) => Step::Refine { value, nil_test: false },
                         None => Step::Call(call),
@@ -1546,28 +1452,13 @@ pub(crate) fn analyze_work(
                                 profile.join((frame.record.id, frame.pc), "native_assignment_prefix", 0);
                             }
                         }
-                        if let Some(rack) = &invocation.rack {
-                            if let (Some(profile), Some(frame)) = (profile.as_mut(), m.stack.last()) {
-                                let name = if rack.pc == crate::rack_native::AFTER_ACCEPTS {
-                                    "native_rack_accepts"
-                                } else {
-                                    "native_rack_call"
-                                };
-                                profile.join((frame.record.id, frame.pc), name, 0);
-                            }
-                        }
-                        if let (Some(name), Some(profile), Some(frame)) =
-                            (invocation.rack_helper, profile.as_mut(), m.stack.last())
-                        {
-                            profile.join((frame.record.id, frame.pc), name, 0);
-                        }
                         if invocation.binding.is_some() {
                             if let (Some(profile), Some(frame)) = (profile.as_mut(), m.stack.last()) {
                                 profile.join((frame.record.id, frame.pc), "native_instance_binding", 0);
                             }
                         }
                         schedule_native(
-                            plan, &mut work, slot, root, m, c.destination, 1, invocation, Some(c),
+                            plan, &mut work, slot, root, m, c.destination, invocation, c,
                             forks, &mut region, &unwind,
                         )?;
                         break;
@@ -2114,11 +2005,6 @@ pub(crate) fn analyze_work(
                     break;
                 }
                 Step::IteratorHash(action) => {
-                    if matches!(action, crate::runtime_hashes::Action::FindContentType { .. }) {
-                        if let Some(profile) = profile {
-                            profile.join(site, "ordered_rack_content_type", 0);
-                        }
-                    }
                     let next = plan.push(placeholder());
                     plan.nodes[slot.0 as usize] = Node::IteratorHash { action: action.into(), next };
                     work.push((next, m));

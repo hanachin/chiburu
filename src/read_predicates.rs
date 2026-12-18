@@ -422,7 +422,7 @@ mod tests {
         // aliasing receiver. An invalidated read has to take the source path.
         m.state = m.state.update(&headers, |h| h.default = Value::Nil).unwrap();
         m.state = m.state.write(&response, "@body", array).unwrap();
-        let (storage, _) = crate::runtime_hashes::response_headers(&mut m, vec![]);
+        let (_, storage) = crate::runtime_hashes::collection_slot(&mut m, Types::HASH, Some(Types::OPTIONAL_BYTES));
         m.state.runtime_hashes.insert(headers.local().unwrap(), storage.clone());
         let mode_key = Key::Literal(native_postconditions::Key::Bytes(b"content-type".to_vec()));
         let length_key = Key::Literal(native_postconditions::Key::Bytes(b"content-length".to_vec()));

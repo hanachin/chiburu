@@ -119,7 +119,7 @@ impl Capture {
         let index = scope(&registry, m, first)?;
         if registry.retries[index].recording.is_some() { return None; }
         let f = &registry.functions[first];
-        if !f.learned_environment || f.receiver_kind.is_some() || f.span.is_some()
+        if !f.environment || f.receiver_kind.is_some()
             || !crate::projection_reads::dependencies::stable_dispatch(m) { return None; }
         let scope = &mut registry.retries[index];
         scope.recording = Some((first, RefCell::default()));

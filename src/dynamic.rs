@@ -867,7 +867,7 @@ pub fn send(
             } else if *types == Types::HASH {
                 "Hash"
             } else if *types == Types::QUERY_PARAMS {
-                crate::runtime_hashes::PARAMS_CLASS
+                m.world.runtime_classes.nested_hash().ok_or("unbound nested Hash subclass")?
             } else if *types == Types::INDIFFERENT_HASH {
                 m.world.runtime_classes.hash_subclass().ok_or("unbound runtime Hash subclass")?
             } else if *types == Types::ARRAY {
@@ -919,8 +919,7 @@ pub fn send(
         let native_environment = m.native_frame.as_ref().is_some_and(|frame| frame.environment);
         let membership = matches!(name, "key?" | "has_key?" | "include?" | "member?");
         let write = matches!(name, "[]=" | "store" | "delete");
-        let learned = m.native_frame.as_ref().is_some_and(|frame| frame.learned_environment);
-        if m.native_frame.is_some() && (!native_environment || name != "[]" && !membership && !(learned && write)) {
+        if m.native_frame.is_some() && (!native_environment || name != "[]" && !membership && !write) {
             return Err("recursive environment access needs an environment signature".into());
         }
         verify(m, "Hash", name, implicit)?;
@@ -953,11 +952,11 @@ pub fn send(
             .ok_or("environment key needs a source-known String")?;
         let key_value = Value::Bytes(Rc::new(key.clone()));
         if native_environment {
-            if learned && name == "[]" {
+            if name == "[]" {
                 verify(m, "Hash", "default", false)?;
             }
             crate::recursive_methods::note_environment(m, &key);
-            if learned && (write || !m.state.env.contains_key(&key_value)) {
+            if write || !m.state.env.contains_key(&key_value) {
                 let demand = crate::request_environment::demand(m, &key, write);
                 let Some(batch) = m.native_frame.as_ref().and_then(|frame| frame.environment_learning.clone())
                 else { return Err(demand) };

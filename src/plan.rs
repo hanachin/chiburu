@@ -428,8 +428,7 @@ fn rename_hash_action(
             if let Some(tag) = tag { rename_value(tag, labels); }
             rename_allocations(allocations);
         }
-        Action::Count { hash, .. } | Action::Clear { hash } | Action::ShiftHash { hash, .. } | Action::Copy { hash, .. }
-        | Action::FindContentType { hash, .. } => {
+        Action::Count { hash, .. } | Action::Clear { hash } | Action::ShiftHash { hash, .. } | Action::Copy { hash, .. } => {
             rename_value(hash, labels)
         }
         Action::Read { hash, key, .. } | Action::Delete { hash, key, .. } => {

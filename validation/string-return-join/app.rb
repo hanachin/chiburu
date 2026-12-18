@@ -14,7 +14,15 @@ class EscapeJoin
     second = escape_text(env["HTTP_X_SECOND"])
     third = escape_text(env["HTTP_X_THIRD"])
     fourth = escape_text(env["HTTP_X_FOURTH"])
-    [200, {}, [first + "|" + second + "|" + third + "|" + fourth]]
+    escaped = first + "|" + second + "|" + third + "|" + fourth
+
+    # The same method on a request-local receiver uses return joins.
+    local = EscapeJoin.new
+    a = local.escape_text(env["HTTP_X_FIRST"])
+    b = local.escape_text(env["HTTP_X_SECOND"])
+    c = local.escape_text(env["HTTP_X_THIRD"])
+    d = local.escape_text(env["HTTP_X_FOURTH"])
+    [200, {}, [escaped, "/", a + "|" + b + "|" + c + "|" + d]]
   end
 end
 

@@ -16,22 +16,6 @@ const PARSER: &str = "SingletonClass:Rack::Utils#forwarded_values";
 const HEADER: &str = "Rack::Request::Env#get_header";
 const WRAPPER: &str = "Rack::Request::Helpers#get_http_forwarded";
 
-/// Route the port collector to ordered lowering. The iterator still analyzes
-/// the block, its ordinary dispatch and every successful or exceptional exit.
-pub(crate) fn authority_port_block(m: &Machine, block: &Value) -> bool {
-    let Value::Block { rid, strict: false, .. } = block else { return false };
-    m.stack.iter().rev().any(|frame|
-        frame.entry.as_deref() == Some("Rack::Request::Helpers#forwarded_port"))
-        && m.records.get(rid).is_some_and(|record| record.symbols == ["split_authority", "[]"])
-}
-
-pub(crate) fn scheme_block(m: &Machine, block: &Value) -> bool {
-    let Value::Block { rid, strict: false, .. } = block else { return false };
-    m.stack.iter().rev().any(|frame|
-        frame.entry.as_deref() == Some("Rack::Request::Helpers#forwarded_scheme"))
-        && m.records.get(rid).is_some_and(|record| record.symbols == ["allowed_scheme"])
-}
-
 fn matches_body(world: &mut World, rid: u64, owner: &str, expected: &J) -> Result<bool, String> {
     let body = world.records[&rid].clone();
     if body["children"] != expected["children"] {
@@ -116,8 +100,8 @@ fn allowed_params(m: &mut Machine, rid: u64) -> Result<bool, Failure> {
 pub(crate) fn send(
     m: &mut Machine,
     receiver: &Value,
-    owner: &str,
-    rid: u64,
+    selector: &str,
+    implicit: bool,
     args: &[Value],
     destination: usize,
 ) -> Result<Option<Step>, Failure> {
@@ -130,6 +114,10 @@ pub(crate) fn send(
     if m.contracts.is_none() {
         return Ok(None);
     }
+    let owner = m.world.owner(receiver, &m.state)?;
+    let Some((rid, closure, entry)) = m.world.lookup(&owner, selector, implicit, true, false, None)?
+        else { return Ok(None) };
+    if !closure.is_null() || entry != WRAPPER { return Ok(None); }
     let env = m.read_ivar(receiver, "@env")?;
     if env != Value::Environment
         && !m.state.object(&env).is_ok_and(|object| {
@@ -163,8 +151,8 @@ pub(crate) fn send(
     else {
         return Ok(None);
     };
-    if !matches_body(&mut m.world, rid, owner, &methods[WRAPPER])?
-        || source_method(&mut m.world, owner, HEADER, &methods[HEADER], true)?.is_none()
+    if !matches_body(&mut m.world, rid, &owner, &methods[WRAPPER])?
+        || source_method(&mut m.world, &owner, HEADER, &methods[HEADER], true)?.is_none()
         || lexical(&mut m.world, rid, "Utils")? != Value::Class("Rack::Utils".into())
         || lexical(&mut m.world, parser, "String")? != Value::Class("String".into())
         || !allowed_params(m, parser)?

@@ -937,6 +937,13 @@ impl Machine {
         } else {
             args
         };
+        // A projected receiver still uses the same checked wire decoder.
+        // Its environment read participates in ordinary dependency discovery.
+        if name == "get_http_forwarded" && block == Value::Nil && keywords.is_empty() {
+            if let Some(step) = crate::rack_forwarded::send(self, &receiver, name, implicit, &args, destination)? {
+                return Ok(step);
+            }
+        }
         if name == "hexdigest" && keywords.is_empty() && block == Value::Nil {
             if let Some(step) = crate::extension_adapters::hexdigest(self, &receiver, &args, implicit, destination)? {
                 return Ok(step);
@@ -1007,16 +1014,6 @@ impl Machine {
                 }
             }
         }
-        if let Some(headers) = self.native_frame.as_ref().and_then(|frame| frame.request_headers.as_ref()) {
-            let headers = &headers.receiver;
-            let allowed = matches!(name, "[]" | "downcase_key") && args.len() == 1
-                && self.expressions.borrow().literal_bytes(&args[0]).as_deref() == Some(b"content-type");
-            if (&receiver == headers && !allowed) || args.contains(headers)
-                || keywords.iter().any(|(key, value)| key == headers || value == headers)
-            {
-                return Err("native Rack header access escapes its projection".into());
-            }
-        }
         if let Some(step) = crate::rack_response::encode(self, &receiver, name, &args, destination)? {
             return Ok(step);
         }
@@ -1027,7 +1024,11 @@ impl Machine {
         }
         if let Value::Local(id) = &receiver {
             if !self.hash_callback && self.iterator_append_target == Some(*id)
-                && !(self.state.runtime_hashes.contains_key(id) && name == "to_params_hash")
+                // A Ruby method on a promoted accumulator still needs normal
+                // lookup, including overrides and argument checks.
+                && !(self.state.runtime_hashes.contains_key(id)
+                    && self.world.lookup(&self.world.owner(&receiver, &self.state)?, name, implicit, true, false, None)?
+                        .is_some_and(|(rid, _, entry)| self.world.snapshot["core_methods"][entry].as_u64() != Some(rid)))
             {
                 if self.state.runtime_hashes.contains_key(id) {
                     if block != Value::Nil || !keywords.is_empty() {
@@ -1057,16 +1058,10 @@ impl Machine {
         }
         if keywords.is_empty() && block == Value::Nil {
             if name == "respond_to?" {
-                if let Some(value) = crate::reflection::scalar_response(self, &receiver, &args, implicit) {
+                if let Some(value) = crate::reflection::union_response(self, &receiver, &args, implicit) {
                     return crate::arrays::returning(self, value, destination)?
                         .ok_or("union response query continuation".into());
                 }
-            }
-            if name == "respond_to?" && !implicit
-                && crate::rack_native::head_does_not_close(self, &receiver, &args)
-            {
-                return crate::arrays::returning(self, Value::Bool(false), destination)?
-                    .ok_or("Rack close query continuation".into());
             }
             if let Some(value) =
                 crate::dynamic::class_union_test(self, &receiver, name, &args, implicit)?
@@ -1305,36 +1300,15 @@ impl Machine {
                 }
                 return crate::regexp_split::split_state(self, &args, destination);
             }
-            if self.rack_resources && class == "Rack::Headers"
-                && closure.is_null() && block == Value::Nil && keywords.is_empty()
+            if self.rack_resources && class != "Hash" && closure.is_null()
+                && block == Value::Nil && keywords.is_empty()
+                && matches!((name, args.len()), ("[]" | "delete", 1) | ("[]=", 2))
+                && crate::hash_delegate_prefix::direct_receiver(self, &receiver, name)
             {
-                if let ("Rack::Headers#downcase_key", [header]) = (key.as_str(), args.as_slice()) {
-                    if let Some(value) = crate::rack_native::canonical_header_key(self, *rid, header) {
-                        return crate::arrays::returning(self, value, destination)?
-                            .ok_or("header key continuation".into());
-                    }
-                }
-                // Preserve the source frame for a deletion that could raise FrozenError.
-                if matches!(&receiver, Value::Local(id)
-                    if self.state.heap.get(id).is_some_and(|object| object.kind == "Hash"))
-                    && self.iterator_append_target.is_none() && !self.hash_callback
-                    && (name != "delete" || crate::runtime_hashes::mutable(self, &receiver).is_ok()
-                        && self.state.runtime_hashes.get(&receiver.local()?)
-                            .is_some_and(|storage| crate::runtime_hashes::check_frozen(self, storage, "Hash").is_ok()))
-                {
-                    if let Some((selector, mut args)) = crate::rack_native::header_access(self, *rid, key, &args) {
-                        self.materialize_hash_key(selector, &mut args)?;
-                        if self.state.runtime_hashes.contains_key(&receiver.local()?) {
-                            return crate::runtime_hashes::super_access(self, &receiver, selector, &args, destination)?
-                                .ok_or("shared header access continuation".into());
-                        }
-                        let value = self.hash_super_value(&receiver, selector, args)?;
-                        self.reload()?;
-                        let caller = self.stack.last_mut().ok_or("header access continuation")?;
-                        caller.registers[destination] = value;
-                        caller.pc += 1;
-                        return Ok(Step::Continue);
-                    }
+                if let Some(normalized) = crate::hash_delegate_prefix::access_key(self, &class, name, &args[0]) {
+                    let mut args = args;
+                    args[0] = normalized;
+                    return self.hash_delegate(&receiver, name, args, destination);
                 }
             }
             if key == "SingletonClass:Host::Regexp#metadata_tuple"
@@ -1352,17 +1326,6 @@ impl Machine {
                 && keywords.is_empty()
             {
                 if let Some(step) = crate::stdio_host::check(self, &class, &args, &block)? {
-                    return Ok(step);
-                }
-            }
-            if key == "Rack::Request::Helpers#get_http_forwarded"
-                && closure.is_null()
-                && block == Value::Nil
-                && keywords.is_empty()
-            {
-                if let Some(step) =
-                    crate::rack_forwarded::send(self, &receiver, &class, *rid, &args, destination)?
-                {
                     return Ok(step);
                 }
             }
@@ -1908,11 +1871,6 @@ impl Machine {
             caller.registers[destination] = receiver;
             caller.pc += 1;
             return Ok(Step::Continue);
-        }
-        if name == "detect" && args.is_empty() && self.rack_resources {
-            if let Some(step) = crate::html_content_type::detect(self, &receiver, &block, destination)? {
-                return Ok(step);
-            }
         }
         if class == "Array" {
             if let Some(step) = crate::array_symbol::send(
@@ -2543,7 +2501,7 @@ impl Machine {
 
     fn check_projected_store(&self, receiver: &Value, key: &str, value: &Value) -> Result<(), Failure> {
         match self.check_projected_field(receiver, key, true) {
-            Err(Failure::NeedProjection(mut demand)) if self.native_frame.as_ref().is_some_and(|frame| frame.learned_environment) => {
+            Err(Failure::NeedProjection(mut demand)) if self.native_frame.as_ref().is_some_and(|frame| frame.environment) => {
                 demand.domain = crate::request_environment::collection_store_domain(self, value);
                 Err(Failure::NeedProjection(demand))
             }
@@ -2725,6 +2683,21 @@ impl Machine {
             }
         }
         Ok(())
+    }
+
+    fn hash_delegate(
+        &mut self, receiver: &Value, selector: &str, mut args: Vec<Value>, dest: usize,
+    ) -> Result<Step, Failure> {
+        self.materialize_hash_key(selector, &mut args)?;
+        if let Some(step) = crate::runtime_hashes::super_access(self, receiver, selector, &args, dest)? {
+            return Ok(step);
+        }
+        let value = self.hash_super_value(receiver, selector, args)?;
+        self.reload()?;
+        let caller = self.stack.last_mut().ok_or("super Hash continuation")?;
+        caller.registers[dest] = value;
+        caller.pc += 1;
+        Ok(Step::Continue)
     }
 
     fn hash_super_value(
@@ -3109,21 +3082,6 @@ impl Machine {
     }
 
     pub(crate) fn step_prepared(&mut self) -> Result<Step, Failure> {
-        if self.stack.len() == 1 && self.native_frame.as_ref().is_some_and(|native| {
-            let frame = &self.stack[0];
-            native.rack_continuation == Some((frame.record.id, frame.pc))
-        }) {
-            let frame = &self.stack[0];
-            let value = if frame.pc == crate::rack_native::AFTER_ACCEPTS {
-                let result = self.resolve(&frame.registers[4]);
-                self.expressions.borrow_mut().apply(
-                    crate::expr::PureOp::Truth, vec![result], crate::expr::Types::BOOL,
-                )
-            } else {
-                Value::Nil
-            };
-            return Ok(Step::Complete(Completion::Return(value)));
-        }
         let a = self.stack.last().unwrap();
         let pc = a.pc;
         let ins = a.record.instructions[pc].clone();
@@ -4477,19 +4435,7 @@ impl Machine {
                         {
                             crate::dynamic::verify(self, "Hash", &name, true)?;
                             self.flush()?;
-                            let mut args = args;
-                            self.materialize_hash_key(&name, &mut args)?;
-                            if let Some(step) = crate::runtime_hashes::super_access(
-                                self, &receiver, &name, &args, dest,
-                            )? {
-                                return Ok(step);
-                            }
-                            let value = self.hash_super_value(&receiver, &name, args)?;
-                            self.reload()?;
-                            let caller = self.stack.last_mut().ok_or("super Hash continuation")?;
-                            caller.registers[dest] = value;
-                            caller.pc += 1;
-                            return Ok(Step::Continue);
+                            return self.hash_delegate(&receiver, &name, args, dest);
                         }
                         if found.is_none() && name == "initialize"
                             && self.state.object(&receiver).is_ok_and(|o| o.kind == "Instance")
