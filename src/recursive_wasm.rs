@@ -453,7 +453,10 @@ impl Emitter<'_> {
             Completion::Return(value) => {
                 let status = function.summary.status_for_return(&writes()?)
                     .ok_or("recursive return missing from stable summary")?;
-                let value = if crate::native_results::opaque(value) { Value::Nil } else { value.clone() };
+                let value = if crate::native_results::opaque(value) { Value::Nil } else {
+                    self.native_specializations.integer_return(&self.expressions(), function.id, value)
+                        .unwrap_or_else(|| value.clone())
+                };
                 Terminal::value(status, value)
             }
             Completion::Raise(error @ Value::Error { message, identity, backtrace, .. }) => {

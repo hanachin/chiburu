@@ -173,7 +173,10 @@ impl Uses {
             // These String constructors and parsers publish fresh headers,
             // including when their immutable byte payload is a view.
             Expr::Copy { .. } | Expr::Encoded { .. } | Expr::Split { .. } | Expr::RackForwarded { .. }
-            | Expr::CaptureList { .. } | Expr::MatchCapture { .. } => (),
+            | Expr::CaptureList { .. } | Expr::MatchCapture { .. }
+            // A concatenated String can escape through a shared exception
+            // handler. Its operands supply bytes, never the result's identity.
+            | Expr::Apply { op: PureOp::Concat, .. } => (),
             Expr::Snapshot { value, .. } | Expr::KnownBytes { value, .. } => self.bind(id, value),
             Expr::Select { yes, no, .. } => { self.bind(id, yes); self.bind(id, no); }
             Expr::Apply { op: PureOp::ArrayAt, args } => self.bind(id, &args[0]),
@@ -417,6 +420,21 @@ mod tests {
         }
         let output = module.assemble(None).unwrap();
         assert!(output.emission_optimization["borrowed_literal_sites"].as_u64().unwrap() >= 64);
+    }
+
+    #[test]
+    fn observing_a_concatenation_does_not_observe_the_operands_identity() {
+        let plan = Plan::default();
+        let mut arena = plan.expressions.borrow_mut();
+        let borrowed = arena.fresh_copy(Value::text("suffix"));
+        let observed = arena.fresh_copy(Value::text("prefix"));
+        let joined = arena.fresh(Expr::Apply {
+            op: PureOp::Concat, args: vec![observed.clone(), borrowed.clone()].into(),
+        }, Types::BYTES);
+        arena.fresh(Expr::SamePointer { left: joined, right: observed.clone() }, Types::BOOL);
+        let borrows = Borrows::analyze(&plan, &arena, None);
+        assert!(borrows.allows(id(&borrowed)));
+        assert!(!borrows.allows(id(&observed)));
     }
 
     #[test]

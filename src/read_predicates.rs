@@ -7,6 +7,7 @@ use crate::{
     machine::{Call, Machine},
     native_postconditions,
     opcode::Opcode::*,
+    projection_reads::dependencies,
     value::Value,
 };
 use std::rc::Rc;
@@ -28,28 +29,33 @@ pub(crate) enum IntegerTest {
 }
 
 pub(crate) fn result(m: &mut Machine, call: &Call) -> Option<Value> {
-    if !call.args.is_empty() || m.contracts.is_none() || m.world.request_dispatch_changed
-        || m.world.request_constants_changed || !m.world.dispatch_unchanged()
+    if !call.args.is_empty() || m.contracts.is_none() || !dependencies::stable_dispatch(m)
     {
         return None;
     }
-    let object = m.state.object(&call.receiver).ok()?;
-    if object.kind != "Instance" || !object.site.is_empty() { return None; }
-    let key = (call.rid, object.class.clone());
-    let cached = m.pure_summaries.borrow().predicates.get(&key).cloned();
-    let proof = match cached {
-        Some(proof) => proof,
-        None => {
-            let proof = decode(m, &key.1, call.rid, &mut 64).and_then(Operand::predicate).map(Rc::new);
-            m.pure_summaries.borrow_mut().predicates.insert(key, proof.clone());
-            proof
-        }
-    }?;
-    let result = proof.evaluate(m, &call.receiver)?;
+    let result = evaluate(m, call.rid, &call.receiver)?;
     let mut cache = m.pure_summaries.borrow_mut();
     cache.hits += 1;
     cache.predicate_hits += 1;
     Some(result)
+}
+
+/// A speculative caller must account for the hit only when it commits.
+/// Always bind against the current fields and current Hash observations.
+pub(crate) fn evaluate(m: &mut Machine, rid: u64, receiver: &Value) -> Option<Value> {
+    let object = m.state.object(receiver).ok()?;
+    if object.kind != "Instance" || !object.site.is_empty() { return None; }
+    let key = (rid, object.class.clone());
+    let cached = m.pure_summaries.borrow().predicates.get(&key).cloned();
+    let proof = match cached {
+        Some(proof) => proof,
+        None => {
+            let proof = decode(m, &key.1, rid, &mut 64).and_then(Operand::predicate).map(Rc::new);
+            m.pure_summaries.borrow_mut().predicates.insert(key, proof.clone());
+            proof
+        }
+    }?;
+    proof.evaluate(m, receiver)
 }
 
 enum Operand {
@@ -260,8 +266,7 @@ impl IntegerTest {
         match self {
             Self::Member(id, _) => {
                 let saved = Value::Saved(*id);
-                !m.state.forbidden_saved_reads.contains(&saved) && !m.state.world_ivars.contains_key(&saved)
-                    && (m.resolve(&saved) == saved || m.saved_unchanged(*id))
+                dependencies::available(m, &saved) && !m.state.world_ivars.contains_key(&saved)
             }
             Self::Compare(..) => true,
             Self::Chain(_, terms) => terms.iter().all(|term| term.valid(m)),
@@ -306,22 +311,6 @@ impl IntegerTest {
     }
 }
 
-fn literal_key(m: &Machine, value: &Value) -> Option<Vec<u8>> {
-    let value = m.resolve(value);
-    if let Value::Saved(id) = value {
-        let object = m.world.objects.get(&id)?;
-        if object["kind"] != "String" || object["frozen"] != true || !object["singleton_class"].is_null()
-            || object.get("class").is_some_and(|class| class != "String")
-            || m.state.world_ivars.contains_key(&Value::Saved(id))
-            || m.state.forbidden_saved_reads.contains(&Value::Saved(id))
-        {
-            return None;
-        }
-        return crate::value::unhex(object["bytes"].as_str()?).ok();
-    }
-    m.expressions.borrow().literal_bytes(&value)
-}
-
 fn literal_lookup(m: &mut Machine, hash: &Value, name: &str) -> Option<Value> {
     let id = hash.local().ok()?;
     let object = m.state.heap.get(&id)?;
@@ -331,23 +320,8 @@ fn literal_lookup(m: &mut Machine, hash: &Value, name: &str) -> Option<Value> {
         return None;
     }
     let class = object.class.clone();
-    let key = Value::text(name);
-    let normalized = match class.as_str() {
-        "Rack::Headers" => {
-            let (rid, closure, entry) = m.world.lookup(&class, "[]", false, true, false, None).ok()??;
-            if !closure.is_null() || entry != "Rack::Headers#[]" {
-                return None;
-            }
-            let (_, args) = crate::rack_native::header_access(m, rid, &entry, &[key])?;
-            args.into_iter().next()?
-        }
-        "Hash" => {
-            crate::dynamic::verify(m, "Hash", "[]", false).ok()?;
-            key
-        }
-        _ => return None,
-    };
-    let bytes = literal_key(m, &normalized)?;
+    let normalized = crate::hash_keys::access_key(m, &class, Value::text(name), "[]")?;
+    let bytes = crate::hash_keys::literal_key(m, &normalized)?;
     if !bytes.is_ascii() {
         return None;
     }
@@ -364,7 +338,7 @@ fn literal_lookup(m: &mut Machine, hash: &Value, name: &str) -> Option<Value> {
     // The normalized query is an ASCII String and the Hash has no custom
     // keys or default. Compare the stored literal bytes in Ruby's lookup order.
     for (key, value) in &m.state.object(hash).ok()?.pairs {
-        if literal_key(m, key)? == bytes {
+        if crate::hash_keys::literal_key(m, key)? == bytes {
             return Some(m.resolve(value));
         }
     }

@@ -10,6 +10,7 @@ use crate::{
 use std::{collections::{BTreeMap, BTreeSet}, rc::Rc};
 
 mod minimum;
+mod outputs;
 
 const MAX_INPUTS: usize = 64;
 const SEARCH_BUDGET: usize = 100_000;
@@ -89,10 +90,13 @@ impl Sample {
             distinct_roots, ambient_independent, throw_targets: throw_targets.clone(),
         };
         let admission = m.native_admission.borrow();
-        if let Some(group) = admission.input_sets.get(&call.rid)
+        let assigned = admission.input_sets.get(&call.rid)
             .and_then(|p| p.graphs.iter().find(|g| g.shape == shape))
-            .and_then(|g| g.assignment.get(&row))
-        {
+            .and_then(|g| g.assignment.get(&row));
+        let proposed = if assigned.is_none() {
+            outputs::propose(m, call.rid, &shape, &row)
+        } else { None };
+        if let Some(group) = assigned.or(proposed.as_ref()) {
             projection.graph.specialize(&mut m.state, fields, fresh, &shape.columns, &row, group)?;
             for (i, argument) in shape.arguments.iter().enumerate() {
                 let column = shape.columns.len() + i;

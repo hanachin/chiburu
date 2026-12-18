@@ -52,8 +52,31 @@ pub(super) struct Reads {
     pub(super) array_domain: bool,
 }
 
+impl Reads {
+    pub(super) fn recorded(m: &Machine) -> Self {
+        Self {
+            discovered: m.restart_reads.as_ref().expect("cache dependencies").borrow().clone(),
+            admission: m.restart_admission_reads.as_ref().expect("recorded admission").borrow().clone(),
+            array_domain: m.restart_array_domain_read.as_ref().is_some_and(|read| read.get()),
+        }
+    }
+
+    // A larger solve containing a restored group inherits its dependencies.
+    pub(super) fn forward(&self, m: &Machine) {
+        if let Some(outer) = &m.restart_reads {
+            outer.borrow_mut().extend(&self.discovered);
+        }
+        if let Some(outer) = &m.restart_admission_reads {
+            outer.borrow_mut().extend(&self.admission);
+        }
+        if let Some(read) = &m.restart_array_domain_read {
+            read.set(read.get() || self.array_domain);
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Options {
+pub(super) struct Options {
     budgets: (u64, usize),
     work_window: Option<u64>,
     rack_binary: bool,
@@ -113,7 +136,7 @@ mod tests {
 }
 
 impl Options {
-    fn current(m: &Machine) -> Self {
+    pub(super) fn current(m: &Machine) -> Self {
         Self {
             budgets: (m.node_budget, m.branch_budget),
             work_window: m.request_work.as_ref().map(|work| work.borrow().window),
@@ -159,13 +182,13 @@ fn admission_flags(pass: &native_admission::Pass) -> [bool; 5] {
         pass.early_exception_sharing_used, pass.used_discovery_inlining]
 }
 
-fn speculative_counts(pass: &native_admission::Pass) -> [Option<usize>; 3] {
+pub(super) fn speculative_counts(pass: &native_admission::Pass) -> [Option<usize>; 3] {
     [pass.hash_merge_budget.as_ref().map(|(_, count)| count.get()),
         pass.mixed_reference_attempts.as_ref().map(|count| count.get()),
         pass.extended_continuation_joins.as_ref().map(|count| count.get())]
 }
 
-fn same_signature(first: &Function, second: &Function) -> bool {
+pub(super) fn same_inputs(first: &Function, second: &Function) -> bool {
     macro_rules! equal {
         ($($field:ident),+ $(,)?) => { $(first.$field == second.$field)&&+ };
     }
@@ -173,8 +196,13 @@ fn same_signature(first: &Function, second: &Function) -> bool {
         id, rid, entry, kinds, receiver, receiver_kind, projection, environment, learned_environment,
         source_arity, environment_inputs, borrow, request_receiver, rack_helper, rack_continuation,
         span, assignment, string_producer, value_producer, throw_targets, active_exception,
-        distinct_exception_roots, ambient_independent, excluded_objects, parameters, arguments, trace,
+        distinct_exception_roots, ambient_independent, excluded_objects,
     )
+}
+
+fn same_signature(first: &Function, second: &Function) -> bool {
+    same_inputs(first, second) && first.parameters == second.parameters
+        && first.arguments == second.arguments && first.trace == second.trace
 }
 
 fn same_published(first: &Function, second: &Function) -> bool {

@@ -141,6 +141,12 @@ pub(crate) fn send(
         return Ok(Some(Step::IteratorHash(action)));
     }
 
+    let (value, action) = freeze(m, receiver);
+    let result = crate::arrays::returning(m, value, destination)?;
+    Ok(action.map(Step::IteratorHash).or(result))
+}
+
+pub(crate) fn freeze(m: &mut Machine, receiver: &Value) -> (Value, Option<Action>) {
     if !frozen(m, receiver) {
         forget_runtime_frozen(m);
         let shared = shared(m, receiver);
@@ -162,14 +168,12 @@ pub(crate) fn send(
                 Some(event)
             };
             let action = Action::FreezeString { event, value: receiver.clone() };
-            let result = m.resolve(receiver);
-            crate::arrays::returning(m, result, destination)?;
-            return Ok(Some(Step::IteratorHash(action)));
+            return (m.resolve(receiver), Some(action));
         }
         m.state.frozen_bytes.insert(receiver.clone());
     }
 
-    crate::arrays::returning(m, receiver.clone(), destination)
+    (receiver.clone(), None)
 }
 
 pub(crate) fn shared(m: &Machine, receiver: &Value) -> bool {

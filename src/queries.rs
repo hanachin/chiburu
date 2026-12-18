@@ -121,6 +121,9 @@ pub fn send(
         if !selector.starts_with('@') {
             return Err("ivar query selector".into());
         }
+        if let Some(capture) = &m.projection_capture {
+            capture.borrow_mut().observe(receiver, selector, &Value::Nil, false);
+        }
         if let Some(value) = m.state
             .world_ivars
             .get(receiver)

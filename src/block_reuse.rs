@@ -9,6 +9,8 @@ use crate::{
 };
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
+pub(crate) mod effects;
+
 pub(crate) type SharedCache = Rc<RefCell<Cache>>;
 
 #[derive(Clone, Debug)]
@@ -89,7 +91,18 @@ impl Projection {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct Cache { programs: HashMap<u64, Rc<Program>> }
+pub(crate) struct Cache {
+    programs: HashMap<u64, Rc<Program>>,
+    intervals: HashMap<(u64, usize), (usize, usize)>,
+}
+
+impl Cache {
+    pub(crate) fn interval_report(&self) -> serde_json::Value {
+        let uses: usize = self.intervals.values().map(|counts| counts.0).sum();
+        let instructions: usize = self.intervals.values().map(|counts| counts.1).sum();
+        serde_json::json!({ "sites": self.intervals.len(), "uses": uses, "source_instructions": instructions })
+    }
+}
 
 impl Cache {
     fn get(&mut self, source: &Rc<Record>, flow: &Flow) -> Rc<Program> {

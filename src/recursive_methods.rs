@@ -19,10 +19,12 @@ use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}, rc::Rc};
 
 mod callback_inputs;
 mod cell_demands;
+mod dependencies;
 pub(crate) mod input_sets;
 pub(crate) use callback_inputs::entry_key;
 pub(crate) mod partitions;
 mod restart;
+mod retry;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -230,6 +232,7 @@ pub(crate) struct Function {
     cell_demands: cell_demands::Demands,
     pub(crate) cell_writes: Option<crate::argument_writes::Writes>,
     pub(crate) array_writes: Option<crate::argument_writes::Writes>,
+    pub(crate) hash_writes: Option<crate::argument_writes::Writes>,
     pub(crate) hash_insertions: Option<crate::hash_read_facts::Insertions>,
     postconditions: crate::native_postconditions::Writes,
     binding_postconditions: crate::binding_postconditions::Summary,
@@ -257,6 +260,7 @@ pub(crate) struct Registry {
     pub(crate) rack_rejections: std::collections::BTreeMap<String, usize>,
     pub(crate) reuse: ReuseStats,
     next_incarnation: u64,
+    retries: Vec<retry::Scope>,
 }
 
 impl Registry {
@@ -266,14 +270,25 @@ impl Registry {
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
+pub(crate) struct RetryStats {
+    pub(crate) hits: u64,
+    pub(crate) later_hits: u64,
+    pub(crate) recorded_visits: u64,
+    pub(crate) misses: BTreeMap<&'static str, u64>,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub(crate) struct ReuseStats {
     hits: u64,
     restart_hits: u64,
+    #[serde(skip)]
+    pub(crate) retry: RetryStats,
     restart_groups_stored: u64,
     pub(crate) restored_group_visits: u64,
     restart_misses: BTreeMap<&'static str, u64>,
     invalidations: u64,
     changed_summaries: u64,
+    dependency_edges: u64,
     instruction_visits_saved: u64,
 }
 
@@ -483,11 +498,38 @@ pub(crate) fn observe_restart_admission(m: &Machine, record: u64) {
     }
 }
 
+// Bindings and store obligations are also part of the answer seen by a
+// provisional caller, even if the return type itself did not change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ObservedResult {
+    summary: Summary,
+    environment: BTreeSet<Rc<str>>,
+    stores: BTreeSet<Rc<str>>,
+    rack: Option<crate::rack_native::Shape>,
+    cells: cell_demands::Demands,
+}
+
+impl ObservedResult {
+    fn of(f: &Function) -> Self {
+        Self {
+            summary: f.summary.clone(), environment: f.environment_used.clone(),
+            stores: f.forwarded_stores.clone(), rack: f.rack_shape.clone(),
+            cells: f.cell_demands.snapshot(),
+        }
+    }
+
+    fn matches(&self, f: &Function) -> bool {
+        self.summary == f.summary && self.environment == f.environment_used
+            && self.stores == f.forwarded_stores && self.rack == f.rack_shape
+            && self.cells == f.cell_demands
+    }
+}
+
 // Only provisional bodies in this solve are reused. Completed bodies, proofs,
 // and their expression arena already share the lifetime of the registry.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BodyReads {
-    pending: BTreeMap<usize, Summary>,
+    pending: BTreeMap<usize, ObservedResult>,
     heap: BTreeMap<heap_strings::Query, heap_strings::Answer>,
     unstable: bool,
 }
@@ -497,15 +539,15 @@ impl BodyReads {
         self.unstable |= *self.heap.entry(query).or_insert(answer) != answer;
     }
 
-    fn note(&mut self, id: usize, summary: &Summary) {
-        let old = self.pending.entry(id).or_insert_with(|| summary.clone());
-        self.unstable |= old != summary;
+    fn note(&mut self, id: usize, function: &Function) {
+        let old = self.pending.entry(id).or_insert_with(|| ObservedResult::of(function));
+        self.unstable |= !old.matches(function);
     }
 
     fn valid(&self, registry: &Registry) -> bool {
         !self.unstable && self.pending.iter().all(|(&id, value)| {
             registry.functions.get(id).is_some_and(|function| {
-                function.body.is_none() && &function.summary == value
+                function.body.is_none() && value.matches(function)
             })
         })
     }
@@ -515,6 +557,22 @@ struct PendingBody {
     plan: Plan,
     entry_expression: usize,
     reuse: Option<BodyConditions>,
+}
+
+impl PendingBody {
+    // Account only after the round has finished. A reader scheduled late
+    // by an earlier callee still runs in that same round.
+    fn count_skips(&self, caller: &Machine, registry: &mut Registry, id: usize, through: usize) {
+        let function = &registry.functions[id];
+        let count = (through - function.passes) as u64;
+        registry.reuse.hits += count;
+        registry.reuse.instruction_visits_saved += count * self.plan.instruction_visits;
+        if caller.profile_run.methods.is_some() {
+            for _ in 0..count {
+                caller.profile_shortcut(function.rid, "native fixed point cache hit");
+            }
+        }
+    }
 }
 
 struct BodyConditions {
@@ -566,7 +624,7 @@ impl BodyConditions {
         if self.rejected != registry.rejected_projections.len() { return Some("native: rejected projections changed"); }
         if self.admission != caller.native_admission.borrow().revision { return Some("native: admission revision changed"); }
         let current = caller.heap_strings.borrow();
-        if !current.includes(&self.heap) || self.reads.heap.iter().any(|(q, a)| q.answer(&current) != *a) {
+        if !current.includes(&self.heap) {
             return Some("native: heap facts changed");
         }
         (self.prefix != caller.expressions.borrow().prefix_facts(self.prefix_end))
@@ -603,6 +661,10 @@ impl Function {
     pub(crate) fn whole_source(&self, record: u64) -> bool {
         self.rid == record && self.span.is_none() && self.rack_continuation.is_none()
             && self.assignment.is_none() && self.rack_helper.is_none()
+    }
+
+    pub(crate) fn projected_object_inputs(&self) -> bool {
+        self.learned_environment && self.projection.as_ref().is_some_and(|p| p.object_inputs)
     }
 
     pub(crate) fn shares_receiver_fields(&self) -> bool {
@@ -1881,6 +1943,7 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
     let shared_environment = projected || (saved && m.environment_projections);
     // An initialized receiver has actual values available at the call site.
     // A projected receiver already carries shared fields across the boundary.
+    let mut retained_child = None;
     let max_keys_with_writes = if saved { 8 } else { 10 };
     let mut widened = false;
     for _ in 0..64 {
@@ -2046,12 +2109,20 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
             Target::LearnedEnvironment(out)
         };
         let function = m.recursive_methods.borrow().functions.len();
+        let cache = shared_environment && native_reuse_enabled();
+        if cache {
+            let start = m.expressions.borrow().nodes.len();
+            m.recursive_methods.borrow_mut().retries.push(retry::Scope::new(function, start, retained_child.take()));
+        }
         let result = invoke_with_shared_exceptions(candidate.as_mut().unwrap_or(m), call, target)
             .map_err(|error| match error {
                 Failure::NeedEnvironment(demand) if demand.function == function =>
                     Failure::NeedEnvironmentBatch(request_environment::DemandBatch::single(demand)),
                 other => other,
             });
+        if cache {
+            retained_child = m.recursive_methods.borrow_mut().retries.pop().unwrap().take();
+        }
         match result {
             Err(Failure::NeedProjection(demand)) if projected && demand.function == function => {
                 if let Some(domain) = demand.domain {
@@ -3092,7 +3163,7 @@ fn invoke_with_encoding(
             summary: Summary::default(),
             returns_by_input: Default::default(),
             body: None,
-            array_writes: None, cell_writes: None, hash_insertions: None,
+            array_writes: None, cell_writes: None, hash_writes: None, hash_insertions: None,
             body_entry_expression: None,
             private_string_parameters: BTreeSet::new(),
             postconditions: Default::default(), binding_postconditions: Default::default(),
@@ -3110,7 +3181,7 @@ fn invoke_with_encoding(
                 && (binding.is_some() || learned_environment || request_receiver || value_producer
                 || call.entry.as_deref() == Some("Rack::Protection::Base#referrer"))))
     };
-    if needs_build {
+    if needs_build && !attempt.as_ref().is_some_and(|(_, start, _)| retry::restore(m, id, *start)) {
         if let Err(error) = build(m, id) {
             if learned_environment && matches!(error, Failure::Budget(_)) {
                 let registry = m.recursive_methods.borrow();
@@ -3147,7 +3218,17 @@ fn invoke_with_encoding(
             if let Some((signature, expression_start, heap_strings)) =
                 attempt.filter(|_| matches!(&error, Failure::Refusal(_)) || local_budget || dependency_demand)
             {
-                m.expressions.borrow_mut().truncate(expression_start);
+                let bound_tags = matches!(&error, Failure::NeedEnvironmentBatch(batch)
+                    if batch.function == id && batch.only_adds_bound_exception_tags(m));
+                let local = match &error {
+                    Failure::NeedEnvironment(d) => d.function == id,
+                    Failure::NeedEnvironmentBatch(d) => d.function == id && !bound_tags,
+                    Failure::NeedProjection(d) => d.function == id && projected_environment,
+                    _ => false,
+                };
+                if shared_early_exception || !local || !retry::rollback(m, id, expression_start) {
+                    m.expressions.borrow_mut().truncate(expression_start);
+                }
                 *m.heap_strings.borrow_mut() = heap_strings;
                 let mut registry = m.recursive_methods.borrow_mut();
                 registry.functions.truncate(id);
@@ -3155,8 +3236,6 @@ fn invoke_with_encoding(
                 // existing entry cell requires replaying the entire entry.
                 // Keep this signature inline. A different cell domain or
                 // argument shape gets its own proof.
-                let bound_tags = matches!(&error, Failure::NeedEnvironmentBatch(batch)
-                    if batch.function == id && batch.only_adds_bound_exception_tags(m));
                 if !dependency_demand || shared_early_exception || bound_tags {
                     registry.rejected_projections.push(signature);
                     return Ok(None);
@@ -3186,10 +3265,11 @@ fn invoke_with_encoding(
     let (summary, native_receiver, rack, environment_used, pure_warning) = {
         let registry = m.recursive_methods.borrow();
         let function = &registry.functions[id];
+        retry::observe_call(&registry, id);
         cell_demands::Demands::forward(m, function, &args);
         if let Some(reads) = &m.native_dependencies {
             if function.body.is_none() {
-                reads.borrow_mut().note(id, &function.summary);
+                reads.borrow_mut().note(id, function);
             }
         }
         let receiver = function.receiver_kind.as_ref().map(|_| m.world.runtime_classes.class(&function.receiver).to_owned());
@@ -3639,9 +3719,7 @@ fn build(caller: &mut Machine, first: usize) -> Result<(), Failure> {
     if let Some((cache, input)) = groups.as_ref().zip(checkpoint.take()) {
         let restored = cache.borrow().groups.restore(caller, first);
         if let Some((visits, reads, across_array_domain)) = restored {
-            if let Some(read) = &caller.restart_array_domain_read {
-                read.set(read.get() || reads.array_domain);
-            }
+            reads.forward(caller);
             cache.borrow_mut().groups.store(caller, input, visits, reads);
             let outcome = if across_array_domain { "restored across array domain" } else { "restored" };
             caller.profile_run.restart_build(record, outcome, visits);
@@ -3659,13 +3737,14 @@ fn build(caller: &mut Machine, first: usize) -> Result<(), Failure> {
         return Ok(());
     }
     let entry = cache.as_ref().and_then(|_| RestartEntry::begin(caller));
+    let local = reuse.then(|| retry::Capture::start(caller, first)).flatten();
     let previous_reads = caller.restart_reads.clone();
     let previous_admission_reads = caller.restart_admission_reads.clone();
     let previous_array_domain_read = caller.restart_array_domain_read.clone();
-    if entry.is_some() || checkpoint.is_some() {
+    if entry.is_some() || checkpoint.is_some() || local.is_some() {
         caller.restart_reads = Some(Rc::new(RefCell::new(BTreeMap::new())));
     }
-    if checkpoint.is_some() {
+    if checkpoint.is_some() || local.is_some() {
         caller.restart_admission_reads = Some(Rc::new(RefCell::new(BTreeSet::from([record]))));
         caller.restart_array_domain_read = Some(Rc::new(std::cell::Cell::new(false)));
     }
@@ -3674,10 +3753,17 @@ fn build(caller: &mut Machine, first: usize) -> Result<(), Failure> {
     caller.recursive_methods.borrow_mut().solving = was_solving;
     let charged = caller.recursive_methods.borrow().visits.saturating_sub(visits);
     let array_domain = caller.restart_array_domain_read.as_ref().is_some_and(|read| read.get());
+    if let Some(capture) = local {
+        if let Some(outer) = &previous_reads {
+            outer.borrow_mut().extend(&*caller.restart_reads.as_ref().unwrap().borrow());
+        }
+        if let Some(outer) = &previous_admission_reads {
+            outer.borrow_mut().extend(&*caller.restart_admission_reads.as_ref().unwrap().borrow());
+        }
+        capture.finish(caller, charged, result.is_ok());
+    }
     if let Some((cache, input)) = groups.zip(checkpoint).filter(|_| result.is_ok()) {
-        let discovered = caller.restart_reads.as_ref().expect("cache dependencies").borrow().clone();
-        let admission = caller.restart_admission_reads.as_ref().expect("recorded admission").borrow().clone();
-        let decision = cache.borrow_mut().groups.store(caller, input, charged, restart::Reads { discovered, admission, array_domain });
+        let decision = cache.borrow_mut().groups.store(caller, input, charged, restart::Reads::recorded(caller));
         caller.profile_run.restart_build(record, decision, charged);
     } else if let Some(reason) = ineligible {
         if charged >= restart::MIN_VISITS || !matches!(reason, "nested solve" | "outside request entry") {
@@ -3707,52 +3793,44 @@ fn solve(caller: &mut Machine, first: usize, reuse: bool) -> Result<(), Failure>
     // of a return or exception. Keep candidate bodies private until the solve
     // reaches a fixed point and all transitive calls can be published together.
     let initial_visits = caller.recursive_methods.borrow().visits;
-    let mut retained = BTreeMap::<usize, PendingBody>::new();
+    let mut plans = BTreeMap::<usize, PendingBody>::new();
+    let mut work = dependencies::Worklist::default();
+    let mut discovered = first;
     let mut rounds = crate::convergence::Rounds::new(caller.world.records.len());
     for pass in 1.. {
         let initial_functions = caller.recursive_methods.borrow().functions.len();
-        let mut plans = BTreeMap::new();
         let mut changed = false;
         let mut independent_binding = false;
-        let mut id = first;
-        while id < caller.recursive_methods.borrow().functions.len() {
-            if caller.recursive_methods.borrow().functions[id].body.is_some() {
-                id += 1;
-                continue;
-            }
-            let mut reason = if pass == 1 || id >= initial_functions {
-                "native: first build in solve"
-            } else { "native: previous round not retained" };
-            if let Some(body) = retained.remove(&id) {
+        let mut guards_changed = false;
+        let mut heap_changed = false;
+        loop {
+            // A solve can append an arbitrary subgraph, including functions
+            // already published by a nested solve. Only enqueue new work.
+            let (id, reason, previous) = {
                 let mut registry = caller.recursive_methods.borrow_mut();
-                let conditions = body.reuse.as_ref().expect("retained body conditions");
-                if let Some(miss) = conditions.invalidation(caller, &registry) {
-                    reason = miss;
-                } else {
-                    caller.profile_shortcut(registry.functions[id].rid, "native fixed point cache hit");
-                    registry.reuse.hits += 1;
-                    registry.reuse.instruction_visits_saved += body.plan.instruction_visits;
-                    plans.insert(id, body);
-                    id += 1;
-                    continue;
+                while discovered < registry.functions.len() {
+                    if registry.functions[discovered].body.is_none() { work.discover(discovered); }
+                    discovered += 1;
                 }
-                registry.reuse.invalidations += 1;
-                if !conditions.reads.valid(&registry) {
-                    registry.reuse.changed_summaries += 1;
+                let Some((id, reason)) = work.pop() else { break };
+                if let Some(old) = plans.remove(&id) {
+                    old.count_skips(caller, &mut registry, id, pass - 1);
+                    if let Some(conditions) = old.reuse {
+                        work.forget(id, conditions.reads.pending.keys().copied());
+                        work.forget_heap(id, &conditions.reads.heap);
+                        registry.reuse.invalidations += 1;
+                        if !conditions.reads.valid(&registry) {
+                            registry.reuse.changed_summaries += 1;
+                        }
+                    }
                 }
-            }
-            let can_retain = reuse && {
-                let registry = caller.recursive_methods.borrow();
-                let target = &registry.functions[id];
-                (target.learned_environment || (!target.environment && target.projection.is_none()))
-                    && target.span.is_none() && !target.string_producer && !target.value_producer
-                    && target.assignment.is_none()
+                (id, reason, ObservedResult::of(&registry.functions[id]))
             };
             let binding = id == first && caller.recursive_methods.borrow().functions[id]
                 .projection.as_ref().is_some_and(|projection| projection.field.is_some());
             let admission = binding.then(|| caller.native_admission.borrow().revision);
-            let reads = (can_retain || binding).then(|| Rc::new(RefCell::new(BodyReads::default())));
-            let before = can_retain.then(|| BodyConditions::snapshot(caller));
+            let reads = (reuse || binding).then(|| Rc::new(RefCell::new(BodyReads::default())));
+            let before = reuse.then(|| BodyConditions::snapshot(caller));
             let (plan, summary, entry_expression) = analyze_body(caller, id, reads.clone(), reason)?;
             let mut registry = caller.recursive_methods.borrow_mut();
             if registry.visits > registry.budget {
@@ -3772,20 +3850,30 @@ fn solve(caller: &mut Machine, first: usize, reuse: bool) -> Result<(), Failure>
             let target = &mut registry.functions[id];
             target.passes = pass;
             target.visits += plan.instruction_visits;
-            changed |= target.summary != summary;
             target.summary = summary;
+            let updated = !previous.matches(target);
+            changed |= updated;
             let record = target.rid;
             let reuse = before.zip(reads).and_then(|(mut conditions, reads)| {
                 let arena = caller.expressions.borrow();
                 // A pass must not add new facts to earlier expression IDs
                 // and then use the final values as its original inputs.
+                guards_changed |= conditions.admission != caller.native_admission.borrow().revision
+                    || conditions.rejected != registry.rejected_projections.len();
+                let heap = caller.heap_strings.borrow();
+                if conditions.heap != *heap {
+                    heap_changed = true;
+                    guards_changed |= !heap.includes(&conditions.heap);
+                }
                 if conditions.prefix != arena.prefix_facts(conditions.prefix_end) {
+                    guards_changed = true;
                     caller.profile_shortcut(record, "native retention refused: earlier expression facts changed");
                     return None;
                 }
                 if !conditions.functions.iter().copied().eq(
                     registry.functions.iter().take(conditions.functions.len()).map(BodyStamp::of),
                 ) {
+                    guards_changed = true;
                     caller.profile_shortcut(record, "native retention refused: earlier functions changed");
                     return None;
                 }
@@ -3794,19 +3882,52 @@ fn solve(caller: &mut Machine, first: usize, reuse: bool) -> Result<(), Failure>
                 conditions.functions = registry.functions.iter().map(BodyStamp::of).collect();
                 conditions.prefix_end = ExprId(arena.nodes.len() as u32);
                 conditions.prefix = arena.prefix_facts(conditions.prefix_end);
-                conditions.heap = caller.heap_strings.borrow().clone();
+                conditions.heap = heap.clone();
                 conditions.reads = reads.borrow().clone();
                 Some(conditions)
             });
+            if let Some(conditions) = &reuse {
+                let inputs = &conditions.reads.pending;
+                registry.reuse.dependency_edges += inputs.len() as u64;
+                work.observe(id, inputs.keys().copied());
+                work.observe_heap(id, &conditions.reads.heap);
+                if conditions.reads.unstable { guards_changed = true; }
+            }
+            if updated { work.changed(id); }
             plans.insert(id, PendingBody { plan, entry_expression, reuse });
-            id += 1;
         }
         let closed = plans.len() == 1 && {
             let registry = caller.recursive_methods.borrow();
             let function = &registry.functions[first];
             function.environment || function.span.is_some() || function.string_producer || function.value_producer
         };
-        if !changed || closed || plans.len() == 1 && independent_binding {
+        if heap_changed {
+            let heap = caller.heap_strings.borrow();
+            work.check_heap(|query| query.answer(&heap));
+        }
+        let another_round = changed && !closed && !(plans.len() == 1 && independent_binding);
+        // A closed, single-body solve already used the decisions it made
+        // (e.g. inlining after a rejected projection). Only reconsider
+        // these guards when carrying a plan into a new round or when a
+        // different body could have changed its assumptions. Heap and
+        // recursive reads above can independently require another visit.
+        let recheck = guards_changed && (another_round || plans.len() > 1);
+        if recheck || another_round && !reuse {
+            let registry = caller.recursive_methods.borrow();
+            for (&id, body) in &plans {
+                if work.scheduled(id) { continue; }
+                match &body.reuse {
+                    None if another_round => work.invalidate(id, "native: previous round not retained"),
+                    Some(conditions) if another_round || !conditions.reads.unstable => {
+                        if let Some(miss) = conditions.invalidation(caller, &registry) {
+                            work.invalidate(id, miss);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !work.advance() {
             let mut registry = caller.recursive_methods.borrow_mut();
             // Check the converged group together. A missing external body
             // still refuses admission, and no body is published on failure.
@@ -3834,7 +3955,9 @@ fn solve(caller: &mut Machine, first: usize, reuse: bool) -> Result<(), Failure>
                 }
             }
             let published = plans.keys().copied().collect::<Vec<_>>();
-            for (id, PendingBody { plan, entry_expression, .. }) in plans {
+            for (id, pending) in plans {
+                pending.count_skips(caller, &mut registry, id, pass + usize::from(another_round));
+                let PendingBody { plan, entry_expression, .. } = pending;
                 let function = &registry.functions[id];
                 let mut private = BTreeSet::new();
                 if function.string_producer || matches!(caller.block_versions, crate::effect_join::BlockVersions::Selective(_)) {
@@ -3855,6 +3978,7 @@ fn solve(caller: &mut Machine, first: usize, reuse: bool) -> Result<(), Failure>
                 }
                 function.private_string_parameters = private;
                 function.returns_by_input.take();
+                function.hash_writes = crate::argument_writes::Writes::from_body(&plan, &function.parameters, entry_expression, crate::argument_writes::Family::Hash);
                 function.hash_insertions = crate::hash_read_facts::Insertions::from_body(&plan, entry_expression);
                 function.array_writes = crate::argument_writes::Writes::from_body(&plan, &function.parameters, entry_expression, crate::argument_writes::Family::Array);
                 function.cell_writes = crate::argument_writes::Writes::from_body(&plan, &function.parameters, entry_expression, crate::argument_writes::Family::Cell);
@@ -3876,7 +4000,6 @@ fn solve(caller: &mut Machine, first: usize, reuse: bool) -> Result<(), Failure>
         rounds.next(pass, registry.functions.len() != initial_functions, || {
             registry.functions[first..].iter().map(|f| (f.rid, f.summary.clone())).collect::<Vec<_>>()
         }).map_err(|reason| Failure::Budget(format!("recursive inference round {pass}: {reason}")))?;
-        retained = plans.into_iter().filter(|(_, body)| body.reuse.is_some()).collect();
     }
     Err("recursive summaries did not reach a joint fixed point".into())
 }

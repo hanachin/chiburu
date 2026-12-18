@@ -5,6 +5,7 @@ use indexmap::IndexMap;
 use std::{collections::{BTreeMap, BTreeSet, HashMap}, rc::Rc};
 
 pub(crate) mod callees;
+pub(crate) mod dependencies;
 pub(crate) mod inputs;
 
 pub(crate) type Path = Vec<String>;
@@ -447,6 +448,7 @@ impl Formal {
 /// Capture field paths from actual source operations during inline analysis.
 #[derive(Debug)]
 pub(crate) struct Capture {
+    pub(crate) saved: Option<dependencies::Dependencies>,
     start: State,
     roots: HashMap<u64, Path>,
     pub(crate) reads: BTreeSet<Path>,
@@ -454,14 +456,27 @@ pub(crate) struct Capture {
 }
 
 impl Capture {
+    pub(crate) fn summary() -> Self {
+        Self {
+            saved: Some(Default::default()), start: State::default(), roots: HashMap::new(),
+            reads: BTreeSet::new(), writes: BTreeSet::new(),
+        }
+    }
+
     pub(crate) fn new(state: &State, receiver: &Value) -> Option<Self> {
         (state.object(receiver).ok()?.kind == "Instance").then(|| Self {
-            start: state.clone(), roots: HashMap::from([(receiver.local().unwrap(), vec![])]),
+            saved: None, start: state.clone(), roots: HashMap::from([(receiver.local().unwrap(), vec![])]),
             reads: BTreeSet::new(), writes: BTreeSet::new(),
         })
     }
 
     pub(crate) fn observe(&mut self, receiver: &Value, field: &str, value: &Value, write: bool) {
+        if let Some(saved) = &mut self.saved {
+            if matches!(receiver, Value::Saved(_) | Value::Class(_)) {
+                saved.observe(receiver, field, write);
+            }
+            return;
+        }
         let Ok(id) = receiver.local() else { return };
         let Some(root) = self.roots.get(&id) else { return };
         let mut path = root.clone();

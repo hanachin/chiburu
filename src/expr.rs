@@ -919,6 +919,8 @@ pub struct Expressions {
     #[serde(skip)]
     escaped_strings: std::collections::BTreeSet<ExprId>,
     #[serde(skip)]
+    escape_reads: Vec<(ExprId, RefCell<BTreeMap<ExprId, bool>>)>,
+    #[serde(skip)]
     pub(crate) frozen_strings: std::collections::BTreeSet<ExprId>,
     #[serde(skip)]
     pub(crate) saved_strings: std::collections::BTreeSet<ExprId>,
@@ -1506,6 +1508,63 @@ impl Expressions {
     pub fn fresh_copy(&mut self, value: Value) -> Value {
         self.fresh(Expr::Copy { value }, Types::BYTES)
     }
+    // The caller may mark additional strings as escaped when passing the
+    // actuals. A closed body depends only on the older IDs it consulted.
+    pub(crate) fn begin_escape_reads(&mut self, start: ExprId) {
+        self.escape_reads.push((start, RefCell::default()));
+    }
+
+    pub(crate) fn end_escape_reads(&mut self) -> BTreeMap<ExprId, bool> {
+        let (_, reads) = self.escape_reads.pop().unwrap();
+        let reads = reads.into_inner();
+        self.forward_escape_reads(&reads);
+        reads
+    }
+
+    pub(crate) fn forward_escape_reads(&self, reads: &BTreeMap<ExprId, bool>) {
+        if let Some((start, outer)) = self.escape_reads.last() {
+            let mut outer = outer.borrow_mut();
+            for (&id, &value) in reads.range(..*start) {
+                outer.entry(id).or_insert(value);
+            }
+        }
+    }
+
+    fn observe_escape(&self, id: ExprId) {
+        if let Some((start, reads)) = self.escape_reads.last() {
+            if id < *start {
+                reads.borrow_mut().entry(id).or_insert_with(|| self.escaped_strings.contains(&id));
+            }
+        }
+    }
+
+    fn string_escaped(&self, id: ExprId) -> bool {
+        self.observe_escape(id);
+        self.escaped_strings.contains(&id)
+    }
+
+    pub(crate) fn retry_facts(&self, start: ExprId, end: ExprId) -> PrefixFacts {
+        let mut facts = self.prefix_facts(end);
+        facts.escaped.retain(|&id| id >= start);
+        facts
+    }
+
+    pub(crate) fn matches_escapes(&self, reads: &BTreeMap<ExprId, bool>) -> bool {
+        reads.iter().all(|(id, expected)| self.escaped_strings.contains(id) == *expected)
+    }
+
+    // These IDs are private to the rolled-back attempt. Never unescape
+    // an older string, even if the child did not depend on its content.
+    pub(crate) fn isolate_retry(&mut self, start: ExprId, end: ExprId, facts: &PrefixFacts) {
+        let later = self.escaped_strings.split_off(&end);
+        self.escaped_strings.split_off(&start);
+        self.escaped_strings.extend(facts.escaped.iter().copied());
+        self.escaped_strings.extend(later);
+        if self.nodes.len() == end.0 as usize {
+            self.detach_after(start.0 as usize);
+        }
+    }
+
     pub(crate) fn borrow_string_parameter(&mut self, id: ExprId) {
         self.escaped_strings.insert(id);
     }
@@ -1516,6 +1575,7 @@ impl Expressions {
         }
         let mut pending = vec![value.clone()];
         while let Some(Value::Dynamic { id, .. }) = pending.pop() {
+            self.observe_escape(id);
             if !self.escaped_strings.insert(id) {
                 continue;
             }
@@ -1547,7 +1607,7 @@ impl Expressions {
             if !seen.insert(*id) {
                 continue;
             }
-            if self.escaped_strings.contains(id) {
+            if self.string_escaped(*id) {
                 return true;
             }
             match &self.nodes[id.0 as usize] {
@@ -1811,7 +1871,7 @@ impl Expressions {
             if !types.contains(Types::BYTES) || !seen.insert(*id) {
                 continue;
             }
-            if self.escaped_strings.contains(id) {
+            if self.string_escaped(*id) {
                 return true;
             }
             match &self.nodes[id.0 as usize] {
@@ -2450,6 +2510,44 @@ mod tests {
             arena.intern(trial, Types::BYTES),
             Value::Dynamic { id: ExprId(2), types: Types::BYTES },
         );
+    }
+
+    #[test]
+    fn nested_retries_only_depend_on_escapes_the_child_read() {
+        let mut arena = Expressions::default();
+        arena.shared_string_writes = true;
+        let read = arena.fresh_copy(Value::Bytes(Rc::new(b"body".to_vec())));
+        let unrelated = arena.intern(Expr::Field(b"other".to_vec()), Types::BYTES);
+        arena.begin_escape_reads(ExprId(2));
+        arena.begin_escape_reads(ExprId(3));
+        assert!(!arena.mutable_string_content(&read));
+        let inner = arena.end_escape_reads();
+        let outer = arena.end_escape_reads();
+        assert_eq!(inner, outer);
+        arena.note_string_escape(&unrelated);
+        assert!(arena.matches_escapes(&inner));
+        arena.begin_escape_reads(ExprId(2));
+        arena.forward_escape_reads(&inner);
+        let replay = arena.end_escape_reads();
+        arena.note_string_escape(&read);
+        assert!(!arena.matches_escapes(&replay));
+    }
+
+    #[test]
+    fn isolating_a_retry_does_not_unescape_earlier_strings_or_reuse_its_expressions() {
+        let mut arena = Expressions::default();
+        arena.shared_string_writes = true;
+        let old = arena.fresh_copy(Value::Bytes(Rc::new(b"body".to_vec())));
+        let field = Expr::Copy { value: Value::Bytes(Rc::new(b"key".to_vec())) };
+        let local = arena.intern(field.clone(), Types::BYTES);
+        let facts = arena.retry_facts(ExprId(1), ExprId(2));
+        arena.note_string_escape(&old);
+        arena.note_string_escape(&local);
+        arena.isolate_retry(ExprId(1), ExprId(2), &facts);
+        assert!(arena.mutable_string_content(&old));
+        assert!(!arena.mutable_string_content(&local));
+        assert_ne!(arena.intern(field, Types::BYTES), local);
+        assert_eq!(arena.retry_facts(ExprId(1), ExprId(2)), facts);
     }
 
     #[test]

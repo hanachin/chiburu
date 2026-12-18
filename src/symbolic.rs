@@ -142,6 +142,7 @@ pub(crate) fn analyze_with_log(
 ) -> R<Plan> {
     let native_registry = initial.recursive_methods.clone();
     let summaries = initial.pure_summaries.clone();
+    let transfers = initial.source_transfers.clone();
     let records = initial.records.clone();
     let native_body = initial.native_frame.is_some();
     let count_native_body = native_body && initial.array_callback_depth == 1;
@@ -218,6 +219,9 @@ pub(crate) fn analyze_with_log(
             Some(profile) => profile.pure_summaries.clone().unwrap_or_default(),
             None => summaries.borrow().report(),
         });
+    }
+    if let Some(report) = &mut plan.pure_summaries {
+        report["source_intervals"] = transfers.borrow().interval_report();
     }
     plan.instruction_visits = total_visits;
     plan.analysis_function_branches = branches.report(root);
@@ -340,6 +344,17 @@ fn schedule_after_each(
     plan.nodes[slot.0 as usize] = Node::Branch { test: after.test, yes, no };
     work.push((no, m));
     Ok(())
+}
+
+// Preserve program order even when several snapshots or mutations
+// were obtained in one transfer. Rejoin the queue only after the last.
+fn append_actions(plan: &mut Plan, mut slot: NodeId, actions: Vec<crate::runtime_hashes::Action>) -> NodeId {
+    for action in actions {
+        let next = plan.push(Node::Response);
+        plan.nodes[slot.0 as usize] = Node::IteratorHash { action: action.into(), next };
+        slot = next;
+    }
+    slot
 }
 
 fn schedule_native(
@@ -1029,6 +1044,7 @@ pub(crate) fn analyze_work(
             let array_reads = if combine_array_reads {
                 crate::block_reuse::project_array_reads(&mut m, transfer_stop)?
             } else { 0 };
+            let mut actions = Vec::new();
             let transferred = if array_reads != 0 {
                 combined_visits(array_reads - 1);
                 if let Some(profile) = profile {
@@ -1037,6 +1053,9 @@ pub(crate) fn analyze_work(
                 }
                 1
             } else if crate::call_operands::run(&mut m, transfer_stop)?
+                || crate::block_reuse::effects::interval::apply(
+                    &mut m, transfer_stop, leaf_results.effects && region.is_none(), &mut actions,
+                )?
                 || crate::block_reuse::project(&mut m, transfer_stop)?
             {
                 1
@@ -1058,6 +1077,10 @@ pub(crate) fn analyze_work(
                 let depth = m.stack.len();
                 if let Some(profile) = profile {
                     for _ in 0..transferred { profile.visit(transfer_rid, depth); }
+                }
+                if !actions.is_empty() {
+                    work.push((append_actions(plan, slot, actions), m));
+                    break;
                 }
                 // The transfer stays inside this activation. Give the queue
                 // control again if a forward jump reached or passed a cut.
@@ -1549,7 +1572,10 @@ pub(crate) fn analyze_work(
                         )?;
                         break;
                     }
-                    if let Some(arm) = store {
+                    let local = if leaf_results.effects {
+                        crate::block_reuse::effects::apply(&mut m, &c, false, store.map(|arm| arm.start))?
+                    } else { None };
+                    if let Some(arm) = store.filter(|_| local.is_none()) {
                         if let Some(profile) = profile {
                             profile.join(site, "guarded_store", 0);
                         }
@@ -1561,7 +1587,12 @@ pub(crate) fn analyze_work(
                         let cache = m.pure_summaries.borrow();
                         (cache.hits, cache.predicate_hits)
                     };
-                    let leaf = match crate::call_prefix::guarded_result(&mut m, &c) {
+                    let mut ordered = Vec::new();
+                    let leaf = match local.map(|(value, action)| {
+                        ordered = action;
+                        value
+                    })
+                        .or_else(|| crate::call_prefix::guarded_result(&mut m, &c)) {
                         value @ Some(_) => value,
                         None => crate::source_leaf::result(&mut m, &c, leaf_results)?,
                     };
@@ -1584,6 +1615,10 @@ pub(crate) fn analyze_work(
                         let caller = m.stack.last_mut().ok_or("summary caller")?;
                         caller.registers[c.destination] = value;
                         caller.pc += 1;
+                        if !ordered.is_empty() {
+                            work.push((append_actions(plan, slot, ordered), m));
+                            break;
+                        }
                         if continue_source_returns {
                             // Call analysis may have added a continuation cut after transfer_stop was read.
                             let cut = effect_boundaries[prior_cuts..].iter().filter_map(|join| join.stop(&m))
@@ -1605,6 +1640,10 @@ pub(crate) fn analyze_work(
                         continue;
                     }
                     let reason = summarized.unwrap_err();
+                    if leaf_results.effects && crate::block_reuse::effects::prefer_inline(&m, &c) {
+                        m.enter_for(c, "inline fresh field result")?;
+                        continue;
+                    }
                     let binding = crate::instance_projection::Bindings::candidate(&m, &c);
                     let target = if let Some(binding) = binding {
                         Some(Target::Binding(&c, binding))
@@ -1678,6 +1717,20 @@ pub(crate) fn analyze_work(
                     m.enter_with(c, crate::machine::ReturnTo::DefinitionScope { owner, result })?;
                 }
                 Step::Construct(c) => {
+                    let effect = if leaf_results.effects {
+                        crate::block_reuse::effects::apply(&mut m, &c, true, None)?
+                    } else { None };
+                    if let Some((_, action)) = effect {
+                        m.reload()?;
+                        let caller = m.stack.last_mut().ok_or("constructor caller")?;
+                        caller.registers[c.destination] = c.receiver;
+                        caller.pc += 1;
+                        if !action.is_empty() {
+                            work.push((append_actions(plan, slot, action), m));
+                            break;
+                        }
+                        continue;
+                    }
                     let value = c.receiver.clone();
                     m.enter_with(c, crate::machine::ReturnTo::Constructor(value))?;
                 }

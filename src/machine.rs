@@ -519,6 +519,7 @@ impl Machine {
         world.collect_probe_facts();
         let mut probe = Self::with_records(world, self.records.clone(), Default::default());
         probe.isolated_summary = true;
+        probe.projection_capture = Some(Rc::new(RefCell::new(crate::projection_reads::Capture::summary())));
         probe.fresh_strings = true;
         probe.state.frozen_bytes.extend(["", "true", "false"].map(Value::text));
         probe.region_materializations = Some(Default::default());
@@ -2705,7 +2706,16 @@ impl Machine {
         Ok(Step::Continue)
     }
 
-    fn materialize_hash_key(&mut self, selector: &str, args: &mut [Value]) -> Result<(), Failure> {
+    // The effect planner has proved dispatch, key equivalence and
+    // mutability. Reuse ordinary key materialization and String copying.
+    pub(crate) fn store_local_key(&mut self, receiver: &Value, key: Value, value: Value) -> Result<(), Failure> {
+        let mut args = vec![key, value];
+        self.materialize_hash_key("[]=", &mut args)?;
+        self.hash_super_value(receiver, "[]=", args)?;
+        Ok(())
+    }
+
+    pub(crate) fn materialize_hash_key(&mut self, selector: &str, args: &mut [Value]) -> Result<(), Failure> {
         // A table hit can supply an unmaterialized saved String key.
         if self.fresh_strings && selector != "default" {
             if let Some(key) = args.first_mut() {

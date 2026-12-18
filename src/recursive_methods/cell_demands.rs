@@ -29,6 +29,10 @@ impl Access {
 pub(crate) struct Demands(Option<Rc<RefCell<BTreeMap<ExprId, Access>>>>);
 
 impl Demands {
+    pub(super) fn snapshot(&self) -> Self {
+        Self(self.0.as_ref().map(|slots| Rc::new(RefCell::new(slots.borrow().clone()))))
+    }
+
     // All paths in a solve share this accumulator. Adding observations can
     // only restrict reuse. No call may consult it before the body is closed.
     pub(super) fn new(cells: impl Iterator<Item = ExprId>) -> Self {

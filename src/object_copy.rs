@@ -46,6 +46,9 @@ pub(crate) fn duplicate(
             ))) {
                 return Err("dup requires a modeled saved Instance layout".into());
             }
+            if let Some(capture) = &m.projection_capture {
+                if let Some(saved) = &mut capture.borrow_mut().saved { saved.whole(original.clone()); }
+            }
             let mut ivars = object["ivars"].as_object().ok_or("saved dup ivars")?.iter()
                 .map(|(name, value)| Ok((name.clone(), m.world.decode(value)?)))
                 .collect::<Result<indexmap::IndexMap<_, _>, String>>()?;

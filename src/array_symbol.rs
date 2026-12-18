@@ -39,7 +39,7 @@ pub(crate) fn send(
     }
 }
 
-fn map_sizes(m: &mut Machine, items: &[Value]) -> Option<Value> {
+fn sizes(m: &mut Machine, items: &[Value]) -> Option<Vec<Value>> {
     {
         let arena = m.expressions.borrow();
         if items.iter().any(|value| {
@@ -64,9 +64,29 @@ fn map_sizes(m: &mut Machine, items: &[Value]) -> Option<Value> {
             }
         }).collect()
     };
-    let (result, state) = m.state.allocate("Array", "Array", Default::default(), sizes);
-    m.state = state;
-    Some(result)
+    Some(sizes)
+}
+
+fn map_sizes(m: &mut Machine, items: &[Value]) -> Option<Value> {
+    let items = sizes(m, items)?;
+    Some(m.allocate_literal_array(items))
+}
+
+/// The mapped array has a single consumer. Share the dispatch and overflow
+/// proofs with the two ordinary sends, without creating an observable Array.
+pub(crate) fn sum_sizes(m: &mut Machine, receiver: &Value, map: &str, reduce: &str,
+    initial: &Value) -> Option<Value>
+{
+    let id = receiver.local().ok()?;
+    let array = m.state.heap.get(&id)?;
+    if array.kind != "Array" || array.class != "Array" || !array.site.is_empty()
+        || m.state.runtime_arrays.contains_key(&id) || array.data.len() > 512
+    { return None; }
+    let items = array.data.iter().map(|v| m.resolve(v)).collect::<Vec<_>>();
+    verify(m, "Array", map, false).ok()?;
+    verify(m, "Array", reduce, false).ok()?;
+    let sizes = sizes(m, &items)?;
+    sum(m, reduce, initial, &sizes)
 }
 
 fn sum(m: &mut Machine, selector: &str, initial: &Value, items: &[Value]) -> Option<Value> {

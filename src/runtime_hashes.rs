@@ -399,6 +399,16 @@ fn write_to(
         return Err("iterator Hash access needs an ordered runtime continuation".into());
     };
     verify(m, &class, name, implicit)?;
+    let action = store_entry(m, receiver, hash, key, value)?;
+    returning(m, value.clone(), destination)?;
+    Ok(Step::IteratorHash(action))
+}
+
+// The operation and its heap facts are independent of where the caller
+// puts the result. In particular an intermediate read is never truth-only.
+fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, value: &Value)
+    -> Result<Action, Failure>
+{
     mutable(m, receiver)?;
     check_frozen(m, &hash, "Hash")?;
     native_write_target(m, &hash)?;
@@ -458,13 +468,7 @@ fn write_to(
     let pair = pair(m, key.clone(), stored);
     let cache_key = Key::new(&m.expressions.borrow(), key);
     m.iterator_hash_reads.edit(hash.clone(), cache_key, value.clone(), true);
-    returning(m, value.clone(), destination)?;
-    Ok(Step::IteratorHash(Action::Write {
-        hash,
-        pair,
-        current_key,
-        allocations: promotion.allocations,
-    }))
+    Ok(Action::Write { hash, pair, current_key, allocations: promotion.allocations })
 }
 
 pub(crate) fn initializer(m: &mut Machine, id: u64) -> Result<HashInitializer, Failure> {
@@ -1857,11 +1861,11 @@ pub(crate) fn super_access(
 /// A joined lookup can have a known type without a common value. Keep
 /// the branch and its control-flow boundaries. A boolean may stand in for
 /// the result only if the selected successor cannot observe the object.
-fn truth_only(m: &Machine, destination: usize, types: Types) -> Option<()> {
+fn truth_only(m: &Machine, source: usize, destination: usize, types: Types) -> Option<()> {
     use crate::opcode::Opcode::*;
     if types == Types(0) || types.contains(Types::NIL) { return None; }
     let frame = m.stack.last()?;
-    let pc = frame.pc + 1;
+    let pc = source + 1;
     let test = frame.record.instructions.get(pc)?;
     if test.args.first() != Some(&(destination as i64)) { return None; }
     let successor = match test.op {
@@ -1878,6 +1882,38 @@ fn finish_read(
     m: &mut Machine, hash: Value, key: &Value, cache_key: Key, types: Types,
     contains: bool, destination: usize,
 ) -> Result<Step, Failure> {
+    let site = m.stack.last().map(|frame| (frame.pc, destination));
+    let (value, action) = load_entry(m, hash, key, cache_key, types, contains, site);
+    let step = returning(m, value, destination)?.ok_or("Hash test continuation")?;
+    Ok(action.map(Step::IteratorHash).unwrap_or(step))
+}
+
+/// Called after the wrapper dispatch and key normalization have been proven.
+/// Preserve ordinary promotion, alias invalidation, and value-domain checks.
+pub(crate) fn planned_access(
+    m: &mut Machine, receiver: &Value, key: &Value, write: Option<Value>, site: Option<(usize, usize)>,
+) -> Result<(Value, Option<Action>), Failure> {
+    let name = if write.is_some() { "[]=" } else { "[]" };
+    discover_write_target(m, receiver, name)?;
+    let (_, hash) = identity(m, receiver).ok_or("missing shared Hash")?;
+    verify(m, "Hash", name, true)?;
+    if let Some(value) = write {
+        let action = store_entry(m, receiver, hash, key, &value)?;
+        return Ok((value, Some(action)));
+    }
+    let class = m.world.owner(receiver, &m.state)?;
+    let types = read_type(m, &class, &hash, name, key)?;
+    let cache_key = Key::new(&m.expressions.borrow(), key);
+    if let Some(value) = m.iterator_hash_reads.get(&hash, &cache_key, false) {
+        return Ok((m.resolve(value), None));
+    }
+    Ok(load_entry(m, hash, key, cache_key, types, false, site))
+}
+
+fn load_entry(
+    m: &mut Machine, hash: Value, key: &Value, cache_key: Key, types: Types,
+    contains: bool, site: Option<(usize, usize)>,
+) -> (Value, Option<Action>) {
     let indexed = if contains { None } else { hash_indexed(m, &hash, key) };
     let types = if let Some((indexed, _)) = &indexed {
         *indexed
@@ -1887,9 +1923,9 @@ fn finish_read(
         m.iterator_hash_reads.postcondition(&hash, &cache_key)
             .filter(|known| known.subset(types)).unwrap_or(types)
     };
-    if !contains && truth_only(m, destination, types).is_some() {
+    if !contains && site.and_then(|(pc, dst)| truth_only(m, pc, dst, types)).is_some() {
         // Never cache the boolean. Later users of the value still need a read.
-        return returning(m, Value::Bool(true), destination)?.ok_or("Hash test continuation".into());
+        return (Value::Bool(true), None);
     }
     let mut arena = m.expressions.borrow_mut();
     let event = arena.nodes.len() as u32;
@@ -1906,8 +1942,7 @@ fn finish_read(
     drop(arena);
     mark_escape(m, &result);
     m.iterator_hash_reads.observe(hash.clone(), cache_key, contains, result.clone());
-    returning(m, result, destination)?;
-    Ok(Step::IteratorHash(Action::Read { event, hash, key: key.clone(), contains }))
+    (result, Some(Action::Read { event, hash, key: key.clone(), contains }))
 }
 
 fn presence(
@@ -2197,15 +2232,15 @@ mod tests {
     #[test]
     fn lookup_elision_requires_a_known_branch_and_a_dead_temporary_on_that_edge() {
         let m = lookup_then_test("JMPNOT", 2);
-        assert!(truth_only(&m, 2, Types::BYTES).is_some());
-        assert!(truth_only(&m, 3, Types::BYTES).is_none());
+        assert!(truth_only(&m, 0, 2, Types::BYTES).is_some());
+        assert!(truth_only(&m, 0, 3, Types::BYTES).is_none());
         for domain in [Types(0), Types::BOOL, Types::OPTIONAL_BYTES] {
-            assert!(truth_only(&m, 2, domain).is_none());
+            assert!(truth_only(&m, 0, 2, domain).is_none());
         }
-        assert!(truth_only(&lookup_then_test("JMPNOT", 3), 2, Types::BYTES).is_none());
+        assert!(truth_only(&lookup_then_test("JMPNOT", 3), 0, 2, Types::BYTES).is_none());
         // With || the truthy edge returns the actual object.
-        assert!(truth_only(&lookup_then_test("JMPIF", 2), 2, Types::BYTES).is_none());
-        assert!(truth_only(&lookup_then_test("JMPNIL", 2), 2, Types::BOOL).is_some());
+        assert!(truth_only(&lookup_then_test("JMPIF", 2), 0, 2, Types::BYTES).is_none());
+        assert!(truth_only(&lookup_then_test("JMPNIL", 2), 0, 2, Types::BOOL).is_some());
     }
 
     #[test]

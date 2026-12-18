@@ -11,7 +11,7 @@ enum Origin {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum Family { Array, Cell }
+pub(crate) enum Family { Array, Cell, Hash }
 
 struct Bindings<'a> {
     family: Family,
@@ -28,7 +28,7 @@ impl Bindings<'_> {
             }
             let fresh = match self.family {
                 Family::Array => crate::array_facts::allocation(self.arena, value).is_some(),
-                Family::Cell => crate::binding_postconditions::allocation(self.arena, value).is_some(),
+                Family::Cell | Family::Hash => crate::binding_postconditions::allocation(self.arena, value).is_some(),
             };
             if fresh && id.0 as usize >= self.first_expression {
                 return Origin::Fresh;
@@ -65,6 +65,9 @@ impl Writes {
             match (bindings.family, action) {
                 (Family::Cell, Action::WriteBinding { binding, .. } | Action::DeleteBinding { binding, .. }) =>
                     self.write(binding, bindings)?,
+                (Family::Hash, Action::Write { hash, .. } | Action::Delete { hash, .. }
+                    | Action::ShiftHash { hash, .. } | Action::Clear { hash } | Action::Merge { hash, .. }) =>
+                    self.write(hash, bindings)?,
                 (Family::Array, action) => {
                     if let Some(crate::effect_properties::Writes::Array(target)) = crate::effect_properties::writes(action) {
                         self.write(target, bindings)?;
@@ -116,7 +119,12 @@ impl Writes {
         while let Some(id) = pending.pop() {
             if summaries.contains_key(&id) { continue; }
             let f = functions.get(id)?;
-            let writes = match family { Family::Array => &f.array_writes, Family::Cell => &f.cell_writes }.as_ref()?;
+            if f.body.is_none() { return None; }
+            let writes = match family {
+                Family::Array => &f.array_writes,
+                Family::Cell => &f.cell_writes,
+                Family::Hash => &f.hash_writes,
+            }.as_ref()?;
             for (callee, actuals) in &writes.calls {
                 callers.entry(*callee).or_default().push((id, actuals.clone()));
                 pending.push(*callee);
@@ -169,6 +177,28 @@ mod tests {
         assert_eq!(Writes::propagate(seed.clone(), &callers, 0, 3), Some(BTreeSet::from([2])));
         callers.get_mut(&1).unwrap().push((0, vec![Origin::Fresh, Origin::Unknown]));
         assert_eq!(Writes::propagate(seed, &callers, 0, 3), None);
+    }
+
+    #[test]
+    fn shared_hash_writes_follow_formals_and_ignore_private_allocations() {
+        let mut plan = Plan::default();
+        let input = plan.expressions.borrow_mut().fresh(Expr::HeapParameter { values: Types::INT }, Types::HASH);
+        let Value::Dynamic { id, .. } = input else { unreachable!() };
+        let event = plan.expressions.borrow().nodes.len() as u32;
+        let private = plan.expressions.borrow_mut().fresh(Expr::CollectionSlot {
+            event, values: Some(Types::INT),
+        }, Types::HASH);
+        let clear = |hash| Node::IteratorHash { action: Rc::new(Action::Clear { hash }), next: NodeId(1) };
+        plan.push(clear(private));
+        let writes = || Writes::from_body(&plan, &[id], event as usize, Family::Hash);
+        assert!(writes().unwrap().arguments.is_empty());
+        plan.push(clear(input));
+        assert_eq!(Writes::from_body(&plan, &[id], event as usize, Family::Hash).unwrap().arguments,
+            BTreeSet::from([0]));
+        // A reference loaded indirectly may alias any incoming Hash.
+        let unknown = plan.expressions.borrow_mut().fresh(Expr::HeapParameter { values: Types::INT }, Types::HASH);
+        plan.push(clear(unknown));
+        assert!(Writes::from_body(&plan, &[id], event as usize, Family::Hash).is_none());
     }
 
     #[test]

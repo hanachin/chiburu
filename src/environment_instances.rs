@@ -53,21 +53,15 @@ impl Borrow {
         Self::capture_roots(state, &roots, other_inputs)
     }
 
+    /// A source proof may borrow an ordinary request-local graph. It must
+    /// not see native resources or depend on an environment binding.
     pub(crate) fn capture(state: &State, root: &Value, other_inputs: &[&Value]) -> Option<Self> {
         if state.object(root).ok()?.kind != "Instance" {
             return None;
         }
-        let mut roots = state.env.iter().filter_map(|(key, value)| {
-            match key {
-                Value::Bytes(key) if value == root => Some((key.as_slice(), root)),
-                _ => None,
-            }
-        }).collect::<Vec<_>>();
-        roots.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-        if roots.is_empty() {
-            roots.push((b"", root));
-        }
-        Self::capture_roots(state, &roots, other_inputs)
+        let graph = Self::capture_roots(state, &[(b"", root)], other_inputs)?;
+        graph.objects.iter().all(|o| o.resource.is_none() && o.kind == "Instance" && o.site.is_empty())
+            .then_some(graph)
     }
 
     fn capture_roots(state: &State, roots: &[(&[u8], &Value)], other_inputs: &[&Value]) -> Option<Self> {

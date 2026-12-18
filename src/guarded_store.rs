@@ -28,6 +28,7 @@ pub(crate) struct Summary {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Selection {
+    pub(crate) start: usize,
     value: Stored,
     field: usize,
     store: usize,
@@ -113,7 +114,7 @@ impl Summary {
         let mut pc = 1;
         loop {
             if let Some(arm) = self.arms.iter().find(|arm| arm.start == pc) {
-                return Some(Selection { field: self.field, store: self.store, value: arm.value, register: self.register });
+                return Some(Selection { start: arm.start, field: self.field, store: self.store, value: arm.value, register: self.register });
             }
             let setup = m.world.constant_call_setup(r, flow, pc)?;
             let next = setup.argument_case_target(m, arg)?;

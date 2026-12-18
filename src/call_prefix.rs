@@ -135,18 +135,24 @@ fn guard_setup(m: &mut Machine, call: &Call, record: &Rc<Record>, flow: &Flow) -
     m.world.constant_call_setup(record, flow, 1)
 }
 
-/// Bind a fixed-arity method through a proved class guard. Both arms keep
-/// their original bytecode, including the failure arm and its exceptions.
-pub(crate) fn guarded_entry(m: &mut Machine, call: &Call, record: &Rc<Record>, flow: &Flow, registers: &mut [Value]) -> Option<usize> {
+pub(crate) fn guarded_path(m: &mut Machine, call: &Call, record: &Rc<Record>, flow: &Flow)
+    -> Option<(usize, usize, bool, Value)> {
     if m.region_materializations.is_some() || !starts_guard(record)
         || std::env::var_os("CHIBURU_GUARDED_ARGUMENT_ENTRY").as_deref() == Some("0".as_ref()) {
         return None;
     }
     let setup = guard_setup(m, call, record, flow)?;
     let (next, destination, truth, constant) = setup.argument_guard(m, &call.args, false)?;
+    Some((next, destination, truth, constant.clone()))
+}
+
+/// Bind a fixed-arity method through a proved class guard. Both arms keep
+/// their original bytecode, including the failure arm and its exceptions.
+pub(crate) fn guarded_entry(m: &mut Machine, call: &Call, record: &Rc<Record>, flow: &Flow, registers: &mut [Value]) -> Option<usize> {
+    let (next, destination, truth, constant) = guarded_path(m, call, record, flow)?;
     registers[1..1 + call.args.len()].clone_from_slice(&call.args);
     registers[destination] = Value::Bool(truth);
-    registers[destination + 1] = constant.clone();
+    registers[destination + 1] = constant;
     m.profile_shortcut(call.rid, "known argument guard at entry");
     Some(next)
 }

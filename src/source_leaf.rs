@@ -38,17 +38,22 @@ impl Leaf {
         if arity > 31 || *spec != (arity as i64) << 18 || r.nregs <= arity {
             return None;
         }
-        if let [write, ret] = rows {
-            let [1, field] = write.args.as_ref() else {
-                return None;
-            };
-            let name = r.symbols.get(usize::try_from(*field).ok()?)?;
-            return (arity == 1
-                && write.op == SetIvar
-                && ret.args.as_ref() == [1]
-                && name.starts_with('@')
-                && name != "@__set_hash")
-                .then(|| Self::Writer(name.clone()));
+        // attr_writer can use the argument directly. A source setter
+        // usually copies it to a temporary for its assignment expression.
+        if let [prefix @ .., write, ret] = rows {
+            if write.op == SetIvar {
+                let [src, field] = write.args.as_ref() else { return None };
+                let copied = match prefix {
+                    [] => *src == 1,
+                    [ins] => ins.op == Move && ins.args.as_ref() == [*src, 1],
+                    _ => false,
+                };
+                let name = r.symbols.get(usize::try_from(*field).ok()?)?;
+                return (arity == 1 && copied && *src > 0 && (*src as usize) < r.nregs
+                    && ret.args.as_ref() == [*src]
+                    && name.starts_with('@') && name != "@__set_hash")
+                    .then(|| Self::Writer(name.clone()));
+            }
         }
         let [loads @ .., hash, ret] = rows else {
             return None;
@@ -144,6 +149,7 @@ impl Leaf {
 pub(crate) struct Enabled {
     hash: bool,
     writer: bool,
+    pub(crate) effects: bool,
 }
 
 impl Enabled {
@@ -154,6 +160,7 @@ impl Enabled {
         Self {
             hash: allows("hash"),
             writer: allows("writer"),
+            effects: allows("effects"),
         }
     }
 }

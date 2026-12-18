@@ -90,39 +90,58 @@ impl Facts {
         let insertions = || Insertions::default().with_call(id).reachable(functions);
         let written = (!keep_reads && self.reads.keys().any(|(_, k)| *k == Key::Binding)).then(||
             crate::argument_writes::Writes::collect(functions, id, args.len(), crate::argument_writes::Family::Cell)).flatten();
-        self.after_write(keep_reads, |cell| written.as_ref().is_some_and(|slots| slots.iter().all(|i|
-            crate::binding_postconditions::separate(arena, cell, &args[*i]))), insertions);
+        let tables = (!self.possible_keys.is_empty() || !keep_reads &&
+            self.reads.keys().any(|(_, key)| matches!(key, Key::Literal(_)))).then(||
+            crate::argument_writes::Writes::collect(functions, id, args.len(), crate::argument_writes::Family::Hash)).flatten();
+        let separate = |pointer: &Value, slots: &Option<std::collections::BTreeSet<usize>>|
+            slots.as_ref().is_some_and(|slots| slots.iter().all(|i|
+                crate::binding_postconditions::separate(arena, pointer, &args[*i])));
+        self.after_write(keep_reads, |cell| separate(cell, &written), |table| separate(table, &tables), insertions);
     }
 
     pub(crate) fn after_callback_write(&mut self, plan: &crate::plan::Plan, first_expression: usize,
         functions: &[crate::recursive_methods::Function]) {
         let untouched = self.reads.keys().any(|(_, k)| *k == Key::Binding) &&
             !crate::binding_postconditions::callback_may_write(plan, functions);
-        self.after_write(false, |_| untouched,
+        self.after_write(false, |_| untouched, |_| false,
             || Insertions::from_body(plan, first_expression)?.reachable(functions));
     }
 
-    fn after_write(&mut self, keep_reads: bool, keeps_cell: impl Fn(&Value) -> bool, insertions: impl FnOnce() ->
+    fn after_write(&mut self, keep_reads: bool, keeps_cell: impl Fn(&Value) -> bool,
+        keeps_table: impl Fn(&Value) -> bool, insertions: impl FnOnce() ->
         Option<std::collections::BTreeSet<native_postconditions::Key>>) {
         if !keep_reads && !self.reads.is_empty() {
-            self.reads.retain(|(pointer, key), read| *key == Key::Binding && keeps_cell(pointer)
-                && (read.binding_error_tag.is_some() ||
-                    matches!(read.value, Some(Value::Nil | Value::Bool(_) | Value::Integer(_)))));
+            self.reads.retain(|(pointer, key), read| {
+                let immutable = matches!(read.value, Some(Value::Nil | Value::Bool(_) | Value::Integer(_)));
+                match key {
+                    Key::Binding => (read.binding_error_tag.is_some() || immutable) && keeps_cell(pointer),
+                    // A callback can mutate a stored String even when it
+                    // cannot change this table. Retain only scalar results.
+                    Key::Literal(_) => immutable && keeps_table(pointer),
+                    _ => false,
+                }
+            });
         }
         if self.possible_keys.is_empty() { return; }
         let Some(added) = insertions() else {
-            self.forget_keys();
+            self.possible_keys.retain(|table, _| keeps_table(table));
             return;
         };
-        if !added.is_empty() { self.include_keys(added.iter()); }
+        if !added.is_empty() { self.extend_bounds(added.iter(), keeps_table); }
     }
 
     fn include_keys<'a>(&mut self, added: impl Iterator<Item = &'a native_postconditions::Key> + Clone) {
+        self.extend_bounds(added, |_| false);
+    }
+
+    fn extend_bounds<'a>(&mut self, added: impl Iterator<Item = &'a native_postconditions::Key> + Clone,
+        keeps_table: impl Fn(&Value) -> bool)
+    {
         if self.possible_keys.is_empty() { return; }
         let mut bounds = im_rc::HashMap::new();
         for (hash, before) in &self.possible_keys {
             let mut after = before.clone();
-            after.extend(added.clone().cloned());
+            if !keeps_table(hash) { after.extend(added.clone().cloned()); }
             if after.len() <= Self::KEY_LIMIT { bounds.insert(hash.clone(), after); }
         }
         self.possible_keys = bounds;
@@ -428,6 +447,32 @@ impl Insertions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disjoint_hash_preserves_membership_across_a_call_with_unbounded_insertions() {
+        let mut arena = Expressions::default();
+        let mut allocation = || {
+            let event = arena.nodes.len() as u32;
+            arena.fresh(crate::expr::Expr::CollectionSlot { event, values: Some(Types::INT) }, Types::HASH)
+        };
+        let written = allocation();
+        let untouched = allocation();
+        let key = Key::new(&arena, &Value::text("a"));
+        let absent = Key::new(&arena, &Value::text("b"));
+        let mut facts = Facts::default();
+        for table in [&written, &untouched] {
+            facts.keys(table, &arena, [&Value::text("a")].into_iter());
+            facts.observe(table.clone(), key.clone(), false, Value::Nil);
+            facts.observe(table.clone(), key.clone(), true, Value::Bool(true));
+        }
+        facts.after_write(false, |_| false,
+            |table| crate::binding_postconditions::separate(&arena, table, &written), || None);
+        assert_eq!(facts.get(&untouched, &key, false), Some(&Value::Nil));
+        assert_eq!(facts.get(&untouched, &key, true), Some(&Value::Bool(true)));
+        assert_eq!(facts.get(&untouched, &absent, true), Some(&Value::Bool(false)));
+        assert_eq!(facts.get(&written, &key, false), None);
+        assert_eq!(facts.get(&written, &absent, true), None);
+    }
 
     #[test]
     fn joined_writes_keep_presence_and_only_the_types_or_constants_shared_by_all_arms() {

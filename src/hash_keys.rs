@@ -99,6 +99,43 @@ pub(crate) fn copy_layout(target: &mut crate::state::Instance, source: &crate::s
     target.hash_index = source.hash_index.clone();
 }
 
+pub(crate) fn literal_key(m: &Machine, value: &Value) -> Option<Vec<u8>> {
+    let value = m.resolve(value);
+    if let Value::Saved(id) = value {
+        let object = m.world.objects.get(&id)?;
+        if object["kind"] != "String" || object["frozen"] != true || !object["singleton_class"].is_null()
+            || object.get("class").is_some_and(|class| class != "String")
+            || m.state.world_ivars.contains_key(&Value::Saved(id))
+            || m.state.forbidden_saved_reads.contains(&Value::Saved(id))
+        {
+            return None;
+        }
+        return crate::value::unhex(object["bytes"].as_str()?).ok();
+    }
+    m.expressions.borrow().literal_bytes(&value)
+}
+
+/// Reduce a checked source accessor to the key passed to Hash itself.
+/// The value in an assignment is opaque to the verified key normalizer.
+pub(crate) fn access_key(m: &mut Machine, class: &str, key: Value, selector: &str) -> Option<Value> {
+    match class {
+        "Hash" => {
+            verify(m, class, selector, false).ok()?;
+            Some(key)
+        }
+        "Rack::Headers" => {
+            let (rid, closure, entry) = m.world.lookup(class, selector, false, true, false, None).ok()??;
+            if !closure.is_null() { return None; }
+            let mut inputs = vec![key];
+            if selector == "[]=" { inputs.push(Value::Nil); }
+            let (op, args) = crate::rack_native::header_access(m, rid, &entry, &inputs)?;
+            if op != selector { return None; }
+            args.into_iter().next()
+        }
+        _ => None,
+    }
+}
+
 /// A small plain Hash lookup can stay in the current analysis step if
 /// every possible key has the same result. Dispatch still runs the send.
 pub(crate) fn read_ready(m: &mut Machine, receiver: &Value, key: &Value, implicit: bool) -> bool {

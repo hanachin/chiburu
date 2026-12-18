@@ -25,6 +25,8 @@ struct AnalysisWork {
 #[derive(Debug, serde::Serialize)]
 struct Attempt {
     phase: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    caller_retry: Option<crate::recursive_methods::RetryStats>,
     instruction_visits: u64,
     branch_forks: u64,
     native_body_analyses: u64,
@@ -50,8 +52,14 @@ impl TotalWork {
         cost.passes += 1;
         self.cost.set(cost);
         self.attempts.borrow_mut().push(Attempt {
-            phase, instruction_visits: 0, branch_forks: 0, native_body_analyses: 0,
+            phase, caller_retry: None, instruction_visits: 0, branch_forks: 0, native_body_analyses: 0,
         });
+    }
+
+    pub(crate) fn record_retries(&self, stats: &crate::recursive_methods::RetryStats) {
+        if stats.hits != 0 || !stats.misses.is_empty() {
+            self.attempts.borrow_mut().last_mut().unwrap().caller_retry = Some(stats.clone());
+        }
     }
 
     pub(crate) fn charge(&self, visits: u64, forks: u64, bodies: u64) {

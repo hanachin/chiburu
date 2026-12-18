@@ -204,6 +204,225 @@ module StaticCoreChecks
     end
   end
 
+  def self.check_partial_evaluation
+    cases = [['', 'abc'], ['x', ''], ['abc', 'xy']]
+    # The first write is unrelated to any initializer. A different return
+    # slot, early return or delegated assignment must not change eligibility.
+    StaticRackChecks.compare('partial-initializers', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+      def direct
+        @direct ||= [3]
+      end
+      def early
+        return @early if @early
+        @early = [4]
+        @early
+      end
+      def conditional
+        unless @conditional
+          @conditional = [5]
+        end
+        @conditional
+      end
+      def delegated
+        install unless @delegated
+        @delegated
+      end
+      def install
+        @delegated = [6]
+        @other = @delegated
+        nil
+      end
+      def call(env)
+        @trace = env['PATH_INFO']
+        direct << 'a'
+        early << 'b'
+        conditional << 'c'
+        delegated << 'd'
+        [200, {}, [direct.join, early.join, conditional.join, @other.join, @trace]]
+      end
+    RUBY
+      stats = manifest.dig('pure_summaries', 'memoized_writes')
+      %w[direct early conditional delegated].each do |name|
+        raise "missing #{name} proof: #{stats}" unless stats['methods'].keys.any? { |key| key.end_with?("##{name}") }
+      end
+      raise 'unrelated write invalidated a proof' unless stats['disjoint_uses'] >= 4
+    end
+
+    StaticRackChecks.compare('partial-price', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+      class Settings
+        attr_accessor :multiplier, :trace
+        def initialize
+          @multiplier = 4
+        end
+      end
+      def initialize
+        @settings = Settings.new
+        @alias = @settings
+      end
+      def rate
+        @settings.multiplier * 30
+      end
+      def price(quantity)
+        rate * quantity + 1
+      end
+      def call(env)
+        @alias.trace = 7
+        a = price(env['PATH_INFO'].length)
+        b = price(env['QUERY_STRING'].to_s.length)
+        @alias.multiplier = 2
+        c = price(env['PATH_INFO'].length)
+        [200, {}, [a.to_s, '/', b.to_s, '/', c.to_s]]
+      end
+    RUBY
+      stats = manifest.dig('pure_summaries', 'memoized_writes')
+      raise "missing residual expressions: #{stats}" unless stats['residual_uses'] >= 2 && stats['hits'].positive?
+      raise 'changed rate reused' unless stats['context_misses'].positive?
+    end
+
+    StaticRackChecks.compare('partial-fresh-graphs', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+      def initialize
+        @offset = 8
+      end
+      def make(n)
+        ring = [n + @offset]
+        ring << ring
+        { first: ring, second: ring }
+      end
+      def call(env)
+        a = make(env['PATH_INFO'].length)
+        b = make(env['QUERY_STRING'].to_s.length)
+        a[:first] << 'x'
+        [200, {}, [a[:second][1][0].to_s, '/', b[:first][0].to_s, '/',
+                   a[:second].length.to_s, '/', b[:second].length.to_s]]
+      end
+    RUBY
+      stats = manifest.dig('pure_summaries', 'memoized_writes')
+      raise "missing fresh allocation replay: #{stats}" unless stats['residual_uses'] >= 2 && stats['hits'].positive?
+    end
+
+    StaticRackChecks.compare('partial-borrow', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+      class Calculator
+        def initialize(rate)
+          @rate = rate
+          @self = self
+        end
+        def rate
+          @rate
+        end
+        def price(n)
+          @self.rate * n + 1
+        end
+        def update(n)
+          @rate = n
+        end
+        def expose(n)
+          [@self, n]
+        end
+      end
+      def call(env)
+        n = env['PATH_INFO'].length
+        a = Calculator.new(3)
+        b = Calculator.new(3)
+        x = a.price(n)
+        y = b.price(env['QUERY_STRING'].to_s.length)
+        a.expose(n)[0].update(n)
+        [200, {}, [x.to_s, '/', y.to_s, '/', a.rate.to_s, '/', b.rate.to_s]]
+      end
+    RUBY
+      stats = manifest.dig('pure_summaries', 'memoized_writes')
+      raise "missing borrowed proof: #{stats}" unless stats['residual_uses'] >= 2 && stats['hits'].positive?
+      raise 'changed or exposed a borrowed input' if stats['methods'].keys.any? { |key| key.end_with?('#update', '#expose') }
+    end
+
+    StaticRackChecks.compare('partial-writes', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+      def initialize
+        @factor = 3
+      end
+      def prepare(n, flag)
+        @snapshot = [n * @factor, flag]
+        @other = @snapshot
+        n + @factor
+      end
+      def call(env)
+        path = env['PATH_INFO']
+        value = prepare(path.length, path.empty?)
+        @snapshot << 'end'
+        [200, {}, [value.to_s, '/', @other[0].to_s, '/', @other[1].to_s, '/', @other[2]]]
+      end
+    RUBY
+      stats = manifest.dig('pure_summaries', 'memoized_writes')
+      raise "missing residual writes: #{stats}" unless stats['residual_uses'].positive?
+    end
+
+    # Reading one slot doesn't authorize replay of a copy of the whole object.
+    StaticRackChecks.compare('partial-copy', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+      class Config
+        attr_accessor :count
+        def initialize
+          @name = 1
+          @count = 2
+        end
+        def snapshot
+          [@name, dup]
+        end
+      end
+      def initialize
+        @config = Config.new
+      end
+      def call(env)
+        first = @config.snapshot
+        @config.count = env['PATH_INFO'].length
+        second = @config.snapshot
+        [200, {}, [first[1].count.to_s, '/', second[1].count.to_s]]
+      end
+    RUBY
+      stats = manifest.dig('pure_summaries', 'memoized_writes')
+      raise "whole-object read lost: #{stats}" unless stats['context_misses'].positive?
+    end
+
+    # The caller is unchanged. A redefinition in the input-independent
+    # prefix invalidates a summary that read the original callee.
+    StaticRackChecks.compare('partial-dispatch', [['abc', '']], oracle: :cruby, body: <<~'RUBY')
+      def rate
+        3
+      end
+      def snapshot
+        [rate]
+      end
+      def call(env)
+        old = snapshot
+        self.class.define_method(:rate) { 7 }
+        [200, {}, [old[0].to_s, '/', snapshot[0].to_s, '/', env['PATH_INFO']]]
+      end
+    RUBY
+
+    StaticRackChecks.compare('partial-false-and-exception', cases, oracle: :cruby, body: <<~'RUBY')
+      def initialize
+        @reads = 0
+      end
+      def lookup
+        return @result if @result
+        @reads += 1
+        @result = false
+      end
+      def failing
+        @reads += 1
+        raise 'stop'
+      ensure
+        @reads += 10
+      end
+      def call(env)
+        lookup
+        lookup
+        begin
+          failing
+        rescue RuntimeError
+          [200, {}, [@reads.to_s, '/', lookup.to_s, '/', @reads.to_s]]
+        end
+      end
+    RUBY
+  end
+
   def self.check_read_summaries
     cases = [['', ''], ['x', ''], ['xxxx', ''], ['xxxxxx', '']]
     StaticRackChecks.compare('field-predicates', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
@@ -775,6 +994,750 @@ module StaticCoreChecks
     end
   end
 
+  def self.check_effect_intervals
+    source = <<~'APP'
+      class Packet
+        attr_reader :items, :status, :saved, :index
+        def initialize(items, status)
+          @items = items
+          @status = status
+          @index = {}
+        end
+        def enabled?
+          status >= 200 && status < 300
+        end
+        def pack
+          if enabled?
+            @saved = items.map(&:bytesize).reduce(0, :+).to_s
+            @index[:size] = @saved
+          end
+          [status, @saved, @index]
+        end
+        def change(other)
+          @status = 400
+          @saved = other.enabled? ? 'yes' : 'no'
+        end
+        def run(table, value)
+          @saved = [value]
+          table.delete('missing')
+          yield @saved
+          @items = [@saved, value]
+          @index = {first: @items}
+        end
+      end
+      def call(env)
+        x = env['PATH_INFO'].to_s
+        y = env['QUERY_STRING'].to_s
+        packet = Packet.new([x, y], 201)
+        empty = Packet.new([], 200).pack
+        first = packet.pack
+        second = packet.pack
+        first[1] << '!'
+        same = second[1] == second[2][:size] && first[1] != second[1]
+        a = packet.change(packet)
+        b = packet.change(Packet.new([], 205))
+        table = {}
+        packet.run(table, x) { |list| list << y }
+        previous = packet.index[:first]
+        table['missing'] = nil
+        packet.run(table, y) { |list| list << x }
+        ok = packet.items.equal?(packet.index[:first]) && !table.key?('missing')
+        [200, {}, ["#{same}/#{empty[1]}/#{first[1]}/#{a}/#{b}/#{previous[0][1]}/#{packet.items[0][1]}/#{ok}"]]
+      end
+    APP
+    %w[all hash,writer].each do |mode|
+      StaticRackChecks.compare("effect-interval-#{mode.tr(',', '-')}", %w[left right].product(%w[one two]),
+                               oracle: :cruby, body: source, environment: { 'CHIBURU_SOURCE_LEAF_RESULTS' => mode }) do |manifest|
+        stats = manifest.fetch('pure_summaries').fetch('local_effects')
+        if mode == 'all'
+          %w[intervals absent_deletes reductions predicates].each do |field|
+            raise "missing #{field} in #{stats}" unless stats.fetch(field).positive?
+          end
+        elsif stats.values.any?(&:positive?)
+          raise 'disabled effect interval was applied'
+        end
+      end
+    end
+
+    # Removing an element from a copy changes the copy and every alias
+    # of it. The original array keeps the same references and length.
+    StaticRackChecks.compare('effect-array-interval', %w[left right].product(%w[one two]), oracle: :cruby, body: <<~'APP') do |manifest|
+      class Slice
+        def split(source)
+          copy = source.dup
+          other = copy
+          first = copy.shift
+          yield first
+          last = other.pop
+          [first, last, copy, other]
+        end
+        def take(items)
+          items.shift
+        rescue FrozenError
+          'frozen'
+        end
+      end
+      def call(env)
+        x = env['PATH_INFO'].to_s
+        y = env['QUERY_STRING'].to_s
+        input = [[x], y, x].freeze
+        cut = Slice.new
+        parts = cut.split(input) { |a| a << y }
+        alias_ok = parts[0].equal?(input[0]) && parts[2].equal?(parts[3])
+        [200, {}, ["#{alias_ok}/#{input.size}/#{input[0][1]}/#{parts[1]}/#{parts[2].length}/#{cut.take(input)}"]]
+      end
+    APP
+      stats = manifest.fetch('pure_summaries').fetch('local_effects')
+      raise "array effects missing #{stats}" unless stats.fetch('array_copies').positive? && stats.fetch('array_edits').positive?
+    end
+
+    # Invalidation through an alias, frozen misses and overrides all need
+    # their original call sites. The write before an exception must survive.
+    StaticRackChecks.compare('effect-interval-barriers', %w[left right].product(%w[one two]), oracle: :cruby, body: <<~'APP')
+      class Bag
+        attr_reader :seen
+        def discard(a, b, x)
+          a['token'] = x
+          @seen = b.delete('token')
+        end
+        def update(table, x)
+          @seen = [x]
+          table.delete('absent')
+          @seen = ['after']
+        rescue FrozenError
+          @seen << 'frozen'
+        end
+      end
+      class Special < Hash
+        def delete(key)
+          'custom'
+        end
+      end
+      def call(env)
+        x = env['PATH_INFO'].to_s
+        bag = Bag.new
+        table = {}
+        value = bag.discard(table, table, x)
+        custom = bag.discard({}, Special.new, x)
+        bag.update({}.freeze, x)
+        absent = table.delete('absent') { |key| key }
+        [200, {}, ["#{value}/#{custom}/#{table.empty?}/#{bag.seen[0]}/#{bag.seen[1]}/#{absent}"]]
+      end
+    APP
+
+    # The call can edit a different object or this very receiver.
+    # The value flowing to y must be read after the possible write.
+    source = <<~'APP'
+      class Point
+        attr_accessor :x, :y, :z
+        def compute(other, input)
+          self.x = 1
+          result = yield(other, input)
+          self.y = self.x + 1
+          self.z = result
+          [@x, @y, @z]
+        end
+      end
+      def call(env)
+        text = env['PATH_INFO'].to_s
+        a = Point.new
+        b = Point.new
+        u = a.compute(b, text) { |target, x| target.x = 6; x }
+        v = a.compute(a, text) { |target, x| target.x = 9; x }
+        [200, {}, ["#{u[0]}:#{u[1]}:#{u[2]}/#{v[0]}:#{v[1]}:#{v[2]}/#{b.x}"]]
+      end
+    APP
+    %w[all hash,writer].each do |mode|
+      StaticRackChecks.compare("effect-resume-#{mode.tr(',', '-')}", %w[left right].product(%w[one two]),
+                               oracle: :cruby, body: source, environment: { 'CHIBURU_SOURCE_LEAF_RESULTS' => mode }) do |manifest|
+        stats = manifest.fetch('pure_summaries').fetch('local_effects')
+        raise "missing resumed operation #{stats}" if mode == 'all' && stats.fetch('integer_ops') < 2
+      end
+    end
+
+    # Guard failure after a long prefix. The fallback changes the same
+    # object, and the following assignment depends on its new value.
+    increments = Array.new(24, '@x = @x + 1').join("\n")
+    StaticRackChecks.compare('effect-prefix', %w[left right].product(%w[one two]), oracle: :cruby, body: <<~APP) do |manifest|
+      class Counter
+        def run(input)
+          @x = 0
+          #{increments}
+          change
+          @x = @x + 1
+          [input, @x]
+        end
+        def change
+          @x = @x + 5
+        end
+      end
+      def call(env)
+        values = Counter.new.run(env['PATH_INFO'].to_s)
+        [200, {}, [values[0], values[1].to_s]]
+      end
+    APP
+      stats = manifest.fetch('pure_summaries').fetch('local_effects')
+      raise "expected a long interval #{stats}" unless stats.fetch('interval_instructions') > 16 &&
+        stats.fetch('integer_ops') >= 24 && stats.fetch('prefixes').positive?
+    end
+  end
+
+  def self.check_local_effects
+    # Old fields and aliases must refer to the objects from this invocation.
+    builder = <<~'APP'
+      class Envelope
+        attr_reader :items, :other, :link, :name, :old
+        def initialize(name, extra = [])
+          @name = name.dup.freeze
+          @items = [name, extra]
+          @other = @items
+          @link = self
+        end
+        def replace(value)
+          @old = @items
+          @items = [value, @old]
+          @other = @items
+          @items
+        end
+      end
+      def call(env)
+        path = env['PATH_INFO'].to_s
+        key = env['QUERY_STRING'].to_s
+        a = Envelope.new(path)
+        b = Envelope.new(key)
+        a.items[1] << 'tag'
+        same = a.other.equal?(a.items) && a.link.equal?(a)
+        items = a.replace(key)
+        ok = a.other.equal?(items) && a.old.equal?(items[1]) && b.items[1].empty?
+        [200, {}, ["#{same}/#{ok}/#{a.name}/#{a.name.frozen?}/#{a.old[1][0]}/#{b.name}/#{a.items[0]}"]]
+      end
+    APP
+
+    # Pick known arms first. The following request-dependent test still
+    # needs a split and must keep the stored and returned Array identical.
+    conditional = <<~'APP'
+      class Package
+        attr_reader :before, :picked
+        def initialize(first = nil)
+          @memo = first
+        end
+        def get(input)
+          @memo ||= {'items' => [input]}
+        end
+        def pick(test, left, right)
+          @before = @picked
+          if test
+            @picked = [left]
+          else
+            @picked = [right]
+          end
+          @picked
+        end
+      end
+      def call(env)
+        x = env['PATH_INFO'].to_s
+        y = env['QUERY_STRING'].to_s
+        a = Package.new
+        b = Package.new(false)
+        one = a.get(x)
+        two = a.get(y)
+        three = b.get(y)
+        one['items'] << 'after'
+        l = a.pick(true, x, y)
+        r = a.pick(false, x, y)
+        branch = b.pick(x == 'left', x, y)
+        [200, {}, ["#{one.equal?(two)}/#{two['items'].size}/#{three['items'].size}/#{a.before.equal?(l)}/#{r[0]}/#{branch[0]}"]]
+      end
+    APP
+
+    # Constructor arguments, return values and accessors may all designate
+    # the same object. A second call must get a disjoint graph.
+    nested = <<~'APP'
+      class Entry
+        attr_reader :owner, :items, :prior
+        def initialize(owner, items, keep = true)
+          @owner = owner
+          @items = items
+          @prior = keep ? items : nil
+        end
+        def items=(value)
+          @items = value
+        end
+      end
+      class Book
+        attr_reader :entry, :last, :copy
+        def initialize(text)
+          @entry = Entry.new(self, [text])
+          @copy = @entry.items
+        end
+        def change(left, right, item)
+          left.items = [item, left.items]
+          @last = right.items
+          @last
+        end
+      end
+      def call(env)
+        x = env['PATH_INFO'].to_s
+        y = env['QUERY_STRING'].to_s
+        a = Book.new(x)
+        b = Book.new(y)
+        first = a.change(a.entry, a.entry, y)
+        other = b.change(a.entry, b.entry, x)
+        ok = a.entry.owner.equal?(a) && a.copy.equal?(first[1]) && a.entry.prior.equal?(a.copy)
+        ok &&= a.last.equal?(first) && other.equal?(b.copy) && !b.copy.equal?(a.copy)
+        [200, {}, ["#{ok}/#{a.entry.items[0]}/#{first[0]}/#{other[0]}/#{a.copy[0]}"]]
+      end
+    APP
+
+    indexed = <<~'APP'
+      class Index
+        attr_reader :table, :seen
+        def initialize
+          @table = {}
+          @table[:base] = ['start']
+          @seen = @table[:base]
+        end
+        def update(table, key, item)
+          table[key] = [item, @seen]
+          @seen = @table[key]
+        end
+        def store(key, item)
+          @table[key] = item
+        end
+        def read(key)
+          @table[key]
+        end
+        def pair(value)
+          @items = [value]
+        end
+      end
+      def call(env)
+        x = env['PATH_INFO'].to_s
+        y = env['QUERY_STRING'].to_s
+        a = Index.new
+        b = Index.new
+        first = a.store(:a, a.pair(x))
+        before = a.read(:a)
+        b.store('s', y)
+        a.store(:a, y)
+        updated = a.update(a.table, :base, x)
+        b.update(a.table, :base, y)
+        same = updated.equal?(a.seen) && b.seen.equal?(b.table[:base])
+        [200, {}, ["#{same}/#{updated[0]}/#{a.table[:base][0]}/#{first.equal?(before)}/#{before[0]}/#{a.read(:a)}/#{b.read('s')}/#{b.read(:a).nil?}"]]
+      end
+    APP
+
+    { 'builder' => builder, 'conditional' => conditional, 'nested' => nested, 'indexed' => indexed }.each do |name, source|
+      work = {}
+      %w[all hash,writer].each do |mode|
+        cases = %w[left right].product(%w[one two])
+        StaticRackChecks.compare("local-#{name}-#{mode.tr(',', '-')}", cases, oracle: :cruby, body: source,
+                                 environment: { 'CHIBURU_SOURCE_LEAF_RESULTS' => mode }) do |manifest|
+          work[mode] = manifest.fetch('native_admission').fetch('work')
+          stats = manifest.fetch('pure_summaries').fetch('local_effects')
+          if mode == 'all'
+            %w[initializers methods field_writes fresh_values].each do |key|
+              raise "missing #{key} in #{name}" unless stats.fetch(key).positive?
+            end
+            if name == 'nested'
+              raise "missing nested allocation or accessors #{stats}" unless stats.fetch('nested_instances').positive? &&
+                                                                         stats.fetch('accessors') > stats.fetch('nested_instances')
+            elsif name == 'indexed'
+              raise "missing hash effects #{stats}" unless stats.fetch('hash_reads').positive? && stats.fetch('hash_writes').positive?
+            end
+            raise 'missing guarded updates' if name == 'conditional' && stats.fetch('conditional').zero?
+          elsif stats.values.any?(&:positive?)
+            raise 'unexpected local effects when disabled'
+          end
+        end
+      end
+      optimized = work.fetch('all')
+      baseline = work.fetch('hash,writer')
+      raise 'local effects saved no work' unless optimized.fetch('instruction_visits') < baseline.fetch('instruction_visits')
+      raise 'extra speculative branch' if optimized.fetch('branch_forks') > baseline.fetch('branch_forks')
+    end
+
+    # A failed nested proof must discard the staged prefix. In particular,
+    # the rescue must see exactly the writes preceding the frozen store.
+    StaticRackChecks.compare('local-effects-guards', %w[left right].product(%w[one two]), oracle: :cruby, body: <<~'APP')
+      class Factory
+        def self.new(value)
+          [value, 'custom']
+        end
+      end
+      class Hook
+        attr_reader :item
+        def item=(value)
+          @item = ['hook', value]
+        end
+      end
+      class Ledger
+        attr_reader :first, :old, :item
+        def initialize
+          @first = ['original']
+        end
+        def item=(value)
+          @item = value
+        end
+        def assign(target, x)
+          @old = @first
+          @first = [x]
+          target.item = @first
+          @item = target.item
+        end
+        def make(x)
+          @first = Factory.new(x)
+        end
+        def store(table, value)
+          @old = @first
+          @first = [value]
+          table[:last] = @first
+        end
+        def read(table, key)
+          table[key]
+        end
+      end
+      def call(env)
+        x = env['PATH_INFO'].to_s
+        y = env['QUERY_STRING'].to_s
+        a = Ledger.new
+        a.assign(Hook.new, x)
+        b = Ledger.new
+        b.make(y)
+        c = Ledger.new
+        d = Ledger.new
+        begin
+          c.assign(Ledger.new.freeze, x)
+        rescue FrozenError
+          begin
+            d.store({}.freeze, y)
+          rescue FrozenError
+            missing = a.read(Hash.new('absent'), :missing)
+            return [200, {}, ["#{a.item[0]}/#{b.first[1]}/#{c.old[0]}/#{c.first[0]}/#{d.old[0]}/#{d.first[0]}/#{missing}"]]
+          end
+        end
+        [500, {}, ['failed']]
+      end
+    APP
+
+    # A user-defined dup and a frozen destination require ordinary dispatch.
+    StaticRackChecks.compare('local-effects-fallback', %w[left right].product(%w[one two]), oracle: :cruby, body: <<~'APP')
+      class CopyHook
+        def dup
+          'my own'
+        end
+      end
+      class Parcel
+        attr_reader :a, :b
+        def initialize(text)
+          @a = text.dup.freeze
+          @b = @a
+        end
+        def assign(x)
+          @a = x
+          @b = @a
+        end
+      end
+      def call(env)
+        a = Parcel.new(CopyHook.new)
+        source = env['PATH_INFO'].to_s.dup
+        b = Parcel.new(source)
+        source.replace('changed')
+        b.freeze
+        begin
+          b.assign('ignored')
+        rescue FrozenError
+          return [200, {}, ["#{a.a}/#{b.b}/#{a.b.frozen?}/#{source}/#{b.a.equal?(b.b)}"]]
+        end
+        [500, {}, ['failed']]
+      end
+    APP
+  end
+
+  def self.check_caller_retries
+    # The child writes through the current environment before returning
+    # or raising. The parent discovers additional fields after that call.
+    cases = %w[short another].product(%w[zero length write raise other])
+    body = <<~'RUBY'
+      class Worker
+        def initialize(env)
+          @env = env
+        end
+
+        def compute
+          key = @env['QUERY_STRING'].to_s
+          n = @env['PATH_INFO'].to_s.size
+          last = 0
+          48.times do |i|
+            last = i + 2
+          end
+          @env['seen'] = key
+          raise ArgumentError, 'bad' if key == 'raise'
+          return 0 if key == 'zero'
+          return n if key == 'length'
+          last
+        end
+      end
+
+      class Report
+        def initialize(env)
+          @env = env
+          @a = 1
+          @b = 2
+          @c = 3
+        end
+
+        def run
+          n = Worker.new(@env).compute
+          return -1 if @a == @b || @c == 0
+          return 4 if @env['seen'] == 'write'
+          n
+        rescue ArgumentError
+          @env['seen'] == 'raise' ? -7 : -8
+        end
+      end
+
+      def call(env)
+        [200, {}, [Report.new(env).run.to_s]]
+      end
+    RUBY
+    visits = {}
+    %w[1 0].each do |mode|
+      StaticRackChecks.compare("caller-retry-#{mode}", cases, oracle: :cruby, body: body,
+                               environment: { 'CHIBURU_STATIC_NATIVE_REUSE' => mode }) do |manifest|
+        admission = manifest.fetch('native_admission')
+        visits[mode] = admission.fetch('work').fetch('instruction_visits')
+        retries = admission.fetch('work_attempts').filter_map { |attempt| attempt['caller_retry'] }
+        if mode == '1'
+          raise 'child group never reused' unless retries.any? { |r| r.fetch('hits').positive? && r.fetch('recorded_visits').positive? }
+        elsif !retries.empty?
+          raise 'disabled native reuse retained a child group'
+        end
+      end
+    end
+    raise 'unchanged child was solved again' unless visits.fetch('1') < visits.fetch('0')
+  end
+
+  def self.check_dependency_graph
+    # Both siblings are expensive enough to be retained. The second also
+    # calls the first, and the parent discovers more fields after both.
+    cases = %w[short another].product(%w[zero three other])
+    StaticRackChecks.compare('retry-siblings', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+      class Helper
+        def initialize(env)
+          @env = env
+        end
+
+        def compute
+          key = @env['QUERY_STRING'].to_s
+          n = @env['PATH_INFO'].to_s.size
+          70.times do |i|
+            y = i + 2
+            z = y + 3
+          end
+          return 0 if key == 'zero'
+          return n if key == 'other'
+          8
+        end
+      end
+
+      class Worker
+        def initialize(env)
+          @env = env
+        end
+
+        def compute
+          key = @env['QUERY_STRING'].to_s
+          70.times do |i|
+            y = i + 2
+            z = y + 3
+          end
+          return Helper.new(@env).compute if key == 'three'
+          8
+        end
+      end
+
+      class Report
+        def initialize(env)
+          @env = env
+          @p = 1
+          @q = 2
+          @r = 3
+        end
+
+        def run
+          a = Helper.new(@env).compute
+          n = Worker.new(@env).compute
+          return -1 if @p == @q || @r == 0
+          return 33 if a == 0
+          n
+        end
+      end
+
+      def call(env)
+        [200, {}, [Report.new(env).run.to_s]]
+      end
+    RUBY
+      attempts = manifest.fetch('native_admission').fetch('work_attempts')
+      raise 'only the first sibling was reused' unless attempts.any? { |a| a.dig('caller_retry', 'later_hits').to_i.positive? }
+    end
+
+    # An empty provisional result can become a return or an exception.
+    # Run the same cycle with the worklist and with full iteration.
+    cases = ['', 'q', 'ab', 'abc', 'abcd', 'abcd1234'].product([''])
+    %w[1 0].each do |mode|
+      StaticRackChecks.compare("recursive-dependencies-#{mode}", cases, oracle: :cruby,
+                               environment: { 'CHIBURU_STATIC_NATIVE_REUSE' => mode }, body: <<~'RUBY') do |manifest|
+        def even(text)
+          return 'a' if text.empty?
+          odd(text.byteslice(1, text.bytesize - 1))
+        end
+
+        def odd(text)
+          raise ArgumentError, 'odd' if text.empty?
+          even(text.byteslice(1, text.bytesize - 1))
+        end
+
+        def call(env)
+          text = env['PATH_INFO'].to_s.b
+          [200, {}, [even(text)]]
+        rescue ArgumentError => error
+          [422, {}, [error.message]]
+        end
+      RUBY
+        reuse = manifest.fetch('native_body_reuse')
+        if mode == '1'
+          raise 'missing recursive dependencies' unless reuse.fetch('dependency_edges').positive? &&
+            reuse.fetch('changed_summaries').positive?
+        elsif reuse.fetch('dependency_edges').positive?
+          raise 'unexpected dependency reuse in full iteration'
+        end
+      end
+    end
+  end
+
+  def self.check_intervals
+    # The same instructions are reached with different graphs. The final
+    # edge can point back at either node. Neither actual value is a constant
+    # in the shared code. Reversing order must keep just the two shapes.
+    [%w[01234567 forward], %w[76543210 reverse]].each do |order, label|
+      calls = order.chars.map(&:to_i).map do |i|
+        <<~RUBY
+          a = Link.new(#{10 - i})
+          b = Link.new(#{i - 15})
+          a.link(b)
+          b.link(#{i.even? ? 'a' : 'b'})
+          y#{i} = visitor.run(a, b, key)
+        RUBY
+      end
+      skips = 12.times.map { |i| "return #{i} if key == 'skip#{i}'" }
+      cases = %w[path].product(%w[first second cycle other skip7])
+      StaticRackChecks.compare("graph-output-#{label}", cases, oracle: :cruby, body: <<~APP) do |manifest|
+        class Link
+          attr_reader :value, :child
+          def initialize(value)
+            @value = value
+          end
+          def link(child)
+            @child = child
+          end
+        end
+        class Visit
+          def run(left, right, key)
+            #{skips.join("\n")}
+            return left.value if key == 'first'
+            return right.value if key == 'second'
+            return left.child.child.value if key == 'cycle'
+            right.child.value + left.value
+          end
+        end
+        def call(env)
+          key = env['QUERY_STRING'].to_s
+          visitor = Visit.new
+          #{calls.join("\n")}
+          [200, {}, [#{8.times.map { |i| "y#{i}.to_s" }.join(', ')}]]
+        end
+      APP
+        attempts = manifest.fetch('native_admission').fetch('work_attempts')
+        raise "unexpected replay or duplicate bodies: #{attempts}" unless attempts.size == 1 &&
+          attempts.first.fetch('native_body_analyses') == 2
+        intervals = manifest.fetch('pure_summaries').fetch('source_intervals')
+        raise "no cross-body reuse: #{intervals}" unless intervals.fetch('sites').positive? &&
+          intervals.fetch('uses') > intervals.fetch('sites')
+      end
+    end
+  end
+
+  def self.check_interval_exits
+    # The two classes need separate bodies. Their shared comparisons and
+    # reads determine the store, non-local break and rethrow in the caller.
+    calls = 8.times.map do |i|
+      klass = i.even? ? 'Choice' : 'Alternative'
+      "y#{i} = selector.run(#{klass}.new(#{i + 1}), key)"
+    end
+    cases = %w[normal override].product(%w[plain break raise])
+    StaticRackChecks.compare('interval-exits', cases, oracle: :cruby, body: <<~APP) do |manifest|
+      class Choice
+        attr_reader :id
+        def initialize(id)
+          @id = id
+        end
+      end
+      class Alternative < Choice
+      end
+      class Selector
+        def run(choice, key)
+          #{12.times.map { |i| "return #{i} if key == 'other#{i}'" }.join("\n")}
+          return choice.id if key == 'break'
+          return choice.id + 10 if key == 'raise'
+          0
+        end
+      end
+      class Box
+        attr_accessor :value
+        def initialize
+          @value = 'initial'
+        end
+      end
+      class Derived < Box
+        def value
+          @value + '!'
+        end
+      end
+      def call(env)
+        box = env['PATH_INFO'] == 'normal' ? Box.new : Derived.new
+        alias_box = box
+        selector = Selector.new
+        key = env['QUERY_STRING'].to_s
+        log = ''
+        #{calls.join("\n")}
+        begin
+          [y0, y1, y2, y3, y4, y5, y6, y7].each do |action|
+            begin
+              alias_box.value = box.value + action.to_s
+              break if action == 2
+              raise ArgumentError, box.value if action == 13
+            rescue ArgumentError
+              raise RuntimeError, 'outer'
+            ensure
+              log = log + box.value
+            end
+          end
+        rescue RuntimeError => e
+          log = log + e.cause.message
+        ensure
+          alias_box.value = box.value + 'end'
+        end
+        [200, {}, [box.value, log]]
+      end
+    APP
+      bodies = manifest.fetch('native_recursive_functions').count { |f| f['entry'].to_s.end_with?('Selector#run') }
+      intervals = manifest.fetch('pure_summaries').fetch('source_intervals')
+      raise "expected both classes to share source intervals: #{intervals}" unless bodies == 2 &&
+        intervals.fetch('sites').positive? && intervals.fetch('uses') > intervals.fetch('sites')
+    end
+  end
+
   def self.check_context_errors
     cases = %w[type range arg other].product(%w[plain skip raise])
     StaticRackChecks.compare('shared-error-rows', cases, oracle: :cruby, body: <<~'APP') do |manifest|
@@ -1036,6 +1999,12 @@ module StaticCoreChecks
     check_context_fields
     check_ordered_inputs
     check_graph_inputs
+    check_local_effects
+    check_effect_intervals
+    check_caller_retries
+    check_dependency_graph
+    check_intervals
+    check_interval_exits
     check_context_errors
     check_object_inputs
     check_object_input_fallback
@@ -1047,6 +2016,7 @@ module StaticCoreChecks
     check_request_lifetime
     check_weak_cache
     check_memoized_writes
+    check_partial_evaluation
     responses = [['', ''], ['x', 'text', nil, 'yes']]
     StaticRackChecks.compare('core-class-guards-and-arguments', responses, oracle: :cruby, body: <<~'RUBY')
       class ParentMatcher

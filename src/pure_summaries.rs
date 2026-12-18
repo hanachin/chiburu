@@ -1,7 +1,7 @@
 //! Per-program proofs of effect-free Ruby method results.
 use crate::{
-    environment_instances::Borrow,
-    expr::{self, Expr, Types},
+    projection_reads::dependencies::{Dependencies, stable_dispatch},
+    expr::{self, Types},
     machine::{Call, Completion, Machine, ReturnTo, Step},
     opcode::Opcode::*,
     value::Value,
@@ -24,6 +24,7 @@ enum Argument {
 
 #[derive(Debug, Default)]
 pub(crate) struct Summaries {
+    pub(crate) local_effects: crate::block_reuse::effects::Stats,
     pub(crate) memos: Option<Rc<RefCell<crate::memo_summaries::Cache>>>,
     independent: HashMap<Signature, Candidate>,
     published: Rc<RefCell<HashMap<Signature, Proof>>>,
@@ -33,8 +34,6 @@ pub(crate) struct Summaries {
     independent_rejections: BTreeMap<&'static str, usize>,
     results: HashMap<(u64, Argument, Vec<Argument>), Option<Value>>,
     saved: HashMap<u64, Option<Vec<u64>>>,
-    logger: HashMap<(u64, Borrow), bool>,
-    saved_reads: Option<im_rc::HashSet<Value>>,
     pub(crate) predicates: HashMap<(u64, String), Option<Rc<crate::read_predicates::Predicate>>>,
     pub(crate) predicate_hits: usize,
     pub(crate) iteration_hits: usize,
@@ -77,6 +76,7 @@ fn stable(m: &Machine, id: u64) -> bool {
 }
 
 pub(crate) fn result(m: &mut Machine, call: &Call, visits: &mut u64) -> Result<Value, &'static str> {
+    if !stable_dispatch(m) { return Err("source summary: request dispatch or constants changed"); }
     if let Some(value) = narrow_result(m, call, visits) { return Ok(value); }
     independent_result(m, call, visits)
 }
@@ -87,9 +87,6 @@ fn narrow_result(m: &mut Machine, call: &Call, visits: &mut u64) -> Option<Value
         return Some(value);
     }
     if call.closure != Value::Nil || call.block != Value::Nil || !call.keywords.is_empty() { return None; }
-    if call.entry.as_deref() == Some("Logger#warn") {
-        return logger_result(m, call, visits);
-    }
     if let Some(result) = crate::read_predicates::result(m, call) { return Some(result); }
     let record = m.records.get(&call.rid)?;
     if record.instructions.len() > LIMIT
@@ -131,71 +128,6 @@ fn narrow_result(m: &mut Machine, call: &Call, visits: &mut u64) -> Option<Value
         .results
         .insert(key, result.clone());
     result
-}
-
-fn logger_result(m: &Machine, call: &Call, visits: &mut u64) -> Option<Value> {
-    let [message] = call.args.as_slice() else { return None };
-    if !m.rack_resources || expr::types(message) != Some(Types::BYTES)
-        || crate::control_context::active(&m.stack) != Value::Nil
-        || m.state.object(&call.receiver).ok()?.class != "Logger"
-    {
-        return None;
-    }
-    let borrow = Borrow::capture(&m.state, &call.receiver, &[message])?;
-    let key = (call.rid, borrow);
-    let forbidden = {
-        let mut cache = m.pure_summaries.borrow_mut();
-        if let Some(proved) = cache.logger.get(&key).copied() {
-            cache.hits += u64::from(proved);
-            return proved.then_some(Value::Bool(true));
-        }
-        if cache.logger.len() >= 32 {
-            return None;
-        }
-        cache.saved_reads.get_or_insert_with(|| {
-            m.world.objects.keys().copied().map(Value::Saved)
-                .chain(m.world.classes.keys().map(|name| Value::Class(name.as_str().into())))
-                .collect()
-        }).clone()
-    };
-    let mut child = m.clone();
-    child.stack.clear();
-    child.effects.clear();
-    child.types.clear();
-    child.outer_homes.clear();
-    child.state = Default::default();
-    child.state.forbidden_saved_reads = forbidden;
-    child.expressions = Default::default();
-    child.heap_strings = Default::default();
-    child.native_frame = None;
-    child.region_materializations = None;
-    child.iterator_return = None;
-    child.iterator_hash_source = None;
-    child.iterator_append_target = None;
-    child.iterator_local_start = None;
-    child.iterator_expression_start = None;
-    child.array_callback_depth = 0;
-    child.pure_array_callback = false;
-    child.hash_callback = false;
-    child.counts = Default::default();
-    child.node_budget = 256;
-    let body = crate::request_resources::body(&mut child.expressions.borrow_mut(), child.rack_binary);
-    let (receiver, formal) = key.1.bind(&mut child.state, false, Some(&body)).ok()?;
-    let message = child.expressions.borrow_mut().fresh(Expr::Parameter {
-        encoding: None, valid: false, pair: None, private_pair: false,
-    }, Types::BYTES);
-    let argument = message.clone();
-    child.enter_for(Call { receiver, args: vec![message], ..call.clone() }, "logger proof").ok()?;
-    let completion = child.run();
-    *visits += child.counts.instructions;
-    let result = Value::Bool(true);
-    let proved = matches!(completion, Ok(Completion::Return(ref value)) if *value == result)
-        && child.effects.is_empty() && child.state.world_ivars.is_empty()
-        && child.state.aliases.is_empty()
-        && !crate::return_region::frozen_result(&child.expressions.borrow(), &argument, &child.state)
-        && formal.verify(&child.state, &result).is_ok();
-    m.pure_summaries.borrow_mut().logger.insert(key, proved);
-    proved.then_some(result)
 }
 
 fn prove(entry: &Machine, call: &Call, visits: &mut u64) -> Option<Value> {
@@ -286,7 +218,7 @@ struct Stats {
 #[derive(Clone, Debug)]
 struct Proof {
     value: Value,
-    reads: im_rc::HashSet<Value>,
+    reads: Rc<Dependencies>,
     source_ireps: BTreeSet<u64>,
     facts: im_rc::Vector<std::rc::Rc<serde_json::Value>>,
     visits: u64,
@@ -300,7 +232,7 @@ impl Summaries {
     pub(crate) fn report(&self) -> serde_json::Value {
         let mut proofs: Vec<_> = self.independent.iter().filter_map(|(signature, candidate)| {
             let Candidate::Proved(proof) = candidate else { return None };
-            let mut reads = proof.reads.iter().map(|value| match value {
+            let mut reads = proof.reads.owners().map(|value| match value {
                 Value::Saved(id) => serde_json::json!({"saved_ref": id}),
                 Value::Class(name) => serde_json::json!({"class": name}),
                 _ => unreachable!("independent proof reads an initialized reference"),
@@ -323,6 +255,7 @@ impl Summaries {
         }).collect();
         proofs.sort_by_cached_key(serde_json::Value::to_string);
         let mut report = serde_json::json!({
+            "local_effects": self.local_effects,
             "read_predicate_hits": self.predicate_hits, "empty_iteration_hits": self.iteration_hits,
             "splat_guard_hits": self.guard_hits,
             "enabled": self.independent_enabled.unwrap_or_else(independent_enabled),
@@ -422,9 +355,7 @@ fn independent_result(m: &mut Machine, call: &Call, visits: &mut u64) -> Result<
             // A fresh probe has no request heap or representation flags. Share
             // successful proofs for the initialized source, then recheck reads
             // against the caller below. The per-pass attempt order is unchanged.
-            let reusable = m.world.dispatch_unchanged() && !m.world.request_dispatch_changed
-                && !m.world.request_constants_changed && m.world.request_classes.is_empty()
-                && m.world.request_lexical.is_empty() && m.world.request_closures.is_empty();
+            let reusable = stable_dispatch(m);
             let published = reusable.then(|| m.pure_summaries.borrow().published.clone());
             let prior = published.as_ref().and_then(|proofs| proofs.borrow().get(&key).cloned());
             let reused = prior.is_some();
@@ -455,12 +386,7 @@ fn independent_result(m: &mut Machine, call: &Call, visits: &mut u64) -> Result<
             }
         }
     };
-    if proof.reads.iter().any(|value| {
-        m.state.world_ivars.contains_key(value) || m.state.forbidden_saved_reads.contains(value)
-            || m.state.aliases.contains_key(value) && !matches!(value, Value::Saved(id)
-                if m.world.objects[id]["kind"] == "String"
-                    && !m.state.escaped_bytes.contains(&m.resolve(value)) && m.saved_unchanged(*id))
-    }) {
+    if !proof.reads.permits(m) {
         m.pure_summaries.borrow_mut().independent_stats.context_misses += 1;
         return Err("source summary: saved dependency changed");
     }
@@ -470,7 +396,7 @@ fn independent_result(m: &mut Machine, call: &Call, visits: &mut u64) -> Result<
     Ok(proof.value)
 }
 
-fn probe_signature(record: &crate::flow::Record, nargs: usize) -> bool {
+pub(crate) fn probe_signature(record: &crate::flow::Record, nargs: usize) -> bool {
     record.instructions.first().is_some_and(|ins| {
         let [spec] = ins.args.as_ref() else { return false };
         if ins.op != Enter || spec & !0x00ff_ffff != 0 {
@@ -555,7 +481,8 @@ fn probe(entry: &Machine, call: &Call, signature: &Signature, visits: &mut u64) 
     if m.state != initial || !m.effects.is_empty() || !m.types.is_empty() {
         return Err("observable state or effects");
     }
-    Ok(Proof { value, reads, source_ireps, facts: m.world.facts, visits: m.counts.instructions })
+    let reads = Dependencies::finish(&mut m, reads).ok_or("missing projection capture")?;
+    Ok(Proof { value, reads: Rc::new(reads), source_ireps, facts: m.world.facts, visits: m.counts.instructions })
 }
 
 type ProbeReads = im_rc::HashSet<Value>;

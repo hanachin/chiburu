@@ -195,6 +195,9 @@
     {"name": "fixed-access", "module": "NativeFixedAccess", "faults": ["drop", "offset", "wide"], "invariants": ["Parity", "Report"], "scope": "frequent load and store offsets at the helper index encoding boundary", "dependencies": ["OptimizationCosts"], "costs": ["fixed-access"]}
   ],
   "check_graph_partition_tlc": [
+    {"name": "dependency-worklist", "module": "NativeDependencyWorklist", "faults": ["reverse", "self", "empty", "heap", "all"], "invariants": ["Parity", "Work"], "scope": "three-node directed call graphs, newly reachable calls, negative observations, heap-only changes, exceptions, fixed-point parity and body visits"},
+    {"name": "caller-retry", "module": "NativeCallerRetry", "faults": ["signature", "method", "descendant", "heap", "escape", "dispatch", "arena", "open", "old-frame", "old-value", "no-publish", "recompute"], "invariants": ["Parity", "Solves"], "scope": "local retries of a caller, closed child proofs, changed dependencies, current call arguments, exits and published effects"},
+    {"name": "source-intervals", "module": "NativeSourceIntervals", "faults": ["first-root", "first-value", "first-tag", "ignore-dispatch", "drop-exit", "first-frame", "replay"], "invariants": ["Parity", "Bodies"], "scope": "two read and comparison intervals with alias changes, runtime encodings, overridden dispatch, writes, exits and body counts"},
     {"name": "sharing-work", "module": "NativeSharingWork", "faults": ["first-value", "forget-first"], "invariants": ["Parity", "Accounting", "Report"], "scope": "projected integer calls, folded comparisons and a dedicated replay", "dependencies": ["OptimizationCosts"], "costs": ["projected-inputs"]},
     {"name": "graph-partition", "module": "NativeGraphPartition", "faults": ["prefix", "alias", "cycle", "class", "frozen", "presence", "borrowed", "cell-a", "cell-b", "independent", "ignore-test", "over-split", "partial"], "invariants": ["Complete", "Compatible", "Minimal"], "scope": "whole projected calls, both integer cells, folded comparisons, aliases and minimum feasible group count"}
   ],
@@ -202,6 +205,11 @@
     {"name": "projection-admission", "module": "NativeProjectionAdmission", "faults": ["omit-field", "skip-callee", "emit-unstable"], "scope": "finite formal field, transitive callee and stable-pass model"}
   ],
   "check_pure_summaries_tlc": [
+    {"name": "local-effects", "module": "NativeLocalEffects", "faults": ["owner", "share", "stale-guard", "split", "order", "argument", "frozen", "dispatch"], "scope": "local assignments, lazy allocation on two receivers, prior values, shared identity, frozen receivers and dispatch"},
+    {"name": "ordered-effects", "module": "NativeOrderedEffects", "faults": ["stale", "false-alias", "swap", "late-snapshot", "leak", "drop-raise"], "scope": "ordered field and table writes, aliases, snapshots, rollback and exceptional exits"},
+    {"name": "effect-intervals", "module": "NativeEffectIntervals", "faults": ["nil-is-missing", "ignore-freeze", "ignore-hook", "ignore-alias", "resume-after-raise", "hoist"], "scope": "resume after a call, Hash membership, alias writes, overridden methods, frozen deletes and exceptional exits"},
+    {"name": "staged-effects", "module": "NativeStagedEffects", "faults": ["reuse", "parent", "stale-field", "stale-element", "collapse-keys", "leak-prefix", "ignore-frozen"], "scope": "nested allocation, aliases of receivers and Hash keys, discard a plan before replaying a raising prefix"},
+    {"name": "partial-evaluation", "module": "NativePartialEvaluation", "faults": ["ignore-alias", "ignore-write", "ignore-dispatch", "drop-raise", "first-argument", "share-fresh"], "scope": "field dependencies, alias edits, normal and exceptional exits, residual inputs and fresh result identity"},
     {"name": "pure-summaries", "module": "NativePureSummaries", "faults": ["caller-state", "opaque-truth", "ignore-overlay", "ignore-request-world", "ignore-signature", "ignore-attempt-budget"], "scope": "two passes with shared successful proofs, call signatures, probe budgets and current saved-state checks", "invariants": ["Agreement", "AttemptDiscipline"], "workers": 2}
   ],
   "check_rack_response_tlc": [

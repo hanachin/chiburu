@@ -1133,6 +1133,7 @@ fn analyze_entry(
     {
         let registry = native.borrow();
         total_work.charge(visits, registry.branch_forks, registry.body_analyses);
+        total_work.record_retries(&registry.reuse.retry);
     }
     if !admission.borrow().input_sets_disabled {
         let mut pass = admission.borrow_mut();

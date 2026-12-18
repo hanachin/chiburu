@@ -91,6 +91,13 @@ TLC は各モデルの `Init` と `Next` で定めた有限の状態を探索し
 | --- | --- | --- |
 | [解析の反復](../src/application.rs) | `NativeRecursiveDiscovery`、`request-discovery`、`check_analysis_algorithms_tlc` | 解析のやり直し、分岐、途中再開、ヒープ文字列、呼び出し先への需要伝搬。訪問数、パス数、必要なフィールドと見積もり |
 | [入力の分割](../src/recursive_methods/input_sets/minimum.rs) | `check_graph_partition_tlc`、`check_partition_search_tlc` | 別名参照、循環、比較結果、列ごとの容量、探索予算。特殊化数、列の検査数、再解析の費用 |
+| [ローカルな生成と書き込み](../spec/NativeLocalEffects.tla) | `check_pure_summaries_tlc` | 2回の呼び出しで、レシーバーの別名、遅延生成、書き込み前の値、参照の同一性、凍結とメソッドの上書きを照合 |
+| [子オブジェクトと更新の反映](../spec/NativeStagedEffects.tla) | `check_pure_summaries_tlc` | 子から親への参照、別名を通したフィールドと Hash の読み書き、凍結済みの表への書き込みで例外が起きるまでの更新 |
+| [呼び出しをまたぐ更新](../spec/NativeEffectIntervals.tla) | `check_pure_summaries_tlc` | 呼び出し後の再開、別名経由の変更、キーの不在と nil、上書きされたメソッド、凍結、例外時の順序 |
+| [複数の共有先への操作](../spec/NativeOrderedEffects.tla) | `check_pure_summaries_tlc` | フィールドの変更前後の値、別名、Hash への保存順、検証に失敗したときの取り消しと例外 |
+| [再解析のキュー](../spec/NativeDependencyWorklist.tla) | `check_graph_partition_tlc` | 3関数の全有向グラフで、暫定結果が空の呼び出し、例外、途中で到達する呼び出し、ヒープだけの変化を含め、全体を反復する方法と結果と本体の訪問数を比較 |
+| [呼び出し元の再試行](../spec/NativeCallerRetry.tla) | `check_graph_partition_tlc` | 子の解析条件の変化と呼び出し元だけの変化を区別し、現在の引数、書き込み先、脱出先、ヒープ情報と解析回数を照合 |
+| [特殊化をまたぐ区間の共有](../spec/NativeSourceIntervals.tla) | `check_graph_partition_tlc` | 2回の呼び出しの参照先、フィールド値、エンコーディング、オーバーライド、書き込み、例外と脱出先を照合。モデル内での本体数を別名関係と呼び出し先の組み合わせの数と比較 |
 | [Ruby の呼び出し](../src/call_prefix.rs) | `check_ruby_shortcuts_tlc` | 読み出し、空の反復、条件付き呼び出し、引数と代入の共通部分、正規表現のトライ。省ける処理と表のサイズ |
 | [配列](../src/wasm/array_tuples.rs)と[入力](../src/wasm/request_index.rs) | `check_lowering_algorithms_tlc` | 配列のコピー、名前の照合、索引のバイト数 |
 | [Wasm の書き換え](../src/wasm_compact/) | `check_wasm_rewrites_tlc` | 定数、ローカル変数、スタック、不要な引数と結果、述語、インライン化。対象部分のバイト数と命令数 |

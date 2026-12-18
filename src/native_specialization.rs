@@ -12,20 +12,35 @@ pub(crate) type Guards = BTreeMap<usize, bool>;
 
 #[derive(Default)]
 pub(crate) struct Specializations {
+    uniform: BTreeMap<usize, BTreeMap<ExprId, i64>>,
     by_event: BTreeMap<u32, (usize, usize)>,
     pub(crate) by_function: BTreeMap<usize, Vec<Guards>>,
 }
 
 impl Specializations {
     pub(crate) fn for_plan(plan: &Plan) -> Self {
-        if std::env::var("CHIBURU_NATIVE_CALL_SPECIALIZATION").as_deref() != Ok("1") {
+        let specialize = std::env::var("CHIBURU_NATIVE_CALL_SPECIALIZATION").as_deref() == Ok("1");
+        if !specialize && !plan.native_functions.iter().any(|f| f.projected_object_inputs()) {
             return Self::default();
         }
         let arena = plan.expressions.borrow();
+        let mut result = Self::default();
         let mut events = BTreeMap::new();
         let mut visit = |action: &Action| {
             let Action::NativeCall { function, event, args, trace, .. } = action else { return };
             let function = &plan.native_functions[*function];
+            if function.projected_object_inputs() {
+                // Intersect across *all* incoming edges, including calls from
+                // other outlined bodies. A later disagreement is permanent.
+                let constants = if args.len() + 1 == function.parameters.len() {
+                    function.parameters.iter().copied().zip(args).filter_map(|(p, arg)|
+                        if let Value::Integer(_) = arg { Some((p, arg.small().ok()?)) } else { None }
+                    ).collect::<BTreeMap<_, _>>()
+                } else { BTreeMap::new() };
+                result.uniform.entry(function.id).and_modify(|old|
+                    old.retain(|p, n| constants.get(p) == Some(n))).or_insert(constants);
+            }
+            if !specialize { return; }
             let candidate = function.body.as_ref().filter(|body| body.nodes.len() <= 256)
                 .and_then(|body| {
                     let guards = guards(&arena, body, &function.parameters, args, trace);
@@ -52,7 +67,7 @@ impl Specializations {
                 groups.entry(function).or_default().entry(guards).or_default().push(event);
             }
         }
-        let mut result = Self::default();
+        result.uniform.retain(|_, constants| !constants.is_empty());
         for (function, groups) in groups {
             let mut groups: Vec<_> = groups.into_iter().collect();
             // Bound code growth, preferring guard sets shared by more calls.
@@ -66,12 +81,36 @@ impl Specializations {
         result
     }
 
+    // A wide input contract is useful during the solve. Once all callers
+    // are known, a projected return may still reduce to a single integer.
+    pub(crate) fn integer_return(&self, arena: &Expressions, function: usize, value: &Value) -> Option<Value> {
+        let inputs = self.uniform.get(&function)?;
+        if expr::types(value) != Some(Types::INT) { return None; }
+        let n = integer(arena, inputs, value, &mut 48)?;
+        Some(Value::int(n))
+    }
+
     pub(crate) fn target(&self, function: usize, event: u32) -> Option<usize> {
         let &(owner, variant) = self.by_event.get(&event)?;
         (function == owner).then_some(variant)
     }
 
     pub(crate) fn sites(&self) -> usize { self.by_event.len() }
+}
+
+fn integer(arena: &Expressions, inputs: &BTreeMap<ExprId, i64>, value: &Value, fuel: &mut usize) -> Option<i64> {
+    *fuel = fuel.checked_sub(1)?;
+    let Value::Dynamic { id, .. } = value else { return value.small().ok(); };
+    if let Some(n) = inputs.get(id) { return Some(*n); }
+    let Expr::Apply { op, args } = arena.nodes.get(id.0 as usize)? else { return None };
+    let mut eval = |arg| integer(arena, inputs, arg, fuel);
+    let n = match (op, args.as_slice()) {
+        (PureOp::BoundedInteger { .. } | PureOp::KnownIntegers(_), [arg]) => eval(arg)?,
+        (PureOp::Add, [a, b]) => eval(a)?.checked_add(eval(b)?)?,
+        (PureOp::Subtract, [a, b]) => eval(a)?.checked_sub(eval(b)?)?,
+        _ => return None,
+    };
+    (crate::integer_limits::MINIMUM..=crate::integer_limits::MAXIMUM).contains(&i128::from(n)).then_some(n)
 }
 
 fn guards(arena: &Expressions, body: &Plan, formals: &[ExprId], args: &[Value], trace: &Value) -> Guards {
@@ -147,6 +186,26 @@ fn evaluate(arena: &Expressions, inputs: &BTreeMap<ExprId, &Value>, value: &Valu
 mod tests {
     use super::*;
     use crate::ids::NodeId;
+
+    #[test]
+    fn projected_integer_returns_need_every_operand_and_a_representable_result() {
+        let mut arena = Expressions::default();
+        let mut param = || arena.fresh(Expr::Parameter {
+            encoding: None, valid: false, pair: None, private_pair: false,
+        }, Types::INT);
+        let (a, b) = (param(), param());
+        let (Value::Dynamic { id: x, .. }, Value::Dynamic { id: y, .. }) = (&a, &b) else { unreachable!() };
+        let sum = arena.intern(Expr::Apply {
+            op: PureOp::Add, args: vec![a.clone(), b.clone()],
+        }, Types::INT);
+        let mut calls = Specializations::default();
+        calls.uniform.insert(0, BTreeMap::from([(*x, 21)]));
+        assert_eq!(calls.integer_return(&arena, 0, &sum), None);
+        calls.uniform.get_mut(&0).unwrap().insert(*y, -9);
+        assert_eq!(calls.integer_return(&arena, 0, &sum), Some(Value::int(12)));
+        calls.uniform.get_mut(&0).unwrap().insert(*y, crate::integer_limits::MAXIMUM as i64);
+        assert_eq!(calls.integer_return(&arena, 0, &sum), None);
+    }
 
     #[test]
     fn two_callers_choose_different_arms_of_the_same_analyzed_plan() {

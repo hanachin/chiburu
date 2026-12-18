@@ -63,6 +63,85 @@ A `native` function in [src/recursive_methods.rs](../src/recursive_methods.rs) i
 
 The analyzer retries locally when it can supply missing information there. When changes to function boundaries or shared representations invalidate the assumptions of a pass, `analyze_passes` starts again from the entry point. [src/recursive_methods/restart.rs](../src/recursive_methods/restart.rs) checks dependencies to determine which groups of functions remain reusable. [src/pure_summaries.rs](../src/pure_summaries.rs) reuses results of calls proven free of side effects.
 
+### Which callers need another analysis?
+
+Suppose `A` calls `B` and `C`, and `B` calls `D`. When `D` gains a possible exception, the analyzer revisits `B`. If `B` handles the exception and reports the same result and effects to its callers, propagation stops there. The change to `D` leaves `C` alone.
+
+The [worklist](../src/recursive_methods/dependencies.rs) records the readers of each provisional specialization. Observing that a call has no normal exit yet counts as a dependency, even if the call disappears from the plan. Rebuilding a body replaces its previous edges with the reads on the new paths. Readers later in the current round can run immediately. Earlier readers and self edges go into the next round. Several updates to one reader share a queue entry. The same rule handles mutual recursion.
+
+The observed result includes returns, exceptions, nonlocal exits, environment keys, cell requirements and forwarded writes. For string encodings and frozen status in the shared heap, the analyzer records each query, its answer and its readers. A change to heap facts triggers one check per distinct query. A changed answer wakes its readers even when the writer returns the same result. The analyzer also checks shared assumptions such as expression metadata and function identities. Bodies remain private until convergence and validation of their callees.
+
+A caller may need an additional field after analyzing several children. A [local retry](../src/recursive_methods/retry.rs) can retain multiple completed groups in the same pass. For a call across groups, the referenced function must still occupy the same slot with the same incarnation. A dependency on a provisional parent prevents replay. Retention requires at least 1,024 instruction visits and an expression range of at most 32,768 entries per group.
+
+On reaching the call again, the analyzer checks argument types, field layout, exception context, dispatch, admission decisions for the methods consulted, and heap and expression facts. For older strings, it checks escape status only where the child inspected it. A match restores the heap facts established by the child and builds the call with the current arguments and write destinations. A mismatch triggers ordinary analysis.
+
+### Evaluating the known part of a call
+
+```ruby
+def price(quantity)
+  rate = @settings.multiplier * 30
+  rate * quantity + 1
+end
+```
+
+Suppose `multiplier` reads a field initialized to 4. If the analyzer can bound the request's integer `quantity` tightly enough to rule out overflow, [partial evaluation](../src/memo_summaries.rs) computes a rate of 120 at build time. Each call retains the expression `120 * quantity + 1`.
+
+Ordinary method analysis and partial evaluation [observe the same field operations](../src/projection_reads.rs). An isolated probe records reads and writes on the initialized heap by [object identity and field name](../src/projection_reads/dependencies.rs). Writing `@multiplier` through an alias invalidates the rate. Changing only `@trace` allows reuse. Copying all the fields with `dup` creates a dependency on the whole instance.
+
+For lazy initialization written with `@table ||= build` or an early return, the probe records the return value and writes along the path it took. The [result graph](../src/memo_summaries/graph.rs) binds each call's operands and allocates fresh objects before connecting their references. This preserves cycles and aliases. A later call in the same request sees the updated field.
+
+The probe can leave bounded integer and boolean arguments for runtime. It can also borrow a reproducible graph of ordinary request-local instances if they remain unchanged and their references do not escape. Runtime branches, operations that may raise, and changes to methods or constants can prevent reuse. In that case the analyzer processes the original call. A [bounded TLC model](../spec/NativePartialEvaluation.tla) checks dependency changes, argument rebinding and fresh identities.
+
+### Partially evaluating request-local allocations and writes
+
+```ruby
+def attach(item)
+  @previous = @items
+  @items ||= [item]
+  @mirror = @items
+end
+```
+
+The [local effects analysis](../src/block_reuse/effects.rs) derives a graph connecting arguments, field reads, fresh values, writes and the return value. In this example, `@previous` receives the old value. Both `@mirror` and the return value refer to the array that `@items` holds after the call. A later invocation that needs a new array gets its own instance.
+
+The same method can receive two references to one object on one call and two distinct objects on the next.
+
+```ruby
+def attach_to(left, right, key, text)
+  child = Entry.new(self, text)
+  left.item = child
+  @index[key] = right.item
+  @index[key]
+end
+```
+
+The [per-call plan](../src/block_reuse/effects/plan.rs) assigns temporary numbers to fresh values and records writes in order. With simple accessors, `right.item` refers to the child if `left` and `right` alias. Otherwise it reads the current field of `right`. A Hash read can likewise use the latest write to the same table and key. Even when the key bytes determine the result, the plan preserves the request-local identity of a string captured at initialization for later uses. Once all checks pass, the analyzer allocates each numbered value once and applies the writes. The child can refer to its parent and several references can designate the same child.
+
+The analyzer caches the steps for each IREP, argument count and previously selected dispatch arm. It considers up to eight forward paths in methods of at most 64 instructions on ordinary instances. It follows `new` when it can verify ordinary allocation and a Ruby initializer. Each outer path has a budget of 256 nodes including nested attempts, with at most eight nested constructors. Small request-local Hashes can use symbols and known ASCII strings with verified key comparison. The plan can reuse [read-only predicates](../src/read_predicates.rs) for branch decisions. If a pending write could affect the test, the analyzer returns to the original instructions before consulting a stale field or table.
+
+For example, in `@sizes[:total] = items.map(&:bytesize).reduce(0, :+).to_s`, the analyzer can [sum byte lengths directly](../src/array_symbol.rs) for an ordinary array of strings. It checks method dispatch, element types, integer bounds and whether any other operation can see the intermediate array. Unknown lengths remain runtime expressions. Each call gets its own result string.
+
+When a whole method cannot be summarized, the analyzer can apply the same plan to [an interval starting at the current instruction](../src/block_reuse/effects/interval.rs). An interval stays within one handler scope and respects continuation boundaries. An unknown call runs in its original frame. Analysis can resume with the registers and heap visible on return. If a store could raise, as on a frozen receiver, following the original instructions preserves all updates preceding the exception.
+
+```ruby
+a.x = 1
+result = yield(a)
+a.y = a.x + 1
+a.z = result
+```
+
+If the block returns with `a.x` still known to be the integer 1 and `+` has its built-in meaning, the analyzer can assign 2 to `a.y`. If an alias changed `a.x` to 9, it can assign 10. Neither calculation needs the value of `result`. If the current field value is unknown, the read and addition remain in the runtime program.
+
+Read-only intervals and updates share the same plan and checks. Only registers read before assignment are inputs. If a guard fails, the analyzer can use a verified prefix and return to the source at the next instruction. The plan's node budget splits long straight-line sequences into separate intervals.
+
+For small ordinary arrays the analyzer checks the copy hooks before combining `dup` with a subsequent `shift` or `pop`. Removing an element changes the copy as seen through every alias of that copy. The original array retains all its references.
+
+[Ordered observations and postconditions](../src/hash_read_facts.rs) can supply known values for shared fields and Hash entries. [Write analysis](../src/argument_writes.rs) translates argument positions through calls and discards facts that a write through an alias could invalidate. A nil lookup alone cannot eliminate `delete`. The analyzer needs proof that the key is absent, the table is mutable and neither comparison nor deletion invokes custom code.
+
+A plan can contain several ordered accesses. For example, it can save a field, replace its value, then store the new value in a Hash. The first read keeps the original value. The next read can reuse the value written to the field. Before sharing an array, the analyzer applies prior allocations and writes to a provisional state and binds all aliases to the same array. It publishes the state and the remaining runtime operations together once the guards succeed. The analyzer discards writes and expressions from a rejected path. It tries another method path when a known guard selects a different arm.
+
+For adjacent `dup.freeze` on a string argument during initialization, the analyzer verifies built-in dispatch including copy hooks and retains the copy at the point of freezing. The manifest entry `pure_summaries.local_effects` counts initializers, methods, conditional paths, fresh values, nested instances, accessors, field updates, Hash reads and writes, and calls to `to_str` that preserve string identity. It also records completed intervals (`intervals`), composed tests (`predicates`), fused sums (`reductions`) and omitted deletions (`absent_deletes`). The counters `array_copies` and `array_edits` track array operations. The counters `ordered_hashes` and `ordered_cells` track ordered accesses to shared storage. A Hash read used only by the next branch can still disappear if the successor is known. The manifest also counts plans with multiple runtime operations (`ordered_sequences`), shortened intervals (`prefixes`) and folded integer additions and subtractions (`integer_ops`).
+
 ### Object fields needed by delegated calls
 
 Suppose `show(a, b)` calls `render(b.profile, a)` and `render` reads `@name` on its first argument. If `profile` reads `@profile`, then `show` needs `@profile.@name` on its second argument. The [callee analysis](../src/projection_reads/callees.rs) follows Ruby methods forward using the actual receiver classes. It then traces reads back through the argument and field mappings at each call to find the paths needed at the entry.
@@ -85,7 +164,13 @@ Suppose a field in the caller admits `1, 2, 3` and the last assignment set it to
 
 [Input set analysis](../src/recursive_methods/input_sets.rs) records the receiver and arguments of each call together, including calls that reused a body. [Graph normalization](../src/projection_reads/inputs.rs) uses the paths the method reads or writes and the indices assigned to objects within that call. For example, `f(a, a)` and `f(a, b)` have different graphs when `a` and `b` are distinct, even with equal field values. Cycles, classes, frozen state, missing fields and explicit `nil` are also significant.
 
-For a fixed graph structure and call context, each row holds the values that can vary together. Read-only integer and boolean fields become parameters only when they differ within the group. More than six read-only integers can use a bounded interval. Strings with different encodings can share a body when the runtime can read the encoding. Existing shared cells retain their contracts.
+For a fixed graph structure and call context, each row holds the values that can vary together. When grouping observed rows, the analyzer turns differing read-only integers and booleans into parameters. More than six read-only integers can use a bounded interval. Strings with different encodings can share a body when the runtime can read the encoding. Existing shared cells retain their contracts.
+
+Consider `return left.child.value if key == "first"`. The key selects a branch and the field supplies the result. [Input use analysis](../src/recursive_methods/input_sets/outputs.rs) tracks which arguments and fields reach each register, taking the union at joins. If no field feeds a decision and all varying fields are read-only integers in the signed 32-bit range, the first analysis can already use parameters covering that range. For string arguments used only for equality, each comparison can use the actual string's runtime encoding.
+
+This shortcut covers a subset of fixed-arity methods without loops or handlers. Values outside the range and writable cells go through ordinary input set analysis. Cycles, aliases, active exceptions and exit targets still participate in matching. When the first pass shares the body, partitioning it needs no separate pass from the entry point.
+
+Widening early can hide a constant even when every caller passes the same value. [Wasm generation](../src/native_specialization.rs) checks calls to the projected body from the entry point, other functions and iterations. Integers that agree at every site can simplify additions and subtractions in a return value, subject to the tagged integer range. The calls retain their effects and exceptional exits.
 
 Suppose a method tests `@status >= 400` and assigns `500` on another path. With initial values of `409` and `411`, the test is true both before and after the write. For fresh cells, the analyzer can check both calls with the candidate set `409, 411, 500`. An initial value of `201` stays in a separate group because the test can give either result. Each object keeps its own value and storage.
 
@@ -131,6 +216,10 @@ For Sinatra filters and responses, the analyzer inspects the Ruby method body an
 
 ## Reusing analysis results across specializations
 
+Two specializations may both read `left.child.value` before handling different exceptions. [Source intervals](../src/block_reuse/effects/interval.rs) share the operations for the read. Their inputs are entry registers or the results of earlier operations in the interval. Each application resolves the methods on the current objects and reads the current fields. For comparison to a string literal, the analyzer checks the built-in `String#==` and creates the literal at that use.
+
+An interval can include writes when the analyzer can preserve the order of reads and writes. The plan's node budget splits long intervals. Branches, unknown calls, changes in handler coverage and analysis boundaries end an interval. Each activation keeps its own rescue, ensure and block exit targets.
+
 When the initialization snapshot and IREP map are unchanged, [src/admission.rs](../src/admission.rs) shares the results of comparing method bodies against the reference implementations of built-in operations. It records dependencies on child IREPs and fixed call targets. Each path checks those dependencies before using the operation.
 
 [src/effect_join.rs](../src/effect_join.rs) shares the continuation after a branch. For example, calling a closure on just one path can restore a frame for variables saved at initialization. If [src/capture.rs](../src/capture.rs) verifies that the cells still hold their original values and no reference to the frame survives, the paths can agree even though only one restored the frame. Discarding a restored string reference also requires proof that the string was neither mutated nor frozen and that no callee retained it. Writes stay on their original paths. Different exception or block exit targets keep paths separate.
@@ -142,6 +231,10 @@ A join can preserve a type without preserving a value. For example, if each path
 ## Measuring analysis work
 
 A smaller partition can take more work to discover. The [work ledger](../src/convergence.rs) in `native_admission.work` counts every entry pass, including retries and optional replays even when the compiler discards the result. `work_attempts` gives the breakdown by pass. `analysis_instruction_visits` covers only the selected pass.
+
+In the selected pass, `native_body_reuse.dependency_edges` counts registrations of provisional reads, including replacements. `changed_summaries` counts invalidated observations. Set `CHIBURU_STATIC_NATIVE_REUSE=0` to run full rounds and disable native replay across retries and passes.
+
+In `work_attempts[].caller_retry`, `later_hits` counts hits on groups after the first one and is included in `hits`. The `misses` map gives the reasons for declining reuse. Each hit adds the group's original visit count to `recorded_visits`. Compare cumulative visits across all passes to measure the actual change.
 
 Set `CHIBURU_GRAPH_PARTITIONS=0` to build with input graph partitioning disabled. The manifest records this setting in `graph_partitions_enabled`. [Optimization models](optimization-models.md) describes the bounds on partitions and analysis work and gives examples of increases in Wasm size or executed instructions.
 
@@ -172,6 +265,8 @@ Build with `CHIBURU_STATIC_VERBOSE=1` to trace changes in the number of exceptio
 | --- | --- |
 | `execution_backend`, `entry_fallback`, `runtime_dynamic_imports` | Check the backend first. With `--auto`, a static analysis refusal or exhausted budget can lead to another execution strategy in [src/returning_boundary/](../src/returning_boundary/). Ordinary host calls appear in `host_imports`. |
 | `native_admission` | `passes` counts passes in the selected admission round. `fields.reads` and `fields.writes` record paths. `projection_retries` and `environment_batches` describe work to supply missing dependencies. |
+| `pure_summaries.source_intervals` | `sites` counts distinct start positions used. `uses` includes the first application. `source_instructions` totals the source lengths of those applications. Other transfers can already combine instructions, so this total differs from visits saved. |
+| `pure_summaries.memoized_writes` | `uses` counts applications during analysis and `hits` counts applications of cached proofs. `residual_uses` counts applications with runtime arguments, `disjoint_uses` counts applications despite writes to unrelated fields, and `context_misses` counts failed dependency checks. |
 | `native_recursive_functions[]` | Compare `arguments`, `instance_projection`, `environment_dependencies`, `return_types`, `exceptions`, and `fixed_point_passes` by `record`. When present, `forwarded_exception_cause` is the zero-based index of the argument whose cause type stays with the caller. Analysis functions need not correspond one-to-one to final Wasm functions. |
 | `control_nodes` and `emitted_control_nodes`, `expression_nodes` and `live_expression_nodes` | Compare the graph constructed during analysis with the portion needed for emission. [src/cfg_sharing.rs](../src/cfg_sharing.rs) shares identical continuations. |
 | `wasm_bytes` | This measures `application.wasm` at this stage. Measure `static/release/app.wasm` for the deployed size after further optimization. |
