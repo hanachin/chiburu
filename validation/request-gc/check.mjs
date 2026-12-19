@@ -78,10 +78,11 @@ const stop = observeInstances({
   },
 });
 const url = "https://blog.example/api/articles";
+const fields = {CONTENT_TYPE: "application/json"};
 const decoder = new TextDecoder();
 const article = i => ({slug: "post-" + i, title: "沖縄 " + i, body: "🍓".repeat(1997) + "/" + i});
 const send = (app, row) => app.fetch(new Request(url, {method: "POST"}), {
-  fields: {PATH_INFO: "/api/articles"}, body: Buffer.from(JSON.stringify(row)),
+  fields, body: Buffer.from(JSON.stringify(row)),
 });
 
 try {
@@ -194,7 +195,7 @@ try {
       return {success: true, results: rows, meta: {changes: 0, last_row_id: i + 1}};
     }}; }};
     const app = await instantiate(module, {databases: {DB}});
-    const response = await app.fetch(new Request(url));
+    const response = await app.fetch(new Request(url), {fields});
     assert.equal(response.status, 200);
     assert.deepEqual(JSON.parse(decoder.decode(await response.arrayBuffer())), rows);
   };

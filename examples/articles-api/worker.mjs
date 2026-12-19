@@ -5,6 +5,7 @@ import {instantiate} from "./build/static/release/app.mjs";
 await instantiate(wasm);
 
 const articlesPath = "/api/articles";
+const jsonType = "application/json";
 const bodyLimit = 32 * 1024;
 
 async function readBody(stream) {
@@ -45,7 +46,7 @@ export default {
     let body = new Uint8Array();
     if (path === articlesPath && request.method === "POST") {
       const type = request.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
-      if (type !== "application/json") {
+      if (type !== jsonType) {
         return Response.json({error: "expected_application_json"}, {status: 415});
       }
       body = await readBody(request.body);
@@ -54,7 +55,8 @@ export default {
 
     try {
       const app = await instantiate(wasm, {databases: {DB: env.DB}});
-      return await app.fetch(request, {fields: {PATH_INFO: path}, body});
+      // Rack receives a JSON-only body stream, empty outside the create route.
+      return await app.fetch(request, {fields: {PATH_INFO: path, CONTENT_TYPE: jsonType}, body});
     } catch (error) {
       console.error(error);
       return new Response(request.method === "HEAD" ? null : '{"error":"internal_error"}',

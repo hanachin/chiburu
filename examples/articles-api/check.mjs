@@ -50,19 +50,26 @@ try {
   await check(collection, 405, {error: "method_not_allowed"}, {method: "DELETE"}, {allow: "GET, HEAD, POST"});
   await check(detail, 405, {error: "method_not_allowed"}, post(article), {allow: "GET, HEAD"});
   await check(collection, 415, {error: "expected_application_json"}, {method: "POST", body: "{}"});
+  await check(collection, 415, {error: "expected_application_json"}, {
+    ...post(article), headers: {"Content-Type": "application/x-www-form-urlencoded"},
+  });
   await check(collection, 413, {error: "payload_too_large"}, {...post(article), body: " ".repeat(32769)});
   await check(collection, 400, {error: "invalid_json"}, {...post(article), body: "{"});
   await check(collection, 400, {error: "invalid_json"}, {...post(article), body: new Uint8Array([123, 255])});
-  const unicode = {slug: "unicode", title: "\uFEFF題", body: "\uFEFF本文\u0000"};
-  await check(collection, 201, unicode, {...post(unicode), body: "\uFEFF" + JSON.stringify(unicode)});
+  const unicode = {slug: "unicode", title: "\uFEFF題", body: "\uFEFF本文\u0000&a=1+2%ZZ"};
+  await check(collection, 201, unicode, {
+    method: "POST", headers: {"Content-Type": "Application/JSON; charset=UTF-8"},
+    body: "\uFEFF" + JSON.stringify(unicode),
+  });
   await check(`${collection}/unicode`, 200, unicode);
-  const reordered = {...article, slug: "reverse-order"};
+  const reordered = {...article, slug: "reverse-order", body: " " + "沖縄".repeat(1333) + " "};
   await check(collection, 201, reordered, post({body: reordered.body, title: reordered.title, slug: reordered.slug}),
     {location: `${collection}/${reordered.slug}`});
+  await check(`${collection}/${reordered.slug}`, 200, reordered);
 
   for (const bad of [null, [], "article", {...article, extra: "x"}, {...article, slug: "Upper"},
     {...article, title: 12}, {...article, body: {text: article.body}},
-    {...article, body: " \t\n"}, {...article, title: "題".repeat(67)}, {...article, body: "x".repeat(8001)},
+    {...article, body: " ".repeat(8000)}, {...article, body: " \t\n"}, {...article, title: "題".repeat(67)}, {...article, body: "x".repeat(8001)},
     {title: article.title, body: article.body}]) {
     await check(collection, 422, {error: "expected_article_fields"}, post(bad));
   }

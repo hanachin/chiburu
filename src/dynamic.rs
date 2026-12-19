@@ -157,6 +157,29 @@ fn address_text(m: &Machine) -> Value {
     arena.fresh(Expr::AddressText(token), Types::BYTES)
 }
 
+fn known_text_test(m: &Machine, op: &PureOp, values: &[Value]) -> Option<Value> {
+    let [left, right] = values else { return None };
+    if !matches!(op, PureOp::Equal | PureOp::StartsWith | PureOp::EndsWith | PureOp::Include)
+        || expr::types(left) != Some(Types::BYTES) || expr::types(right) != Some(Types::BYTES)
+    {
+        return None;
+    }
+    let a = crate::request_environment::text_bytes(m, left);
+    let b = crate::request_environment::text_bytes(m, right);
+    if a.is_none() && b.is_none() { return None; }
+    let arena = m.expressions.borrow();
+    let left = a.or_else(|| arena.literal_bytes(left).map(Into::into))?;
+    let right = b.or_else(|| arena.literal_bytes(right).map(Into::into))?;
+    if !left.is_ascii() || !right.is_ascii() { return None; }
+    Some(Value::Bool(match op {
+        PureOp::Equal => left == right,
+        PureOp::StartsWith => left.starts_with(&right),
+        PureOp::EndsWith => left.ends_with(&right),
+        PureOp::Include => right.is_empty() || left.windows(right.len()).any(|part| part == right.as_slice()),
+        _ => unreachable!(),
+    }))
+}
+
 pub fn send(
     m: &mut Machine,
     receiver: &Value,
@@ -1028,11 +1051,10 @@ pub fn send(
                 if crate::expr::types(&value).is_none() || crate::expr::types(&args[0]).is_none() {
                     return Err("Array#include? equality needs scalar lowering".into());
                 }
-                let test = m.expressions.borrow_mut().apply(
-                    PureOp::Equal,
-                    vec![value, args[0].clone()],
-                    Types::BOOL,
-                );
+                let values = vec![value, args[0].clone()];
+                let test = known_text_test(m, &PureOp::Equal, &values).unwrap_or_else(|| {
+                    m.expressions.borrow_mut().apply(PureOp::Equal, values, Types::BOOL)
+                });
                 result = m
                     .expressions
                     .borrow_mut()
@@ -1507,33 +1529,13 @@ pub fn send(
         }
         _ => return Err(format!("symbolic method not implemented: {rt:?}#{name}").into()),
     };
-    if matches!(op, PureOp::Equal | PureOp::StartsWith | PureOp::EndsWith | PureOp::Include)
-        && values.len() == 2 && values.iter().all(|value| expr::types(value) == Some(Types::BYTES))
-    {
-        let a = crate::request_environment::text_bytes(m, &values[0]);
-        let b = crate::request_environment::text_bytes(m, &values[1]);
-        if a.is_some() || b.is_some() {
-            let arena = m.expressions.borrow();
-            let left = a.or_else(|| arena.literal_bytes(&values[0]).map(Into::into));
-            let right = b.or_else(|| arena.literal_bytes(&values[1]).map(Into::into));
-            if let (Some(left), Some(right)) = (left, right) {
-                if left.is_ascii() && right.is_ascii() {
-                    let test = match op {
-                        PureOp::Equal => left == right,
-                        PureOp::StartsWith => left.starts_with(&right),
-                        PureOp::EndsWith => left.ends_with(&right),
-                        PureOp::Include => right.is_empty() || left.windows(right.len()).any(|part| part == right.as_slice()),
-                        _ => unreachable!(),
-                    };
-                    return Ok(Some(Value::Bool(test)));
-                }
-            }
-        }
+    if let Some(result) = known_text_test(m, &op, &values) {
+        return Ok(Some(result));
     }
     if matches!(op, PureOp::CharacterLength | PureOp::ByteSize | PureOp::Empty)
         && expr::types(&values[0]) == Some(Types::BYTES)
     {
-        if let Some(bytes) = crate::request_environment::text_bytes(m, &values[0]).filter(|bytes| bytes.is_ascii()) {
+        if let Some(bytes) = crate::request_environment::known_ascii(m, &values[0]) {
             return Ok(Some(if matches!(op, PureOp::Empty) {
                 Value::Bool(bytes.is_empty())
             } else {

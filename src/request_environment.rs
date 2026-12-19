@@ -262,6 +262,13 @@ pub(crate) fn text_bytes(machine: &Machine, value: &Value) -> Option<Rc<Vec<u8>>
     None
 }
 
+/// Only the present arm can use the byte constraint as a String value.
+/// ASCII content is valid in every supported String encoding.
+pub(crate) fn known_ascii(machine: &Machine, value: &Value) -> Option<Rc<Vec<u8>>> {
+    if crate::expr::types(value) != Some(Types::BYTES) { return None; }
+    text_bytes(machine, value).filter(|bytes| bytes.is_ascii())
+}
+
 pub(crate) fn header_input(machine: &Machine, key: Rc<str>, value: &Value) -> Input {
     let known = text_bytes(machine, value).or_else(|| {
         let arena = machine.expressions.borrow();

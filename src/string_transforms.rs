@@ -72,6 +72,16 @@ pub(crate) fn send(
         verify(m, "String", "__core_ruby_string_lstrip", true)?;
         verify(m, "String", "__core_ruby_string_rstrip", true)?;
     }
+    // A no-op bang method still checks frozen state above. It leaves the
+    // original object and its byte constraint intact and returns nil.
+    if mutating && crate::request_environment::known_ascii(m, receiver).is_some_and(|bytes| match op {
+        PureOp::RStrip => !bytes.last().is_some_and(|b| matches!(*b, 0 | b'\t'..=b'\r' | b' ')),
+        PureOp::Downcase => !bytes.iter().any(u8::is_ascii_uppercase),
+        PureOp::Upcase => !bytes.iter().any(u8::is_ascii_lowercase),
+        _ => false,
+    }) {
+        return returning(m, Value::Nil, destination);
+    }
     if case && !branch_facts::valid_content(m, &m.expressions.borrow(), receiver) {
         let test = m.expressions.borrow_mut().apply(
             PureOp::ValidEncoding, vec![receiver.clone()], Types::BOOL,

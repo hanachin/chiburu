@@ -504,7 +504,7 @@ class NativeRiteTest < Minitest::Test
         assert_equal 403, response.first
         assert_equal ['Access required'], response.last
       else
-        assert_equal 'ArticlesJSONInput', box.eval('NativeRiteRuntime.app.class.name')
+        assert_equal 'Cloudflare::Rack', box.eval('NativeRiteRuntime.app.class.name')
         assert_equal({'slug'=>'one'}, box.eval('ArticlesAPI.routes["GET"].last.first.params("/api/articles/one")'))
       end
       assert box.eval('Rack.const_defined?(:Multipart, false)')

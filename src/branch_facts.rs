@@ -313,6 +313,7 @@ pub(crate) fn field_implication(m: &Machine, arena: &Expressions, test: &Value) 
 /// Source of an ASCII fact may be a substring or a private copy of the field.
 /// Expression IDs retain the original bytes even after aliases are updated.
 pub(crate) fn ascii_content(m: &Machine, value: &Value) -> bool {
+    if crate::request_environment::known_ascii(m, value).is_some() { return true; }
     let arena = m.expressions.borrow();
     crate::ascii_outputs::proven(&arena, value, |id| {
         let field_id = matches!(arena.nodes[id.0 as usize], Expr::Field(_));

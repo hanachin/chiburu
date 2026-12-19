@@ -53,6 +53,8 @@ POSTには `slug`、`title`、`body` の3つの文字列を指定します。キ
 
 ## 実装と動作確認
 
+Workerは記事作成時に本文を読む前にメディア型を検査し、`application/json` だけを受け付けます。Rackに渡す `CONTENT_TYPE` は、ほかのルートで渡す空の入力も含めて `application/json` に固定します。この条件からコンパイラがフォーム解析を省けます。GETやHEADを送るクライアントがヘッダーを付ける必要はありません。
+
 `app.rb` は `require "json"` を使います。POSTの本文を `JSON.parse` でHashに変換し、入力項目を検証します。不正なJSONは `JSON::ParserError` を捕まえて400を返します。一覧はD1の行の配列を使い、詳細・作成・エラーはHashを作ります。どの応答も `JSON.generate` でJSON文字列に変換します。
 
 `config.ru` で `require "chiburu/cloudflare"` を読み込み、`use Cloudflare::Rack, d1: ["DB"]` でD1を渡します。`require "json"` で読み込む互換実装は、生成したJSでJSONを解析・生成します。標準のWasmGC構成で[外部サービスへのアクセス](../../docs/development.ja.md#wasmgc-でのインスタンス共有)を必要とするのは `d1.execute` だけです。挿入にはD1の束縛パラメーターを使い、スラッグの一意制約で同時投稿時の重複を防ぎます。

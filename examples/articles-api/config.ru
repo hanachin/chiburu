@@ -9,20 +9,6 @@ end
 require "chiburu/cloudflare"
 require_relative "app"
 
-# The Worker verifies the POST media type before forwarding the body.
-# Use that contract so Rack does not try to parse the JSON as form data.
-class ArticlesJSONInput
-  def initialize(app)
-    @app = app
-  end
-
-  def call(env)
-    env["rack.request.form_hash"] = {}
-    @app.call(env)
-  end
-end
-
-use ArticlesJSONInput if defined?(Chiburu)
 use Cloudflare::Rack, d1: ["DB"]
 # The Chiburu stack is configured here; the Worker handles HEAD response bodies.
 run defined?(Chiburu) ? ArticlesAPI.new! : ArticlesAPI

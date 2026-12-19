@@ -76,7 +76,41 @@ module StaticStringChecks
     RUBY
   end
 
+  def self.check_constrained_split
+    StaticRackChecks.compare('normalized-request-field', [['', ''], ['', '', 'plain'], ['', 'change', 'plain']],
+      oracle: :cruby, optional_request_fields: {'HTTP_X_SHIFT' => 'plain'}, excludes: %w[scanner_run], body: <<~'APP')
+      require 'strscan'
+      def call(env)
+        original = env['HTTP_X_SHIFT']
+        return [404, {}, ['missing']] unless original
+        field = original.split(/[;,]/, 2).first
+        trimmed = field.rstrip!
+        lowered = field.downcase!
+        if ['unknown', 'other'].include?(field)
+          return [200, {}, [StringScanner.new(field).scan(/other/)]]
+        end
+        field.replace('new') if env['QUERY_STRING'] == 'change'
+        [200, {}, [original, '|', field, '|', trimmed.to_s, '|', lowered.to_s]]
+      end
+    APP
+
+    StaticRackChecks.compare('constrained-split-copy', [['', ''], ['', '', 'plain'], ['', 'mutate', 'plain']],
+      oracle: :cruby, optional_request_fields: {'HTTP_X_SHIFT' => 'plain'}, body: <<~'APP')
+      def call(env)
+        value = env['HTTP_X_SHIFT']
+        return [404, {}, ['missing']] unless value
+        first = value.split(/[;, ]/, 2).first
+        value.replace('A ;b') if env['QUERY_STRING'] == 'mutate'
+        current = value.split(/[;,]/, 2).first
+        current.rstrip!
+        current.downcase!
+        [200, {}, [first, '|', current, '|', value]]
+      end
+    APP
+  end
+
   def self.run
+    check_constrained_split
     check_captureless_prefix
     check_terminal_capture
     check_frozen_header_aliases

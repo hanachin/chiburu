@@ -53,6 +53,8 @@ POST accepts three strings, `slug`, `title`, and `body`, in any key order. A slu
 
 ## Implementation and checks
 
+The Worker accepts only `application/json` for article creation. It checks the media type before reading the body and passes the normalized type to Rack. The Worker also sets `CONTENT_TYPE` to `application/json` for empty input streams on other routes. This lets the compiler rule out form parsing. Clients can omit the header on GET and HEAD.
+
 `app.rb` uses `require "json"`, parses POST bodies with `JSON.parse`, and checks the resulting hash. It catches `JSON::ParserError` and returns 400. The list uses an array of D1 rows. Create, detail, and error responses use hashes. `JSON.generate` serializes each response.
 
 `config.ru` loads `chiburu/cloudflare` and connects D1 with `use Cloudflare::Rack, d1: ["DB"]`. The implementation loaded by `require "json"` parses and generates JSON in the packaged JavaScript. With the default WasmGC build, only `d1.execute` needs [access to an external service](../../docs/development.md#wasmgc-instance-sharing). Inserts use bound D1 parameters. A unique slug constraint prevents concurrent posts from creating duplicates.

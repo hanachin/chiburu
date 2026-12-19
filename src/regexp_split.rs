@@ -318,6 +318,23 @@ pub(crate) fn send(
     };
     let home = home(m)?;
     if let Some((table, delimiter)) = charset {
+        // Every supported class consumes a delimiter, even in the repeat
+        // and trailing-space forms. A miss yields one independent String.
+        let misses = |bytes: Rc<Vec<u8>>| !bytes.is_empty() && bytes.iter().all(|&byte| {
+            if table.len() <= 2 { !table.contains(&byte) } else { table[byte as usize] == 0 }
+        });
+        if split_yield.is_none() && crate::request_environment::known_ascii(m, receiver).is_some_and(misses) {
+            if limit > 1 { match_data_contract(m)?; }
+            m.state = m.state.write(&home, "backref", Value::Nil)?;
+            let item = m.expressions.borrow_mut().fresh_copy(receiver.clone());
+            let (item, action) = match crate::predicate_values::capture(m, &item)? {
+                Some((saved, action)) => (saved, Some(action)),
+                None => (item, None),
+            };
+            let (array, state) = m.state.allocate("Array", "Array", Default::default(), vec![item]);
+            m.state = state;
+            return crate::arrays::returning_with_action(m, array, destination, action);
+        }
         let value = m.expressions.borrow_mut().fresh(Expr::Split {
             value: receiver.clone(), separator: Value::Bytes(table.into()), limit, delimiter,
         }, Types::ARRAY);

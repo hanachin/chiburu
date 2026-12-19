@@ -1389,7 +1389,8 @@ fn string_producer(m: &Machine, call: &Call) -> Option<Target> {
     if !creates || !edits || !branches { return None; }
     let value = m.resolve(argument);
     let kind = string_kind(m, &value, true)?;
-    (matches!(value, Value::Dynamic { .. }) && m.expressions.borrow().literal_bytes(&value).is_none())
+    (matches!(value, Value::Dynamic { .. }) && m.expressions.borrow().literal_bytes(&value).is_none()
+        && crate::request_environment::known_ascii(m, &value).is_none())
         .then_some(Target::StringProducer(kind, value))
 }
 
@@ -1612,6 +1613,7 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
     if projected && writes_receiver && (!m.value_producers || m.native_admission.borrow().inlines_producer_in(call.rid)) {
         callback_inputs::observe(m, call, record);
     }
+    let small_reader = projected && !writes_receiver && call.args.is_empty() && record.instructions.len() <= 32;
     if saved && m.native_frame.is_none() {
         crate::middleware_reads::seed(m, call);
     }
@@ -1736,7 +1738,15 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
                 let kind = header.or_else(|| shared_environment.then(|| projected_field(input, &value).map(|(kind, _)| kind)).flatten());
                 let Some(kind) = kind else { return Ok(None) };
                 let present = request_environment::presence(input, &name, &value);
-                out.inputs.extend([request_environment::header_input(input, key.clone(), &value), Input::Presence(key.clone())]);
+                let field = request_environment::header_input(input, key.clone(), &value);
+                // A separate String result would lose the field's known bytes.
+                // Inline short read-only helpers while that fact is still valid.
+                if small_reader && keys.values().all(|(writable, _)| !writable)
+                    && matches!(field, Input::Header(_, Some(_)))
+                {
+                    return Ok(None);
+                }
+                out.inputs.extend([field, Input::Presence(key.clone())]);
                 out.arguments.extend([(kind, value), (presence_kind(&present), present)]);
             }
         }
