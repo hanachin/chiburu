@@ -57,6 +57,8 @@ The [WebAssembly JavaScript String Builtins routines](../src/js_string_builtins.
 
 JS `length` and `substring` use UTF-16 code units. Ruby character operations use `codePointAt` where needed to advance past a surrogate pair together. Operations on binary strings or malformed UTF-8 can fall back to the original bytes.
 
+For `strip`, `lstrip`, `rstrip` and their bang variants, standard builtins check the ends of a JS string. When trimming is needed, a [host helper](../compiler/ruby/host/text-trim.mjs) handles ASCII whitespace and trailing NULs. Each removed character is one byte, so the difference in UTF-16 lengths gives the number of bytes removed. Wasm preserves the Ruby encoding, checks frozen state and applies mutations. Strings without a JS reference use the [byte implementation](../src/string_web_aot.wat).
+
 ### What Wasm stores
 
 By default, a GC field associated with the Ruby header holds the `externref`. With linear memory the header holds a 32-bit ID indexing a request-local JS array. A [String backed by JS](../src/js_string.wat) occupies a 16-byte slot. The pointer `s` used as the Ruby value points just past a prefix word.
@@ -146,7 +148,7 @@ The [compiler](../src/wasm_compact/request_gc.rs) selects additional parameters 
 
 | Operation | Additional argument |
 |---|---|
-| Standard `wasm:js-string` builtins and UTF-8 byte counts | None |
+| Standard `wasm:js-string` builtins, UTF-8 byte counts and trimming JS strings | None |
 | UTF-8 reads and writes, ASCII substitution | `RubyState` |
 | Recording ranges to skip in WIT transfers, offering text to the HTTP response | `RubyState` |
 

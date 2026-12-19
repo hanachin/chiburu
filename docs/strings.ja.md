@@ -57,6 +57,8 @@ flowchart TD
 
 JS の `length` と `substring` は UTF-16 コード単位を使います。Ruby の文字単位の操作では、必要に応じて `codePointAt` でサロゲートペアを一緒に進めます。不正な UTF-8 やバイナリを含み得る処理には、元のバイト列を保つ経路があります。
 
+`strip`、`lstrip`、`rstrip` とそれぞれの破壊的メソッドは、JS 文字列の端を標準 Builtins で確認します。切り詰める場合は[ホスト側の処理](../compiler/ruby/host/text-trim.mjs)で ASCII の空白と末尾の NUL を扱います。取り除く文字はすべて 1 バイトなので、UTF-16 コード単位数の差から新しいバイト数が求まります。Ruby のエンコーディング、凍結状態の確認、破壊的変更の反映は Wasm が担当します。JS 参照のない文字列には[バイト列の処理](../src/string_web_aot.wat)を使います。
+
 ### Wasm に置くもの
 
 標準構成では Ruby の文字列ヘッダーに対応する GC フィールドが `externref` を保持します。線形メモリを選ぶと、ヘッダーにリクエスト専用の JS 配列を引く 32 ビットの ID を記録します。[JS 参照を持つ String](../src/js_string.wat) は 16 バイトの領域を使います。Ruby の値が指す先を `s` とすると、先頭の管理用の語は `s` の直前にあります。
@@ -146,7 +148,7 @@ Wasm は JSON の値を渡すとき、文字列を参照で渡す場合も、引
 
 | 操作 | 追加の引数 |
 |---|---|
-| 標準の `wasm:js-string`、UTF-8 バイト数の計算 | なし |
+| 標準の `wasm:js-string`、UTF-8 バイト数の計算、JS 文字列の両端の空白除去 | なし |
 | UTF-8 の読み書き、ASCII 文字の置換 | `RubyState` |
 | WIT の転送を省く範囲の記録、HTTP 応答への文字列の受け渡し | `RubyState` |
 

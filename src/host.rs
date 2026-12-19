@@ -401,6 +401,7 @@ pub(crate) fn source_contract() -> Result<&'static std::collections::BTreeMap<St
             source!("host/text-storage.mjs"),
             source!("host/text-codec.mjs"),
             source!("host/text-substitution.mjs"),
+            source!("host/text-trim.mjs"),
             source!("host/regexp-service.mjs"),
             source!("host/regexp-algorithms.mjs"),
             source!("chiburu/lib/core/parity/regexp.rb"),

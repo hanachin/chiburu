@@ -36,6 +36,22 @@
    (if (i32.or (i32.eqz (local.get $last))(call $js_space (local.get $last)))(then (return (i32.const 0))))))
  (i32.const 1))
 
+;; Trimming only removes ASCII, so the difference in UTF-16 units is
+;; exactly the number of UTF-8 bytes removed. Preserve the Ruby encoding.
+(func $js_trim (param $s i32)(param $mode i32)(result i32)
+ (local $src externref)(local $dst externref)(local $bytes i32)(local $out i32)
+ (local.set $src (call $js_get (call $js_id (local.get $s))))
+ (local.set $bytes (i32.load offset=4 (local.get $s)))
+ (if (i32.ne (i32.load16_u (local.get $s))(i32.const 3))(then
+  (local.set $mode (i32.and (local.get $mode)(i32.const 3)))))
+ (local.set $dst (call $trim_ref (local.get $mode)(local.get $bytes)(local.get $src)))
+ (local.set $bytes (i32.sub (local.get $bytes)
+  (i32.sub (call $bi_length (local.get $src))(call $bi_length (local.get $dst)))))
+ (local.set $out (call $js_result (call $js_keep_ref (local.get $dst)(local.get $bytes))
+  (local.get $bytes)(i32.const 3)))
+ (i32.store16 (local.get $out)(i32.load16_u (local.get $s)))
+ (local.get $out))
+
 ;; Ruby indexes Unicode code points, substring indexes UTF-16 units.
 ;; Only well-formed strings can enter the table. Never split a pair.
 (func $js_advance (param $text externref)(param $offset i32)(param $count i32)(result i32)

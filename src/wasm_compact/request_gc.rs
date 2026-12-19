@@ -139,7 +139,7 @@ fn effects(m: &Module<'_>, imports: &[(&str, &str)]) -> Result<Effects> {
     let mut library_modules = BTreeSet::new();
     for (id, &(module, name)) in imports.iter().enumerate() {
         needs[id] = match (module, name) {
-            (BUILTIN, _) | (BRIDGE, "measure") => Context::PURE,
+            (BUILTIN, _) | (BRIDGE, "measure" | "trim-ref") => Context::PURE,
             (FIELD, _) | (BRIDGE, "decode-ref" | "write" | "substitute-ascii" | "reserve" | "offer") => {
                 Context::STATE
             }

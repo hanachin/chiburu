@@ -28,13 +28,16 @@ if(builtins){
   const reply=await fromBytes.call({PATH_INFO:'/echo',QUERY_STRING:'🍓'});
   assert.equal(Buffer.from(reply.body).toString(),'🍓');
 }
-for (const name of ['write','substitute-ascii']) {
+for (const name of ['write','substitute-ascii','trim-ref']) {
   assert.equal(WebAssembly.Module.imports(wasm).some(i=>i.module==='chiburu:text/v2' && i.name===name),builtins && !gc);
 }
 const queries=['あ🍓','a','\uFEFF先頭','a\0b','e\u0301','　','🍓'.repeat(16384)];
 const paths=['/length','/copy','/slice','/mutate','/retag','/read-gsub','/binary','/echo','/text'];
 const substitutions=['/ascii-gsub','/ascii-gsub-bang','/ascii-gsub-size','/binary-gsub'];
 const cases=paths.flatMap(path=>queries.map(text=>({path,text})));
+for (const text of ["", " ".repeat(8000), "   abc\0\t", " \t\n\v\f\r ", "   🍓猫", "\u00a0\u3000", "\uFEFF"]) {
+  cases.push({path:"/trim",text}, {path:"/copy",text});
+}
 cases.push(...['/length','/copy','/slice','/echo','/text'].map(path=>({path,text:''})));
 for (const path of ['/length','/slice','/mutate','/binary','/echo']) cases.push({path,hex:'ffc08000'});
 for (const path of substitutions) {
@@ -109,6 +112,22 @@ const restore = observeInstances({instance: instance => {
 }});
 try{
   const api=await instantiate(wasm);
+  // Pin the differences documented in ruby-compatibility.md even if
+  // both storage implementations change together.
+  const trim = async value => {
+    const {status, body} = await api.call({PATH_INFO:'/trim', QUERY_STRING:value});
+    assert.equal(status, 200);
+    return Buffer.from(body);
+  };
+  const examples = new Map([
+    ['\0a\0', ['\0a\0', '\0a', '\0a', '2', 'ASCII-8BIT', '\0a', '\0a\0']],
+    ['é   ', ['é   ', 'é ', 'é ', '2', 'ASCII-8BIT', 'é', 'é   ']],
+  ]);
+  for (const text of [...examples.keys(), ' 沖縄  ', ' 🍓    ', '🍓 猫\0 '.repeat(3), ' x\uFEFF  ']) {
+    const result = await trim(text);
+    assert.deepEqual(result, await trim(Buffer.from(text)), text);
+    if (examples.has(text)) assert.deepEqual(result.toString().split('|'), examples.get(text));
+  }
   // A shared instance accumulates counters across requests.
   const previous = name => gc ? instances[0]['__chiburu_count_' + name].value : 0n;
   for(const [i,row] of cases.entries()){

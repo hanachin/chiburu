@@ -27,11 +27,13 @@ pub(crate) fn imports() -> Code {
 (import "chiburu:field/v1" "width" (func $field_width (param i32)(result i32)))
 (import "chiburu:bridge/v1" "write" (func $write_ref (param externref i32 i32)))
 (import "chiburu:bridge/v1" "offer" (func $offer_ref (param externref i32 i32)(result i32)))
+(import "chiburu:bridge/v1" "trim-ref" (func $trim_ref (param i32 i32 externref)(result externref)))
 (import "chiburu:bridge/v1" "measure" (func $measure_ref (param externref)(result i32)))
 (import "chiburu:bridge/v1" "decode-ref" (func $js_decode_ref (param i32 i32)(result externref)))
 "#
     } else {
         r#"
+(import "chiburu:text/v2" "trim-ref" (func $trim_ref (param i32 i32 externref)(result externref)))
 (import "chiburu:text/v2" "size" (func $js_size (param i32)(result i32)))
 (import "chiburu:text/v2" "write" (func $js_write (param i32 i32 i32)))
 (import "chiburu:text/v2" "response-body" (func $js_response_body (param i32 i32)(result i32)))

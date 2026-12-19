@@ -12,9 +12,10 @@
     "chiburu/lib/core/parity/regexp.rb": "2ab5c21aefa91d32945639e294abcd2a3da1b2d7aebd8f377e0b942996cd458e",
     "chiburu/lib/backref_ir.rb": "e797babfed60e99f397c9758df6ab183459c97dd41fb9a0ace2aafed322d04da",
     "chiburu/lib/hash_equal_runtime.wat": "1128511081d8fb296da58fd218727b45594555a6daec9543e915e3d64e2cf71b",
-    "host/text-storage.mjs": "0a47f01d33b4f314ee0a0871650fd8df783e5e8f64665e967d2849f0ab270a18",
+    "host/text-storage.mjs": "e2385a63235a08e35eb5339bd72e7c4cdfd65f8f60f60aae727c93e33a82e8bd",
     "host/text-codec.mjs": "1928b7bbe280e370efab98a7683291d7fa873eae0e6628c2714fb55f615d4f47",
-    "host/text-substitution.mjs": "535dd44d0bd8b12bf37f0b250ae93eef9a3569d70e215fef9b6c3544ee3cb872"
+    "host/text-substitution.mjs": "535dd44d0bd8b12bf37f0b250ae93eef9a3569d70e215fef9b6c3544ee3cb872",
+    "host/text-trim.mjs": "9133c89a5643e9ecdc5c45ac1d1cc3a36bd7e9f0a622827efe7cdcb093f259fc"
   },
   "role": "Source identities for typed Host and regexp operations"
 }

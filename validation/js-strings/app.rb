@@ -16,6 +16,11 @@ class TextStorageCheck
     when "/copy"
       d = s.dup
       out = [d == s, (d + s).length, d.strip.bytesize].join("|")
+    when "/trim"
+      d = s.dup
+      d.strip!
+      binary = s.b.strip
+      out = [s.lstrip, s.rstrip, s.strip, binary.bytesize, binary.encoding.name, d, s].join("|")
     when "/text"
       joined = (s + "!")[0, 2]
       out = [joined, ("?" + s)[-1], s[1, 0], s[1] == "🍓", s[99_999]].join("|")

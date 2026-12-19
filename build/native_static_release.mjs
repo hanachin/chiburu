@@ -261,19 +261,22 @@ if (uses("json") || uses("access")) {
 }
 const codecBindings = usesText ? `const {textCodec}=${isolate(fromHost("text-codec.mjs"), "textCodec")};`
   : "const textCodec=undefined;";
+const trimming = imports.some(i => i.name === "trim-ref")
+  ? `const {trimText}=${isolate(fromHost("text-trim.mjs"), "trimText")};`
+  : "const trimText=undefined;";
 const substitution = imports.some(i => i.name === "substitute-ascii")
   ? `const {substituteAscii}=${isolate(fromHost("text-substitution.mjs"), "substituteAscii")};`
   : "const substituteAscii=undefined;";
 if (requestGC) {
   const adapter = fs.readFileSync(new URL("./request_gc.mjs", import.meta.url), "utf8");
   const textHost = usesText ? isolate(fs.readFileSync(new URL("./request_text.mjs", import.meta.url), "utf8"),
-    "stringRuntime,bindText", codecBindings + substitution) : "undefined";
+    "stringRuntime,bindText", codecBindings + substitution + trimming) : "undefined";
   const host = operations.length ? isolate(fs.readFileSync(new URL("./request_services.mjs", import.meta.url), "utf8"),
     "bindServices") : "undefined";
   source += `const requestGC=${isolate(adapter, "link,linked", `const textHost=${textHost},host=${host};`)};\n`;
 } else if (hasHost) {
   const storage = usesText
-    ? isolate(fromHost("text-storage.mjs"), "textStorage", codecBindings + substitution) + ".textStorage" : "undefined";
+    ? isolate(fromHost("text-storage.mjs"), "textStorage", codecBindings + substitution + trimming) + ".textStorage" : "undefined";
   source += `const hostContract={operations,links:new WeakMap()};\nconst binder=${isolate(fromHost("binding.mjs"), "bind", `const {encode,decode}=codec;const textStorage=${storage};const inlineTree=${uses("json") ? "values.inlineTree" : "undefined"};`)};\n`;
 }
 const defaults = [];

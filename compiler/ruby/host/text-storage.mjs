@@ -1,4 +1,5 @@
 import {substituteAscii} from './text-substitution.mjs';
+import {trimText} from './text-trim.mjs';
 import {textCodec} from './text-codec.mjs';
 // A binding serves one request. IDs never cross instances or escape via Rack.
 // These codecs never stream. Only the handle table belongs to a request.
@@ -73,6 +74,7 @@ export function textStorage(memory, base = 0, literals) {
     // The builtins take a borrowed string. Only a result that enters
     // a Ruby object or a frame needs a slot in the request table.
     'decode-ref': decode,
+    'trim-ref': trimText,
     'borrow-ref': id => lookup(id).text,
     'spill-ref': (text, bytes) => bytes === -1 ? store(text) : add(text, bytes),
     'response-ref': (text, bytes) => offer(text, bytes, 0),

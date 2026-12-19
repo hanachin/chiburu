@@ -21,6 +21,20 @@ Static AOT [keeps objects from the initialization image alive for each RubyState
 
 Code that relies on collection or finalization at exit can behave differently on CRuby. Use `ensure` for required cleanup.
 
+## Request-time string operations
+
+Static AOT uses JavaScript builtins and host helpers when they preserve Ruby string semantics in Chiburu. For example, `strip`, `lstrip`, `rstrip` and their bang variants can trim a [JS string reference](strings.md) without copying the entire string into Wasm. Wasm preserves the encoding, checks frozen state and applies mutations to the original object. Inputs without a JS string reference, including invalid UTF-8, use the original bytes.
+
+Trimming recognizes ASCII space and the characters from `\t` through `\r` at both ends. It also removes trailing NULs. Ideographic spaces and byte order marks remain. For UTF-8, `strip` and `rstrip` use the byte count of the trimmed span as a character count. This can leave trailing spaces after multibyte characters. The bang variants trim at byte offsets.
+
+| UTF-8 input `s` | Operation | Chiburu | CRuby 4.0.10 |
+|---|---|---|---|
+| `"\0a\0"` | `s.strip` | `"\0a"` | `"a"` |
+| `"é" + " " * 3` | `s.rstrip` | `"é "` | `"é"` |
+| `"é" + " " * 3` | `s.dup.strip!` | `"é"` | `"é"` |
+
+The [compatibility checks](../validation/js-strings/check.mjs) pass the same inputs as JS strings and as byte sequences and compare the results.
+
 ## Compatibility test results
 
 As of November 26, 2026, static AOT matched mruby's expected results in 1,118 of 1,133 cases selected from mruby 4.0.0 core and 25 extensions. Two Range cases were checked separately against CRuby 4.0.0. **These results do not cover `ruby/spec`.**

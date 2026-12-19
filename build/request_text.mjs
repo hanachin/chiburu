@@ -47,7 +47,7 @@ export function stringRuntime(exports, readFrame, transfers) {
   function offer(text, bytes, cursor, state) {
     return transfers.get(state)?.text?.offer(text, bytes, cursor) ?? 0;
   }
-  const bridge = {measure, write, "decode-ref": decode, "substitute-ascii": substitute, reserve, offer};
+  const bridge = {measure, write, "trim-ref": trimText, "decode-ref": decode, "substitute-ascii": substitute, reserve, offer};
   return {bridge, snapshot};
 }
 

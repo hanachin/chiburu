@@ -4159,7 +4159,8 @@ fn lower_with_facts<'a>(
             if e.js_strings {
                 Cow::Owned(source.replace(";; JS_TRIM", "(if (call $js_id (local.get $s))(then
                   (if (call $js_trim_unchanged (call $js_id (local.get $s))(local.get $mode))
-                    (then (return (call $copy_present (local.get $s)))))))"))
+                    (then (return (call $copy_present (local.get $s)))))
+                  (return (call $js_trim (local.get $s)(local.get $mode)))))"))
             } else { Cow::Owned(source) }
         } else { Cow::Owned(Code::new()) },
         string_split = if e.needs_string_split {
