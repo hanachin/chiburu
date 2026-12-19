@@ -247,7 +247,7 @@ fn encode(shape: &[Atom]) -> Result<Code, String> {
             )
             .unwrap(),
             Atom::Bytes(utf8) => {
-                let put = if *utf8 { "$put_host_text" } else { "$put_string" };
+                let put = if *utf8 { "$put_host_text" } else { "$put_host_bytes" };
                 write!(code, "(local.set $p (call {put} (local.get $p)(local.get $a{i})))").unwrap();
             }
         }

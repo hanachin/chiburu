@@ -10,10 +10,11 @@ function readFrame(wasm, state, p, n, reserved) {
   // the intervening bytes. A failed encoding can leave an older range
   // outside this frame, which cannot affect a subsequent allocation.
   let cursor = p;
-  if (reserved) for (const {start, end} of reserved) {
+  if (reserved) for (const {start, end, source} of reserved) {
     if (end <= p) continue;
     if (start < cursor || end > p + n) throw Error("WIT reserved span");
     wasm.read_frame(new DataView(output.buffer, cursor - p), cursor, start - cursor, state);
+    if (source) output.set(source, start - p);
     cursor = end;
   }
   if (cursor < p + n) wasm.read_frame(new DataView(output.buffer, cursor - p), cursor, p + n - cursor, state);
@@ -25,11 +26,19 @@ function readFrame(wasm, state, p, n, reserved) {
 function transfer(wasm, state, libraries, asyncHost) {
   // The GC array is opaque to JS. Transfer complete words and an exact
   // tail so reading one frame can never include bytes of a neighbour.
-  function put(input, storage) {
+  function put(input, storage, bodySize = 0) {
     if (input.length > limit) throw Error("WIT output limit");
     const p = wasm.alloc_input(input.length, state);
     const view = new DataView(input.buffer, input.byteOffset, input.length);
-    wasm.write_frame(view, p, input.length, state);
+    // The adapter owns the encoded snapshot. Raw WIT callers always
+    // transfer the complete frame, including untrusted length prefixes.
+    if (bodySize >= 64 && wasm.defer_body) {
+      const prefix = input.length - bodySize;
+      wasm.write_frame(view, p, prefix, state);
+      wasm.defer_body(p + prefix, bodySize, input[input.length - 1], state);
+    } else {
+      wasm.write_frame(view, p, input.length, state);
+    }
     storage?.attach(p, input.length);
     return [p, input.length];
   }
@@ -63,7 +72,7 @@ export function link(module, operations) {
     if (input) bytes = codec.encode(entry[0], rackInput, undefined, input, acceptedFields);
     if (!(bytes instanceof Uint8Array) || bytes.length > limit) throw Error("WIT input limit");
     if (http) text.enableResponse();
-    const [base, length] = put(bytes, input);
+    const [base, length] = put(bytes, input, input ? rackInput.body.length : 0);
     if (input && rackInput.body.length) strings.snapshot(io, bytes, base, rackInput.body.length);
     let result;
     if (host || strings) transfers.set(state, io);

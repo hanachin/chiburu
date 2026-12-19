@@ -42,7 +42,11 @@ flowchart TD
     Direct -->|保存が必要な結果| JS
     Direct -->|単一の本文を直接渡す| HTTP
     Ref -->|バイトを読む| Both["JS 参照と Wasm のバイト列を両方保持"]
-    Raw["リクエスト本文、D1 の BLOB"] --> Bytes["Wasm のバイト列"]
+    Raw["JS に保持したリクエスト本文"] -->|Wasm でバイトを読む| Bytes["Wasm のバイト列"]
+    Raw -->|フォーム解析| Pairs["順序付きのキーと値"]
+    Pairs -->|妥当な長いテキスト| JS
+    Pairs -->|バイト列のまま| Bytes
+    Blob["D1 の BLOB"] --> Bytes
     Both -->|内容を書き換える| Bytes
     Ref -->|本文の参照| HTTP["fetch が Response を組み立てる"]
     Both -->|元の参照も利用可能| HTTP
@@ -123,6 +127,32 @@ other.valid_encoding?  # => true
 | HTTP 応答 | [応答の書き出し](../src/wit_output.rs)は型、エンコーディングの互換性、サイズを確認します。`fetch` は JS にある本文を直接 `Response` に渡せます。バイト列が混在するときは挿入位置を記録し、元の順序で `Blob` にまとめます。 |
 
 [フレームの上限](../compiler/ruby/host/codec.mjs)は 1 MiB です。参照を使う場合も、参照先を UTF-8 にしたときのバイト数を含めて判定します。`callBytes` は通常のバイト列のフレームを返し、`call` と `handle` の本文もバイト列です。参照 ID は公開 API に出ません。
+
+### Rack の入力本文
+
+WasmGC で JS 文字列を使う `call` と `fetch` では、[アダプター](../build/request_gc.mjs)が入力をリクエストごとにエンコードし、その本文を読み取り専用で保持します。Wasm 内にはフレーム全体の領域を確保します。本文が 64 バイト以上なら、最初に書き込む本文は末尾の 1 バイトだけです。これで Rack が末尾の NUL を確認できます。
+
+`rack.input.read` が返す Ruby の文字列は、本文の一部を指すことができます。Wasm がその中身を必要とすると、[入力の処理](../src/lazy_input.wat)が残りのバイトを一度だけ転送します。フォーム解析のようにホストへ渡す場合は、[JS 側で保存した範囲](../build/request_text.mjs)をサービス用フレームに直接コピーできます。サービスが引数を書き換えても、`rewind` 後に読む内容は変わりません。
+
+[フォームの例](architecture.ja.md#rack-フォームの処理)の本文は 65 バイトです。アダプターは JS 側で HTTP 本文をすべて読み取ります。遅らせるのは、JS から `RubyState` のバイト配列への転送です。
+
+```mermaid
+flowchart TD
+    JS["JS に本文 65 バイト"] -->|defer_body| Slot["Wasm に領域を確保<br/>末尾の y だけ転送"]
+    Slot --> Read["rack.input.read<br/>位置を更新し範囲を返す"]
+    Read --> Tail["末尾の NUL を確認<br/>先頭の 64 バイトは未転送"]
+    Tail -->|borrow-body| Frame["JS が保存した本文から<br/>query.parse の引数を作る"]
+    Frame --> Pairs["Rack が解析結果を使う"]
+    Pairs -->|項目だけで応答| Done["残りの転送は不要"]
+    Pairs -->|元の本文を返す| Fill["materialize-body<br/>残り 64 バイトを転送"]
+    Fill --> Reuse["以後は同じバイト列を参照"]
+```
+
+[入力オブジェクト](../compiler/ruby/host/application.rb)の読み取り位置と、Wasm に転送済みの範囲は別々に管理します。`rewind` は位置を 0 に戻すだけです。`env["rack.request.form_vars"]` に文字列を保存するだけでも全文の転送は起きません。短い部分文字列を直接コピーする場合や、Wasm が未転送のバイトを比較する場合には、そこで残りを転送します。
+
+64 バイト未満の本文と、WIT フレームを直接扱う `handle` と `callBytes` は最初に全体を転送します。どの経路でもフレーム上限の計算に本文全体を含めます。
+
+URL エンコード形式の解析結果は Ruby 側で UTF-8 として扱うバイト列です。16 バイトを超える値は、BOM を保持する厳密なデコードに成功すれば JS 文字列への参照で渡せます。不正な UTF-8 は元のバイト列を渡します。
 
 ### 記事 API の例
 

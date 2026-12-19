@@ -150,13 +150,65 @@ Cloudflare can start a new isolate in response to a request. In that case the fi
 
 Modules that use string builtins resolve `wasm:js-string` and string constants [at compile time](development.md#host-strings). Concatenation can keep intermediate strings as Wasm `externref` values.
 
+### Rack form parsing
+
+Two kinds of data cross the JS and Wasm boundary. The [adapter](../build/request_gc.mjs) retains the **original HTTP body** for each request. The JS parser returns **ordered key and value pairs** to Rack. Rack, compiled to Wasm, decides which names to expand into arrays and hashes.
+
+The diagram follows the first call to `form_pairs` for a body of at least 64 bytes in an app using WasmGC and JS strings. Both JS participants run in the same Worker.
+
+```mermaid
+sequenceDiagram
+    participant R as Rack (Wasm)
+    participant A as Adapter (JS)
+    participant P as Parser (JS)
+    A->>R: new_ruby_state and input allocation
+    A->>R: Fields and body length, then defer_body with the last byte
+    A->>R: Run the app through wit_call
+    R->>R: Check form type and input position
+    R->>A: Mark the argument span with borrow-body
+    R->>A: Call the WIT parse operation
+    A->>A: Fill the argument frame from the saved body
+    alt URL-encoded
+        A->>P: query.parse
+        P-->>A: Byte pairs and any decoding error
+    else Multipart
+        A->>P: multipart.parse
+        P->>P: Request.formData()
+        P-->>A: Text pairs and the new input position
+    end
+    A-->>R: Return the result to the same RubyState
+    R->>R: Cache the pairs and expand names in POST
+```
+
+WIT defines the types of arguments and results exchanged between Wasm and JS. A frame holds the bytes used to pass these values. Before the [service call](../build/request_services.mjs), the [internal adapter operation](../build/request_text.mjs) `borrow-body` records which part of the saved body goes where in the argument frame. The parser receives ordinary arguments.
+
+| Boundary | Data passed | Receiver's work |
+|---|---|---|
+| HTTP → [Rack entry](../compiler/ruby/host/application.rb) | Environment fields and body | Build `env` and create `rack.input` with its own cursor |
+| Rack → [query.parse](../compiler/ruby/host/query.wit) | String read from the current position, encoding, byte and parameter limits | [JS](../compiler/ruby/host/query-service.mjs) checks the limits and decodes `+` and `%`. It distinguishes a missing value in `flag` from an empty value in `flag=` |
+| Rack → [multipart.parse](../compiler/ruby/host/multipart.wit) | Content-Type, Content-Length, body and start position | [JS](../compiler/ruby/host/multipart-service.mjs) checks the boundary and UTF-8, then extracts text fields |
+| JS → Rack | Pairs including duplicates | `form_pairs` caches the result. `POST` expands names. `params` uses `GET.merge(POST)` so form values take precedence |
+
+For example, send these 65 bytes as a URL-encoded form. Rack saves the encoded string in `env["rack.request.form_vars"]`.
+
+```text
+tags%5B%5D=Ruby&tags%5B%5D=Wasm&title=%E6%B2%96%E7%B8%84+%26+Ruby
+```
+
+```ruby
+request.form_pairs # => [["tags[]", "Ruby"], ["tags[]", "Wasm"], ["title", "沖縄 & Ruby"]]
+request.POST       # => {"tags" => ["Ruby", "Wasm"], "title" => "沖縄 & Ruby"}
+```
+
+A second call to `form_pairs` in the same request returns the cached pairs. [Rack input bodies](strings.md#rack-input-bodies) follows the bytes of this example into Wasm. [Rack form compatibility](ruby-compatibility.md#rack-forms) covers trailing NULs and file parts.
+
 ### Ruby execution state and host bindings
 
 With [WasmGC instance sharing](development.md#wasmgc-instance-sharing), the [host](../build/request_gc.mjs) uses one Wasm instance. It can create a [RubyState](../src/wasm_compact/request_gc/state.rs) with `new_ruby_state()` before providing any services or HTTP input. This GC struct owns the Ruby state that remains after compilation. Its fields hold
 
 - a packed byte array for Ruby object data and I/O frames,
 - [typed reference fields](strings.md#storing-text-in-wasmgc) when JS strings are enabled, and
-- runtime values such as the heap cursor and a flag that limits Rack entry to one call per state.
+- runtime values including the heap cursor, the start and length of any deferred input, and a flag that limits Rack entry to one call per state.
 
 For each Rack call, `app.mjs` passes a fresh state to `wit_call(p, n, state, host)`. The `host` argument is an `externref` containing only the external services the app uses. The articles API receives D1. The Sinatra blog receives D1 and Cloudflare Access. Apps without external services receive `null`. RubyState has no field for this binding. When JSPI suspends a call waiting for D1, the suspended stack retains the pair so calls can resume in any order.
 

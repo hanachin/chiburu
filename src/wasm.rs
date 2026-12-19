@@ -3787,6 +3787,17 @@ fn lower_with_facts<'a>(
     if !e.imports.is_empty() {
         e.host_functions.push_str(&crate::js_string::reader(e.js_strings));
     }
+    let lazy_input = e.needs_request_body && e.js_strings && crate::wasm_compact::request_gc_enabled();
+    if lazy_input {
+        e.host_functions = e.host_functions
+            .replace("(func $string_data ", "(func $string_span ")
+            .replace("(; BORROW_SPAN ;) (call $string_data ", "(call $string_span ")
+            .replace(";; MATERIALIZE_SMALL_SPAN", "(drop (call $resident (local.get $bytes)))");
+        e.host_functions.push_str(include_str!("lazy_input.wat"));
+    } else if !e.imports.is_empty() {
+        e.host_functions.push_str("(func $put_host_bytes (param $p i32)(param $s i32)(result i32)
+          (call $put_string (local.get $p)(local.get $s)))");
+    }
     let js_byte_substitution = e.js_strings && e.needs_js_byte_substitution;
     let mut js_imports = match (e.js_strings, js_byte_substitution) {
         (_, true) => format!("{}{}", crate::js_string::imports(), crate::js_string::substitution_import()),
@@ -3798,6 +3809,12 @@ fn lower_with_facts<'a>(
             js_imports.push_str(crate::js_string::decode_import());
         }
         e.host_functions.push_str(crate::js_string::prepare_text());
+    }
+    if lazy_input {
+        js_imports.push_str(r#"
+(import "chiburu:bridge/v1" "materialize-body" (func $materialize_body (param i32 i32)))
+(import "chiburu:bridge/v1" "borrow-body" (func $borrow_body (param i32 i32 i32)))
+"#);
     }
     js_imports.push_str(e.js_text.imports());
     let host_functions = std::mem::take(&mut e.host_functions);
@@ -3872,6 +3889,17 @@ fn lower_with_facts<'a>(
         ))
     } else {
         scalar_runtime
+    };
+    let runtime = if lazy_input {
+        Cow::Owned(runtime
+            .replace("(; BORROW_SPAN ;) (call $string_data ", "(call $string_span ")
+            .replace(";; BORROW_CHARACTER_SLICE", "(return (call $string_from_span
+                (i32.add (call $string_span (local.get $s))(local.get $start))
+                (local.get $size)(i32.load16_u (local.get $s))))")
+            .replace(";; MATERIALIZE_VIEW_COPY", "(drop (call $resident (local.get $p)))")
+            .replace(";; MATERIALIZE_SEARCH", "(drop (call $resident (i32.add (local.get $ap)(local.get $i))))"))
+    } else {
+        runtime
     };
     let runtime = if e.needs_utf8_length {
         Cow::Owned(format!("{runtime}{}", include_str!("utf8_length.wat")))

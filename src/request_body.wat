@@ -15,7 +15,7 @@
  (local.set $cache (i32.sub (local.get $body) (i32.const 4)))
  (if (i32.eqz (local.tee $view (i32.load (local.get $cache))))
   (then
-   (local.set $view (call $request_body (call $string_data (local.get $body))
+   (local.set $view (call $request_body (; BORROW_SPAN ;) (call $string_data (local.get $body))
      (i32.load offset=4 (local.get $body)) (i32.const 1027)))
    (i32.store (local.get $cache) (local.get $view))))
  (local.get $view))

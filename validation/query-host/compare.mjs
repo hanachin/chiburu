@@ -15,6 +15,8 @@ for (const input of [
   add(input, 0, 4194304, 0);
   add(input, 0, 4194304, 2);
 }
+add("body=" + "%E6%B2%96".repeat(2600) + "&title=last");
+add("bad=%ZZ" + "&".repeat(4096));
 for (const encoding of [0, 4, 8]) {
   add([97, 61, 255], encoding);
   add([97, 61, 37, 255, 87], encoding);
@@ -32,7 +34,7 @@ for (let sample = 0; sample < 512; sample++) {
   add(input, [0, 4, 8][sample % 3], sample % 13 === 0 ? 19 : 4096, 1 + sample % 7);
 }
 
-const ruby = spawnSync(process.env.RUBY ?? "ruby", ["-r", "rack", "-r", "json", "-e", `
+const ruby = spawnSync(process.env.RUBY ?? "ruby", ["-rbundler/setup", "-r", "rack", "-r", "json", "-e", `
   modes = {0 => Encoding::UTF_8, 4 => Encoding::BINARY, 8 => Encoding::US_ASCII}
   results = JSON.parse(STDIN.read).map do |hex, mode, bytesize, count|
     parser = Rack::QueryParser.new(Rack::QueryParser::Params, 32, bytesize_limit: bytesize, params_limit: count)

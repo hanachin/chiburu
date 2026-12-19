@@ -561,18 +561,14 @@ impl Emitter<'_> {
                         (if (i32.gt_u (local.get $n)(i32.const 1))(then (return (i32.const 3))))");
                     "(call $bool (local.get $n))".into()
                 }
-                Scalar::Bytes { utf8: true } => {
-                    code.push_str(&read_reply("$read_host_text", "", &["$value"], invalid));
+                Scalar::Bytes { utf8: true } | Scalar::Utf8Bytes => {
+                    let reader = if slot.kind == Scalar::Utf8Bytes { "$read_utf8_bytes" } else { "$read_host_text" };
+                    code.push_str(&read_reply(reader, "", &["$value"], invalid));
                     "(local.get $value)".into()
                 }
-                Scalar::Bytes { utf8: false } | Scalar::Utf8Bytes => {
+                Scalar::Bytes { utf8: false } => {
                     code.push_str(&read_reply("$read_bytes", "", &["$q", "$n"], invalid));
-                    if !matches!(slot.kind, Scalar::Bytes { utf8: false }) {
-                        "(call $string (local.get $q)(local.get $n))".into()
-                    } else {
-                        "(call $reencode (call $string (local.get $q)(local.get $n))(i32.const 4))"
-                            .into()
-                    }
+                    "(call $reencode (call $string (local.get $q)(local.get $n))(i32.const 4))".into()
                 }
                 Scalar::JsonFixed(_) => return Err("JSON prefix is a Host input".into()),
                 Scalar::List(_) | Scalar::Option(_) | Scalar::Record(_) | Scalar::Tuple(_) | Scalar::D1Row | Scalar::JsonValue(_) | Scalar::JsonSymbolized => {
@@ -698,24 +694,17 @@ fn decoder(
             (call $bool (local.get $tag))",
             take_byte()
         ),
-        Scalar::Bytes { utf8: true } => {
+        Scalar::Bytes { utf8: true } | Scalar::Utf8Bytes => {
+            let reader = if *kind == Scalar::Utf8Bytes { "$read_utf8_bytes" } else { "$read_host_text" };
             writeln!(functions, "(func {name} (param $cursor i32)(param $end i32)(result i32 i32 i32)
-                (call $read_host_text (local.get $cursor)(local.get $end)))").unwrap();
+                (call {reader} (local.get $cursor)(local.get $end)))").unwrap();
             return Ok(name);
         }
-        Scalar::Bytes { utf8: false } | Scalar::Utf8Bytes => {
-            let string = "(call $string (local.get $p)(local.get $n))";
-            let result = if !matches!(kind, Scalar::Bytes { utf8: false }) {
-                string.into()
-            } else {
-                format!("(call $reencode {string} (i32.const 4))")
-            };
-            format!(
-                "(local $p i32)(local $n i32)
-                {} {result}",
-                read_reply("$read_bytes", "", &["$p", "$n"], bad)
-            )
-        }
+        Scalar::Bytes { utf8: false } => format!(
+            "(local $p i32)(local $n i32)
+            {} (call $reencode (call $string (local.get $p)(local.get $n))(i32.const 4))",
+            read_reply("$read_bytes", "", &["$p", "$n"], bad)
+        ),
         Scalar::Option(value) => {
             let read = decoder(value, cache, functions)?;
             format!(

@@ -54,12 +54,13 @@ namespace :check do
     end
   end
 
-  desc 'Exercise the lazy multipart Host operation through Rack::Request'
+  desc 'Check Rack form parsing and deferred request body transfers'
   task multipart_host: :compiler do
     root = RackRelease::ROOT
     gemfile = File.join(root, 'examples/sinatra-blog/Gemfile')
     capture = {gemfile: gemfile, preload_constants: %w[Rack::Multipart Rack::Request Rack::MediaType]}
     fixture = File.join(__dir__, 'multipart-host')
+    sh({'BUNDLE_GEMFILE' => gemfile}, ENV.fetch('NODE', 'node'), File.join(__dir__, 'query-host/compare.mjs'))
     Dir.mktmpdir('chiburu-multipart-host-') do |build|
       release = RackRelease.build(File.join(fixture, 'app.rb'), build, environment: {
         'CHIBURU_BUILD_OPTIONS' => JSON.generate(capture: capture), 'CHIBURU_URI_HOST' => '1'

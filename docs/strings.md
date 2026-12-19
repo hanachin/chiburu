@@ -42,7 +42,11 @@ flowchart TD
     Direct -->|Store result| JS
     Direct -->|Single body| HTTP
     Ref -->|Read a byte| Both["JS reference and Wasm bytes"]
-    Raw["Request body, D1 BLOB"] --> Bytes["Wasm bytes"]
+    Raw["Request body in JS"] -->|Read bytes in Wasm| Bytes["Wasm bytes"]
+    Raw -->|Form parsing| Pairs["Ordered pairs"]
+    Pairs -->|Valid long text| JS
+    Pairs -->|Inline bytes| Bytes
+    Blob["D1 BLOB"] --> Bytes
     Both -->|Change contents| Bytes
     Ref -->|Body reference| HTTP["fetch builds a Response"]
     Both -->|Original reference still available| HTTP
@@ -123,6 +127,32 @@ Public WIT `string` values require valid UTF-8. A `list<u8>` can carry arbitrary
 | HTTP response | The [response writer](../src/wit_output.rs) checks types, encoding compatibility and size. `fetch` can pass a JS body directly to `Response`. For a mix of text and bytes, it records insertion points and assembles a `Blob` in the original order. |
 
 The [frame limit](../compiler/ruby/host/codec.mjs) is 1 MiB. A reference counts toward that limit at its full UTF-8 byte width. `callBytes` returns a regular byte frame, and `call` and `handle` return bodies as bytes. Reference IDs stay private.
+
+### Rack input bodies
+
+For `call` and `fetch` with WasmGC and JS strings, the [adapter](../build/request_gc.mjs) encodes each request into a private frame and retains a read-only view of its body. Wasm reserves space for the whole frame. For bodies of 64 bytes or more, it initially receives only the final body byte so Rack can check for a trailing NUL.
+
+A Ruby string returned by `rack.input.read` can refer to a range of the body. When Wasm needs the contents, the [input runtime](../src/lazy_input.wat) transfers the remaining bytes once. When a host service such as a form parser needs that range, the adapter can copy it from the [JS snapshot](../build/request_text.mjs) straight into the service frame. Mutations to a service argument cannot affect what Ruby reads after `rewind`.
+
+The [form example](architecture.md#rack-form-parsing) has a 65-byte body. JS reads the full HTTP body. The adapter defers the transfer from JS to the byte array in `RubyState`.
+
+```mermaid
+flowchart TD
+    JS["JS retains 65 bytes"] -->|defer_body| Slot["Allocate in Wasm<br/>Write only the final y"]
+    Slot --> Read["rack.input.read<br/>Advance the cursor<br/>Return a string view"]
+    Read --> Tail["Check for a trailing NUL<br/>64 bytes still pending"]
+    Tail -->|borrow-body| Frame["JS uses saved bytes<br/>for query.parse"]
+    Frame --> Pairs["Rack uses the parsed pairs"]
+    Pairs -->|Use fields only| Done["No further input transfer"]
+    Pairs -->|Return raw bytes| Fill["materialize-body<br/>Transfer 64 bytes"]
+    Fill --> Reuse["Reuse those bytes"]
+```
+
+The [input object](../compiler/ruby/host/application.rb) tracks its position independently of which bytes are resident in Wasm. `rewind` only resets the cursor to zero. Storing the string in `env["rack.request.form_vars"]` also leaves the remaining bytes pending. Copying a short slice inline or comparing pending bytes in Wasm can trigger the transfer earlier.
+
+Bodies under 64 bytes and the `handle` and `callBytes` entry points that use canonical WIT frames always transfer the full input up front. The entire body counts toward the frame limit on every path.
+
+The URL-encoded parser returns bytes tagged as UTF-8 in Ruby. For values longer than 16 bytes, a strict decode that preserves the BOM allows the adapter to pass a JS string reference. Invalid UTF-8 travels as the original bytes.
 
 ### Example from the Articles API
 

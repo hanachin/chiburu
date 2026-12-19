@@ -21,6 +21,7 @@
  (local.set $meta (i32.sub (local.get $p)(i32.const 4)))
  (if (i32.le_u (local.get $n)(i32.const 4))
   (then
+   ;; MATERIALIZE_SMALL_SPAN
    (memory.copy (i32.add (local.get $p)(i32.const 8))(local.get $bytes)(local.get $n))
    (i32.store (local.get $meta)(i32.const -2147483648)))
   (else
@@ -43,7 +44,7 @@
  (i32.store8 offset=2 (local.get $target)(i32.load8_u offset=2 (local.get $source)))
  ;; JS_REPLACE
  (call $string_set_span (local.get $target)
-  (call $string_data (local.get $source))(i32.load offset=4 (local.get $source))))
+  (; BORROW_SPAN ;) (call $string_data (local.get $source))(i32.load offset=4 (local.get $source))))
 
 ;; The request body can cache a view in its metadata word. Keep the layout
 ;; bit while recording that view. Replacing the body drops the cached link.
@@ -52,7 +53,7 @@
  (local.set $slot (i32.sub (local.get $body)(i32.const 4)))
  (local.set $meta (i32.load (local.get $slot)))
  (if (local.tee $view (i32.and (local.get $meta)(i32.const 2147483647)))(then (return (local.get $view))))
- (local.set $view (call $new_string_view (call $string_data (local.get $body))
+ (local.set $view (call $new_string_view (; BORROW_SPAN ;) (call $string_data (local.get $body))
   (i32.load offset=4 (local.get $body))(i32.const 1027)))
  (i32.store (local.get $slot)(i32.or (local.get $view)(local.get $meta)))
  (local.get $view))

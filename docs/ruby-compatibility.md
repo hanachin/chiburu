@@ -35,6 +35,14 @@ Trimming recognizes ASCII space and the characters from `\t` through `\r` at bot
 
 The [compatibility checks](../validation/js-strings/check.mjs) pass the same inputs as JS strings and as byte sequences and compare the results.
 
+## Rack forms
+
+With the default Rack 3.2 parser, URL-encoded forms use a [byte decoder](../compiler/ruby/host/query-service.mjs) and multipart text fields use [host FormData](../compiler/ruby/host/multipart-service.mjs). Both preserve order and duplicate keys. Rack expands nested names and merges query parameters. Multipart files and invalid UTF-8 in multipart bodies produce errors.
+
+`Rack::Request#form_pairs` reads from the current position of `rack.input`. For URL-encoded forms, `env["rack.request.form_vars"]` holds the encoded string after Rack removes a trailing NUL. Successful multipart parsing leaves this key unset. In either case, `rewind` lets Ruby read the original body from the beginning.
+
+[Rack form parsing](architecture.md#rack-form-parsing) and [input body transfers](strings.md#rack-input-bodies) trace the same example across the JS and Wasm boundary.
+
 ## Compatibility test results
 
 As of November 26, 2026, static AOT matched mruby's expected results in 1,118 of 1,133 cases selected from mruby 4.0.0 core and 25 extensions. Two Range cases were checked separately against CRuby 4.0.0. **These results do not cover `ruby/spec`.**

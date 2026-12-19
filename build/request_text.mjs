@@ -18,6 +18,17 @@ export function stringRuntime(exports, readFrame, transfers) {
     io.body = bytes.subarray(bytes.length - size);
     io.start = base + bytes.length - size;
   }
+  function materialize(start, size, state) {
+    const input = transfers.get(state);
+    if (start !== input?.start || size !== input.body.length - 1) throw Error("invalid body transfer");
+    exports().write_frame(new DataView(input.body.buffer, input.body.byteOffset, size), start, size, state);
+  }
+  function borrow(target, start, size, state) {
+    const input = transfers.get(state);
+    const from = start - input.start;
+    if (from < 0 || size < 0 || from + size > input.body.length) throw Error("invalid body span");
+    input.text.reserve(target, size, input.body.subarray(from, from + size));
+  }
   function decode(ptr, n, state) {
     const input = ptr >= 0 && transfers.get(state);
     const data = input?.body && ptr >= input.start && n >= 0 && ptr + n <= input.start + input.body.length
@@ -47,7 +58,8 @@ export function stringRuntime(exports, readFrame, transfers) {
   function offer(text, bytes, cursor, state) {
     return transfers.get(state)?.text?.offer(text, bytes, cursor) ?? 0;
   }
-  const bridge = {measure, write, "trim-ref": trimText, "decode-ref": decode, "substitute-ascii": substitute, reserve, offer};
+  const bridge = {measure, write, "trim-ref": trimText, "decode-ref": decode, "substitute-ascii": substitute, reserve, offer,
+    "materialize-body": materialize, "borrow-body": borrow};
   return {bridge, snapshot};
 }
 
@@ -56,8 +68,8 @@ export function bindText(wasm, state) {
   const {keep, measured, offer, enableResponse, responseBody} =
     textCodec((text, bytes, characters) => ({text, bytes, characters}));
   let gaps;
-  function reserve(start, size) {
-    (gaps ??= []).push({start, end: start + size});
+  function reserve(start, size, source) {
+    (gaps ??= []).push({start, end: start + size, source});
   }
   // A frame's addresses are known only after encoding and allocation.
   // Stage its writes until then. No identifier is returned to the guest.

@@ -7,6 +7,7 @@ use crate::wasm_compact::request_gc_enabled;
 
 pub(crate) fn contains_text(kind: &Scalar) -> bool {
     match kind {
+        Scalar::Utf8Bytes => request_gc_enabled(),
         Scalar::Bytes { utf8: true } | Scalar::D1Row | Scalar::JsonValue(_) | Scalar::JsonSymbolized => true,
         Scalar::List(item) | Scalar::Option(item) => contains_text(item),
         Scalar::Record(fields) => fields.iter().any(|(_, field)| contains_text(field)),
@@ -213,7 +214,22 @@ pub(crate) fn reader(enabled: bool) -> Code {
     } else {
         Code::new()
     };
-    include_str!("host_text_read.wat").replace(";; JS_STRING_REFERENCE", reference)
+    let mut reader = include_str!("host_text_read.wat").replace(";; JS_STRING_REFERENCE", reference);
+    // UTF-8 is the Ruby encoding tag, not a validity proof. A negative
+    // width denotes a proven reference. Inline bytes may be malformed.
+    reader.push_str(r#"
+(func $read_utf8_bytes (param $cursor i32)(param $end i32)(result i32 i32 i32)
+ (local $p i32)(local $n i32)
+ (if (i32.ge_u (i32.sub (local.get $end)(local.get $cursor))(i32.const 4))(then
+  (if (i32.lt_s (i32.load (local.get $cursor))(i32.const 0))(then
+   (return (call $read_host_text (local.get $cursor)(local.get $end)))))))
+ (call $read_bytes (local.get $cursor)(local.get $end))
+ (i32.eqz)(if (then (return (i32.const 0)(local.get $cursor)(i32.const 0))))
+ (local.set $cursor)(local.set $n)(local.set $p)
+ ;; Short keys are read repeatedly by Rack. Keep the bytes next to the header.
+ (call $string (local.get $p)(local.get $n))(local.get $cursor)(i32.const 1))
+"#);
+    reader
 }
 
 #[chiburu_wasm_templates::lower]

@@ -77,6 +77,7 @@
 (func $string_from_span (param $p i32)(param $n i32)(param $tag i32)(result i32)
  (local $v i32)
  ;; STRING_VIEW_ALLOCATION
+ ;; MATERIALIZE_VIEW_COPY
  (local.set $v (call $alloc_string (i32.add (local.get $n)(i32.const 8))))
  (i32.store (local.get $v)(local.get $tag))(i32.store offset=4 (local.get $v)(local.get $n))
  (memory.copy (call $owned_string_data (local.get $v))(local.get $p)(local.get $n))(local.get $v))
@@ -378,6 +379,7 @@
   (call $scan_characters (local.get $s)(local.get $start)(local.get $limit)(i32.const -1))
   (drop)(local.set $size)))
  ;; The two scans have already bounded this byte slice.
+ ;; BORROW_CHARACTER_SLICE
  (local.set $out (call $string (i32.add (call $string_data (local.get $s))(local.get $start))(local.get $size)))
  (i32.store (local.get $out)(i32.load16_u (local.get $s)))
  (local.get $out))
@@ -407,7 +409,7 @@
  (call $reencode_present (local.get $v)(local.get $encoding)))
 (func $reencode_present (param $v i32)(param $encoding i32)(result i32)
  ;; JS_RETAG
- (call $string_from_span (call $string_data (local.get $v))(i32.load offset=4 (local.get $v))
+ (call $string_from_span (; BORROW_SPAN ;) (call $string_data (local.get $v))(i32.load offset=4 (local.get $v))
   (i32.or (i32.and (i32.load (local.get $v))(i32.const 0x10000))
           (i32.or (i32.const 3)(i32.shl (local.get $encoding)(i32.const 8))))))
 
@@ -448,7 +450,7 @@
  (call $copy_present (local.get $v)))
 (func $copy_present (param $v i32)(result i32)
  ;; JS_COPY
- (call $string_from_span (call $string_data (local.get $v))(i32.load offset=4 (local.get $v))
+ (call $string_from_span (; BORROW_SPAN ;) (call $string_data (local.get $v))(i32.load offset=4 (local.get $v))
   ;; A complete copy (including Hash key duplication) drops frozen state.
   (i32.and (i32.load (local.get $v))(i32.const 0x1ffff))))
 (func $byteslice (param $s i32)(param $start i64)(param $count i64)(result i32)(local $len i64)(local $n i64)
@@ -458,7 +460,7 @@
  (local.set $n (i64.sub (local.get $len)(local.get $start)))
  (if (i64.gt_u (local.get $n)(local.get $count))(then (local.set $n (local.get $count))))
  (call $string_from_span
-  (i32.add (call $string_data (local.get $s))(i32.wrap_i64 (local.get $start)))
+  (i32.add (; BORROW_SPAN ;) (call $string_data (local.get $s))(i32.wrap_i64 (local.get $start)))
   (i32.wrap_i64 (local.get $n))(i32.load16_u (local.get $s))))
 (func $byte_at (param $s i32)(param $index i64)(result i32)(local $len i64)
  (local.set $len (i64.extend_i32_u (i32.load offset=4 (local.get $s))))
@@ -509,7 +511,8 @@
  (if (i32.eq (local.get $mode)(i32.const 1))(then (local.set $i (local.get $last))))
  (if (i32.gt_u (local.get $i)(local.get $last))(then (return (i32.const -1))))
  (if (i32.eqz (local.get $bn))(then (return (local.get $i))))
- (local.set $ap (call $string_data (local.get $a)))
+ (local.set $ap (; BORROW_SPAN ;) (call $string_data (local.get $a)))
+ ;; MATERIALIZE_SEARCH
  (local.set $bp (call $string_data (local.get $b)))
  (if (i32.and (i32.eq (local.get $bn)(i32.const 1))(i32.eq (local.get $mode)(i32.const 2)))(then
   (local.set $byte (i32.load8_u (local.get $bp)))

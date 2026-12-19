@@ -140,7 +140,7 @@ fn effects(m: &Module<'_>, imports: &[(&str, &str)]) -> Result<Effects> {
     for (id, &(module, name)) in imports.iter().enumerate() {
         needs[id] = match (module, name) {
             (BUILTIN, _) | (BRIDGE, "measure" | "trim-ref") => Context::PURE,
-            (FIELD, _) | (BRIDGE, "decode-ref" | "write" | "substitute-ascii" | "reserve" | "offer") => {
+            (FIELD, _) | (BRIDGE, "decode-ref" | "write" | "substitute-ascii" | "reserve" | "offer" | "materialize-body" | "borrow-body") => {
                 Context::STATE
             }
             (BRIDGE, _) => return Err(format!("unknown text bridge operation {name}")),
@@ -751,7 +751,7 @@ pub(super) fn lower(m: &Module<'_>) -> Result<Lowered> {
             (0, "alloc_input") if lower.effects.direct[*index].host => {
                 return Err("Ruby state allocation must not depend on host bindings".into());
             }
-            (0, "alloc_input" | "wit_call") => {
+            (0, "alloc_input" | "wit_call" | "defer_body") => {
                 lower.exports.export(name, ExportKind::Func, lower.mapped[*index]);
             }
             (2, "memory") => (),

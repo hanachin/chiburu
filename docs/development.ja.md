@@ -23,6 +23,7 @@ rake check:regressions
 | ファイルの読み込み、初期化、IR への変換 | `rake check:file_bodies check:native_rite` |
 | 動的に定義したメソッドの Wasm と CRuby での動作 | `rake check:core` |
 | C 拡張と Wasm 互換実装 | `rake check:extension_adapters` |
+| Rack のフォーム解析、`rack.input` の遅延転送と再読み込み | `rake check:multipart_host` |
 | Wasm の最適化と分岐の合流 | `rake check:optimizer` |
 | 最適化の規則を有限の入力で検査する | `rake 'check:tlc[optimizations]'` |
 | 最適化の前提とコストの関係を証明する | `rake check:tlaps` |

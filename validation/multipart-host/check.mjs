@@ -1,3 +1,4 @@
+import {observeInstances} from "../observe_instances.mjs";
 import {stringOptions} from "../compile_options.mjs";
 import assert from "node:assert/strict";
 import {execFileSync} from "node:child_process";
@@ -70,11 +71,23 @@ if (process.argv[2]) {
   assert.ok(release.host_operations.includes("multipart.parse"));
   assert.equal(release.requires_jspi, true);
   const wasm = await WebAssembly.compile(await readFile(resolve(directory, "app.wasm")), stringOptions);
-  let calls = 0;
+  let calls = 0, fills = 0, borrows = 0, written = 0;
+  const stop = observeInstances({imports(imports) {
+    const frame = imports["chiburu:frame/v1"];
+    for (const [op, width] of [["getInt32", 4], ["getUint8", 1]]) {
+      const read = frame[op];
+      frame[op] = (...args) => { written += width; return read(...args); };
+    }
+    const bridge = imports["chiburu:bridge/v1"];
+    const fill = bridge["materialize-body"], borrow = bridge["borrow-body"];
+    bridge["materialize-body"] = (...args) => { fills++; return fill(...args); };
+    bridge["borrow-body"] = (...args) => { borrows++; return borrow(...args); };
+  }});
   const app = await instantiate(wasm, {asyncHost: true, services: {multipart: {async parse(...args) {
     calls++;
     return service.parse(...args);
   }}}});
+  stop();
   const call = (path, body, header, target = app) => target.call({
     REQUEST_METHOD: "POST", PATH_INFO: path, CONTENT_TYPE: header,
     CONTENT_LENGTH: String(body.length),
@@ -94,4 +107,90 @@ if (process.argv[2]) {
   const defaultApp = await instantiate(wasm);
   assert.equal(decode.decode((await call("/form", sampleBody, sampleHeader, defaultApp)).body), "cached|title|最初");
   console.log("Rack form_pairs invoked the Host once for multipart and zero times for other requests");
+
+  // Observe real transfers on this module, including the original Rack
+  // parser's trailing-NUL check and reads after a suspended host call.
+  const urlType = "application/x-www-form-urlencoded";
+  const large = "title=Rack&note=" + "%E6%B2%96".repeat(250);
+  const transfers = () => ({fills, borrows});
+  fills = borrows = written = 0;
+  assert.equal(decode.decode((await call("/ignored", sampleBody, sampleHeader)).body), "ignored");
+  assert.deepEqual(transfers(), {fills: 0, borrows: 0});
+  // The same fields with a longer unused value require no additional
+  // writes into Wasm. Both Content-Length strings have four digits.
+  let firstSize;
+  for (const body of [large, large + "%E6%B2%96".repeat(500)]) {
+    fills = borrows = written = 0;
+    assert.equal(decode.decode((await call("/form", text.encode(body), urlType)).body), "cached|title|Rack");
+    assert.deepEqual(transfers(), {fills: 0, borrows: 1});
+    firstSize ??= written;
+    assert.equal(written, firstSize);
+  }
+  assert.equal(decode.decode((await call("/form", sampleBody, sampleHeader)).body), "cached|title|最初");
+  assert.deepEqual(transfers(), {fills: 0, borrows: 2});
+
+  // Long values that are not valid UTF-8 stay byte strings. Never
+  // normalize a BOM or turn a malformed sequence into a replacement.
+  for (const [encoded, expected] of [
+    ["%EF%BB%BF" + "%E6%B2%96".repeat(80), text.encode("\uFEFF" + "沖".repeat(80))],
+    ["a".repeat(128) + "%FF", Uint8Array.from([...text.encode("a".repeat(128)), 255])],
+  ]) {
+    const response = await call("/form", text.encode("title=" + encoded), urlType);
+    assert.deepEqual(response.body, Uint8Array.from([...text.encode("cached|title|"), ...expected]));
+  }
+
+  for (const [path, input, vars] of [
+    ["/vars", large, large], ["/partial", "skip!" + large, large],
+    ["/vars", large + "\0", large], ["/vars", "", ""],
+  ]) {
+    fills = borrows = 0;
+    const reply = await call(path, text.encode(input), urlType);
+    assert.equal(decode.decode(reply.body), vars + "|-|" + input);
+    assert.equal(fills, input.length ? 1 : 0);
+  }
+  for (const size of [3, 63, 64, 65, 8192]) {
+    fills = borrows = 0;
+    const bytes = Uint8Array.from({length: size}, (_, i) => (i * 171) & 255);
+    const reply = await call("/read", bytes, "application/octet-stream");
+    assert.deepEqual(reply.body, Uint8Array.from([...bytes.slice(0, 3), 124, ...bytes.slice(3), 124, ...bytes]));
+    assert.equal(fills, size < 64 ? 0 : 1);
+  }
+  // Replacing the original String must not invalidate a pending view,
+  // another String header or the source the next read will use.
+  fills = borrows = 0;
+  const copied = await call("/copy", text.encode(large), "application/octet-stream");
+  assert.equal(decode.decode(copied.body), "changed|" + large.slice(5, 29) + "|" + large + "|" + large);
+  assert.deepEqual(transfers(), {fills: 1, borrows: 0});
+
+  // handle and callBytes use the canonical frame, with no borrowable
+  // snapshot. Mismatched body lengths must still fail entry validation.
+  const frameBody = text.encode(large);
+  fills = borrows = 0;
+  const rawReply = await app.handle({
+    fields: [{name: "PATH_INFO", value: text.encode("/read")}], body: frameBody,
+  });
+  assert.equal(decode.decode(rawReply.body), large.slice(0, 3) + "|" + large.slice(3) + "|" + large);
+  assert.deepEqual(transfers(), {fills: 0, borrows: 0});
+  const truncated = new Uint8Array(8 + frameBody.length);
+  new DataView(truncated.buffer).setUint32(4, frameBody.length + 1, true);
+  await assert.rejects(app.callBytes(truncated), /typed entry/);
+
+  const gate = Promise.withResolvers(), entered = Promise.withResolvers();
+  const suspended = await instantiate(wasm, {asyncHost: true, services: {multipart: {
+    async parse(type, length, data, start) {
+      entered.resolve();
+      await gate.promise;
+      const result = await service.parse(type, length, data, start);
+      data.fill(0);
+      return result;
+    },
+  }}});
+  const callerBytes = sampleBody.slice();
+  const pending = call("/vars", callerBytes, sampleHeader, suspended);
+  await Promise.race([entered.promise, pending.then(() => assert.fail("missing multipart dispatch"))]);
+  callerBytes.fill(42);
+  assert.equal(decode.decode((await call("/vars", text.encode(large), urlType)).body), large + "|-|" + large);
+  gate.resolve();
+  assert.equal(decode.decode((await pending).body), "-|-|" + raw);
+  console.log("Rack input spans, form_vars, EOF, rewind and concurrent snapshots passed");
 }

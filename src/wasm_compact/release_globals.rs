@@ -10,12 +10,15 @@ use super::{
 
 const PREFIX: &str = "__chiburu_global:";
 pub(super) const REQUEST_GUARD_MARKER: &str = "__chiburu_global:used";
-const ROLES: [&str; 4] = ["heap", "string_view_next", "string_view_end", "used"];
-const MARKERS: [&str; 4] = [
+const ROLES: [&str; 6] = ["heap", "string_view_next", "string_view_end", "used",
+    "input_start", "input_pending"];
+const MARKERS: [&str; 6] = [
     "__chiburu_global:heap",
     "__chiburu_global:string_view_next",
     "__chiburu_global:string_view_end",
     REQUEST_GUARD_MARKER,
+    "__chiburu_global:input_start",
+    "__chiburu_global:input_pending",
 ];
 
 pub(crate) fn is_runtime_role(name: &str) -> bool {
@@ -194,9 +197,12 @@ mod tests {
             (global $string_view_next (mut i32) (i32.const 100))
             (global $heap (mut i32) (i32.const 1000))
             (global $string_view_end (mut i32) (i32.const 0))
-            (func (export "read") (result i32 i32 i32 i32 i32)
+            (global $input_pending (mut i32) (i32.const 0))
+            (global $input_start (mut i32) (i32.const 0))
+            (func (export "read") (result i32 i32 i32 i32 i32 i32 i32)
                 (global.get $used) (global.get $constant) (global.get $string_view_next)
-                (global.get $heap) (global.get $string_view_end)))"#;
+                (global.get $heap) (global.get $string_view_end)
+                (global.get $input_start) (global.get $input_pending)))"#;
         let (marked, _) = crate::function_locals::fixture(wat, false, true).unwrap();
         let (plain, _) = crate::function_locals::fixture(wat, false, false).unwrap();
         let (sealed, roles) = seal(&marked).unwrap();
@@ -206,7 +212,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_different_global_even_when_at_most_four_are_mutable() {
+    fn rejects_unknown_globals_even_when_other_roles_are_absent() {
         let roles = r#"
             (global (export "__chiburu_global:used") (mut i32) (i32.const 0))
             (global (export "__chiburu_global:heap") (mut i32) (i32.const 1000))"#;

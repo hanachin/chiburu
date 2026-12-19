@@ -72,7 +72,19 @@ export function encode(type,value,storage,rackFields,rackNames){
             if(id){reference(rackFields,id);break;}
             v=encoder.encode(v);
           }
-          if(!(v instanceof Uint8Array))throw Error('WIT bytes');writeBytes(v);
+          if(!(v instanceof Uint8Array))throw Error('WIT bytes');
+          // Ruby UTF-8 strings may contain arbitrary bytes. Only a strict
+          // decode preserving the BOM proves the original width and validity.
+          if(t.ruby_encoding==='utf8' && storage?.place && v.length>16 && v.length<=LIMIT){
+            let text;
+            try { text=decoder.decode(v); }
+            catch(error){ if(!(error instanceof TypeError))throw error; }
+            if(text!==undefined){
+              reference(storage,storage.keep(storage.measured(text,v.length)));
+              break;
+            }
+          }
+          writeBytes(v);
         }else{
           if(!Array.isArray(v)||v.length>ITEMS)throw Error('WIT list');number(4,'setUint32',v.length);for(const x of v)child(t.args[0],x);
         }break;

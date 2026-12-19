@@ -56,7 +56,7 @@ impl Encoders {
             Scalar::Bytes { .. } | Scalar::Utf8Bytes => {
                 locals.push_str("(local $length i32)");
                 let text = matches!(kind, Scalar::Bytes { utf8: true });
-                let put = if text { "$put_host_text" } else { "$put_string" };
+                let put = if text { "$put_host_text" } else { "$put_host_bytes" };
                 // The sizing pass checks every leaf before allocation. The copy
                 // pass sees the same arguments with no intervening Ruby code.
                 let utf8 = if text && !proven_utf8 {

@@ -35,6 +35,14 @@ Chiburu では、Array、Hash、String、ブロック、例外など、mruby 4.0
 
 [互換性テスト](../validation/js-strings/check.mjs)では、同じ入力を JS 文字列とバイト列の両方で渡し、結果を照合します。
 
+## Rack のフォーム
+
+Rack 3.2 の標準設定では、URL エンコード形式は[バイト列を扱うデコーダー](../compiler/ruby/host/query-service.mjs)、multipart のテキスト項目は[ホストの FormData](../compiler/ruby/host/multipart-service.mjs) で読み取ります。項目の順序と重複を保ち、入れ子の展開とクエリとの結合は Rack が行います。multipart のファイル項目と不正な UTF-8 はエラーになります。
+
+`Rack::Request#form_pairs` は `rack.input` の現在位置から読みます。URL エンコード形式では、`env["rack.request.form_vars"]` にデコード前の文字列が残ります。Rack が取り除く末尾の NUL は含みません。multipart の解析が成功した場合はこのキーを設定しません。`rewind` するとどちらも元の本文を先頭から読み直せます。
+
+[Rack と JS の分担を示す図](architecture.ja.md#rack-フォームの処理)と[本文を転送するタイミング](strings.ja.md#rack-の入力本文)では、同じフォームを例に処理を追えます。
+
 ## 互換性試験の結果
 
 2026年11月26日時点の静的AOTの結果です。mruby 4.0.0の標準コアと25拡張から抽出した1,133件のうち、生成したWasmがmrubyの期待値を満たしたのは1,118件です。Rangeの2件はCRuby 4.0.0で別途確認しました。**CRuby互換性の指標に使う `ruby/spec` は未測定です。**

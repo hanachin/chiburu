@@ -36,17 +36,20 @@ export function createQueryService() {
       return {ok: {pairs, invalid: text.encode(`invalid byte sequence in ${badEncoding}`)}};
     }
 
+    // Rack checks the total before decoding any field. Include empty
+    // fields and count even a body of only '&' in a single linear pass.
     let count = 1;
-    for (const byte of input) {
-      if (byte === 38) count++;
+    for (let i = 0; i < input.length; i++) {
+      if (input[i] === 38) count++;
     }
     if (count > paramsLimit) {
       return {err: `total number of query parameters (${count}) exceeds limit (${paramsLimit})`};
     }
 
     let start = 0;
-    for (let end = 0; end <= input.length; end++) {
-      if (end < input.length && input[end] !== 38) continue;
+    while (start < input.length) {
+      let end = input.indexOf(38, start);
+      if (end < 0) end = input.length;
       while (start < end && input[start] === 32) start++;
       if (start === end) {
         start = end + 1;

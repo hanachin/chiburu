@@ -150,13 +150,65 @@ Cloudflare はリクエストを受けてから新しい isolate を起動する
 
 文字列演算を使うモジュールは、エンジンの `wasm:js-string` と文字列定数を[コンパイル時に解決](development.ja.md#ホスト文字列)します。連結の途中では Wasm のローカル変数や引数に `externref` を保持します。
 
+### Rack フォームの処理
+
+フォームでは、JS と Wasm の間を二種類のデータが通ります。HTTP で届いた**元の本文**は、[アダプター](../build/request_gc.mjs)がリクエストごとに保持します。JS のパーサーから Rack に渡すのは、**出現順を保ったキーと値の組**です。どの項目を配列や Hash に展開するかは、Wasm にコンパイルした Rack が決めます。
+
+次の図は、WasmGC と JS 文字列を使うアプリで、64 バイト以上の本文を初めて `form_pairs` で解析する場合です。JS の二つの列は同じ Worker 内の処理です。
+
+```mermaid
+sequenceDiagram
+    participant R as Rack（Wasm）
+    participant A as アダプター（JS）
+    participant P as パーサー（JS）
+    A->>R: new_ruby_state、入力領域を確保
+    A->>R: フィールドと本文長を転送、defer_body で末尾を設定
+    A->>R: wit_call でアプリを実行
+    R->>R: form_pairs が形式と読み取り位置を確認
+    R->>A: borrow-body で引数に使う範囲を指定
+    R->>A: WIT の parse を呼び出す
+    A->>A: 保存した本文から引数フレームを補う
+    alt URL エンコード形式
+        A->>P: query.parse
+        P-->>A: バイト列の組と不正な入力の情報
+    else multipart
+        A->>P: multipart.parse
+        P->>P: Request.formData()
+        P-->>A: テキストの組と読み取り後の位置
+    end
+    A-->>R: 同じ RubyState に結果を返す
+    R->>R: 組をキャッシュし、POST で入れ子を展開
+```
+
+WIT は Wasm と JS がやり取りする引数と戻り値の型を定めます。フレームは、その値を受け渡すためのバイト列です。`borrow-body` は[アダプター内部の操作](../build/request_text.mjs)で、[サービスの呼び出し](../build/request_services.mjs)に先立って元の本文のどの範囲を引数のどこに置くかを記録します。パーサーには通常の引数が届きます。
+
+| 境界 | 渡すもの | 受け取る側の処理 |
+|---|---|---|
+| HTTP → [Rack の入口](../compiler/ruby/host/application.rb) | 環境フィールドと本文 | `env` を組み立て、読み取り位置を持つ `rack.input` を作る |
+| Rack → [query.parse](../compiler/ruby/host/query.wit) | 現在位置から読んだ文字列、エンコーディング、サイズと項目数の上限 | [JS](../compiler/ruby/host/query-service.mjs) が上限を検査し、`+` と `%` をデコードする。`flag` と `flag=` はそれぞれ値なしと空文字列になる |
+| Rack → [multipart.parse](../compiler/ruby/host/multipart.wit) | Content-Type、Content-Length、本文、開始位置 | [JS](../compiler/ruby/host/multipart-service.mjs) が境界文字列と UTF-8 を検査し、テキスト項目を取り出す |
+| JS → Rack | 重複を保った組 | `form_pairs` が結果を保存し、`POST` が名前を展開する。`params` は `GET.merge(POST)` で同名の値を上書きする |
+
+たとえば次の 65 バイトを URL エンコード形式で送ると、Rack は元の文字列を `env["rack.request.form_vars"]` に保存します。
+
+```text
+tags%5B%5D=Ruby&tags%5B%5D=Wasm&title=%E6%B2%96%E7%B8%84+%26+Ruby
+```
+
+```ruby
+request.form_pairs # => [["tags[]", "Ruby"], ["tags[]", "Wasm"], ["title", "沖縄 & Ruby"]]
+request.POST       # => {"tags" => ["Ruby", "Wasm"], "title" => "沖縄 & Ruby"}
+```
+
+同じリクエストで `form_pairs` を再度呼ぶと、Rack は保存済みの組を返します。[本文の転送と再読み込み](strings.ja.md#rack-の入力本文)では、この例でどのバイトが Wasm に渡るかを追います。[フォームの互換性](ruby-compatibility.ja.md#rack-のフォーム)には、末尾の NUL やファイル項目の扱いをまとめています。
+
 ### Ruby の実行状態とホストの分離
 
 標準の [WasmGC 構成](development.ja.md#wasmgc-でのインスタンス共有)では、[ホスト](../build/request_gc.mjs)が同じ Wasm インスタンスを共有します。`new_ruby_state()` はサービスや HTTP 入力を受け取らず、[RubyState](../src/wasm_compact/request_gc/state.rs) を生成します。この GC 構造体が、コンパイル後も実行時に必要な Ruby の状態をまとめます。ルートからは次のデータに到達できます。
 
 - Ruby オブジェクトのデータと入出力フレームを置くバイト配列
 - JS 文字列を使う場合の[型付き参照フィールド](strings.ja.md#wasmgc-での文字列の保持)
-- ヒープの割り当て位置や、Rack の入口を一度だけ通すためのフラグ
+- ヒープの割り当て位置、転送を保留した本文の開始位置と長さ、Rack の入口を一度だけ通すためのフラグ
 
 `app.mjs` は Rack の呼び出しごとに新しい状態を作り、`wit_call(p, n, state, host)` に渡します。`host` は、このアプリが使う外部サービスだけを渡す `externref` です。たとえば記事 API では D1、Sinatra ブログでは D1 と Cloudflare Access が入ります。外部サービスを使わない場合は `null` を渡します。RubyState にこの参照を保存するフィールドはありません。D1 の待機中は JSPI が呼び出しを中断し、再開するときに同じ状態とホストの組み合わせを引き継ぎます。
 

@@ -4,7 +4,11 @@ use std::sync::OnceLock;
 
 const SOURCES: &[(&str, &str, &str)] = &[
     ("scalar_runtime.wat", include_str!("scalar_runtime.wat"),
-     "ba62904b7d13635121a2cebc310e69ddbafc5272c27d8a758b0f5bf47a1bce98"),
+     "51edd70e5b2457f429df14f2849f3a5ef37c556dd1a76a7776a3b37137e77cad"),
+    ("request_body.wat", include_str!("request_body.wat"),
+     "c6b21ccfec4d7323297ca66aa00fd589549dd345141784dbb3a944c69d8a81af"),
+    ("lazy_input.wat", include_str!("lazy_input.wat"),
+     "5ee3d8cb4576c451f740a9bce1453dc1807e0982f216e28bf539569e1cc398fe"),
     ("array_runtime.wat", include_str!("array_runtime.wat"),
      "50c278cae0d8936c0568f01e634ceccd96400e16c8efbeff2c3e7b4522acd33f"),
     ("array_equality.wat", include_str!("array_equality.wat"),
@@ -40,7 +44,7 @@ const SOURCES: &[(&str, &str, &str)] = &[
     ("string_replace_storage.wat", include_str!("string_replace_storage.wat"),
      "74b968f6043c2ac42735220ae894b299e4b55170d7a41eab617fc4fb6e79bd53"),
     ("string_replace.wat", include_str!("string_replace.wat"),
-     "e37296cc574902703192d870aadff9fd291cf711c2d2ca0a4af4ac120ca25b39"),
+     "4561210107f9a55edcb29b8f1c2865829eca925e640c01356e94932e71af9635"),
     ("contracts/string_case_tables.json", include_str!("contracts/string_case_tables.json"),
      "38027d3800fcd27e69ad9f874b1fac68a63f89e1d81fd99c753efa8de7de8a29"),
 ];
