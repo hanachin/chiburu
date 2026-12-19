@@ -1,8 +1,9 @@
 import {stringOptions} from "../compile_options.mjs";
 import assert from "node:assert/strict";
+import {spawnSync} from "node:child_process";
 import {readFile} from "node:fs/promises";
 import {resolve} from "node:path";
-import {pathToFileURL} from "node:url";
+import {fileURLToPath, pathToFileURL} from "node:url";
 import {createQueryService} from "../../compiler/ruby/host/query-service.mjs";
 
 async function load(directory, multipart) {
@@ -26,7 +27,7 @@ async function load(directory, multipart) {
     for (const app of [normal, counted]) {
       const response = await app.call(env, options);
       assert.equal(response.status, status, JSON.stringify(env));
-      assert.equal(new TextDecoder().decode(response.body), expected, JSON.stringify(env));
+      assert.deepEqual(Buffer.from(response.body), Buffer.from(expected), JSON.stringify(env));
     }
     assert.equal(calls - previous, parses, JSON.stringify(env));
   }
@@ -46,7 +47,7 @@ await get({PATH_INFO: "/query", REQUEST_METHOD: "GET", QUERY_STRING: "&".repeat(
   {}, 400, "total number of query parameters (4097) exceeds limit (4096)", 1);
 console.log("Rack GET preserves query semantics and invokes the Host once across repeated GET calls");
 
-if (process.argv[3]) {
+if (process.argv[3] && process.argv[3] !== "--blocks") {
   const post = await load(resolve(process.argv[3]), true);
   const fields = [["title", "first"], ["items[][name]", "Ruby"], ["title", "後の題名"], ["items[][name]", "Rack"]];
   const form = new FormData();
@@ -60,4 +61,75 @@ if (process.argv[3]) {
     }, {body: bytes}, 200, "後の題名|Rack", parses);
   }
   console.log("Rack POST uses the query Host for URL-encoded bodies and the existing multipart Host for multipart bodies");
+}
+
+if (process.argv[3] === "--blocks") {
+  const check = await load(resolve(process.argv[4]), false);
+  await check({PATH_INFO: "/override", REQUEST_METHOD: "GET", QUERY_STRING: "bad=%ZZ"}, {}, 200, "fixed", 0);
+  const cases = [
+    ["/flat", "a=1&a=2&a=3", 200, "1|2|3"],
+    ["/flat", "a=1&a&a=3", 200, "1||3"],
+    ["/flat", "a&a=2", 200, "2"],
+    ["/flat", "a=1&b=%ZZ", 400, "invalid %-encoding (%ZZ)"],
+    ["/flat", "", 200, "-"],
+    ["/keys", "first=x&a+b=y&%E6%B2%96=z&bare", 200, "first|a b|沖|bare"],
+    ["/keys", "", 200, ""],
+    ["/pairs", "a=1&a=2", 200, "2"],
+    ["/pairs", "a=1&flag", 200, "nil"],
+    ["/pairs", "a=1&flag=", 200, ""],
+    ["/reversed", "a=1&b=2", 200, "b"],
+    ["/select", "a=1&skip=b&c=d&stop=y&bad=%ZZ", 200, "a|c"],
+    ["/select", "a=1&bad=%ZZ&stop=y", 400, "invalid %-encoding (%ZZ)"],
+    ["/check", "bad=x&y=%ZZ", 400, "bad field"],
+    ["/check", "done=x&y=%ZZ", 200, "done"],
+    ["/check", "done=x&&&&&&&&", 413, "total number of query parameters (9) exceeds limit (8)"],
+    ["/check", "valid=1", 200, "ok"],
+    ["/rescue-keys", "a=1&b=2&bad=%ZZ", 200, "a|b"],
+    ["/rescue", "good=1&bad=%ZZ", 200, "good"],
+    ["/rescue", "bad=%ZZ", 200, "empty"],
+    ["/rescue", "good=1&good=2", 200, "ok"],
+  ];
+  for (const [path, query, status, body] of cases) {
+    await check({PATH_INFO: path, REQUEST_METHOD: "GET", QUERY_STRING: query}, {}, status, body, 1);
+  }
+  console.log(`${cases.length} query block checks passed with one Host call each`);
+  await compareBlocks(check);
+}
+
+// Compare bytes directly so distinct malformed UTF-8 inputs cannot agree
+// merely because a text decoder would replace both with the same character.
+async function compareBlocks(check) {
+  const fields = ["flag", "a=", "a", "a=h%20j", "a=後", "a=+", "bad=x", "bad=%ZZ", "stop=y", "done=z",
+    "skip=", "", "a=%00", "  a=2", "a=%E6%B2%96", "b=1", "a=x=y", "=x", "a=3", "%61=%2B", "  ",
+    "a=%FF", "%FF=%FF", "a=foo%26bar"];
+  let seed = 329;
+  function field() {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return fields[seed % fields.length];
+  }
+  const inputs = [];
+  for (const path of ["/flat", "/keys", "/select", "/pairs", "/reversed", "/check", "/rescue", "/rescue-keys", "/override"]) {
+    for (let i = 0; i < 300; i++) {
+      inputs.push({PATH_INFO: path, REQUEST_METHOD: "GET", QUERY_STRING: Array.from({length: i % 11}, field).join("&")});
+    }
+  }
+  const fixture = fileURLToPath(new URL("blocks.rb", import.meta.url));
+  const ruby = spawnSync(process.env.RUBY ?? "ruby", ["-rbundler/setup", "-rjson", "-e", `
+    module Chiburu
+      def self.run(app)
+        puts JSON.generate(JSON.parse(STDIN.read).map do |env|
+          status, _, body = app.call(env)
+          [status, body.join.b.unpack1('H*')]
+        end)
+      end
+    end
+    load ARGV.fetch(0)
+  `, fixture], {encoding: "utf8", input: JSON.stringify(inputs)});
+  assert.equal(ruby.status, 0, ruby.stderr);
+  const reference = JSON.parse(ruby.stdout);
+  for (const [i, env] of inputs.entries()) {
+    const [status, hex] = reference[i];
+    await check(env, {}, status, Buffer.from(hex, "hex"), env.PATH_INFO === "/override" ? 0 : 1);
+  }
+  console.log(`${inputs.length} query block responses matched CRuby byte for byte`);
 }

@@ -171,6 +171,16 @@ impl Regions {
         Self { whole, prefix: None, keys: None }
     }
 
+    pub(crate) fn scalar_array_hash() -> Self {
+        let mut whole = Domains::default();
+        let values = Types::OPTIONAL_BYTES;
+        whole.levels[0].hashes = values.union(Types::ARRAY).0;
+        whole.levels[0].hash_writes = values.0;
+        whole.levels[1].arrays = values.0;
+        whole.levels[1].array_writes = values.0;
+        Self::wide(whole)
+    }
+
     pub(crate) fn collected_pairs(fields: Types) -> Self {
         let mut whole = Domains::default();
         whole.levels[0].arrays = Types::ARRAY.0;

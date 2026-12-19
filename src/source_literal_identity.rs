@@ -8,6 +8,16 @@ pub(crate) fn normalize<'a>(
     record: &Json,
     registry: Option<(&'a Json, &'a Json)>,
 ) -> Result<(Json, Vec<&'a Json>), &'static str> {
+    normalize_sites(record, registry, false)
+}
+
+// The caller must still certify the enclosing method and the options of
+// every site. In particular, a dynamic pattern cannot certify a fixed one.
+pub(crate) fn normalize_sites<'a>(
+    record: &Json,
+    registry: Option<(&'a Json, &'a Json)>,
+    interpolated: bool,
+) -> Result<(Json, Vec<&'a Json>), &'static str> {
     let mut value = if registry.is_some() {
         let mut fields = Map::new();
         for key in [
@@ -48,7 +58,13 @@ pub(crate) fn normalize<'a>(
             continue;
         };
         if let Some((sites, paths)) = registry {
-            registrations.push(registration(record, index, name, token, sites, paths)?);
+            let site = registration(record, index, name, token, sites, paths)?;
+            if !site["interpolated"].is_null() && !site["interpolated"].is_boolean()
+                || site["interpolated"].as_bool().unwrap_or(false) != interpolated
+            {
+                return Err("Regexp source identity registration changed");
+            }
+            registrations.push(site);
         }
         let hex: String = token.bytes().map(|byte| format!("{byte:02x}")).collect();
         let pool = value["pool"].as_array_mut().ok_or("source identity pool")?;
@@ -101,7 +117,6 @@ fn registration<'a>(
         .flatten()
         .find(|instruction| pc.is_some() && instruction["pc"].as_u64() == pc);
     if site["kind"] != "regexp_literal"
-        || !matches!(site["interpolated"], Json::Null | Json::Bool(false))
         || site["token"] != token
         || !site["source_path"].is_string()
         || paths[rid.to_string()] != site["source_path"]

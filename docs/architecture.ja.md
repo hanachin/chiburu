@@ -156,6 +156,43 @@ Cloudflare はリクエストを受けてから新しい isolate を起動する
 
 文字列演算を使うモジュールは、エンジンの `wasm:js-string` と文字列定数を[コンパイル時に解決](development.ja.md#ホスト文字列)します。連結の途中では Wasm のローカル変数や引数に `externref` を保持します。
 
+### クエリのデコードと Ruby ブロックの実行
+
+**ビルド時**に、[コンパイラ](../src/rack_query.rs)は `each_query_pair` と `unescape` の実装、区切り文字と上限値を確認します。標準の区切り文字 `&` とデコーダーを使い、列挙メソッドの戻り値を使わない場合に、[JS のデコーダー](../compiler/ruby/host/query-service.mjs)を呼ぶコードを生成します。呼び出し側の Ruby ブロックは[通常の反復処理として解析](../src/host_each.rs)し、Wasm にコンパイルします。
+
+**リクエスト時**に `request.GET` が初めて `tags%5B%5D=Ruby&tags%5B%5D=A+B` を読む例です。Wasm はクエリ全体について [`query.parse`](../compiler/ruby/host/query.wit) を 1 回呼びます。JS が返す 2 組のキーはどちらも `tags[]` です。`[]` を配列への追加と解釈するのは Wasm 側の Rack です。
+
+```mermaid
+sequenceDiagram
+    participant J as JS（Worker と app.mjs）
+    participant W as Wasm（Rack とアプリ）
+    J->>W: QUERY_STRING を含むリクエスト
+    W->>W: request.GET から parse_nested_query を呼ぶ
+    W->>J: query.parse（入力バイト列、エンコーディング、上限値）
+    J->>J: バイト数、文字コード、項目数を検査
+    alt 上限超過
+        J-->>W: err（エラーメッセージ）
+        W->>W: 列挙前に QueryLimitError を送出
+    else デコード結果
+        J->>J: 項目を分割し、+ と % をデコード
+        J-->>W: ok（順序付きの組、デコードエラーの有無と内容）
+        loop 読み取れた組を順に処理
+            W->>W: ブロックにキーと値を渡し、入れ子を展開
+        end
+        W->>W: 保留中のエラーを送出、または結果を保存
+    end
+```
+
+デコードエラーがあるときも、JS はその手前までの組を返します。Wasm がそのエラーを送出するのは、ブロックがすべての組を処理し終えた場合だけです。先に起きた `break`、`return`、例外が優先されます。
+
+| 同じ入力を受け取る Ruby メソッド | Wasm 側で得られる結果 |
+|---|---|
+| `parse_query_pairs` | `[["tags[]", "Ruby"], ["tags[]", "A B"]]` |
+| `parse_query` | `{"tags[]" => ["Ruby", "A B"]}` |
+| `parse_nested_query` | `{"tags" => ["Ruby", "A B"]}` |
+
+ブロックの作用が空の配列に `[key, value]` を順に追加するだけなら、コンパイラはホストから届いた組をそのまま使い、コピー用のループを省きます。`parse_query_pairs` がこの例です。
+
 ### Rack フォームの処理
 
 フォームでは、JS と Wasm の間を二種類のデータが通ります。HTTP で届いた**元の本文**は、[アダプター](../build/request_gc.mjs)がリクエストごとに保持します。JS のパーサーから Rack に渡すのは、**出現順を保ったキーと値の組**です。どの項目を配列や Hash に展開するかは、Wasm にコンパイルした Rack が決めます。

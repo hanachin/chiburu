@@ -156,6 +156,43 @@ Cloudflare can start a new isolate in response to a request. In that case the fi
 
 Modules that use string builtins resolve `wasm:js-string` and string constants [at compile time](development.md#host-strings). Concatenation can keep intermediate strings as Wasm `externref` values.
 
+### Query decoding and Ruby block execution
+
+**At build time**, the [compiler](../src/rack_query.rs) checks the implementations of `each_query_pair` and `unescape`, the separator and the limits. It emits a call to the [JS decoder](../compiler/ruby/host/query-service.mjs) when the caller uses the standard `&` separator and decoder and ignores the return value of the iterator. The compiler applies [ordinary loop analysis](../src/host_each.rs) to the caller's Ruby block and compiles it to Wasm.
+
+**At request time**, consider the first call to `request.GET` with `tags%5B%5D=Ruby&tags%5B%5D=A+B`. Wasm calls [`query.parse`](../compiler/ruby/host/query.wit) once for the entire query. Both keys returned by JS are `tags[]`. Rack running in Wasm interprets `[]` as an array append.
+
+```mermaid
+sequenceDiagram
+    participant J as JS (Worker and app.mjs)
+    participant W as Wasm (Rack and the app)
+    J->>W: Request including QUERY_STRING
+    W->>W: request.GET calls parse_nested_query
+    W->>J: query.parse(input bytes, encoding, limits)
+    J->>J: Check byte length, encoding and field count
+    alt Limit exceeded
+        J-->>W: err(message)
+        W->>W: Raise QueryLimitError before iteration
+    else Decoding result
+        J->>J: Split and decode + and %
+        J-->>W: ok(ordered pairs, optional decoding error)
+        loop For each decoded pair
+            W->>W: Run the block to expand the key
+        end
+        W->>W: Raise a pending error or cache the result
+    end
+```
+
+On a decoding error, JS returns the pairs it decoded before the error. Wasm raises the pending error only if the block finishes processing all those pairs. An earlier `break`, `return` or exception takes precedence.
+
+| Ruby method called with the same input | Result in Wasm |
+|---|---|
+| `parse_query_pairs` | `[["tags[]", "Ruby"], ["tags[]", "A B"]]` |
+| `parse_query` | `{"tags[]" => ["Ruby", "A B"]}` |
+| `parse_nested_query` | `{"tags" => ["Ruby", "A B"]}` |
+
+When the block's only effect is to append each `[key, value]` to an initially empty array, the compiler reuses the returned pairs and omits the copy loop. This applies to `parse_query_pairs`.
+
 ### Rack form parsing
 
 Two kinds of data cross the JS and Wasm boundary. The [adapter](../build/request_gc.mjs) retains the **original HTTP body** for each request. The JS parser returns **ordered key and value pairs** to Rack. Rack, compiled to Wasm, decides which names to expand into arrays and hashes.

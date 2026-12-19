@@ -54,13 +54,29 @@ namespace :check do
     end
   end
 
+  desc 'Check the query Host against Rack and run Ruby consumers of the decoded pairs'
+  task query_host: :compiler do
+    fixture = File.join(__dir__, 'query-host')
+    gemfile = File.join(RackRelease::ROOT, 'examples/sinatra-blog/Gemfile')
+    capture = {gemfile: gemfile, preload_constants: %w[Rack::Multipart Rack::Request Rack::MediaType]}
+    node = ENV.fetch('NODE', 'node')
+    sh({'BUNDLE_GEMFILE' => gemfile}, node, File.join(fixture, 'compare.mjs'))
+    Dir.mktmpdir('chiburu-query-') do |build|
+      get, blocks = %w[app blocks].map do |name|
+        RackRelease.build(File.join(fixture, "#{name}.rb"), File.join(build, name), environment: {
+          'CHIBURU_BUILD_OPTIONS' => JSON.generate(capture: capture), 'CHIBURU_URI_HOST' => '1'
+        })
+      end
+      sh({'BUNDLE_GEMFILE' => gemfile}, node, File.join(fixture, 'check.mjs'), get, '--blocks', blocks)
+    end
+  end
+
   desc 'Check Rack form parsing and deferred request body transfers'
   task multipart_host: :compiler do
     root = RackRelease::ROOT
     gemfile = File.join(root, 'examples/sinatra-blog/Gemfile')
     capture = {gemfile: gemfile, preload_constants: %w[Rack::Multipart Rack::Request Rack::MediaType]}
     fixture = File.join(__dir__, 'multipart-host')
-    sh({'BUNDLE_GEMFILE' => gemfile}, ENV.fetch('NODE', 'node'), File.join(__dir__, 'query-host/compare.mjs'))
     Dir.mktmpdir('chiburu-multipart-host-') do |build|
       release = RackRelease.build(File.join(fixture, 'app.rb'), build, environment: {
         'CHIBURU_BUILD_OPTIONS' => JSON.generate(capture: capture), 'CHIBURU_URI_HOST' => '1'

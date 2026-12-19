@@ -1,9 +1,8 @@
 //! Lower Rack's wire query parsing to a synchronous request-time Host call.
 use crate::{
     builtins::Failure,
-    expr::{self, Encoding, PureOp, Types},
+    expr::{self, Encoding, Types},
     host::{self, ContinueWith, Scalar, WireArgument},
-    host_each::{AfterEach, EachExit},
     machine::{Machine, Step},
     value::Value,
 };
@@ -11,55 +10,39 @@ use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 
-const MODULE: &str = "chiburu:query/query@0.1.0+typed-buffer-core-v2";
-const NESTED: &str = "eea52a6896025b440ceeba42fc062597866793c6936ed7e3db0c65f446b4ddde";
-const PAIRS: &str = "5258aec234537a410319b1b6353305ec6be036330ef9b42c7fe4280d8c9d88cd";
+// Only the producer and its component decoder are replaced by the wire
+// service. The caller, its block and the subsequent uses are ordinary Ruby.
 const EACH: &str = "0098de38903c380da6c86dbf28aab3cb787a86b7e4d159afbfc3ae637b5defcc";
 const UNESCAPE: &str = "847755ede828cc287f953a9932e92f5d8b7220a7cb441ffa9f8a8f3057560d0c";
-const INVALID: &str = "Rack::QueryParser::InvalidParameterError";
-const RACK_QUERY_SOURCE: &str = "a3dfc18a990d58d010f0fa310ca2d425214cc8821d65ce176c6705d6c354a543";
 
-pub(crate) fn is_parse(module: &str, operation: &str) -> bool {
-    module == MODULE && operation == "parse"
-}
-
-fn identity(m: &Machine, rid: u64, remaining: usize) -> Option<Json> {
-    let record = m.world.records.get(&rid).filter(|_| remaining > 0)?;
-    let children = record["children"].as_array()?.iter()
-        .map(|child| identity(m, child.as_u64()?, remaining - 1)).collect::<Option<Vec<_>>>()?;
-    let mut fields = serde_json::Map::new();
-    for field in ["nlocals", "nregs", "rlen", "clen", "instructions", "catch_handlers", "pool", "symbols"] {
-        fields.insert(field.into(), record.get(field)?.clone());
-    }
-    // The unused custom-separator arm contains an interpolated regexp.
-    // Certify the source registration before normalizing its path-dependent name.
-    let snapshot = &m.world.snapshot;
-    for selector in record["symbols"].as_array()?.iter().filter_map(Json::as_str) {
-        if selector.starts_with("__chiburu_regexp_literal_") {
-            let mut sites = snapshot["source_query_sites"].as_array()?.iter().filter(|site| {
-                site["irep"].as_u64() == Some(rid) && site["synthetic_name"] == selector
-            });
-            let site = sites.next()?;
-            if sites.next().is_some() || site["original_sha256"] != RACK_QUERY_SOURCE
-                || site["source_path"] != snapshot["source_record_paths"][rid.to_string()] {
-                return None;
-            }
+fn identity(m: &mut Machine, owner: &str, rid: u64, depth: usize) -> Option<Json> {
+    let record = m.world.records.get(&rid).filter(|_| depth < 4)?.clone();
+    let snapshot = m.world.snapshot.clone();
+    // The standard separator excludes the interpolated regexp branch of
+    // the producer. Patterns in its blocks must be static and option-free.
+    let (mut body, sites) = crate::source_literal_identity::normalize_sites(
+        &record, Some((&snapshot["source_query_sites"], &snapshot["source_record_paths"])), depth == 0,
+    ).ok()?;
+    for site in sites {
+        let selector = site["synthetic_name"].as_str()?;
+        let options_match = if depth == 0 {
+            site["options"] == 32 && site["encoding"] == "n"
+        } else {
+            site["options"] == 0 && site["encoding"].is_null()
+        };
+        if !options_match || m.world.lookup(owner, selector, true, true, false, None).ok()?.is_some() {
+            return None;
         }
     }
-    let (mut body, _) = crate::source_literal_identity::normalize(&Json::Object(fields), None).ok()?;
+    let children = record["children"].as_array()?.iter()
+        .map(|child| identity(m, owner, child.as_u64()?, depth + 1)).collect::<Option<Vec<_>>>()?;
     body["children"] = Json::Array(children);
     Some(body)
 }
 
-fn source_matches(m: &Machine, rid: u64, expected: &str) -> bool {
-    identity(m, rid, 4)
+fn source_matches(m: &mut Machine, owner: &str, rid: u64, expected: &str) -> bool {
+    identity(m, owner, rid, 0)
         .is_some_and(|body| format!("{:x}", Sha256::digest(body.to_string().as_bytes())) == expected)
-}
-
-fn method(m: &mut Machine, name: &str) -> Result<Option<u64>, Failure> {
-    Ok(m.world.lookup("Rack::QueryParser", name, true, true, false, None)?
-        .filter(|(_, closure, key)| closure.is_null() && *key == format!("Rack::QueryParser#{name}"))
-        .map(|(rid, _, _)| rid))
 }
 
 fn ampersand(m: &mut Machine, value: &Value) -> bool {
@@ -94,31 +77,34 @@ fn input_encoding(m: &mut Machine, value: &Value) -> Result<Value, Failure> {
 }
 
 pub(crate) fn send(
-    m: &mut Machine, receiver: &Value, rid: u64, entry: &str, args: &[Value],
+    m: &mut Machine, receiver: &Value, each: u64, owner: &str, args: &[Value],
     block: &Value, destination: usize,
 ) -> Result<Option<Step>, Failure> {
     if !m.rack_resources || m.contracts.is_none() {
         return Ok(None);
     }
-    let (each, input, separator) = match (entry, args, block) {
-        ("Rack::QueryParser#each_query_pair", [input, separator], Value::Block { .. }) => {
-            let Some(caller) = m.stack.last() else { return Ok(None) };
-            if caller.entry.as_deref() != Some("Rack::QueryParser#parse_nested_query")
-                || !source_matches(m, caller.record.id, NESTED) {
-                return Ok(None);
-            }
-            (rid, input, separator)
-        }
-        ("Rack::QueryParser#parse_query_pairs", [input] | [input, _], Value::Nil)
-            if source_matches(m, rid, PAIRS) => {
-                let Some(each) = method(m, "each_query_pair")? else { return Ok(None) };
-                (each, input, args.get(1).unwrap_or(&Value::Nil))
-            }
-        _ => return Ok(None),
-    };
-    let Some(unescape) = method(m, "unescape")? else { return Ok(None) };
-    if expr::types(input) != Some(Types::BYTES) || !source_matches(m, each, EACH)
-        || !source_matches(m, unescape, UNESCAPE) || !standard_separator(m, each, separator)
+    let ([input, separator] | [input, separator, Value::Nil]) = args else { return Ok(None); };
+    let Some(record) = m.records.get(&each) else { return Ok(None) };
+    if !record.symbols.iter().any(|name| name == "@params_limit") { return Ok(None); }
+    // The Ruby producer returns the original split fields on the nonempty
+    // path. Decoded tuples cannot stand in for those fields.
+    let Some(caller) = m.stack.last() else { return Ok(None) };
+    if !caller.flow.valid || destination < caller.record.nlocals ||
+        !m.register_liveness(caller).is_some_and(|live| live.before.get(caller.pc + 1)
+            .is_some_and(|set| !set.bit(destination as u64)))
+    { return Ok(None); }
+    let Some((unescape, closure, _)) = m.world.lookup(owner, "unescape", true, true, false, None)?
+        else { return Ok(None) };
+    if !closure.is_null() || m.world.lookup(owner, "raise", true, true, false, None)?
+        .is_some_and(|(_, closure, key)| !closure.is_null() || key != "Kernel#raise")
+    { return Ok(None); }
+    let (Ok(Value::Class(limit_class)), Ok(Value::Class(invalid_class))) = (
+        m.world.resolve_constant(each, "QueryLimitError", None),
+        m.world.resolve_constant(each, "InvalidParameterError", None),
+    ) else { return Ok(None); };
+    if expr::types(input) != Some(Types::BYTES) || !standard_separator(m, each, separator)
+        || !source_matches(m, owner, each, EACH) || !source_matches(m, owner, unescape, UNESCAPE)
+        || m.world.resolve_constant(each, "ArgumentError", None).ok() != Some(Value::Class("ArgumentError".into()))
         || m.world.resolve_constant(unescape, "URI", None).ok() != Some(Value::Class("URI".into()))
         || m.world.resolve_constant(unescape, "Encoding", None).ok() != Some(Value::Class("Encoding".into()))
         || crate::uri_host::eligible(m, "decode_www_form_component", false).is_none()
@@ -161,37 +147,8 @@ pub(crate) fn send(
         &pairs.value, crate::heap_regions::Regions::collected_pairs(Types::OPTIONAL_BYTES),
     );
     call.result = pairs.value.clone();
-    call.continue_with = Some(Box::new(ContinueWith::Query {
-        block: block.clone(), invalid: invalid.value.clone(),
+    call.continue_with = Some(Box::new(ContinueWith::YieldPairs {
+        block: block.clone(), invalid: invalid.value.clone(), invalid_class, limit_class,
     }));
     Ok(Some(Step::Host(call)))
-}
-
-pub(crate) fn invalid(m: &Machine, message: Value) -> AfterEach {
-    let nil = m.expressions.borrow_mut().apply(PureOp::IsNil, vec![message.clone()], Types::BOOL);
-    let test = m.expressions.borrow_mut().apply(PureOp::Not, vec![nil], Types::BOOL);
-    let message = match message {
-        Value::Dynamic { id, .. } => Value::Dynamic { id, types: Types::BYTES },
-        value => value,
-    };
-    AfterEach { test, error: Value::error_with_message(INVALID, message) }
-}
-
-pub(crate) fn complete(
-    m: &mut Machine, block: &Value, pairs: Value, after: AfterEach, destination: usize,
-) -> Result<Step, Failure> {
-    let mut step = crate::host_each::analyze_shared_array(m, pairs.clone(), block, &pairs, "each", destination)?;
-    let Step::ArrayEach(each) = &mut step else {
-        return Err("Rack query callback needs an iterator continuation".into());
-    };
-    each.receiver = Value::Nil;
-    for exit in &mut each.exits {
-        if let EachExit::Raise(Value::Error { class, .. }) = exit {
-            if m.world.ancestors(class)?.iter().any(|ancestor| ancestor == "ArgumentError") {
-                *class = INVALID.into();
-            }
-        }
-    }
-    each.after = Some(after);
-    Ok(step)
 }

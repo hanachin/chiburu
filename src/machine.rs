@@ -1279,10 +1279,10 @@ impl Machine {
                     return Ok(step);
                 }
             }
-            if class == "Rack::QueryParser" && closure.is_null() && keywords.is_empty()
-                && matches!(key.as_str(), "Rack::QueryParser#each_query_pair" | "Rack::QueryParser#parse_query_pairs")
+            if closure.is_null() && keywords.is_empty() && matches!(block, Value::Block { .. })
+                && matches!(args.as_slice(), [_, _] | [_, _, Value::Nil])
             {
-                if let Some(step) = crate::rack_query::send(self, &receiver, *rid, key, &args, &block, destination)? {
+                if let Some(step) = crate::rack_query::send(self, &receiver, *rid, &class, &args, &block, destination)? {
                     return Ok(step);
                 }
             }

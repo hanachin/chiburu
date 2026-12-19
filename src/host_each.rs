@@ -7,7 +7,7 @@ use crate::{
     },
     builtins::Failure,
     dynamic::verify,
-    expr::{self, Encoding, Expr, PairShape, Types},
+    expr::{self, Encoding, Expr, PairShape, PureOp, Types},
     heap_strings::{self, Slot},
     machine::{Call, Completion, Machine, Step},
     opcode::Opcode,
@@ -417,6 +417,120 @@ fn with_hash_collector(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Input {
+    Local,
+    Shared,
+    YieldPairs,
+}
+
+// Host producers return the successfully decoded prefix and a possible
+// error. Ruby observes the error only after every yield completed normally.
+// Breaking, returning or raising from the block bypasses the suffix.
+pub(crate) enum PairStep {
+    Collected(AfterEach),
+    Iterate(Box<EachStep>),
+}
+
+pub(crate) fn yield_pairs(
+    m: &mut Machine, pairs: Value, block: &Value, invalid: Value, invalid_class: Rc<str>,
+    destination: usize,
+) -> R<PairStep> {
+    let nil = m.expressions.borrow_mut().apply(PureOp::IsNil, vec![invalid.clone()], Types::BOOL);
+    let test = m.expressions.borrow_mut().apply(PureOp::Not, vec![nil], Types::BOOL);
+    let message = match invalid {
+        Value::Dynamic { id, .. } => Value::Dynamic { id, types: Types::BYTES },
+        value => value,
+    };
+    let after = AfterEach { test, error: Value::error_with_message(&invalid_class, message) };
+    let target = crate::arrays::pair_collector(m, block)?;
+    let analyze = |m: &mut Machine, target| analyze_loop_with_storage(
+        m, pairs.clone(), block, target, Types::ARRAY, None, false, Value::Nil,
+        "Array#each", destination, Input::YieldPairs,
+    );
+    let step = if target.is_some() {
+        analyze(m, target)?
+    } else {
+        with_hash_collector(m, &pairs, &pairs, analyze)?
+    };
+    match step {
+        Step::Continue => Ok(PairStep::Collected(after)),
+        Step::ArrayEach(mut each) => {
+            for exit in &mut each.exits {
+                if let EachExit::Raise(Value::Error { class, .. }) = exit {
+                    if m.world.ancestors(class)?.iter().any(|ancestor| ancestor == "ArgumentError") {
+                        *class = invalid_class.clone();
+                    }
+                }
+            }
+            each.after = Some(after);
+            Ok(PairStep::Iterate(each))
+        }
+        _ => Err("unexpected pair iteration result".into()),
+    }
+}
+
+// Elide a second array of pairs only if the analyzed block has one
+// effect-free path and appends the two yielded values unchanged, in order.
+// No Ruby value outside the collector refers to the private wire tuples.
+fn collects_pairs(arena: &expr::Expressions, plan: &[EachNode], root: crate::ids::NodeId, args: &[Value]) -> bool {
+    let mut pc = root;
+    for _ in 0..plan.len() {
+        match plan.get(pc.0 as usize) {
+            Some(EachNode::Jump(next)) => pc = *next,
+            Some(EachNode::Advance { append: Some(Value::Dynamic { id, .. }), cursor: None }) =>
+                return matches!(&arena.nodes[id.0 as usize], Expr::ArrayLiteral { items }
+                    if items.as_slice() == args),
+            _ => return false,
+        }
+    }
+    false
+}
+
+// Induction over an initially empty Hash. A non-array read of this
+// collector is a scalar if all writes store scalars or fresh arrays of
+// scalars. Unknown effects or arrays with another origin end the proof.
+fn scalar_array_collector(
+    arena: &expr::Expressions, output: &Value, nodes: &[EachNode],
+) -> Option<crate::heap_regions::Regions> {
+    use crate::runtime_hashes::Allocation;
+    let mut arrays = false;
+    let mut reads = std::collections::HashSet::new();
+    for node in nodes {
+        if let EachNode::Hash { action, .. } = node {
+            if let Action::Read { hash, event, contains: false, .. } = action.as_ref() {
+                if hash == output { reads.insert(*event); }
+            }
+        }
+    }
+    let scalar = |item: &Value| {
+        expr::types(item).is_some_and(|t| t.subset(Types::OPTIONAL_BYTES))
+            || matches!(item, Value::Dynamic { id, types } if !types.contains(Types::ARRAY) && reads.contains(&id.0))
+    };
+    for node in nodes {
+        match node {
+            EachNode::Jump(_) | EachNode::Advance { .. } | EachNode::Branch { .. } | EachNode::Invalid => {}
+            EachNode::Hash { action, .. } => match action.as_ref() {
+                Action::Read { .. } | Action::HandlerValues { .. } => {}
+                Action::Write { hash, pair: Value::Dynamic { id, .. }, allocations, .. } if hash == output => {
+                    let Expr::ArrayLiteral { items } = &arena.nodes[id.0 as usize] else { return None };
+                    let [_, value] = items.as_slice() else { return None };
+                    if scalar(value) { continue; }
+                    let Value::Dynamic { id, types: Types::ARRAY } = value else { return None };
+                    let [Allocation::Array { event, items, .. }] = allocations.as_slice() else { return None };
+                    if *event != id.0 || !items.iter().all(scalar) { return None; }
+                    arrays = true;
+                }
+                Action::PushArray { items, allocations, .. }
+                    if allocations.is_empty() && items.iter().all(scalar) => {}
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    arrays.then(crate::heap_regions::Regions::scalar_array_hash)
+}
+
 pub(crate) fn analyze_shared_array(
     m: &mut Machine, array: Value, block: &Value, receiver: &Value,
     method: &str, destination: usize,
@@ -431,7 +545,7 @@ pub(crate) fn analyze_shared_array(
     };
     let analyze = |m: &mut Machine, target| analyze_loop_with_storage(
         m, array.clone(), block, target, types, None, false,
-        receiver.clone(), method, destination, true,
+        receiver.clone(), method, destination, Input::Shared,
     );
     with_hash_collector(m, receiver, &array, analyze)
 }
@@ -449,14 +563,15 @@ fn analyze_loop(
     destination: usize,
 ) -> R<Step> {
     analyze_loop_with_storage(m, array, block, target, input_type, encoding, valid,
-        result, method, destination, false)
+        result, method, destination, Input::Local)
 }
 
 fn analyze_loop_with_storage(
     m: &mut Machine, array: Value, block: &Value, target: Option<u64>, input_type: Types,
     encoding: Option<Encoding>, valid: bool, result: Value, method: &str, destination: usize,
-    shared_array_input: bool,
+    input: Input,
 ) -> R<Step> {
+    let shared_array_input = input != Input::Local;
     let hash_input = matches!(method, "Hash#each" | "Hash#each_key" | "Hash#each_value");
     let reverse = shared_array_input && method == "Array#reverse_each";
     let map_in_place = matches!(method, "Array#map!" | "Array#collect!");
@@ -636,6 +751,11 @@ fn analyze_loop_with_storage(
             HashInitializer::New(_) => Types::HASH,
         };
         let value = arena.fresh(Expr::EachHash { event: parameter, values: Some(values) }, types);
+        if let HashInitializer::Existing(source) = initializer {
+            if let Some(regions) = arena.heap_regions(source).cloned() {
+                arena.set_heap_regions(&value, regions);
+            }
+        }
         let slot = heap_strings::hash_class(&m.world, &m.state.heap[&target.expect("Hash target")].class);
         heap_strings::annotate(&mut arena, &value, slot);
         value
@@ -654,6 +774,7 @@ fn analyze_loop_with_storage(
         }
     }
     let outer_scope = m.expressions.borrow_mut().scope.replace(parameter);
+    let mut pair_binding = None;
     let plan = (|| {
         // The line has a distinct String identity in each callback.
         let (argument, input_position) = if input_lines {
@@ -672,12 +793,20 @@ fn analyze_loop_with_storage(
                 child.state.escaped_bytes.insert(Value::Dynamic { id: parameter, types: Types::BYTES });
             }
         }
-        let entry = child.state.clone();
         let wrapper = mapping || forwarded_input_block;
+        // A producer yielding k, v supplies two arguments even to a
+        // single-argument block. Bind both reads at the start of the
+        // iteration, as for destructuring a shared pair in Array#each.
+        let args = if input == Input::YieldPairs {
+            let (values, reads) = crate::runtime_hashes::destructure(&mut child, argument.clone(), 2);
+            pair_binding = Some((values.clone(), reads));
+            values
+        } else if wrapper { vec![] } else { vec![argument.clone()] };
+        let entry = child.state.clone();
         child.enter(Call {
             rid,
             receiver,
-            args: if wrapper { vec![] } else { vec![argument.clone()] },
+            args,
             closure: if wrapper { Value::Nil } else { block.clone() },
             block: if wrapper { block.clone() } else { Value::Nil },
             entry: wrapper.then(|| method.to_owned()),
@@ -1207,6 +1336,14 @@ fn analyze_loop_with_storage(
             Some(HashInitializer::Existing(value)) => value.clone(),
             _ => output,
         };
+        if matches!(&initializer, Some(HashInitializer::New(pairs) | HashInitializer::NewParams(pairs)
+            | HashInitializer::NewIndifferent(pairs)) if pairs.is_empty()) && exits.is_empty()
+        {
+            let mut arena = m.expressions.borrow_mut();
+            if let Some(regions) = scalar_array_collector(&arena, &output, &nodes) {
+                arena.set_heap_regions(&output, regions);
+            }
+        }
         m.state.runtime_hashes.insert(target, output);
     }
     if writes_strings {
@@ -1214,6 +1351,17 @@ fn analyze_loop_with_storage(
     }
     if map_in_place {
         m.array_facts.write(&m.expressions.borrow(), &array);
+    }
+    let mut root = plan.root.ok_or("iterator root")?;
+    if let Some((yielded, reads)) = pair_binding {
+        if let Some(target) = target.filter(|_| !hash && !writes_strings && exits.is_empty()) {
+            if collects_pairs(&m.expressions.borrow(), &nodes, root, &yielded) {
+                m.state.runtime_arrays.insert(target, array);
+                return Ok(Step::Continue);
+            }
+        }
+        nodes.push(EachNode::Hash { action: Rc::new(reads), next: root });
+        root = crate::ids::NodeId((nodes.len() - 1) as u32);
     }
     let mut result = result;
     if mapping || (target.is_some() && append_seen && !hash) {
@@ -1253,7 +1401,7 @@ fn analyze_loop_with_storage(
             collect: mapping || hash || (target.is_some() && append_seen),
             shared_output: mapping && !block_map,
             parameter,
-            root: plan.root.ok_or("iterator root")?,
+            root,
             nodes,
         },
         exits,
@@ -1276,4 +1424,36 @@ pub(crate) fn before_host(m: &Machine) -> R<()> {
 pub(crate) fn result(m: &mut Machine, receiver: Value, destination: usize) -> R<()> {
     returning(m, receiver, destination)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ids::NodeId, runtime_hashes::Allocation};
+
+    #[test]
+    fn collector_requires_fresh_arrays_and_checks_every_write() {
+        let mut arena = expr::Expressions::default();
+        let hash = arena.fresh(Expr::EachHash { event: crate::ids::ExprId(0), values: None }, Types::HASH);
+        let array = arena.fresh(Expr::CollectionSlot { event: 1, values: None }, Types::ARRAY);
+        let pair = arena.fresh(Expr::ArrayLiteral {
+            items: vec![Value::text("key"), array.clone()],
+        }, Types::ARRAY);
+        let node = |action: Action| EachNode::Hash { action: action.into(), next: NodeId(0) };
+        let store = |allocations| node(Action::Write {
+            hash: hash.clone(), pair: pair.clone(), current_key: None, allocations,
+        });
+        let fresh = |item| store(vec![Allocation::Array {
+            event: 1, items: vec![item, Value::Nil], frozen: false,
+        }]);
+        let proof = |nodes: &[EachNode]| scalar_array_collector(&arena, &hash, nodes);
+        let valid = fresh(Value::text("field"));
+        let shape = proof(std::slice::from_ref(&valid)).unwrap();
+        assert_eq!(shape.tail().whole.values(Types::ARRAY), Some(Types::OPTIONAL_BYTES));
+        assert!(proof(&[store(vec![])]).is_none());
+        assert!(proof(&[valid.clone(), fresh(hash.clone())]).is_none());
+        assert!(proof(&[valid, node(Action::PushArray {
+            array, items: vec![hash.clone()], allocations: vec![],
+        })]).is_none());
+    }
 }

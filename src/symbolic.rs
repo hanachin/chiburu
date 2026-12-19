@@ -297,15 +297,15 @@ fn schedule_array_each(
         failures.push(target);
     }
     let source_loop = iteration.source_loop_initial().is_some();
-    if !source_loop { crate::host_each::result(&mut m, receiver, destination)?; }
     plan.nodes[slot.0 as usize] = Node::ArrayEach {
         iteration: Rc::new(iteration),
         next,
         failures,
     };
     if let Some(after) = after {
-        schedule_after_each(plan, work, next, root, m, after, forks, region, unwind)?;
+        schedule_after_each(plan, work, next, root, m, after, (receiver, destination), forks, region, unwind)?;
     } else if !source_loop {
+        crate::host_each::result(&mut m, receiver, destination)?;
         work.push((next, m));
     } else {
         plan.nodes[next.0 as usize] = Node::RegionExit(usize::MAX);
@@ -320,6 +320,7 @@ fn schedule_after_each(
     root: NodeId,
     mut m: Machine,
     after: crate::host_each::AfterEach,
+    result: (Value, usize),
     forks: &mut Branches,
     region: &mut Option<&mut Region<'_>>,
     unwind: &impl Fn(&mut Machine, Completion) -> R<Option<Completion>>,
@@ -340,6 +341,9 @@ fn schedule_after_each(
         target
     };
     let no = plan.push(Node::Response);
+    // The pending error belongs to the send. Advancing the caller first
+    // can skip a rescue whose protected range ends at that instruction.
+    crate::host_each::result(&mut m, result.0, result.1)?;
     m.state.assume(after.test.clone(), false);
     plan.nodes[slot.0 as usize] = Node::Branch { test: after.test, yes, no };
     work.push((no, m));
@@ -1783,12 +1787,13 @@ pub(crate) fn analyze_work(
                         let mut success = m.clone();
                         let substitution = call.substitution.take();
                         let destination = call.destination;
+                        let mut error_value = crate::host::error(&call);
                         let continuation = call.continue_with.take();
                         let mut next_host = None;
                         let mut split_step = None;
                         let mut after_host = None;
                         let mut ruby_argument_error = None;
-                        let mut query_error = None;
+                        let mut after_pairs = None;
                         match continuation.map(|value| *value) {
                             Some(crate::host::ContinueWith::Call(next)) => success.enter(next)?,
                             Some(crate::host::ContinueWith::Host(next)) => next_host = Some(next),
@@ -1796,15 +1801,12 @@ pub(crate) fn analyze_work(
                                 after_host = crate::rack_multipart::complete(&mut success, &input, position,
                                     call.result.clone(), destination)?;
                             }
-                            Some(crate::host::ContinueWith::Query { block, invalid }) => {
-                                let invalid = crate::rack_query::invalid(&success, invalid);
-                                if block == Value::Nil {
-                                    query_error = Some(invalid);
-                                    crate::arrays::returning(&mut success, call.result.clone(), destination)?;
-                                } else {
-                                    split_step = Some(crate::rack_query::complete(
-                                        &mut success, &block, call.result.clone(), invalid, destination,
-                                    )?);
+                            Some(crate::host::ContinueWith::YieldPairs { block, invalid, invalid_class, .. }) => {
+                                match crate::host_each::yield_pairs(
+                                    &mut success, call.result.clone(), &block, invalid, invalid_class, destination,
+                                )? {
+                                    crate::host_each::PairStep::Collected(after) => after_pairs = Some(after),
+                                    crate::host_each::PairStep::Iterate(each) => split_step = Some(Step::ArrayEach(each)),
                                 }
                             }
                             other if substitution.is_none() => {
@@ -1841,7 +1843,6 @@ pub(crate) fn analyze_work(
                         } else {
                             (plan.push(placeholder()), plan.push(placeholder()))
                         };
-                        let mut error_value = crate::host::error(&call);
                         if let Some(substitution) = substitution.as_ref().filter(|_| !terminal) {
                             substitution.capture_error(&mut error, &mut error_value)?;
                         }
@@ -1961,8 +1962,9 @@ pub(crate) fn analyze_work(
                                 work.push((no, invalid));
                             }
                             work.push((yes, success));
-                        } else if let Some(invalid) = query_error {
-                            schedule_after_each(plan, &mut work, y, root, success, invalid, forks, &mut region, &unwind)?;
+                        } else if let Some(invalid) = after_pairs {
+                            schedule_after_each(plan, &mut work, y, root, success, invalid,
+                                (Value::Nil, destination), forks, &mut region, &unwind)?;
                         } else {
                             match split_step {
                                 Some(Step::ArrayEach(step)) => schedule_array_each(

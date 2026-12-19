@@ -57,7 +57,9 @@ pub(crate) enum ContinueWith {
     Call(crate::machine::Call),
     Host(Invocation),
     Multipart { input: Value, position: Value },
-    Query { block: Value, invalid: Value },
+    YieldPairs {
+        block: Value, invalid: Value, invalid_class: Rc<str>, limit_class: Rc<str>,
+    },
     ArgumentError { valid: Value, message: Value },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -555,8 +557,8 @@ pub fn error(call: &Invocation) -> Value {
     Value::Error {
         class: if crate::rack_multipart::is_parse(&call.module, &call.name) {
             "Rack::Multipart::BoundaryTooLongError".into()
-        } else if crate::rack_query::is_parse(&call.module, &call.name) {
-            "Rack::QueryParser::QueryLimitError".into()
+        } else if let Some(ContinueWith::YieldPairs { limit_class, .. }) = call.continue_with.as_deref() {
+            limit_class.clone()
         } else { "RuntimeError".into() },
         message: Box::new(call.error.clone()),
         identity: Box::new(Value::Record(

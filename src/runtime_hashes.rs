@@ -145,6 +145,11 @@ pub enum Action {
 
 pub(crate) fn value_domain(arena: &Expressions, hash: &Value) -> Types {
     let Value::Dynamic { id, types } = hash else { return Types::OPTIONAL_BYTES };
+    if matches!(arena.nodes[id.0 as usize], Expr::EachHash { .. }) {
+        if let Some(values) = arena.heap_regions(hash).and_then(|regions| regions.whole.values(Types::HASH)) {
+            return values;
+        }
+    }
     if *types == Types::QUERY_PARAMS {
         return PARAMS_VALUE;
     }

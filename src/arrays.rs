@@ -833,11 +833,7 @@ pub fn send(
                     m, r, block, name, (element, encoding), destination,
                 ).map(Some);
             }
-            if name == "each"
-                && m.rack_resources
-                && matches!(block, Value::Block { rid, .. } if m.records[rid].symbols.iter()
-                    .any(|name| matches!(name.as_str(), "[]=" | "store" | "slice!" | "delete" | "__delete" | "clear")))
-            {
+            if name == "each" && m.rack_resources && writes_collection(m, block) {
                 let target = captured_collection(m, block, "Hash")?;
                 return crate::host_each::analyze(
                     m, r, block, target, element, encoding, valid, destination,
@@ -2474,6 +2470,25 @@ fn overlay_send(
     send(m, &array, name, args, block, implicit, destination)?
         .ok_or_else(|| format!("runtime captured Array operation not lowered: {name}").into())
         .map(Some)
+}
+
+fn writes_collection(m: &Machine, block: &Value) -> bool {
+    matches!(block, Value::Block { rid, .. } if m.records[rid].symbols.iter()
+        .any(|name| matches!(name.as_str(), "[]=" | "store" | "slice!" | "delete" | "__delete" | "clear")))
+}
+
+/// A block may append to an array inside a captured hash, so inspect
+/// the hash write target before considering a bare array collector.
+pub(crate) fn pair_collector(m: &Machine, block: &Value) -> R<Option<u64>> {
+    if writes_collection(m, block) {
+        if let Some(id) = captured_collection(m, block, "Hash")? {
+            return Ok(Some(id));
+        }
+    }
+    if matches!(block, Value::Block { rid, .. } if m.records[rid].symbols.iter().any(|name| name == "<<")) {
+        return captured_array(m, block);
+    }
+    Ok(None)
 }
 
 pub(crate) fn captured_array(m: &Machine, block: &Value) -> R<Option<u64>> {
