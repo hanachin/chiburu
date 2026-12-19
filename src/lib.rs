@@ -229,7 +229,6 @@ mod value_join;
 mod return_region;
 
 mod byte_comparisons;
-mod regexp_search;
 
 mod continuation_boundary;
 mod method_definitions;

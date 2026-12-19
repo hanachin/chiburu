@@ -1,4 +1,6 @@
 //! Precompute the register state after a straight-line method entry with known arity.
+pub(crate) mod guards;
+
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use crate::{flow::{Flow, Record}, machine::{Call, Machine}, opcode::Opcode::*, value::Value};
 
@@ -19,6 +21,7 @@ pub(crate) struct Prefix {
     pub(super) rest_from: Option<usize>,
     assignments: Vec<(usize, Source)>,
     checks_block_given: bool,
+    multiple_guards: bool,
 }
 
 impl Prefix {
@@ -84,7 +87,10 @@ impl Prefix {
         }
         if i >= record.instructions.len() { return None; }
         let assignments = values.into_iter().enumerate().skip(1).filter(|(_, v)| *v != Source::Nil).collect();
-        Some(Self { next: i, rest_from: rest.then_some(arity.min(fixed)), assignments, checks_block_given })
+        // Amortize a symbolic probe only for methods with repeated checks near entry.
+        let multiple_guards = record.instructions.iter().take(32)
+            .filter(|ins| matches!(ins.op, JumpIf | JumpNot | JumpNil)).nth(1).is_some();
+        Some(Self { next: i, rest_from: rest.then_some(arity.min(fixed)), assignments, checks_block_given, multiple_guards })
     }
 
     pub(crate) fn initialize(&self, registers: &mut [Value], call: &Call, rest: &Value, record: &Record) {

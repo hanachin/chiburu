@@ -275,6 +275,7 @@ pub struct Machine {
     pub(crate) active_enumerators: Vec<Value>,
     pub(crate) symbol_to_proc_record: Option<u64>,
     flows: FlowCache,
+    pub(crate) argument_prefixes: crate::call_prefix::guards::Cache,
     liveness: LivenessCache,
     pub(crate) source_transfers: crate::block_reuse::SharedCache,
     pub source_transfers_enabled: bool,
@@ -485,6 +486,7 @@ impl Machine {
             symbol_to_proc_record: None,
             records,
             flows: Default::default(),
+            argument_prefixes: Default::default(),
             liveness: Default::default(),
             source_transfers: Default::default(),
             source_transfers_enabled: true,
@@ -641,11 +643,6 @@ impl Machine {
         let mut deferred_prefix = None;
         if let Some(arm) = arm {
             pc = arm.bind(&mut registers, &c.args[0]);
-        } else if crate::regexp_search::zero_offset(self, &c, &r) {
-            registers[1] = c.args[0].clone();
-            registers[2] = Value::int(0);
-            registers[4] = Value::int(0);
-            pc = 54;
         } else if let Some(next) = crate::hash_delegate_prefix::apply(self, &c, &r, &flow, &mut registers) {
             pc = next;
         } else if let Some(next) = crate::call_prefix::guarded_entry(self, &c, &r, &flow, &mut registers) {
@@ -654,6 +651,8 @@ impl Machine {
             pc = prefix.next;
             if prefix.rest_from.is_some() || matches!(c.closure, Value::Block { .. }) {
                 deferred_prefix = Some(prefix);
+            } else if let Some(next) = crate::call_prefix::guards::apply(self, &c, &r, &prefix, &mut registers) {
+                pc = next;
             } else {
                 prefix.initialize(&mut registers, &c, &Value::Nil, &r);
             }

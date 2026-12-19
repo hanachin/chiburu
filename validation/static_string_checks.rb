@@ -186,6 +186,27 @@ module StaticStringChecks
       end
     APP
 
+    positions = ['', 'a', '海a', 'a海a', '海海'].product(%w[default zero next last past])
+    StaticRackChecks.compare('regexp-search-positions', positions, oracle: :cruby, release_adapter: true, body: <<~'APP')
+      def call(env)
+        text = env['PATH_INFO'].to_s.dup.force_encoding(Encoding::UTF_8)
+        mode = env['QUERY_STRING']
+        pattern = /a/
+        if mode == 'default'
+          hit = pattern.match(text)
+          found = pattern.match?(text)
+        elsif mode == 'zero'
+          hit = pattern.match(text, 0)
+          found = pattern.match?(text, 0)
+        else
+          pos = mode == 'next' ? 1 : (mode == 'last' ? -1 : 99)
+          hit = pattern.match(text, pos)
+          found = pattern.match?(text, pos)
+        end
+        [200, {}, [found.to_s, '/', hit ? hit.byteoffset(0)[0].to_s : 'miss']]
+      end
+    APP
+
     StaticRackChecks.compare('literal-regexp-host-elision', [['/', ''], ['other', '']], oracle: :cruby, body: <<~'APP')
       def call(env)
         hit = /(?<=:)(?<word>[A-Z]+)(?<digits>[0-9]+)?/.match("海:AB", 1)
