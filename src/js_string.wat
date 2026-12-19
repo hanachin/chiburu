@@ -18,6 +18,14 @@
  (if (result i32) (i32.and (local.get $s)(i32.const 4))
   (then (i32.eq (i32.load (i32.sub (local.get $s)(i32.const 4)))(i32.const 0x40000000)))
   (else (i32.const 0))))
+;; When a byte span already exists, slicing it can reuse the same bytes.
+;; A new JS substring would need another transfer on the next byte read.
+(func $js_unexpanded_id (param $s i32)(result i32)
+ (if (result i32) (call $js_only (local.get $s))
+  (then
+   ;; JS_OWNER
+  )
+  (else (i32.const 0))))
 (func $js_new (param $n i32)(param $tag i32)(result i32)
  (local $p i32)
  (block $ready

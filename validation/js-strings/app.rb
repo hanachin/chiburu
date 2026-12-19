@@ -53,6 +53,34 @@ class TextStorageCheck
       ascii = copy.force_encoding(Encoding::US_ASCII)
       out = [first, ascii.length, ascii.valid_encoding?, ascii.ascii_only?,
              ascii.b.length, copy.force_encoding(Encoding::UTF_8).length, s.valid_encoding?].join("|")
+    when "/retag-valid"
+      # Observe the same string through a container after each encoding change.
+      fields = {"text" => s}
+      s.force_encoding(Encoding::US_ASCII)
+      ascii = fields["text"].valid_encoding?
+      s.force_encoding(Encoding::BINARY)
+      binary = fields["text"].valid_encoding?
+      s.force_encoding(Encoding::UTF_8)
+      out = [ascii, binary, fields["text"].valid_encoding?, s.bytesize].join("|")
+    when "/retag-edit"
+      saved = s.dup
+      s.force_encoding(Encoding::BINARY)
+      s.setbyte(0, 255)
+      s.force_encoding(Encoding::UTF_8)
+      out = [s.valid_encoding?, saved.valid_encoding?, s.getbyte(0)].join("|")
+    when "/range"
+      out = [s[1..-2], s[-2...-1], s[1..0], s[0..-1].bytesize].join("|")
+    when "/spans"
+      whole = s.byteslice(0, s.bytesize)
+      empty = s.byteslice(s.bytesize, 1)
+      out = [whole.bytesize, whole.valid_encoding?, empty.bytesize, empty.valid_encoding?].join("|")
+    when "/byte-access"
+      binary = s.b
+      part = binary.byteslice(1, 3)
+      out = [binary.getbyte(0), binary.getbyte(-1), s.getbyte(2), part, part.encoding.name].join("|")
+    when "/resident"
+      offset = s.index("b")
+      out = [offset, s.byteslice(1, 5), s[1..5]].join("|")
     when "/rejoin"
       a = s.byteslice(0, 2)
       b = s.byteslice(2, s.bytesize)

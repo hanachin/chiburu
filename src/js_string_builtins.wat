@@ -1,5 +1,3 @@
-;; A borrowed string never outlives this request.
-(func $js_result_size (param $id i32)(result i32) (call $js_size (local.get $id)))
 (func $js_keep_ref (param $text externref)(param $bytes i32)(result i32)
  (if (i32.gt_s (local.get $bytes)(i32.const 67108864))(then (unreachable)))
  (call $js_spill (local.get $text)(local.get $bytes)))
@@ -36,10 +34,21 @@
    (if (i32.or (i32.eqz (local.get $last))(call $js_space (local.get $last)))(then (return (i32.const 0))))))
  (i32.const 1))
 
+;; A fresh JS result keeps the source's Ruby encoding. The byte width
+;; can be supplied directly for ASCII slices and ASCII-only trimming.
+(func $js_derived (param $s i32)(param $text externref)(param $bytes i32)(result i32)
+ (local $out i32)
+ (local.set $out (call $js_keep_ref (local.get $text)(local.get $bytes)))
+ (if (i32.lt_s (local.get $bytes)(i32.const 0))(then
+  (local.set $bytes (call $js_size (local.get $out)))))
+ (local.set $out (call $js_result (local.get $out)(local.get $bytes)(i32.const 3)))
+ (i32.store16 (local.get $out)(i32.load16_u (local.get $s)))
+ (local.get $out))
+
 ;; Trimming only removes ASCII, so the difference in UTF-16 units is
 ;; exactly the number of UTF-8 bytes removed. Preserve the Ruby encoding.
 (func $js_trim (param $s i32)(param $mode i32)(result i32)
- (local $src externref)(local $dst externref)(local $bytes i32)(local $out i32)
+ (local $src externref)(local $dst externref)(local $bytes i32)
  (local.set $src (call $js_get (call $js_id (local.get $s))))
  (local.set $bytes (i32.load offset=4 (local.get $s)))
  (if (i32.ne (i32.load16_u (local.get $s))(i32.const 3))(then
@@ -47,10 +56,7 @@
  (local.set $dst (call $trim_ref (local.get $mode)(local.get $bytes)(local.get $src)))
  (local.set $bytes (i32.sub (local.get $bytes)
   (i32.sub (call $bi_length (local.get $src))(call $bi_length (local.get $dst)))))
- (local.set $out (call $js_result (call $js_keep_ref (local.get $dst)(local.get $bytes))
-  (local.get $bytes)(i32.const 3)))
- (i32.store16 (local.get $out)(i32.load16_u (local.get $s)))
- (local.get $out))
+ (call $js_derived (local.get $s)(local.get $dst)(local.get $bytes)))
 
 ;; Ruby indexes Unicode code points, substring indexes UTF-16 units.
 ;; Only well-formed strings can enter the table. Never split a pair.
@@ -62,7 +68,7 @@
    (local.set $count (i32.sub (local.get $count)(i32.const 1)))
    (br $next)))
  (local.get $offset))
-(func $js_slice (param $id i32)(param $first i64)(param $count i64)(param $single i32)(result i32)
+(func $js_slice (param $s i32)(param $id i32)(param $first i64)(param $count i64)(param $single i32)(result i32)
  (local $len i64)(local $text externref)(local $begin i32)(local $end i32)
  (local.set $text (call $js_get (local.get $id)))
  (local.set $len (i64.extend_i32_u (if (result i32)(i32.shr_u (local.get $id)(i32.const 30))
@@ -74,7 +80,8 @@
  (if (i32.and (local.get $single)(i64.eq (local.get $first)(local.get $len)))(then (return (i32.const 0))))
  (if (i64.gt_u (local.get $count)(i64.sub (local.get $len)(local.get $first)))(then
    (local.set $count (i64.sub (local.get $len)(local.get $first)))))
- (if (i64.eq (local.get $count)(local.get $len))(then (return (local.get $id))))
+ (if (i64.eq (local.get $count)(local.get $len))(then
+  (return (call $js_copy (local.get $s)(i32.load16_u (local.get $s))))))
  (local.set $begin (i32.wrap_i64 (local.get $first)))
  (local.set $end (i32.wrap_i64 (local.get $count)))
  (if (i32.eq (call $bi_length (local.get $text))(i32.wrap_i64 (local.get $len)))
@@ -82,7 +89,7 @@
   (else
    (local.set $begin (call $js_advance (local.get $text)(i32.const 0)(local.get $begin)))
    (local.set $end (call $js_advance (local.get $text)(local.get $begin)(local.get $end)))))
- (call $js_keep_ref (call $bi_substring (local.get $text)(local.get $begin)(local.get $end))
+ (call $js_derived (local.get $s)(call $bi_substring (local.get $text)(local.get $begin)(local.get $end))
   (select (i32.wrap_i64 (local.get $count))(i32.const -1)(i32.shr_u (local.get $id)(i32.const 30)))))
 
 (func $js_equal_literal (param $a i32)(param $b i32)(param $text externref)(result i32)

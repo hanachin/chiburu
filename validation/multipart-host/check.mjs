@@ -72,6 +72,7 @@ if (process.argv[2]) {
   assert.equal(release.requires_jspi, true);
   const wasm = await WebAssembly.compile(await readFile(resolve(directory, "app.wasm")), stringOptions);
   let calls = 0, fills = 0, borrows = 0, written = 0;
+  const textWrites = [];
   const stop = observeInstances({imports(imports) {
     const frame = imports["chiburu:frame/v1"];
     for (const [op, width] of [["getInt32", 4], ["getUint8", 1]]) {
@@ -79,6 +80,8 @@ if (process.argv[2]) {
       frame[op] = (...args) => { written += width; return read(...args); };
     }
     const bridge = imports["chiburu:bridge/v1"];
+    const write = bridge.write;
+    bridge.write = (value, ...args) => { textWrites.push(value); return write(value, ...args); };
     const fill = bridge["materialize-body"], borrow = bridge["borrow-body"];
     bridge["materialize-body"] = (...args) => { fills++; return fill(...args); };
     bridge["borrow-body"] = (...args) => { borrows++; return borrow(...args); };
@@ -111,6 +114,14 @@ if (process.argv[2]) {
   // Observe real transfers on this module, including the original Rack
   // parser's trailing-NUL check and reads after a suspended host call.
   const urlType = "application/x-www-form-urlencoded";
+  // Form values live in a shared array. Changing an encoding through an
+  // alias must preserve proven UTF-8 and must not bless malformed bytes.
+  const value = "沖縄🍓".repeat(40);
+  const field = "title=" + encodeURIComponent(value);
+  textWrites.length = 0;
+  assert.equal(decode.decode((await call("/valid", text.encode(field), urlType)).body), "true");
+  assert.ok(!textWrites.includes(value), "retagging re-encoded a proven form value");
+  assert.equal(decode.decode((await call("/valid", text.encode(field + "%FF"), urlType)).body), "false");
   const large = "title=Rack&note=" + "%E6%B2%96".repeat(250);
   const transfers = () => ({fills, borrows});
   fills = borrows = written = 0;

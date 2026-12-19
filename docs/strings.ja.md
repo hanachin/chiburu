@@ -27,7 +27,7 @@ s.getbyte(0)                   # => 240
 s.byteslice(0, 2).valid_encoding?  # => false
 ```
 
-`bytesize` は Wasm のヘッダーから読めます。`length` は 保存済みの文字数を使えます。`s.b` は同じ内容を ASCII-8BIT として扱うため、文字数がバイト数と一致します。`getbyte` が実際にバイトを読むときに、初めて Wasm に UTF-8 を書き出せば足ります。
+`bytesize` は Wasm のヘッダーから読めます。`length` は保存済みの文字数を使えます。`s.b` は同じ内容を ASCII-8BIT として扱うため、文字数がバイト数と一致します。この例で UTF-8 バイト列を Wasm に書き出すのは、最初の `getbyte` です。続く `byteslice` は同じバイト列を使います。
 
 ```mermaid
 flowchart TD
@@ -41,7 +41,8 @@ flowchart TD
     Builtins -->|連結の中間結果| Direct
     Direct -->|保存が必要な結果| JS
     Direct -->|単一の本文を直接渡す| HTTP
-    Ref -->|バイトを読む| Both["JS 参照と Wasm のバイト列を両方保持"]
+    Ref -->|文字範囲や ASCII のバイト操作| Builtins
+    Ref -->|UTF-8 のバイト列が必要| Both["JS 参照と Wasm のバイト列を両方保持"]
     Raw["JS に保持したリクエスト本文"] -->|Wasm でバイトを読む| Bytes["Wasm のバイト列"]
     Raw -->|フォーム解析| Pairs["順序付きのキーと値"]
     Pairs -->|妥当な長いテキスト| JS
@@ -52,6 +53,12 @@ flowchart TD
     Both -->|元の参照も利用可能| HTTP
     Bytes -->|バイト列のまま| HTTP
 ```
+
+### 文字位置とバイト位置
+
+UTF-8 の `s[1..3]` は、範囲を開始位置と文字数に直して `s[1, 3]` と同じ処理に渡します。JS 参照があれば、[文字の境界](../src/js_string_builtins.wat)を UTF-16 の位置に変換して `substring` で切り出せます。
+
+全体が ASCII なら、UTF-8 のバイト位置と UTF-16 の位置が一致します。`getbyte` は `charCodeAt`、`byteslice` は `substring` を使えます。`s.b` でも同じです。ASCII 以外でも、文字列全体を切り出す場合は新しい Ruby オブジェクトに元の内容を共有させ、空の範囲なら元の内容を読みません。先行する処理でバイト列を Wasm に転送済みなら、その範囲を再利用して再転送を省けます。
 
 ### 式の中で参照を渡す
 
@@ -91,7 +98,9 @@ same.valid_encoding?   # => false
 other.valid_encoding?  # => true
 ```
 
-`dup` で作った別のオブジェクトは不変の内容を共有できます。`setbyte` では [String の格納先を差し替える処理](../src/string_replace.wat)が、変更対象のヘッダーを保ったまま新しい内容とその妥当性を反映します。`same` は同じ変更を観測し、`other` は元の内容を保ちます。`force_encoding` はバイト列を変えず、解釈するタグを変えます。
+`dup` で作った別のオブジェクトは不変の内容を共有できます。`setbyte` では [String の格納先を差し替える処理](../src/string_replace.wat)が、変更対象のヘッダーを保ったまま新しい内容とその妥当性を反映します。`same` は同じ変更を観測し、`other` は元の内容を保ちます。
+
+`force_encoding` はヘッダーのエンコーディングだけを更新します。たとえば `"🍓"` を US-ASCII に変えると `valid_encoding?` は偽になりますが、元のバイト列が妥当な UTF-8 だという情報は残ります。UTF-8 に戻すと再検証を省けます。未検証のバイト列に UTF-8 の名前を付けても、検証済みにはなりません。
 
 ## コンパイラと実行時で分担する検査
 

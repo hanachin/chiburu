@@ -399,11 +399,11 @@
   (else (local.set $last (i64.add (local.get $last)(i64.extend_i32_u (local.get $inclusive))))))
  (if (i64.lt_s (local.get $last)(local.get $first))
   (then (local.set $last (local.get $first))))
- (if (i32.eqz (local.get $bytes))
-  (then
-   (local.set $first (call $character_offset (local.get $s)(local.get $first)))
-   (local.set $last (call $character_offset (local.get $s)(local.get $last)))))
- (call $byteslice (local.get $s)(local.get $first)(i64.sub (local.get $last)(local.get $first))))
+ ;; Keep character ranges in character units, just like s[first, count].
+ (local.set $last (i64.sub (local.get $last)(local.get $first)))
+ (if (result i32) (local.get $bytes)
+  (then (call $byteslice (local.get $s)(local.get $first)(local.get $last)))
+  (else (call $char_slice (local.get $s)(local.get $first)(local.get $last)(i32.const 0)))))
 (func $reencode (param $v i32)(param $encoding i32)(result i32)
  (if (i32.eqz (local.get $v))(then (return (i32.const 0))))
  (call $reencode_present (local.get $v)(local.get $encoding)))
@@ -453,19 +453,25 @@
  (call $string_from_span (; BORROW_SPAN ;) (call $string_data (local.get $v))(i32.load offset=4 (local.get $v))
   ;; A complete copy (including Hash key duplication) drops frozen state.
   (i32.and (i32.load (local.get $v))(i32.const 0x1ffff))))
-(func $byteslice (param $s i32)(param $start i64)(param $count i64)(result i32)(local $len i64)(local $n i64)
+(func $byteslice (param $s i32)(param $start i64)(param $count i64)(result i32)(local $len i64)(local $n i64)(local $id i32)
  (local.set $len (i64.extend_i32_u (i32.load offset=4 (local.get $s))))
  (if (i64.lt_s (local.get $start)(i64.const 0))(then (local.set $start (i64.add (local.get $start)(local.get $len)))))
  (if (i32.or (i64.lt_s (local.get $count)(i64.const 0))(i64.gt_u (local.get $start)(local.get $len)))(then (return (i32.const 0))))
  (local.set $n (i64.sub (local.get $len)(local.get $start)))
  (if (i64.gt_u (local.get $n)(local.get $count))(then (local.set $n (local.get $count))))
+ ;; Only a complete slice can inherit the byte proof unconditionally.
+ (if (i64.eq (local.get $n)(local.get $len))(then (return (call $copy_present (local.get $s)))))
+ (if (i64.eqz (local.get $n))(then
+  (return (call $string_from_span (i32.const 0)(i32.const 0)(i32.load16_u (local.get $s))))))
+ ;; JS_BYTE_SLICE
  (call $string_from_span
   (i32.add (; BORROW_SPAN ;) (call $string_data (local.get $s))(i32.wrap_i64 (local.get $start)))
   (i32.wrap_i64 (local.get $n))(i32.load16_u (local.get $s))))
-(func $byte_at (param $s i32)(param $index i64)(result i32)(local $len i64)
+(func $byte_at (param $s i32)(param $index i64)(result i32)(local $len i64)(local $id i32)
  (local.set $len (i64.extend_i32_u (i32.load offset=4 (local.get $s))))
  (if (i64.lt_s (local.get $index)(i64.const 0))(then (local.set $index (i64.add (local.get $index)(local.get $len)))))
  (if (i64.ge_u (local.get $index)(local.get $len))(then (return (i32.const 0))))
+ ;; JS_BYTE_AT
  (call $integer (i64.extend_i32_u (i32.load8_u (i32.add (call $string_data (local.get $s))(i32.wrap_i64 (local.get $index)))))))
 ;; XOR turns matching bytes into zeroes. Borrow can mark bytes after the
 ;; first zero, but cannot change the position of the first marked byte.

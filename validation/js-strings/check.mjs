@@ -35,6 +35,12 @@ const queries=['あ🍓','a','\uFEFF先頭','a\0b','e\u0301','　','🍓'.repeat
 const paths=['/length','/copy','/slice','/mutate','/retag','/read-gsub','/binary','/echo','/text'];
 const substitutions=['/ascii-gsub','/ascii-gsub-bang','/ascii-gsub-size','/binary-gsub'];
 const cases=paths.flatMap(path=>queries.map(text=>({path,text})));
+cases.push({path:'/resident',text:'abcdef'.repeat(128)});
+const spans=['/retag-valid','/retag-edit','/range','/spans','/byte-access'];
+for(const path of spans){
+  for(const text of [...queries, 'abcde'.repeat(2048)]) cases.push({path,text});
+  for(const hex of ['ffc08000','f09f8d','c3a9ff']) cases.push({path,hex});
+}
 for (const text of ["", " ".repeat(8000), "   abc\0\t", " \t\n\v\f\r ", "   🍓猫", "\u00a0\u3000", "\uFEFF"]) {
   cases.push({path:"/trim",text}, {path:"/copy",text});
 }
@@ -137,6 +143,9 @@ try{
     const callsBefore=substitutionsOnHost;
     const {status,body}=await api.call({PATH_INFO:row.path,QUERY_STRING:query});
     assert.deepEqual([status,Buffer.from(body).toString('hex')],expected[i],row.path+' query '+i);
+    if(builtins && row.path==='/resident'){
+      assert.deepEqual(writes.slice(before),[row.text.length],'slices reuse the span read by index');
+    }
     if(builtins && row.path==='/chain' && row.text){
       const counters=instances.at(-1);
       assert.ok(counters.__chiburu_count_string_constants.value-constants>=3n);
@@ -145,12 +154,18 @@ try{
     }
     if(builtins && row.text?.length>1000){
       const count=writes.slice(before).filter(n=>n===Buffer.byteLength(row.text)).length;
-      if(['/length','/copy','/text'].includes(row.path))assert.equal(count,0,row.path+' expanded query bytes');
+      if(['/length','/copy','/text','/range','/spans','/retag-valid'].includes(row.path)){
+        assert.equal(count,0,row.path+' expanded query bytes');
+      }
+      if(row.path==='/byte-access' && row.text.length===Buffer.byteLength(row.text)){
+        assert.equal(count,0,'ASCII byte access expanded the query');
+      }
       if(row.path==='/slice')assert.equal(count,1,'byteslice must access the byte representation once');
     }
     if(builtins && row.path==='/read-gsub'){
       assert.equal(substitutionsOnHost-callsBefore,1,'byte access keeps the JS reference');
-      assert.deepEqual(writes.slice(before),[Buffer.byteLength(row.text)],'the byte span stays available');
+      const size=Buffer.byteLength(row.text);
+      assert.deepEqual(writes.slice(before),size===row.text.length ? [] : [size],'only non-ASCII needs a byte span');
     }
     if(builtins && substitutions.includes(row.path)) {
       const useHostSubstitution=row.text!==undefined && row.path!=='/binary-gsub';

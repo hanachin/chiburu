@@ -247,11 +247,17 @@ pub(crate) fn scalar_runtime(source: &Code) -> Code {
                        (i32.eq (i32.load16_u (local.get $s))(i32.const 3)))
             (then (return (call $js_chars (local.get $count)))))
           (return (i32.load offset=4 (local.get $s)))))")
-        .replace(";; JS_SLICE", "(if (i32.eq (i32.load16_u (local.get $s))(i32.const 3))(then
-          (if (local.tee $out (call $js_id (local.get $s)))(then
-            (local.set $out (call $js_slice (local.get $out)(local.get $first)(local.get $count)(local.get $single)))
-            (if (i32.eqz (local.get $out))(then (return (i32.const 0))))
-            (return (call $js_header (local.get $out)(call $js_result_size (local.get $out))(i32.const 3)))))))")
+        // For ASCII the UTF-8 byte offsets and UTF-16 indices coincide,
+        // even when Ruby has retagged the string as binary or US-ASCII.
+        .replace(";; JS_BYTE_AT", "(if (i32.shr_u (local.tee $id (call $js_unexpanded_id (local.get $s)))(i32.const 30))(then
+          (return (call $integer (i64.extend_i32_u (call $bi_unit (call $js_get (local.get $id))(i32.wrap_i64 (local.get $index))))))))")
+        .replace(";; JS_BYTE_SLICE", "(if (i32.shr_u (local.tee $id (call $js_unexpanded_id (local.get $s)))(i32.const 30))(then
+          (return (call $js_derived (local.get $s)
+            (call $bi_substring (call $js_get (local.get $id))(i32.wrap_i64 (local.get $start))
+              (i32.wrap_i64 (i64.add (local.get $start)(local.get $n))))(i32.wrap_i64 (local.get $n))))))")
+        .replace(";; JS_SLICE", "(if (local.tee $out (call $js_unexpanded_id (local.get $s)))(then
+          (if (i32.or (i32.shr_u (local.get $out)(i32.const 30))(i32.eq (i32.load16_u (local.get $s))(i32.const 3)))(then
+            (return (call $js_slice (local.get $s)(local.get $out)(local.get $first)(local.get $count)(local.get $single)))))))")
         .replace(";; JS_EQUAL", "(if (i32.or (call $js_only (local.get $a))(call $js_only (local.get $b)))
           (then (return (call $js_compare (local.get $a)(local.get $b)))))")
         .replace(";; JS_CONCAT", "(if (local.tee $p (call $js_join (local.get $a)(local.get $b)))

@@ -20,7 +20,7 @@ class MultipartApp
       input.rewind
       return [200, {}, [original, '|', part, '|', copy, '|', input.read]]
     end
-    return [200, {}, ['ignored']] unless path == '/form' || path == '/vars' || path == '/partial'
+    return [200, {}, ['ignored']] unless path == '/form' || path == '/vars' || path == '/partial' || path == '/valid'
     input.read(5) if path == '/partial'
     request = Rack::Request.new(env)
     pairs = request.form_pairs
@@ -32,6 +32,12 @@ class MultipartApp
       return [200, {}, [vars || '-', '|', eof || '-', '|', input.read]]
     end
     pair = pairs[0]
+    if path == '/valid' && pair && pair[1]
+      value = pair[1]
+      value.force_encoding(Encoding::BINARY)
+      value.force_encoding(Encoding::UTF_8)
+      return [200, {}, [pair[1].valid_encoding?.to_s]]
+    end
     [200, {}, [marked ? 'cached|' : 'fresh|', pair ? pair[0] : '-', '|', pair ? pair[1] : '-']]
   rescue Rack::Multipart::Error
     [400, {}, ['invalid multipart']]

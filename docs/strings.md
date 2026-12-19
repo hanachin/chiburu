@@ -27,7 +27,7 @@ s.getbyte(0)                   # => 240
 s.byteslice(0, 2).valid_encoding?  # => false
 ```
 
-`bytesize` reads the Wasm header. `length` can reuse a known character count. The same contents under ASCII-8BIT in `s.b` count as one character per byte. The runtime can wait until `getbyte` needs the actual bytes to write UTF-8 into Wasm memory.
+`bytesize` reads the Wasm header. `length` can reuse a known character count. The same contents under ASCII-8BIT in `s.b` count as one character per byte. Here the first `getbyte` writes the UTF-8 bytes into Wasm memory. The following `byteslice` reuses them.
 
 ```mermaid
 flowchart TD
@@ -41,7 +41,8 @@ flowchart TD
     Builtins -->|Intermediate string| Direct
     Direct -->|Store result| JS
     Direct -->|Single body| HTTP
-    Ref -->|Read a byte| Both["JS reference and Wasm bytes"]
+    Ref -->|Character ranges or ASCII byte access| Builtins
+    Ref -->|Need UTF-8 bytes| Both["JS reference and Wasm bytes"]
     Raw["Request body in JS"] -->|Read bytes in Wasm| Bytes["Wasm bytes"]
     Raw -->|Form parsing| Pairs["Ordered pairs"]
     Pairs -->|Valid long text| JS
@@ -52,6 +53,12 @@ flowchart TD
     Both -->|Original reference still available| HTTP
     Bytes -->|Raw bytes| HTTP
 ```
+
+### Character and byte positions
+
+For a UTF-8 string, `s[1..3]` normalizes the range to a start and a character count and uses the same operation as `s[1, 3]`. With a JS reference, the [slice routine](../src/js_string_builtins.wat) can map the character boundaries to UTF-16 positions and call `substring`.
+
+When the entire string is ASCII, byte offsets coincide with UTF-16 indices. The runtime can use `charCodeAt` for `getbyte` and `substring` for `byteslice`, even on `s.b`. For any encoding, a full slice can share the contents through a distinct Ruby header. An empty slice can skip reading the contents entirely. If an earlier operation already copied the bytes into Wasm, the slice can reuse that span and avoid another transfer.
 
 ### Passing references through expressions
 
@@ -91,7 +98,9 @@ same.valid_encoding?   # => false
 other.valid_encoding?  # => true
 ```
 
-The distinct object created by `dup` can share immutable contents. For `setbyte`, the [replacement routine](../src/string_replace.wat) keeps the target header in place and updates its backing store and validity information. The alias `same` observes the change. The copy `other` keeps the original contents. A call to `force_encoding` changes the interpretation of the same bytes.
+The distinct object created by `dup` can share immutable contents. For `setbyte`, the [replacement routine](../src/string_replace.wat) keeps the target header in place and updates its backing store and validity information. The alias `same` observes the change. The copy `other` keeps the original contents.
+
+`force_encoding` updates only the encoding byte in the header. For example, retagging `"🍓"` as US-ASCII makes `valid_encoding?` return false. The bytes remain valid UTF-8, so switching back to UTF-8 can reuse that proof. Retagging unknown bytes as UTF-8 leaves their validity unknown.
 
 ## Dividing validation between compiler and runtime
 

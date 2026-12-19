@@ -189,6 +189,8 @@ WIT は Wasm と JS がやり取りする引数と戻り値の型を定めます
 | Rack → [multipart.parse](../compiler/ruby/host/multipart.wit) | Content-Type、Content-Length、本文、開始位置 | [JS](../compiler/ruby/host/multipart-service.mjs) が境界文字列と UTF-8 を検査し、テキスト項目を取り出す |
 | JS → Rack | 重複を保った組 | `form_pairs` が結果を保存し、`POST` が名前を展開する。`params` は `GET.merge(POST)` で同名の値を上書きする |
 
+本文のバイト転送を遅らせても、Rack は全項目を順に解析します。アプリが `params["title"]` だけを読む場合も同じです。`title=ok&unused=%ZZ` は `form_pairs` でデコードに失敗します。`title=ok&unused=1&unused[]=2` は組の列挙には成功し、`POST` が同じ名前に文字列と配列を割り当てようとした時点で例外になります。
+
 たとえば次の 65 バイトを URL エンコード形式で送ると、Rack は元の文字列を `env["rack.request.form_vars"]` に保存します。
 
 ```text

@@ -189,6 +189,8 @@ WIT defines the types of arguments and results exchanged between Wasm and JS. A 
 | Rack → [multipart.parse](../compiler/ruby/host/multipart.wit) | Content-Type, Content-Length, body and start position | [JS](../compiler/ruby/host/multipart-service.mjs) checks the boundary and UTF-8, then extracts text fields |
 | JS → Rack | Pairs including duplicates | `form_pairs` caches the result. `POST` expands names. `params` uses `GET.merge(POST)` so form values take precedence |
 
+Deferring the byte transfer preserves the order in which Rack parses every field, even if the app reads only `params["title"]`. With `title=ok&unused=%ZZ`, decoding fails in `form_pairs`. With `title=ok&unused=1&unused[]=2`, collecting pairs succeeds and `POST` raises when it tries to use the same name for a string and an array.
+
 For example, send these 65 bytes as a URL-encoded form. Rack saves the encoded string in `env["rack.request.form_vars"]`.
 
 ```text

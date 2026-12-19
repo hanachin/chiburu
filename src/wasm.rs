@@ -2853,8 +2853,9 @@ impl<'a> Emitter<'a> {
             return Ok(format!("(call $string_replace {} {})", self.value(target)?, self.value(source)?));
         }
         if let Action::RetagString { target, encoding } = action {
-            let tag = 3 | ((*encoding as u32) << 8);
-            return Ok(format!("(i32.store {} (i32.const {tag}))", self.value(target)?));
+            // force_encoding changes only the encoding byte. In particular,
+            // the UTF-8 proof at offset 2 describes the unchanged contents.
+            return Ok(format!("(i32.store8 offset=1 {} (i32.const {}))", self.value(target)?, *encoding as u32));
         }
         if let Action::Scanner { event, op, args } = action {
                 if !self.scanner_runtime {
