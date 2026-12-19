@@ -13,6 +13,78 @@ class NativeRiteTest < Minitest::Test
     ChiburuWIT.capture_native_rack(path, **options)
   end
 
+  def test_forwarding_follows_the_stored_argument_and_preserves_unknown_inputs
+    require_relative '../compiler/ruby/chiburu/lib/typed_call_relations'
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir, 'relays.rb')
+      File.write(entry, <<~'SOURCE')
+        class Relay
+          def initialize(tag, target)
+            @tag = tag
+            @backend = target
+          end
+
+          def method_missing(name, *args, &callback)
+            @backend.public_send(name, *args, &callback)
+          end
+        end
+
+        class Replaced
+          def initialize(value)
+            @backend = value
+            @backend = nil
+          end
+
+          def method_missing(name, *args, &callback)
+            @backend.__send__(name, *args, &callback)
+          end
+        end
+
+        class ChangedArguments
+          def initialize(value)
+            @target = value
+          end
+
+          def method_missing(name, *args, &callback)
+            args << :extra
+            @target.__send__(name, *args, &callback)
+          end
+        end
+
+        class DropsBlock
+          def initialize(value)
+            @target = value
+          end
+
+          def method_missing(name, *args, &callback)
+            @target.send(name, *args)
+          end
+        end
+        Chiburu.run Relay.new('test', [])
+      SOURCE
+      snapshot = ChiburuWIT.capture_rack(entry).fetch('program').snapshot
+      ledger = ChiburuPrototype::TypedCallRelations.new(snapshot)
+      %w[Replaced ChangedArguments DropsBlock].each do |owner|
+        assert snapshot.fetch('methods').key?("#{owner}#method_missing")
+        refute ledger.bindings.key?(owner)
+      end
+      relay = ledger.bindings.fetch('Relay')
+      assert_equal [['@backend', 1]], relay.dig('constructor', 'stores').map { |s| s.values_at('field', 'argument_index') }
+      site = relay.fetch('forwards').fetch(0).fetch('site')
+      fact = ChiburuPrototype::AnalysisFact.known(['target'])
+      ledger.initialize_fields(owner: 'Relay', allocation: 'a', arguments: [nil, fact])
+      ledger.initialize_fields(owner: 'Relay', allocation: 'b', arguments: [fact])
+      forward = ->(token) { ledger.forward(owner: 'Relay', allocation: token, site: site,
+        selector: nil, arguments: nil, block: nil) }
+      assert_equal fact, forward.call('a').fetch('receiver')
+      assert forward.call('b').fetch('receiver').unknown?
+      refute forward.call('a').fetch('selection_authorized')
+      refute forward.call('a').fetch('retention_authorized')
+      ledger.invalidate_all(owner: 'Relay', field: '@backend', cause: 'unknown writer')
+      assert forward.call('a').fetch('receiver').unknown?
+    end
+  end
+
   def test_regexp_backrefs_share_the_lexical_method_across_blocks
     Dir.mktmpdir do |dir|
       entry = File.join(dir,'matches.rb')

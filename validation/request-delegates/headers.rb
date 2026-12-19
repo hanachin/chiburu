@@ -1,4 +1,5 @@
 require 'rack'
+require 'rack/body_proxy'
 Rack::Request
 
 class CustomRequest < Rack::Request

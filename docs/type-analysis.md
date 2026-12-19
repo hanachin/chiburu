@@ -150,6 +150,17 @@ The compiler decides how far to trace reads separately from where to extract a f
 
 The receiver and positional arguments share a graph of request-local instances that preserves aliases and cycles. If every normal exit returns the same input or one of its children, a path identifies the original object in each caller. The inferred paths are hints. Ordinary analysis checks the actual reads, writes and return values, requesting additional inputs as needed. If a call requires an effect that cannot cross the boundary, such as an unrepresented write through an argument, the compiler can analyze it inline.
 
+### Finding the receiver of a forwarded call
+
+[Selector reachability analysis](../compiler/ruby/chiburu/lib/selector_execution_closure.rb) derives [forwarding candidates](../compiler/ruby/chiburu/lib/typed_call_relations.rb) from the mruby instructions of two methods with the same owner.
+
+1. In an `initialize` method without branches or calls, find instance variables that store a required positional argument unchanged.
+2. In `method_missing`, find calls to `send`, `__send__` or `public_send` on one of those variables that pass along the original method name, remaining arguments and block.
+
+For example, `Rack::BodyProxy` stores its first argument in `@body`, the receiver of two `__send__` calls. One handles `to_ary` and calls `close` in an `ensure` clause even if the forwarded call raises. The `to_str` branch calls `super` and contributes no forwarding site.
+
+`typed_call_relation_candidates` records the forwarding sites and the type information available at each allocation site. Missing constructor inputs or unknown writes leave the receiver type unknown. A candidate alone cannot narrow dispatch or bypass the body of `method_missing`.
+
 ### When calls can reuse an analyzed function
 
 A method that takes a collection and a string and calls itself directly may receive `nil` on a recursive call. An alias can also change the string’s encoding with `force_encoding`. When runtime encodings are enabled, the analyzer checks one body that accepts either `nil` or a reference to the original String header at both the initial and recursive calls. If this proof succeeds, differences in the encoding known at each call site do not require separate functions.

@@ -3,6 +3,7 @@
 require 'tmpdir'
 require_relative '../rack_release'
 require_relative 'layers'
+require_relative '../../compiler/ruby/chiburu/lib/typed_call_relations'
 
 Dir.mktmpdir('chiburu-delegates') do |dir|
   source = +<<~RB
@@ -46,6 +47,17 @@ Dir.mktmpdir('chiburu-request-headers') do |dir|
   release = RackRelease.build(File.join(__dir__, 'headers.rb'), dir,
     environment: {'CHIBURU_BUILD_OPTIONS' => JSON.generate(capture: capture)})
   system(ENV.fetch('NODE', 'node'), File.join(__dir__, 'headers.mjs'), release, exception: true)
+
+  snapshot = JSON.parse(File.read(File.join(dir, 'prepared.json'))).fetch('snapshot')
+  ledger = ChiburuPrototype::TypedCallRelations.new(snapshot)
+  proxy = ledger.bindings.fetch('Rack::BodyProxy')
+  stores = proxy.dig('constructor', 'stores')
+  raise 'unexpected BodyProxy constructor' unless stores.map { |s| s.values_at('field', 'argument_index') } == [['@body', 0]]
+  sites = proxy.fetch('forwards')
+  unless sites.map { |s| s.fetch('site') }.uniq.size == 2 && sites.all? { |s| s['receiver_field'] == '@body' }
+    raise 'expected both BodyProxy sends, including the one protected by ensure'
+  end
+  puts 'Derived both BodyProxy forwarding sites from the captured methods'
 end
 
 %w[words rows].each do |fixture|

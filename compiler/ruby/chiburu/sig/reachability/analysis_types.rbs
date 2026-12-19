@@ -1,9 +1,4 @@
 # Type information lives here; transfer identity, escape and effects stay in analysis.
-class Rack::BodyProxy[T]
-  @body: T
-  def initialize: (T body) ?{ () -> void } -> void
-end
-
 # The core Set implementation stores membership in a Hash, including after
 # initialize_copy. This type does not assert purity of key hashing/equality.
 class Set[Elem]
