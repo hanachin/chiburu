@@ -152,9 +152,8 @@ pub(crate) fn source_location(m: &mut Machine, rid: u64) -> Value {
 fn symbol_to_proc_body(m: &mut Machine) -> R<u64> {
     if let Some(id) = m.world.snapshot["core_methods"]["Symbol#to_proc"].as_u64() { return Ok(id); }
     if let Some(id) = m.symbol_to_proc_record { return Ok(id); }
-    let last = m.records.keys().copied().max().unwrap_or(0);
-    let block = last.checked_add(2).ok_or("Symbol Proc record count overflow")?;
-    let method = block - 1;
+    let method = m.generated_code.borrow_mut().synthetic(m, crate::generated_code::Synthetic::SymbolProc, 2)?;
+    let block = method + 1;
     let records: [serde_json::Value; 2] = serde_json::from_str(include_str!("contracts/symbol_to_proc.json"))
         .map_err(|error| error.to_string())?;
     for (mut row, id) in records.into_iter().zip([method, block]) {

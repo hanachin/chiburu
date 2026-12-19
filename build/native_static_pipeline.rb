@@ -90,15 +90,22 @@ module ChiburuBuild
       Digest::SHA256.file(path).hexdigest
     end
 
-    def self.run(command, log, root:, environment: {})
+    def self.run(command, log, root:, environment: {}, &stage)
       if command.first.is_a?(Hash)
         environment = environment.merge(command.first)
         command = command.drop(1)
       end
       status = File.open(log, 'w') do |file|
         Open3.popen2e(environment, *command, chdir: root) do |input, output, wait|
-          input.close
+          input.close unless stage
           output.each_line do |line|
+            if stage && line.start_with?('[chiburu.stage] ')
+              query = JSON.parse(line.delete_prefix('[chiburu.stage] '))
+              response = stage.call(query)
+              input.puts JSON.generate(response)
+              input.flush
+              next
+            end
             file.puts(line)
             warn(line) if line.start_with?('[chiburu.static] ')
           end
@@ -251,7 +258,7 @@ module ChiburuBuild
       raise
     end
 
-    def self.install(root:, directory:, prepared:, core:, provider_sources: [])
+    def self.install(root:, directory:, prepared:, core:, provider_sources: [], upstream: nil)
       prepared = File.expand_path(prepared)
       core = File.expand_path(core) if core
       baseline = File.join(root, 'build/native-core-baseline.json')
@@ -311,15 +318,30 @@ module ChiburuBuild
         # Resolve the Node binary just as the compiler does for source Regexp queries.
         settings['CHIBURU_REGEXP_NODE'] ||= ENV['NODE'] || ENV.fetch('PATH', '').split(File::PATH_SEPARATOR)
           .map { |dir| File.expand_path('node', dir) }.find { |path| File.executable?(path) }
+        generated = File.join(ROOT, 'compiler/ruby/capture/generated_source.rb')
+        settings['CHIBURU_GENERATED_RUBY'] = RbConfig.ruby
+        settings['CHIBURU_GENERATED_SOURCE'] = generated
+        settings['CHIBURU_STAGE_CALLS'] = upstream && '1'
         direct_release = optimizer_identity(root).nil?
         identity = {'prepared' => digest(prepared), 'baseline' => digest(baseline), 'compiler' => digest(compiler),
                     'settings' => settings, 'release_global_markers' => true, 'direct_release' => direct_release}
+        helpers = %w[generated_source staged_call staged_runtime native_rite native_rite_runtime].map do |name|
+          File.join(ROOT, "compiler/ruby/capture/#{name}.rb")
+        end
+        identity['generated_source'] = [*helpers, *%w[rite_lite opcodes defined_constant_lowering].map { |name|
+          File.join(ROOT, "compiler/ruby/chiburu/lib/#{name}.rb")
+        }].map { |file| digest(file) }
         partitions = ENV.fetch('CHIBURU_GRAPH_PARTITIONS', '1')
         raise 'CHIBURU_GRAPH_PARTITIONS must be 0 or 1' unless %w[0 1].include?(partitions)
         identity['graph_partitions'] = partitions
         stamp = File.join(compiled, 'identity.json')
+        fingerprint = lambda do |paths|
+          paths.uniq.sort.to_h { |path| [path, File.file?(path) ? digest(path) : nil] }
+        end
+        previous = File.file?(stamp) ? read_json(stamp) : {}
+        identity['staged_files'] = fingerprint.call(previous.fetch('staged_files', {}).keys)
         files = %w[application.wasm manifest.json]
-        if !ENV['CHIBURU_NATIVE_ANALYSIS_PROFILE'] && File.file?(stamp) && read_json(stamp) == identity && files.all? { |name| File.file?(File.join(compiled, name)) }
+        if !ENV['CHIBURU_NATIVE_ANALYSIS_PROFILE'] && previous == identity && files.all? { |name| File.file?(File.join(compiled, name)) }
           cached = read_json(manifest)
           if (!direct_release || artifacts_valid.call(cached)) && cached['wasm_sha256'] == digest(File.join(compiled, 'application.wasm')) &&
              ((cached['execution_backend'] == 'static-aot' && cached['schema'] != 'returning-operation-aot-v1') ||
@@ -334,7 +356,13 @@ module ChiburuBuild
           command << '--no-graph-partitions' if partitions == '0'
           log = File.join(static, 'compile.log')
           begin
-            run(command + [prepared, baseline, output], log, root: root)
+            dependencies = []
+            run(command + [prepared, baseline, output], log, root: root) do |query|
+              result = upstream.stage_call(query)
+              dependencies.concat(result.fetch('files', [])) if result
+              result
+            end
+            identity['staged_files'] = fingerprint.call(dependencies)
           rescue CommandFailed => error
             # Exit 3 from --auto signals that a split would have unverified effects.
             raise EntryVmRequired.new(log, error.status) if error.status.exitstatus == 3

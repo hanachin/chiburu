@@ -30,15 +30,15 @@ BUNDLE_GEMFILE="$PWD/examples/sinatra-blog/Gemfile" bundle exec ruby validation/
 
 ## ビルド時の事前変換
 
-リポジトリのルートで次を実行すると、ブログのERB展開とRack入口の準備までを試せます。
+リポジトリのルートで次を実行すると、Rack の入口を確認できます。
 
 ```sh
 APP="$PWD/examples/sinatra-blog/config.ru" BUILD_DIR="$PWD/examples/sinatra-blog/build/prepare" \
-  CHIBURU_BUILD_OPTIONS='{"capture":{"erb_views":{"app.rb":"views"}}}' rake app:prepare
+  rake app:prepare
 cat examples/sinatra-blog/build/prepare/app-prepare/manifest.json
 ```
 
-`stages` には `sinatra` と `rack_builder` が記録されます。`sources` の `app.rb` でERB展開後のRubyを、`entry_source` でRackの入口を確認できます。
+`stages` には `rack_builder` が記録され、`entry_source` から Rack の入口を確認できます。その後、リクエスト処理の解析中に、必要なビューをコンパイルします。
 
 記事ルートは通常のSinatra DSLで定義します。`params["slug"]` がデコード済みの記事IDです。たとえば `/articles/%68ello` では `hello` が渡ります。固定部分の `/articles/` はURLに記載された文字列をそのまま照合します。
 
@@ -56,13 +56,11 @@ Mustermannがルートやフィルターの登録時に作った構文木を使�
 
 公開ブログの `escape_html` は `Rack::Utils.escape_html` を呼びます。ASCIIの置換条件を満たすテキストは、Rackの `.b.gsub!` をJS文字列のまま処理できます。ERBが組み立てた本文にJS文字列がある場合、`app.fetch` は文字列と残りのバイト列を元の順序で組み合わせてHTTP応答を返します。[文字列とHTTP応答](../../docs/strings.ja.md#string-の操作と入出力)
 
-CRubyではSinatraがビューを描画します。Chiburuでは `capture.erb_views` に `{"app.rb":"views"}` を指定します。ビルド時に標準ERBでテンプレートをRubyメソッドに変換し、RustコンパイラがWasmに組み込みます。変更したビューは次のビルドに反映されます。
+[app.rb](app.rb) で `tilt/erb` を読み込み、ビューのディレクトリを設定します。ページを追加するときは ERB ファイルを作り、解析時に名前と `locals` のキーが分かる形で `erb` を呼びます。ビューの編集後は再ビルドしてください。
 
-- UTF-8の `.erb` で `<%= 式 %>`、`<% Rubyコード %>`、`<%# コメント %>` を使えます。Ruby式にはChiburuの対応範囲が適用されます。
-- ビュー名は固定のシンボルで指定します。`locals:` はキーが固定のハッシュで渡せます。値はリクエストごとに変わって構いません。
-- 既定の `layout.erb` のほか、`layout: :名前`、`layout: false` に対応します。ビュー内の `<%= erb :partial, locals: {...} %>` は既定のレイアウトを重ねません。実行時に組み立てたテンプレート名や文字列、独自のTilt設定は対象外です。
+解析時に Sinatra がファイルを探し、Tilt が呼び出しごとのスコープとローカル変数名に合わせてメソッドを生成します。読み込んだファイルはビルドの依存関係に加わります。Wasm では Sinatra がレイアウトの選択や部分描画を制御し、生成したメソッドにそのリクエストの値とブロックを渡します。リクエストで任意のファイルを指定して読み込むことはできません。[生成と実行の分け方](../../docs/mruby.ja.md#コード生成の部分評価)
 
-`rake check:erb_views` はこのブログのビューを小さなRackアプリと一緒にWasmにし、CRubyの標準ERBで生成した本文と全バイトを照合します。
+`rake check:erb_views` で、描画した HTML と文字列のエンコーディングを CRuby と比較できます。Rack プレビューは[ビューのヘルパー](html_helpers.rb)から直接 Tilt を呼びます。ブログ本体は Sinatra の `erb` を使います。
 
 ### Wasmでビューを試す
 
@@ -70,7 +68,7 @@ CRubyではSinatraがビューを描画します。Chiburuでは `capture.erb_vi
 
 ```sh
 APP="$PWD/examples/sinatra-blog/preview.rb" BUILD_DIR="$PWD/examples/sinatra-blog/build/preview" \
-  CHIBURU_BUILD_OPTIONS='{"capture":{"erb_views":{"preview.rb":"views"}}}' rake static:release
+  CHIBURU_BUILD_OPTIONS='{"capture":{"gemfile":"examples/sinatra-blog/Gemfile"}}' rake static:release
 
 node --input-type=module <<'JS'
 import {readFile} from "node:fs/promises";

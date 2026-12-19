@@ -1,9 +1,11 @@
 # frozen_string_literal: true
 
 require "sinatra/base"
+require "tilt/erb"
 require_relative "html_helpers"
 
 class Blog < Sinatra::Base
+  set :views, File.expand_path("views", __dir__)
   disable :logging, :sessions, :protection, :static, :dump_errors, :show_exceptions
   set :mustermann_opts, {uri_decode: false}
 

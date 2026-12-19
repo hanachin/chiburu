@@ -183,7 +183,7 @@ namespace :check do
        ENV.fetch('CHIBURU_ANALYSIS')
   end
 
-  desc 'Check application preparation stage selection, chaining and invalidation'
+  desc 'Check application entry point selection and Rack wrapper invalidation'
   task :app_prepare do
     sh RbConfig.ruby, File.join(RackRelease::ROOT, 'tests', 'app_preparation_test.rb')
   end
@@ -191,7 +191,6 @@ namespace :check do
   desc 'Compare compiled ERB views with CRuby'
   task erb_views: %i[app_prepare compiler] do
     require_relative 'check_erb_views'
-    sh RbConfig.ruby, File.join(RackRelease::ROOT, 'tests', 'erb_views_test.rb')
     ErbViewsChecks.run
   end
 

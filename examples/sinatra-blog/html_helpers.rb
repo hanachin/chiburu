@@ -13,6 +13,20 @@ end
 module BlogHTML
   include BlogPostLinks
 
+  def page(name, locals:)
+    body = erb(name, locals: locals)
+    erb(:layout, locals: locals) { body }
+  end
+
+  def erb(name, locals:, &block)
+    view = template(name)
+    view.render(self, locals, &block)
+  end
+
+  def template(name)
+    Tilt::ERBTemplate.new(File.join(__dir__, "views", "#{name}.erb"))
+  end
+
   ESCAPES = {"&" => "&amp;", "<" => "&lt;", ">" => "&gt;", '"' => "&quot;", "'" => "&#39;"}.freeze
 
   def escape_html(value)

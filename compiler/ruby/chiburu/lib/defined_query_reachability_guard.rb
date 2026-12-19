@@ -28,8 +28,12 @@ module ChiburuPrototype
       static_paths=Array(plan['files']).filter_map{|item|item['path'] if item.is_a?(Hash)}
       extras=query_rows.reject{|row|plan_keys.include?(row.reject{|key,_|%w[irep pc].include?(key)})}
       valid_eval_extras=extras.all? do |row|
-        row['kind']=='defined_method_call'&&row['source_path'].is_a?(String)&&!static_paths.include?(row['source_path'])&&
-          row['token']==Digest::SHA256.hexdigest("#{row['source_path']}:#{row['start_offset']}:#{row['method']}")[0,12]
+        operand = case row['kind']
+                  when 'defined_method_call' then row['method']
+                  when 'defined_instance_variable' then row['instance_variable']
+                  end
+        operand.is_a?(String) && row['source_path'].is_a?(String) && !static_paths.include?(row['source_path']) &&
+          row['token']==Digest::SHA256.hexdigest("#{row['source_path']}:#{row['start_offset']}:#{operand}")[0,12]
       end
       unless query_rows.length>=expected.length&&expected.all?{|candidate|query_rows.any?{|row|row.reject{|key,_|%w[irep pc].include?(key)}==candidate}}&&valid_eval_extras
         raise Unsupported,'saved graph defined? query metadata is incomplete'
@@ -95,8 +99,8 @@ module ChiburuPrototype
           if kind=='defined_method_call'&&!%w[implicit self local constant constant_path].include?(site['receiver_kind'])
             raise Unsupported,'saved graph defined? receiver kind is unsupported'
           end
-          if kind=='defined_method_call'
-            wanted=[site['method'],token,site['receiver_kind']]
+          if %w[defined_method_call defined_instance_variable].include?(kind)
+            wanted = kind == 'defined_method_call' ? [site['method'],token,site['receiver_kind']] : [site['instance_variable'],token]
             reg=instruction['args'][0]+1
             wanted.each_with_index do |literal,index|
               unless source_query_literal(record,instruction['pc'],reg+index)==literal

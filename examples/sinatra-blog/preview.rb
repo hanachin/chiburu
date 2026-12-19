@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
-require_relative 'html_helpers'
+require "tilt"
+require "tilt/erb"
+require_relative "html_helpers"
 
 # Read-only preview of the blog's ERB files, using an in-memory post.
 class BlogPreview
@@ -12,15 +14,15 @@ class BlogPreview
     post = {"title" => text, "slug" => "one", "body" => text}
     html = case path
            when "/"
-             erb :index, locals: {title: "Chiburu Blog", posts: [post]}
+             page :index, locals: {title: "Chiburu Blog", posts: [post]}
            when "/empty"
-             erb :index, locals: {title: "Chiburu Blog", posts: []}
+             page :index, locals: {title: "Chiburu Blog", posts: []}
            when "/articles/one"
-             erb :post, locals: {title: text, post: post}
+             page :post, locals: {title: text, post: post}
            when "/admin/posts/new"
-             erb :new_post, locals: {title: "New post", email: text}
+             page :new_post, locals: {title: "New post", email: text}
            else
-             return [404, {"content-type" => "text/html"}, [erb(:not_found, locals: {title: "Post not found"})]]
+             return [404, {"content-type" => "text/html"}, [page(:not_found, locals: {title: "Post not found"})]]
            end
     [200, {"content-type" => "text/html"}, [html]]
   end

@@ -258,6 +258,7 @@ pub struct Machine {
     pub(crate) iterator_return: Option<(u64, usize, usize)>,
     pub(crate) iterator_hash_source: Option<(Value, crate::ids::ExprId)>,
     pub world: World,
+    pub(crate) generated_code: Rc<RefCell<crate::generated_code::Cache>>,
     pub contracts: Option<crate::admission::Contracts>,
     pub records: im_rc::HashMap<u64, Rc<Record>>,
     pub(crate) iteration_records: im_rc::HashMap<String, u64>,
@@ -433,6 +434,7 @@ impl Machine {
     /// Start a pass at the prepared world and share bytecode-derived metadata.
     pub(crate) fn fresh_analysis_pass(&self) -> Self {
         let mut pass = Self::with_records(self.world.clone(), self.records.clone(), self.ivar_readers.clone());
+        pass.generated_code = self.generated_code.clone();
         pass.flows = self.flows.clone();
         pass.liveness = self.liveness.clone();
         pass.source_transfers = self.source_transfers.clone();
@@ -446,6 +448,7 @@ impl Machine {
         ivar_readers: im_rc::HashMap<u64, crate::ivar_getter::Reader>,
     ) -> Self {
         Self {
+            generated_code: Default::default(),
             recursive_methods: Default::default(),
             native_dependencies: None,
             restart_reuse: None,
@@ -518,6 +521,7 @@ impl Machine {
         let mut world = self.world.clone();
         world.collect_probe_facts();
         let mut probe = Self::with_records(world, self.records.clone(), Default::default());
+        probe.generated_code = self.generated_code.clone();
         probe.isolated_summary = true;
         probe.projection_capture = Some(Rc::new(RefCell::new(crate::projection_reads::Capture::summary())));
         probe.fresh_strings = true;
@@ -4506,6 +4510,11 @@ impl Machine {
                     return crate::core_calls::send(self, link, receiver, &name, args, passed, keywords, dest);
                 }
                 let passed = crate::proc_support::coerce_block(self, passed)?;
+                if implicit && passed == Value::Nil && keywords.is_empty() {
+                    if let Some(step) = crate::staged_call::try_stage(self, &receiver, &name, &args, dest)? {
+                        return Ok(step);
+                    }
+                }
                 return self.call(receiver, &name, args, passed, implicit, keywords, dest);
             }
         };

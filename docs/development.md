@@ -38,7 +38,7 @@ See [Architecture](architecture.md#build-pipeline) for the inputs and outputs of
 
 | Command | Output |
 | --- | --- |
-| `rake app:prepare` | `BUILD_DIR/app-prepare/manifest.json`, listing files produced by preprocessing such as ERB expansion. |
+| `rake app:prepare` | `BUILD_DIR/app-prepare/manifest.json`, identifying the entry point and the Rack wrapper generated for a `.ru` file. |
 | `rake prepare` | `BUILD_DIR/prepared.json`, containing initialized state and analysis inputs. |
 | `rake static:release` | `BUILD_DIR/static/release/`, containing the Wasm and JavaScript to deploy. |
 

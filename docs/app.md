@@ -36,7 +36,7 @@ For a Rack app with a `config.ru`, set `APP` to that file. Install the app's gem
 
 Declare routes and filters with Sinatra’s `get`, `post`, and `before`, as in the [blog example](../examples/sinatra-blog/app.rb). Sinatra runs these declarations at build time. Chiburu uses the registered routes and filters to analyze request handling. Path matching and extraction of named parameters happen on each request.
 
-Both examples disable sessions and load `chiburu/rack` and `chiburu/sinatra` in `config.ru` when building with Chiburu. The blog also specifies the template directory in `capture.erb_views`.
+Both examples disable sessions and load `chiburu/rack` and `chiburu/sinatra` in `config.ru` when building with Chiburu. The [blog](../examples/sinatra-blog/app.rb) loads its template engine and sets the views directory. Chiburu discovers the files and local names while analyzing the handlers.
 
 - [Articles API config.ru](../examples/articles-api/config.ru)
 - [Sinatra blog config.ru](../examples/sinatra-blog/config.ru)
@@ -60,7 +60,6 @@ CHIBURU_URI_HOST=1 APP="$app_dir/config.ru" BUILD_DIR="$app_dir/build" \
   CHIBURU_BUILD_OPTIONS="$(ruby -rjson -e '
     puts JSON.generate(capture: {
       gemfile: ARGV.fetch(0),
-      erb_views: {"app.rb" => "views"},
       preload_constants: ["Rack::Multipart"],
       environment: {"APP_ENV" => "production", "RACK_ENV" => "production"}
     })

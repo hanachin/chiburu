@@ -13,6 +13,37 @@ class NativeRiteTest < Minitest::Test
     ChiburuWIT.capture_native_rack(path, **options)
   end
 
+  def test_regexp_backrefs_share_the_lexical_method_across_blocks
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir,'matches.rb')
+      File.write(entry, <<~'SOURCE')
+        class Matches
+          def other
+            /([A-Z])/ === "Z"
+            $1
+          end
+
+          def pairs(str)
+            rows = []
+            str.scan(/([a-z])([0-9])/) do
+              rows << [$1, other, $2, $+]
+              "xy"[/x(y)/]
+              rows << $1
+            end
+            rows << [$1, $2]
+            /([A-Z])/ === str
+            rows << $~
+            rows
+          end
+        end
+        Chiburu.run(Matches.new)
+      SOURCE
+      box = capture(entry).fetch(:box)
+      assert_equal [['a', 'Z', '1', '1'], 'y', ['b', 'Z', '2', '2'], 'y', ['b', '2'], nil],
+                   box.eval('NativeRiteRuntime.app.pairs("a1b2")')
+    end
+  end
+
   def test_inheritance_and_identity_after_source_disappears
     Dir.mktmpdir do |dir|
       entry = File.join(dir,'entry.rb')
@@ -337,6 +368,33 @@ class NativeRiteTest < Minitest::Test
     end
   end
 
+  def test_guest_method_parameters_and_generated_body_survive_redefinition
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'app.rb')
+      File.write(path, <<~'RUBY')
+        class Site
+          def render(text, trim: false); end
+          SIGNATURE = instance_method(:render).parameters
+          SIGNATURE.first.clear
+          ORIGINAL = new.method(:render).parameters
+          class_eval("def render(text); 'saved ' + text; end")
+          SAVED = instance_method(:render)
+          remove_method(:render)
+          def render; 'new'; end
+          def call(env)
+            [ORIGINAL, SAVED.bind_call(self, env), method(:render).parameters, render]
+          end
+        end
+        Chiburu.run(Site.new)
+      RUBY
+      result = capture(path)
+      assert_equal [[[:req, :text], [:key, :trim]], 'saved value', [], 'new'],
+                   result[:box].eval('NativeRiteRuntime.app.call("value")')
+      saved = result[:graph][:nodes].values.find { |node| node[:selector] == :render && node[:generated] }
+      assert_equal "def render(text); 'saved ' + text; end", saved.fetch(:generated).fetch(:render)
+    end
+  end
+
   def test_eval_uses_the_callers_binding_and_writes_back_on_raise
     Dir.mktmpdir do |dir|
       entry = File.join(dir,'entry.rb')
@@ -478,8 +536,7 @@ class NativeRiteTest < Minitest::Test
       blog = name == 'sinatra-blog'
       result = capture(File.join(dir,'config.ru'), gemfile: File.join(dir,'Gemfile'),
                        environment: {'RACK_ENV'=>'production','APP_ENV'=>'production'},
-                       preload_constants: blog ? ['Rack::Multipart'] : ['Rack::Multipart','Rack::MediaType'],
-                       erb_views: blog ? {'app.rb'=>'views'} : {})
+                       preload_constants: blog ? ['Rack::Multipart'] : ['Rack::Multipart','Rack::MediaType'])
       %w[rack/builder sinatra/base mustermann/ast/parser].each do |feature|
         assert result[:loaded].any? { |path| path.end_with?("/#{feature}.rb") }, feature
       end
@@ -495,6 +552,7 @@ class NativeRiteTest < Minitest::Test
       end
       box = result.fetch(:box)
       if blog
+        assert_empty result[:graph][:file_inputs].select { |path| path.end_with?('.erb') }
         assert_equal 'Cloudflare::Access', box.eval('NativeRiteRuntime.app.class.name')
         response = box.eval(<<~'CODE')
           Blog.new!.call({"REQUEST_METHOD"=>"GET", "SCRIPT_NAME"=>"", "PATH_INFO"=>"/admin/posts/new",

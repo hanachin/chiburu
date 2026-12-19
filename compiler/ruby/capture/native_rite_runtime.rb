@@ -13,6 +13,7 @@ module ::NativeRiteRuntime
   @loaded = {}
   @autoloads = {}
   @loader_events = []
+  @file_inputs = {}
   @events = []
   @globals = {}
   @visibility = {}
@@ -30,6 +31,7 @@ module ::NativeRiteRuntime
   @eval_methods = {}
   @declared = {}.compare_by_identity
   @unbound = {}.compare_by_identity
+  @signatures = {}
   @constants = {}
   @extensions = []
   @extension_roots = {}
@@ -168,6 +170,7 @@ module ::NativeRiteRuntime
       return context
     end
     source,*location = args
+    @stage[:validate].call(key,source) if @stage
     location.shift if key == :eval && !(Binding === obj) && !location.empty?
     constants = CONSTANTS.bind_call(owner,false) if Module === owner
     previous = @evaluating
@@ -217,6 +220,8 @@ module ::NativeRiteRuntime
         if seq.equal?(root)
           @eval_contexts[child] = context
           @evaluating[:has_blocks] = true if child.to_a[9] == :block
+        elsif @eval_contexts[seq] && seq.to_a[9] == :block && child.to_a[9] == :method
+          @eval_contexts[child] = context
         elsif @eval_contexts[seq] && seq.to_a[9] == :block && child.to_a[9] == :block
           @eval_parents[child] = seq
           @eval_contexts[child] = context
@@ -523,7 +528,16 @@ module ::NativeRiteRuntime
       when WEAK_MAP
         node[:weak_entries] = weak_entries(obj,ref) if type.equal?(WEAK_MAP)
       when UnboundMethod
-        if (definition = @unbound[obj])
+        # A generated method can outlive remove_method or a redefinition.
+        # Save the body of this exact object, independently of the final table.
+        if (body = evaluated_body(obj)) && body.start_with?('def ')
+          context = @eval_contexts[ISEQ.of(obj)]
+          scope = context ? @bindings.fetch(context).last : [obj.owner]
+          node[:owner] = ref.call(obj.owner)
+          node[:selector] = obj.name
+          node[:generated] = {obj.original_name => body}
+          node[:eval_scopes] = {obj.original_name => scope.map(&ref)}
+        elsif (definition = @unbound[obj])
           node[:method] = definition
           node[:owner] = ref.call(obj.owner)
           node[:selector] = obj.name
@@ -569,7 +583,7 @@ module ::NativeRiteRuntime
       {owner: NAME.bind_call(owner), name: key, feature: name,
        path: ROOTS.key?(dest) ? dest : nil, resolution: ROOTS.key?(dest) ? 'ruby' : 'unresolved'}
     end
-    {root: root, nodes: nodes, globals: globals, autoloads: pending, loader_events: @loader_events, extensions: @extensions, adapters: adapters,
+    {root: root, nodes: nodes, globals: globals, autoloads: pending, loader_events: @loader_events, file_inputs: @file_inputs.keys.sort, extensions: @extensions, adapters: adapters,
      extension_methods: @extension_methods}
   end
 
@@ -595,14 +609,26 @@ module ::NativeRiteRuntime
   end
 
   def read_iv(id,pc,obj,key)
-    record(id,pc,:read,obj,key,READ.bind_call(obj,key))
+    value = READ.bind_call(obj,key)
+    stage_read(key,value) if @stage && obj.equal?(@stage[:receiver])
+    record(id,pc,:read,obj,key,value)
   end
 
   def write_iv(id,pc,obj,key,value)
+    if @stage
+      throw :stage_refusal, 'field write after generated call' if @stage[:body]
+      if obj.equal?(@stage[:receiver])
+        raise 'unsupported staged field' unless String === value || value.nil? || value == true || value == false
+        @stage[:writes][key] = value
+      elsif stage_saved(obj)
+        raise 'generator modifies initialized state'
+      end
+    end
     record(id,pc,:write,obj,key,WRITE.bind_call(obj,key,value))
   end
 
   def set_const(id,pc,obj,key,value)
+    raise 'generator modifies constants' if @stage
     obj.const_set(key,value)
     (@constants[token(obj)] ||= {})[key] = token(value)
     record(id,pc,:constant,obj,key,value)
@@ -705,6 +731,11 @@ module ::NativeRiteRuntime
     SEND.bind_call(type,:define_method,key) do |*args,**kw,&block|
       rt.send(:"f#{child}",self,scope,[],args,kw,block,[type,key])
     end
+    if PARAMETERS.key?(child)
+      method = INSTANCE_METHOD.bind_call(type,key)
+      method = method.super_method while method && !method.owner.equal?(type)
+      @signatures[method] = child if method
+    end
     apply_visibility(type,key)
     type.send(:module_function,key) if @module_function[type]
     register_method(id,pc,type,key,child,scope)
@@ -712,15 +743,15 @@ module ::NativeRiteRuntime
     key
   end
 
-  def closure(child,obj,scope,up,mid,home)
+  def closure(child,obj,scope,up,mid,home,matches)
     rt = self
     escape = Object.new
     body = BasicObject.instance_method(:instance_exec).bind_call(obj) do
       if SPECS.fetch(child).zero?
-        next ::Kernel.proc { rt.send(:"f#{child}",self,Module === self && !equal?(obj) ? [self,*scope] : scope,up,[],{},nil,mid,home,escape) }
+        next ::Kernel.proc { rt.send(:"f#{child}",self,Module === self && !equal?(obj) ? [self,*scope] : scope,up,[],{},nil,mid,home,escape,matches) }
       end
       ::Kernel.proc do |*args,**kw,&block|
-        rt.send(:"f#{child}",self,Module === self && !equal?(obj) ? [self,*scope] : scope,up,args,kw,block,mid,home,escape)
+        rt.send(:"f#{child}",self,Module === self && !equal?(obj) ? [self,*scope] : scope,up,args,kw,block,mid,home,escape,matches)
       end
     end
     @closures[body] = [child,scope,up,escape,home.nil?,mid]
@@ -756,7 +787,7 @@ module ::NativeRiteRuntime
     supplied
   end
 
-  def invoke(id,pc,path,obj,key,r,a,spec,has_block,mid,blk,frame=nil)
+  def invoke(id,pc,path,obj,key,r,a,spec,has_block,mid,blk,frame=nil,matches=nil)
     pos = spec & 15
     keys = spec >> 4 & 15
     slot = a+1
@@ -769,16 +800,26 @@ module ::NativeRiteRuntime
       args = args[0...-1]
     end
     block = has_block ? r[slot] : nil
+    if @stage
+      stage_guard(obj,key,args)
+      if key == :bind_call && UnboundMethod === obj && kw.empty?
+        return stage_bind(obj,args,block)
+      end
+    end
     event = [id,pc,:send,token(obj),key,args.map { |v| token(v) },kw.map { |k,v| [token(k),token(v)] },token(block)]
     @events << event
     result = if frame && !block && kw.empty? && builtin_eval?(obj,key,args)
       evaluate(id,pc,obj,key,args,r,frame)
     elsif !@bindings.empty? && (context = captured_context(obj,key,block))
-      with_eval_locals(context) { dispatch(path,obj,key,args,kw,block,mid,blk,id,pc) }
+      with_eval_locals(context) { dispatch(path,obj,key,args,kw,block,mid,blk,id,pc,matches) }
     elsif block && (meta = @closures[block])
-      catch(meta.fetch(3)) { dispatch(path,obj,key,args,kw,block,mid,blk,id,pc) }
+      catch(meta.fetch(3)) { dispatch(path,obj,key,args,kw,block,mid,blk,id,pc,matches) }
     else
-      dispatch(path,obj,key,args,kw,block,mid,blk,id,pc)
+      dispatch(path,obj,key,args,kw,block,mid,blk,id,pc,matches)
+    end
+    if @stage && obj.equal?(@stage[:receiver]) && args.empty? && kw.empty?
+      field = :"@#{key}"
+      stage_read(field,result) if IVARS.bind_call(obj).include?(field) && READ.bind_call(obj,field).equal?(result)
     end
     case key
     when :new
@@ -862,10 +903,57 @@ module ::NativeRiteRuntime
     (@generated[token(target)] ||= {})[name] = source.sub(/\A\s*def\s+[^\s(;]+/, "def #{name}")
   end
 
-  def dispatch(path,obj,key,args,kw,block,mid,blk,id,pc)
+  # Native regexp operations write the caller's $~. Capture it in this
+  # frame, including each intermediate match yielded by scan or gsub.
+  def match_send(obj,key,args,block,matches)
+    if obj.equal?(Regexp) && key == :last_match
+      $~ = matches[0]
+      return Regexp.last_match(*args)
+    end
+    native = (Regexp === obj && %i[=== =~ match].include?(key)) ||
+      (String === obj && (%i[scan match sub sub! gsub gsub!].include?(key) || Regexp === args.first))
+    unless native && !METHOD.bind_call(obj,key).source_location
+      return SEND.bind_call(obj,key,*args,&block)
+    end
+    $~ = matches[0]
+    value = if block
+      SEND.bind_call(obj,key,*args) do |*items|
+        matches[0] = $~
+        block.call(*items)
+      end
+    else
+      SEND.bind_call(obj,key,*args)
+    end
+    matches[0] = $~
+    value
+  end
+
+  def dispatch(path,obj,key,args,kw,block,mid,blk,id,pc,matches)
+    return match_send(obj,key,args,block,matches) if matches && kw.empty?
     case key
+    when :__dir__
+      if args.empty? && kw.empty? && METHOD.bind_call(obj,key).owner.equal?(Kernel) &&
+         !METHOD.bind_call(obj,key).source_location
+        return File.dirname(File.expand_path(path))
+      end
+      SEND.bind_call(obj,key,*args,**kw,&block)
+    when :read, :binread, :file?, :exist?
+      if File.equal?(obj) && String === args.first && !METHOD.bind_call(obj,key).source_location
+        @file_inputs[File.expand_path(args.first)] = true
+      end
+      SEND.bind_call(obj,key,*args,**kw,&block)
+    when :parameters
+      if args.empty? && kw.empty? && (UnboundMethod === obj || Method === obj) &&
+         !METHOD.bind_call(obj,key).source_location
+        body = Method === obj ? obj.unbind : obj
+        if (id = @signatures[body])
+          return PARAMETERS.fetch(id).map(&:dup)
+        end
+      end
+      SEND.bind_call(obj,key,*args,**kw,&block)
     when :require, :require_relative
       dest = feature(path,args.first,key==:require_relative)
+      raise LoadError, "not loaded during initialization: #{args.first}" if @stage && dest && !@loaded[dest]
       @loader_events << {kind: key, irep: id, pc: pc, feature: args.first, path: dest}
       return false unless dest
       return load_unit(dest) unless dest.end_with?('.so', '.bundle')
@@ -897,6 +985,13 @@ module ::NativeRiteRuntime
       end
       @extensions << {irep: id, pc: pc, feature: extension_name(dest), path: dest, loaded: loaded}
       loaded
+    when :autoload?
+      if Module === obj && (1..2).cover?(args.length) && (String === args.first || Symbol === args.first)
+        name = args.first.to_sym
+        pending = @autoloads[[obj,name]]
+        return pending.last if pending && !CONST_DEFINED.bind_call(obj,name,false)
+      end
+      SEND.bind_call(obj,key,*args,&block)
     when :const_defined?, :const_get
       return SEND.bind_call(obj,key,*args,&block) unless Module === obj && !@autoloads.empty? &&
         (String === args.first || Symbol === args.first) && (1..2).cover?(args.size)

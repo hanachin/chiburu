@@ -6,7 +6,7 @@ Chiburu はビルド時に Ruby アプリの初期化を済ませます。その
 
 ## ビルドの流れ
 
-以下は、Hello や記事 API が使う `static-aot` の流れです。リポジトリのルートで `APP` と `BUILD_DIR` を指定して `rake static:release` を実行します。
+以下は、Hello、記事 API、Sinatra ブログが使う `static-aot` の流れです。リポジトリのルートで `APP` と `BUILD_DIR` を指定して `rake static:release` を実行します。
 
 ```mermaid
 flowchart TD
@@ -17,6 +17,10 @@ flowchart TD
     State --> Snapshot["prepared.json"]
     Input["リクエストの入力条件"] --> Snapshot
     Snapshot --> Analyze["Rust で call を記号実行"]
+    Init -.->|必要なときに fork| Generator["Ruby でコードを生成"]
+    Analyze -.->|既知の引数とハッシュのキー| Generator
+    Files["アプリのデータファイル"] -.-> Generator
+    Generator -.->|生成したメソッドを mrbc で変換| Analyze
     Analyze --> Plan["Plan — 式・分岐・副作用"]
     Plan --> Emit["Wasm 生成と最適化"]
     Emit --> App["app.wasm"]
@@ -28,6 +32,8 @@ flowchart TD
 Chiburu は `mrbc` で各ファイルをコンパイルし、リンクしたバイトコードを Ruby に変換して `Ruby::Box` 内で初期化します。共通コアは `core.json` に、初期化済みのアプリは `application.json` に保存します。アプリのコードだけを変更した場合は共通コアを再利用できます。
 
 `prepared.json` は、これらの情報にリクエストの入力条件を加えた中間ファイルです。解析では、HTTP メソッドやパスなど、リクエストが来るまで決まらない値を扱います。その値に応じて動作するコードを Wasm にします。
+
+点線は[コード生成の部分評価](mruby.ja.md#コード生成の部分評価)です。ブログでは、ルートを解析する過程で必要なビューが分かります。ビルド時にコード生成で読んだファイルを記録します。記事データとレイアウト用のブロックを生成済みメソッドに渡すのは実行時です。
 
 `BUILD_DIR/static/release/` に配布ファイルができます。`app.wasm` は Ruby の処理を実行し、`app.mjs` は Worker の HTTP 入出力と Wasm をつなぎます。`release.json` には、選ばれた実行方式などのビルド情報が入ります。
 

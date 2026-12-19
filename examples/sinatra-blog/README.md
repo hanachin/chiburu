@@ -30,15 +30,15 @@ BUNDLE_GEMFILE="$PWD/examples/sinatra-blog/Gemfile" bundle exec ruby validation/
 
 ## Inspect preprocessing
 
-Run from the repository root to prepare the ERB views and Rack entry point.
+Run from the repository root to inspect the Rack entry point.
 
 ```sh
 APP="$PWD/examples/sinatra-blog/config.ru" BUILD_DIR="$PWD/examples/sinatra-blog/build/prepare" \
-  CHIBURU_BUILD_OPTIONS='{"capture":{"erb_views":{"app.rb":"views"}}}' rake app:prepare
+  rake app:prepare
 cat examples/sinatra-blog/build/prepare/app-prepare/manifest.json
 ```
 
-The manifest lists `sinatra` and `rack_builder` under `stages`. Look for `app.rb` in `sources` to see the Ruby generated from ERB and `entry_source` to find the Rack entry point.
+The manifest lists `rack_builder` under `stages`. Follow `entry_source` to see the Rack entry point. Chiburu compiles the views as it analyzes request handling.
 
 The article route uses the standard Sinatra DSL. `params["slug"]` contains the decoded slug, so `/articles/%68ello` supplies `hello`. The literal `/articles/` prefix matches the spelling in the URL.
 
@@ -56,13 +56,11 @@ Calling `erb :post, locals: {title: post["title"], post: post}` in `app.rb` rend
 
 The blog calls `Rack::Utils.escape_html`. For text that meets its ASCII replacement conditions, Rack's `.b.gsub!` can operate on a JavaScript string. When the rendered body contains JS strings, `app.fetch` assembles those strings and the remaining bytes in order to build the HTTP response. See [String operations and I/O](../../docs/strings.md#string-operations-and-io).
 
-On CRuby, Sinatra renders the views. With Chiburu, set `capture.erb_views` to `{"app.rb":"views"}`. At build time, standard ERB turns templates into Ruby methods and the Rust compiler incorporates them into Wasm. Rebuild after editing a view.
+[app.rb](app.rb) loads `tilt/erb` and sets the views directory. To add a page, create its ERB file and call `erb` with a known name and local keys. Rebuild after editing a view.
 
-- UTF-8 `.erb` files support expression tags, Ruby code tags, and comment tags. Embedded Ruby is subject to Chiburu's Ruby support.
-- Use a literal symbol for the view name. The `locals:` hash can have fixed keys with values that vary per request.
-- The default is `layout.erb`. You can choose a named layout with `layout: :name` or disable it with `layout: false`. Partial renders inside a view skip the default layout. Runtime-generated template names, inline template strings, and custom Tilt options are outside the supported scope.
+During analysis, Sinatra finds each file and Tilt generates a method for the scope and local keys at that call site. The compiler tracks the files those calls read. In Wasm, Sinatra controls layout selection and nested rendering. The generated methods receive the actual request values and the layout block. A request cannot select an arbitrary file from disk. See [how the compiler separates generation from execution](../../docs/mruby.md#partial-evaluation-of-generators).
 
-`rake check:erb_views` compiles the views with a small Rack app and compares the Wasm response body byte for byte against CRuby's standard ERB.
+`rake check:erb_views` compares rendered HTML and string encodings with CRuby. The Rack preview calls Tilt directly through [the view helpers](html_helpers.rb). The blog uses Sinatra’s own `erb` method.
 
 ### Preview views in Wasm
 
@@ -70,7 +68,7 @@ Run from the repository root. `preview.rb` renders the same views with in-memory
 
 ```sh
 APP="$PWD/examples/sinatra-blog/preview.rb" BUILD_DIR="$PWD/examples/sinatra-blog/build/preview" \
-  CHIBURU_BUILD_OPTIONS='{"capture":{"erb_views":{"preview.rb":"views"}}}' rake static:release
+  CHIBURU_BUILD_OPTIONS='{"capture":{"gemfile":"examples/sinatra-blog/Gemfile"}}' rake static:release
 
 node --input-type=module <<'JS'
 import {readFile} from "node:fs/promises";

@@ -10,7 +10,8 @@ end
 ChiburuBuild::NativeStaticPipeline.install(
   root: __dir__, directory: directory,
   prepared: ENV['PREPARED'] || build_pipeline&.paths&.fetch('prepared') || File.join(directory, 'prepared.json'),
-  core: ENV['CHIBURU_CORE'] || build_pipeline&.paths&.fetch('core'), provider_sources: build_pipeline&.source_files || []
+  core: ENV['CHIBURU_CORE'] || build_pipeline&.paths&.fetch('core'), provider_sources: build_pipeline&.source_files || [],
+  upstream: build_pipeline
 )
 
 if build_pipeline

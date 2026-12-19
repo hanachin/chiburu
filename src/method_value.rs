@@ -344,12 +344,9 @@ pub(crate) fn send(
         "call" | "[]" => return invoke(m, method, args.to_vec(), block.clone(), keywords.to_vec(), dest).map(Some),
         "bind_call" | "bind" => {
             let Some((target, tail)) = args.split_first() else { return Err(crate::exceptions::wrong_arguments(0, "1+")); };
-            if matches!(receiver, Value::Saved(_)) {
-                let actual = m.world.owner(target, &m.state)?;
-                m.world.bind_owner("Instance", &actual, &method.owner)?;
-            } else {
-                compatible(m, &method, target)?;
-            }
+            // A module's unbound method can also be bound to an object
+            // which does not include the module, even after capture.
+            compatible(m, &method, target)?;
             method.receiver = Some(target.clone());
             if name == "bind_call" {
                 return invoke(m, method, tail.to_vec(), block.clone(), keywords.to_vec(), dest).map(Some);

@@ -17,7 +17,7 @@ module NativeReleaseCheck
     when 'sinatra-blog'
       required = %w[REQUEST_METHOD SCRIPT_NAME PATH_INFO QUERY_STRING SERVER_NAME SERVER_PORT HTTP_HOST]
       {'capture'=>{'gemfile'=>'examples/sinatra-blog/Gemfile','preload_constants'=>['Rack::Multipart'],
-                   'erb_views'=>{'app.rb'=>'views'},'environment'=>{'APP_ENV'=>'production','RACK_ENV'=>'production'}},
+                   'environment'=>{'APP_ENV'=>'production','RACK_ENV'=>'production'}},
        'required_request_fields'=>required, 'request_field_names'=>required + %w[CONTENT_TYPE CONTENT_LENGTH CHIBURU_URL_SCHEME],
        'request_fields_utf8'=>true}
     else raise ArgumentError, name

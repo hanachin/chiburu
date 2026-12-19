@@ -38,7 +38,7 @@ rake check:regressions
 
 | コマンド | 確認できるファイル |
 | --- | --- |
-| `rake app:prepare` | `BUILD_DIR/app-prepare/manifest.json`。ERB などの前処理で作ったファイルの一覧。 |
+| `rake app:prepare` | `BUILD_DIR/app-prepare/manifest.json`。アプリの入口と、`.ru` ファイルの場合に生成する Rack の登録コードを確認できます。 |
 | `rake prepare` | `BUILD_DIR/prepared.json`。初期化した状態と解析に渡す入力。 |
 | `rake static:release` | `BUILD_DIR/static/release/`。配布する Wasm と JavaScript。 |
 

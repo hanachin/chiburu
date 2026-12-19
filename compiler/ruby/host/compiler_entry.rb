@@ -8,7 +8,7 @@ module ChiburuWIT
     capture_rack(entry, **options, output: :graph)
   end
 
-  def self.capture_rack(entry, source_units: nil, erb_views: {}, prepared_sources: {}, output: :release, **options)
+  def self.capture_rack(entry, source_units: nil, prepared_sources: {}, output: :release, **options)
     paths=%w[generated/host.rbs generated/application.rbs generated/facades-analysis.rbs].map{|path|File.join(__dir__,path)}
     ENV['CHIBURU_RBS_FILES']=JSON.generate((JSON.parse(ENV.fetch('CHIBURU_RBS_FILES','[]'))+paths).uniq)
     # Bootstrap sources can compile regular expressions before the Rack entry.
@@ -23,11 +23,7 @@ module ChiburuWIT
       requires << 'rack/builder' if rackup
       requires << File.expand_path(entry)
       File.write(wrapper,requires.map{|path|"require #{path.inspect}"}.join("\n")+"\n")
-      unless erb_views.empty?
-        require_relative '../capture/erb_views'
-        erb_views = ChiburuPrototype::RubyIR::ErbViews.resolve(entry, erb_views)
-      end
-      capture_options = {source_units: source_units, erb_views: erb_views, prepared_sources: prepared_sources}
+      capture_options = {source_units: source_units, prepared_sources: prepared_sources}
       capture = rackup ? RackupCapture.new(entry, **capture_options) : ChiburuPrototype::RubyIR::ProjectCapture.new(**capture_options)
       capture.capture(wrapper,output: output,**options)
     end

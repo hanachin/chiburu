@@ -6,7 +6,7 @@ Chiburu initializes the Ruby app at build time. It analyzes request handling fro
 
 ## Build pipeline
 
-Hello and the Articles API use the `static-aot` path shown below. Set `APP` and `BUILD_DIR` and run `rake static:release` from the repository root.
+Hello, the Articles API and the Sinatra blog use the `static-aot` path shown below. Set `APP` and `BUILD_DIR` and run `rake static:release` from the repository root.
 
 ```mermaid
 flowchart TD
@@ -17,6 +17,10 @@ flowchart TD
     State --> Snapshot["prepared.json"]
     Input["Request constraints"] --> Snapshot
     Snapshot --> Analyze["Symbolically execute call in Rust"]
+    Init -.->|Fork when needed| Generator["Run the Ruby generator"]
+    Analyze -.->|Known arguments and hash keys| Generator
+    Files["Application data files"] -.-> Generator
+    Generator -.->|Generated method via mrbc| Analyze
     Analyze --> Plan["Plan — expressions, branches and effects"]
     Plan --> Emit["Wasm generation and optimization"]
     Emit --> App["app.wasm"]
@@ -28,6 +32,8 @@ flowchart TD
 Chiburu compiles Ruby files with `mrbc` and translates the linked bytecode into Ruby for initialization in `Ruby::Box`. The build saves the shared core in `core.json` and the initialized app in `application.json`. Preparing `prepared.json` combines those inputs with request constraints. The build can reuse the core when only application code changes.
 
 The analyzer accounts for inputs that arrive with each request, such as the HTTP method or path. It generates Wasm to handle those inputs.
+
+The dotted edges show [partial evaluation of generators](mruby.md#partial-evaluation-of-generators). In the blog, the analyzer discovers which views to compile as it follows the routes. The build records the files read by the generator. Only the generated methods need the article data and layout blocks that arrive at runtime.
 
 The build writes release files to `BUILD_DIR/static/release/`. `app.wasm` runs the app logic, `app.mjs` connects the Worker to Wasm, and `release.json` records the chosen execution mode and other build details.
 

@@ -26,7 +26,7 @@ flowchart TD
     Bundle --> Init --> Prepared --> Rust
 ```
 
-Bundler resolves gems and load paths on the build machine. Chiburu uses them with the app source to find files referenced by `require` and `require_relative`. The diagram shows what each stage depends on. The Rake tasks may preprocess ERB or `config.ru` earlier.
+Bundler resolves gems and load paths on the build machine. Chiburu uses them with the app source to find files referenced by `require` and `require_relative`. The diagram shows what each stage depends on. Rake prepares the `config.ru` wrapper before the loader follows its dependencies.
 
 `mrbc` compiles each Ruby file into RITE bytecode. Chiburu bundles the bytecode and maps each source path to its entry instructions. A `require` during initialization uses that table to find and execute the file and records that the file has been loaded. Gem support depends on the Ruby features and libraries your app uses.
 
@@ -97,7 +97,33 @@ Labels.new.label0 # => "row0"
 Labels.new.label1 # => "row1"
 ```
 
-Closures that capture the same variable share writes to it within a request. Wasm cannot evaluate new Ruby strings during a request.
+Closures that capture the same variable share writes to it within a request.
+
+A method retained as an `UnboundMethod` can outlive its definition in a method table. Chiburu records its body and lexical constant scope even when the generator calls `remove_method`. String paths passed to `File.read` or `File.binread` during initialization become build dependencies.
+
+## Partial evaluation of generators
+
+The [blog](../examples/sinatra-blog/app.rb) calls `erb :post, locals: {title: post["title"], post: post}`. The compiler knows the file name, scope class and keys before it knows the post. Sinatra locates the file and Tilt generates Ruby code. The application does not declare the same information a second time.
+
+1. The [analyzer](../src/staged_call.rs) looks for a file-reading method on self whose result is used once, immediately, with self, a hash with known keys and an optional block. Register copies may intervene. No live alias of the intermediate object may escape.
+2. The [build helper](../compiler/ruby/capture/staged_call.rb) forks a copy of the initialized Ruby::Box. It passes known arguments and only the keys of the request hash. The [recorder](../compiler/ruby/capture/staged_runtime.rb) stops at a generated `UnboundMethod#bind_call` that forwards the scope, hash and block unchanged. It records file dependencies, checks receiver fields and reports supported field writes and hash deletions. A memo table populated here must remain unobserved by request code.
+3. `mrbc` compiles the generated method and its blocks. The analyzer links the result with its lexical scope and reuses it across passes. Wasm runs the method with the actual hash and block, including nested calls, `yield` and `ensure`.
+
+Use the application build with a trusted source tree and a host that supports `fork`. A prepared snapshot alone does not contain a live Box. The copy isolates Ruby state and is not a security sandbox. This path requires a uniquely identifiable initialized receiver, files under the application directory and a generator independent of request values. Arbitrary I/O and general request-time evaluation of Ruby are outside this subset.
+
+## Define a method during a request
+
+Static AOT can handle a string passed to `class_eval` or `module_eval` when analysis can determine its contents.
+
+```ruby
+template = Class.new
+template.class_eval("def title(text); yield(text); end")
+template.new.title(env["QUERY_STRING"]) { |text| "[" + text + "]" }
+```
+
+The [generated source compiler](../compiler/ruby/capture/generated_source.rb) checks the syntax and runs `mrbc`. The [analyzer](../src/generated_code.rs) reuses the instructions for the same source and lexical constant scope. Installing the method and invoking `method_added` take effect when Ruby reaches the definition.
+
+This form takes a single UTF-8 string containing only instance method definitions. Source locations, magic comments and `defined?` require additional preprocessing and have restrictions. Request-supplied code, arbitrary expressions that need the caller’s `Binding` and unsupported APIs are outside this scope.
 
 ## Pass initialized state from Ruby to Rust
 

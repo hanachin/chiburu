@@ -200,6 +200,9 @@ impl Machine {
             return Ok(None);
         }
         let hash = &self.world.objects[&id];
+        if hash["kind"] == "Hash" {
+            self.generated_code.borrow_mut().staging.observe(id)?;
+        }
         if hash["kind"] != "Hash"
             || hash.get("class").is_some_and(|class| class != "Hash")
             || !hash["singleton_class"].is_null() || !hash["default_proc"].is_null()
@@ -277,6 +280,9 @@ impl Machine {
             .ok_or("saved object missing")?
             .clone();
         let kind = object["kind"].as_str().ok_or("saved kind")?;
+        if kind == "Hash" {
+            self.generated_code.borrow_mut().staging.observe(id)?;
+        }
         if !matches!(kind, "Array" | "Hash" | "String") {
             return Ok(value);
         }

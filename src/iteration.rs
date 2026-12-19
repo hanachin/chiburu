@@ -492,8 +492,8 @@ pub(crate) fn selected_body(m: &mut Machine, owner: &str, entry: &str, saved: u6
     let bodies = cache.get_or_init(|| serde_json::from_str(json).expect("pinned mruby method bodies"));
     let rows = bodies.get(key).ok_or("missing pinned iteration method")?;
     let scope = key.split_once('#').ok_or("missing iteration method owner")?.0;
-    let base = m.records.keys().max().copied().unwrap_or(0).checked_add(1).ok_or("iteration record count overflow")?;
-    base.checked_add(rows.len() as u64).ok_or("iteration record count overflow")?;
+    let identity = crate::generated_code::Synthetic::Library(key.into());
+    let base = m.generated_code.borrow_mut().synthetic(m, identity, rows.len())?;
     for (offset, source) in rows.iter().enumerate() {
         let mut row = source.clone();
         let id = base + offset as u64;

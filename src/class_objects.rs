@@ -76,6 +76,10 @@ pub(crate) fn send(
             verify(m, owner, name, implicit)?;
             new_class(m, target, args, block, destination).map(Some)
         }
+        "class_eval" | "module_eval" if *block == Value::Nil && args.len() == 1 => {
+            verify(m, owner, name, implicit)?;
+            crate::generated_code::definitions(m, target, &args[0], destination).map(Some)
+        }
         "class_eval" | "module_eval" if *block != Value::Nil => {
             verify(m, owner, name, implicit)?;
             if !args.is_empty() {
@@ -643,8 +647,8 @@ pub(crate) fn identifier(name: &str) -> bool {
 }
 
 pub(crate) fn make_accessor(m: &mut Machine, owner: &str, name: &str, write: bool, slot: Option<usize>) -> R<()> {
-    let id = m.records.keys().copied().max().unwrap_or(0).checked_add(1)
-        .ok_or("accessor record identity overflow")?;
+    let key = crate::generated_code::Synthetic::Accessor(owner.into(), name.into(), write, slot);
+    let id = m.generated_code.borrow_mut().synthetic(m, key, 1)?;
     let ops = if write {
         json!([
             {"pc":0,"op":"ENTER","args":[262144]},

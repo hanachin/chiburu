@@ -36,7 +36,7 @@ Rack の `config.ru` がある場合は、`APP` にそのファイルを指定�
 
 Sinatra のルートやフィルターは、[ブログの例](../examples/sinatra-blog/app.rb)のように `get`、`post`、`before` で宣言します。ビルド時に Sinatra が宣言を実行し、Chiburu が登録済みのルートとフィルターを使ってリクエスト処理を解析します。パスの照合と名前付きパラメーターの取り出しはリクエストごとに行います。
 
-両サンプルともセッションを無効にしています。Chiburu でビルドするときは、`config.ru` で `chiburu/rack` と `chiburu/sinatra` を読み込みます。ブログではさらに `capture.erb_views` でテンプレートのディレクトリを指定します。
+両サンプルともセッションを無効にしています。Chiburu でビルドするときは、`config.ru` で `chiburu/rack` と `chiburu/sinatra` を読み込みます。[ブログ](../examples/sinatra-blog/app.rb)ではエンジンを読み込み、ビューのディレクトリを指定します。使うファイルとローカル変数名は、ハンドラーの解析で確定します。
 
 - [記事 API の config.ru](../examples/articles-api/config.ru)
 - [Sinatra ブログの config.ru](../examples/sinatra-blog/config.ru)
@@ -60,7 +60,6 @@ CHIBURU_URI_HOST=1 APP="$app_dir/config.ru" BUILD_DIR="$app_dir/build" \
   CHIBURU_BUILD_OPTIONS="$(ruby -rjson -e '
     puts JSON.generate(capture: {
       gemfile: ARGV.fetch(0),
-      erb_views: {"app.rb" => "views"},
       preload_constants: ["Rack::Multipart"],
       environment: {"APP_ENV" => "production", "RACK_ENV" => "production"}
     })

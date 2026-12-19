@@ -259,6 +259,8 @@ mod timestamp_lower;
 
 mod backtrace_values;
 mod frame_files;
+mod generated_code;
+mod staged_call;
 mod collection_equality;
 mod collection_hash;
 mod collection_ports;

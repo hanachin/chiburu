@@ -3,6 +3,7 @@
 require 'tmpdir'
 require 'fileutils'
 require_relative 'initialization_image'
+require_relative '../chiburu/lib/proc_metadata'
 
 module ChiburuPrototype
   module RubyIR
@@ -15,6 +16,7 @@ module ChiburuPrototype
       def initialize(roots, records, plan, environment: {}, preload: [])
         @roots, @records, @plan = roots, records, plan
         @paths = {}
+        @match_scopes = {}
         roots.each { |path, id| index(id, path) }
         unless Array === preload && preload.all? { |name| String === name && /\A(?:::)?[A-Z]\w*(?:::[A-Z]\w*)*\z/.match?(name) }
           raise ArgumentError, 'capture.preload_constants expects an array of constant paths'
@@ -91,6 +93,7 @@ module ChiburuPrototype
           [unit['path'], features.to_h]
         end
         code = +File.read(File.join(__dir__, 'native_rite_runtime.rb'))
+        code << File.read(File.join(__dir__, 'staged_runtime.rb'))
         code << "\nmodule ::NativeRiteRuntime\n"
         code << "ROOTS = #{@roots.inspect}\nFEATURES = #{files.inspect}\n"
         code << "ENVIRONMENT = #{@environment.inspect}\n"
@@ -99,6 +102,20 @@ module ChiburuPrototype
           [id, first[:op] == 'ENTER' ? first[:args].first : 0]
         end
         code << "SPECS = #{specs.inspect}\n"
+        # The forwarding wrappers have a rest parameter, irrespective of the
+        # guest signature. Reflect on the original mrbc entry when requested.
+        signatures = {}
+        @paths.each_key do |id|
+          record = @records.fetch(id)
+          record[:instructions].each do |ins|
+            next unless ins[:op] == 'TDEF' || ins[:op] == 'SDEF'
+            child = record[:children].fetch(ins[:args].last)
+            method = @records.fetch(child)
+            next unless method[:local_names] && method[:instructions].first[:op] == 'ENTER'
+            signatures[child] = ProcMetadata.parameters(method, true)
+          end
+        end
+        code << "PARAMETERS = #{signatures.inspect}\n"
         @paths.each { |id,path| code << function(@records.fetch(id), path) }
         code << "before = $LOADED_FEATURES.dup\n"
         @plan.fetch('initialization_features').each { |item| code << "load_unit(#{item.fetch('path').dump})\n" }
@@ -113,12 +130,19 @@ module ChiburuPrototype
 
       private
 
+      BACKREF = /\A\$(?:[1-9]\d*|[~&+`'])\z/
+      MATCH_CALLS = %w[scan match =~ === [] slice index rindex sub sub! gsub gsub! last_match].freeze
+
       def index(id, path, outer = [])
         @paths[id] = path
         record = @records.fetch(id)
         @lexical_parents ||= {}
         @lexical_parents[id] = outer
+        @match_scopes[outer.last || id] = true if record[:symbols].include?('last_match')
         blocks = record[:instructions].filter_map do |ins|
+          if %w[GETGV SETGV].include?(ins[:op]) && BACKREF.match?(record[:symbols][ins[:args][1]])
+            @match_scopes[outer.last || id] = true
+          end
           record[:children][ins[:args][1]] if %w[BLOCK LAMBDA].include?(ins[:op])
         end
         record[:children].each { |child| index(child,path,blocks.include?(child) ? [id,*outer] : []) }
@@ -154,7 +178,11 @@ module ChiburuPrototype
             @defaults.each { |pc| targets[pc] = true }
           end
         end
-        out = +"def self.f#{id}(s,scope,up=[],args=[],kw={},blk=nil,mid=nil,home=nil,escape=nil)\n"
+        # A transpiled block is a separate Ruby method, but shares the
+        # defining method's match variables through all nested blocks.
+        @matches = @match_scopes && @match_scopes[@lexical_parents.fetch(id).last || id]
+        initial_match = @matches && @match_scopes[id] ? '[nil]' : 'nil'
+        out = +"def self.f#{id}(s,scope,up=[],args=[],kw={},blk=nil,mid=nil,home=nil,escape=nil,matches=#{initial_match})\n"
         out << "path=#{path.dump}; r=[s]; owner=scope.first; here=Object.new; strict=home.nil?; home ||= here\n"
         out << "catch(here) do\n"
         out << "last_error=ex=nil; pc=0\nwhile true\nbegin\ncase pc\nwhen 0\n" unless targets.empty?
@@ -225,8 +253,9 @@ module ChiburuPrototype
         when 'ARYCAT' then "Array(#{x}) + [*#{y}]"
         when "ARYSPLAT" then "[*#{x}]"
         when 'ARYPUSH' then "#{x}.concat(r[#{a+1},#{b}])"
-        when 'GETIDX' then "#{x}[#{y}]"
-        when 'SETIDX' then return "#{x}[#{y}]=r[#{a+2}]"
+        when 'GETIDX'
+          @matches ? "(String === #{x} && Regexp === #{y} ? match_send(#{x},:[],[#{y}],nil,matches) : #{x}[#{y}])" : "#{x}[#{y}]"
+        when 'SETIDX' then return "stage_guard(#{x},:[]=,[#{y},r[#{a+2}]]) if @stage; #{x}[#{y}]=r[#{a+2}]"
         when 'INTERN' then "#{x}.to_sym"
         when 'STRCAT' then "#{x} + #{y}.to_s"
         when 'RANGE_INC','RANGE_EXC' then "Range.new(#{x},#{y},#{op=='RANGE_EXC'})"
@@ -244,12 +273,13 @@ module ChiburuPrototype
         when 'GETGV','SETGV'
           raise NotImplementedError, name unless name.match?(/\A\$(?:[a-zA-Z_0-9]+|[!&+~`'?:,;=<>.\/\\$*"])\z/)
           if op == 'SETGV'
+            return "matches[0]=($~ = #{x})" if name == '$~'
             # Keep Ruby's own global for subsequent reads in the Box. Only
             # application globals are roots of the saved request heap.
             return "@globals[#{name.dump}]=(#{name}=#{x})" if name.match?(/\A\$[a-zA-Z_]\w*\z/) && name != '$_'
             return "#{name}=#{x}"
           end
-          name
+          BACKREF.match?(name) ? "($~ = matches[0]; #{name})" : name
         when 'GETUPVAR' then "up.fetch(#{c})[#{b}]"
         when 'SETUPVAR' then return "up.fetch(#{c})[#{b}]=#{x}"
         when 'OCLASS' then 'Object'
@@ -262,7 +292,7 @@ module ChiburuPrototype
         when 'ALIAS' then return "owner.send(:alias_method,#{@record[:symbols].fetch(a).to_sym.inspect},#{key})"
         when 'UNDEF' then return "owner.send(:undef_method,#{@record[:symbols].fetch(a).to_sym.inspect})"
         when 'BLOCK','LAMBDA'
-          "closure(#{@record[:children].fetch(b)},s,scope,[r,*up],mid,#{op=='BLOCK' ? 'home' : 'nil'})"
+          "closure(#{@record[:children].fetch(b)},s,scope,[r,*up],mid,#{op=='BLOCK' ? 'home' : 'nil'},matches)"
         when 'BLKPUSH'
           level = b & 15
           level.zero? ? 'blk' : "up[#{level-1}][#{1+(b>>11&63)+(b>>10&1)+(b>>5&31)+(b>>4&1)}]"
@@ -286,6 +316,8 @@ module ChiburuPrototype
           else
             context = if op != 'SUPER' && %w[eval binding class_eval module_eval].include?(name)
               ",[s,scope,up,#{eval_locals}]"
+            elsif @matches && op != 'SUPER' && MATCH_CALLS.include?(name)
+              ',nil,matches'
             end
             "invoke(#{site},path,#{recv},#{selector},r,#{a},#{op=='SUPER' ? b : c.to_i},#{op.end_with?('B') || op=='SUPER'},mid,blk#{context})"
           end

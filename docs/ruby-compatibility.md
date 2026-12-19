@@ -4,7 +4,9 @@
 
 Chiburu supports basic features of mruby 4.0.0, including Array, Hash, String, blocks, and exceptions. Build your application to check the behavior of the gems and standard libraries it uses.
 
-During initialization, `eval`, `Binding#eval`, `class_eval`, and `module_eval` can define methods and constants. Request handlers can call the saved methods, procs, and lambdas in Wasm. They cannot evaluate new Ruby strings or run a loaded C extension directly. See [the example and limits of generating methods](mruby.md#generate-methods-during-initialization).
+During initialization, `eval`, `Binding#eval`, `class_eval`, and `module_eval` can define methods and constants. Request handlers can call the saved methods, procs, and lambdas in Wasm. Static AOT can also compile a known string of instance method definitions passed to `class_eval` or `module_eval`. Wasm cannot compile request input as Ruby or run a loaded C extension directly. See [the example and limits of generating methods](mruby.md#generate-methods-during-initialization).
+
+Known file inputs and local keys can also drive [partial evaluation of generators](mruby.md#partial-evaluation-of-generators). The generated method receives the actual request values in Wasm.
 
 Request-time GC controls, C APIs, and backticks for external commands have limitations.
 

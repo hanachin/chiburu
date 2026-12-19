@@ -7,10 +7,9 @@ require_relative '../chiburu/lib/source_file_literal_lowering'
 module ChiburuPrototype
   module RubyIR
     class ProjectCapture < ChiburuPrototype::ProjectCapture
-      def initialize(mrbc: ENV['MRBC'], source_units: nil, erb_views: {}, prepared_sources: {})
+      def initialize(mrbc: ENV['MRBC'], source_units: nil, prepared_sources: {})
         super(mrbc:mrbc)
         @source_units = source_units
-        @erb_views = erb_views
         @prepared_sources = prepared_sources
       end
 
@@ -47,11 +46,18 @@ module ChiburuPrototype
           return backend.capture.merge(rite: bundle.bytes, plan: plan) if output == :graph
           require_relative 'native_release'
           state = backend.capture(release: output)
+          plan['file_inputs'] = state.fetch('graph').fetch('file_inputs')
           require_relative 'core_capture'
           core = CoreCapture.current_program(@mrbc)
-          draft = NativeRelease.new(core.snapshot, records, state).build(bundle, plan)
+          linker = NativeRelease.new(core.snapshot, records, state)
+          draft = linker.build(bundle, plan)
           program = output == :draft ? draft : draft.publish
-          return {'program'=>program, 'rite'=>bundle.bytes, 'plan'=>plan}
+          result = {'program'=>program, 'rite'=>bundle.bytes, 'plan'=>plan}
+          if output == :draft
+            result['box'] = backend.box
+            result['references'] = linker.values
+          end
+          return result
         end
       rescue Exception => error
         on_phase&.call('failure', {
@@ -67,7 +73,7 @@ module ChiburuPrototype
       # entry lives in a new temporary directory on every capture, so only stable
       # source paths use the Rake unit store.
       def compile_source_unit(unit,index,dir,plan,source_path_map,on_phase)
-        return compile_uncached_unit(unit,index,dir,plan,source_path_map,on_phase) unless @source_units && unit.fetch('path') != plan.fetch('entry') && !@erb_views.key?(unit.fetch('path')) && !@prepared_sources.key?(unit.fetch('path'))
+        return compile_uncached_unit(unit,index,dir,plan,source_path_map,on_phase) unless @source_units && unit.fetch('path') != plan.fetch('entry') && !@prepared_sources.key?(unit.fetch('path'))
         names=%w[callsites defined_constant_lowering regexp_literal_lowering keyword_default_local_lowering implicit_super_block_lowering source_file_literal_lowering]
         offsets=names.to_h { |name| [name,plan.fetch(name).length] }
         call_count=unit.fetch('callsites').length
@@ -94,11 +100,7 @@ module ChiburuPrototype
 
       def compilation_source(unit, source)
         path = unit.fetch('path')
-        return File.read(@prepared_sources.fetch(path), encoding: 'UTF-8') if @prepared_sources.key?(path)
-        return source unless (directory = @erb_views[path])
-
-        require_relative 'erb_views'
-        ErbViews.new(path, directory).expand(source)
+        @prepared_sources.key?(path) ? File.read(@prepared_sources.fetch(path), encoding: 'UTF-8') : source
       end
 
       def compile_uncached_unit(unit,index,dir,plan,source_path_map,on_phase)

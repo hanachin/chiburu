@@ -19,7 +19,7 @@ ChiburuBuild::NativeStaticPipeline.install(
   root: root, directory: directory,
   prepared: ENV['PREPARED'] || upstream&.paths&.fetch('prepared') || File.join(directory, 'prepared.json'),
   core: ENV['CHIBURU_CORE'] || upstream&.paths&.fetch('core'),
-  provider_sources: upstream&.source_files || []
+  provider_sources: upstream&.source_files || [], upstream: upstream
 )
 import 'validation/regressions.rake', 'validation/cloudflare.rake', 'validation/tlc.rake'
 task default: 'static:build'

@@ -8,6 +8,8 @@ module ChiburuPrototype
     # Link a native capture to the compiler's canonical request runtime.
     # The application keeps mrbc's IREP IDs. Only core IDs are relocated.
     class NativeRelease
+      attr_reader :values
+
       def initialize(core, records, native)
         @data = Marshal.load(Marshal.dump(core))
         @native = native
@@ -79,6 +81,7 @@ module ChiburuPrototype
         %w[FrozenError IOError EOFError SystemCallError Errno Errno::EMFILE].each { |key| type(@names.fetch(key)) }
         @data['root_app_id'] = value(@graph.fetch('root')).fetch('ref')
         @nodes.each do |idx,row|
+          next unless row.key?('module')
           next if row.fetch('definitions',{}).empty? && !@generated.key?(idx) &&
                   row.fetch('aliases',{}).empty? && !row['visibility_overrides'] && !row['undefined_methods'] && !row['prepends'] && !(row['attached'] && row['includes']&.any?)
           owner = type(idx.to_i)
@@ -93,6 +96,7 @@ module ChiburuPrototype
         end
         inherited_aliases
         @nodes.each do |idx,row|
+          next unless row.key?('module')
           next if row.fetch('generated',{}).empty?
           owner = type(idx.to_i)
           row['generated'].each_key do |name|
@@ -338,11 +342,16 @@ module ChiburuPrototype
           end
           closure(obj,row)
         else
-          if (method = row['method'])
+          method = row['method']
+          if klass == 'UnboundMethod' && row['generated']
+            method = @generated.fetch(id.to_s).fetch(row['generated'].keys.fetch(0))
+            record_scope(method.fetch('irep'),method.fetch('scope'),type(row.fetch('owner')))
+          end
+          if method
             selector = row.fetch('selector')
             obj['method_value'] = {'owner'=>type(row['owner']),'selector'=>selector,'irep'=>method.fetch('irep'),
               'bound'=>false,'receiver'=>nil,'body'=>method['closure'] && value(method['closure']),
-              'native'=>false,'native_target'=>nil,'original_name'=>selector,'ruby2_keywords'=>false,
+              'native'=>false,'native_target'=>nil,'original_name'=>row['generated']&.keys&.first || selector,'ruby2_keywords'=>false,
               'definition_token'=>(@next_method += 1)}
           end
           ivars = row.fetch('ivars').transform_values { |v| value(v) }

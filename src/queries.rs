@@ -33,11 +33,14 @@ pub fn send(
     let a = m.stack.last().ok_or("query frame")?;
     let ins = &a.record.instructions[a.pc];
     let rid = a.record.id;
-    let rows = m.world.snapshot["source_query_sites"]
+    let record = m.world.records.get(&rid).ok_or("query record missing")?;
+    let generated = &record["generated_sites"];
+    let sites = if generated.is_array() { generated } else { &m.world.snapshot["source_query_sites"] };
+    let rows = sites
         .as_array()
         .ok_or("query metadata")?
         .iter()
-        .filter(|r| r["irep"].as_u64() == Some(rid) && r["pc"].as_u64() == Some(ins.pc as u64))
+        .filter(|r| (generated.is_array() || r["irep"].as_u64() == Some(rid)) && r["pc"].as_u64() == Some(ins.pc as u64))
         .collect::<Vec<_>>();
     if rows.len() != 1 {
         return Err("source query requires one structural site".into());
@@ -54,10 +57,11 @@ pub fn send(
     let token = &hash[..12];
     let method = kind == "defined_method_call";
     let mut expected = vec![selector.as_bytes(), token.as_bytes()];
+    let implicit = method && row["receiver_kind"] == "implicit";
     if method {
-        expected.push(b"local");
+        expected.push(if implicit { b"implicit" } else { b"local" });
     }
-    let op_ok = if method {
+    let op_ok = if method && !implicit {
         matches!(ins.op, Opcode::SendBlock | Opcode::SendSelfBlock)
             && row["receiver_kind"] == "local"
     } else {
@@ -74,7 +78,7 @@ pub fn send(
         || row["token"] != token
         || row["synthetic_name"] != name
         || name != format!("{prefix}{token}__")
-        || m.world.snapshot["source_record_paths"][rid.to_string()] != path
+        || if generated.is_array() { record["generated_path"] != path } else { m.world.snapshot["source_record_paths"][rid.to_string()] != path }
         || !op_ok
         || ins.args.get(2).copied() != Some(expected.len() as i64)
         || ins
@@ -87,6 +91,18 @@ pub fn send(
         || !arguments_ok
     {
         return Err("source query structural site mismatch".into());
+    }
+    if implicit {
+        // A bare call can see non-public methods on self. No receiver
+        // thunk is needed, and checking visibility must not call the method.
+        let owner = m.world.owner(receiver, &m.state)?;
+        let (found, _) = crate::reflection::presence(&mut m.world, &owner, selector)?;
+        if !found && crate::reflection::response_hook(&mut m.world, &owner)?.is_some() {
+            return Err("defined? dynamic method hook requires protocol analysis".into());
+        }
+        let value = if found { description(m, "method") } else { Value::Nil };
+        crate::arrays::returning(m, value, destination)?;
+        return Ok(Some(Step::Continue));
     }
     if method {
         let Value::Block {

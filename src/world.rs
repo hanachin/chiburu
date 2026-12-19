@@ -659,6 +659,13 @@ impl World {
         Ok(None)
     }
 
+    pub(crate) fn link_generated(&mut self, body: &crate::flow::Record, row: Rc<J>) {
+        for &child in &body.children {
+            Rc::make_mut(&mut self.lexical_parents).insert(child, Some(body.id));
+        }
+        self.records.insert(body.id, row);
+    }
+
     pub(crate) fn lexical_scope(&mut self, mut rid: u64) -> Result<(Vec<String>, String), String> {
         if !self.request_lexical.is_empty() {
             let mut current = Some(rid);

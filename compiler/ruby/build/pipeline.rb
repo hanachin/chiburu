@@ -37,13 +37,9 @@ module ChiburuBuild
         raise ArgumentError, 'request_field_names must include optional and required request fields'
       end
       @capture_options = @options.fetch('capture', {})
-      raise ArgumentError, 'invalid capture options' unless @capture_options.instance_of?(Hash) && (@capture_options.keys-%w[gemfile bootstrap_features load_path environment erb_views preload_constants]).empty?
+      raise ArgumentError, 'invalid capture options' unless @capture_options.instance_of?(Hash) && (@capture_options.keys-%w[gemfile bootstrap_features load_path environment preload_constants]).empty?
 
       @capture_options['gemfile'] = File.expand_path(@capture_options['gemfile']) if @capture_options['gemfile']
-      if @capture_options.key?('erb_views')
-        require_relative '../capture/erb_views'
-        @capture_options['erb_views'] = ChiburuPrototype::RubyIR::ErbViews.resolve(@entry, @capture_options['erb_views'])
-      end
       @flags = @options.fetch('flags', {})
       raise ArgumentError, 'compiler flags must be an object' unless @flags.instance_of?(Hash)
       static_settings=%w[CHIBURU_GRAPH_PARTITIONS CHIBURU_STATIC_VERBOSE CHIBURU_STATIC_LOG_INTERVAL CHIBURU_STATIC_DIAGNOSTICS CHIBURU_STATIC_PURE_SUMMARIES CHIBURU_STATIC_VALUE_JOINS CHIBURU_STATIC_BLOCK_JOINS CHIBURU_STATIC_HANDLER_JOINS CHIBURU_STATIC_NATIVE_REUSE CHIBURU_STATIC_MAX_NODES CHIBURU_STATIC_MAX_BRANCHES]
@@ -142,6 +138,7 @@ module ChiburuBuild
       paths << entry
       plan ||= JSON.parse(File.read(@paths.fetch('capture'))).fetch('plan') if File.file?(@paths.fetch('capture'))
       paths.concat(Array(plan && plan['files']).filter_map { |row| row['path'] if File.file?(row['path'].to_s) })
+      paths.concat(Array(plan && plan['file_inputs']))
       if (gemfile=@capture_options['gemfile'])
         paths.concat([File.expand_path(gemfile,root), File.expand_path(gemfile+'.lock',root)])
       end
@@ -159,7 +156,7 @@ module ChiburuBuild
       gemfile = @capture_options['gemfile']
       adjacent = File.join(File.dirname(entry), 'Gemfile')
       gemfile ||= adjacent if File.file?(adjacent)
-      @application = AppPreparation.new(self, views: @capture_options.fetch('erb_views', {}), gemfile: gemfile)
+      @application = AppPreparation.new(self, gemfile: gemfile)
       @application.install
       sources = source_files
       capture_sources = sources.reject { |path| path.start_with?(File.join(root,'emission/')) }
@@ -180,7 +177,7 @@ module ChiburuBuild
          'lock_sha256' => (Digest::SHA256.file(lock).hexdigest if File.file?(lock))}
       end
       core_config = stamp('core-settings',{'root'=>root,'environment'=>@settings})
-      capture_config = stamp('capture-settings',{'root'=>root,'entry'=>entry,'capture'=>@capture_options,'erb_version'=>(ERB.version if @capture_options.key?('erb_views')),'environment'=>@settings})
+      capture_config = stamp('capture-settings',{'root'=>root,'entry'=>entry,'capture'=>@capture_options,'environment'=>@settings})
       compiler_config = stamp('compiler-settings',{'flags'=>@flags,'environment'=>@settings})
       @core_inventory = stamp('core-sources',core_sources(sources))
       @compiler_inventory = stamp('compiler-sources',sources)
@@ -250,15 +247,27 @@ module ChiburuBuild
     ensure
       previous.nil? ? ENV.delete('CHIBURU_RBS_FILES') : ENV['CHIBURU_RBS_FILES']=previous
     end
-    def capture
+    def capture_application
       with_reference do
-        options = @capture_options.except('erb_views').transform_keys(&:to_sym)
-        @captured = ChiburuWIT.capture_rack(entry, output: :draft, source_units: @source_units, prepared_sources: @application.prepared_sources, **options)
-        # Refresh the dynamic file list before publishing its dependent output.
-        json_write(@app_inventory, app_dependencies(plan:@captured.fetch('plan')),only_if_changed:true)
-        json_write(paths.fetch('capture'),{'snapshot'=>@captured.fetch('program').snapshot,
-          'rite'=>Base64.strict_encode64(@captured.fetch('rite')),'plan'=>@captured.fetch('plan'),'unit_cache'=>@source_units.summary})
+        options = @capture_options.transform_keys(&:to_sym)
+        ChiburuWIT.capture_rack(entry, output: :draft, source_units: @source_units, prepared_sources: @application.prepared_sources, **options)
       end
+    end
+    def capture
+      @captured = capture_application
+      # Refresh the dynamic file list before publishing its dependent output.
+      json_write(@app_inventory, app_dependencies(plan:@captured.fetch('plan')),only_if_changed:true)
+      json_write(paths.fetch('capture'),{'snapshot'=>@captured.fetch('program').snapshot,
+        'rite'=>Base64.strict_encode64(@captured.fetch('rite')),'plan'=>@captured.fetch('plan'),'unit_cache'=>@source_units.summary})
+    end
+    def stage_call(query)
+      @stage_service ||= begin
+        require_relative '../capture/staged_call'
+        # A rebuild triggered only by a data file may have skipped capture.
+        image = @captured && @captured['box'] ? @captured : capture_application
+        ChiburuPrototype::RubyIR::StagedCall.new(image.fetch('box'), image.fetch('references'), File.dirname(entry))
+      end
+      @stage_service.evaluate(query)
     end
     def captured
       @captured ||= begin
