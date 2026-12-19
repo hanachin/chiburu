@@ -107,7 +107,14 @@ module ChiburuPrototype
           key = "SingletonClass:#{name}##{selector}"
           [key,@data.fetch('methods').fetch(key)]
         end
-        @names.each do |name,id|
+        # A class << self body has its own lexical constants even though
+        # its class object has no Module#name.
+        owners = @names.dup
+        @singleton_ids.each_value do |id|
+          row = node(id)
+          owners[class_name(row)] = id if row['constants']&.any?
+        end
+        owners.each do |name,id|
           next unless @classes.key?(name)
           @owner=name
           cvars = node(id).fetch('class_variables',{})

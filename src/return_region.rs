@@ -22,7 +22,6 @@ mod partition;
 
 pub(crate) struct Region<'a> {
     pub(crate) boundary: usize,
-    pub(crate) span: Option<Span>,
     caller: &'a Machine,
     first_expression: usize,
     inherited_arrays: crate::array_facts::Facts,
@@ -203,12 +202,6 @@ fn borrowed_collection(m: &Machine, value: &Value) -> bool {
     expr::types(value).is_some_and(|types| types.0 != 0 && types.subset(crate::heap_regions::COLLECTIONS))
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct Span {
-    pub(crate) end: usize,
-    pub(crate) destination: usize,
-}
-
 pub(crate) fn native_body(m: &Machine) -> bool {
     m.array_callback_depth == 1 && m.native_frame.as_ref().is_some_and(|frame| frame.environment)
 }
@@ -223,49 +216,10 @@ pub(crate) fn native_event(function: usize, slot: NodeId) -> Result<u32, &'stati
     Ok((1 << 31) | ((function as u32) << NATIVE_EVENT_NODE_BITS) | slot.0)
 }
 
-pub(crate) fn uri_host_span(m: &Machine) -> Option<Span> {
-    let frame = m.stack.last()?;
-    // Both calls overwrite the same register. No local closure can retain
-    // the intermediate URI object or access this method's registers.
-    if !m.rack_resources
-        || (m.array_callback_depth != 0 && !native_body(m))
-        || !frame.record.children.is_empty()
-        || !frame.handled.is_empty()
-        || !frame.exception_contexts.is_empty()
-    {
-        return None;
-    }
-    let pc = frame.pc;
-    let parse = frame.record.instructions.get(pc)?;
-    let host = frame.record.instructions.get(pc + 1)?;
-    let [dst, parse_name, 1] = parse.args.as_ref() else {
-        return None;
-    };
-    let [host_dst, host_name] = host.args.as_ref() else {
-        return None;
-    };
-    if parse.op != Opcode::Send
-        || host.op != Opcode::SendZero
-        || dst != host_dst
-        || frame.record.symbols.get(*parse_name as usize)?.as_str() != "parse"
-        || frame.record.symbols.get(*host_name as usize)?.as_str() != "host"
-    {
-        return None;
-    }
-    let destination = usize::try_from(*dst).ok()?;
-    frame.registers.get(destination)?;
-    frame.record.instructions.get(pc + 2)?;
-    Some(Span {
-        end: pc + 2,
-        destination,
-    })
-}
-
 pub(crate) enum Target<'a> {
     Call(&'a Call),
     JoinReturns(&'a Call),
     Binding(&'a Call, Bindings),
-    Span(Span),
 }
 
 pub(crate) struct Continuations {
@@ -306,14 +260,14 @@ pub(crate) fn outline(
 ) -> Result<Option<Continuations>, Failure> {
     let frame = caller.stack.last().ok_or("outline caller activation")?;
     let joining_returns = matches!(&target, Target::JoinReturns(_));
-    let (span, call, binding, site, source_entry, kind) = match target {
-        Target::Call(call) | Target::JoinReturns(call) =>
-            (None, Some(call), None, (call.rid, 0), call.entry.as_deref(), "source call"),
-        Target::Binding(call, binding) => (None, Some(call), Some(binding), (call.rid, 0), call.entry.as_deref(), "Instance binding"),
-        Target::Span(span) => (Some(span), None, None, (frame.record.id, frame.pc), frame.entry.as_deref(), "source span"),
+    let (call, binding, kind) = match target {
+        Target::Call(call) | Target::JoinReturns(call) => (call, None, "source call"),
+        Target::Binding(call, binding) => (call, Some(binding), "Instance binding"),
     };
+    let site = (call.rid, 0);
+    let source_entry = call.entry.as_deref();
     let cache = caller.restart_reuse.as_ref().filter(|_| crate::recursive_methods::native_reuse_enabled());
-    let key = call.filter(|_| cache.is_some()).and_then(|call| {
+    let key = cache.and_then(|_| {
         let arena = caller.expressions.borrow();
         Some(DeclinedOutline {
             caller: frame.record.id, pc: frame.pc, callee: call.rid,
@@ -338,14 +292,13 @@ pub(crate) fn outline(
     };
     let mut region = Region {
         boundary: caller.stack.len(),
-        span,
         caller,
         first_expression: caller.expressions.borrow().nodes.len(),
         inherited_arrays: caller.array_facts.clone(),
         inherited_hashes: caller.iterator_hash_reads.clone(),
         outputs: Vec::new(),
         normal_exits: Vec::new(),
-        arguments: call.into_iter().flat_map(|call| call.args.iter().map(|value| caller.resolve(value))).collect(),
+        arguments: call.args.iter().map(|value| caller.resolve(value)).collect(),
         binding,
         fields: Vec::new(),
         exits: Vec::new(),
@@ -358,23 +311,23 @@ pub(crate) fn outline(
     };
     let mut callee = caller.clone();
     let native_checkpoint = caller.recursive_methods.borrow().functions.len();
-    let capture = call.filter(|_| region.binding.is_some() && caller.native_frame.is_none()
-        && caller.projection_capture.is_none()).and_then(|call| {
-            crate::projection_reads::Capture::new(&caller.state, &call.receiver)
-        }).map(|capture| Rc::new(std::cell::RefCell::new(capture)));
+    let capture = if region.binding.is_some() && caller.native_frame.is_none()
+        && caller.projection_capture.is_none()
+    {
+        crate::projection_reads::Capture::new(&caller.state, &call.receiver)
+            .map(|capture| Rc::new(std::cell::RefCell::new(capture)))
+    } else { None };
     if capture.is_some() {
         callee.projection_capture = capture.clone();
     }
     callee.region_materializations = Some(Default::default());
-    if let Some(call) = call {
-        let mut formal = call.clone();
-        formal.block = crate::native_blocks::formal(&call.block)
-            .ok_or("native block proof requires a local source block")?;
-        region.opaque_block = formal.block != Value::Nil;
-        callee.enter_for(formal, "outline proof")?;
-        let activation = callee.stack.last_mut().ok_or("outlined activation missing")?;
-        crate::native_ambient::bind(activation, &caller.stack);
-    }
+    let mut formal = call.clone();
+    formal.block = crate::native_blocks::formal(&call.block)
+        .ok_or("native block proof requires a local source block")?;
+    region.opaque_block = formal.block != Value::Nil;
+    callee.enter_for(formal, "outline proof")?;
+    let activation = callee.stack.last_mut().ok_or("outlined activation missing")?;
+    crate::native_ambient::bind(activation, &caller.stack);
     let entry = plan.push(Node::Response);
     let before = plan.instruction_visits;
     let result =
@@ -457,7 +410,7 @@ pub(crate) fn outline(
     // Learn the field layout before discarding that path; the native body
     // still has to prove its own receiver and borrowed-field contracts.
     if rejected == Some("outline_caller_state") {
-        if let (Some(call), Some(capture)) = (call, &capture) {
+        if let Some(capture) = &capture {
             crate::instance_projection::Projection::observe(caller, call, &capture.borrow(), true);
         }
     }
@@ -570,7 +523,7 @@ pub(crate) fn outline(
         if let Some(profile) = profile { profile.join(site, reason, 0); }
         return Ok(Some(Continuations { inherited_hashes: region.inherited_hashes, inherited_arrays: region.inherited_arrays, normal: None, partitions, abrupt, binding: None }));
     }
-    if let (Some(call), Some(capture)) = (call, capture) {
+    if let Some(capture) = capture {
         crate::instance_projection::Projection::observe(caller, call, &capture.borrow(), false);
     }
     let exact = region.outputs.first().is_some_and(|output| output.exact.is_some());
@@ -628,8 +581,6 @@ pub(crate) fn outline(
         reason
     } else if region.joining_returns {
         "joined_method_returns"
-    } else if span.is_some() {
-        "outlined_span"
     } else {
         "outlined_call"
     };
@@ -1010,26 +961,6 @@ impl Region<'_> {
         let entry = &self.caller.state;
         let arena = machine.expressions.borrow();
         let state = &mut machine.state;
-        if let Some(span) = self.span {
-            let entry_frame = self.caller.stack.last().unwrap();
-            let end_frame = machine.stack.last().unwrap();
-            if entry_frame.frame != end_frame.frame
-                || span.end != end_frame.pc
-                || entry_frame.handled != end_frame.handled
-                || entry_frame.exception_contexts != end_frame.exception_contexts
-            {
-                return false;
-            }
-            // The first send can spill its result before the second send.
-            // The register range is private to this activation.
-            let Ok(before) = entry.object(&entry_frame.frame) else {
-                return false;
-            };
-            let Ok(restored) = state.replace_data(&entry_frame.frame, before.data.clone()) else {
-                return false;
-            };
-            *state = restored;
-        }
         let Some(public_strings) = discard_materializations(
             entry,
             state,

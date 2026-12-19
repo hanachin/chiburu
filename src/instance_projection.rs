@@ -67,7 +67,6 @@ impl Slot {
 pub(crate) struct Projection {
     pub(crate) class: String,
     pub(crate) graph: crate::projection_reads::Graph,
-    pub(crate) observed: bool,
     pub(crate) object_inputs: bool,
     pub(crate) field: Option<String>,
 }
@@ -76,8 +75,7 @@ impl Projection {
     pub(crate) fn candidate(machine: &Machine, call: &Call) -> Option<(Self, Binding, Vec<Value>)> {
         // General bindings are discovered from a completed inline region.
         crate::recursive_methods::observe_restart_admission(machine, call.rid);
-        let selected = machine.native_admission.borrow().selected(call.rid);
-        if !(selected || matches!(call.entry.as_deref(), Some("URI::Generic#query=" | "URI::Generic#fragment=")))
+        if !machine.native_admission.borrow().selected(call.rid)
             || (machine.native_frame.is_some() && !crate::return_region::native_body(machine))
             || crate::control_context::active(&machine.stack) != Value::Nil
         {
@@ -95,23 +93,11 @@ impl Projection {
         if pass.fields.writable(call.rid).any(|path| path.as_slice() != [binding.field.as_str()]) {
             return None;
         }
-        let mut paths = pass.fields.paths(call.rid).cloned().collect::<std::collections::BTreeSet<_>>();
-        if !selected {
-            // Preserve the established URI specialization on the first pass.
-            let record = machine.records.get(&call.rid)?;
-            for instruction in record.instructions.iter().filter(|ins| ins.op == Opcode::GetIvar) {
-                let field = record.symbols.get(*instruction.args.get(1)? as usize)?;
-                if field == &binding.field || !matches!(receiver.ivars.get(field), None | Some(Value::Nil | Value::Bool(_))) {
-                    return None;
-                }
-                paths.insert(vec![field.clone()]);
-            }
-        }
         let (graph, arguments) = crate::projection_reads::Graph::capture(
-            &machine.state, &call.receiver, &paths,
+            &machine.state, &call.receiver, pass.fields.paths(call.rid),
             |value| crate::recursive_methods::projected_field(machine, value),
         )?;
-        Some((Self { class: receiver.class.clone(), graph, field: Some(binding.field.clone()), observed: selected, object_inputs: false }, binding, arguments))
+        Some((Self { class: receiver.class.clone(), graph, field: Some(binding.field.clone()), object_inputs: false }, binding, arguments))
     }
 
     pub(crate) fn array_result_mode() -> &'static str {
@@ -180,7 +166,7 @@ impl Projection {
                 Some((kind, actual))
             },
         )?;
-        Some((Self { class: receiver.class.clone(), graph, field: None, observed: false, object_inputs }, arguments))
+        Some((Self { class: receiver.class.clone(), graph, field: None, object_inputs }, arguments))
     }
 
     pub(crate) fn observe(

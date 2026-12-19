@@ -260,9 +260,9 @@ fn forward_step(frame: &Activation, pc: usize) -> bool {
         || crate::flow::conditional(&frame.record.instructions[pc].op)
         || matches!(&frame.record.instructions[pc], crate::flow::Instruction { op: Send, args, .. }
             if args.get(1).and_then(|&i| frame.record.symbols.get(i as usize))
-                .is_some_and(|name| matches!(name.as_str(), "is_a?" | "kind_of?")))
+                .is_some_and(|name| matches!(name.as_str(), "is_a?" | "kind_of?" | ">" | "<" | ">=" | "<=")))
         || matches!(frame.record.instructions[pc].op,
-            Add | Subtract | Multiply | AddImmediate | SubtractImmediate
+            SetIvar | Add | Subtract | Multiply | AddImmediate | SubtractImmediate
             | Equal | Less | LessEqual | Greater | GreaterEqual)
 }
 
@@ -284,6 +284,49 @@ struct Predicate<'a> {
 
 struct ForwardRegion {
     visits: u64,
+}
+
+// A conditional store may select an existing String reference or nil.
+// Keep the selection lazy: an expression in one arm can require the
+// non-nil refinement of the outer guard.
+fn field_value(m: &Machine, test: &Value, left: &Value, right: &Value) -> Option<Value> {
+    if (left == &Value::Nil || right == &Value::Nil)
+        && [left, right].iter().all(|v| expr::types(v).is_some_and(|t| t.subset(Types::OPTIONAL_BYTES)))
+    {
+        return m.expressions.borrow_mut().select(test.clone(), left.clone(), right.clone()).ok();
+    }
+    merge_value(m, test, left, right)
+}
+
+// Only replace the values of existing receiver slots. The full State
+// comparison below still checks shape, presence, aliases and other writes.
+fn join_fields(m: &Machine, test: &Value, yes: &mut Machine, no: &Machine) -> Option<Vec<(Value, Value, Value)>> {
+    let mut stores = Vec::new();
+    if yes.state == m.state && no.state == m.state {
+        return Some(stores);
+    }
+    let receiver = &m.stack.last()?.receiver;
+    let before = m.state.object(receiver).ok()?;
+    if before.kind != "Instance" { return None; }
+    let a = yes.state.object(receiver).ok()?;
+    let b = no.state.object(receiver).ok()?;
+    if !a.ivars.keys().eq(before.ivars.keys()) || !b.ivars.keys().eq(before.ivars.keys()) {
+        return None;
+    }
+    let restore = |arm: &Machine| {
+        arm.state.update(receiver, |object| object.ivars = before.ivars.clone()).ok()
+    };
+    if restore(yes)? != m.state || restore(no)? != m.state { return None; }
+    let mut fields = before.ivars.clone();
+    for (key, value) in &mut fields {
+        if &a.ivars[key] != value || &b.ivars[key] != value {
+            *value = field_value(m, test, &a.ivars[key], &b.ivars[key])?;
+            // An assignment can also be the result of the conditional.
+            stores.push((a.ivars[key].clone(), b.ivars[key].clone(), value.clone()));
+        }
+    }
+    yes.state = m.state.update(receiver, |object| object.ivars = fields).ok()?;
+    Some(stores)
 }
 
 impl ForwardRegion {
@@ -361,14 +404,12 @@ impl ForwardRegion {
             branch.state.aliases = m.state.aliases.clone();
             branch.state.assumptions = m.state.assumptions.clone();
             branch.state = branch.state.replace_data(&frame.frame, spilled.clone()).ok()?;
-            if branch.state != m.state {
-                return None;
-            }
             crate::control_context::normalize(branch.stack.last_mut()?);
             Some((branch, original))
         };
         let (mut yes, yes_original) = arm(predicate.yes_pc, true)?;
         let (no, no_original) = arm(predicate.no_pc, false)?;
+        let stores = join_fields(m, predicate.test, &mut yes, &no)?;
         let a = yes.stack.last_mut()?;
         let b = no.stack.last()?;
         if a.handled != b.handled || a.exception_contexts != b.exception_contexts
@@ -382,6 +423,8 @@ impl ForwardRegion {
                 Value::Nil
             } else if register == &yes_original[index] && right == &no_original[index] {
                 frame.registers[index].clone()
+            } else if let Some((_, _, stored)) = stores.iter().find(|(x, y, _)| x == register && y == right) {
+                stored.clone()
             } else {
                 merge_value(m, predicate.test, register, right)?
             };

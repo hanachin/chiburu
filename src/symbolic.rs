@@ -519,9 +519,8 @@ pub(crate) fn analyze_work(
     let boundary = region.as_ref().map_or_else(|| initial.source_loop.as_ref()
         .filter(|stop| initial.stack.last().is_some_and(|frame| frame.frame == stop.frame))
         .map_or(0, |stop| stop.boundary), |region| region.boundary);
-    let span = region.as_ref().and_then(|region| region.span);
     let unwind =
-        |machine: &mut Machine, completion| machine.unwind_to(completion, boundary, span.is_some());
+        |machine: &mut Machine, completion| machine.unwind_to(completion, boundary);
     let combined_visits = |count: usize| {
         if let Some(meter) = &meter {
             let mut meter = meter.borrow_mut();
@@ -897,31 +896,6 @@ pub(crate) fn analyze_work(
                     break;
                 }
             }
-            if let Some(span) = span {
-                let frame = m.stack.last().ok_or("outlined span activation")?;
-                if m.stack.len() == boundary && frame.pc == span.end {
-                    let result = frame.registers[span.destination].clone();
-                    finish(plan, slot, m, Completion::Return(result), &mut region)?;
-                    break;
-                }
-            } else if let Some(target) = return_region::uri_host_span(&m) {
-                m.flush()?;
-                if let Some(result) =
-                    return_region::outline(plan, slot, &m, Target::Span(target), profile, forks)?
-                {
-                    resume_region(
-                        plan,
-                        &mut work,
-                        m,
-                        target.destination,
-                        2,
-                        result,
-                        &mut region,
-                        &unwind,
-                    )?;
-                    break;
-                }
-            }
             let visits = plan.instruction_visits + if m.rack_resources && m.array_callback_depth == 0 {
                 m.recursive_methods.borrow().visits
             } else { 0 };
@@ -941,8 +915,7 @@ pub(crate) fn analyze_work(
                 )));
             }
             let transfer_rid = m.stack.last().ok_or("missing activation")?.record.id;
-            let transfer_stop = span.filter(|_| m.stack.len() == boundary).map(|span| span.end)
-                .into_iter().chain(effect_boundaries.iter().filter_map(|join| join.stop(&m)))
+            let transfer_stop = effect_boundaries.iter().filter_map(|join| join.stop(&m))
                 .chain(m.source_loop.as_ref().filter(|stop| m.stack.last().is_some_and(|frame| frame.frame == stop.frame)).map(|stop| stop.pc))
                 .chain(prefix.map(|prefix| prefix.end))
                 .chain(m.iterator_return.and_then(|(frame, stop, _)| {
@@ -1559,7 +1532,6 @@ pub(crate) fn analyze_work(
                                 &mut work,
                                 m,
                                 c.destination,
-                                1,
                                 result,
                                 &mut region,
                                 &unwind,
@@ -2095,7 +2067,6 @@ fn resume_region(
     work: &mut Vec<(NodeId, Machine)>,
     mut machine: Machine,
     destination: usize,
-    advance: usize,
     result: return_region::Continuations,
     region: &mut Option<&mut Region<'_>>,
     unwind: &impl Fn(&mut Machine, Completion) -> R<Option<Completion>>,
@@ -2111,7 +2082,7 @@ fn resume_region(
     machine.iterator_hash_reads = result.inherited_hashes;
     for (target, value) in result.partitions {
         let mut branch = machine.clone();
-        resume_value(&mut branch, value, destination, advance)?;
+        resume_value(&mut branch, value, destination)?;
         work.push((target, branch));
     }
     if let Some((next, value)) = result.normal {
@@ -2122,13 +2093,13 @@ fn resume_region(
             }
             machine.state = binding.store(&machine.state, stored)?;
         }
-        resume_value(&mut machine, value, destination, advance)?;
+        resume_value(&mut machine, value, destination)?;
         work.push((next, machine));
     }
     Ok(())
 }
 
-fn resume_value(machine: &mut Machine, value: return_region::ReturnValue, destination: usize, advance: usize) -> R<()> {
+fn resume_value(machine: &mut Machine, value: return_region::ReturnValue, destination: usize) -> R<()> {
     let value = match value {
         return_region::ReturnValue::Scalar(value) => value,
         return_region::ReturnValue::Collection(shape, leaves) => shape.restore(&mut machine.state, &leaves)?,
@@ -2136,7 +2107,7 @@ fn resume_value(machine: &mut Machine, value: return_region::ReturnValue, destin
     machine.reload()?;
     let frame = machine.stack.last_mut().ok_or("outlined continuation")?;
     frame.registers[destination] = value;
-    frame.pc += advance;
+    frame.pc += 1;
     Ok(())
 }
 

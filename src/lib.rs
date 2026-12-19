@@ -272,7 +272,6 @@ mod data_values;
 mod decimal_integer;
 mod hex_substitution;
 
-mod uri_ldap;
 
 mod block_reuse;
 mod branch_reuse;

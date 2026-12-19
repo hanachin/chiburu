@@ -1910,7 +1910,6 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
             m.expressions.borrow().literal_bytes(&value).is_none()
         });
         if let Some(kind) = signature {
-            let observed = projection.observed;
             m.native_admission.borrow_mut().preflights += 1;
             match invoke_with(m, call, Target::Instance(projection, binding, kind, value, fields)) {
                 Err(Failure::NeedProjection(demand)) if demand.record == call.rid => {
@@ -1921,9 +1920,7 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
                     continue;
                 }
                 Ok(Some(invocation)) => {
-                    if observed {
-                        m.native_admission.borrow_mut().admit(call.rid);
-                    }
+                    m.native_admission.borrow_mut().admit(call.rid);
                     return Ok(Some(invocation));
                 }
                 result => return result,
@@ -2319,7 +2316,7 @@ fn invoke_with_encoding(
             && f.receiver_kind == receiver_kind
             && (f.projection == projection || projected_environment && f.body.is_some()
                 && f.projection.as_ref().zip(projection.as_ref()).is_some_and(|(formal, actual)|
-                    formal.class == actual.class && formal.field == actual.field && formal.observed == actual.observed
+                    formal.class == actual.class && formal.field == actual.field
                     && formal.object_inputs == actual.object_inputs
                     && formal.graph.accepts_cells(&actual.graph, m, &args[field_inputs.clone()], |slot, domain| {
                         f.parameters.get(field_inputs.start + slot).is_some_and(|&id| f.cell_demands.permits(id, domain))
@@ -4241,7 +4238,7 @@ mod tests {
         let (graph, _) = crate::projection_reads::Graph::capture(
             &machine.state, &receiver, [], |_| None,
         ).unwrap();
-        let projection = Projection { class: "App".into(), graph, observed: false, object_inputs: false, field: None };
+        let projection = Projection { class: "App".into(), graph, object_inputs: false, field: None };
         let shape = |class: &str| Shape::Concrete {
             class: class.into(), encoding: None, frozen: false, message: true, trace: true, cause: None,
         };

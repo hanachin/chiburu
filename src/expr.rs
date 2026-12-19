@@ -1187,6 +1187,18 @@ impl Expressions {
         self.select(test, fold(yes)?, fold(no)?).ok()
     }
 
+    // After Ruby dispatch has proved both operations, testing for an
+    // empty string suffices even when computing its length would scan UTF-8.
+    fn positive_string_length(&mut self, left: &Value, right: &Value) -> Option<Value> {
+        let (Value::Dynamic { id, .. }, Value::Integer(n)) = (left, right) else { return None };
+        if !num_traits::Zero::is_zero(n) { return None; }
+        let Expr::Apply { op: PureOp::CharacterLength | PureOp::ByteSize, args } =
+            &self.nodes[id.0 as usize] else { return None };
+        if types(args.first()?) != Some(Types::BYTES) { return None; }
+        let empty = self.apply(PureOp::Empty, args.clone(), Types::BOOL);
+        Some(self.apply(PureOp::Not, vec![empty], Types::BOOL))
+    }
+
     pub fn apply(&mut self, op: PureOp, mut args: Vec<Value>, types: Types) -> Value {
         if let Some(value) = self.fold_selected_integer(op, &args) { return value; }
         if let [value] = args.as_slice() {
@@ -1327,6 +1339,11 @@ impl Expressions {
             }
         }
         if let [left, right] = args.as_slice() {
+            if op == PureOp::Greater {
+                if let Some(nonempty) = self.positive_string_length(left, right) {
+                    return nonempty;
+                }
+            }
             if op == PureOp::Equal {
                 match (left, right) {
                     (Value::Class(_), other) | (other, Value::Class(_))

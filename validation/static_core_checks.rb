@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative 'static_rack_checks'
+require_relative 'static_source_analysis_checks'
 
 module StaticCoreChecks
   def self.check_request_lifetime
@@ -1996,6 +1997,7 @@ module StaticCoreChecks
   end
 
   def self.run
+    StaticSourceAnalysisChecks.run
     check_context_fields
     check_ordered_inputs
     check_graph_inputs

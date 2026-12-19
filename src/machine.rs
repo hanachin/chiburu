@@ -1349,13 +1349,6 @@ impl Machine {
                     && block == Value::Nil
                     && keywords.is_empty()
                 {
-                    if closure == Value::Nil && key == "URI::LDAP#parse_query" {
-                        if let Some(step) =
-                            crate::uri_ldap::query(self, *rid, &receiver, destination)?
-                        {
-                            return Ok(step);
-                        }
-                    }
                     if let Some((value, action)) = crate::ivar_getter::call_result(self, *rid, &receiver, &closure)? {
                         self.reload()?;
                         let caller = self.stack.last_mut().ok_or("getter continuation")?;
@@ -4537,14 +4530,13 @@ impl Machine {
         Ok(Step::Continue)
     }
     pub fn unwind(&mut self, completion: Completion) -> Result<Option<Completion>, Failure> {
-        self.unwind_to(completion, 0, false)
+        self.unwind_to(completion, 0)
     }
     /// Stop before applying a return or exception to the caller of an outlined region.
     pub(crate) fn unwind_to(
         &mut self,
         mut completion: Completion,
         boundary: usize,
-        transfers_only: bool,
     ) -> Result<Option<Completion>, Failure> {
         self.handler_arrival = None;
         if let Completion::Raise(error) = &mut completion {
@@ -4552,9 +4544,7 @@ impl Machine {
             crate::backtrace_values::capture(self, error)?;
         }
         loop {
-            if self.stack.len() == boundary
-                && (!transfers_only || !matches!(completion, Completion::Return(_)))
-            {
+            if self.stack.len() == boundary {
                 return Ok(Some(completion));
             }
             self.flush()?;
@@ -4723,9 +4713,7 @@ impl Machine {
                 }
                 (_, completion) => completion,
             };
-            if self.stack.len() == boundary
-                && (!transfers_only || !matches!(completion, Completion::Return(_)))
-            {
+            if self.stack.len() == boundary {
                 return Ok(Some(completion));
             }
             // The callee may have assigned a captured local in the suspended
@@ -4884,7 +4872,7 @@ impl Machine {
                     return Err("Rack response requires symbolic control graph".into());
                 }
                 Step::Complete(c) => {
-                    if let Some(c) = self.unwind_to(c, boundary, false)? {
+                    if let Some(c) = self.unwind_to(c, boundary)? {
                         return Ok(SourceRun::Complete(c));
                     }
                 }
