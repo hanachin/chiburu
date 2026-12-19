@@ -78,6 +78,7 @@ module ChiburuPrototype
           raise Unsupported, "unlinked Ruby method #{class_name(row)}##{row['unlinked'].first}"
         end
         generated_methods
+        struct_accessors
         %w[FrozenError IOError EOFError SystemCallError Errno Errno::EMFILE].each { |key| type(@names.fetch(key)) }
         @data['root_app_id'] = value(@graph.fetch('root')).fetch('ref')
         @nodes.each do |idx,row|
@@ -180,6 +181,27 @@ module ChiburuPrototype
         end
       end
 
+      # Use the same private indexed slots as Struct classes created in a request.
+      def struct_accessors
+        records = @data.fetch('ireps')
+        children = []
+        @nodes.each do |id,row|
+          row.fetch('struct_accessors',{}).each do |name,(index,write)|
+            rid = records.length
+            children << rid
+            records << {id: rid, position: 0, nlocals: write ? 3 : 2, nregs: 3, rlen: 0, clen: 0,
+              ilen: 9, catch_handlers: [], pool: [], symbols: ["$struct:#{index}"],
+              local_names: write ? [nil,nil] : [nil], children: [], instructions: [
+                {pc: 0, op: 'ENTER', args: [write ? 262144 : 0]},
+                {pc: 4, op: write ? 'SETIV' : 'GETIV', args: [1,0]},
+                {pc: 7, op: 'RETURN', args: [1]}
+              ]}
+            (@generated[id] ||= {})[name] = {'scope'=>[id.to_i], 'irep'=>rid}
+          end
+        end
+        records[0] = records.first.merge(children: records.first[:children]+children) unless children.empty?
+      end
+
       # Compile live accessor and string-eval definitions in one mrbc pass.
       # Link the method and closure IREPs without executing the source again.
       def generated_methods
@@ -277,6 +299,10 @@ module ChiburuPrototype
         return name if @classes.key?(name)
         parent = row['superclass'] && type(row['superclass'])
         entry = {'id'=>(@next_class += 1), 'super'=>parent && @classes.fetch(parent)['id']}
+        if row['struct_members']
+          entry['struct_members'] = row['struct_members']
+          entry['struct_keyword_init'] = row['struct_keyword_init']
+        end
         entry['native_methods'] = row['native_methods'] if row['native_methods']
         entry['module'] = true if row['module']
         @classes[name] = entry
@@ -325,6 +351,7 @@ module ChiburuPrototype
           obj['opaque_extension_class'] = klass
         end
         ref = @values[id] = allocate_object(obj)
+        obj['struct_values'] = value(row['struct_values']) if row['struct_values']
         if row['weak_entries']
           obj['weak_entries'] = row['weak_entries'].map { |key,child| [value(key),value(child)] }
         end

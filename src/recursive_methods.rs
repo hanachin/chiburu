@@ -1634,13 +1634,15 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
     // An initialized receiver has actual values available at the call site.
     // A projected receiver already carries shared fields across the boundary.
     let mut retained_child = None;
-    let max_keys_with_writes = if saved { 8 } else { 10 };
     let mut widened = false;
     for _ in 0..64 {
-        // Retry wide read-only contracts as usual (e.g. nested middleware).
-        // Inlining wide mutable contracts avoids rebuilding the callee each
-        // time another shared input or write domain is discovered.
-        if keys.len() > max_keys_with_writes && keys.values().any(|(writable, _)| *writable) {
+        // Read-only keys add inputs. A mutable key can also force repeated
+        // solves as its write domain grows. Charge for both in a projected
+        // call, keeping the ten-key limit for an all-mutable contract.
+        // Saved receivers keep their separate, smaller search budget.
+        let writes = keys.values().filter(|(writable, _)| *writable).count();
+        let over_budget = if saved { keys.len() > 8 } else { keys.len() + writes > 20 };
+        if writes != 0 && over_budget {
             return Ok(None);
         }
         let declined = shared_environment && saved

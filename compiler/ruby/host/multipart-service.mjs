@@ -30,11 +30,26 @@ function boundaryOf(header) {
   return boundary;
 }
 
+// A deferred String#to_i can carry its original bytes over WIT. Consume
+// the same ASCII prefix as Ruby, including underscores between digits.
+function decimal(bytes) {
+  let i = 0;
+  while (bytes[i] === 32 || bytes[i] >= 9 && bytes[i] <= 13) i++;
+  const negative = bytes[i] === 45;
+  if (negative || bytes[i] === 43) i++;
+  let value = 0;
+  while (bytes[i] >= 48 && bytes[i] <= 57) {
+    value = value * 10 + bytes[i++] - 48;
+    if (bytes[i] === 95) i++;
+  }
+  return negative ? -value : value;
+}
+
 export function createMultipartService() {
   return {
     async parse(contentType, contentLength, input, start) {
       try {
-        const declared = contentLength === null ? null : parseInt(utf8.decode(contentLength), 10) || 0;
+        const declared = contentLength === null ? null : decimal(contentLength);
         if (declared === 0) return {ok: {position: start, pairs: null}};
         const boundary = boundaryOf(utf8.decode(contentType));
         if (boundary === null) return {ok: {position: start, pairs: null}};

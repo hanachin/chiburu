@@ -1288,6 +1288,9 @@ impl Machine {
             }
         }
         if keywords.is_empty() && block == Value::Nil {
+            if name == "__decode" && class == "SingletonClass:Host::Rack::Boundary::Multipart" && found.is_none() {
+                return crate::rack_multipart::decode(self, &args, destination);
+            }
             if let Some(step) =
                 crate::returning_host::send(self, &receiver, &class, name, &args, implicit, destination)?
             {
@@ -1313,11 +1316,11 @@ impl Machine {
                     return Ok(step);
                 }
             }
-            if matches!(&receiver, Value::Class(owner) if owner.as_ref() == "Rack::Multipart")
-                && key == "SingletonClass:Rack::Multipart#parse_multipart" && closure.is_null()
+            if matches!(&receiver, Value::Class(owner) if owner.as_ref() == "Rack::Multipart::Parser")
+                && key == "SingletonClass:Rack::Multipart::Parser#parse" && closure.is_null()
                 && block == Value::Nil && keywords.is_empty()
             {
-                if let Some(step) = crate::rack_multipart::send(self, *rid, &args, destination)? {
+                if let Some(step) = crate::rack_multipart::parse(self, *rid, &args, destination)? {
                     return Ok(step);
                 }
             }

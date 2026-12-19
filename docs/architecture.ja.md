@@ -220,6 +220,10 @@ sequenceDiagram
         P-->>A: テキストの組と読み取り後の位置
     end
     A-->>R: 同じ RubyState に結果を返す
+    opt multipart
+        R->>R: Ruby で rack.input の読み取り位置を進める
+        R->>R: parse_multipart が rack.tempfiles を設定
+    end
     R->>R: 組をキャッシュし、POST で入れ子を展開
 ```
 
@@ -231,6 +235,8 @@ WIT は Wasm と JS がやり取りする引数と戻り値の型を定めます
 | Rack → [query.parse](../compiler/ruby/host/query.wit) | 現在位置から読んだ文字列、エンコーディング、サイズと項目数の上限 | [JS](../compiler/ruby/host/query-service.mjs) が上限を検査し、`+` と `%` をデコードする。`flag` と `flag=` はそれぞれ値なしと空文字列になる |
 | Rack → [multipart.parse](../compiler/ruby/host/multipart.wit) | Content-Type、Content-Length、本文、開始位置 | [JS](../compiler/ruby/host/multipart-service.mjs) が境界文字列と UTF-8 を検査し、テキスト項目を取り出す |
 | JS → Rack | 重複を保った組 | `form_pairs` が結果を保存し、`POST` が名前を展開する。`params` は `GET.merge(POST)` で同名の値を上書きする |
+
+multipart では、Wasm にコンパイルした Rack の `Rack::Multipart.parse_multipart` が `env` から入力、ヘッダー、設定を読みます。標準設定で `Parser.parse` に項目の組を求める場合、[Ruby アダプター](../compiler/ruby/host/multipart.rb) が本文の解析を JS に依頼します。JS は読み取り後の位置と項目の組を返します。アダプターは位置の差だけ `input.read` で進め、Rack の `MultipartInfo` を組み立てます。`parse_multipart` はその `tmp_files` を `env["rack.tempfiles"]` に代入し、`params` を呼び出し元に返します。
 
 本文のバイト転送を遅らせても、Rack は全項目を順に解析します。アプリが `params["title"]` だけを読む場合も同じです。`title=ok&unused=%ZZ` は `form_pairs` でデコードに失敗します。`title=ok&unused=1&unused[]=2` は組の列挙には成功し、`POST` が同じ名前に文字列と配列を割り当てようとした時点で例外になります。
 

@@ -43,6 +43,8 @@ Rack 3.2 の標準設定では、URL エンコード形式は[バイト列を扱
 
 `Rack::Request#form_pairs` は `rack.input` の現在位置から読みます。URL エンコード形式では、`env["rack.request.form_vars"]` にデコード前の文字列が残ります。Rack が取り除く末尾の NUL は含みません。multipart の解析が成功した場合はこのキーを設定しません。`rewind` するとどちらも元の本文を先頭から読み直せます。
 
+`Rack::Multipart.parse_multipart` は、テキスト項目を正常に読み取ると `env["rack.tempfiles"]` に新しい空配列を設定します。長さがゼロ、または境界文字列がない場合は入力位置を保ち、Rack の `Parser::EMPTY.tmp_files` を設定します。デコーダーがエラーを返した場合は既存の値を保ちます。ホストへの委譲は標準の入力、バッファーサイズ、一時ファイル生成用の処理と `Rack::Multipart::ParamList` の組み合わせが対象です。
+
 [Rack と JS の分担を示す図](architecture.ja.md#rack-フォームの処理)と[本文を転送するタイミング](strings.ja.md#rack-の入力本文)では、同じフォームを例に処理を追えます。
 
 ## 互換性試験の結果

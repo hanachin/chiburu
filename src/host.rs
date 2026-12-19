@@ -56,7 +56,6 @@ pub(crate) enum ContinueWith {
     },
     Call(crate::machine::Call),
     Host(Invocation),
-    Multipart { input: Value, position: Value },
     YieldPairs {
         block: Value, invalid: Value, invalid_class: Rc<str>, limit_class: Rc<str>,
     },

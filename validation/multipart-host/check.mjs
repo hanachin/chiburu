@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import {execFileSync} from "node:child_process";
 import {readFile} from "node:fs/promises";
 import {resolve} from "node:path";
-import {pathToFileURL} from "node:url";
+import {fileURLToPath, pathToFileURL} from "node:url";
 import {createMultipartService} from "../../compiler/ruby/host/multipart-service.mjs";
 
 const text = new TextEncoder();
@@ -204,4 +204,47 @@ if (process.argv[2]) {
   gate.resolve();
   assert.equal(decode.decode((await pending).body), "-|-|" + raw);
   console.log("Rack input spans, form_vars, EOF, rewind and concurrent snapshots passed");
+}
+
+if (process.argv[3]) {
+  const directory = resolve(process.argv[3]);
+  const {instantiate} = await import(pathToFileURL(resolve(directory, "app.mjs")));
+  const wasm = await WebAssembly.compile(await readFile(resolve(directory, "app.wasm")), stringOptions);
+  const app = await instantiate(wasm);
+  const cases = [
+    ["/ok", sampleHeader, raw, String(sampleBody.length)],
+    ["/url", "application/x-www-form-urlencoded", "title=Rack"],
+    ["/bad", sampleHeader + "; boundary=other", raw],
+    ["/zero", sampleHeader, raw],
+    ["/partial", sampleHeader, "skip" + raw],
+    ["/short", sampleHeader, raw + "tail", String(sampleBody.length)],
+    ["/decimal", sampleHeader, raw + "tail", " +0_" + sampleBody.length + "bytes"],
+    ["/none", sampleHeader, raw],
+    ["/no-boundary", "multipart/form-data", raw],
+  ];
+  const oracle = String.raw`
+require 'json'
+require 'stringio'
+module Chiburu
+  def self.run(app)
+    puts JSON.generate(JSON.parse(STDIN.read).map do |path, header, body, length|
+      env = {'PATH_INFO'=>path, 'CONTENT_TYPE'=>header, 'rack.input'=>StringIO.new(body.b)}
+      env['CONTENT_LENGTH'] = length if length
+      status, _, parts = app.call(env)
+      [status, parts.join.force_encoding('UTF-8')]
+    end)
+  end
+end
+require ARGV.fetch(0)
+`;
+  const fixture = new URL("./state.rb", import.meta.url);
+  const reference = JSON.parse(execFileSync(process.env.RUBY || "ruby",
+    ["-rbundler/setup", "-e", oracle, fileURLToPath(fixture)], {input: JSON.stringify(cases), encoding: "utf8"}));
+  for (const [i, [path, header, body, length]] of cases.entries()) {
+    const env = {REQUEST_METHOD: "POST", PATH_INFO: path, CONTENT_TYPE: header};
+    if (length !== undefined) env.CONTENT_LENGTH = length;
+    const reply = await app.call(env, {body: text.encode(body)});
+    assert.deepEqual([reply.status, decode.decode(reply.body)], reference[i], path);
+  }
+  console.log("Rack tempfile identity, error state and input position matched CRuby");
 }

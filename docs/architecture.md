@@ -220,6 +220,10 @@ sequenceDiagram
         P-->>A: Text pairs and the new input position
     end
     A-->>R: Return the result to the same RubyState
+    opt Multipart
+        R->>R: Advance rack.input in Ruby
+        R->>R: Set rack.tempfiles in parse_multipart
+    end
     R->>R: Cache the pairs and expand names in POST
 ```
 
@@ -231,6 +235,8 @@ WIT defines the types of arguments and results exchanged between Wasm and JS. A 
 | Rack → [query.parse](../compiler/ruby/host/query.wit) | String read from the current position, encoding, byte and parameter limits | [JS](../compiler/ruby/host/query-service.mjs) checks the limits and decodes `+` and `%`. It distinguishes a missing value in `flag` from an empty value in `flag=` |
 | Rack → [multipart.parse](../compiler/ruby/host/multipart.wit) | Content-Type, Content-Length, body and start position | [JS](../compiler/ruby/host/multipart-service.mjs) checks the boundary and UTF-8, then extracts text fields |
 | JS → Rack | Pairs including duplicates | `form_pairs` caches the result. `POST` expands names. `params` uses `GET.merge(POST)` so form values take precedence |
+
+For multipart, Rack’s compiled `Rack::Multipart.parse_multipart` reads the input, headers and options from `env`. When `Parser.parse` is asked for a list of pairs with the default settings, a [Ruby adapter](../compiler/ruby/host/multipart.rb) delegates body decoding to JS. JS returns the end position and the ordered pairs. The adapter advances the input by the difference with `input.read` and builds Rack’s `MultipartInfo`. Then `parse_multipart` assigns its `tmp_files` to `env["rack.tempfiles"]` and returns its `params`.
 
 Deferring the byte transfer preserves the order in which Rack parses every field, even if the app reads only `params["title"]`. With `title=ok&unused=%ZZ`, decoding fails in `form_pairs`. With `title=ok&unused=1&unused[]=2`, collecting pairs succeeds and `POST` raises when it tries to use the same name for a string and an array.
 

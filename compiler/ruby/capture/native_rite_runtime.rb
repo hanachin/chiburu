@@ -45,6 +45,8 @@ module ::NativeRiteRuntime
   SEND = BasicObject.instance_method(:__send__)
   FROZEN = Object.instance_method(:frozen?)
   TYPE = Object.instance_method(:class)
+  RECORD = Struct
+  RECORD_VALUES = Struct.instance_method(:values)
   IVARS = Object.instance_method(:instance_variables)
   READ = Object.instance_method(:instance_variable_get)
   WRITE = Object.instance_method(:instance_variable_set)
@@ -437,6 +439,22 @@ module ::NativeRiteRuntime
         node[:module] = !(Class === obj)
         ancestors = ANCESTORS.bind_call(obj)
         parent = PARENT.bind_call(obj) if Class === obj
+        # CRuby stores Struct slots and their native accessors outside the
+        # instance variable table. Keep only bindings still owned by the class.
+        if parent.equal?(RECORD)
+          owner = SINGLETON.bind_call(obj)
+          selectors = METHODS.bind_call(owner,false)
+          if [:members, :keyword_init?].all? { |key| selectors.include?(key) }
+            members = METHOD.bind_call(obj, :members)
+            keywords = METHOD.bind_call(obj, :keyword_init?)
+            if [members, keywords].all? { |method| method.owner == owner && !method.source_location } &&
+                members.original_name == :members && keywords.original_name == :keyword_init?
+              node[:struct_members] = members.call
+              node[:struct_keyword_init] = keywords.call
+              node[:struct_accessors] = {}
+            end
+          end
+        end
         # A parent's prepends appear before that parent in ancestors.
         ancestors = ancestors.take(ancestors.size - ANCESTORS.bind_call(parent).size) if parent
         pos = ancestors.index(obj)
@@ -484,6 +502,12 @@ module ::NativeRiteRuntime
             next
           end
           original = method.original_name
+          if node[:struct_members] && !tracked && !method.source_location
+            slot = node[:struct_members].index(original)
+            writer = !slot && original.to_s.end_with?('=')
+            slot ||= node[:struct_members].index(original.to_s.delete_suffix('=').to_sym) if writer
+            node[:struct_accessors][key] = [slot, writer] if slot
+          end
           node[:aliases][key] = original if original != key
           if body
             context = @eval_contexts[ISEQ.of(method)]
@@ -516,6 +540,8 @@ module ::NativeRiteRuntime
         end
         node[:private_constants] = node[:constants].keys - CONSTANTS.bind_call(obj,false)
         node[:superclass] = ref.call(parent) if parent
+      when RECORD
+        node[:struct_values] = ref.call(RECORD_VALUES.bind_call(obj))
       when Array
         node[:cell_sources] = eval_cells[obj] if eval_cells.key?(obj)
         node[:elements] = []

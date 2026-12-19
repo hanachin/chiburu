@@ -43,6 +43,8 @@ With the default Rack 3.2 parser, URL-encoded forms use a [byte decoder](../comp
 
 `Rack::Request#form_pairs` reads from the current position of `rack.input`. For URL-encoded forms, `env["rack.request.form_vars"]` holds the encoded string after Rack removes a trailing NUL. Successful multipart parsing leaves this key unset. In either case, `rewind` lets Ruby read the original body from the beginning.
 
+After decoding text fields, `Rack::Multipart.parse_multipart` sets `env["rack.tempfiles"]` to a fresh empty array. For a zero length or missing boundary it leaves the input position unchanged and assigns Rack’s `Parser::EMPTY.tmp_files`. A decoder error preserves the previous entry. Host decoding requires the standard input, buffer size and tempfile factory with `Rack::Multipart::ParamList`.
+
 [Rack form parsing](architecture.md#rack-form-parsing) and [input body transfers](strings.md#rack-input-bodies) trace the same example across the JS and Wasm boundary.
 
 ## Compatibility test results

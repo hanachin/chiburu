@@ -1750,16 +1750,11 @@ pub(crate) fn analyze_work(
                         let continuation = call.continue_with.take();
                         let mut next_host = None;
                         let mut split_step = None;
-                        let mut after_host = None;
                         let mut ruby_argument_error = None;
                         let mut after_pairs = None;
                         match continuation.map(|value| *value) {
                             Some(crate::host::ContinueWith::Call(next)) => success.enter(next)?,
                             Some(crate::host::ContinueWith::Host(next)) => next_host = Some(next),
-                            Some(crate::host::ContinueWith::Multipart { input, position }) => {
-                                after_host = crate::rack_multipart::complete(&mut success, &input, position,
-                                    call.result.clone(), destination)?;
-                            }
                             Some(crate::host::ContinueWith::YieldPairs { block, invalid, invalid_class, .. }) => {
                                 match crate::host_each::yield_pairs(
                                     &mut success, call.result.clone(), &block, invalid, invalid_class, destination,
@@ -1852,11 +1847,6 @@ pub(crate) fn analyze_work(
                         } else {
                             work.push((r, range));
                         }
-                        let y = if let Some(action) = after_host {
-                            let next = plan.push(placeholder());
-                            plan.nodes[y.0 as usize] = Node::IteratorHash { action: action.into(), next };
-                            next
-                        } else { y };
                         if let Some(next) = next_host {
                             slot = y;
                             m = success;

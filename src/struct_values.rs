@@ -46,6 +46,10 @@ pub(crate) fn storage(m: &mut Machine, receiver: &Value) -> R<Value> {
     if let Value::Saved(id) = receiver {
         let o = &m.world.objects[id];
         if o["kind"] == "Instance" && o["singleton_class"].is_null() {
+            if let Some(id) = o["struct_values"]["ref"].as_u64() {
+                if m.state.forbidden_saved_reads.contains(receiver) { return Err("saved Struct read excluded from native body".into()); }
+                return Ok(m.materialize(&Value::Saved(id))?);
+            }
             if let Some(id) = o["ivars"]["@__values"]["ref"].as_u64() {
                 if m.state.forbidden_saved_reads.contains(receiver) { return Err("saved Struct read excluded from native body".into()); }
                 let slots = m.world.objects.get(&id).ok_or("missing captured Struct member storage")?;
@@ -265,7 +269,9 @@ fn define_class(
 pub(crate) fn initialize(m: &mut Machine, receiver: &Value, class: &str, args: &[Value], kw: &[(Value, Value)]) -> R<Value> {
     let fields = names(m, class)?;
     let class_value = Value::Class(class.into());
-    let mode = if m.world.classes[class]["ivars"].get("@__members").is_some() {
+    let mode = if let Some(mode) = m.world.classes[class].get("struct_keyword_init") {
+        m.world.decode(mode)?
+    } else if m.world.classes[class]["ivars"].get("@__members").is_some() {
         m.world.decode(&m.world.classes[class]["ivars"]["@__keyword_init"])?
     } else {
         m.read_ivar(&class_value, "@__keyword_init__")?

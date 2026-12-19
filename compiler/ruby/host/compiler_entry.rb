@@ -18,7 +18,7 @@ module ChiburuWIT
     Dir.mktmpdir('chiburu-wit-entry') do |dir|
       wrapper=File.join(dir,'entry.rb')
       rackup = File.extname(entry) == '.ru'
-      requires = [File.join(__dir__,'application.rb'),File.join(__dir__,'regexp.rb'),File.join(__dir__,'core-profile.rb'),File.join(__dir__,'rack-boundary.rb')]
+      requires = [File.join(__dir__,'application.rb'),File.join(__dir__,'regexp.rb'),File.join(__dir__,'core-profile.rb'),File.join(__dir__,'rack-boundary.rb'),File.join(__dir__,'multipart.rb')]
       requires << File.join(__dir__,'rackup-io.rb') if rackup
       requires << 'rack/builder' if rackup
       requires << File.expand_path(entry)

@@ -78,10 +78,11 @@ namespace :check do
     capture = {gemfile: gemfile, preload_constants: %w[Rack::Multipart Rack::Request Rack::MediaType]}
     fixture = File.join(__dir__, 'multipart-host')
     Dir.mktmpdir('chiburu-multipart-host-') do |build|
-      release = RackRelease.build(File.join(fixture, 'app.rb'), build, environment: {
-        'CHIBURU_BUILD_OPTIONS' => JSON.generate(capture: capture), 'CHIBURU_URI_HOST' => '1'
-      })
-      sh({'BUNDLE_GEMFILE' => gemfile}, ENV.fetch('NODE', 'node'), File.join(fixture, 'check.mjs'), release)
+      env = {'CHIBURU_BUILD_OPTIONS' => JSON.generate(capture: capture), 'CHIBURU_URI_HOST' => '1'}
+      releases = %w[app state].map do |name|
+        RackRelease.build(File.join(fixture, "#{name}.rb"), File.join(build, name), environment: env)
+      end
+      sh({'BUNDLE_GEMFILE' => gemfile}, ENV.fetch('NODE', 'node'), File.join(fixture, 'check.mjs'), *releases)
       sh ENV.fetch('NODE', 'node'), File.join(fixture, 'worker.mjs')
     end
   end

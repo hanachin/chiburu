@@ -4,6 +4,20 @@ require_relative 'static_rack_checks'
 require_relative 'static_source_analysis_checks'
 
 module StaticCoreChecks
+  def self.check_struct_slots
+    StaticRackChecks.compare('captured-struct-slots', [['one', 'two'], ['海', '空']], oracle: :cruby, body: <<~'APP')
+      Pair = Struct.new(:text, :items)
+      EMPTY = Pair.new(nil, [])
+      def call(env)
+        p = Pair.new(env['PATH_INFO'].to_s, [])
+        p.items << env['QUERY_STRING'].to_s
+        p.text = p.text + p.items[0]
+        [200, {}, [p.text, '/', EMPTY.text.nil?.to_s, '/', EMPTY.items.empty?.to_s,
+          '/', EMPTY.items.equal?(EMPTY.items).to_s, '/', p.items.equal?(EMPTY.items).to_s]]
+      end
+    APP
+  end
+
   def self.check_request_lifetime
     cases = [['first', ''], ['second', ''], ['first', '']]
     # The key and the mutable value have no strong path from the app.
@@ -2016,6 +2030,7 @@ module StaticCoreChecks
     check_conditional_exception_store
     check_read_summaries
     check_request_lifetime
+    check_struct_slots
     check_weak_cache
     check_memoized_writes
     check_partial_evaluation
