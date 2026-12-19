@@ -888,9 +888,31 @@ fn iteration(mut m: Machine, x: &J) -> R<J> {
         Completion::Raise(v) => ("raise", v),
         _ => return Err("iteration completion".into()),
     };
-    Ok(
-        json!({"mode":mode,"result":observe(&v,&IndexMap::from([(out.local()?,"out".into())]))?,"seen":object_data(&m,&out)?,"cleaned":obs(&m.state.object(&receiver)?.ivars["@cleaned"])?,"input_unchanged":m.state.object(&inp)?==before.object(&inp)?,"prior_output":observations(&before.object(&out)?.data)?,"error_identity":mode!="raise"||v==error}),
-    )
+    // Raising through ensure records a backtrace and can give the message
+    // its own String storage. Neither operation replaces the exception.
+    let same_error = match (&v, &error) {
+        (Value::Error { identity, message, backtrace, .. }, Value::Error { identity: original, .. })
+            if mode == "raise" =>
+        {
+            if m.expressions.borrow().literal_bytes(message).as_deref() != Some(b"fixture") {
+                return Err("iteration changed the exception message".into());
+            }
+            if s(x, "ensure") == "cleanup" {
+                let trace = m.state.object(backtrace)?;
+                if trace.kind != "Array" || trace.data.is_empty() {
+                    return Err("iteration lost the exception backtrace".into());
+                }
+            }
+            **identity != Value::Nil && identity == original
+        }
+        _ => mode != "raise",
+    };
+    Ok(json!({
+        "mode": mode, "result": observe(&v, &IndexMap::from([(out.local()?, "out".into())]))?,
+        "seen": object_data(&m, &out)?, "cleaned": obs(&m.state.object(&receiver)?.ivars["@cleaned"])?,
+        "input_unchanged": m.state.object(&inp)? == before.object(&inp)?,
+        "prior_output": observations(&before.object(&out)?.data)?, "error_identity": same_error,
+    }))
 }
 fn boundary(mut m: Machine, x: &J) -> R<J> {
     let op = s(x, "op");

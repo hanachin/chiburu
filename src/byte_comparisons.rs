@@ -15,8 +15,7 @@ pub(crate) fn nullable(
     implicit: bool,
 ) -> Option<Value> {
     let [right] = args else { return None };
-    if !m.rack_resources
-        || expr::types(receiver) != Some(Types::OPTIONAL_BYTES)
+    if expr::types(receiver) != Some(Types::OPTIONAL_BYTES)
         || !matches!(name, "==" | "===" | "!=")
         || !expr::types(right).is_some_and(|types| types.subset(Types::OPTIONAL_BYTES))
     {

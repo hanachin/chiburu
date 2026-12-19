@@ -325,8 +325,7 @@ pub(crate) fn integer_value(machine: &Machine, value: &Value) -> Option<(Value, 
 
 impl Bindings {
     pub(crate) fn candidate(machine: &Machine, call: &Call) -> Option<Self> {
-        if !machine.rack_resources
-            || (machine.array_callback_depth != 0 && !crate::return_region::native_body(machine))
+        if (machine.array_callback_depth != 0 && !crate::return_region::native_body(machine))
             || call.closure != Value::Nil
             || call.block != Value::Nil
             || !call.keywords.is_empty()

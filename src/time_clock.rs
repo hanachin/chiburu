@@ -55,7 +55,7 @@ pub(crate) fn send(
     implicit: bool,
     destination: usize,
 ) -> Result<Option<Step>, Failure> {
-    if !m.rack_resources {
+    if !m.building_graph() {
         return Ok(None);
     }
     if *receiver == Value::Class("Time".into()) {

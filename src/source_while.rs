@@ -109,7 +109,7 @@ pub(crate) struct Shape {
 }
 
 fn outline_shape<'a>(m: &Machine, frame: &'a crate::machine::Activation) -> Option<&'a Shape> {
-    if !m.rack_resources || m.source_loop.is_some() || frame.closure != Value::Nil
+    if m.source_loop.is_some() || frame.closure != Value::Nil
         || m.world.request_dispatch_changed || m.world.request_constants_changed
         || !matches!(frame.return_to, crate::machine::ReturnTo::Caller)
     {

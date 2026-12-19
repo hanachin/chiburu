@@ -80,7 +80,7 @@ pub(crate) fn send(
     m: &mut Machine, receiver: &Value, each: u64, owner: &str, args: &[Value],
     block: &Value, destination: usize,
 ) -> Result<Option<Step>, Failure> {
-    if !m.rack_resources || m.contracts.is_none() {
+    if !m.building_graph() || m.contracts.is_none() {
         return Ok(None);
     }
     let ([input, separator] | [input, separator, Value::Nil]) = args else { return Ok(None); };

@@ -355,7 +355,7 @@ pub(crate) fn prefer_inline(m: &Machine, call: &Call) -> bool {
 pub(crate) fn apply(
     m: &mut Machine, call: &Call, constructor: bool, arm: Option<usize>,
 ) -> Result<Option<(Value, Vec<Action>)>, Failure> {
-    if !m.rack_resources || !m.source_transfers_enabled || !m.fresh_strings
+    if !m.source_transfers_enabled || !m.fresh_strings
         || m.native_frame.is_some() || m.projection_capture.is_some() || m.pure_array_callback
         || !matches!(call.receiver, Value::Local(_)) || call.closure != Value::Nil
         || call.block != Value::Nil || !call.keywords.is_empty()

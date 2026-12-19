@@ -254,7 +254,7 @@ pub(crate) fn send(
     implicit: bool,
     destination: usize,
 ) -> Result<Option<Step>, Failure> {
-    if !m.rack_resources
+    if !m.building_graph()
         || owner != OWNER
         || *receiver != Value::Class("URI".into())
         || !matches!(name, "decode_www_form_component" | "decode_uri_component")

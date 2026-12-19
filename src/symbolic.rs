@@ -76,60 +76,20 @@ fn finish(
     if m.native_frame.is_some() && m.array_callback_depth == 1 {
         return crate::recursive_methods::finish(plan, slot, m, completion);
     }
-    if m.rack_resources && m.array_callback_depth == 0 {
-        if !m.effects.is_empty() {
-            return Err("application effects not lowered".into());
-        }
-        if let Completion::Return(_) = &completion {
-            match m.rack_response_mode {
-                crate::rack_response::Mode::Encoded(event) => {
-                    plan.nodes[index] = Node::RackResult(event);
-                    return Ok(());
-                }
-                crate::rack_response::Mode::Adapter { .. } => return Err("Rack adapter returned without encoding".into()),
-                crate::rack_response::Mode::Direct => {}
-            }
-        }
-        let responses = match completion {
-            Completion::Return(value) => crate::response_values::normalize(&mut m, &value)?,
-            Completion::Raise(_) => Vec::new(),
-            Completion::Control(_) => return Err("unhandled application control transfer".into()),
-        };
-        let mut candidate = slot;
-        for (checks, response) in responses {
-            let mut leaf = candidate;
-            let mut chain = Vec::with_capacity(checks.len());
-            for test in checks {
-                let yes = plan.push(Node::Response);
-                chain.push((leaf, test, yes));
-                leaf = yes;
-            }
-            plan.rack_responses.insert(leaf.0 as usize, Some(response));
-            plan.nodes[leaf.0 as usize] = Node::Response;
-            if chain.is_empty() {
-                return Ok(());
-            }
-            let no = plan.push(Node::Response);
-            for (at, test, yes) in chain {
-                plan.nodes[at.0 as usize] = Node::Branch { test, yes, no };
-            }
-            candidate = no;
-        }
-        plan.rack_responses.insert(candidate.0 as usize, None);
-        plan.nodes[candidate.0 as usize] = Node::Response;
-    } else {
-        if m.array_callback_depth != 0 {
-            if let Some(materializations) = m.region_materializations {
-                plan.iterator_materializations
-                    .insert(index, materializations);
-            }
-        }
-        plan.nodes[index] = Node::Exit(std::rc::Rc::new(Exit {
-            completion,
-            state: m.state,
-            effects: m.effects,
-        }));
+    if let Some(mode) = crate::rack_response::mode(&m) {
+        return crate::rack_response::finish(plan, slot, m, mode, completion);
     }
+    if m.array_callback_depth != 0 {
+        if let Some(materializations) = m.region_materializations {
+            plan.iterator_materializations
+                .insert(index, materializations);
+        }
+    }
+    plan.nodes[index] = Node::Exit(std::rc::Rc::new(Exit {
+        completion,
+        state: m.state,
+        effects: m.effects,
+    }));
     Ok(())
 }
 /// Branch successors are installed by index; no recursive Rust continuation stack.
@@ -138,24 +98,25 @@ pub fn analyze(initial: Machine) -> R<Plan> {
 }
 
 pub(crate) fn analyze_with_log(
-    initial: Machine, log: &mut Option<crate::analysis_log::Pass>, visits: &mut u64,
+    mut initial: Machine, log: &mut Option<crate::analysis_log::Pass>, visits: &mut u64,
 ) -> R<Plan> {
+    initial.begin_graph();
     let native_registry = initial.recursive_methods.clone();
     let summaries = initial.pure_summaries.clone();
     let transfers = initial.source_transfers.clone();
     let records = initial.records.clone();
     let native_body = initial.native_frame.is_some();
     let count_native_body = native_body && initial.array_callback_depth == 1;
-    let rack_entry = initial.rack_resources && initial.array_callback_depth == 0;
-    if rack_entry { native_registry.borrow_mut().budget = initial.node_budget; }
-    let mut profile = rack_entry
+    let entry = initial.at_entry();
+    if entry { native_registry.borrow_mut().budget = initial.node_budget; }
+    let mut profile = entry
         .then(|| crate::analysis_profile::Profile::configured(log.take(), initial.profile_run.clone()))
         .flatten();
     let mut plan = Plan::default();
     plan.runtime_classes = initial.world.runtime_classes.clone();
     plan.expressions = initial.expressions.clone();
     plan.analysis_limits = Some(analysis_limits::limits(&initial));
-    plan.analysis_diagnostics = rack_entry.then(crate::analysis_details::Details::configured).flatten();
+    plan.analysis_diagnostics = entry.then(crate::analysis_details::Details::configured).flatten();
     let placeholder = || Node::Response;
     let root = plan.push(placeholder());
     plan.root = Some(root);
@@ -173,7 +134,7 @@ pub(crate) fn analyze_with_log(
     if branches.deferred != 0 && matches!(result, Ok(_) | Err(Failure::Refusal(_))) {
         result = Err(Failure::DiscoveryBranches(branches.deferred));
     }
-    if rack_entry {
+    if entry {
         if let Some(work) = &meter {
             if let Err(error) = work.borrow().check() { result = Err(error); }
         }
@@ -197,7 +158,7 @@ pub(crate) fn analyze_with_log(
             registry.body_analyses += 1;
         }
     }
-    let total_visits = plan.instruction_visits + if rack_entry { native_registry.borrow().visits } else { 0 };
+    let total_visits = plan.instruction_visits + if entry { native_registry.borrow().visits } else { 0 };
     *visits = total_visits;
     if result.is_ok() && total_visits > node_limit {
         result = Err(Failure::Budget(format!(
@@ -214,7 +175,7 @@ pub(crate) fn analyze_with_log(
         }
     }
     result?;
-    if rack_entry {
+    if entry {
         plan.pure_summaries = Some(match &profile {
             Some(profile) => profile.pure_summaries.clone().unwrap_or_default(),
             None => summaries.borrow().report(),
@@ -228,8 +189,8 @@ pub(crate) fn analyze_with_log(
     if !native_body {
         let registry = native_registry.borrow();
         plan.native_functions = registry.functions.clone();
-        plan.native_body_reuse = rack_entry.then(|| serde_json::json!(registry.reuse));
-        if rack_entry {
+        plan.native_body_reuse = entry.then(|| serde_json::json!(registry.reuse));
+        if entry {
             crate::native_admission::verify(&plan, &records)?;
         }
     }
@@ -482,8 +443,8 @@ pub(crate) fn analyze_work(
 ) -> R<()> {
     let budget = initial.node_budget;
     let native = initial.native_frame.is_some() && initial.array_callback_depth == 1;
-    let meter = initial.request_work.clone().filter(|_| native || initial.rack_resources && initial.array_callback_depth == 0);
-    let entry_queue = region.is_none() && initial.rack_resources && initial.array_callback_depth == 0
+    let meter = initial.request_work.clone().filter(|_| native || initial.at_entry());
+    let entry_queue = region.is_none() && initial.at_entry()
         && plan.root == Some(root);
     let general_known_branch = std::env::var_os("CHIBURU_GENERAL_KNOWN_BRANCH").as_deref() != Some("0".as_ref());
     let forward_jumps = std::env::var_os("CHIBURU_CONTINUE_FORWARD_JUMPS").as_deref() != Some("0".as_ref());
@@ -851,9 +812,7 @@ pub(crate) fn analyze_work(
                 crate::control_context::normalize(frame);
             }
             if let Some(handler) = m.handler_arrival.take() {
-                if region.is_none() && m.rack_resources
-                    && (m.array_callback_depth == 0 || m.capture_iterator_backtrace)
-                {
+                if region.is_none() && (m.at_entry() || m.capture_iterator_backtrace) {
                     plan.handler_arrivals += 1;
                     // A suspended unwinding path must finish within this cut.
                     // Siblings outside it belong to a different continuation.
@@ -900,7 +859,7 @@ pub(crate) fn analyze_work(
                     break;
                 }
             }
-            let visits = plan.instruction_visits + if m.rack_resources && m.array_callback_depth == 0 {
+            let visits = plan.instruction_visits + if m.at_entry() {
                 m.recursive_methods.borrow().visits
             } else { 0 };
             if let Some(profile) = profile {
@@ -1150,7 +1109,7 @@ pub(crate) fn analyze_work(
                         None if visits == 0 => (Status::KeepSeparate, "no_forward_region"),
                         None => (Status::KeepSeparate, "incompatible_region"),
                     };
-                    if m.rack_resources && m.array_callback_depth == 0 {
+                    if m.at_entry() {
                         plan.continuation_boundary_diagnostics.record(site, status, outcome, &[yes_pc, no_pc]);
                     }
                     if let Some(profile) = profile {
@@ -1190,7 +1149,7 @@ pub(crate) fn analyze_work(
                     } else {
                         (Status::KeepSeparate, "incompatible_source_return")
                     };
-                    if visits > 0 && m.rack_resources && m.array_callback_depth == 0 {
+                    if visits > 0 && m.at_entry() {
                         plan.continuation_boundary_diagnostics.record(site, status, outcome, &[yes_pc, no_pc]);
                     }
                     if let Some(profile) = profile {
@@ -1728,7 +1687,7 @@ pub(crate) fn analyze_work(
                     let no = plan.push(placeholder());
                     plan.nodes[slot.0 as usize] = Node::RackHeaders { hash, success: yes, failure: no };
                     let mut success = m.clone();
-                    let crate::rack_response::Mode::Adapter { ref mut headers, .. } =
+                    let Some(crate::rack_response::Mode::Adapter { ref mut headers, .. }) =
                         success.rack_response_mode
                     else {
                         return Err("Rack header projection outside the adapter".into());
@@ -1761,7 +1720,7 @@ pub(crate) fn analyze_work(
                     // The pinned adapter only returns the encoded value after ensure.
                     // The graph retains the encoded buffer through that continuation.
                     crate::arrays::returning(&mut success, Value::Nil, destination)?;
-                    success.rack_response_mode = crate::rack_response::Mode::Encoded(slot);
+                    success.rack_response_mode = Some(crate::rack_response::Mode::Encoded(slot));
                     work.push((success_node, success));
 
                     for (node, mut failed, class) in [
@@ -1828,8 +1787,7 @@ pub(crate) fn analyze_work(
                             }
                             _ => {}
                         }
-                        let input_fits = m.rack_resources
-                            && crate::host::request_fits(&m.expressions.borrow(), &call);
+                        let input_fits = crate::host::request_fits(&m.expressions.borrow(), &call);
                         let terminal = region.is_none() && crate::rack_response::uncaught_error(&m);
                         if !terminal {
                             forks.expand(root, &m, 1 + usize::from(!input_fits))?;
@@ -1877,7 +1835,7 @@ pub(crate) fn analyze_work(
                             // The Host operation selects the shared absent
                             // response directly, after its runtime effects.
                         } else if input_fits {
-                            plan.nodes[r.0 as usize] = if range.array_callback_depth == 0 {
+                            plan.nodes[r.0 as usize] = if crate::rack_response::mode(&range).is_some() {
                                 plan.rack_responses.insert(r.0 as usize, None);
                                 Node::Response
                             } else if range.array_callback_depth == 1 && range.native_frame.is_some() {
@@ -2301,5 +2259,103 @@ pub(crate) fn refine(m: &mut Machine, value: &Value, test: &Value, nil_test: boo
             };
             m.state.aliases.insert(value.clone(), value_when_present);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{expr::{Expr, Types}, rack_response, request_resources::Resource, world::World};
+    use serde_json::json;
+
+    fn machine() -> Machine {
+        Machine::new(World::new(json!({
+            "classes": {"Integer":{"id":1}, "Time":{"id":2}, "Class":{"id":3}, "SingletonClass:Time":{"id":4}},
+            "methods": {}, "objects": [],
+            "ireps": [
+                {"id":1, "nregs":3, "ilen":5, "instructions":[
+                    {"pc":0, "op":"JMPIF", "args":[1,2]},
+                    {"pc":1, "op":"LOADI_1", "args":[2]}, {"pc":2, "op":"RETURN", "args":[2]},
+                    {"pc":3, "op":"LOADI_2", "args":[2]}, {"pc":4, "op":"RETURN", "args":[2]}
+                ]},
+                {"id":2, "nregs":4, "ilen":3, "symbols":["__local_offset"], "instructions":[
+                    {"pc":0, "op":"LOADI_0", "args":[2]}, {"pc":1, "op":"SSEND", "args":[1,0,1]},
+                    {"pc":2, "op":"RETURN", "args":[1]}
+                ]}
+            ]
+        })).unwrap()).unwrap()
+    }
+
+    fn enter(m: &mut Machine, rid: u64, receiver: Value, args: Vec<Value>) {
+        m.enter(Call {
+            rid, receiver, args, block: Value::Nil, closure: Value::Nil,
+            keywords: vec![], entry: None, destination: 0,
+        }).unwrap();
+    }
+
+    #[test]
+    fn the_same_forward_returns_merge_with_or_without_rack() {
+        let mut m = machine();
+        let flag = m.expressions.borrow_mut().fresh(
+            Expr::Parameter { encoding: None, valid: false, pair: None, private_pair: false }, Types::BOOL,
+        );
+        enter(&mut m, 1, Value::Nil, vec![flag]);
+        for response in [false, true] {
+            for input in [false, true] {
+                let mut entry = m.clone();
+                if input {
+                    Resource::Input.allocate(&mut entry.state, Some(&Value::text("data"))).unwrap();
+                }
+                if response {
+                    entry.rack_response_mode = Some(rack_response::Mode::Direct);
+                }
+                let plan = analyze(entry).unwrap();
+                assert_eq!(plan.merged_returns, 1);
+                assert!(plan.pure_summaries.is_some() && plan.native_body_reuse.is_some());
+                let root = plan.root.unwrap();
+                if response {
+                    // An Integer alone is an invalid Rack response.
+                    assert!(matches!(plan.rack_responses.get(&(root.0 as usize)), Some(None)));
+                    assert!(matches!(plan.get(root), Node::Response));
+                } else {
+                    assert!(plan.rack_responses.is_empty());
+                    let Node::Exit(exit) = plan.get(root) else { panic!("expected Ruby return") };
+                    let Completion::Return(Value::Dynamic { id, types: Types::INT }) = &exit.completion
+                        else { panic!("expected integer result") };
+                    assert!(matches!(&plan.expressions.borrow().nodes[id.0 as usize],
+                        Expr::Select { yes, no, .. } if *yes == Value::int(2) && *no == Value::int(1)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn host_errors_in_a_ruby_graph_remain_exceptions() {
+        let mut entry = machine();
+        enter(&mut entry, 2, Value::Class("Time".into()), vec![]);
+        let plan = analyze(entry).unwrap();
+        let Node::Host { success, error, range, .. } = plan.get(plan.root.unwrap())
+            else { panic!("expected clock operation") };
+        assert!(plan.rack_responses.is_empty());
+        assert!(matches!(plan.get(*success), Node::Exit(exit) if matches!(exit.completion, Completion::Return(_))));
+        for id in [error, range] {
+            assert!(matches!(plan.get(*id), Node::Exit(exit) if matches!(exit.completion, Completion::Raise(_))));
+        }
+    }
+
+    #[test]
+    fn nested_plans_and_probes_do_not_inherit_the_response_boundary() {
+        let mut m = machine();
+        m.rack_response_mode = Some(rack_response::Mode::Direct);
+        m.begin_graph();
+        assert!(rack_response::uncaught_error(&m));
+        m.array_callback_depth = 1;
+        assert!(m.building_graph());
+        assert_eq!(rack_response::mode(&m), None);
+        assert!(!rack_response::uncaught_error(&m));
+        let probe = m.summary_probe(40);
+        assert_eq!(rack_response::mode(&probe), None);
+        assert!(probe.fresh_strings);
+        assert!(!probe.building_graph());
     }
 }

@@ -186,7 +186,7 @@ pub(crate) fn apply(
 pub(crate) fn write_shared_contents(
     m: &mut Machine, target: &Value, source: &Value,
 ) -> Result<Action, Failure> {
-    if !m.rack_resources || m.pure_array_callback {
+    if !m.building_graph() || m.pure_array_callback {
         return Err("mutation of escaped String".into());
     }
     if !m.expressions.borrow().shared_string_writes {

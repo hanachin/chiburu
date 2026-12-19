@@ -96,8 +96,7 @@ pub(crate) fn reader(
     else {
         return Ok(false);
     };
-    if !machine.rack_resources
-        || machine.native_frame.is_some()
+    if machine.native_frame.is_some()
         || machine.projection_capture.is_some()
         || !machine.world.dispatch_unchanged()
     {

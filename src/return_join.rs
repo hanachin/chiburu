@@ -187,8 +187,7 @@ pub(crate) fn probe(
     let Some(frame) = m.stack.last() else {
         return (None, 0);
     };
-    if !m.rack_resources
-        || !frame.record.catch_handlers.is_empty()
+    if !frame.record.catch_handlers.is_empty()
         || yes <= frame.pc
         || no <= frame.pc
         || expr::types(original) != Some(Types::OPTIONAL_BYTES)

@@ -105,7 +105,7 @@ pub(crate) fn probe(
     no_pc: usize,
 ) -> Result<(Join, u64), Failure> {
     let frame = m.stack.last().ok_or("join activation")?;
-    let extended = m.rack_resources && frame.record.children.is_empty();
+    let extended = frame.record.children.is_empty();
     if yes_pc <= frame.pc || no_pc <= frame.pc {
         return Ok((None, 0));
     }
@@ -242,7 +242,7 @@ pub(crate) fn probe_nested(
     boundary: Option<usize>,
 ) -> Result<(Option<Machine>, u64), Failure> {
     let frame = m.stack.last().ok_or("join activation")?;
-    if !m.rack_resources || !frame.record.children.is_empty() {
+    if !frame.record.children.is_empty() {
         return Ok((None, 0));
     }
     let limit = boundary.unwrap_or_else(|| frame.record.instructions.len().saturating_sub(1));

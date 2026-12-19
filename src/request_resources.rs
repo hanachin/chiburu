@@ -49,6 +49,12 @@ impl Resource {
             .then_some(resource)
     }
 
+    // A retained input remains usable after env["rack.input"] is rebound.
+    pub(crate) fn owns(self, object: &crate::state::Instance) -> bool {
+        object.class == self.class() && object.kind == "Instance"
+            && object.site.get(ORIGIN) == Some(&Value::Bool(true))
+    }
+
     pub(crate) fn recognize(state: &State, value: &Value) -> Option<Self> {
         let object = state.object(value).ok()?;
         let resource = match object.class.as_str() {
@@ -60,8 +66,7 @@ impl Resource {
         if state.env.get(&key) != Some(value)
             || state.env_presence.get(&key) != Some(&Value::Bool(true))
             || state.frozen.contains(&value.local().ok()?)
-            || object.site.get(ORIGIN) != Some(&Value::Bool(true))
-            || object.kind != "Instance" || !object.data.is_empty()
+            || !resource.owns(object) || !object.data.is_empty()
             || !object.pairs.is_empty() || object.default != Value::Nil
         {
             return None;
@@ -148,4 +153,24 @@ pub(crate) fn seed(state: &mut State, body: Value) -> Result<(), Failure> {
         resource.allocate(state, Some(&body))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_input_alias_keeps_its_origin_after_env_replacement() {
+        let mut state = State::default();
+        let input = Resource::Input.allocate(&mut state, Some(&Value::text("body"))).unwrap();
+        assert_eq!(Resource::recognize(&state, &input), Some(Resource::Input));
+
+        let fields = state.object(&input).unwrap().ivars.clone();
+        let (replacement, mut state) = state.allocate("Host::Rack::Input", "Instance", fields, vec![]);
+        state.bind_env(Value::text("rack.input"), replacement.clone(), true);
+        assert!(Resource::Input.owns(state.object(&input).unwrap()));
+        assert!(!Resource::Input.owns(state.object(&replacement).unwrap()));
+        assert_eq!(Resource::recognize(&state, &input), None);
+        assert_eq!(Resource::recognize(&state, &replacement), None);
+    }
 }

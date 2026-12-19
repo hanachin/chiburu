@@ -27,7 +27,7 @@ pub(crate) fn splat(m: &mut Machine, condition: &Value, stop: Option<usize>) -> 
     let (JumpIf, [result, _]) = (&jump.op, jump.args.as_ref()) else { return None };
     let taken = frame.flow.targets[pc + 5]?;
     let packed = base.checked_add(1)?;
-    if !m.rack_resources || m.array_callback_depth != 0 || m.contracts.is_none()
+    if m.array_callback_depth != 0 || m.contracts.is_none()
         || m.world.request_dispatch_changed || !frame.flow.valid || !frame.record.catch_handlers.is_empty()
         || *base <= 0 || base != dest || base != result || *source == packed || packed.checked_add(1)? != *temp
         || init.op != LoadNil || init.args.as_ref() != [packed]

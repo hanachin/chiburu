@@ -192,7 +192,7 @@ pub(crate) fn access_key(m: &mut Machine, class: &str, selector: &str, key: &Val
 /// Skip only the hit path. A miss can execute arbitrary Ruby code.
 pub(crate) fn apply(m: &mut Machine, call: &Call, record: &Record, flow: &Flow, registers: &mut [Value]) -> Option<usize> {
     let callback = m.region_materializations.is_some();
-    if !m.rack_resources || !m.source_transfers_enabled || m.stack.is_empty() || m.native_frame.is_some()
+    if m.contracts.is_none() || !m.source_transfers_enabled || m.stack.is_empty() || m.native_frame.is_some()
         || !m.world.dispatch_unchanged()
         || m.world.request_constants_changed || !m.world.request_lexical.is_empty() || !m.world.request_classes.is_empty()
         || callback && (!m.hash_callback || m.iterator_hash_source.is_none()

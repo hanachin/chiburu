@@ -280,7 +280,7 @@ enum Candidate {
 
 fn independent_result(m: &mut Machine, call: &Call, visits: &mut u64) -> Result<Value, &'static str> {
     let entry = call.entry.as_ref().ok_or("source summary: unnamed body")?;
-    if !m.rack_resources || m.contracts.is_none() || !m.world.dispatch_unchanged() {
+    if m.contracts.is_none() || !m.world.dispatch_unchanged() {
         return Err("source summary: dispatch contract unavailable");
     }
     if call.closure != Value::Nil || call.block != Value::Nil { return Err("source summary: closure or block"); }
@@ -429,7 +429,6 @@ fn a_new_pass_reuses_only_proofs_for_the_initialized_world() {
     };
     let probe_visits = |constants_changed| {
         let mut pass = source.fresh_analysis_pass();
-        pass.rack_resources = true;
         pass.contracts = Some(Contracts::new(world.clone()));
         pass.world.request_constants_changed = constants_changed;
         pass.pure_summaries.borrow_mut().independent_enabled = Some(true);

@@ -13,8 +13,7 @@ pub(crate) fn zero_offset(m: &mut Machine, call: &Call, record: &Record) -> bool
         [subject, offset] if *offset == Value::int(0) => subject,
         _ => return false,
     };
-    if !m.rack_resources
-        || call.entry.as_deref() != Some("Regexp#__search")
+    if call.entry.as_deref() != Some("Regexp#__search")
         || call.block != Value::Nil
         || call.closure != Value::Nil
         || !call.keywords.is_empty()

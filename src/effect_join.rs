@@ -65,12 +65,13 @@ pub(crate) struct Boundary {
 }
 
 impl Boundary {
+    fn can_suspend(m: &Machine) -> bool {
+        m.at_entry() || (m.array_callback_depth == 1 && m.native_frame.is_some() && m.iterator_return.is_none())
+    }
+
     pub(crate) fn new(m: &Machine, plan: &Plan, floor: usize, stop: Option<usize>) -> Option<Self> {
         let frame = m.stack.last()?;
-        if !m.rack_resources
-            || (m.array_callback_depth != 0
-                && !(m.array_callback_depth == 1 && m.native_frame.is_some() && m.iterator_return.is_none()))
-        {
+        if !Self::can_suspend(m) {
             return None;
         }
         let limit = stop.unwrap_or(frame.record.instructions.len() - 1);
@@ -133,9 +134,7 @@ impl Boundary {
         let frame = m.stack.last()?;
         let instruction = frame.record.instructions.get(frame.pc)?;
         let target = frame.pc + 1;
-        if !m.rack_resources
-            || (m.array_callback_depth != 0
-                && !(m.array_callback_depth == 1 && m.native_frame.is_some() && m.iterator_return.is_none()))
+        if !Self::can_suspend(m)
             || !matches!(instruction.op, Opcode::Send | Opcode::SendZero | Opcode::SendSelf | Opcode::SendSelfZero
                 | Opcode::SendBlock | Opcode::SendSelfBlock)
             || instruction.args.get(2).is_some_and(|encoded| *encoded >= 16)
@@ -923,7 +922,6 @@ mod tests {
                 "instructions": instructions}]
         })).unwrap();
         let mut machine = Machine::new(world).unwrap();
-        machine.rack_resources = true;
         let attempts = Rc::new(Cell::new(0));
         machine.native_admission.borrow_mut().extended_continuation_joins = Some(attempts.clone());
         machine.enter(Call {

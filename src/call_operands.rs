@@ -308,7 +308,6 @@ mod tests {
             let mut world = World::new(snapshot.clone()).unwrap();
             world.cache_analysis();
             let mut m = Machine::with_baseline(world.clone(), world).unwrap();
-            m.rack_resources = true;
             let (body, state) = m.state.allocate("Array", "Array", Default::default(), vec![]);
             let (receiver, state) = state.allocate(
                 "Example", "Instance", [("@body".into(), body)].into(), vec![],

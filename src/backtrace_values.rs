@@ -84,7 +84,7 @@ pub(crate) fn capture_with_prefix(
     let Value::Error { class, message, backtrace, identity, .. } = error else {
         return Ok(());
     };
-    let rescued = m.rack_resources && m.stack.iter().any(|frame| {
+    let rescued = m.stack.iter().any(|frame| {
         frame.flow.handler(&frame.record, frame.pc, &frame.handled, false, None).is_some()
     });
     if **identity == Value::Nil && (rescued
@@ -96,7 +96,7 @@ pub(crate) fn capture_with_prefix(
         m.state = state;
         **identity = fresh;
     }
-    if **backtrace != Value::Nil || !m.rack_resources {
+    if **backtrace != Value::Nil {
         return Ok(());
     }
     let observed = m.capture_iterator_backtrace || rescued;

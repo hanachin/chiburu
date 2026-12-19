@@ -219,11 +219,11 @@ impl Input {
         // A source outline can open the same independent native solve as the
         // entry queue. analyze_body builds a fresh frame and resets its
         // region materializations before binding the native arguments.
-        if !m.rack_resources || m.array_callback_depth != 0 || m.native_frame.is_some()
+        if !m.at_entry()
             || !m.world.dispatch_unchanged()
             || m.region_materializations.is_some() && (first != 0 || m.source_loop.is_some())
         {
-            return Err("outside request entry");
+            return Err("outside analysis entry");
         }
         let registry = m.recursive_methods.borrow();
         let function = registry.functions.get(first).ok_or("missing root")?;

@@ -151,7 +151,7 @@ pub(crate) fn freeze(m: &mut Machine, receiver: &Value) -> (Value, Option<Action
         forget_runtime_frozen(m);
         let shared = shared(m, receiver);
         let dynamic = may_be_frozen(m, &m.expressions.borrow(), receiver, 64);
-        if m.rack_resources || dynamic {
+        if m.building_graph() || dynamic {
             let event = if shared {
                 None
             } else {
@@ -205,7 +205,7 @@ pub(crate) fn change(m: &mut Machine, receiver: &Value, mode: Encoding) -> Resul
         return Ok((receiver.clone(), None));
     }
     if shared(m, receiver) {
-        if !m.rack_resources || m.pure_array_callback
+        if !m.building_graph() || m.pure_array_callback
             || (!m.state.escaped_bytes.contains(receiver)
                 && !m.expressions.borrow().may_alias_retagged_string(receiver))
         {

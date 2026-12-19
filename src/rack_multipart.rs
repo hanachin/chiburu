@@ -62,7 +62,7 @@ fn read_header(m: &mut Machine, key: &[u8]) -> Result<Value, Action> {
 pub(crate) fn send(m: &mut Machine, rid: u64, args: &[Value], destination: usize)
     -> Result<Option<Step>, Failure> {
     let [Value::Environment, Value::Class(params)] = args else { return Ok(None) };
-    if params.as_ref() != "Rack::Multipart::ParamList" || !m.rack_resources
+    if params.as_ref() != "Rack::Multipart::ParamList"
         || m.contracts.is_none() || !source_matches(m, rid, FACADE) {
         return Ok(None);
     }

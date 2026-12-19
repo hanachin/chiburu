@@ -171,7 +171,6 @@ pub(crate) fn result(
     enabled: Enabled,
 ) -> Result<Option<Value>, Failure> {
     if (!enabled.hash && !enabled.writer)
-        || !m.rack_resources
         || !m.source_transfers_enabled
         || m.native_frame.is_some()
         || m.projection_capture.is_some()

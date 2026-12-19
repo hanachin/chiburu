@@ -429,7 +429,6 @@ mod reference_join_tests {
         let (mut result, attempted, replayed) = with_reference_join_retry(|trial| {
             let mixed = trial.is_some();
             let mut entry = Machine::new(world.clone())?;
-            entry.rack_resources = true;
             entry.native_admission.borrow_mut().mixed_reference_attempts = trial;
             entry.enter(Call {
                 rid: 1, receiver: Value::Nil, args: vec![], closure: Value::Nil, block: Value::Nil,
@@ -1062,11 +1061,7 @@ fn analyze_entry(
             .ok_or("invalid native branch budget")?;
     }
     m.contracts = Some(contracts);
-    m.fresh_strings = true;
-    m.state
-        .frozen_bytes
-        .extend(["", "true", "false"].map(Value::text));
-    m.rack_resources = true;
+    m.rack_response_mode = Some(crate::rack_response::Mode::Direct);
     m.rack_binary = rack_binary;
     let body = crate::request_resources::body(&mut m.expressions.borrow_mut(), rack_binary);
     crate::request_resources::seed(&mut m.state, body)?;

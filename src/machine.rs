@@ -234,6 +234,15 @@ impl Activation {
     }
 }
 
+/// Only the symbolic work queue can consume ordered actions and Host calls.
+/// A summary must observe the source instructions that establish its dependencies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Execution {
+    Direct,
+    Summary,
+    Graph,
+}
+
 #[derive(Clone, Debug)]
 pub struct Machine {
     pub(crate) recursive_methods: Rc<RefCell<crate::recursive_methods::Registry>>,
@@ -283,10 +292,9 @@ pub struct Machine {
     pub effects: Vec<crate::plan::Effect>,
     pub expressions: crate::expr::SharedExpressions,
     pub fresh_strings: bool,
-    isolated_summary: bool,
+    execution: Execution,
     pub rack_binary: bool,
-    pub rack_resources: bool,
-    pub(crate) rack_response_mode: crate::rack_response::Mode,
+    pub(crate) rack_response_mode: Option<crate::rack_response::Mode>,
     pub nested_analysis_visits: u64,
     pub inlined_getters: u64,
     pub(crate) ivar_readers: im_rc::HashMap<u64, crate::ivar_getter::Reader>,
@@ -382,7 +390,7 @@ impl Machine {
             && self.outer_homes == other.outer_homes
             && self.rack_response_mode == other.rack_response_mode
             && self.fresh_strings == other.fresh_strings
-            && self.isolated_summary == other.isolated_summary
+            && self.execution == other.execution
             && self.rack_binary == other.rack_binary
             && self.source_transfers_enabled == other.source_transfers_enabled
             && self.pure_array_callback == other.pure_array_callback
@@ -494,10 +502,9 @@ impl Machine {
             effects: vec![],
             expressions: Default::default(),
             fresh_strings: false,
-            isolated_summary: false,
+            execution: Execution::Direct,
             rack_binary: false,
-            rack_resources: false,
-            rack_response_mode: Default::default(),
+            rack_response_mode: None,
             nested_analysis_visits: 0,
             inlined_getters: 0,
             ivar_readers,
@@ -517,15 +524,36 @@ impl Machine {
             region_materializations: None,
         }
     }
+
+    pub(crate) fn begin_graph(&mut self) {
+        if self.execution == Execution::Direct {
+            self.execution = Execution::Graph;
+            self.track_string_identity();
+        }
+    }
+
+    fn track_string_identity(&mut self) {
+        self.fresh_strings = true;
+        self.state.frozen_bytes.extend(["", "true", "false"].map(Value::text));
+    }
+
+    pub(crate) fn building_graph(&self) -> bool {
+        self.execution == Execution::Graph
+    }
+
+    /// Root plan, including its inlined callees. Outlined functions and loops own subplans.
+    pub(crate) fn at_entry(&self) -> bool {
+        self.array_callback_depth == 0 && self.native_frame.is_none()
+    }
+
     pub(crate) fn summary_probe(&self, node_budget: u64) -> Self {
         let mut world = self.world.clone();
         world.collect_probe_facts();
         let mut probe = Self::with_records(world, self.records.clone(), Default::default());
         probe.generated_code = self.generated_code.clone();
-        probe.isolated_summary = true;
+        probe.execution = Execution::Summary;
         probe.projection_capture = Some(Rc::new(RefCell::new(crate::projection_reads::Capture::summary())));
-        probe.fresh_strings = true;
-        probe.state.frozen_bytes.extend(["", "true", "false"].map(Value::text));
+        probe.track_string_identity();
         probe.region_materializations = Some(Default::default());
         probe.profile_run = self.profile_run.clone();
         probe.contracts = self.contracts.clone();
@@ -722,7 +750,7 @@ impl Machine {
         Ok(())
     }
     pub(crate) fn prune_call_frame(&mut self) -> Result<(), Failure> {
-        let Some(caller) = self.stack.last().filter(|_| self.rack_resources) else {
+        let Some(caller) = self.stack.last() else {
             return Ok(());
         };
         let live = self.register_liveness(caller);
@@ -1303,8 +1331,10 @@ impl Machine {
                 }
                 return crate::regexp_split::split_state(self, &args, destination);
             }
-            if self.rack_resources && class != "Hash" && closure.is_null()
-                && block == Value::Nil && keywords.is_empty()
+            // An isolated summary must see each source call. A projection
+            // can still record the table lookup and the delegated Hash access.
+            if self.execution != Execution::Summary && self.contracts.is_some()
+                && class != "Hash" && closure.is_null() && block == Value::Nil && keywords.is_empty()
                 && matches!((name, args.len()), ("[]" | "delete", 1) | ("[]=", 2))
                 && crate::hash_delegate_prefix::direct_receiver(self, &receiver, name)
             {
@@ -1337,17 +1367,13 @@ impl Machine {
                 return Ok(step);
             }
             if self.world.snapshot["core_methods"][key].as_u64() != Some(*rid) {
-                if self.rack_resources && closure.is_null() && block == Value::Nil && keywords.is_empty() {
+                if closure.is_null() && block == Value::Nil && keywords.is_empty() {
                     if let Some(step) = crate::ivar_getter::read_environment(self, *rid, &receiver, &args, destination)? {
                         return Ok(step);
                     }
                 }
                 let closure = self.saved_closure(closure, *rid, &receiver, true)?;
-                if self.rack_resources
-                    && args.is_empty()
-                    && block == Value::Nil
-                    && keywords.is_empty()
-                {
+                if args.is_empty() && block == Value::Nil && keywords.is_empty() {
                     if let Some((value, action)) = crate::ivar_getter::call_result(self, *rid, &receiver, &closure)? {
                         self.reload()?;
                         let caller = self.stack.last_mut().ok_or("getter continuation")?;
@@ -1497,7 +1523,7 @@ impl Machine {
         if name == "caller" && keywords.is_empty() && (matches!(&receiver, Value::Class(name) if name.as_ref() == "Kernel")
             || self.world.ancestor_chain(&class)?.iter().any(|owner| owner == "Kernel"))
         {
-            if self.isolated_summary { return Err("caller needs the source invocation stack".into()); }
+            if self.execution == Execution::Summary { return Err("caller needs the source invocation stack".into()); }
             crate::dynamic::verify(self, &class, name, implicit)?;
             return crate::backtrace_values::caller(self, &args, destination);
         }
@@ -4603,7 +4629,7 @@ impl Machine {
                 }
             }
             let finished = self.stack.pop().unwrap();
-            if self.rack_resources && finished.record.children.is_empty() {
+            if finished.record.children.is_empty() {
                 // A frame with no nested code cannot be retained by a closure
                 // it created. The return/handler decision above has finished.
                 self.state.heap.remove(&finished.frame.local()?);

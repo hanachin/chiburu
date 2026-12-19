@@ -78,7 +78,7 @@ pub(crate) fn send(
     implicit: bool,
     destination: usize,
 ) -> Result<Option<Step>, Failure> {
-    if !m.rack_resources || !matches!(receiver, Value::Local(_)) {
+    if !matches!(receiver, Value::Local(_)) {
         return Ok(None);
     }
     let id = receiver.local()?;
@@ -86,8 +86,7 @@ pub(crate) fn send(
         return Ok(None);
     }
     let o = m.state.heap.get(&id).ok_or("Rack input object")?.clone();
-    if o.class != "Host::Rack::Input"
-        || o.kind != "Instance"
+    if !crate::request_resources::Resource::Input.owns(&o)
         || !matches!(name, "read" | "gets" | "each" | "rewind" | "close")
     {
         return Ok(None);

@@ -24,6 +24,14 @@ Ruby code can redefine core methods during initialization. In [src/admission.rs]
 
 Ruby runs top-level gem and application code during [initialization](mruby.md). Rust's `Machine` starts from that state and examines instructions reachable from request handling at build time. No request samples enter type inference.
 
+### Ruby analysis and Rack I/O
+
+Consider a method that returns `flag ? 2 : 1`. When both paths return immediately, [local_join.rs](../src/local_join.rs) can combine them into one expression that selects an integer. The same checks apply to a Ruby method and a Rack application. If the integer is the final application result, response validation rejects it because Rack requires a three-element tuple.
+
+- **Ruby analysis** uses dispatch, types, identity, live values, exceptions and writes to determine which optimizations apply. [admission.rs](../src/admission.rs) checks the relevant method definitions before substituting a built-in operation.
+- **Execution order** is represented in the control-flow graph. `symbolic::analyze` can record host calls and shared string writes where they must execute. A [pure call probe](../src/pure_summaries.rs) tracks the reads on which its result depends and rejects candidates that require runtime effects.
+- **Rack I/O** has separate input and output checks. [request_resources.rs](../src/request_resources.rs) records the origin of the input object. [rack_response.rs](../src/rack_response.rs) converts the result when the application exits. Blocks and outlined functions can inherit the input while returning Ruby values and exceptions to their callers.
+
 ## What the analyzer tracks
 
 Most of the Rust analysis modules sit directly under [src/](../src/). These files describe different aspects of the same request.

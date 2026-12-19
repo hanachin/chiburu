@@ -93,7 +93,7 @@ pub(crate) fn apply(m: &mut Machine, stop: Option<usize>, effects: bool, actions
     let pc = frame.pc;
     let native = m.native_frame.is_some();
     if !native && (!effects || !m.fresh_strings || m.pure_array_callback)
-        || !m.source_transfers_enabled || !m.rack_resources || !frame.flow.valid || frame.fresh_split.is_some()
+        || !m.source_transfers_enabled || !frame.flow.valid || frame.fresh_split.is_some()
         || m.projection_capture.is_some() || m.handler_arrival.is_some()
         || !frame.handled.is_empty() || !frame.exception_contexts.is_empty()
         || !frame.record.instructions.get(pc).is_some_and(|row| matches!(row.op,

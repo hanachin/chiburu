@@ -984,8 +984,7 @@ fn independent(m: &Machine, call: &Call) -> bool {
 }
 
 fn independent_source(m: &Machine, call: &Call) -> bool {
-    m.rack_resources
-        && call.block == Value::Nil
+    call.block == Value::Nil
         && call.closure == Value::Nil
         && call.keywords.is_empty()
         && (matches!(call.receiver, Value::Saved(_) | Value::Class(_))
@@ -1531,7 +1530,7 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
     let Some(record) = m.records.get(&call.rid) else { return Ok(None) };
     let active = crate::control_context::active(&m.stack);
     let writes_receiver = record.instructions.iter().any(|ins| ins.op == Opcode::SetIvar);
-    let eligible = m.environment_projections && m.rack_resources
+    let eligible = m.environment_projections
         && call.closure == Value::Nil && call.block == Value::Nil && call.keywords.is_empty()
         && (active == Value::Nil || active_exception_argument(m, &call.args, &active).is_some());
     let receiver = m.state.object(&call.receiver).ok().filter(|object| object.kind == "Instance");
@@ -2173,10 +2172,10 @@ fn invoke_with_encoding(
                 record.symbols.iter().any(|symbol| symbol == "force_encoding"));
             let kind = match kind {
                 Kind::Bytes { types, .. } | Kind::BytesWithRuntimeEncoding { types, .. }
-                    if recursive && m.rack_resources && !m.pure_array_callback && uses_retag
+                    if recursive && !m.pure_array_callback && uses_retag
                         && types.contains(Types::BYTES) => Kind::RetaggableBytes(types),
                 Kind::BytesWithRuntimeEncoding { types: Types::BYTES, .. }
-                    if recursive && m.rack_resources && !m.pure_array_callback => Kind::RetaggableBytes(Types::BYTES),
+                    if recursive && !m.pure_array_callback => Kind::RetaggableBytes(Types::BYTES),
                 other => other,
             };
             (kind, argument, allocate)
@@ -3109,7 +3108,7 @@ fn build(caller: &mut Machine, first: usize) -> Result<(), Failure> {
         let decision = cache.borrow_mut().groups.store(caller, input, charged, restart::Reads::recorded(caller));
         caller.profile_run.restart_build(record, decision, charged);
     } else if let Some(reason) = ineligible {
-        if charged >= restart::MIN_VISITS || !matches!(reason, "nested solve" | "outside request entry") {
+        if charged >= restart::MIN_VISITS || !matches!(reason, "nested solve" | "outside analysis entry") {
             caller.profile_run.restart_build(record, reason, charged);
         }
     } else if result.is_err() {
@@ -4193,7 +4192,6 @@ mod tests {
             ]}]
         })).unwrap();
         let mut m = Machine::new(world).unwrap();
-        m.rack_resources = true;
         let call = Call { rid: 7, receiver: Value::Class("Example".into()), args: vec![],
             closure: Value::Nil, block: Value::Nil, entry: Some("Example#result".into()),
             keywords: vec![], destination: 0 };

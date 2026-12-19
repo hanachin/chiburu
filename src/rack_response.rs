@@ -6,6 +6,7 @@ use crate::{
     ids::NodeId,
     machine::{Call, Completion, Machine, Step},
     opcode::Opcode,
+    plan::{Node, Plan},
     value::Value,
     wit_values::HeaderValue,
 };
@@ -13,17 +14,66 @@ use crate::{
 const ADAPTER: &str = "Host::Rack::Application#call";
 const CODEC: &str = "Host::Rack::ApplicationCodec";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
-    #[default]
     Direct,
     Adapter { header_each: usize, headers: Option<NodeId> },
     Encoded(NodeId),
 }
 
+/// Native functions and iterator bodies inherit request inputs but return Ruby values.
+pub(crate) fn mode(m: &Machine) -> Option<Mode> {
+    m.rack_response_mode.filter(|_| m.at_entry())
+}
+
+pub(crate) fn finish(
+    plan: &mut Plan, slot: NodeId, mut m: Machine, mode: Mode, completion: Completion,
+) -> Result<(), Failure> {
+    if !m.effects.is_empty() {
+        return Err("application effects not lowered".into());
+    }
+    if let Completion::Return(_) = &completion {
+        match mode {
+            Mode::Encoded(event) => {
+                plan.nodes[slot.0 as usize] = Node::RackResult(event);
+                return Ok(());
+            }
+            Mode::Adapter { .. } => return Err("Rack adapter returned without encoding".into()),
+            Mode::Direct => {}
+        }
+    }
+    let responses = match completion {
+        Completion::Return(value) => crate::response_values::normalize(&mut m, &value)?,
+        Completion::Raise(_) => Vec::new(),
+        Completion::Control(_) => return Err("unhandled application control transfer".into()),
+    };
+    let mut candidate = slot;
+    for (checks, response) in responses {
+        let mut leaf = candidate;
+        let mut chain = Vec::with_capacity(checks.len());
+        for test in checks {
+            let yes = plan.push(Node::Response);
+            chain.push((leaf, test, yes));
+            leaf = yes;
+        }
+        plan.rack_responses.insert(leaf.0 as usize, Some(response));
+        plan.nodes[leaf.0 as usize] = Node::Response;
+        if chain.is_empty() {
+            return Ok(());
+        }
+        let no = plan.push(Node::Response);
+        for (at, test, yes) in chain {
+            plan.nodes[at.0 as usize] = Node::Branch { test, yes, no };
+        }
+        candidate = no;
+    }
+    plan.rack_responses.insert(candidate.0 as usize, None);
+    plan.nodes[candidate.0 as usize] = Node::Response;
+    Ok(())
+}
+
 pub(crate) fn uncaught_error(m: &Machine) -> bool {
-    m.rack_resources && m.array_callback_depth == 0 && m.native_frame.is_none()
-        && m.rack_response_mode == Mode::Direct && m.effects.is_empty()
+    mode(m) == Some(Mode::Direct) && m.effects.is_empty()
         && m.stack.iter().all(|frame| {
             frame.record.catch_handlers.is_empty() && frame.exception_contexts.is_empty()
                 && !matches!(frame.return_to, crate::machine::ReturnTo::DefinedMethod(_))
@@ -80,7 +130,7 @@ pub(crate) fn start(m: &mut Machine, response: &Value) -> Result<bool, Failure> 
     let frame = m.stack.last_mut().ok_or("Rack response continuation missing")?;
     frame.pc = pc;
     frame.registers[result] = response.clone();
-    m.rack_response_mode = Mode::Adapter { header_each, headers: None };
+    m.rack_response_mode = Some(Mode::Adapter { header_each, headers: None });
     Ok(true)
 }
 
@@ -89,7 +139,7 @@ pub(crate) fn snapshot_headers(
     receiver: &Value,
     destination: usize,
 ) -> Result<Option<Step>, Failure> {
-    let Mode::Adapter { header_each, headers: None } = m.rack_response_mode else { return Ok(None) };
+    let Some(Mode::Adapter { header_each, headers: None }) = mode(m) else { return Ok(None) };
     if !m.stack.last().is_some_and(|frame|
         frame.entry.as_deref() == Some(ADAPTER) && frame.pc == header_each)
     {
@@ -130,7 +180,7 @@ pub(crate) fn encode(
     args: &[Value],
     destination: usize,
 ) -> Result<Option<Step>, Failure> {
-    let Mode::Adapter { headers, .. } = m.rack_response_mode else { return Ok(None) };
+    let Some(Mode::Adapter { headers, .. }) = mode(m) else { return Ok(None) };
     if *receiver != Value::Class(CODEC.into())
         || name != "encode"
         || m.stack.last().and_then(|frame| frame.entry.as_deref()) != Some(ADAPTER)

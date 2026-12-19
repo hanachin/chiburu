@@ -28,7 +28,7 @@ pub(crate) fn send(
     m: &mut Machine, receiver: &Value, owner: &str, name: &str,
     args: &[Value], implicit: bool, destination: usize,
 ) -> Result<Option<Step>, Failure> {
-    if !m.rack_resources || owner != "String" || name != OPERATION || !args.is_empty()
+    if !m.building_graph() || owner != "String" || name != OPERATION || !args.is_empty()
         || expr::types(receiver) != Some(Types::BYTES)
         || VmPolicy::configured() != VmPolicy::Experiments
         || std::env::var_os("CHIBURU_RETURNING_STRING").as_deref() != Some("1".as_ref())

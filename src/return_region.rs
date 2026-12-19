@@ -141,8 +141,7 @@ impl Output {
 }
 
 pub(crate) fn candidate<'a>(m: &Machine, call: &'a Call) -> Option<Target<'a>> {
-    if !m.rack_resources
-        || m.array_callback_depth != 0
+    if m.array_callback_depth != 0
         || call.closure != Value::Nil
         || !call.keywords.is_empty()
         || crate::activation_cycles::reenters(

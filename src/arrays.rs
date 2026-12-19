@@ -795,13 +795,13 @@ pub fn send(
                 initial.clone()
             } else {
                 let result = string_fold(m, r, initial, encoding, false)?;
-                if m.rack_resources && !m.pure_array_callback {
+                if m.building_graph() && !m.pure_array_callback {
                     return ordered_fold(m, result, destination);
                 }
                 result
             }
         }
-        ("reverse_each", [], false) if m.rack_resources
+        ("reverse_each", [], false) if m.building_graph()
             && matches!(block, Value::Block { rid, strict: false, .. }
                 if m.records.get(rid).is_some_and(|r| r.instructions.iter().any(|row| row.op == Opcode::ReturnBlock))) =>
         {
@@ -825,7 +825,7 @@ pub fn send(
             }
             let valid = m.expressions.borrow().element_valid(receiver);
             if matches!(name, "map" | "collect")
-                && m.rack_resources
+                && m.building_graph()
                 && (m.array_callback_depth == 0 || crate::return_region::native_body(m))
                 && indexes_call_result(m, block)
             {
@@ -833,13 +833,13 @@ pub fn send(
                     m, r, block, name, (element, encoding), destination,
                 ).map(Some);
             }
-            if name == "each" && m.rack_resources && writes_collection(m, block) {
-                let target = captured_collection(m, block, "Hash")?;
-                return crate::host_each::analyze(
-                    m, r, block, target, element, encoding, valid, destination,
-                ).map(Some);
-            }
-            if name == "each" && m.rack_resources {
+            if name == "each" && m.building_graph() {
+                if writes_collection(m, block) {
+                    let target = captured_collection(m, block, "Hash")?;
+                    return crate::host_each::analyze(
+                        m, r, block, target, element, encoding, valid, destination,
+                    ).map(Some);
+                }
                 // An outer Hash passed to a Ruby helper can be mutated by
                 // the callee. Preserve the collector across iterations.
                 if let Some(target) = captured_collection_where(m, block, "Hash", passes_capture)? {
@@ -857,23 +857,15 @@ pub fn send(
                         m, r, block, Some(target), element, encoding, valid, destination,
                     ).map(Some);
                 }
-            }
-            if name == "each" && element == Types::BYTES {
-                if m.rack_resources {
+                if element == Types::BYTES {
                     if let Some(target) = crate::host_each::target(m, block)? {
                         return crate::host_each::analyze(
-                            m,
-                            r,
-                            block,
-                            Some(target),
-                            element,
-                            encoding,
-                            valid,
-                            destination,
-                        )
-                        .map(Some);
+                            m, r, block, Some(target), element, encoding, valid, destination,
+                        ).map(Some);
                     }
                 }
+            }
+            if name == "each" && element == Types::BYTES {
                 if let (Some(encoding), Some(captured)) = (encoding, captured_array(m, block)?) {
                     carry_array(m, r.clone(), block, captured, encoding, valid)?;
                     return returning(m, r, destination);
@@ -895,7 +887,7 @@ pub fn send(
             }
             let checked_map = (name == "map" || name == "collect"
                 && matches!(block, Value::Symbol(name) if matches!(name.as_ref(), "bytesize" | "to_i")))
-                && m.array_callback_depth == 0 && m.rack_resources;
+                && m.array_callback_depth == 0 && m.building_graph();
             if checked_map {
                 verify(m, "Array", "<<", false)?;
                 verify(m, "Array", "block_given?", true)?;
@@ -950,7 +942,7 @@ pub fn send(
             if let Some(failure) = body.failure {
                 return checked_map_result(m, result, failure, name, destination, !m.pure_array_callback);
             }
-            if mode == Iteration::Map && m.rack_resources && !m.pure_array_callback
+            if mode == Iteration::Map && m.building_graph() && !m.pure_array_callback
                 && matches!(block, Value::Symbol(name) if matches!(name.as_ref(), "bytesize" | "to_i"))
             {
                 return ordered_fold(m, result, destination);

@@ -123,7 +123,7 @@ pub(crate) fn intrinsic_block_given(m: &mut Machine, receiver: &Value) -> bool {
 pub(crate) struct Cache(RefCell<HashMap<(usize, bool), Option<Rc<Prefix>>>>);
 
 fn guard_setup(m: &mut Machine, call: &Call, record: &Rc<Record>, flow: &Flow) -> Option<Rc<crate::call_operands::Setup>> {
-    if !flow.valid || !m.source_transfers_enabled || !m.rack_resources || m.contracts.is_none()
+    if !flow.valid || !m.source_transfers_enabled || m.contracts.is_none()
         || m.stack.is_empty() || m.native_frame.is_some() || m.projection_capture.is_some()
         || call.entry.is_none() || call.block != Value::Nil || call.closure != Value::Nil || !call.keywords.is_empty()
         || !record.children.is_empty() || !record.catch_handlers.is_empty() || !(1..=31).contains(&call.args.len())

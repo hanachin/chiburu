@@ -273,7 +273,7 @@ pub(crate) fn instance_reader(m: &mut Machine, receiver: &Value, name: &str, imp
 pub(crate) fn class_reader(
     m: &mut Machine, receiver: &Value, selector: &str,
 ) -> Result<Option<Value>, Failure> {
-    if !m.rack_resources || m.contracts.is_none() || m.native_frame.is_some()
+    if m.contracts.is_none() || m.native_frame.is_some()
         || m.projection_capture.is_some() || !m.world.dispatch_unchanged()
     {
         return Ok(None);

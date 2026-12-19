@@ -804,7 +804,7 @@ fn execute(m: &mut Machine, limit: usize, stop: Option<usize>, project_inside: b
         // An unknown branch leaves the machine untouched for the work queue.
         let destination = if let Operation::Branch(branch) = operation {
             let Some(destination) = branch.destination(|slot| a.registers.get(slot).map(|value| m.resolve(value)), pc) else { break; };
-            if m.rack_resources && destination <= pc { break; }
+            if destination <= pc { break; }
             branch.observe(m, pc, destination);
             Some(destination)
         } else { None };
@@ -1499,7 +1499,6 @@ mod tests {
     fn jumps_preserve_the_work_queues_next_boundary() {
         let mut m = machine(&[("JMP",vec![2]),("NOP",vec![]),("NOP",vec![]),
             ("LOADTRUE",vec![1]),("JMPIF",vec![1,-4])]);
-        m.rack_resources = true;
         assert_eq!(compare(&mut m,32,Some(1)),1);
         assert_eq!(m.stack[0].pc,3);
         assert_eq!(compare(&mut m,32,None),1);

@@ -18,7 +18,7 @@ impl Prefix {
     pub(crate) fn candidate(machine: &Machine, call: &Call) -> Option<(Self, Call)> {
         if call.args.len() != 1 || call.entry.is_none() || !matches!(call.receiver, Value::Local(_))
             || call.closure != Value::Nil || call.block != Value::Nil
-            || !call.keywords.is_empty() || !machine.rack_resources
+            || !call.keywords.is_empty()
             || machine.native_frame.is_some() || machine.array_callback_depth != 0
             || machine.stack.iter().any(|frame| frame.record.id == call.rid)
         {

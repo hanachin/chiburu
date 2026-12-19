@@ -18,7 +18,7 @@ pub(crate) fn send(
             if name.as_ref() == "+" => Some(initial),
         _ => return Ok(None),
     };
-    if !m.rack_resources || m.contracts.is_none() {
+    if m.contracts.is_none() {
         return Ok(None);
     }
     let Ok(object) = m.state.object(receiver) else { return Ok(None) };

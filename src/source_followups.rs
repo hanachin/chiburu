@@ -543,12 +543,17 @@ mod tests {
             let followups = Followups(Followups::select(&Followup::ADDITIONAL, "boolean_negation"));
             assert!(followups.next(&mut m, (7, 0), 1, Some(1), false).unwrap().is_none());
             let mut ordinary = m.clone();
+            // Dispatch the reference call without folding the overridden reader.
+            ordinary.ivar_readers.clear();
             let expected = ordinary.step().unwrap();
             let continued = followups.next(&mut m, (7, 0), 1, None, false).unwrap();
             if overridden {
                 assert!(matches!(expected, Step::Call(call) if call.rid == 8));
                 assert!(continued.is_none());
                 assert_eq!(m.stack[0].pc, 1);
+                assert!(matches!(m.step().unwrap(), Step::Continue));
+                assert_eq!(m.inlined_getters, 1);
+                assert_eq!(m.stack[0].registers[1], Value::Bool(true));
             } else {
                 assert!(matches!(expected, Step::Continue));
                 assert!(matches!(continued, Some(("boolean_negation", None))));
