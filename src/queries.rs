@@ -303,8 +303,18 @@ pub(crate) fn regexp_site<'a>(
         .ok_or("regexp literal source must be static")?;
     let flags = flags.small()?;
     let a = m.stack.last().ok_or("regexp literal frame")?;
-    let ins = &a.record.instructions[a.pc];
-    let rid = a.record.id;
+    if *block != Value::Nil || arena.literal_bytes(argument_token).as_deref() != Some(token.as_bytes()) {
+        return Err("regexp literal structural site mismatch".into());
+    }
+    check_regexp_site(m, &a.record, a.pc, name, flags, token)?;
+    Ok(Some((source, bytes, flags)))
+}
+
+pub(crate) fn check_regexp_site(
+    m: &Machine, record: &crate::flow::Record, pc: usize, name: &str, flags: i64, token: &str,
+) -> Result<(), Failure> {
+    let ins = &record.instructions[pc];
+    let rid = record.id;
     let mut sites = m.world.snapshot["source_query_sites"]
         .as_array()
         .ok_or("regexp literal metadata")?
@@ -329,12 +339,10 @@ pub(crate) fn regexp_site<'a>(
         || site["source_path"] != m.world.snapshot["source_record_paths"][rid.to_string()]
         || !matches!(ins.op, Opcode::Send | Opcode::SendSelf)
         || ins.args.get(2) != Some(&3)
-        || ins.args.get(1).and_then(|index| a.record.symbols.get(*index as usize))
+        || ins.args.get(1).and_then(|index| record.symbols.get(*index as usize))
             .map(String::as_str) != Some(name)
-        || arena.literal_bytes(argument_token).as_deref() != Some(token.as_bytes())
-        || *block != Value::Nil
     {
         return Err("regexp literal structural site mismatch".into());
     }
-    Ok(Some((source, bytes, flags)))
+    Ok(())
 }

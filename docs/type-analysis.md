@@ -216,7 +216,19 @@ For Rack middleware and Sinatra filters, the analyzer inspects the Ruby method b
 
 [src/runtime_classes.rs](../src/runtime_classes.rs) assigns two runtime tags to direct subclasses of Hash. For classes delegating key operations to `super`, it prefers a class using the same conversion for reads and writes. For nested hashes, it considers classes whose own methods only return `self` without arguments. Each tag requires a unique candidate. The analyzer checks the contents on allocation and writes, and resolves calls using the actual Ruby definitions.
 
-Rack header access and HEAD responses use these same rules. For methods that read the request environment, the analyzer follows delegated calls to discover the keys actually read. HTTP input and output and wire decoding have separate contracts. The [query](../src/rack_query.rs), [multipart](../src/rack_multipart.rs), and [Forwarded](../src/rack_forwarded.rs) decoders check the relevant Ruby code before using their specialized implementations.
+Rack header access and HEAD responses use these same rules. For methods that read the request environment, the analyzer follows delegated calls to discover the keys actually read. HTTP input and output, [query](../src/rack_query.rs) decoding and [multipart](../src/rack_multipart.rs) decoding have separate contracts.
+
+### Loops that consume strings
+
+`Rack::Utils.forwarded_values` reads names and values from the HTTP `Forwarded` header. Rack's Ruby code defines the allowed names, quoting rules and limits on parameters and escapes. [Loop analysis](../src/text_loop.rs) reads the method body selected by ordinary dispatch, joins register types across iterations and translates branches, nested loops and early returns into [structured Wasm](../src/wasm/text_loop.rs).
+
+This lowering handles methods taking one String or `nil` and mutating only locally created strings, arrays and hashes. A method can return an array of strings, a hash or `nil`. For a hash, the caller must use the result only in an [immediate lookup](../src/hash_keys.rs) such as `&.[](:host)` with a known Symbol. Unsupported operations or control flow leave the method to ordinary analysis.
+
+[Scalar replacement](../src/wasm/text_loop/spans.rs) tracks which registers refer to the same string and which registers later instructions read. Where safe, it represents strings by [byte ranges and encodings](strings.md#character-and-byte-positions) and stores the values in `(groups[key] ||= []) << value` as a list of ranges per key. It retains objects when identity matters, for example when code mutates a string after inserting it into an array.
+
+For example, `forwarded_values(header)&.[](:host)` returns `nil` for `host=a;bad=x` because Rack rejects the unknown name `bad`. The loop keeps scanning after the first `host`. Within a RubyState the generated code compares input encodings and bytes before reusing a private result. For request fields whose contents cannot change, a reference comparison replaces the byte comparison. Each successful lookup returns a fresh array and strings.
+
+### Encodings of strings on the heap
 
 [src/heap_strings.rs](../src/heap_strings.rs) tracks the possible encodings of strings stored in shared arrays, hashes, function arguments and return values. If these facts narrow the possible encodings at a read, `heap_encoding_replay` can analyze the entry once more after convergence. The compiler accepts the result only if no unresolved dependencies remain and the observed encodings stay within the inferred bounds.
 

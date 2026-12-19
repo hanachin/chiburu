@@ -455,10 +455,10 @@ pub enum Expr {
         from: u8,
         to: Option<u8>,
     },
-    RackForwarded {
-        header: Value,
-        token: u8,
-        encoding: Option<Encoding>,
+    TextLoop {
+        input: Value,
+        program: Rc<crate::text_loop::Program>,
+        key: u32,
     },
     TableSubstitute {
         value: Value,
@@ -741,7 +741,7 @@ impl Expr {
                 visit(subject);
                 visit(spans);
             }
-            Self::RackForwarded { header, .. } => visit(header),
+            Self::TextLoop { input, .. } => visit(input),
             Self::StackPush { stack, item } => {
                 visit(stack);
                 visit(item);
@@ -1964,7 +1964,7 @@ impl Expressions {
         match &self.nodes[id.0 as usize] {
             Expr::StringUnits { value, mode } =>
                 *mode != StringUnitKind::Character || self.known_valid(value),
-            Expr::Split { .. } | Expr::SplitFields { .. } | Expr::RackForwarded { .. }
+            Expr::Split { .. } | Expr::SplitFields { .. } | Expr::TextLoop { .. }
             | Expr::Apply { op: PureOp::StringSplitLimit, .. } => true,
             Expr::ArrayParameter { valid, .. } => *valid,
             Expr::ArrayLiteral { items } => items
@@ -2182,10 +2182,7 @@ impl Expressions {
             Expr::Fold { initial, .. } => self.element(initial),
             Expr::Split { value, .. } => Some((Types::BYTES, self.encoding(value))),
             Expr::SplitFields { encoding, .. } => Some((Types::BYTES, Some(*encoding))),
-            Expr::RackForwarded { encoding, .. } => Some((
-                Types::BYTES,
-                encoding.filter(|mode| *mode == Encoding::Binary),
-            )),
+            Expr::TextLoop { program, .. } => Some((Types::BYTES, program.binary.then_some(Encoding::Binary))),
             Expr::Iterate {
                 array, body, mode, ..
             } => match mode {

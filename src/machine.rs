@@ -941,13 +941,6 @@ impl Machine {
         } else {
             args
         };
-        // A projected receiver still uses the same checked wire decoder.
-        // Its environment read participates in ordinary dependency discovery.
-        if name == "get_http_forwarded" && block == Value::Nil && keywords.is_empty() {
-            if let Some(step) = crate::rack_forwarded::send(self, &receiver, name, implicit, &args, destination)? {
-                return Ok(step);
-            }
-        }
         if name == "hexdigest" && keywords.is_empty() && block == Value::Nil {
             if let Some(step) = crate::extension_adapters::hexdigest(self, &receiver, &args, implicit, destination)? {
                 return Ok(step);
@@ -1280,6 +1273,12 @@ impl Machine {
             }
         }
         if let Some((rid, closure, key)) = &found {
+            if args.len() == 1 && closure.is_null() && block == Value::Nil && keywords.is_empty()
+            {
+                if let Some(step) = crate::text_loop::send(self, *rid, &class, &args[0], destination)? {
+                    return Ok(step);
+                }
+            }
             if class == "Rack::QueryParser" && closure.is_null() && keywords.is_empty()
                 && matches!(key.as_str(), "Rack::QueryParser#each_query_pair" | "Rack::QueryParser#parse_query_pairs")
             {

@@ -39,3 +39,18 @@ Dir.mktmpdir('chiburu-delegates') do |dir|
   system(ENV.fetch('NODE', 'node'), File.join(__dir__, 'check.mjs'), release, exception: true)
   puts "Delegate analysis visits per pass: #{visits.join(', ')}"
 end
+
+Dir.mktmpdir('chiburu-request-headers') do |dir|
+  capture = {gemfile: File.join(RackRelease::ROOT, 'examples/sinatra-blog/Gemfile'),
+             preload_constants: %w[Rack::Request]}
+  release = RackRelease.build(File.join(__dir__, 'headers.rb'), dir,
+    environment: {'CHIBURU_BUILD_OPTIONS' => JSON.generate(capture: capture)})
+  system(ENV.fetch('NODE', 'node'), File.join(__dir__, 'headers.mjs'), release, exception: true)
+end
+
+%w[words rows].each do |fixture|
+  Dir.mktmpdir('chiburu-text-loops') do |dir|
+    release = RackRelease.build(File.join(__dir__, "#{fixture}.rb"), dir)
+    system(ENV.fetch('NODE', 'node'), File.join(__dir__, "#{fixture}.mjs"), release, exception: true)
+  end
+end

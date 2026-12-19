@@ -84,6 +84,7 @@ impl Transfers<'_> {
 mod frozen_literals;
 mod js_text;
 mod array_tuples;
+mod text_loop;
 mod request_index;
 use frozen_literals::FrozenLiterals;
 
@@ -164,7 +165,7 @@ pub(crate) struct Emitter<'a> {
     pub(crate) needs_bulk_substitution: bool,
     needs_compact_substitution: bool,
     needs_hex_substitution: bool,
-    needs_rack_forwarded: bool,
+    text_loops: HashMap<(std::rc::Rc<crate::text_loop::Program>, bool), usize>,
     needs_ascii_string_ops: bool,
     needs_request_body: bool,
     unicode_case_modes: [bool; 2],
@@ -315,7 +316,7 @@ impl<'a> Emitter<'a> {
             needs_bulk_substitution: false,
             needs_compact_substitution: false,
             needs_hex_substitution: false,
-            needs_rack_forwarded: false,
+            text_loops: HashMap::new(),
             needs_ascii_string_ops: false,
             needs_request_body: false,
             unicode_case_modes: [false; 2],
@@ -1673,13 +1674,16 @@ impl<'a> Emitter<'a> {
                     format!("(call $ascii_count {value} (i32.const {from}))")
                 }
             }
-            Expr::RackForwarded { header, token, .. } => {
-                self.needs_arrays = true;
-                self.needs_rack_forwarded = true;
-                format!(
-                    "(call $rack_forwarded {} (i32.const {token}))",
-                    self.value(&header)?
-                )
+            Expr::TextLoop { input, program, key } => {
+                // The field is memoized once per RubyState. Content writes
+                // require a byte snapshot comparison. A retag alone is
+                // detected by comparing the current encoding on each hit.
+                let stable = {
+                    let arena = self.expressions();
+                    !arena.shared_string_writes && crate::branch_facts::field(&arena, &input).is_some()
+                };
+                let function = self.text_loop(program, stable)?;
+                format!("(call $text_loop{function} {} (i32.const {key}))", self.value(&input)?)
             }
             Expr::HexSubstitute { value } => {
                 self.needs_arrays = true;
@@ -3633,8 +3637,8 @@ fn lower_with_facts<'a>(
         if js_request_fields { request_field_checks.push_str("))"); }
     }
     let env_fields_bytes = e.input_fields.len() * 4;
-    let forwarded_bytes = if e.needs_rack_forwarded { 4 } else { 0 };
-    let env_values_bytes = (env_fields_bytes + forwarded_bytes).next_multiple_of(8);
+    let text_cache_bytes = 8 * e.text_loops.len();
+    let env_values_bytes = (env_fields_bytes + text_cache_bytes).next_multiple_of(8);
     let request_body_bytes = if e.needs_request_body { 16 } else { 0 };
     let string_view_tail = needs_views.then_some(lookup_scratch + table_bytes + env_values_bytes + request_body_bytes + reply_scratch + case_bytes);
     // String payloads in this prefix are immutable compiler data. Finalize
@@ -3703,13 +3707,12 @@ fn lower_with_facts<'a>(
     }
     if env_fields_bytes != 0 {
         data.push_str(&format!("(global $env_values i32 (i32.const {env_values}))\n"));
-        let initialized_bytes = if e.needs_rack_forwarded { env_fields_bytes } else { env_values_bytes };
+        let initialized_bytes = if text_cache_bytes != 0 { env_fields_bytes } else { env_values_bytes };
         crate::frame_files::active(&mut data, env_values, &vec![0xff; initialized_bytes]);
     }
-    if e.needs_rack_forwarded {
-        // The request cache pointer starts zeroed, after the env fields.
-        let forwarded_cache = env_values + env_fields_bytes;
-        data.push_str(&format!("(global $forwarded_cache i32 (i32.const {forwarded_cache}))\n"));
+    if text_cache_bytes != 0 {
+        let text_cache = env_values + env_fields_bytes;
+        data.push_str(&format!("(global $text_cache i32 (i32.const {text_cache}))\n"));
     }
     if e.needs_request_body {
         // Match the borrowed String layout, including its initially empty
@@ -3966,7 +3969,6 @@ fn lower_with_facts<'a>(
  {first_substitution}
  {table_substitution}
  {hex_substitution}
- {rack_forwarded}
  {ascii_string_ops}{string_boundaries}{string_repeat}
  {unicode_case}
  {string_dump}{string_inspect}{ascii_case_variants}{sha256}{string_units}{string_unit_array}{string_web}{string_split}
@@ -4220,11 +4222,6 @@ fn lower_with_facts<'a>(
         },
         string_dump = if e.needs_string_dump || e.needs_string_inspect {
             include_str!("string_dump.wat")
-        } else {
-            Code::new()
-        },
-        rack_forwarded = if e.needs_rack_forwarded {
-            include_str!("rack_forwarded.wat")
         } else {
             Code::new()
         },

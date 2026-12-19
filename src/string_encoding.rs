@@ -378,6 +378,22 @@ pub(crate) fn validate_bytes(m: &Machine, subject: &Value) -> Result<Option<Step
     }
 }
 
+/// A string operation guarded by an input nil check has just one
+/// exceptional edge. Never test the encoding of an absent input.
+pub(crate) fn checked_optional_result(
+    m: &Machine,
+    subject: &Value,
+    result: Value,
+    destination: usize,
+) -> Result<Option<Step>, Failure> {
+    let failure = crate::machine::Completion::Raise(invalid_subject(m, subject)?);
+    let mut arena = m.expressions.borrow_mut();
+    let valid = arena.apply(PureOp::ValidEncoding, vec![subject.clone()], Types::BOOL);
+    let absent = arena.apply(PureOp::IsNil, vec![subject.clone()], Types::BOOL);
+    let test = arena.select(absent, Value::Bool(true), valid)?;
+    Ok(Some(Step::Checked { success_alias: None, test, result, failure, destination }))
+}
+
 /// Binary strings are always valid. Select the diagnostic from the header
 /// on the invalid edge, without duplicating the Ruby rescue continuation.
 fn invalid_subject(m: &Machine, subject: &Value) -> Result<Value, Failure> {

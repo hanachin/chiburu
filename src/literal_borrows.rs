@@ -172,7 +172,7 @@ impl Uses {
             Expr::StringFrozen { value } => if observed { self.protect(value); },
             // These String constructors and parsers publish fresh headers,
             // including when their immutable byte payload is a view.
-            Expr::Copy { .. } | Expr::Encoded { .. } | Expr::Split { .. } | Expr::RackForwarded { .. }
+            Expr::Copy { .. } | Expr::Encoded { .. } | Expr::Split { .. } | Expr::TextLoop { .. }
             | Expr::CaptureList { .. } | Expr::MatchCapture { .. }
             // A concatenated String can escape through a shared exception
             // handler. Its operands supply bytes, never the result's identity.

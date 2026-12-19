@@ -60,6 +60,8 @@ For a UTF-8 string, `s[1..3]` normalizes the range to a start and a character co
 
 When the entire string is ASCII, byte offsets coincide with UTF-16 indices. The runtime can use `charCodeAt` for `getbyte` and `substring` for `byteslice`, even on `s.b`. For any encoding, a full slice can share the contents through a distinct Ruby header. An empty slice can skip reading the contents entirely. If an earlier operation already copied the bytes into Wasm, the slice can reuse that span and avoid another transfer.
 
+In [loops that consume strings](type-analysis.md#loops-that-consume-strings), the uses of a search result determine whether Wasm needs a character count. For UTF-8 `"🌊,x"`, `i = s.index(',')` finds the comma at character 1 and byte 4. If the string stays unchanged and the only use of the position is `s.slice!(0, i + 1)`, Wasm can take the first five bytes. An immediate `chomp!(',')` moves the end of that range back one byte. If the code also tests `i > 1`, the comparison must use the Ruby character position of 1.
+
 ### Passing references through expressions
 
 The [code generator](../src/wasm/js_text.rs) examines uses of each value to find intermediate Ruby strings it can omit. For example, when `"<li>" + name + "</li>"` goes straight to the response body, Wasm can load `name` once and pass the string through locals and arguments as an `externref`.

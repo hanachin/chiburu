@@ -121,14 +121,12 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn rack_source() -> (Json, Json, Json, Json) {
+    fn rack_source() -> (Json, Json, Json) {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let read = |path: &str| {
             serde_json::from_slice::<Json>(&std::fs::read(root.join(path)).unwrap()).unwrap()
         };
         let fixture = read("validation/fixtures/rack-source-registration.json");
-        let method = "SingletonClass:Rack::Utils#forwarded_values";
-        let reference = read("src/contracts/rack_forwarded.json");
         let snapshot = crate::input::program_input(json!({
             "ireps": [fixture["record"]],
             "source_loader": {
@@ -140,25 +138,27 @@ mod tests {
             snapshot["ireps"][0].clone(),
             snapshot["source_query_sites"].clone(),
             snapshot["source_record_paths"].clone(),
-            reference["methods"][method].clone(),
         )
     }
 
     #[test]
     fn normalizes_registered_and_pinned_regexp_literals() {
-        let (record, sites, paths, reference) = rack_source();
-        let (mut actual, registrations) = normalize(&record, Some((&sites, &paths))).unwrap();
-        let (expected, _) = normalize(&reference, None).unwrap();
+        let (record, sites, paths) = rack_source();
+        let (actual, registrations) = normalize(&record, Some((&sites, &paths))).unwrap();
         assert_eq!(registrations.len(), 5);
-        actual["children"] = record["children"].clone();
-        assert_eq!(actual, expected);
+        let reference = json!({"symbols": record["symbols"], "pool": record["pool"]});
+        let (expected, _) = normalize(&reference, None).unwrap();
+        for field in ["pool", "symbols"] {
+            assert_ne!(record[field], actual[field]);
+            assert_eq!(actual[field], expected[field]);
+        }
         let parent = json!({"symbols": [], "pool": [], "children": [reference]});
         assert_eq!(normalize(&parent, None).unwrap().0["children"][0], expected);
     }
 
     #[test]
     fn rejects_changed_source_registrations_and_token_pool() {
-        let (mut record, sites, paths, _) = rack_source();
+        let (mut record, sites, paths) = rack_source();
         let index = sites
             .as_array()
             .unwrap()

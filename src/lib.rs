@@ -167,7 +167,7 @@ mod struct_values;
 mod collection_text;
 mod loop_backref;
 
-mod rack_forwarded;
+mod text_loop;
 mod environment_instances;
 mod current_fiber;
 mod source_literal_identity;

@@ -24,6 +24,7 @@ Source builds use CRuby 4.0’s experimental `Ruby::Box` feature. The Nix develo
 | Dynamically defined methods in Wasm compared with CRuby | `rake check:core` |
 | C extensions and their Wasm implementations | `rake check:extension_adapters` |
 | Rack form parsing, deferred transfer and rewinding of `rack.input` | `rake check:multipart_host` |
+| [Delegated header reads and string loops](../validation/request-delegates/check.rb) | `rake check:request_delegates` |
 | Wasm optimization and control flow joins | `rake check:optimizer` |
 | Check optimization rules on bounded inputs | `rake 'check:tlc[optimizations]'` |
 | Prove cost properties under explicit assumptions | `rake check:tlaps` |

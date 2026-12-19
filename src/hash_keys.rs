@@ -17,6 +17,44 @@ use rehash::rehash;
 
 type R<T> = Result<T, Failure>;
 
+/// Prove that the only observation of a fresh Hash or nil is `&.[](key)`.
+/// Both a missing key and an absent receiver yield nil. A producer can thus
+/// supply a single-entry Hash containing the projected value, even when nil.
+/// Execute the actual guard and send so exception and join PCs stay intact.
+pub(crate) fn optional_lookup_key(m: &mut Machine, destination: usize) -> Option<Value> {
+    use crate::opcode::Opcode::*;
+    let frame = m.stack.last()?;
+    let start = frame.pc + 1;
+    let join = start + 4;
+    let rows = frame.record.instructions.get(start..join)?;
+    let [copy, guard, key, send] = rows else { return None };
+    let (Move, [temp, result]) = (&copy.op, copy.args.as_ref()) else { return None };
+    let (JumpNil, [test, _]) = (&guard.op, guard.args.as_ref()) else { return None };
+    let (Send, [base, selector, 1]) = (&send.op, send.args.as_ref()) else { return None };
+    if !frame.flow.valid || destination < frame.record.nlocals
+        || *result as usize != destination || base != result || test != temp
+        || result.checked_add(1)? != *temp || frame.flow.targets[start + 1] != Some(join)
+        || frame.record.symbols.get(*selector as usize)? != "[]"
+        || rows.iter().any(|row| row.core_fixed.is_some() || row.core_operation.is_some()
+            || row.aot_jump_target.is_some())
+        || m.register_liveness(frame)?.before.get(join)?.bit(*temp as u64)
+    { return None; }
+    let value = match (&key.op, key.args.as_ref()) {
+        (LoadSymbol, [dest, index]) if dest == temp =>
+            Value::Symbol(frame.record.symbols.get(*index as usize)?.as_str().into()),
+        (Move, [dest, source]) if dest == temp && source != temp && source != result =>
+            m.resolve(frame.registers.get(*source as usize)?),
+        _ => return None,
+    };
+    for name in ["[]", "default"] {
+        if m.world.lookup("Hash", name, false, true, false, None).ok()?.is_some() {
+            return None;
+        }
+        verify(m, "Hash", name, false).ok()?;
+    }
+    Some(value)
+}
+
 // mruby's inline table compares the lookup key against entries in order.
 pub(crate) const INLINE_CAPACITY: usize = 16;
 const KEY_CODES: &str = "$key_codes";
