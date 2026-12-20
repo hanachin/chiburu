@@ -12,7 +12,7 @@ use num_traits::{Signed, ToPrimitive, Zero};
 use std::collections::HashMap;
 
 type Interval = (i128, i128);
-const MEMORY_LIMIT: i128 = 1 << 26;
+pub(crate) const MEMORY_LIMIT: i128 = 1 << 26;
 pub(crate) const MINIMUM: i128 = -(1 << 60);
 pub(crate) const MAXIMUM: i128 = (1 << 60) - 1;
 pub(crate) const FINITE_LIMIT: usize = 6;
@@ -623,6 +623,27 @@ impl Expressions {
         Some((rewritten.remove(body)?, bound))
     }
 
+    // A materialized map retains the item proof through snapshots. A
+    // change of contents (including shared storage) stops the search.
+    pub(crate) fn mapped_integer_item_bounds(&self, array: &Value) -> Option<(i64, i64)> {
+        let mut mapped = array;
+        let body = loop {
+            let Value::Dynamic { id, .. } = mapped else { return None };
+            match self.nodes.get(id.0 as usize)? {
+                Expr::Snapshot { value, .. } => mapped = value,
+                Expr::ScanOutput { scan, part: crate::expr::ScanPart::Column { .. } } => {
+                    let id = self.scan_source(scan)?;
+                    let Expr::Scan { bounds, .. } = &self.nodes[id.0 as usize] else { return None };
+                    return *bounds;
+                }
+                Expr::Iterate { mode: crate::expr::Iteration::Map, body, .. } => break body,
+                _ => return None,
+            }
+        };
+        let (lo, hi) = self.integer_interval(body, 64)?;
+        int61((lo, hi)).then_some((lo as i64, hi as i64))
+    }
+
     pub(crate) fn mapped_integer_sum_bounds(&self, array: &Value, initial: &Value) -> Option<MappedIntegerSum> {
         let (start_low, start_high) = self.integer_interval(initial, 64)?;
         if !int61((start_low, start_high)) {
@@ -630,21 +651,12 @@ impl Expressions {
         }
         // Each Array item occupies memory. The byte cap is a conservative
         // upper bound on the item count, including repeated String references.
-        let mut mapped = array;
-        let body = loop {
-            let Value::Dynamic { id, .. } = mapped else { return None };
-            match self.nodes.get(id.0 as usize)? {
-                Expr::Snapshot { value, .. } => mapped = value,
-                Expr::Iterate { mode: crate::expr::Iteration::Map, body, .. } => break body,
-                _ => return None,
-            }
-        };
-        let (lo, hi) = self.integer_interval(body, 64)?;
+        let item = self.mapped_integer_item_bounds(array)?;
+        let (lo, hi) = (i128::from(item.0), i128::from(item.1));
         let low = start_low.checked_add(lo.min(0).checked_mul(MEMORY_LIMIT)?)?;
         let high = start_high.checked_add(hi.max(0).checked_mul(MEMORY_LIMIT)?)?;
-        int61((lo, hi)).then_some(())?;
         int61((low, high)).then_some(MappedIntegerSum {
-            item: (lo as i64, hi as i64),
+            item,
             total: (low as i64, high as i64),
         })
     }
@@ -780,6 +792,12 @@ impl Expressions {
             Expr::HashReadSlot { .. } if self.heap_regions(value).is_some() => {
                 Some((MINIMUM, MAXIMUM))
             }
+            Expr::ScanOutput { scan, part: crate::expr::ScanPart::Last | crate::expr::ScanPart::At(_) } => {
+                let id = self.scan_source(scan)?;
+                let Expr::Scan { bounds: Some((low, high)), .. } = self.nodes.get(id.0 as usize)? else { return None };
+                Some((*low as i128, *high as i128))
+            }
+            Expr::IterationIndex { .. } => Some((0, MEMORY_LIMIT - 1)),
             Expr::EachCursor { .. } => Some((0, 1_048_576)),
             Expr::StringOrdinal { .. } => Some((0, 0x1f_ffff)),
             Expr::AsciiStringOp { to: None, .. } | Expr::CharClassIndex { .. } | Expr::StringIndex { .. } | Expr::StringSearch { .. } => {
@@ -811,6 +829,10 @@ impl Expressions {
                 let Value::Dynamic { id, .. } = &args[0] else {
                     return None;
                 };
+                if matches!(self.nodes.get(id.0 as usize)?, Expr::ScanOutput { .. }) {
+                    let (low, high) = self.mapped_integer_item_bounds(&args[0])?;
+                    return Some((low as i128, high as i128));
+                }
                 let Expr::ArrayLiteral { items } = self.nodes.get(id.0 as usize)? else {
                     return None;
                 };

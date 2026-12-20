@@ -173,6 +173,13 @@ impl Expressions {
         }
     }
 
+    fn ascii_when_true(&self, test: &Value, value: &Value) -> bool {
+        let Value::Dynamic { id, .. } = test else { return false };
+        let Expr::Apply { op: PureOp::AsciiOnly, args } = &self.nodes[id.0 as usize] else { return false };
+        let [Value::Dynamic { id: checked, .. }] = args.as_slice() else { return false };
+        crate::ascii_outputs::proven(self, value, |id| id == *checked)
+    }
+
     fn infer_string<'a>(
         &'a self,
         current: &'a Value,
@@ -193,13 +200,29 @@ impl Expressions {
                     Facts::literal(*encoding, bytes),
                 Expr::ClassName { display, .. } =>
                     Facts::literal(if display.is_ascii() { Encoding::Ascii } else { Encoding::Utf8 }, display.as_bytes()),
-                Expr::Select { yes, no, .. } => input(yes)?.union(input(no)?),
+                Expr::Select { test, yes, no } => {
+                    let yes_facts = input(yes)?;
+                    let no_facts = input(no)?;
+                    // Concat may choose a different tag for an ASCII suffix.
+                    // Keep the true arm's ASCII proof local to that arm.
+                    if !self.shared_string_writes && !yes_facts.ascii()
+                        && self.ascii_when_true(test, yes)
+                    {
+                        Facts::new(self.encoding(yes), ASCII).union(no_facts)
+                    } else {
+                        yes_facts.union(no_facts)
+                    }
+                }
                 Expr::Apply { op: PureOp::Concat, args } =>
                     input(&args[0])?.concat(input(&args[1])?),
                 Expr::Field(_) if self.request_fields_utf8 =>
                     Facts::new(Some(Encoding::Utf8), UTF8),
                 Expr::HostSlot { slot, kind: crate::host::Scalar::Bytes { utf8: true }, .. }
                     if *slot != u32::MAX => Facts::new(Some(Encoding::Utf8), UTF8),
+                // A scan may prove a common tag for non-ASCII results.
+                // An ASCII result can still carry any of the three tags.
+                Expr::ScanRead { non_ascii: Some(tag), .. } =>
+                    Facts::new(Some(*tag), ANY).union(Facts::new(None, ASCII)),
                 Expr::Parameter { valid: true, encoding, .. } =>
                     Facts::new(*encoding, ANY).valid_only(),
                 Expr::WireField { value: Value::Dynamic { id, .. }, index: 0, .. }
@@ -269,6 +292,20 @@ mod tests {
         assert!(facts.single_byte() && facts.utf8());
         assert!(!facts.ruby_valid());
         assert!(!facts.transform(Transform::Characters).utf8());
+    }
+
+    #[test]
+    fn ascii_guard_on_a_suffix_refines_only_the_corresponding_concat() {
+        let mut arena = Expressions::default();
+        let source = arena.intern(Expr::Field(b"SUFFIX".to_vec()), Types::BYTES);
+        let suffix = arena.encoded(source, Encoding::Binary, Types::BYTES);
+        let test = arena.apply(PureOp::AsciiOnly, vec![suffix.clone()], Types::BOOL);
+        let text = arena.apply(PureOp::Concat, vec![Value::text("-"), suffix.clone()], Types::BYTES);
+        let utf8 = arena.encoded(text, Encoding::Utf8, Types::BYTES);
+        let result = arena.select(test.clone(), utf8, suffix.clone()).unwrap();
+        assert_eq!(arena.non_ascii_encoding(&result), Some(Encoding::Binary));
+        let unrelated = arena.select(test, Value::text("沖"), suffix).unwrap();
+        assert_eq!(arena.non_ascii_encoding(&unrelated), None);
     }
 
     #[test]

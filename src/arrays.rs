@@ -15,6 +15,7 @@ use num_traits::ToPrimitive;
 use std::collections::BTreeSet;
 
 pub(crate) mod objects;
+pub(crate) mod scan;
 mod results;
 pub(crate) use results::retain_result;
 type R<T> = Result<T, Failure>;
@@ -625,6 +626,11 @@ pub fn send(
         .ok_or("Array element domain is unknown")?;
     if matches!(name, "map!" | "collect!") && args.is_empty() && !no_block {
         return map_runtime(m, r, block, name, (element, encoding), destination);
+    }
+    if name == "each_index" && args.is_empty() && matches!(block, Value::Block { strict: false, .. })
+        && !m.pure_array_callback && crate::array_edits::private_scalar(m, receiver)
+    {
+        return scan::each_index(m, receiver, receiver, None, block, destination);
     }
     let result = match (name, args, no_block) {
         ("dup", [], true) => {
@@ -1551,6 +1557,7 @@ struct CallbackFailure {
 
 struct CallbackBody {
     value: Value,
+    captured: Option<Value>,
     valid: Value,
     failure: Option<CallbackFailure>,
     early_return: bool,
@@ -1559,6 +1566,8 @@ struct CallbackBody {
 enum CallbackMode {
     Accumulator(u64),
     Capture(CaptureSlot),
+    Indexed(CaptureSlot, Value),
+    Scan(scan::Output),
     Total,
     Map { checked: bool },
     Returning(Value),
@@ -1586,6 +1595,7 @@ impl CallbackBody {
     fn total(value: Value) -> Self {
         Self {
             value,
+            captured: None,
             valid: Value::Bool(true),
             failure: None,
             early_return: false,
@@ -1913,12 +1923,18 @@ fn fold_with(
             arena.element_valid(&array),
         )
     };
+    let item_bounds = if element == Types::INT {
+        m.expressions.borrow().mapped_integer_item_bounds(&array)
+    } else { None };
     loop {
         if !params && domain.contains(Types::ARRAY.union(Types::HASH)) {
             return Err("reduce requires a scalar accumulator".into());
         }
         let (accumulator, carried) = formal(m, domain, encoding, valid);
         let (parameter, item) = formal(m, element, element_encoding, element_valid);
+        let item = if let Some((low, high)) = item_bounds {
+            operation(m, PureOp::BoundedInteger { low, high }, vec![item], Types::INT)
+        } else { item };
         if matches!(&array, Value::Dynamic { id, .. }
             if matches!(m.expressions.borrow().nodes[id.0 as usize], Expr::SharedArrayContents { .. }))
         {
@@ -2281,7 +2297,15 @@ fn pure_result(
                         state.heap.insert(*id, entry.heap[id].clone());
                     }
                 }
-                let value = if let CallbackMode::Capture(slot) = mode {
+                if let CallbackMode::Indexed(_, receiver) = mode {
+                    objects::discard_index_reads(&mut plan.expressions.borrow_mut(), receiver, entry, &mut state)?;
+                }
+                let mut captured = None;
+                let value = if let CallbackMode::Scan(output) = mode {
+                    let (value, next) = output.extract(entry, &mut state)?;
+                    captured = next;
+                    value
+                } else if let CallbackMode::Capture(slot) | CallbackMode::Indexed(slot, _) = mode {
                     let result = slot.read(&state)?;
                     // All other observable state still has to match the entry.
                     slot.write(&mut state, slot.read(entry)?)?;
@@ -2318,7 +2342,9 @@ fn pure_result(
                 }
                 if projected == *entry {
                     drop(arena);
-                    return Ok(CallbackBody::returned(&plan.expressions, value, mode));
+                    let mut body = CallbackBody::returned(&plan.expressions, value, mode);
+                    body.captured = captured;
+                    return Ok(body);
                 }
                 let fields = [
                     ("heap", projected.heap != entry.heap),
@@ -2385,6 +2411,7 @@ fn pure_result(
                         })
                         .collect::<Result<_, _>>()?;
                     return Ok(CallbackBody {
+                        captured: None,
                         value: Value::Nil,
                         valid: Value::Bool(false),
                         failure: Some(CallbackFailure {
@@ -2442,6 +2469,11 @@ fn pure_result(
             };
             return Ok(CallbackBody {
                 value,
+                captured: match (yes.captured, no.captured) {
+                    (Some(a), Some(b)) => Some(arena.select(test.clone(), a, b)?),
+                    (None, None) => None,
+                    _ => return Err("inconsistent scan capture".into()),
+                },
                 valid: arena.select(test.clone(), yes.valid, no.valid)?,
                 failure: yes.failure.or(no.failure),
                 early_return: yes.early_return || no.early_return,

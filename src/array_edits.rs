@@ -18,6 +18,7 @@ pub(crate) fn private_scalar(m: &Machine, array: &Value) -> bool {
         node,
         Expr::Split { .. } | Expr::SplitFields { .. } | Expr::ArrayCopy { .. }
             | Expr::ArrayConcat { .. } | Expr::ArrayWithPrefix { .. } | Expr::Iterate { .. }
+            | Expr::ScanOutput { part: expr::ScanPart::Column { .. }, .. }
             | Expr::ArrayEdit { .. } | Expr::ArrayWindow { .. }
             | Expr::HandlerValue { .. } | Expr::BacktraceConcat { .. }
     ) || matches!(node, Expr::BacktracePrefix { tail, .. } if *tail != Value::Nil))

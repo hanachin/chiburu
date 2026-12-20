@@ -1,10 +1,11 @@
 //! Eliminate private Array results between total iterator callbacks. Follow
-//! register copies up to a consumer and prove each earlier result dead before
-//! composing the callbacks. No intermediate array is published to Ruby.
+//! aliases through cardinality observations and the consuming call. Every
+//! remaining use must be accounted for before composing the callbacks.
 mod aggregate;
 mod carry;
+mod demand;
 use carry::Carry;
-use super::{Input, Operation};
+use demand::read;
 use crate::{
     arrays, builtins::Failure, dynamic::verify, expr::{self, Expr, Iteration, PureOp, Types},
     flow::{Flow, Record}, frame_liveness::Liveness, ids::ExprId, integer_limits::{MAXIMUM, MINIMUM},
@@ -45,7 +46,8 @@ pub(super) struct Pipeline {
 
 struct Transfer {
     pipeline: Pipeline,
-    destination: usize,
+    // Empty slots receive the same result, including copies made before
+    // the last observation of an intermediate.
     registers: Vec<Option<Value>>,
 }
 
@@ -56,86 +58,6 @@ fn starts(r: &Record, pc: usize) -> Option<usize> {
             "map" | "collect" | "select" | "filter" | "reject")
     { return None; }
     usize::try_from(*first.args.first()?).ok()
-}
-
-// A missing register denotes the current private result. It can move to a
-// named local, but no alias may outlive its consumer or be captured.
-// Without a live frame, consume only literals and in-place calls.
-fn read(r: &Record, flow: &Flow, start: usize, stop: Option<usize>,
-    mut regs: Vec<Option<Value>>, active: Option<(&Activation, &Liveness)>) -> Option<Transfer>
-{
-    if !flow.valid { return None; }
-    let mut stages = Vec::new();
-    let mut last_map = None;
-    let end = stop.unwrap_or(r.instructions.len()).min(r.instructions.len()).min(start + 32);
-    for pc in start..end {
-        let row = &r.instructions[pc];
-        if row.core_fixed.is_some() || row.core_operation.is_some() || row.aot_jump_target.is_some()
-            || flow.protection[start] != flow.protection[pc]
-        { break; }
-        let slot = |i: usize| usize::try_from(*row.args.get(i)?).ok();
-        let dst = slot(0)?;
-        if dst == 0 || dst >= regs.len() { break; }
-        // All callbacks see the lexical state at entry. Evaluating an
-        // argument such as reduce(d = 9) can change a captured local.
-        // Only a private array alias (checked for liveness below) may
-        // occupy a named register between stages.
-        if dst < r.nlocals && !(row.op == Move && regs.get(slot(1)?)?.is_none()) { break; }
-        if row.op == Block {
-            regs[dst] = Some(active?.0.closure_literal(slot(1)?, false).ok()?);
-            continue;
-        }
-        if !matches!(row.op, SendBlock | Send | SendZero) {
-            match super::decode(r, flow, pc, row) {
-                Some(Operation::Write(_, Input::Register(src))) if active.is_some() => regs[dst] = regs.get(src)?.clone(),
-                Some(Operation::Write(_, Input::Constant(value))) => regs[dst] = Some(value),
-                _ => break,
-            }
-            continue;
-        }
-        if pc != start && regs[dst].is_some() { break; }
-        let arg = |i: usize| regs.get(dst + i)?.clone();
-        let name = r.symbols.get(slot(1)?)?.as_str();
-        let arity = if row.op == SendZero { 0 } else { slot(2)? };
-        let sink = match (&row.op, name, arity) {
-            (SendBlock, "map" | "collect", 0) => {
-                stages.push(Stage::Map(arg(1)?));
-                None
-            }
-            (SendBlock, "select" | "filter" | "reject", 0) => {
-                stages.push(Stage::Filter { block: arg(1)?, reject: name == "reject" });
-                None
-            }
-            (SendBlock, "reduce" | "inject", 1) | (Send, "reduce" | "inject", 2) => {
-                let block = arg(2)?;
-                if !matches!((&row.op, &block),
-                    (Send, Value::Symbol(_)) | (SendBlock, Value::Block { strict: false, .. }))
-                { return None; }
-                Some(Sink::Fold { initial: arg(1)?, block })
-            }
-            (SendZero, "size" | "length", 0) => Some(Sink::Size),
-            _ => break,
-        };
-        for (slot, reg) in regs.iter_mut().enumerate() {
-            if reg.is_none() && slot != dst {
-                if active?.1.at_join.get(pc + 1)?.bit(slot as u64) { return None; }
-                *reg = Some(Value::Nil);
-            }
-        }
-        regs[dst] = None;
-        if let Some(sink) = sink {
-            let pipeline = Pipeline { start, end: pc + 1, stages, sink };
-            return Some(Transfer { pipeline, destination: dst, registers: regs });
-        }
-        // A chain of maps can also publish just its last array.
-        if active.is_some() && stages.len() >= 2 && stages.iter().all(|s| matches!(s, Stage::Map(_))) {
-            last_map = Some((dst, pc + 1, regs.clone(), stages.len()));
-        }
-    }
-    let (destination, end, registers, len) = last_map?;
-    stages.truncate(len);
-    let pipeline = Pipeline { start, end, stages, sink: Sink::Collect };
-    Some(Transfer { pipeline, destination, registers })
 }
 
 fn integer(m: &Machine, value: &Value) -> Option<()> {
@@ -161,8 +83,8 @@ impl Pipeline {
     pub(super) fn literal(r: &Record, flow: &Flow, start: usize, block: &Value) -> Option<Self> {
         let dst = starts(r, start)?;
         if !matches!(block, Value::Symbol(_)) { return None; }
-        let mut regs = vec![Some(Value::Nil); r.nregs];
-        *regs.get_mut(dst + 1)? = Some(block.clone());
+        let mut regs = vec![Value::Nil; r.nregs];
+        *regs.get_mut(dst + 1)? = block.clone();
         Some(read(r, flow, start, None, regs, None)?.pipeline)
     }
 
@@ -191,6 +113,10 @@ impl Pipeline {
 
     fn verify(&self, m: &mut Machine, r: &Record) -> Option<()> {
         for row in &r.instructions[self.start..self.end] {
+            if matches!(row.op, GetIndex | GetIndexZero) {
+                verify(m, "Array", "[]", false).ok()?;
+                continue;
+            }
             if !matches!(row.op, Send | SendZero | SendBlock) { continue; }
             let name = r.symbols.get(row.args[1] as usize)?;
             verify(m, "Array", name, false).ok()?;
@@ -405,9 +331,9 @@ pub(crate) fn apply(m: &mut Machine, stop: Option<usize>, actions: &mut Vec<Acti
         return Ok(false);
     }
     let Some(live) = m.register_liveness(frame) else { return Ok(false) };
-    let regs = frame.registers.iter().map(|v| Some(m.resolve(v))).collect();
-    let Some(Transfer { pipeline, registers, destination }) = read(
-        &frame.record, &frame.flow, frame.pc, stop, regs, Some((frame, &live)),
+    let regs = frame.registers.iter().map(|v| m.resolve(v)).collect();
+    let Some(Transfer { pipeline, registers }) = read(
+        &frame.record, &frame.flow, frame.pc, stop, regs, Some((m, frame, &live)),
     ) else { return Ok(false) };
     let mut candidate = m.clone();
     if pipeline.verify(&mut candidate, &frame.record).is_none() { return Ok(false); }
@@ -457,14 +383,23 @@ pub(crate) fn apply(m: &mut Machine, stop: Option<usize>, actions: &mut Vec<Acti
     candidate.begin_instruction()?;
     let frame = candidate.stack.last_mut().unwrap();
     frame.fresh_split = None;
-    frame.registers = registers.into_iter().map(|v| v.unwrap_or(Value::Nil)).collect();
+    let mut destinations = vec![];
+    frame.registers = registers.into_iter().enumerate().map(|(slot, value)| {
+        value.unwrap_or_else(|| { destinations.push(slot); Value::Nil })
+    }).collect();
+    let publish = |m: &mut Machine, result: Value| -> Result<(), Failure> {
+        for &slot in &destinations {
+            m.resume_value(result.clone(), slot, pipeline.end)?;
+        }
+        Ok(())
+    };
     candidate.flush()?;
     if let Some((test, seed)) = empty {
         let mut other = candidate.clone();
-        other.resume_value(seed, destination, pipeline.end)?;
+        publish(&mut other, seed)?;
         *alternate = Some((test, other));
     }
-    candidate.resume_value(value, destination, pipeline.end)?;
+    publish(&mut candidate, value)?;
     let stages = pipeline.record(&mut candidate.pure_summaries.borrow_mut().local_effects);
     candidate.counts.calls += stages as u64;
     *m = candidate;

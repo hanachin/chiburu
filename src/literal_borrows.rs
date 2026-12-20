@@ -197,6 +197,18 @@ impl Uses {
             Expr::RegionValue { .. } => self.alias(id, self.region_return),
             Expr::Parameter { .. } | Expr::ArrayParameter { .. } | Expr::HeapParameter { .. }
             | Expr::HashPairParameter { .. } | Expr::StackParameter { .. } => self.parameters.push(id),
+            Expr::Scan { array, parameter, previous, history, seed, update, capture, .. } => {
+                self.parameter(*parameter, array);
+                self.parameter(*previous, seed.as_deref().unwrap_or(array));
+                self.parameter(*previous, update);
+                self.parameter(*history, update);
+                self.alias(id, previous.0 as usize);
+                if let Some((slot, initial, body)) = capture.as_deref() {
+                    self.parameter(*slot, initial);
+                    self.parameter(*slot, body);
+                    self.alias(id, slot.0 as usize);
+                }
+            }
             Expr::Fold { array, initial, parameter, accumulator, body, .. } => {
                 self.parameter(*parameter, array);
                 self.parameter(*accumulator, initial);

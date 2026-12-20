@@ -133,7 +133,9 @@ The analyzer can [fuse adjacent Array operations](../src/block_reuse/pipeline.rs
 items.map(&:bytesize).select { |n| n > 1 }.reduce(0) { |sum, n| sum + n }
 ```
 
-Ruby normally finishes one stage for all elements before starting the next. To process one element at a time, the analyzer verifies method dispatch and uses [callback analysis](../src/arrays.rs) to check that each call returns normally and leaves caller state unchanged. A temporary local can hold an intermediate array if no alias survives the consumer and no closure captures it. Possible exceptions, side effects, observable aliases or assignments during argument evaluation lead back to the source instructions.
+Ruby normally finishes one stage for all elements before starting the next. To process one element at a time, the analyzer verifies method dispatch and uses [callback analysis](../src/arrays.rs) to check that each call returns normally and leaves caller state unchanged. Possible exceptions, side effects or assignments to captured variables during argument evaluation lead back to the source instructions.
+
+The analyzer [tracks uses of intermediate arrays](../src/block_reuse/pipeline/demand.rs) by following register copies forward and checking liveness computed backwards. For example, a program may map a runtime array, sum the result and read its length. Whether the length is read before or after the sum, the input length suffices because `map` preserves the element count. This reasoning does not apply to `select`. The analyzer can discard an indexed read when it proves that the read is safe and all copies of its result go unused.
 
 Supported stages include `map` / `collect`, `select` / `filter` / `reject`, `reduce` / `inject` with an explicit seed, and `size` / `length`. Whole-method analysis can use the same fusion logic for literal Symbol callbacks. The per-call plan caches the instruction range and operations, then checks the current array contents on each invocation.
 
@@ -178,7 +180,61 @@ end
 result.equal?(seed)
 ```
 
-When a program keeps the result of `map`, [object rows](../src/arrays/objects.rs) can represent independent instance graphs with a common layout. The analyzer keeps their classes and reference edges. Wasm stores the field values for each row. An indexed read reconstructs the graph and remembers its identity. For example, changing a field through `first` is visible through `last` on a one-element array. Subsequent scalar maps and reductions, including object accumulators, use the current values and identities of previously read rows. The analyzer checks the callback for each exposed row and for the remaining rows as a group. Varying classes or edges, links to pre-existing caller objects, reordering the array and appending elements fall outside this representation.
+When `map` produces independent instance graphs with a common layout, [object rows](../src/arrays/objects.rs) keep classes, constants and reference edges in the analyzer. One distinct dynamic field value needs only one array of values. If that value is the input element, a private input array can supply the column as it stood at the time of `map`. Computed columns are normally evaluated during `map`. Multiple columns are stored together per row.
+
+An indexed read reconstructs the graph in the analyzer. All aliases of the array identify the element by its [position](../src/arrays/objects/positions.rs). For two entries, `rows[-1]` and `rows[1]` are the same object. The objects at `rows[0]` and `rows[1]` remain distinct even when their fields are equal. Subsequent maps and reductions account for edits and identity comparisons on previously read elements. For scalar callbacks the analyzer can omit a runtime branch when it proves that the calculation at an observed position is the ordinary calculation for that element.
+
+```ruby
+rows = fields.map { |s| Entry.new(s) }
+total = 0
+rows.each_index do |i|
+  following = rows[i + 1]
+  total += rows[i - 1].width + rows[i].width + (following ? following.width : 0)
+end
+```
+
+Here `each_index` binds the subscript to the Wasm loop counter. At the start, `i - 1` refers to the last element. At the end, `i + 1` returns `nil`.
+
+If a field of the first element changed before the walk, `rows[i]` sees the edit at `i == 0` and `rows[i - 1]` sees it at `i == 1`. With a single element both see the edit at `i == 0`. A conditional in the loop handles the affected iterations without building a new array.
+
+For an edit at position `p` in an array of length `n`, an in-bounds read of `rows[i + d]` refers to that position when `i == p - d` or `i == p - d - n`. For a constant offset `d`, [position analysis](../src/arrays/objects/positions.rs) can turn this test into a comparison with the loop counter. Supported [integer reductions](../src/wasm/index_fold.rs) compute a loop-invariant target once before the walk.
+
+Temporary identities from each iteration can be discarded when the observed elements stay unchanged and only one captured scalar carries updates across iterations. Supported integer reductions keep intermediate results in Wasm integers when their ranges are proven.
+
+When `each_index` updates the current element, the next iteration may read the updated value.
+
+```ruby
+widths = fields.map { |s| s.bytesize }
+widths.each_index { |i| widths[i] += widths[i - 1] if i > 0 }
+widths.last
+```
+
+[Scan analysis](../src/arrays/scan.rs) records the values carried between iterations in `Expr::Scan`. Here the next iteration only needs the running sum. If the first iteration reads `i - 1`, its initial value comes from the original last element. For a single element, `i` and `i - 1` refer to the same position, so an earlier write in the same iteration is visible.
+
+The scan result is captured when `each_index` runs. Calling `clear` on an input string afterwards leaves an already computed byte count unchanged.
+
+A block can read several positions. Each read sees the value at that point in the walk.
+
+```ruby
+widths = fields.map { |s| s.bytesize }
+widths.each_index do |i|
+  widths[i] += (widths[i - 3] || 0) - (widths[i + 2] || 0)
+end
+[widths[0], widths[-2]]
+```
+
+A negative subscript adds the length once. An out-of-range read returns `nil`. A normalized position before `i` reads an update, `i` reads the current cell, and a later position reads the input. With two elements at `i == 1`, the index `i - 3` is `-2` and reads the updated first element. With three elements it always refers to the current position. Subscripts that name the same row observe the same object.
+
+[Wasm generation](../src/wasm/scan.rs) starts with the `ScanOutput` values used by subsequent code and follows dependencies between iterations.
+
+- A read of the immediate predecessor can use a local. For older values the scan uses a circular buffer whose capacity is the smaller of the maximum distance and the array length. The example needs at most three entries. A distance with no proven tighter bound can require the entire length.
+- Future values come from the input. An integer projection such as `bytesize` can run inside the loop if evaluating it later preserves its value.
+- Constant subscripts after the walk need only the values at those positions. If a consumer needs the entire column or a runtime subscript, the output column also supplies the updated prefix.
+- A write can feed a later iteration even when only the captured total is returned. Conversely, updates can depend on the captured total even if the caller only uses the array.
+
+This representation covers private fixed-length integer arrays and rows with a single field whose objects have not already escaped. The block can write the current position and at most one captured integer. The scan requires proven integer bounds and compatible string operations. Rapid growth from adding several past values, appends, reordering and mixed layouts can prevent this lowering.
+
+For an array of mapped integers, the analyzer can recover [the range of each element](../src/integer_limits.rs) through snapshots. A reduction gives the block parameter that range and checks partial totals separately. A change to the array contents ends the search for the original proof.
 
 When a whole method cannot be summarized, the analyzer can apply the same plan to [an interval starting at the current instruction](../src/block_reuse/effects/interval.rs). An interval stays within one handler scope and respects continuation boundaries. An unknown call runs in its original frame. Analysis can resume with the registers and heap visible on return. If a store could raise, as on a frozen receiver, following the original instructions preserves all updates preceding the exception.
 

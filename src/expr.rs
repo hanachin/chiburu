@@ -157,6 +157,14 @@ pub enum StringUnitKind {
 }
 pub type PairShape = [(Types, Option<Encoding>); 2];
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ScanPart {
+    Column { element: Types, encoding: Option<Encoding> },
+    Last,
+    At(i32),
+    Capture,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Iteration {
     Map,
     MapPrefix,
@@ -379,6 +387,8 @@ pub enum Expr {
         #[serde(default)]
         private_pair: bool,
     },
+    /// Zero-based position of the current item in a private Array snapshot.
+    IterationIndex { parameter: ExprId, array: ExprId },
     ArrayParameter {
         element: Types,
         encoding: Option<Encoding>,
@@ -493,6 +503,27 @@ pub enum Expr {
     StackPop {
         stack: Value,
     },
+    // A read from the updated prefix. Position is normalized and in
+    // [0, cursor). Distance bounds the history needed by this read.
+    ScanRead {
+        history: Value,
+        position: Value,
+        distance: u32,
+        non_ascii: Option<Encoding>,
+    },
+    // A scan has one execution shared by the complete column, observed
+    // positions and the final captured value.
+    Scan {
+        array: Value,
+        parameter: ExprId,
+        previous: ExprId,
+        history: ExprId,
+        seed: Option<Box<Value>>,
+        update: Value,
+        capture: Option<Box<(ExprId, Value, Value)>>,
+        bounds: Option<(i64, i64)>,
+    },
+    ScanOutput { scan: Value, part: ScanPart },
     // Each field binds a loop parameter, an initial value and a next value.
     FoldFields {
         array: Value,
@@ -837,6 +868,20 @@ impl Expr {
                 visit(value);
                 visit(separator);
             }
+            Self::ScanRead { history, position, .. } => {
+                visit(history);
+                visit(position);
+            }
+            Self::ScanOutput { scan, .. } => visit(scan),
+            Self::Scan { array, seed, update, capture, .. } => {
+                visit(array);
+                if let Some(value) = seed { visit(value); }
+                visit(update);
+                if let Some((_, initial, body)) = capture.as_deref() {
+                    visit(initial);
+                    visit(body);
+                }
+            }
             Self::FoldFields { array, fields, .. } => {
                 visit(array);
                 for (_, initial, body) in fields {
@@ -886,6 +931,7 @@ impl Expr {
             | Self::Parameter { .. }
             | Self::HeapParameter { .. }
             | Self::HashPairParameter { .. }
+            | Self::IterationIndex { .. }
             | Self::ArrayParameter { .. }
             | Self::StackEmpty { .. }
             | Self::StackParameter { .. } => {}
@@ -1216,6 +1262,26 @@ impl Expressions {
     }
 
     pub fn apply(&mut self, op: PureOp, mut args: Vec<Value>, types: Types) -> Value {
+        // Length and fixed post-loop subscripts do not require retaining
+        // the complete updated column.
+        if let Some(Value::Dynamic { id, .. }) = args.first() {
+            if let Some(Expr::ScanOutput { scan, part: ScanPart::Column { .. } }) = self.nodes.get(id.0 as usize) {
+                if op == PureOp::ArrayAt {
+                    if let Ok(index) = args[1].small() {
+                        let limit = crate::integer_limits::MEMORY_LIMIT as i64;
+                        if !(-limit..limit).contains(&index) { return Value::Nil; }
+                        let part = if index == -1 { ScanPart::Last } else { ScanPart::At(index as i32) };
+                        return self.intern(Expr::ScanOutput { scan: scan.clone(), part }, types);
+                    }
+                } else if matches!(op, PureOp::ByteSize | PureOp::Empty) {
+                    if let Some(id) = self.scan_source(scan) {
+                        if let Expr::Scan { array, .. } = &self.nodes[id.0 as usize] {
+                            args[0] = array.clone();
+                        }
+                    }
+                }
+            }
+        }
         if let Some(value) = self.fold_selected_integer(op, &args) { return value; }
         if let [value] = args.as_slice() {
             if op == PureOp::Truth && self::types(value) == Some(Types::BOOL) {
@@ -1748,6 +1814,13 @@ impl Expressions {
         None
     }
 
+    // The snapshot fixes execution order. Bounds and demand belong to
+    // the underlying operation, shared by all of its projections.
+    pub(crate) fn scan_source(&self, value: &Value) -> Option<ExprId> {
+        let Value::Dynamic { id, .. } = self.snapshot_source(value)? else { return None };
+        matches!(self.nodes.get(id.0 as usize)?, Expr::Scan { .. }).then_some(*id)
+    }
+
     fn snapshot_source(&self, value: &Value) -> Option<&Value> {
         let Value::Dynamic { id, .. } = value else { return None };
         match self.nodes.get(id.0 as usize)? {
@@ -1965,6 +2038,7 @@ impl Expressions {
             }
             Expr::TranslateAscii { unicode: true, .. } => Some(Encoding::Utf8),
             Expr::Copy { value } => self.non_ascii_encoding(value),
+            Expr::ScanRead { non_ascii, .. } => *non_ascii,
             Expr::Select { .. } => self.string_facts(value).non_ascii_tag(),
             _ => None,
         }
@@ -2104,6 +2178,7 @@ impl Expressions {
             ));
         }
         match self.nodes.get(id.0 as usize)? {
+            Expr::ScanOutput { part: ScanPart::Column { element, encoding }, .. } => Some((*element, *encoding)),
             Expr::HashShiftSlot { values, keys, .. }
             | Expr::HashSearch { kind: HashLookupKind::Assoc | HashLookupKind::Rassoc, values, keys, .. } =>
                 Some((keys.union(*values), None)),

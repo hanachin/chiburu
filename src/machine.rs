@@ -837,6 +837,10 @@ impl Machine {
             return Err("callback observes a Hash index during rebuild".into());
         }
         crate::native_blocks::validate_send(&receiver, &args, &keywords)?;
+        if matches!(&receiver, Value::Record(kind, _) if kind.as_ref() == crate::arrays::scan::KIND) {
+            if !keywords.is_empty() || block != Value::Nil { return Err("indexed scan needs a plain access".into()); }
+            return crate::arrays::scan::send(self, &receiver, name, &args, implicit, destination);
+        }
         if matches!(&receiver, Value::Record(kind, _) if kind.as_ref() == crate::arrays::objects::KIND) {
             if !keywords.is_empty() { return Err("object Array call takes no keywords".into()); }
             return crate::arrays::objects::send(self, &receiver, name, &args, &block, implicit, destination);

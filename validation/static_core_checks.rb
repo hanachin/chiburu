@@ -1023,6 +1023,28 @@ module StaticCoreChecks
       empty: [2, '[].map(&:bytesize).reduce(7, :+)'],
       encoding: [2, "a = [x.b, y.dup.force_encoding('UTF-8')]; a.map { |s| s.size }.reduce(0, :+)"],
       mutable: [2, "n = a.map(&:bytesize).reduce(1, :+); x << '7'; n"],
+      lengths: [2, <<~'RUBY'],
+        fields = x.split(',')
+        items = fields.map { |s| s.bytesize }
+        n = fields.size
+        copy = items
+        size = copy.length
+        empty = items.empty?
+        total = items.reduce(0) { |t, i| t + i }
+        [total, copy.size, n, size, empty].join('/')
+      RUBY
+      # These maps must retain their generation-time values. Exercise the
+      # item interval proof independently of map/fold fusion.
+      stored: [0, <<~'RUBY'],
+        items = x.split(',').map { |s| s.bytesize }
+        n = x.bytesize
+        items.reduce(0) { |t, i| t + i } + n
+      RUBY
+      filtered: [0, <<~'RUBY'],
+        items = x.split(',').select { |s| s.bytesize > 1 }
+        n = items.length
+        items.reduce(0) { |t, s| t + s.bytesize } + n
+      RUBY
       overflow: [0, '[1, 2].map { |v| v }.reduce(1152921504606846975, :+)'],
       alias: [0, 'p = a.map(&:bytesize); b = p; total = p.reduce(0, :+); b[1] + total'],
       captured: [0, 'p = a.map(&:bytesize); p.reduce(0) { |t, n| t + p[0] }'],
@@ -1098,6 +1120,19 @@ module StaticCoreChecks
       end
     APP
     cases = {
+      dead_reads: <<~'APP',
+        c = fields.map { |s| Element.new(s) }
+        size = c.size
+        unused = c[0]
+        also_unused = unused
+        other = c[2]
+        c.reduce(0) { |t, o| t + o.width } + size
+      APP
+      size_after: <<~'APP',
+        c = fields.map { |s| Element.new(s) }
+        sum = c.reduce(0) { |t, o| t + o.width }
+        sum + c.length
+      APP
       dispatch: 'a.map(&:width).reduce(0, :+)',
       heterogeneous: "[1, 'ok', Element.new(x)].map { |v| Element.new(v) }.map(&:item)[2].width",
       frozen: 'b.map { |s| Element.new(s).freeze }.map { |o| o }.first.frozen?',
@@ -1214,6 +1249,319 @@ module StaticCoreChecks
     # Direct folds and arrays that remain observable between sends must
     # work independently of the optimization for dead intermediate arrays.
     visible = {
+      adjacent: <<~'APP',
+        c = fields.map { |s| Element.new(s) }
+        alias_of_c = c
+        i = y.bytesize - 2
+        left = c[i - 1]
+        item = c[i]
+        right = alias_of_c[i + 1]
+        left.replace('left') if left
+        right.replace('right') if right
+        total = c.reduce(0) { |t, e| t + e.width }
+        [left.equal?(right), left && left.item, item && item.item, total].join('/')
+      APP
+      adjacent_walk: <<~'APP',
+        c = fields.map { |s| Element.new(s) }
+        total = 0
+        c.each_index do |i|
+          following = c[i + 1]
+          total += c[i - 1].width + c[i].width + (following ? following.width : 0)
+        end
+        total
+      APP
+      adjacent_deltas: <<~'APP',
+        c = fields.map { |s| Element.new(s.bytesize) }
+        copy = c
+        total = 0
+        c.each_index do |i|
+          following = copy[i + 1]
+          total += following.item - c[i].item if following
+        end
+        total
+      APP
+      adjacent_columns: <<~'APP',
+        c = fields.map { |s| Stats.new(s.bytesize, s.bytesize + 1) }
+        total = 0
+        c.each_index do |i|
+          total += c[i - 1].count + c[i].total
+        end
+        total
+      APP
+      adjacent_equality: <<~'APP',
+        c = fields.map { |s| Element.new(s) }
+        total = 0
+        c.each_index do |i|
+          item = c[i]
+          following = c[i + 1]
+          total += 1 if following && item.item == following.item
+        end
+        total
+      APP
+      walk_after_update: <<~'APP',
+        c = fields.map { |s| Element.new(s) }
+        head = c.first
+        head.replace('changed') if head
+        total = 0
+        c.each_index do |i|
+          total += c[i].width + c[i - 1].width
+        end
+        total
+      APP
+      shifted_update: <<~'APP',
+        c = fields.map { |s| Element.new(s) }
+        copy = c
+        edit = c[y.bytesize - 2]
+        edit.replace('changed') if edit
+        total = 0
+        c.each_index do |i|
+          before = copy[i - 2]
+          following = c[i + 1]
+          total += (before ? before.width : 0) + (following ? following.width : 0)
+        end
+        total
+      APP
+      shifted_identity: <<~'APP',
+        c = fields.map { |s| Element.new(s) }
+        edit = c[y.bytesize - 2]
+        total = 0
+        c.each_index do |i|
+          total += c[i - 1].equal?(edit) ? 1 : c[i].width
+        end
+        total
+      APP
+      scan_final: <<~'APP',
+        c = fields.map { |s| s.bytesize }
+        copy = c
+        c.each_index do |i|
+          c[i] += copy[i - 1] if i > 0
+        end
+        copy.last
+      APP
+      scan_full: <<~'APP',
+        c = fields.map { |s| s.bytesize }
+        c.each_index do |i|
+          c[i] = c[i] + c[i - 1]
+        end
+        [c.last, c.join('/')].join(':')
+      APP
+      scan_rows: <<~'APP',
+        c = fields.map { |s| Element.new(s.bytesize) }
+        copy = c
+        c.each_index do |i|
+          c[i].replace(c[i].item + copy[i - 1].item) if i > 0
+        end
+        [copy.last && copy.last.item, c.map(&:item).join('/')].join(':')
+      APP
+      scan_window: <<~'APP',
+        c = fields.map { |s| s.bytesize }
+        c.each_index do |i|
+          c[i] = c[i] + (c[i - 3] || 0) - (c[i + 2] || 0)
+        end
+        c.last
+      APP
+      scan_multiple_distances: <<~'APP',
+        c = fields.map { |s| s.bytesize }
+        c.each_index do |i|
+          near = c[i - 2] || 0
+          far = c[i - 5] || 0
+          c[i] += (near < far ? far : near)
+        end
+        [c[0], c[-3], c.last].join('/')
+      APP
+      scan_positions: <<~'APP',
+        c = fields.map { |s| s.bytesize }
+        c.each_index { |i| c[i] += (c[i - 3] || 0) }
+        [c[0], c[1], c[-3], c.last, c[1_000_000], c[-1_000_000]].join(':')
+      APP
+      scan_sparse_rows: <<~'APP',
+        c = fields.map { |s| Element.new(s.bytesize) }
+        c.each_index do |i|
+          previous = c[i - 2]
+          c[i].replace(previous.item + 1) if previous
+        end
+        left = c[1]
+        right = c[-2]
+        left.replace(77) if left
+        [left.equal?(right), left && left.item, right && right.item].join('/')
+      APP
+      scan_window_full: <<~'APP',
+        c = fields.map { |s| Element.new(s.bytesize) }
+        copy = c
+        c.each_index do |i|
+          other = copy[i - 3]
+          c[i].replace(c[i].item + (other ? other.item : 0))
+        end
+        copy.map(&:item).join('/')
+      APP
+      scan_guarded: <<~'APP',
+        c = fields.map { |s| s.bytesize }
+        c.each_index do |i|
+          c[i] += c[i - 2] if i >= 2
+          c[i] += c[i + 2] if i + 2 < c.size
+        end
+        c.join('/')
+      APP
+      scan_variable: <<~'APP',
+        k = y.bytesize
+        c = fields.map { |s| s.bytesize }
+        c.each_index do |i|
+          other = c[i - k]
+          c[i] += other if other
+        end
+        c.join('/')
+      APP
+      scan_scalar_same_iteration: <<~'APP',
+        c = fields.map { |s| s.bytesize }
+        c.each_index do |i|
+          c[i] += 1
+          c[i] = (c[i - 3] || c[i - 1]) + 2
+        end
+        c.join('/')
+      APP
+      scan_wrapped: <<~'APP',
+        c = fields.map { |s| Element.new(s.bytesize) }
+        c.each_index do |i|
+          c[i].replace(c[i].item + 1)
+          previous = c[i - 3]
+          c[i].replace(previous.item + 2) if previous
+        end
+        c.map(&:item).join('/')
+      APP
+      scan_window_identity: <<~'APP',
+        c = fields.map { |s| Element.new(s) }
+        c.each_index do |i|
+          left = c[i - 2]
+          right = c[i + 1]
+          c[i].replace(left && left.equal?(right) ? 'same' : 'other')
+        end
+        c.map(&:item).join('/')
+      APP
+      scan_window_capture: <<~'APP',
+        c = fields.map { |s| Element.new(s.bytesize) }
+        total = 0
+        c.each_index do |i|
+          previous = c[i - 3]
+          total += previous.item if previous
+          c[i].replace(c[i].item + 1)
+        end
+        total
+      APP
+      scan_window_strings: <<~'APP',
+        c = fields.map { |s| Element.new(s) }
+        c.each_index do |i|
+          left = c[i - 2]
+          right = c[i + 1]
+          c[i].replace((left ? left.item : '-') + (right ? right.item : '!'))
+        end
+        c.map(&:item).join('/')
+      APP
+      scan_singleton: <<~'APP',
+        c = fields.map { |s| Element.new(s.bytesize) }
+        c.each_index do |i|
+          c[i].replace(c[i].item + 1)
+          c[i].replace(c[i - 1].item + 2)
+        end
+        c.map(&:item).join('/')
+      APP
+      scan_capture: <<~'APP',
+        c = fields.map { |s| Element.new(s) }
+        total = 0
+        c.each_index do |i|
+          c[i].replace('changed')
+          total += c[i].width
+        end
+        total
+      APP
+      scan_previous_feeds_capture: <<~'APP',
+        c = fields.map { |s| Element.new(s.bytesize) }
+        total = 0
+        c.each_index do |i|
+          total += 1 if c[i - 1].item == 7
+          c[i].replace(7)
+        end
+        total
+      APP
+      scan_capture_feeds_column: <<~'APP',
+        c = fields.map { |s| Element.new(s) }
+        counter = 0
+        c.each_index do |i|
+          c[i].replace(counter > 0 ? 'later' : 'first')
+          counter += 1
+        end
+        c.map(&:item).join('/')
+      APP
+      scan_capture_and_rows: <<~'APP',
+        c = fields.map { |s| Element.new(s) }
+        copy = c
+        total = 0
+        result = c.each_index do |i|
+          c[i].replace('changed')
+          total += c[i].width
+        end
+        [total, result.equal?(copy), copy.map(&:item).join('/')].join(':')
+      APP
+      scan_before_mutation: <<~'APP',
+        c = fields.map { |s| Element.new(s) }
+        total = 0
+        c.each_index do |i|
+          total += c[i].width
+          c[i].replace(c[i].item + '!')
+        end
+        first = fields.first
+        first.clear if first
+        [total, c.map(&:item).join('/')].join(':')
+      APP
+      scan_saved_widths: <<~'APP',
+        c = fields.map { |s| Element.new(s.bytesize) }
+        first = fields.first
+        first.clear if first
+        c.each_index do |i|
+          c[i].replace(c[i].item + c[i - 1].item) if i > 0
+        end
+        c.last && c.last.item
+      APP
+      scan_chain: <<~'APP',
+        c = fields.map { |s| s.bytesize }
+        c.each_index { |i| c[i] = c[i] + 1 }
+        c.each_index { |i| c[i] += c[i - 1] if i > 0 }
+        c.last ? c.last + 7 : -1
+      APP
+      computed_column: <<~'APP',
+        c = fields.map { |s| Element.new(s.bytesize) }
+        e = c.first
+        e.replace(9) if e
+        c.reduce(0) { |t, o| t + o.item }
+      APP
+      conditional_escape: <<~'APP',
+        c = fields.map { |s| Element.new(s) }
+        copy = c
+        if y == 'ok'
+          e = copy.first
+          e.replace('changed') if e
+        end
+        c.reduce(0) { |t, o| t + o.width } + copy.size
+      APP
+      source_version: <<~'APP',
+        c = fields.map { |s| Element.new(s) }
+        fields.map! { |s| 'replaced' }
+        c.reduce(0) { |t, o| t + o.width } + fields.size
+      APP
+      opposite_ends: <<~'APP',
+        c = fields.map { |s| Element.new(s) }
+        first = c[0]
+        last = c[-1]
+        first.replace('changed') if first
+        [first.equal?(last), last && last.item, c.reduce(0) { |t, o| t + o.width }].join('/')
+      APP
+      indexed_update: <<~'APP',
+        c = fields.map { |s| Element.new(s) }
+        e = c[0]
+        e.replace('hi') if e
+        f = c[1]
+        f.replace('world') if f
+        [e.equal?(f), c.reduce(0) { |t, o| t + o.width }].join('/')
+      APP
       direct_fold: <<~'APP',
         seed = Stats.new(1, 0)
         q = fields.reduce(seed) { |t, s| Stats.new(t.total + s.bytesize, t.count + 1) }
@@ -1306,12 +1654,61 @@ module StaticCoreChecks
           [200, {}, [result.to_s]]
         end
       RUBY
-      StaticRackChecks.compare("object-pipeline-#{name}", inputs, oracle: :cruby, body: body) do |manifest|
+      samples = if name.to_s.start_with?('scan_')
+        ['', 'a', 'a,bb', 'a,b,c', 'a,bb,ccc,沖縄', 'a,b,c,d,e,f,g,h,i'].product(['', 'q', 'ok', 'abc', 'abcd', 'q' * 12])
+      elsif %i[adjacent shifted_update shifted_identity].include?(name)
+        ['', 'a', 'a,a', 'a,b,c', 'a,bb,ccc,沖縄'].product(['', 'q', 'ok', 'abc', 'abcd'])
+      else
+        inputs
+      end
+      StaticRackChecks.compare("object-pipeline-#{name}", samples, oracle: :cruby, body: body) do |manifest|
         stages = manifest.fetch('pure_summaries').fetch('local_effects').fetch('fused_stages')
         expected = !visible.key?(name) && !%i[outer_write escape].include?(name)
         raise "#{name} unexpectedly fused #{stages} stages" unless expected == stages.positive?
       end
     end
+    # A write through a different position cannot be discarded at the back edge.
+    StaticRackChecks.compare('scan-write-previous', [], refusal: 'writes caller state', body: definitions + <<~'APP')
+      def call(env)
+        list = env['PATH_INFO'].to_s.split(',').map { |s| Element.new(s) }
+        list.each_index { |i| list[i - 1].replace('changed') }
+        [200, {}, [list.map(&:item).join('/')]]
+      end
+    APP
+    StaticRackChecks.compare('scan-write-future', [], refusal: 'writes caller state', body: definitions + <<~'APP')
+      def call(env)
+        list = env['PATH_INFO'].to_s.split(',').map { |s| Element.new(s) }
+        list.each_index do |i|
+          future = list[i + 2]
+          future.replace('changed') if future
+        end
+        [200, {}, [list.map(&:item).join('/')]]
+      end
+    APP
+    StaticRackChecks.compare('scan-mixed-tags', [], refusal: 'Encoding::CompatibilityError', body: definitions + <<~'APP')
+      def call(env)
+        list = env['PATH_INFO'].to_s.split(',').map { |s| Element.new(s) }
+        list.each_index do |i|
+          left = list[i - 2]
+          list[i].replace(left ? left.item + list[i].item : '沖')
+        end
+        [200, {}, [list.map(&:item).join('/')]]
+      end
+    APP
+    StaticRackChecks.compare('scan-multiple-priors', [], refusal: 'unproven scan recurrence', body: <<~'APP')
+      def call(env)
+        list = env['PATH_INFO'].to_s.split(',').map { |s| s.bytesize }
+        list.each_index { |i| list[i] = list[i - 2] + list[i - 1] if i >= 2 }
+        [200, {}, [list.last.to_s]]
+      end
+    APP
+    StaticRackChecks.compare('scan-unbounded', [], refusal: 'unproven scan recurrence', body: <<~'APP')
+      def call(env)
+        list = env['PATH_INFO'].to_s.split(',').map { |s| s.bytesize }
+        list.each_index { |i| list[i] = list[i - 1] + list[i - 1] if i > 0 }
+        [200, {}, [list.last.to_s]]
+      end
+    APP
   end
 
   def self.check_effect_intervals

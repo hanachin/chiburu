@@ -127,6 +127,7 @@ fn capture_slots(
 
 #[derive(Clone, Debug)]
 pub(crate) struct Liveness {
+    pub(crate) captured: BigUint,
     pub(crate) at_join: Vec<BigUint>,
     pub(crate) before: Vec<BigUint>,
     pub(crate) after: Vec<BigUint>,
@@ -166,7 +167,7 @@ pub(crate) fn analyze(
             let after = flow.unwind.iter().zip(&flow.exceptional).map(|(normal, exceptional)| {
                 &kept | &lexical | successors(&live, normal) | successors(&live, exceptional)
             }).collect();
-            return Some(Liveness { before: live, after, at_join });
+            return Some(Liveness { captured: kept, before: live, after, at_join });
         }
     }
 }

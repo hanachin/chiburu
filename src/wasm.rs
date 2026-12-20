@@ -85,6 +85,8 @@ mod frozen_literals;
 mod js_text;
 mod array_tuples;
 mod text_loop;
+mod index_fold;
+mod scan;
 mod request_index;
 use frozen_literals::FrozenLiterals;
 
@@ -118,6 +120,7 @@ pub(crate) struct Emitter<'a> {
     input_fields: HashMap<(std::rc::Rc<Vec<u8>>, Encoding), usize>,
     frame_files: Option<crate::frame_files::Files>,
     live: BTreeSet<u32>,
+    scan_demands: BTreeMap<u32, scan::Demand>,
     needs_finite_string_lookup: bool,
     finite_lookup_tables: Vec<u8>,
     finite_lookup_offsets: HashMap<Vec<u8>, usize>,
@@ -269,6 +272,7 @@ impl<'a> Emitter<'a> {
             input_fields: HashMap::new(),
             frame_files: crate::frame_files::enabled().then(Default::default),
             live: BTreeSet::new(),
+            scan_demands: BTreeMap::new(),
             needs_finite_string_lookup: false,
             finite_lookup_tables: Vec::new(),
             finite_lookup_offsets: HashMap::new(),
@@ -492,6 +496,8 @@ impl<'a> Emitter<'a> {
     // snapshots and freezing helpers at their original evaluation boundary.
     fn projection(expr: &Expr, id: ExprId) -> Option<Code> {
         Some(match expr {
+            Expr::IterationIndex { .. } =>
+                format!("(call $integer (i64.extend_i32_u (local.get $p{})))", id.0),
             Expr::Parameter { .. } | Expr::HeapParameter { .. } | Expr::HashPairParameter { .. }
             | Expr::ArrayParameter { .. } | Expr::StackParameter { .. } =>
                 format!("(local.get $p{})", id.0),
@@ -829,6 +835,9 @@ impl<'a> Emitter<'a> {
                 Scalar::Not(value) => format!("(i32.eqz {})", self.condition(&value)?),
                 Scalar::IsNil(value) => self.nil_test(&value)?,
                 Scalar::Equal(Value::Nil, value) | Scalar::Equal(value, Value::Nil) => self.nil_test(&value)?,
+                Scalar::Equal(left, right) if self.index_comparison(&left, &right) => {
+                    format!("(i64.eq {} {})", self.integer_operand(&left)?, self.integer_operand(&right)?)
+                }
                 Scalar::Equal(left, right) => {
                     let (a, b) = (self.value(&left)?, self.value(&right)?);
                     self.text_equal(&left, &right, &a, &b)
@@ -960,7 +969,17 @@ impl<'a> Emitter<'a> {
         Ok(format!("(call $string_index_position {value} {needle} {start})"))
     }
 
+    fn index_comparison(&self, left: &Value, right: &Value) -> bool {
+        matches!(left, Value::Dynamic { id, .. } if matches!(self.expressions().nodes[id.0 as usize], Expr::IterationIndex { .. }))
+            && expr::types(right) == Some(Types::INT)
+    }
+
     fn integer_operand(&mut self, value: &Value) -> R<Code> {
+        if let Value::Dynamic { id, .. } = value {
+            if matches!(self.expressions().nodes[id.0 as usize], Expr::IterationIndex { .. }) {
+                return Ok(format!("(i64.extend_i32_u (local.get $p{}))", id.0));
+            }
+        }
         if let Ok(number) = value.small() {
             return Ok(format!("(i64.const {number})"));
         }
@@ -1079,6 +1098,19 @@ impl<'a> Emitter<'a> {
             let definition = self.iterator(id, &array, parameter, &body, guard.as_deref(), mode)?;
             self.active_parameters.clear();
             return Ok(definition);
+        }
+        if let Expr::ScanOutput { scan, part } = &e {
+            let source = self.expressions().scan_source(scan).ok_or("missing scan")?;
+            let slot = self.scan_demands.entry(source.0).or_default().observe(*part);
+            let scan = self.value(scan)?;
+            self.active_parameters.clear();
+            return Ok(self.expression_function(id, Code::new(),
+                &format!("(call $array_item {scan}(i32.const {slot}))")));
+        }
+        if let Expr::Scan { array, parameter, previous, history, seed, update, capture, .. } = &e {
+            let result = self.scan(id, array, *parameter, *previous, *history, seed.as_deref(), update, capture.as_deref())?;
+            self.active_parameters.clear();
+            return Ok(result);
         }
         if let Expr::FoldFields { array, parameter, fields } = e {
             let definition = self.fold_fields(id, &array, parameter, &fields)?;
@@ -1824,6 +1856,11 @@ impl<'a> Emitter<'a> {
                 };
                 format!("(call $copy {v})")
             }
+            Expr::ScanRead { history, position, .. } => {
+                let buffer = self.value(&history)?;
+                let position = self.integer_operand(&position)?;
+                scan::read(&buffer, &position, false)
+            }
             Expr::Select { test, yes, no } => {
                 let (t, y, n) = (self.condition(&test)?, self.value(&yes)?, self.value(&no)?);
                 format!("(if (result i32) {t}(then {y})(else {n}))")
@@ -1843,6 +1880,8 @@ impl<'a> Emitter<'a> {
                 }
             } else if let Some(length) = (op == PureOp::CharacterLength).then(|| self.text_length(&args[0])).flatten() {
                 format!("(call $integer (i64.extend_i32_u {length}))")
+            } else if op == PureOp::Equal && self.index_comparison(&args[0], &args[1]) {
+                format!("(call $bool (i64.eq {} {}))", self.integer_operand(&args[0])?, self.integer_operand(&args[1])?)
             } else if op == PureOp::StringRepeat {
                 self.needs_string_repeat = true;
                 let source = self.value(&args[0])?;
@@ -2200,6 +2239,23 @@ impl<'a> Emitter<'a> {
         compute
     }
 
+    // Only loops that observe a position need to pass their counter to
+    // dependent expressions. Keep it unboxed until a Ruby value is needed.
+    fn bind_index<'b>(&mut self, parameter: ExprId, bodies: impl IntoIterator<Item = &'b Value>)
+        -> (Code, Code)
+    {
+        for body in bodies {
+            let Value::Dynamic { id, .. } = body else { continue };
+            for &slot in &self.parameters[id.0 as usize] {
+                if matches!(self.expressions().nodes[slot as usize], Expr::IterationIndex { parameter: p, .. } if p == parameter) {
+                    self.active_parameters.insert(slot);
+                    return (format!("(local $p{slot} i32)"), format!("(local.set $p{slot} (local.get $i))"));
+                }
+            }
+        }
+        (Code::new(), Code::new())
+    }
+
     fn iterator(
         &mut self,
         id: u32,
@@ -2220,6 +2276,7 @@ impl<'a> Emitter<'a> {
             }
             _ => None,
         };
+        let (index_local, bind_index) = self.bind_index(parameter, [body]);
         let body = self.value(body)?;
         let guard = guard
             .map(|value| {
@@ -2235,7 +2292,7 @@ impl<'a> Emitter<'a> {
             .transpose()?
             .unwrap_or_default();
         let mut locals = format!(
-            "(local $p{p} i32)(local $array i32)(local $length i32)(local $i i32)\
+            "{index_local}(local $p{p} i32)(local $array i32)(local $length i32)(local $i i32)\
             (local $out i32)(local $written i32)(local $result i32)"
         );
         let mut code = format!(
@@ -2247,7 +2304,7 @@ impl<'a> Emitter<'a> {
                  (block $done (loop $next
                     (br_if $done (i32.eqz (local.get $i)))
                     (local.set $i (i32.sub (local.get $i) (i32.const 1)))
-                    (local.set $p{p} (call $array_item (local.get $array) (local.get $i)))
+                    {bind_index}(local.set $p{p} (call $array_item (local.get $array) (local.get $i)))
                     (local.set $result {body})
                     (if (local.get $result) (then (return (local.get $result))))
                     (br $next)))
@@ -2269,7 +2326,7 @@ impl<'a> Emitter<'a> {
         code.push_str(&format!(
             "(block $done (loop $next
              (br_if $done (i32.eq (local.get $i)(local.get $length)))
-             (local.set $p{p} (call $array_item (local.get $array)(local.get $i)))
+             {bind_index}(local.set $p{p} (call $array_item (local.get $array)(local.get $i)))
              {guard}
              (local.set $result {body})"
         ));
@@ -2387,7 +2444,8 @@ impl<'a> Emitter<'a> {
         let p = parameter.0;
         self.active_parameters.insert(p);
         self.active_parameters.extend(fields.iter().map(|(slot, _, _)| slot.0));
-        let mut locals = format!("(local $p{p} i32)(local $array i32)(local $n i32)(local $i i32)(local $out i32)");
+        let (index_local, bind_index) = self.bind_index(parameter, fields.iter().map(|(_, _, body)| body));
+        let mut locals = format!("{index_local}(local $p{p} i32)(local $array i32)(local $n i32)(local $i i32)(local $out i32)");
         let mut init = Code::new();
         let mut compute = Code::new();
         let mut assign = Code::new();
@@ -2421,7 +2479,7 @@ impl<'a> Emitter<'a> {
             {init}
             (block $done (loop $next
               (br_if $done (i32.eq (local.get $i)(local.get $n)))
-              (local.set $p{p} (call $array_item (local.get $array)(local.get $i)))
+              {bind_index}(local.set $p{p} (call $array_item (local.get $array)(local.get $i)))
               {compute}{assign}
               (local.set $i (i32.add (local.get $i)(i32.const 1)))
               (br $next)))
@@ -2442,11 +2500,19 @@ impl<'a> Emitter<'a> {
         halt_on: Option<u8>,
     ) -> R<Code> {
         self.needs_arrays = true;
-        let array = self.value(array)?;
+        let source = self.value(array)?;
         let p = parameter.0;
         let a = accumulator.0;
         self.active_parameters.extend([p, a]);
-        let scalar = halt_on.is_none().then(|| self.integer_fold_body(body, parameter, accumulator)).flatten();
+        let (mut index_local, bind_index) = self.bind_index(parameter, [body]);
+        let mut init = Code::new();
+        let scalar = if halt_on.is_some() {
+            None
+        } else if !index_local.parts.is_empty() {
+            self.indexed_update(array, parameter, accumulator, None, body, &mut index_local, &mut init)?
+        } else {
+            self.integer_fold_body(body, parameter, accumulator)
+        };
         let (initial, body, local, result) = if let Some(update) = scalar {
             (self.integer_operand(initial)?, update, format!("(local $p{a} i64)"),
              format!("(call $integer (local.get $p{a}))"))
@@ -2458,16 +2524,17 @@ impl<'a> Emitter<'a> {
             format!("(br_if $done (i32.eq (local.get $p{a})(i32.const {sentinel})))"));
 
         let locals = format!(
-            "(local $p{p} i32){local}(local $array i32)(local $n i32)(local $i i32)"
+            "{index_local}(local $p{p} i32){local}(local $array i32)(local $n i32)(local $i i32)"
         );
         let code = format!(
             "
-            (local.set $array (call $array_dense {array}))
+            (local.set $array (call $array_dense {source}))
             (local.set $n (i32.load offset=4 (local.get $array)))
             (local.set $p{a} {initial})
+            {init}
             (block $done (loop $next
               (br_if $done (i32.eq (local.get $i)(local.get $n)))
-              (local.set $p{p} (call $array_item (local.get $array)(local.get $i)))
+              {bind_index}(local.set $p{p} (call $array_item (local.get $array)(local.get $i)))
               (local.set $p{a} {body})
               {stop}
               (local.set $i (i32.add (local.get $i)(i32.const 1)))
@@ -2974,6 +3041,11 @@ impl<'a> Emitter<'a> {
                 Ok(format!("{allocate}(call {target} {args})(global.set $hr{event})(global.set $native_status{event})"))
             }
             Action::Snapshot { event, value } => {
+                if let Value::Dynamic { id, .. } = value {
+                    if matches!(self.expressions().nodes[id.0 as usize], Expr::Scan { .. }) {
+                        self.scan_demands.entry(id.0).or_default();
+                    }
+                }
                 let source = Self::character_position_source(&self.expressions(), value).cloned();
                 let value = match source {
                     _ if self.app.plan.hash_promotion_guards.contains(&ExprId(*event)) => self.condition(value)?,
@@ -3456,13 +3528,31 @@ fn expression_parameters(arena: &Expressions) -> Vec<Vec<u32>> {
                 free.extend(parameters[id.0 as usize].iter().copied());
             }
         };
+        let bind = |free: &mut BTreeSet<u32>, item: ExprId| {
+            free.remove(&item.0);
+            free.retain(|&id| !matches!(arena.nodes[id as usize],
+                Expr::IterationIndex { parameter, .. } if parameter == item));
+        };
         match expr {
-            Expr::Parameter { .. } | Expr::HeapParameter { .. } | Expr::HashPairParameter { .. } | Expr::ArrayParameter { .. } | Expr::StackParameter { .. } => {
+            Expr::IterationIndex { .. } | Expr::Parameter { .. } | Expr::HeapParameter { .. } | Expr::HashPairParameter { .. } | Expr::ArrayParameter { .. } | Expr::StackParameter { .. } => {
                 free.insert(id as u32);
+            }
+            Expr::Scan { array, parameter, previous, history, seed, update, capture, .. } => {
+                if let Some(seed) = seed { add(&mut free, seed); }
+                add(&mut free, update);
+                if let Some((slot, _, body)) = capture.as_deref() {
+                    add(&mut free, body);
+                    free.remove(&slot.0);
+                }
+                bind(&mut free, *parameter);
+                free.remove(&previous.0);
+                free.remove(&history.0);
+                add(&mut free, array);
+                if let Some((_, seed, _)) = capture.as_deref() { add(&mut free, seed); }
             }
             Expr::FoldFields { array, parameter, fields } => {
                 for (_, _, body) in fields { add(&mut free, body); }
-                free.remove(&parameter.0);
+                bind(&mut free, *parameter);
                 for (slot, _, _) in fields { free.remove(&slot.0); }
                 add(&mut free, array);
                 for (_, initial, _) in fields { add(&mut free, initial); }
@@ -3476,7 +3566,7 @@ fn expression_parameters(arena: &Expressions) -> Vec<Vec<u32>> {
                 ..
             } => {
                 add(&mut free, body);
-                free.remove(&parameter.0);
+                bind(&mut free, *parameter);
                 free.remove(&accumulator.0);
                 add(&mut free, array);
                 add(&mut free, initial);
@@ -3492,7 +3582,7 @@ fn expression_parameters(arena: &Expressions) -> Vec<Vec<u32>> {
                 if let Some(guard) = guard {
                     add(&mut free, guard);
                 }
-                free.remove(&parameter.0);
+                bind(&mut free, *parameter);
                 if let Iteration::MapLive(live) = mode {
                     free.remove(&live.0);
                 }
@@ -3594,7 +3684,15 @@ fn lower_with_facts<'a>(
         while let Some(id) = e.js_text.pending.pop() {
             emit_function(e.text_function(id)?, false)?;
         }
-        let pending = e.live.difference(&emitted).copied().collect::<Vec<_>>();
+        let mut pending = e.live.difference(&emitted).copied().collect::<Vec<_>>();
+        // Discover all live projections before choosing scan storage. Scans
+        // can consume earlier scans, so lower consumers before producers.
+        if !e.scan_demands.is_empty() && pending.len() > 1 {
+            let arena = e.expressions();
+            let last = *pending.last().unwrap();
+            pending.retain(|id| !matches!(arena.nodes[*id as usize], Expr::Scan { .. }));
+            if pending.is_empty() { pending.push(last); }
+        }
         if pending.is_empty() {
             break;
         }
