@@ -10,6 +10,7 @@ module StaticSourceAnalysisChecks
     check_conditional_fields
     check_string_identity
     check_uri
+    check_uri_delegation
   end
 
   def check_call_chain
@@ -186,12 +187,48 @@ module StaticSourceAnalysisChecks
     RUBY
   end
 
-  def compare_uri(name, cases, body)
+  def check_uri_delegation
+    cases = %w[a+b %2B%00 %FF %E6%B2%96 %ZZ].map { |query| ['/', query] }
+    decoders = <<~'RUBY'
+      def call(env)
+        input = env['QUERY_STRING'].to_s
+        [200, {}, [URI.decode_www_form_component(input), '|', URI.decode_uri_component(input)]]
+      rescue ArgumentError => error
+        [400, {}, [error.message]]
+      end
+    RUBY
+    compare_uri('uri-delegated', cases, decoders, uri_host: true)
+    # Both public methods still have their original bytecode.
+    override = <<~'RUBY'
+      module URI
+        def self._decode_uri_component(pattern, input, encoding)
+          'custom-' + input
+        end
+      end
+    RUBY
+    compare_uri('uri-replaced-decoder', cases, decoders, uri_host: true, expect_import: false, setup: override)
+    table = <<~'RUBY'
+      module URI
+        TBLDECWWWCOMP_ = { '+' => 'plus', '%2B' => 'escaped' }.freeze
+      end
+    RUBY
+    compare_uri('uri-custom-table', [['/', 'a+b'], ['/', '%2B']], <<~'RUBY', uri_host: true, expect_import: false, setup: table)
+      def call(env)
+        [200, {}, [URI.decode_www_form_component(env['QUERY_STRING'].to_s)]]
+      end
+    RUBY
+  end
+
+  def compare_uri(name, cases, body, uri_host: false, expect_import: uri_host, setup: '')
     Dir.mktmpdir(name) do |directory|
       app = File.join(directory, 'app.rb')
-      File.write(app, "require 'uri'\nclass Site\n#{body}\nend\nChiburu.run(Site.new)\n")
+      File.write(app, "require 'uri'\n#{setup}\nclass Site\n#{body}\nend\nChiburu.run(Site.new)\n")
+      environment = { 'CHIBURU_URI_HOST' => uri_host ? '1' : '0', 'WASM_OPT' => ENV['WASM_OPT'] }
       StaticRackChecks.compare(name, cases, source: app, oracle: :cruby, release_adapter: true,
-                              environment: { 'CHIBURU_URI_HOST' => '0', 'WASM_OPT' => ENV['WASM_OPT'] })
+                              environment: environment) do |manifest|
+        imported = manifest.fetch('host_imports').any? { |_, op| op == 'decode-component' }
+        raise "#{name}: unexpected URI delegation" unless imported == expect_import
+      end
     end
   end
 end

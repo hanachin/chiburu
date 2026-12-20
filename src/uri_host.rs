@@ -2,7 +2,8 @@
 use crate::{
     builtins::Failure,
     expr::{self, Encoding, PureOp, Types},
-    host::{self, ContinueWith},
+    host::{ContinueWith, Delegated},
+    host_delegation as delegate,
     machine::{Machine, Step},
     value::Value,
 };
@@ -45,49 +46,19 @@ pub fn source_contract() -> Result<&'static BTreeMap<String, String>, String> {
     }).as_ref().map_err(Clone::clone)
 }
 
-fn method(m: &mut Machine, name: &str, implicit: bool) -> Option<u64> {
-    static METHODS: OnceLock<Json> = OnceLock::new();
-    let methods = METHODS.get_or_init(|| {
-        serde_json::from_str(include_str!("contracts/uri_methods.json")).expect("URI method pins")
-    });
-    let (rid, closure, key) = m
-        .world
-        .lookup(OWNER, name, implicit, true, false, None)
-        .ok()??;
+fn method(m: &mut Machine, name: &str, rid: u64, entry: &str) -> bool {
     let id = rid.to_string();
-    let snapshot = m.world.snapshot.clone();
-    let record = m.world.records.get(&rid)?;
-    if key != format!("{OWNER}#{name}")
-        || !closure.is_null()
-        || snapshot["irep_nesting"][&id] != serde_json::json!(["URI"])
-        || snapshot["irep_owners"][&id] != "URI"
-        || !record["children"].as_array()?.is_empty()
-    {
-        return None;
-    }
-    let (actual, sites) = crate::source_literal_identity::normalize(
-        record,
-        Some((
-            &snapshot["source_query_sites"],
-            &snapshot["source_record_paths"],
-        )),
-    )
-    .ok()?;
-    let [site] = sites.as_slice() else {
-        return None;
-    };
-    let selector = site["synthetic_name"].as_str()?;
-    if actual != methods[name]
-        || site["options"] != 0
-        || !site["encoding"].is_null()
-        || m.world
-            .lookup(OWNER, selector, true, true, false, None)
-            .ok()?
-            .is_some()
-    {
-        return None;
-    }
-    Some(rid)
+    entry == format!("{OWNER}#{name}")
+        && m.world.snapshot["irep_nesting"][&id] == serde_json::json!(["URI"])
+        && m.world.snapshot["irep_owners"][&id] == "URI"
+        && delegate::matches(m, OWNER, rid, entry)
+}
+
+// Rack relies on this decoder even when direct URI Host calls are disabled.
+pub(crate) fn form_decoder(m: &mut Machine) -> bool {
+    let name = "decode_www_form_component";
+    let Ok(Some((rid, entry))) = delegate::lookup(m, OWNER, name, false) else { return false };
+    eligible(m, name, rid, &entry).is_some()
 }
 
 #[cfg(test)]
@@ -164,26 +135,16 @@ fn table_matches(m: &Machine, value: &Value) -> bool {
     true
 }
 
-pub(crate) fn eligible(m: &mut Machine, name: &str, implicit: bool) -> Option<()> {
-    let facade = method(m, name, implicit)?;
-    let implementation = method(m, "_decode_uri_component", true)?;
-    let table = m
-        .world
-        .resolve_constant(implementation, "TBLDECWWWCOMP_", None)
-        .ok()?;
-    if m.world.resolve_constant(facade, "Encoding", None).ok()? != Value::Class("Encoding".into())
-        || m.world
-            .resolve_constant(implementation, "ArgumentError", None)
-            .ok()?
-            != Value::Class("ArgumentError".into())
+fn eligible(m: &mut Machine, name: &str, facade: u64, entry: &str) -> Option<()> {
+    if !method(m, name, facade, entry) { return None; }
+    let inner = "_decode_uri_component";
+    let (implementation, key) = delegate::lookup(m, OWNER, inner, true).ok()??;
+    if !method(m, inner, implementation, &key) { return None; }
+    let table = m.world.resolve_constant(implementation, "TBLDECWWWCOMP_", None).ok()?;
+    if !delegate::class_constant(m, facade, "Encoding")
+        || !delegate::class_constant(m, implementation, "ArgumentError")
         || !table_matches(m, &table)
-    {
-        return None;
-    }
-    if m.world
-        .lookup(OWNER, "raise", true, true, false, None)
-        .ok()?
-        .is_some_and(|(_, closure, key)| !closure.is_null() || key != "Kernel#raise")
+        || !delegate::standard_raise(m, OWNER).ok()?
     {
         return None;
     }
@@ -197,66 +158,28 @@ pub(crate) fn eligible(m: &mut Machine, name: &str, implicit: bool) -> Option<()
     }) {
         return None;
     }
-    let contracts = m.contracts.as_mut()?;
-    for (owner, selectors) in [
-        (
-            "String",
-            &[
-                "b",
-                "gsub",
-                "__string_sub",
-                "force_encoding",
-                "to_s",
-                "+",
-                "length",
-                "hash",
-                "eql?",
-                "downcase",
-            ][..],
-        ),
-        ("Hash", &["[]"][..]),
-        ("Encoding", &["name"][..]),
-        ("Kernel", &["raise"][..]),
-        ("Integer", &["+", "<="][..]),
-        ("Regexp", &["match?", "match", "__search"][..]),
-        ("MatchData", &["begin", "[]"][..]),
-    ] {
-        for selector in selectors {
-            contracts
-                .intrinsic(
-                    &mut m.world,
-                    owner,
-                    selector,
-                    selector.starts_with("__") || *selector == "raise",
-                )
-                .ok()?;
-        }
-    }
-    for (owner, selector) in [
-        (argument_error.as_str(), "exception"),
-        (argument_error.as_str(), "new"),
-        ("ArgumentError", "initialize"),
-        ("ArgumentError", "exception"),
-    ] {
-        contracts
-            .intrinsic(&mut m.world, owner, selector, true)
-            .ok()?;
-    }
-    Some(())
+    let public = delegate::intrinsics(m, &[
+        ("String", &["b", "gsub", "force_encoding", "to_s", "+", "length", "hash", "eql?", "downcase"]),
+        ("Hash", &["[]"]),
+        ("Encoding", &["name"]),
+        ("Integer", &["+", "<="]),
+        ("Regexp", &["match?", "match"]),
+        ("MatchData", &["begin", "[]"]),
+    ], false);
+    (public && delegate::intrinsics(m, &[
+        ("String", &["__string_sub"]),
+        ("Kernel", &["raise"]),
+        ("Regexp", &["__search"]),
+        (argument_error.as_str(), &["exception", "new"]),
+        ("ArgumentError", &["initialize", "exception"]),
+    ], true)).then_some(())
 }
 
 pub(crate) fn send(
-    m: &mut Machine,
-    receiver: &Value,
-    owner: &str,
-    name: &str,
-    args: &[Value],
-    implicit: bool,
-    destination: usize,
+    m: &mut Machine, receiver: &Value, name: &str, rid: u64, entry: &str,
+    args: &[Value], destination: usize,
 ) -> Result<Option<Step>, Failure> {
-    if !m.building_graph()
-        || owner != OWNER
-        || *receiver != Value::Class("URI".into())
+    if *receiver != Value::Class("URI".into())
         || !matches!(name, "decode_www_form_component" | "decode_uri_component")
         || !std::env::var_os("CHIBURU_URI_HOST").is_some_and(|value| value == "1")
     {
@@ -280,7 +203,7 @@ pub(crate) fn send(
     let Some(result_encoding) = result_encoding else {
         return Ok(None);
     };
-    if eligible(m, name, implicit).is_none() {
+    if eligible(m, name, rid, entry).is_none() {
         return Ok(None);
     }
     source_contract()?;
@@ -317,19 +240,9 @@ pub(crate) fn send(
             }
         }
     }
-    let mut call = host::prepare(
-        m,
-        &Value::Class("Host::Uri".into()),
-        "__wit_decode_component",
-        &[
-            input.clone(),
-            Value::Bool(name == "decode_www_form_component"),
-        ],
-        true,
-        &Value::Nil,
-        destination,
-    )?
-    .ok_or("URI Host operation missing")?;
+    let mut call = Delegated::Uri.invoke(m, &[
+        ("input", input.clone()), ("form", Value::Bool(name == "decode_www_form_component")),
+    ], destination)?;
     let [valid, output] = &call.outputs[..] else {
         return Err("URI Host output schema changed".into());
     };

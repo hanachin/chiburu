@@ -156,6 +156,14 @@ Cloudflare can start a new isolate in response to a request. In that case the fi
 
 Modules that use string builtins resolve `wasm:js-string` and string constants [at compile time](development.md#host-strings). Concatenation can keep intermediate strings as Wasm `externref` values.
 
+### When Ruby code can delegate to the host
+
+Rack query parsing, multipart parsing and URI decoding share a [delegation check](../src/host_delegation.rs) after Ruby method lookup. The compiler compares the bytecode of the resolved method and its nested blocks with [reference definitions](../src/contracts/delegated_methods.json). For regexp literals it normalizes path-dependent identifiers and checks the registered location, options, encoding and interpolation.
+
+Each operation has additional requirements. For example, [URI decoding](../src/uri_host.rs) continues through ordinary Ruby analysis if the program replaces the internal `_decode_uri_component` method or its lookup table, even when the public method is unchanged. Setting `CHIBURU_URI_HOST=1` enables consideration of direct URI calls. Rack query parsing checks the URI decoder regardless of that setting.
+
+Once these checks pass, the [shared call builder](../src/host.rs) derives argument types from the WIT schema and checks the order of parameters and result fields. Wasm code uses the host results to yield to Ruby blocks in order, raise exceptions at the corresponding point and update the Rack input position.
+
 ### Query decoding and Ruby block execution
 
 **At build time**, the [compiler](../src/rack_query.rs) checks the implementations of `each_query_pair` and `unescape`, the separator and the limits. It emits a call to the [JS decoder](../compiler/ruby/host/query-service.mjs) when the caller uses the standard `&` separator and decoder and ignores the return value of the iterator. The compiler applies [ordinary loop analysis](../src/host_each.rs) to the caller's Ruby block and compiles it to Wasm.

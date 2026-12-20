@@ -71,6 +71,7 @@ pub mod wasm_compact;
 pub mod boundary;
 
 pub mod host;
+mod host_delegation;
 
 mod host_patterns;
 mod json_host;

@@ -8,7 +8,7 @@ pub(crate) fn normalize<'a>(
     record: &Json,
     registry: Option<(&'a Json, &'a Json)>,
 ) -> Result<(Json, Vec<&'a Json>), &'static str> {
-    normalize_sites(record, registry, false)
+    normalize_sites(record, registry, |_| false)
 }
 
 // The caller must still certify the enclosing method and the options of
@@ -16,7 +16,7 @@ pub(crate) fn normalize<'a>(
 pub(crate) fn normalize_sites<'a>(
     record: &Json,
     registry: Option<(&'a Json, &'a Json)>,
-    interpolated: bool,
+    interpolated: impl Fn(usize) -> bool,
 ) -> Result<(Json, Vec<&'a Json>), &'static str> {
     let mut value = if registry.is_some() {
         let mut fields = Map::new();
@@ -60,7 +60,7 @@ pub(crate) fn normalize_sites<'a>(
         if let Some((sites, paths)) = registry {
             let site = registration(record, index, name, token, sites, paths)?;
             if !site["interpolated"].is_null() && !site["interpolated"].is_boolean()
-                || site["interpolated"].as_bool().unwrap_or(false) != interpolated
+                || site["interpolated"].as_bool().unwrap_or(false) != interpolated(registrations.len())
             {
                 return Err("Regexp source identity registration changed");
             }

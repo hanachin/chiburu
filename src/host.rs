@@ -423,6 +423,84 @@ pub(crate) fn source_contract() -> Result<&'static std::collections::BTreeMap<St
     }).as_ref().map_err(Clone::clone)
 }
 
+fn catalog(sources: &[&str]) -> Vec<J> {
+    sources.iter().flat_map(|source| {
+        let mut json: J = serde_json::from_str(source).expect("embedded Host catalog");
+        let J::Array(ops) = json["operations"].take() else { panic!("embedded Host operations") };
+        ops
+    }).collect()
+}
+
+fn operations() -> &'static [J] {
+    static OPERATIONS: std::sync::OnceLock<Vec<J>> = std::sync::OnceLock::new();
+    OPERATIONS.get_or_init(|| catalog(&[
+        include_str!("contracts/host.json"),
+        include_str!("contracts/json_values.json"),
+        include_str!("contracts/uri.json"),
+        include_str!("contracts/cloudflare_d1.json"),
+        include_str!("contracts/cloudflare_access.json"),
+    ]))
+}
+
+fn rack_operations() -> &'static [J] {
+    static RACK: std::sync::OnceLock<Vec<J>> = std::sync::OnceLock::new();
+    RACK.get_or_init(|| catalog(&[
+        include_str!("contracts/rack_query.json"),
+        include_str!("contracts/rack_multipart.json"),
+    ]))
+}
+
+/// A delegated call has already passed Ruby dispatch and source checks.
+/// The Rack operations are private to their adapters. Adding them to the
+/// public primitive lookup would also admit arbitrary __wit_parse sends.
+pub(crate) enum Delegated {
+    Uri,
+    Query,
+    Multipart,
+}
+
+impl Delegated {
+    fn schema(&self) -> Result<&'static J, Failure> {
+        let (catalog, owner, name, outputs) = match self {
+            Self::Uri => (operations(), "Host::Uri", "decode-component", ["valid", "output"]),
+            Self::Query => (rack_operations(), "Host::Query", "parse", ["pairs", "invalid"]),
+            Self::Multipart => (rack_operations(), "Host::Multipart", "parse", ["position", "pairs"]),
+        };
+        let op = catalog.iter().find(|op| op["class"] == owner && op["name"] == name)
+            .ok_or_else(|| format!("missing delegated Host operation: {owner}#{name}"))?;
+        let fields = op["result"]["args"][0]["fields"].as_object().ok_or("delegated Host result")?;
+        if !fields.keys().map(String::as_str).eq(outputs) {
+            return Err("delegated Host result fields changed".into());
+        }
+        Ok(op)
+    }
+
+    pub(crate) fn invoke(&self, m: &mut Machine, args: &[(&str, Value)], destination: usize)
+        -> Result<Invocation, Failure> {
+        let op = self.schema()?;
+        let owner = op["class"].as_str().ok_or("delegated Host class")?;
+        let params = op["params"].as_object().ok_or("delegated Host parameters")?;
+        if params.len() != args.len() { return Err("delegated Host arity changed".into()); }
+        let mut input = Vec::with_capacity(args.len());
+        for ((name, schema), (expected, value)) in params.iter().zip(args) {
+            if name != expected { return Err("delegated Host parameter order changed".into()); }
+            // The adapter has an already represented optional string. Keep
+            // the presence test and payload together even for dynamic nil.
+            if schema["kind"] == "option" {
+                let kind = wire(schema, 0).ok_or("delegated Host option schema")?;
+                if !matches!(unwrapped(&kind), Scalar::Bytes { .. })
+                    || !expr::types(value).is_some_and(|ty| ty.subset(value_type(&kind))) {
+                    return Err("delegated Host optional bytes expected".into());
+                }
+                input.push(WireArgument { kind, value: value.clone() });
+            } else {
+                argument(m, schema, value, &mut input)?;
+            }
+        }
+        invocation(m, owner, op, input, destination)
+    }
+}
+
 pub fn prepare(
     m: &mut Machine,
     receiver: &Value,
@@ -441,27 +519,7 @@ pub fn prepare(
     if matches!(owner.as_ref(), "Host::Timestamp" | "Host::DateFormat") {
         return crate::timestamp_host::prepare(m, receiver, owner, name, args, implicit, block, destination);
     }
-    static OPERATIONS: std::sync::OnceLock<Vec<J>> = std::sync::OnceLock::new();
-    let operations = OPERATIONS.get_or_init(|| {
-        [
-            include_str!("contracts/host.json"),
-            include_str!("contracts/json_values.json"),
-            include_str!("contracts/uri.json"),
-            include_str!("contracts/cloudflare_d1.json"),
-            include_str!("contracts/cloudflare_access.json"),
-        ]
-        .into_iter()
-        .flat_map(|source| {
-            let mut json: J = serde_json::from_str(source).expect("embedded Host catalog");
-            json["operations"]
-                .take()
-                .as_array()
-                .expect("embedded Host operations")
-                .clone()
-        })
-        .collect()
-    });
-    let Some(op) = operations.iter().find(|op| {
+    let Some(op) = operations().iter().find(|op| {
         op["class"] == owner.as_ref() && op["ruby_name"].as_str() == name.strip_prefix("__wit_")
     }) else {
         return Err(format!("unknown typed Host primitive: {owner}#{name}").into());

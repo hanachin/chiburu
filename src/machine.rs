@@ -1296,17 +1296,16 @@ impl Machine {
             }
         }
         if keywords.is_empty() && block == Value::Nil {
-            if name == "__decode" && class == "SingletonClass:Host::Rack::Boundary::Multipart" && found.is_none() {
-                return crate::rack_multipart::decode(self, &args, destination);
-            }
             if let Some(step) =
                 crate::returning_host::send(self, &receiver, &class, name, &args, implicit, destination)?
             {
                 return Ok(step);
             }
-            if let Some(step) =
-                crate::uri_host::send(self, &receiver, &class, name, &args, implicit, destination)?
-            {
+        }
+        if keywords.is_empty() {
+            if let Some(step) = crate::host_delegation::send(
+                self, &receiver, &class, name, found.as_ref(), &args, &block, destination,
+            )? {
                 return Ok(step);
             }
         }
@@ -1314,21 +1313,6 @@ impl Machine {
             if args.len() == 1 && closure.is_null() && block == Value::Nil && keywords.is_empty()
             {
                 if let Some(step) = crate::text_loop::send(self, *rid, &class, &args[0], destination)? {
-                    return Ok(step);
-                }
-            }
-            if closure.is_null() && keywords.is_empty() && matches!(block, Value::Block { .. })
-                && matches!(args.as_slice(), [_, _] | [_, _, Value::Nil])
-            {
-                if let Some(step) = crate::rack_query::send(self, &receiver, *rid, &class, &args, &block, destination)? {
-                    return Ok(step);
-                }
-            }
-            if matches!(&receiver, Value::Class(owner) if owner.as_ref() == "Rack::Multipart::Parser")
-                && key == "SingletonClass:Rack::Multipart::Parser#parse" && closure.is_null()
-                && block == Value::Nil && keywords.is_empty()
-            {
-                if let Some(step) = crate::rack_multipart::parse(self, *rid, &args, destination)? {
                     return Ok(step);
                 }
             }
