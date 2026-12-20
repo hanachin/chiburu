@@ -1,4 +1,4 @@
-package chiburu:multipart@0.1.0;
+package chiburu:multipart@0.2.0;
 
 interface multipart {
   record form {
@@ -6,8 +6,19 @@ interface multipart {
     pairs: option<list<tuple<string, string>>>,
   }
 
+  // The guest owns exception classes and the input cursor. consumed is
+  // relative to start, including bytes already read on a failed parse.
+  record failure {
+    // boundary, size, truncated, length, parts or unsupported.
+    kind: string,
+    message: string,
+    consumed: u32,
+  }
+
   // Text fields in wire order. The Guest expands nested parameter names.
-  parse: func(content-type: list<u8>, content-length: option<list<u8>>, input: list<u8>, start: u32) -> result<form, string>;
+  // A nonpositive limit disables the corresponding check.
+  parse: func(content-type: list<u8>, content-length: option<list<u8>>,
+              input: list<u8>, start: u32, byte-limit: s64, part-limit: s64) -> result<form, failure>;
 }
 
 world multipart-host { import multipart; }

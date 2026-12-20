@@ -9,14 +9,9 @@ use crate::{
     value::Value,
 };
 
-const MODULE: &str = "chiburu:multipart/multipart@0.1.0+typed-buffer-core-v2";
 pub(crate) const ADAPTER_OWNER: &str = "SingletonClass:Host::Rack::Boundary::Multipart";
 const ADAPTER: &str = "SingletonClass:Host::Rack::Boundary::Multipart#parse";
 pub(crate) const PARSER: &str = "SingletonClass:Rack::Multipart::Parser#parse";
-
-pub(crate) fn is_parse(module: &str, operation: &str) -> bool {
-    module == MODULE && operation == "parse"
-}
 
 pub(crate) fn parse(m: &mut Machine, owner: &str, rid: u64, args: &[Value], destination: usize)
     -> Result<Option<Step>, Failure> {
@@ -37,19 +32,22 @@ pub(crate) fn parse(m: &mut Machine, owner: &str, rid: u64, args: &[Value], dest
     }
     let info = m.world.resolve_constant(rid, "MultipartInfo", Some(parser))?;
     let empty = m.world.resolve_constant(rid, "EMPTY", None)?;
+    let byte_limit = m.world.resolve_constant(rid, "PARSER_BYTESIZE_LIMIT", None)?;
     let Some((adapter, entry)) = delegate::lookup(m, ADAPTER_OWNER, "parse", false)? else { return Ok(None) };
     if entry != ADAPTER || !delegate::matches(m, ADAPTER_OWNER, adapter, ADAPTER) {
         return Ok(None);
     }
     Ok(Some(Step::Call(Call {
         rid: adapter, receiver: Value::Class("Host::Rack::Boundary::Multipart".into()),
-        args: vec![input.clone(), length.clone(), content_type.clone(), info, empty],
+        args: vec![input.clone(), length.clone(), content_type.clone(), info, empty, byte_limit],
         block: Value::Nil, closure: Value::Nil, keywords: vec![], entry: Some(entry), destination,
     })))
 }
 
 pub(crate) fn decode(m: &mut Machine, args: &[Value], destination: usize) -> Result<Step, Failure> {
-    let [input, content_type, content_length] = args else { return Err("multipart decoder arity".into()) };
+    let [input, content_type, content_length, byte_limit, part_limit] = args else {
+        return Err("multipart decoder arity".into());
+    };
     let adapter = m.stack.last().map(|frame| frame.record.id);
     if Resource::recognize(&m.state, input) != Some(Resource::Input)
         || expr::types(content_type) != Some(Types::BYTES)
@@ -73,8 +71,9 @@ pub(crate) fn decode(m: &mut Machine, args: &[Value], destination: usize) -> Res
     let mut call = Delegated::Multipart.invoke(m, &[
         ("content-type", content_type.clone()), ("content-length", content_length),
         ("input", body), ("start", start.clone()),
+        ("byte-limit", byte_limit.clone()), ("part-limit", part_limit.clone()),
     ], destination)?;
-    let [position, pairs] = call.outputs.as_slice() else {
+    let (Some(2), [position, pairs, ..]) = (call.error_start, call.outputs.as_slice()) else {
         return Err("Rack multipart Host result shape changed".into());
     };
     m.expressions.borrow_mut().set_heap_regions(
@@ -87,6 +86,7 @@ pub(crate) fn decode(m: &mut Machine, args: &[Value], destination: usize) -> Res
     let consumed = m.expressions.borrow_mut().apply(
         PureOp::BoundedInteger { low: -i64::from(u32::MAX), high: u32::MAX.into() },
         vec![consumed], Types::INT);
-    call.result = crate::struct_values::array(m, vec![consumed, pairs.value.clone()]);
+    call.result = crate::struct_values::array(m, vec![consumed, pairs.value.clone(), Value::Nil]);
+    call.error = crate::struct_values::array(m, vec![Value::Nil, Value::Nil, call.error]);
     Ok(Step::Host(call))
 }

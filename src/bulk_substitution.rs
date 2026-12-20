@@ -112,6 +112,7 @@ pub(crate) fn prepare(
             WireArgument { kind: integer, value: Value::int(factor as i64) },
         ],
         outputs: vec![Slot { kind: aggregate, value: result.clone() }],
+        error_start: None,
         error, result, destination, expected_wire: None, expected_list_length: None,
         expected_span: None, chunked_uri: false, substitution: None, continue_with: None,
     })

@@ -32,4 +32,17 @@ class WITContractTest < Minitest::Test
     assert_raises(RuntimeError){ChiburuWIT::Contract.new(text.sub('limit: u32', 'limit: resource'))}
     assert_raises(RuntimeError){ChiburuWIT::Contract.new(text+' unsupported')}
   end
+  def test_multipart_adapter_uses_the_declared_wire_order_for_both_arms
+    source = File.read(File.join(ROOT, 'multipart.wit'))
+    assert_raises(RuntimeError) { ChiburuWIT::Contract.new(source) }
+    contract = ChiburuWIT::Contract.new(source, delegated: true)
+    path = File.expand_path('../../../src/contracts/rack_multipart.json', ROOT)
+    expected = JSON.parse(File.read(path)).fetch('operations').fetch(0)
+    actual = contract.operations.fetch(0).except('id')
+    actual['module'] = actual['module'].delete_suffix("+#{contract.ir.fetch('abi_id')}")
+    assert_equal expected, actual
+    %w[params result].each do |key|
+      assert_equal JSON.generate(expected.fetch(key)), JSON.generate(actual.fetch(key))
+    end
+  end
 end

@@ -509,8 +509,11 @@ impl Emitter<'_> {
             "(if (i32.eqz (call $host_reply_in_bounds (local.get $status)(local.get $out)(local.get $len)))
                 (then (return (i32.const 3))))",
         );
-        // The existing Host ABI exposes error payloads as opaque bytes, without a length prefix.
-        code.push_str(&format!("(if (local.get $status)(then (global.set $h{event}_error (call $string (local.get $out)(local.get $len)))(return (i32.const 1))))"));
+        // String errors use the original unprefixed payload. A record error
+        // follows the same checked field decoding as the success arm.
+        if c.error_start.is_none() {
+            code.push_str(&format!("(if (local.get $status)(then (global.set $h{event}_error (call $string (local.get $out)(local.get $len)))(return (i32.const 1))))"));
+        }
         if let Some(width) = crate::timestamp_lower::success_width(c) {
             code.push_str(&format!("(if (i32.ne (local.get $len)(i32.const {width}))(then (return (i32.const 3))))"));
         }
@@ -527,9 +530,17 @@ impl Emitter<'_> {
         code.push_str("(local.set $cursor (local.get $out))
                        (local.set $end (i32.add (local.get $out)(local.get $len)))");
         let invalid = &"(return (i32.const 3))";
-        let mut globals = format!("(global $h{event}_error (mut i32)(i32.const 0))");
+        let mut globals = if c.error_start.is_some() {
+            code.push_str("(if (i32.eqz (local.get $status)) (then");
+            Code::new()
+        } else {
+            format!("(global $h{event}_error (mut i32)(i32.const 0))")
+        };
         let mut readers = Code::new();
         for (i, slot) in c.outputs.iter().enumerate() {
+            if Some(i) == c.error_start {
+                code.push_str(")(else");
+            }
             globals.push_str(&format!("(global $h{event}_{i} (mut i32)(i32.const 0))"));
             let value = match slot.kind {
                 Scalar::Integer {
@@ -637,7 +648,15 @@ impl Emitter<'_> {
                    (i32.load offset=4 (local.get $a2))))(then (return (i32.const 3))))"
             ));
         }
-        code.push_str("(if (i32.ne (local.get $cursor)(local.get $end))(then (return (i32.const 3))))(i32.const 0)");
+        if c.error_start.is_some() {
+            code.push_str("))");
+        }
+        code.push_str("(if (i32.ne (local.get $cursor)(local.get $end))(then (return (i32.const 3))))");
+        if c.error_start.is_some() {
+            code.push_str("(local.get $status)");
+        } else {
+            code.push_str("(i32.const 0)");
+        }
         Ok(format!(
             "{writers}{globals}\n{readers}\n(func $h{event} {signature} (result i32){locals}{code})\n"
         ))

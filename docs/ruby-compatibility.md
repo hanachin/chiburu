@@ -45,6 +45,19 @@ With the default Rack 3.2 parser, URL-encoded forms use a [byte decoder](../comp
 
 After decoding text fields, `Rack::Multipart.parse_multipart` sets `env["rack.tempfiles"]` to a fresh empty array. For a zero length or missing boundary it leaves the input position unchanged and assigns Rack’s `Parser::EMPTY.tmp_files`. A decoder error preserves the previous entry. Host decoding requires the standard input, buffer size and tempfile factory with `Rack::Multipart::ParamList`.
 
+On multipart failure, the [Ruby adapter](../compiler/ruby/host/multipart.rb) advances the input by the bytes already read before raising. For example, a duplicate boundary leaves the entire body available to a rescue handler. A truncated body leaves the cursor after the bytes that the parser consumed.
+
+| Failure | Ruby exception |
+|---|---|
+| Invalid boundary parameter or body over the byte limit | `Rack::Multipart::Error` (an alias for `BoundaryTooLongError`) |
+| Empty body or end of input during parsing | `Rack::Multipart::EmptyContentError` (a subclass of `EOFError`) |
+| Another read is needed and the input ends before the declared length | `EOFError` with `bad content body` |
+| Part count reaches `Rack::Utils.multipart_total_part_limit` | `Rack::Multipart::MultipartTotalPartLimitError` |
+
+To configure the byte or part limit at Rack initialization, pass `RACK_MULTIPART_PARSER_BYTESIZE_LIMIT` or `RACK_MULTIPART_TOTAL_PART_LIMIT` as strings in `capture.environment` in `CHIBURU_BUILD_OPTIONS`. Chiburu does not automatically inherit shell environment variables.
+
+Chiburu rejects file parts and invalid UTF-8 with `Rack::Multipart::Error`. For other malformed bodies the host’s `FormData` may provide too little information to identify the same cause as Rack.
+
 [Rack form parsing](architecture.md#rack-form-parsing) and [input body transfers](strings.md#rack-input-bodies) trace the same example across the JS and Wasm boundary.
 
 ## Compatibility test results

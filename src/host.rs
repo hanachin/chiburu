@@ -69,6 +69,10 @@ pub struct Invocation {
     pub owner: String,
     pub args: Vec<WireArgument>,
     pub outputs: Vec<Slot>,
+    /// When WIT declares a record error, the slots starting here belong to
+    /// the error arm alone. Both arms resume guest code with their own value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) error_start: Option<usize>,
     pub error: Value,
     pub result: Value,
     pub destination: usize,
@@ -570,14 +574,24 @@ pub(crate) fn invocation(
         &operation,
         "",
     )?;
-    let error = m.expressions.borrow_mut().fresh(
-        Expr::HostSlot {
-            event,
-            slot: u32::MAX,
-            kind: Scalar::Bytes { utf8: true },
-        },
-        Types::BYTES,
-    );
+    let failure = &op["result"]["args"][1];
+    let (error_start, error) = if failure["kind"] == "record" {
+        let start = outputs.len();
+        let error = output(m, failure, event, &mut outputs, owner, &operation, "")?;
+        if start == 0 || start == outputs.len() {
+            return Err("typed Host result needs nonempty arms".into());
+        }
+        (Some(start), error)
+    } else {
+        (None, m.expressions.borrow_mut().fresh(
+            Expr::HostSlot {
+                event,
+                slot: u32::MAX,
+                kind: Scalar::Bytes { utf8: true },
+            },
+            Types::BYTES,
+        ))
+    };
     let (result, expected_wire) = if owner == "Host::Regexp" && operation == "test" {
         let args: Vec<_> = input.iter().map(|arg| arg.value.clone()).collect();
         let native = crate::regexp_constant::evaluate(&m.expressions.borrow(), &args, true);
@@ -599,6 +613,7 @@ pub(crate) fn invocation(
         owner: owner.to_string(),
         args: input,
         outputs,
+        error_start,
         error,
         result,
         destination,
@@ -612,9 +627,7 @@ pub(crate) fn invocation(
 }
 pub fn error(call: &Invocation) -> Value {
     Value::Error {
-        class: if crate::rack_multipart::is_parse(&call.module, &call.name) {
-            "Rack::Multipart::BoundaryTooLongError".into()
-        } else if let Some(ContinueWith::YieldPairs { limit_class, .. }) = call.continue_with.as_deref() {
+        class: if let Some(ContinueWith::YieldPairs { limit_class, .. }) = call.continue_with.as_deref() {
             limit_class.clone()
         } else { "RuntimeError".into() },
         message: Box::new(call.error.clone()),

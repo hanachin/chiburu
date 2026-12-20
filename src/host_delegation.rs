@@ -170,6 +170,32 @@ mod tests {
     }
 
     #[test]
+    fn record_errors_use_separate_slots_and_resume_with_a_ruby_hash() {
+        let mut m = Machine::new(World::new(json!({
+            "classes":{}, "methods":{}, "objects":[], "ireps":[]
+        })).unwrap()).unwrap();
+        let mut op = json!({
+            "module":"example:reader", "name":"read",
+            "result":{"kind":"result","args":[{"kind":"u32"}, {"kind":"record","fields":{
+                "code":{"kind":"u32"}, "detail":{"kind":"string"}
+            }}]}
+        });
+        let call = host::invocation(&mut m, "Host::Reader", &op, vec![], 0).unwrap();
+        assert_eq!(call.error_start, Some(1));
+        assert_eq!(call.outputs.len(), 3);
+        assert_eq!(call.result, call.outputs[0].value);
+        assert_eq!(m.state.object(&call.error).unwrap().pairs, vec![
+            (Value::text("code"), call.outputs[1].value.clone()),
+            (Value::text("detail"), call.outputs[2].value.clone()),
+        ]);
+        op["result"]["args"][1] = json!({"kind":"string"});
+        let legacy = host::invocation(&mut m, "Host::Reader", &op, vec![], 0).unwrap();
+        assert_eq!(legacy.error_start, None);
+        assert_eq!(legacy.outputs.len(), 1);
+        assert!(matches!(host::error(&legacy), Value::Error { .. }));
+    }
+
+    #[test]
     fn invalid_delegations_never_emit_a_host_event() {
         let mut m = Machine::new(World::new(json!({
             "classes":{}, "methods":{}, "objects":[], "ireps":[]

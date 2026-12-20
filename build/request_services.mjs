@@ -41,10 +41,16 @@ function invoke({put, take, text, asyncHost}, handler, params, result, tree, p, 
   const accepts = text && n < 0;
   if (accepts) n = ~n;
   const storage = text?.fields(p, n);
-  const fail = error => [1, ...put(encoder.encode(String(error?.message ?? error)))];
+  const failure = result.args[1]?.kind === "record" && result.args[1];
+  const fail = error => {
+    // A rejected promise or malformed frame is not a declared guest error.
+    if (failure) throw error;
+    return [1, ...put(encoder.encode(String(error?.message ?? error)))];
+  };
   function finish(value) {
     if (!value || Object.keys(value).length !== 1) throw Error("WIT result");
     if (Object.hasOwn(value, "err")) {
+      if (failure) return [1, ...put(codec.encode(failure, value.err))];
       if (typeof value.err !== "string") throw Error("WIT error string");
       return fail(value.err);
     }

@@ -138,7 +138,8 @@ function operationsFor(wasmModule, image = false) {
     const op = catalog.find(row => imp.kind === "function" && row.module === imp.module && row.name === imp.name);
     if (!op) throw Error(`unrecognized Host operation ${imp.module}.${imp.name}`);
     return {module: op.module, name: op.name, interface: op.interface, params: op.params,
-      result: {kind: op.result.kind, args: op.result.args?.slice(0, 1)}};
+      result: {kind: op.result.kind, args: op.result.args?.[1]?.kind === "record"
+        ? op.result.args : op.result.args?.slice(0, 1)}};
   });
 }
 

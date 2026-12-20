@@ -41,6 +41,12 @@ class MultipartApp
     [200, {}, [marked ? 'cached|' : 'fresh|', pair ? pair[0] : '-', '|', pair ? pair[1] : '-']]
   rescue Rack::Multipart::Error
     [400, {}, ['invalid multipart']]
+  rescue Rack::Multipart::EmptyContentError => first
+    begin
+      request.form_pairs
+    rescue Rack::BadRequest => again
+      [422, {}, [again.class.equal?(first.class).to_s, '|', again.message, '|', input.read]]
+    end
   end
 end
 

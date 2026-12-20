@@ -557,7 +557,9 @@ fn native_action_globals(action: &crate::runtime_hashes::Action, globals: &mut B
 }
 
 fn native_host_globals(call: &crate::host::Invocation, globals: &mut BTreeSet<String>) {
-    globals.insert(format!("h{}_error", call.event));
+    if call.error_start.is_none() {
+        globals.insert(format!("h{}_error", call.event));
+    }
     if call.expected_wire.is_none() || call.chunked_uri {
         for i in 0..call.outputs.len() {
             globals.insert(format!("h{}_{i}", call.event));

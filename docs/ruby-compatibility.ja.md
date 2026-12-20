@@ -45,6 +45,19 @@ Rack 3.2 の標準設定では、URL エンコード形式は[バイト列を扱
 
 `Rack::Multipart.parse_multipart` は、テキスト項目を正常に読み取ると `env["rack.tempfiles"]` に新しい空配列を設定します。長さがゼロ、または境界文字列がない場合は入力位置を保ち、Rack の `Parser::EMPTY.tmp_files` を設定します。デコーダーがエラーを返した場合は既存の値を保ちます。ホストへの委譲は標準の入力、バッファーサイズ、一時ファイル生成用の処理と `Rack::Multipart::ParamList` の組み合わせが対象です。
 
+multipart の解析に失敗すると、[Ruby アダプター](../compiler/ruby/host/multipart.rb) が読み取り済みのバイト数だけ入力を進めてから例外を送出します。たとえば境界の指定が重複していれば `rescue` で本文を先頭から読めます。本文の途中で終端に達した場合は、その時点までに読んだ部分を飛ばします。
+
+| 失敗の種類 | Ruby で捕捉できる例外 |
+|---|---|
+| 境界パラメーターが不正、または本文サイズの上限を超過 | `Rack::Multipart::Error`（`BoundaryTooLongError` の別名） |
+| 本文が空、または解析途中で入力が終了 | `Rack::Multipart::EmptyContentError`（`EOFError` のサブクラス） |
+| 追加の読み取りが必要だが宣言された長さに達する前に入力が終了 | `EOFError`（`bad content body`） |
+| 項目数が `Rack::Utils.multipart_total_part_limit` に到達 | `Rack::Multipart::MultipartTotalPartLimitError` |
+
+Rack の初期化時にサイズや項目数の上限を変更する場合は、`CHIBURU_BUILD_OPTIONS` の `capture.environment` に `RACK_MULTIPART_PARSER_BYTESIZE_LIMIT` や `RACK_MULTIPART_TOTAL_PART_LIMIT` を文字列で渡します。シェルの環境変数は自動では引き継がれません。
+
+ファイル項目と不正な UTF-8 は Chiburu の制約で `Rack::Multipart::Error` になります。ほかの不正な本文については、ホストの `FormData` が返す情報だけでは Rack と同じ原因を特定できない場合があります。
+
 [Rack と JS の分担を示す図](architecture.ja.md#rack-フォームの処理)と[本文を転送するタイミング](strings.ja.md#rack-の入力本文)では、同じフォームを例に処理を追えます。
 
 ## 互換性試験の結果

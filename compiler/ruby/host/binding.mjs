@@ -52,7 +52,11 @@ export function bind(contract,module,services,{asyncHost=false,image}={}){
         return result;
       };
     }else{
-      const fail=error=>[1,...allocate(text.encode(String(error?.message??error)))];
+      const failure=op.result.args[1]?.kind==='record' && op.result.args[1];
+      const fail=error=>{
+        if(failure)throw error;
+        return [1,...allocate(text.encode(String(error?.message??error)))];
+      };
       invoke=(ptr,length)=>{
         if(!instance||pending)throw Error('Host reentry');
         try{
@@ -66,7 +70,11 @@ export function bind(contract,module,services,{asyncHost=false,image}={}){
           const args=decode(params,new Uint8Array(instance.exports.memory.buffer,base+ptr,length),storage,borrow);
           const finish=result=>{
             if(!result||Object.keys(result).length!==1)throw Error('WIT result');
-            if(Object.hasOwn(result,'err')){if(typeof result.err!=='string')throw Error('WIT error string');return fail(result.err);}
+            if(Object.hasOwn(result,'err')){
+              if(failure)return [1,...allocate(encode(failure,result.err))];
+              if(typeof result.err!=='string')throw Error('WIT error string');
+              return fail(result.err);
+            }
             if(!Object.hasOwn(result,'ok'))throw Error('WIT result tag');
             return [0,...allocate(encode(op.result.args[0],result.ok,acceptReferences ? storage : undefined))];
           };

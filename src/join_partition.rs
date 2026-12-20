@@ -300,7 +300,7 @@ mod tests {
         let mut plan = Plan::default();
         let host = Rc::new(Invocation {
             event: 0, module: "fixture".into(), name: "write".into(), owner: "Host::Stdio".into(),
-            args: vec![], outputs: vec![], error: Value::Nil, result: Value::Nil, destination: 0,
+            args: vec![], outputs: vec![], error_start: None, error: Value::Nil, result: Value::Nil, destination: 0,
             expected_wire: None, expected_list_length: None, expected_span: None,
             chunked_uri: false, substitution: None, continue_with: None,
         });

@@ -164,6 +164,8 @@ Rack のクエリ解析、multipart 解析、URI のデコードは、Ruby の�
 
 条件がそろうと、[共通の呼び出し生成処理](../src/host.rs)が WIT の定義から引数の型を決め、引数と結果のフィールド順を確認します。ホストが返した値を使ってブロックを呼ぶ順序、例外を送出する位置、Rack の入力位置の更新は Wasm 側で扱います。
 
+委譲先の WIT が `result<T, E>` の `E` にレコードを指定すると、[Wasm 側のデコーダー](../src/wasm_host.rs)は成功・失敗のタグに従って該当する側のフィールドだけを読みます。失敗時にも Ruby アダプターが実行を再開し、必要な状態を更新してから例外を送出できます。ホストが契約外の値を返した場合や Promise を拒否した場合は、このレコードを作らず呼び出し自体が失敗します。
+
 ### クエリのデコードと Ruby ブロックの実行
 
 **ビルド時**に、[コンパイラ](../src/rack_query.rs)は `each_query_pair` と `unescape` の実装、区切り文字と上限値を確認します。標準の区切り文字 `&` とデコーダーを使い、列挙メソッドの戻り値を使わない場合に、[JS のデコーダー](../compiler/ruby/host/query-service.mjs)を呼ぶコードを生成します。呼び出し側の Ruby ブロックは[通常の反復処理として解析](../src/host_each.rs)し、Wasm にコンパイルします。
@@ -223,8 +225,13 @@ sequenceDiagram
         A->>P: query.parse
         P-->>A: バイト列の組と不正な入力の情報
     else multipart
-        A->>P: multipart.parse
-        P->>P: Request.formData()
+        A->>P: multipart.parse に Rack の上限も渡す
+        P->>P: ヘッダーを検査し、必要なら Request.formData()
+        break multipart の解析に失敗
+            P-->>A: 失敗の種類、メッセージ、消費バイト数
+            A-->>R: 同じ RubyState に失敗レコードを返す
+            R->>R: 消費分だけ入力を進め、Ruby で例外を送出
+        end
         P-->>A: テキストの組と読み取り後の位置
     end
     A-->>R: 同じ RubyState に結果を返す
@@ -241,7 +248,7 @@ WIT は Wasm と JS がやり取りする引数と戻り値の型を定めます
 |---|---|---|
 | HTTP → [Rack の入口](../compiler/ruby/host/application.rb) | 環境フィールドと本文 | `env` を組み立て、読み取り位置を持つ `rack.input` を作る |
 | Rack → [query.parse](../compiler/ruby/host/query.wit) | 現在位置から読んだ文字列、エンコーディング、サイズと項目数の上限 | [JS](../compiler/ruby/host/query-service.mjs) が上限を検査し、`+` と `%` をデコードする。`flag` と `flag=` はそれぞれ値なしと空文字列になる |
-| Rack → [multipart.parse](../compiler/ruby/host/multipart.wit) | Content-Type、Content-Length、本文、開始位置 | [JS](../compiler/ruby/host/multipart-service.mjs) が境界文字列と UTF-8 を検査し、テキスト項目を取り出す |
+| Rack → [multipart.parse](../compiler/ruby/host/multipart.wit) | Content-Type、Content-Length、本文、開始位置、サイズと項目数の上限 | [JS](../compiler/ruby/host/multipart-service.mjs) が境界文字列と UTF-8 を検査し、テキスト項目を取り出す |
 | JS → Rack | 重複を保った組 | `form_pairs` が結果を保存し、`POST` が名前を展開する。`params` は `GET.merge(POST)` で同名の値を上書きする |
 
 multipart では、Wasm にコンパイルした Rack の `Rack::Multipart.parse_multipart` が `env` から入力、ヘッダー、設定を読みます。標準設定で `Parser.parse` に項目の組を求める場合、[Ruby アダプター](../compiler/ruby/host/multipart.rb) が本文の解析を JS に依頼します。JS は読み取り後の位置と項目の組を返します。アダプターは位置の差だけ `input.read` で進め、Rack の `MultipartInfo` を組み立てます。`parse_multipart` はその `tmp_files` を `env["rack.tempfiles"]` に代入し、`params` を呼び出し元に返します。

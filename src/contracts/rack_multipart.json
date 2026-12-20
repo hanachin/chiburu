@@ -3,7 +3,7 @@
     {
       "class": "Host::Multipart",
       "ruby_name": "parse",
-      "module": "chiburu:multipart/multipart@0.1.0+typed-buffer-core-v2",
+      "module": "chiburu:multipart/multipart@0.2.0+typed-buffer-core-v2",
       "interface": "multipart",
       "name": "parse",
       "params": {
@@ -38,7 +38,9 @@
         },
         "start": {
           "kind": "u32"
-        }
+        },
+        "byte-limit": {"kind": "s64"},
+        "part-limit": {"kind": "s64"}
       },
       "result": {
         "kind": "result",
@@ -73,7 +75,12 @@
             }
           },
           {
-            "kind": "string"
+            "kind": "record",
+            "fields": {
+              "kind": {"kind": "string"},
+              "message": {"kind": "string"},
+              "consumed": {"kind": "u32"}
+            }
           }
         ]
       }

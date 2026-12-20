@@ -1767,7 +1767,12 @@ pub(crate) fn analyze_work(
                         let mut success = m.clone();
                         let substitution = call.substitution.take();
                         let destination = call.destination;
-                        let mut error_value = crate::host::error(&call);
+                        let returns_failure = call.error_start.is_some();
+                        let mut error_value = if returns_failure {
+                            call.error.clone()
+                        } else {
+                            crate::host::error(&call)
+                        };
                         let continuation = call.continue_with.take();
                         let mut next_host = None;
                         let mut split_step = None;
@@ -1804,7 +1809,7 @@ pub(crate) fn analyze_work(
                             _ => {}
                         }
                         let input_fits = crate::host::request_fits(&m.expressions.borrow(), &call);
-                        let terminal = region.is_none() && crate::rack_response::uncaught_error(&m);
+                        let terminal = !returns_failure && region.is_none() && crate::rack_response::uncaught_error(&m);
                         if !terminal {
                             forks.expand(root, &m, 1 + usize::from(!input_fits))?;
                         }
@@ -1826,7 +1831,15 @@ pub(crate) fn analyze_work(
                             error: n,
                             range: r,
                         };
-                        if !terminal {
+                        if returns_failure {
+                            // The Ruby adapter decides which class to raise and which
+                            // state changes precede the raise. Do not unwind past it.
+                            error.reload()?;
+                            let frame = error.stack.last_mut().ok_or("Host error continuation")?;
+                            frame.registers[destination] = error_value;
+                            frame.pc += 1;
+                            work.push((n, error));
+                        } else if !terminal {
                             if let Some(c) = unwind(&mut error, Completion::Raise(error_value))? {
                                 finish(plan, n, error, c, &mut region)?;
                             } else {

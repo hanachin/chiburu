@@ -18,8 +18,14 @@ class MultipartState
     tail = input.read
     [200, {}, [files.equal?(old).to_s, '|', files.equal?(Rack::Multipart::Parser::EMPTY.tmp_files).to_s, '|',
       files.empty?.to_s, '|', pairs ? pairs[0][1] : '-', '|', tail]]
-  rescue Rack::Multipart::Error
-    [400, {}, [env['rack.tempfiles'].equal?(old).to_s]]
+  rescue Rack::Multipart::Error => error
+    [400, {}, [error.message, '|', env['rack.tempfiles'].equal?(old).to_s, '|', input.read]]
+  rescue Rack::Multipart::EmptyContentError => error
+    [422, {}, [error.message, '|', env['rack.tempfiles'].equal?(old).to_s, '|', input.read]]
+  rescue EOFError => error
+    [411, {}, [error.message, '|', env['rack.tempfiles'].equal?(old).to_s, '|', input.read]]
+  rescue Rack::Multipart::MultipartTotalPartLimitError => error
+    [413, {}, [error.message, '|', env['rack.tempfiles'].equal?(old).to_s, '|', input.read]]
   end
 end
 Chiburu.run MultipartState.new

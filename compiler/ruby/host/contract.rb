@@ -7,7 +7,10 @@ module ChiburuWIT
   class Contract
     attr_reader :ir
     PRIMITIVES = %w[string u8 u32 s32 s64 f64 bool].freeze
-    def initialize(source)
+    def initialize(source, delegated: false)
+      # Private static adapters also support tuples and return error records
+      # to Ruby. The generated Host bindings only accept string errors.
+      @delegated = delegated
       text = source.gsub(%r{//[^\n]*}, '')
       @tokens = text.scan(/->|[a-z][a-z0-9]*(?:-[a-z0-9]+)*|[0-9]+|[^\s]/)
       take('package'); package = ident; take(':'); package += ':' + ident
@@ -33,7 +36,7 @@ module ChiburuWIT
               take(',')
             end
             take(')'); take('->'); result = type(types); take(';')
-            raise 'operation must return result<T, string>' unless (result['kind']=='result' && result['args'][1]=={'kind'=>'string'}) || %w[s32 f64].include?(result['kind'])
+            raise 'unsupported operation result' unless supported_result?(result)
             unique(operations,n,{'params'=>params,'result'=>result})
           end
         end
@@ -63,6 +66,12 @@ module ChiburuWIT
       end
     end
     private
+    def supported_result?(result)
+      return true if %w[s32 f64].include?(result['kind'])
+      return false unless result['kind'] == 'result'
+      error = result.fetch('args').fetch(1)
+      error['kind'] == 'string' || (@delegated && error['kind'] == 'record' && !error['fields'].empty?)
+    end
     def peek = @tokens.first
     def take(expected)
       value=@tokens.shift
@@ -86,6 +95,16 @@ module ChiburuWIT
       name=ident
       return {'kind'=>name} if PRIMITIVES.include?(name)
       return types.fetch(name) if types.key?(name)
+      if @delegated && name == 'tuple'
+        take('<')
+        args = [type(types)]
+        while peek == ','
+          take(',')
+          args << type(types)
+        end
+        take('>')
+        return {'kind'=>name, 'args'=>args}
+      end
       arity={'list'=>1,'option'=>1,'result'=>2}[name]
       raise "unsupported WIT type #{name}" unless arity
       take('<'); args=arity.times.map { |i| take(',') if i>0; type(types) }; take('>')

@@ -164,6 +164,8 @@ Each operation has additional requirements. For example, [URI decoding](../src/u
 
 Once these checks pass, the [shared call builder](../src/host.rs) derives argument types from the WIT schema and checks the order of parameters and result fields. Wasm code uses the host results to yield to Ruby blocks in order, raise exceptions at the corresponding point and update the Rack input position.
 
+When a delegated operation declares a record for `E` in WIT `result<T, E>`, the [Wasm decoder](../src/wasm_host.rs) reads only the fields selected by the result tag. The Ruby adapter resumes on either outcome, so it can update state before raising an exception. An invalid reply or a rejected promise fails the host call itself and produces no failure record.
+
 ### Query decoding and Ruby block execution
 
 **At build time**, the [compiler](../src/rack_query.rs) checks the implementations of `each_query_pair` and `unescape`, the separator and the limits. It emits a call to the [JS decoder](../compiler/ruby/host/query-service.mjs) when the caller uses the standard `&` separator and decoder and ignores the return value of the iterator. The compiler applies [ordinary loop analysis](../src/host_each.rs) to the caller's Ruby block and compiles it to Wasm.
@@ -223,8 +225,13 @@ sequenceDiagram
         A->>P: query.parse
         P-->>A: Byte pairs and any decoding error
     else Multipart
-        A->>P: multipart.parse
-        P->>P: Request.formData()
+        A->>P: multipart.parse with Rack limits
+        P->>P: Check headers and call Request.formData() if needed
+        break Multipart parse failure
+            P-->>A: Kind, message and bytes consumed
+            A-->>R: Return the failure record to the same RubyState
+            R->>R: Advance the input by bytes consumed and raise in Ruby
+        end
         P-->>A: Text pairs and the new input position
     end
     A-->>R: Return the result to the same RubyState
@@ -241,7 +248,7 @@ WIT defines the types of arguments and results exchanged between Wasm and JS. A 
 |---|---|---|
 | HTTP → [Rack entry](../compiler/ruby/host/application.rb) | Environment fields and body | Build `env` and create `rack.input` with its own cursor |
 | Rack → [query.parse](../compiler/ruby/host/query.wit) | String read from the current position, encoding, byte and parameter limits | [JS](../compiler/ruby/host/query-service.mjs) checks the limits and decodes `+` and `%`. It distinguishes a missing value in `flag` from an empty value in `flag=` |
-| Rack → [multipart.parse](../compiler/ruby/host/multipart.wit) | Content-Type, Content-Length, body and start position | [JS](../compiler/ruby/host/multipart-service.mjs) checks the boundary and UTF-8, then extracts text fields |
+| Rack → [multipart.parse](../compiler/ruby/host/multipart.wit) | Content-Type, Content-Length, body, start position, byte and part limits | [JS](../compiler/ruby/host/multipart-service.mjs) checks the boundary and UTF-8, then extracts text fields |
 | JS → Rack | Pairs including duplicates | `form_pairs` caches the result. `POST` expands names. `params` uses `GET.merge(POST)` so form values take precedence |
 
 For multipart, Rack’s compiled `Rack::Multipart.parse_multipart` reads the input, headers and options from `env`. When `Parser.parse` is asked for a list of pairs with the default settings, a [Ruby adapter](../compiler/ruby/host/multipart.rb) delegates body decoding to JS. JS returns the end position and the ordered pairs. The adapter advances the input by the difference with `input.read` and builds Rack’s `MultipartInfo`. Then `parse_multipart` assigns its `tmp_files` to `env["rack.tempfiles"]` and returns its `params`.
