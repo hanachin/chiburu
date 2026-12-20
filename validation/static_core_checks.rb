@@ -1360,6 +1360,21 @@ module StaticCoreChecks
         end
         c.last
       APP
+      scan_split_limit: <<~'APP',
+        c = x.split(',', 257).map { |s| s.bytesize }
+        c.each_index { |i| c[i] += c[i - 1] }
+        [c[0], c[128], c[-2], c.last].join('/')
+      APP
+      scan_split_empty: <<~'APP',
+        c = x.split(',', -1).map { |s| s.bytesize }
+        c.each_index { |i| c[i] += (c[i - y.bytesize] || 7) }
+        c.join('/')
+      APP
+      scan_split_shared: <<~'APP',
+        c = fields.map { |s| s.bytesize }
+        c.each_index { |i| c[i] += (c[i - 3] || 0) }
+        [c.last, fields.join('/')].join(':')
+      APP
       scan_multiple_distances: <<~'APP',
         c = fields.map { |s| s.bytesize }
         c.each_index do |i|
@@ -1654,7 +1669,13 @@ module StaticCoreChecks
           [200, {}, [result.to_s]]
         end
       RUBY
-      samples = if name.to_s.start_with?('scan_')
+      samples = if name.to_s.start_with?('scan_split_') || name == :scan_window
+        # Cross both sides of every extension, including a short final
+        # reservation. Empty fields and out-of-bounds reads differ.
+        runs = [127, 128, 129, 255, 256, 257, 513].map { |n| (['海'] * n).join(',') }
+        (['', ',', ',,', 'a', 'a,bb', 'a,b,c', 'a,bb,ccc,沖縄', 'a,b,c,d,e,f,g,h,i',
+          ',a,,沖縄,,', ',' * 258, ',' * 512 + 'b'] + runs).product(['', 'q', 'ok', 'abc', 'abcd', 'q' * 12])
+      elsif name.to_s.start_with?('scan_')
         ['', 'a', 'a,bb', 'a,b,c', 'a,bb,ccc,沖縄', 'a,b,c,d,e,f,g,h,i'].product(['', 'q', 'ok', 'abc', 'abcd', 'q' * 12])
       elsif %i[adjacent shifted_update shifted_identity].include?(name)
         ['', 'a', 'a,a', 'a,b,c', 'a,bb,ccc,沖縄'].product(['', 'q', 'ok', 'abc', 'abcd'])

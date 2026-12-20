@@ -125,7 +125,7 @@
     (local.tee $literal_byte (i32.load8_u (local.get $sp)))(i32.const 32)))
    (if (i32.eqz (local.get $white))
     (then (return (call $split_byte (local.get $s)(local.get $p)(local.get $n)
-                  (local.get $literal_byte)(local.get $limit)))))))
+                  (local.get $literal_byte)(local.get $limit)(i32.const 0)))))))
  (if (local.get $delimiter)
   (then
    (local.set $delimiter_size (local.get $sn))
@@ -251,19 +251,23 @@
  (local.get $out))
 
 ;; A source-known, non-space ASCII separator can enter the byte splitter directly.
-(func $split_literal_byte (param $s i32)(param $byte i32)(param $limit i32)(result i32)
+(func $split_literal_byte (param $s i32)(param $byte i32)(param $limit i32)(param $widths i32)(result i32)
  (call $split_byte (local.get $s)(call $string_data (local.get $s))
-  (i32.load offset=4 (local.get $s))(local.get $byte)(local.get $limit)))
+  (i32.load offset=4 (local.get $s))(local.get $byte)(local.get $limit)(local.get $widths)))
 
 ;; A single literal byte has no delimiter table, whitespace joining, or spans.
-(func $split_byte (param $s i32)(param $p i32)(param $n i32)(param $byte i32)(param $limit i32)(result i32)
- (local $out i32)(local $capacity i32)(local $end i32)
+;; The private width column contains length + 1. Zero still means an
+;; absent field for signed Array subscripts, including on empty fields.
+(func $split_byte (param $s i32)(param $p i32)(param $n i32)(param $byte i32)(param $limit i32)(param $widths i32)(result i32)
+ (local $out i32)(local $capacity i32)(local $end i32)(local $reserved i32)(local $more i32)
  (local $start i32)(local $at i32)(local $cell i32)(local $count i32)
  (local.set $capacity (i32.add (local.get $n)(i32.const 1)))
- (local.set $out (call $array_new
-  (select (local.get $limit)(local.get $capacity)
-    (i32.and (i32.gt_s (local.get $limit)(i32.const 0))
-             (i32.lt_u (local.get $limit)(local.get $capacity))))))
+ (if (i32.and (i32.gt_s (local.get $limit)(i32.const 0))
+              (i32.lt_u (local.get $limit)(local.get $capacity)))
+  (then (local.set $capacity (local.get $limit))))
+ (local.set $reserved (select (i32.const 128)(local.get $capacity)
+  (i32.and (local.get $widths)(i32.gt_u (local.get $capacity)(i32.const 128)))))
+ (local.set $out (call $array_new (local.get $reserved)))
  (if (i32.eqz (local.get $n))(then (return (local.get $out))))
  (local.set $end (i32.add (local.get $p)(local.get $n)))
  (local.set $start (local.get $p))
@@ -274,8 +278,23 @@
   (if (i32.ne (local.get $count)(local.get $limit))
    (then (local.set $at (call $find_either_byte (local.get $start)(local.get $end)
     (local.get $byte)(local.get $byte)))))
-  (i32.store (local.get $cell) (call $substring (local.get $s)
-   (i32.sub (local.get $start)(local.get $p))(i32.sub (local.get $at)(local.get $start))))
+  (if (local.get $widths)
+   (then
+    ;; This loop allocates no fields. Extend the last bump allocation
+    ;; in place, doubling until the byte or split limit is reached.
+    (if (i32.gt_u (local.get $count)(local.get $reserved))
+     (then
+      (local.set $more (i32.sub (local.get $capacity)(local.get $reserved)))
+      (if (i32.gt_u (local.get $more)(local.get $reserved))
+       (then (local.set $more (local.get $reserved))))
+      (if (i32.ne (local.get $cell)(call $alloc (i32.shl (local.get $more)(i32.const 2))))
+       (then unreachable))
+      (local.set $reserved (i32.add (local.get $reserved)(local.get $more)))))
+    (i32.store (local.get $cell)
+     (i32.add (i32.sub (local.get $at)(local.get $start))(i32.const 1))))
+   (else
+    (i32.store (local.get $cell) (call $substring (local.get $s)
+     (i32.sub (local.get $start)(local.get $p))(i32.sub (local.get $at)(local.get $start))))))
   (br_if $done (i32.eq (local.get $at)(local.get $end)))
   (local.set $cell (i32.add (local.get $cell)(i32.const 4)))
   (local.set $start (i32.add (local.get $at)(i32.const 1)))
@@ -283,7 +302,9 @@
  (if (i32.eqz (local.get $limit))
   (then (block $trimmed (loop $trim
    (br_if $trimmed (i32.eqz (local.get $count)))
-   (br_if $trimmed (i32.load offset=4 (i32.load (local.get $cell))))
+   (br_if $trimmed (if (result i32) (local.get $widths)
+    (then (i32.ne (i32.load (local.get $cell))(i32.const 1)))
+    (else (i32.load offset=4 (i32.load (local.get $cell))))))
    (local.set $count (i32.sub (local.get $count)(i32.const 1)))
    (local.set $cell (i32.sub (local.get $cell)(i32.const 4)))
    (br $trim)))))

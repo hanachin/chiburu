@@ -232,6 +232,8 @@ A negative subscript adds the length once. An out-of-range read returns `nil`. A
 - Constant subscripts after the walk need only the values at those positions. If a consumer needs the entire column or a runtime subscript, the output column also supplies the updated prefix.
 - A write can feed a later iteration even when only the captured total is returned. Conversely, updates can depend on the captured total even if the caller only uses the array.
 
+When `fields` comes from `text.split(",")` and the scan needs only the byte length of each field, the [splitter](../src/array_runtime.wat) can produce a private column of lengths directly. Each entry stores the byte count plus one. An empty field has value one, leaving zero for an out-of-range subscript (`nil`). This requires a single ASCII separator other than a space and an unboxed integer scan. If another consumer already needs the split strings, the scan shares the ordinary array.
+
 This representation covers private fixed-length integer arrays and rows with a single field whose objects have not already escaped. The block can write the current position and at most one captured integer. The scan requires proven integer bounds and compatible string operations. Rapid growth from adding several past values, appends, reordering and mixed layouts can prevent this lowering.
 
 For an array of mapped integers, the analyzer can recover [the range of each element](../src/integer_limits.rs) through snapshots. A reduction gives the block parameter that range and checks partial totals separately. A change to the array contents ends the search for the original proof.

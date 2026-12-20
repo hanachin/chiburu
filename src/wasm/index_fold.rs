@@ -3,13 +3,20 @@
 //! Only comparisons with loop-invariant positions are lifted to the preheader.
 use super::{Code, Emitter, Expr, ExprId, Expressions, PureOp, R, Types, Value};
 
+#[derive(Clone, Copy)]
+pub(super) struct Scan {
+    pub history: ExprId,
+    pub packed: bool,
+    pub widths: bool,
+}
+
 struct Update<'a> {
     arena: &'a Expressions,
     parameters: &'a [Vec<u32>],
     array: ExprId,
     item: ExprId,
     accumulator: ExprId,
-    history: Option<(ExprId, bool)>,
+    scan: Option<Scan>,
     targets: Vec<Value>,
     budget: usize,
 }
@@ -43,6 +50,7 @@ impl<'a> Update<'a> {
             }
             format!("(local.get $array)")
         } else {
+            if self.scan.is_some_and(|s| s.widths) { return None; }
             // A layout with several columns stores a row array at each position.
             self.item_at(&args[0])?
         };
@@ -101,7 +109,7 @@ impl<'a> Update<'a> {
             }
             Expr::Apply { op: PureOp::BoundedInteger { .. }, args } => self.integer(&args[0]),
             Expr::ScanRead { history: Value::Dynamic { id, .. }, position, .. } => {
-                let (slot, packed) = self.history?;
+                let Scan { history: slot, packed, .. } = self.scan?;
                 if slot != *id { return None; }
                 let h = id.0;
                 let position = self.integer(position)?;
@@ -109,6 +117,7 @@ impl<'a> Update<'a> {
                 Some(if packed { result } else { format!("(i64.load offset=8 {result})") })
             }
             Expr::Parameter { .. } | Expr::Apply { op: PureOp::ArrayAt, .. } => {
+                if self.scan.is_some_and(|s| s.widths) { return None; }
                 let item = self.item_at(value)?;
                 Some(format!("(i64.load offset=8 {item})"))
             }
@@ -118,7 +127,7 @@ impl<'a> Update<'a> {
                 }
                 // A request field used as an offset is constant throughout
                 // this scan. Keep its byte length outside the inner loop.
-                if self.history.is_some() && matches!(self.node(&args[0]), Some(
+                if self.scan.is_some() && matches!(self.node(&args[0]), Some(
                     Expr::Encoded { request_input: true, .. } | Expr::Field(_)))
                     && self.parameters[id.0 as usize].is_empty()
                 {
@@ -129,7 +138,13 @@ impl<'a> Update<'a> {
                     return Some(format!("(local.get $position{slot})"));
                 }
                 let item = self.item_at(&args[0])?;
-                Some(format!("(i64.extend_i32_u (i32.load offset=4 {item}))"))
+                // In a private split column 1 means an empty string. The
+                // IsNil test above still sees zero for an absent element.
+                if self.scan.is_some_and(|s| s.widths) {
+                    Some(format!("(i64.extend_i32_u (i32.sub {item}(i32.const 1)))"))
+                } else {
+                    Some(format!("(i64.extend_i32_u (i32.load offset=4 {item}))"))
+                }
             }
             Expr::Apply { op: op @ (PureOp::Add | PureOp::Subtract), args } => {
                 let (low, high) = self.arena.integer_interval(value, 128)?;
@@ -146,16 +161,16 @@ impl<'a> Update<'a> {
 #[chiburu_wasm_templates::lower]
 impl Emitter<'_> {
     pub(super) fn indexed_update(&mut self, array: &Value, parameter: ExprId, accumulator: ExprId,
-        history: Option<(ExprId, bool)>, body: &Value, locals: &mut Code, init: &mut Code) -> R<Option<Code>>
+        scan: Option<Scan>, body: &Value, locals: &mut Code, init: &mut Code) -> R<Option<Code>>
     {
         let Value::Dynamic { id: array, .. } = *array else { return Ok(None) };
         let (body, targets) = {
             let arena = self.expressions();
             // A window can include several bounds checks and signed index
             // normalizations. Limit expanded code size even for a shared DAG.
-            let budget = if history.is_some() { 512 } else { 128 };
+            let budget = if scan.is_some() { 512 } else { 128 };
             let mut update = Update { arena: &arena, parameters: &self.parameters, array,
-                item: parameter, accumulator, history, targets: vec![], budget };
+                item: parameter, accumulator, scan, targets: vec![], budget };
             let Some(code) = update.integer(body) else { return Ok(None) };
             (code, update.targets)
         };

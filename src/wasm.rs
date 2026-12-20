@@ -17,6 +17,15 @@ const EMPTY_STRING_ADDRESS: usize = 40;
 const TRUE_STRING_ADDRESS: usize = 48;
 const FALSE_STRING_ADDRESS: usize = 64;
 
+fn split_byte(separator: &Value, delimiter: u8) -> Option<u8> {
+    if let (Value::Bytes(bytes), 0) = (separator, delimiter) {
+        if let [byte] = bytes.as_slice() {
+            if byte.is_ascii() && *byte != b' ' { return Some(*byte); }
+        }
+    }
+    None
+}
+
 include!("recursive_wasm.rs");
 pub struct Output {
     pub release_plan: crate::wasm_compact::ReleasePlan,
@@ -1759,15 +1768,8 @@ impl<'a> Emitter<'a> {
                 self.needs_arrays = true;
                 self.needs_split_views = self.frame_files.is_some();
                 let value = self.value(&value)?;
-                let literal = match (&separator, delimiter) {
-                    (Value::Bytes(bytes), 0) => match bytes.as_slice() {
-                        [byte] if byte.is_ascii() && *byte != b' ' => Some(byte),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                if let Some(byte) = literal {
-                    format!("(call $split_literal_byte {value} (i32.const {byte})(i32.const {limit}))")
+                if let Some(byte) = split_byte(&separator, delimiter) {
+                    format!("(call $split_literal_byte {value} (i32.const {byte})(i32.const {limit})(i32.const 0))")
                 } else {
                     let web_split = delimiter == 0
                         && matches!(&separator, Value::Bytes(bytes) if bytes.len() > 1);

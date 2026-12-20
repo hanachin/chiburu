@@ -55,6 +55,17 @@ pub(super) fn read(buffer: &Code, position: &Code, packed: bool) -> Code {
 
 #[chiburu_wasm_templates::lower]
 impl Emitter<'_> {
+    // The unboxed update can consume byte lengths directly. A split
+    // already materialized for another consumer must remain shared.
+    fn split_widths(&self, array: &Value) -> Option<(Value, u8, i32)> {
+        let Value::Dynamic { id, .. } = array else { return None };
+        if self.live.contains(&id.0) { return None; }
+        let arena = self.expressions();
+        let Expr::Split { value, separator, limit, delimiter } = &arena.nodes[id.0 as usize]
+            else { return None };
+        Some((value.clone(), split_byte(separator, *delimiter)?, *limit))
+    }
+
     pub(super) fn scan(&mut self, id: u32, array: &Value, parameter: ExprId, previous: ExprId, history: ExprId,
         seed: Option<&Value>, update: &Value, capture: Option<&(ExprId, Value, Value)>) -> R<Code>
     {
@@ -64,7 +75,6 @@ impl Emitter<'_> {
             return Ok(self.expression_function(id, Code::new(), &format!("(i32.const 0)")));
         }
         self.needs_arrays = true;
-        let source = self.value(array)?;
         let (p, a) = (parameter.0, previous.0);
         self.active_parameters.extend([p, a]);
         // Close the continuation's demands over the two loop-carried
@@ -85,8 +95,29 @@ impl Emitter<'_> {
         let (index, bind) = self.bind_index(parameter, bodies);
         let mut locals = format!("{index}(local $array i32)(local $n i32)(local $i i32)
             (local $p{p} i32)(local $last i32)(local $out i32)(local $result i32)");
-        let mut init = format!("(local.set $array (call $array_dense {source}))
-            (local.set $n (i32.load offset=4 (local.get $array)))");
+        let mut init = Code::new();
+        let can_unbox = need_update && capture.is_none();
+        let mut split = if can_unbox && seed.is_some() { self.split_widths(array) } else { None };
+        let mode = |widths| Some(index_fold::Scan { history, packed: !full, widths });
+        // A wrapped predecessor uses the same projection as an ordinary
+        // item. Both must lower without exposing a raw width to Ruby.
+        let mut unboxed_seed = None;
+        if let (true, Some(value), Some(_)) = (needs_seed, seed, &split) {
+            unboxed_seed = self.indexed_update(array, parameter, previous, mode(true), value, &mut locals, &mut init)?;
+            if unboxed_seed.is_none() { split = None; }
+        }
+        let unboxed = if can_unbox {
+            self.indexed_update(array, parameter, previous, mode(split.is_some()), update, &mut locals, &mut init)?
+        } else { None };
+        let source = if let (Some((text, byte, limit)), Some(_)) = (split, &unboxed) {
+            let text = self.value(&text)?;
+            format!("(call $split_literal_byte {text} (i32.const {byte})(i32.const {limit})(i32.const 1))")
+        } else {
+            let source = self.value(array)?;
+            format!("(call $array_dense {source})")
+        };
+        init = format!("(local.set $array {source})
+            (local.set $n (i32.load offset=4 (local.get $array))){init}");
         let mut carry = format!("(i32.const 0)");
         let mut advance = Code::new();
         let mut commit = Code::new();
@@ -115,9 +146,6 @@ impl Emitter<'_> {
                 (i32.store offset=4 (local.get $out)(local.get $n))");
             store = format!("(call $array_put (local.get $out)(local.get $i)(local.get $last))");
         }
-        let unboxed = if need_update && capture.is_none() {
-            self.indexed_update(array, parameter, previous, Some((history, !full)), update, &mut locals, &mut init)?
-        } else { None };
         if width != 0 {
             locals.push_str(&format!("(local $p{h} i32)"));
             if full {
@@ -165,22 +193,24 @@ impl Emitter<'_> {
             };
             project.push_str(&format!("(call $array_put (local.get $result)(i32.const {slot}){value})"));
         }
-        let initial = if !needs_seed {
-            Code::new()
-        } else if let Some(seed) = seed {
-            init.push_str(&format!("(local.set $p{p} (call $array_at (local.get $array)(i64.const -1)))"));
-            self.value(seed)?
-        } else {
-            format!("(call $array_at (local.get $array)(i64.const -1))")
-        };
+        let mut initial = Code::new();
+        if needs_seed {
+            let last = format!("(call $array_at (local.get $array)(i64.const -1))");
+            if seed.is_some() { init.push_str(&format!("(local.set $p{p} {last})")); }
+            initial = if let (Some(_), Some(value)) = (&unboxed, unboxed_seed) {
+                value
+            } else {
+                let value = if let Some(seed) = seed { self.value(seed)? } else { last };
+                if unboxed.is_some() { format!("(i64.load offset=8 {value})") } else { value }
+            };
+        }
         let mut finish = Code::new();
         let next = if !need_update {
             Code::new()
         } else if let Some(step) = unboxed {
             locals.push_str(&format!("(local $p{a} i64)"));
             if needs_seed {
-                init.push_str(&format!("(if (local.get $n)(then (local.set $p{a}
-                    (i64.load offset=8 {initial}))))"));
+                init.push_str(&format!("(if (local.get $n)(then (local.set $p{a} {initial})))"));
             }
             let mut code = format!("(local.set $p{a} {step})");
             let save = format!("(local.set $last (call $integer (local.get $p{a})))");

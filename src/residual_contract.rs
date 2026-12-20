@@ -10,7 +10,7 @@ const SOURCES: &[(&str, &str, &str)] = &[
     ("lazy_input.wat", include_str!("lazy_input.wat"),
      "5ee3d8cb4576c451f740a9bce1453dc1807e0982f216e28bf539569e1cc398fe"),
     ("array_runtime.wat", include_str!("array_runtime.wat"),
-     "50c278cae0d8936c0568f01e634ceccd96400e16c8efbeff2c3e7b4522acd33f"),
+     "2aafbdae23b440d88e16255305456b62c584797f5e28a5d4fa1fc9888172dcdf"),
     ("array_equality.wat", include_str!("array_equality.wat"),
      "6c35525c16217b438eaaae002553376f4a25b7b501599026437c9c724566d02e"),
     ("array_edits.wat", include_str!("array_edits.wat"),
