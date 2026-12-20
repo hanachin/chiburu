@@ -14,6 +14,7 @@ use crate::{
 use num_traits::ToPrimitive;
 use std::collections::BTreeSet;
 
+pub(crate) mod objects;
 mod results;
 pub(crate) use results::retain_result;
 type R<T> = Result<T, Failure>;
@@ -917,7 +918,13 @@ pub fn send(
             } else {
                 CallbackMode::Total
             };
-            let body = summarize(m, block, vec![argument], parameter, None, callback_mode)?;
+            let retain = mode == Iteration::Map && m.building_graph() && !m.pure_array_callback
+                && m.array_callback_depth == 0 && !crate::runtime_hashes::collection_origin(m, &r);
+            let (body, graph) = summarize_result(m, block, vec![argument], parameter, None, callback_mode, retain)?;
+            if let Some(state) = graph {
+                let (value, action) = objects::pack(m, r, parameter, state, body.value)?;
+                return returning_with_action(m, value, destination, Some(action));
+            }
             if name == "each" {
                 // This body is total and cannot modify state or emit an effect.
                 return returning(m, r, destination);
@@ -1550,6 +1557,7 @@ struct CallbackBody {
 }
 
 enum CallbackMode {
+    Accumulator(u64),
     Capture(CaptureSlot),
     Total,
     Map { checked: bool },
@@ -1982,17 +1990,27 @@ fn summarize(
     carry: Option<u64>,
     mode: CallbackMode,
 ) -> R<CallbackBody> {
+    summarize_result(m, block, args, parameter, carry, mode, false).map(|(body, _)| body)
+}
+
+fn summarize_result(
+    m: &mut Machine, block: &Value, args: Vec<Value>, parameter: ExprId, carry: Option<u64>,
+    mode: CallbackMode, retain: bool,
+) -> R<(CallbackBody, Option<State>)> {
     if m.array_callback_depth >= 32 {
         return Err("runtime iterator analysis depth limit".into());
     }
     let mut entry = m.state.clone();
     let mut visits = 0u64;
     loop {
+        let mut retained = retain.then(|| entry.clone());
         let (body, work, widened) =
-            summarize_entry(m, block, &args, Some(parameter), carry, &mode, &entry, None)?;
+            summarize_entry(m, block, &args, Some(parameter), carry, &mode, &entry, retained.as_mut())?;
         visits = visits.saturating_add(work);
         if widened.is_empty() {
-            if carry.is_none() {
+            let object = retain && matches!(body.value, Value::Local(id) if id >= entry.next_id)
+                && body.failure.is_none() && !body.early_return && entry == m.state;
+            if !object && carry.is_none() {
                 let ty = expr::types(&body.value).ok_or("iterator returns an unsupported object")?;
                 if !matches!(mode, CallbackMode::Returning(_))
                     && ty.contains(Types::ARRAY.union(Types::HASH))
@@ -2002,7 +2020,7 @@ fn summarize(
             }
             m.state = entry;
             m.nested_analysis_visits = m.nested_analysis_visits.saturating_add(visits);
-            return Ok(body);
+            return Ok((body, retained.filter(|_| object)));
         }
         // Recheck the body with an unreadable match because the next
         // iteration can see either the incoming match or an earlier write.
@@ -2018,9 +2036,25 @@ pub(crate) fn total_callback(
     m: &mut Machine, caller: &State, block: &Value, args: &[Value], parameter: Option<ExprId>,
     visits: &mut u64,
 ) -> Option<Value> {
+    callback_result(m, caller, block, args, parameter, visits, CallbackMode::Total)
+}
+
+/// The block can change the accumulator's own fields when it returns
+/// that same object. Every other caller-visible effect remains forbidden.
+pub(crate) fn accumulator_callback(
+    m: &mut Machine, caller: &State, block: &Value, args: &[Value], parameter: ExprId, visits: &mut u64,
+) -> Option<Value> {
+    let id = args.first()?.local().ok()?;
+    callback_result(m, caller, block, args, Some(parameter), visits, CallbackMode::Accumulator(id))
+}
+
+fn callback_result(
+    m: &mut Machine, caller: &State, block: &Value, args: &[Value], parameter: Option<ExprId>,
+    visits: &mut u64, mode: CallbackMode,
+) -> Option<Value> {
     let mut state = caller.clone();
     let (body, work, widened) = summarize_entry(
-        m, block, args, parameter, None, &CallbackMode::Total, caller, Some(&mut state),
+        m, block, args, parameter, None, &mode, caller, Some(&mut state),
     ).ok()?;
     *visits += work;
     if !widened.is_empty() || body.early_return || body.failure.is_some() { return None; }
@@ -2043,7 +2077,7 @@ fn summarize_entry(
     // stage. Analyze with these objects present, but compare the exit with
     // the caller before they were allocated. Other iterators may have
     // widened their entry state before resuming callback analysis.
-    if returned.is_none() { child.state = entry.clone(); }
+    if returned.is_none() || matches!(mode, CallbackMode::Map { .. }) { child.state = entry.clone(); }
     child.stack.clear();
     child.effects.clear();
     child.node_budget = 4096;
@@ -2168,6 +2202,14 @@ fn summarize_entry(
             &mut widened, &mut Default::default(),
         )?;
         if let Some(state) = returned {
+            if let CallbackMode::Accumulator(id) = mode {
+                if body.value == Value::Local(*id) {
+                    let Node::Exit(exit) = plan.get(root) else {
+                        return Err("accumulator update needs a single normal exit".into());
+                    };
+                    state.heap.insert(*id, exit.state.heap[id].clone());
+                }
+            }
             if matches!(&body.value, Value::Local(id) if !entry.heap.contains_key(id)) {
                 results::retain_exits(state, &plan, root, &body.value)?;
             }
@@ -2234,6 +2276,11 @@ fn pure_result(
             }
             if let Completion::Return(value) = &exit.completion {
                 let mut state = exit.state.clone();
+                if let CallbackMode::Accumulator(id) = mode {
+                    if *value == Value::Local(*id) {
+                        state.heap.insert(*id, entry.heap[id].clone());
+                    }
+                }
                 let value = if let CallbackMode::Capture(slot) = mode {
                     let result = slot.read(&state)?;
                     // All other observable state still has to match the entry.

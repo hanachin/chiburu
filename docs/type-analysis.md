@@ -156,7 +156,29 @@ input.split(',').map { |s| Part.new(s) }.map(&:width).reduce(0, :+)
 After checking that caller state is unchanged, [result handling](../src/arrays/results.rs) transfers the new objects reachable from the return value to the next stage. It preserves shared children, cycles and frozen state. A callback can update an object private to the current element. A write through that object to an existing child visible to the caller prevents fusion. When two branches produce matching graphs, the branch predicate selects the differing scalar fields.
 
 - With known elements, the analyzer processes each element separately. Objects reachable from the final array or accumulator retain their identities for subsequent Ruby code.
-- With a runtime length, values that survive the loop need a Wasm representation. A [single-field accumulator](../src/block_reuse/pipeline/carry.rs) can carry its field alone if its class and shape remain stable and the seed has no observable aliases. This last check matters because an empty array returns the seed itself. Integer reductions require [proven bounds](../src/integer_limits.rs). A runtime array that must retain arbitrary Ruby instances falls outside this optimization.
+- For a runtime-length array, an [object accumulator](../src/block_reuse/pipeline/aggregate.rs) with a stable class and field layout can keep its fields in Wasm locals. For a multi-field accumulator, each field must keep its type across iterations. Supported field types are integers, booleans and strings. Each iteration computes the next values before publishing any of them, so one field can depend on another field’s previous value. Integer reductions require [proven bounds](../src/integer_limits.rs).
+- When a block updates and returns the same accumulator, the final values are written back to the seed. When it returns a new object each time, only the first invocation receives the seed. Analysis accounts for closures that can observe this difference. An empty array or a filter that removes every element returns the original seed. A [single private field](../src/block_reuse/pipeline/carry.rs) needs no identity branch when the seed has no observable aliases.
+
+Here the request determines whether the block runs. `result.equal?(seed)` is true for an empty input and false after the first update.
+
+```ruby
+class Stats
+  attr_reader :bytes, :count
+
+  def initialize(bytes, count)
+    @bytes = bytes
+    @count = count
+  end
+end
+
+seed = Stats.new(0, 0)
+result = input.split(',').map { |s| Part.new(s) }.reduce(seed) do |total, part|
+  Stats.new(total.bytes + part.width, total.count + 1)
+end
+result.equal?(seed)
+```
+
+When a program keeps the result of `map`, [object rows](../src/arrays/objects.rs) can represent independent instance graphs with a common layout. The analyzer keeps their classes and reference edges. Wasm stores the field values for each row. An indexed read reconstructs the graph and remembers its identity. For example, changing a field through `first` is visible through `last` on a one-element array. Subsequent scalar maps and reductions, including object accumulators, use the current values and identities of previously read rows. The analyzer checks the callback for each exposed row and for the remaining rows as a group. Varying classes or edges, links to pre-existing caller objects, reordering the array and appending elements fall outside this representation.
 
 When a whole method cannot be summarized, the analyzer can apply the same plan to [an interval starting at the current instruction](../src/block_reuse/effects/interval.rs). An interval stays within one handler scope and respects continuation boundaries. An unknown call runs in its original frame. Analysis can resume with the registers and heap visible on return. If a store could raise, as on a frozen receiver, following the original instructions preserves all updates preceding the exception.
 

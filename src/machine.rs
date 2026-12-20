@@ -837,6 +837,10 @@ impl Machine {
             return Err("callback observes a Hash index during rebuild".into());
         }
         crate::native_blocks::validate_send(&receiver, &args, &keywords)?;
+        if matches!(&receiver, Value::Record(kind, _) if kind.as_ref() == crate::arrays::objects::KIND) {
+            if !keywords.is_empty() { return Err("object Array call takes no keywords".into()); }
+            return crate::arrays::objects::send(self, &receiver, name, &args, &block, implicit, destination);
+        }
         if let Some(step) = crate::opaque_identity::observe(self, &receiver, name, &args, &block, &keywords, implicit, destination)? {
             return Ok(step);
         }

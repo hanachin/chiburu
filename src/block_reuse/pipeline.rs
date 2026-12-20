@@ -1,6 +1,7 @@
 //! Eliminate private Array results between total iterator callbacks. Follow
 //! register copies up to a consumer and prove each earlier result dead before
 //! composing the callbacks. No intermediate array is published to Ruby.
+mod aggregate;
 mod carry;
 use carry::Carry;
 use super::{Input, Operation};
@@ -168,7 +169,7 @@ impl Pipeline {
     pub(super) fn record(&self, stats: &mut super::effects::Stats) -> usize {
         let calls = self.stages.len() + usize::from(!matches!(self.sink, Sink::Collect));
         stats.reductions += usize::from(matches!(self.sink, Sink::Fold { .. }));
-        stats.fused_stages += calls;
+        if calls > 1 { stats.fused_stages += calls; }
         calls
     }
 
@@ -224,8 +225,8 @@ impl Pipeline {
         Some(())
     }
 
-    fn item(&self, m: &mut Machine, mut value: Value, carried: Value, parameter: Option<ExprId>,
-        carry: Option<&Carry>, visits: &mut u64) -> Option<Value>
+    fn map_item(&self, m: &mut Machine, mut value: Value, parameter: Option<ExprId>,
+        visits: &mut u64) -> Option<Option<(Value, Vec<(Value, bool)>)>>
     {
         let caller = m.state.clone();
         let mut predicates = Vec::new();
@@ -248,7 +249,7 @@ impl Pipeline {
                     if let Some(truth) = mapped.truth_known() {
                         if truth == *reject {
                             m.state = caller;
-                            return Some(carried);
+                            return Some(None);
                         }
                     } else {
                         if expr::types(&mapped) != Some(Types::BOOL) { return None; }
@@ -257,6 +258,16 @@ impl Pipeline {
                 }
             }
         }
+        Some(Some((value, predicates)))
+    }
+
+    fn item(&self, m: &mut Machine, value: Value, carried: Value, parameter: Option<ExprId>,
+        carry: Option<&Carry>, visits: &mut u64) -> Option<Value>
+    {
+        let caller = m.state.clone();
+        let Some((value, predicates)) = self.map_item(m, value, parameter, visits)? else {
+            return Some(carried);
+        };
         let mut next = match &self.sink {
             Sink::Collect => return Some(value),
             Sink::Size => crate::array_symbol::add(&mut m.expressions.borrow_mut(), carried.clone(), &Value::int(1)),
@@ -305,6 +316,31 @@ impl Pipeline {
         result
     }
 
+    fn runtime_input(m: &Machine, source: &Value) -> Option<(Types, Option<expr::Encoding>, bool)> {
+        let arena = m.expressions.borrow();
+        let (element, encoding) = arena.element(source)?;
+        if !matches!(element, Types::BYTES | Types::INT | Types::BOOL) || arena.element_pair(source).is_some()
+            || crate::runtime_hashes::collection_origin(m, source)
+        { return None; }
+        Some((element, encoding, arena.element_valid(source)))
+    }
+
+    fn collect(&self, m: &mut Machine, source: &Value, visits: &mut u64) -> Option<(Value, Action)> {
+        let (element, encoding, valid) = Self::runtime_input(m, source)?;
+        let (parameter, item) = arrays::formal(m, element, encoding, valid);
+        let entry = m.state.clone();
+        let (body, _) = self.map_item(m, item, Some(parameter), visits)??;
+        let state = std::mem::replace(&mut m.state, entry);
+        if matches!(body, Value::Local(_)) {
+            return arrays::objects::pack(m, source.clone(), parameter, state, body).ok();
+        }
+        if !matches!(expr::types(&body)?, Types::INT | Types::BYTES | Types::BOOL) { return None; }
+        let value = m.expressions.borrow_mut().fresh(Expr::Iterate {
+            array: source.clone(), parameter, body, guard: None, mode: Iteration::Map,
+        }, Types::ARRAY);
+        crate::predicate_values::snapshot(m, value).ok()
+    }
+
     fn compose(&self, m: &mut Machine, source: &Value, carry: Option<&Carry>, visits: &mut u64) -> Option<Value> {
         let initial = match &self.sink {
             Sink::Fold { initial, .. } => carry.map_or(initial, |shape| &shape.initial).clone(),
@@ -330,23 +366,7 @@ impl Pipeline {
             return Some(if matches!(self.sink, Sink::Collect) { m.allocate_literal_array(items) } else { total });
         }
         if expr::types(&initial) == Some(Types::INT) { integer(m, &initial)?; }
-        // A dense runtime array supplies one formal, shared by all stages.
-        let (element, encoding, valid) = {
-            let arena = m.expressions.borrow();
-            let (element, encoding) = arena.element(source)?;
-            if !matches!(element, Types::BYTES | Types::INT | Types::BOOL) || arena.element_pair(source).is_some()
-                || crate::runtime_hashes::collection_origin(m, source)
-            { return None; }
-            (element, encoding, arena.element_valid(source))
-        };
-        if matches!(self.sink, Sink::Collect) {
-            let (parameter, item) = arrays::formal(m, element, encoding, valid);
-            let body = self.item(m, item, initial, Some(parameter), None, visits)?;
-            if !matches!(expr::types(&body)?, Types::INT | Types::BYTES | Types::BOOL) { return None; }
-            return Some(m.expressions.borrow_mut().fresh(Expr::Iterate {
-                array: source.clone(), parameter, body, guard: None, mode: Iteration::Map,
-            }, Types::ARRAY));
-        }
+        let (element, encoding, _) = Self::runtime_input(m, source)?;
         arrays::fold_pipeline(m, source.clone(), &initial, element, encoding, |m, parameter, carried, item| {
             self.item(m, item, carried, Some(parameter), carry, visits)
         })
@@ -354,19 +374,34 @@ impl Pipeline {
 }
 
 pub(crate) fn apply(m: &mut Machine, stop: Option<usize>, actions: &mut Vec<Action>,
-    visits: &mut u64) -> Result<bool, Failure>
+    visits: &mut u64, alternate: &mut Option<(Value, Machine)>) -> Result<bool, Failure>
 {
     if !m.source_transfers_enabled || m.contracts.is_none() || m.pure_array_callback
         || m.projection_capture.is_some() || m.handler_arrival.is_some()
     { return Ok(false); }
     let Some(frame) = m.stack.last() else { return Ok(false) };
-    let Some(dst) = starts(&frame.record, frame.pc) else { return Ok(false) };
+    let Some(row) = frame.record.instructions.get(frame.pc) else { return Ok(false) };
+    let direct = row.op == SendBlock && row.args.get(2) == Some(&1)
+        && row.args.get(1).and_then(|i| frame.record.symbols.get(*i as usize))
+            .is_some_and(|name| matches!(name.as_str(), "reduce" | "inject"));
+    let dst = if direct {
+        let Some(&index) = row.args.first() else { return Ok(false) };
+        index as usize
+    } else {
+        let Some(dst) = starts(&frame.record, frame.pc) else { return Ok(false) };
+        dst
+    };
     if !frame.handled.is_empty() || !frame.exception_contexts.is_empty()
         || !stable_dispatch(m) || m.expressions.borrow().scope.is_some()
     { return Ok(false); }
     let Some(source) = frame.registers.get(dst) else { return Ok(false) };
     let array = m.resolve(source);
-    if !matches!(array, Value::Local(_) | Value::Saved(_) | Value::Dynamic { types: Types::ARRAY, .. }) {
+    if direct {
+        if !(matches!(array, Value::Dynamic { types: Types::ARRAY, .. })
+            || matches!(&array, Value::Record(kind, _) if kind.as_ref() == arrays::objects::KIND))
+            || !matches!(frame.registers.get(dst + 1), Some(Value::Local(_)))
+        { return Ok(false); }
+    } else if !matches!(array, Value::Local(_) | Value::Saved(_) | Value::Dynamic { types: Types::ARRAY, .. }) {
         return Ok(false);
     }
     let Some(live) = m.register_liveness(frame) else { return Ok(false) };
@@ -383,33 +418,52 @@ pub(crate) fn apply(m: &mut Machine, stop: Option<usize>, actions: &mut Vec<Acti
     } else { array };
     candidate.resolve_registers()?;
     candidate.flush()?;
-    let carry = match (&array, &pipeline.sink) {
-        (Value::Dynamic { .. }, Sink::Fold { initial: seed @ Value::Local(_), .. }) => {
-            let Some(shape) = Carry::private(&candidate, seed, pipeline.end, &registers) else { return Ok(false) };
-            Some(shape)
-        }
-        _ => None,
-    };
-    let Some(mut value) = pipeline.lower(&mut candidate, &array, carry.as_ref(), visits) else {
-        return Ok(false);
-    };
-    let saved = if matches!(array, Value::Dynamic { .. }) {
-        Some(crate::predicate_values::snapshot(&candidate, value.clone())?)
-    } else {
-        crate::predicate_values::capture(&mut candidate, &value)?
-    };
-    if let Some((result, action)) = saved {
-        value = if let Some(shape) = carry {
-            let Some(result) = shape.publish(&mut candidate, result) else { return Ok(false) };
+    let mut empty = None;
+    let value = if let (Value::Dynamic { .. } | Value::Record(..), Sink::Fold { initial: seed @ Value::Local(_), block }) =
+        (&array, &pipeline.sink)
+    {
+        let scalar = matches!(array, Value::Dynamic { .. })
+            .then(|| Carry::private(&candidate, seed, pipeline.end, &registers)).flatten();
+        if let Some(shape) = scalar {
+            let Some(value) = pipeline.lower(&mut candidate, &array, Some(&shape), visits) else { return Ok(false) };
+            let (value, action) = crate::predicate_values::snapshot(&candidate, value)?;
+            let Some(result) = shape.publish(&mut candidate, value) else { return Ok(false) };
+            actions.push(action);
             result
-        } else { result };
+        } else {
+            let Some((result, action, seen)) = pipeline.aggregate(&mut candidate, &array, seed, block, visits) else {
+                return Ok(false);
+            };
+            empty = seen.map(|test| (test, seed.clone()));
+            actions.extend(action);
+            result
+        }
+    } else if matches!((&array, &pipeline.sink), (Value::Dynamic { .. }, Sink::Collect)) {
+        let Some((result, action)) = pipeline.collect(&mut candidate, &array, visits) else { return Ok(false) };
         actions.push(action);
-    }
+        result
+    } else {
+        let Some(value) = pipeline.lower(&mut candidate, &array, None, visits) else { return Ok(false) };
+        let saved = if matches!(array, Value::Dynamic { .. }) {
+            Some(crate::predicate_values::snapshot(&candidate, value.clone())?)
+        } else {
+            crate::predicate_values::capture(&mut candidate, &value)?
+        };
+        if let Some((result, action)) = saved {
+            actions.push(action);
+            result
+        } else { value }
+    };
     candidate.begin_instruction()?;
     let frame = candidate.stack.last_mut().unwrap();
     frame.fresh_split = None;
     frame.registers = registers.into_iter().map(|v| v.unwrap_or(Value::Nil)).collect();
     candidate.flush()?;
+    if let Some((test, seed)) = empty {
+        let mut other = candidate.clone();
+        other.resume_value(seed, destination, pipeline.end)?;
+        *alternate = Some((test, other));
+    }
     candidate.resume_value(value, destination, pipeline.end)?;
     let stages = pipeline.record(&mut candidate.pure_summaries.borrow_mut().local_effects);
     candidate.counts.calls += stages as u64;

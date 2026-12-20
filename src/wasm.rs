@@ -1080,6 +1080,11 @@ impl<'a> Emitter<'a> {
             self.active_parameters.clear();
             return Ok(definition);
         }
+        if let Expr::FoldFields { array, parameter, fields } = e {
+            let definition = self.fold_fields(id, &array, parameter, &fields)?;
+            self.active_parameters.clear();
+            return Ok(definition);
+        }
         if let Expr::Fold {
             array,
             initial,
@@ -2372,6 +2377,60 @@ impl<'a> Emitter<'a> {
         Some(code)
     }
 
+    // Evaluate all right-hand sides against the previous iteration. Only the
+    // final values cross the function boundary as an internal Array.
+    fn fold_fields(&mut self, id: u32, array: &Value, parameter: ExprId,
+        fields: &[(ExprId, Value, Value)]) -> R<Code>
+    {
+        self.needs_arrays = true;
+        let array = self.value(array)?;
+        let p = parameter.0;
+        self.active_parameters.insert(p);
+        self.active_parameters.extend(fields.iter().map(|(slot, _, _)| slot.0));
+        let mut locals = format!("(local $p{p} i32)(local $array i32)(local $n i32)(local $i i32)(local $out i32)");
+        let mut init = Code::new();
+        let mut compute = Code::new();
+        let mut assign = Code::new();
+        let mut pack = Code::new();
+        // A general field expression can read any boxed parameter. Use
+        // native integers only when every update is closed over its own slot.
+        let closed = fields.iter().all(|(slot, _, body)| matches!(body, Value::Bool(_))
+            || self.integer_fold_body(body, parameter, *slot).is_some());
+        for (i, (slot, initial, body)) in fields.iter().enumerate() {
+            let a = slot.0;
+            if let Some(next) = closed.then(|| self.integer_fold_body(body, parameter, *slot)).flatten() {
+                let initial = self.integer_operand(initial)?;
+                locals.push_str(&format!("(local $p{a} i64)"));
+                init.push_str(&format!("(local.set $p{a} {initial})"));
+                compute.push_str(&format!("(local.set $p{a} {next})"));
+                pack.push_str(&format!("(call $array_put (local.get $out)(i32.const {i})(call $integer (local.get $p{a})))"));
+                continue;
+            }
+            let initial = self.value(initial)?;
+            let next = self.value(body)?;
+            locals.push_str(&format!("(local $p{a} i32)(local $next{a} i32)"));
+            init.push_str(&format!("(local.set $p{a} {initial})"));
+            compute.push_str(&format!("(local.set $next{a} {next})"));
+            assign.push_str(&format!("(local.set $p{a} (local.get $next{a}))"));
+            pack.push_str(&format!("(call $array_put (local.get $out)(i32.const {i})(local.get $p{a}))"));
+        }
+        let n = fields.len();
+        let code = format!("
+            (local.set $array (call $array_dense {array}))
+            (local.set $n (i32.load offset=4 (local.get $array)))
+            {init}
+            (block $done (loop $next
+              (br_if $done (i32.eq (local.get $i)(local.get $n)))
+              (local.set $p{p} (call $array_item (local.get $array)(local.get $i)))
+              {compute}{assign}
+              (local.set $i (i32.add (local.get $i)(i32.const 1)))
+              (br $next)))
+            (local.set $out (call $array_new (i32.const {n})))
+            (i32.store offset=4 (local.get $out)(i32.const {n}))
+            {pack}(local.get $out)");
+        Ok(self.expression_function(id, locals, &code))
+    }
+
     fn fold(
         &mut self,
         id: u32,
@@ -3400,6 +3459,13 @@ fn expression_parameters(arena: &Expressions) -> Vec<Vec<u32>> {
         match expr {
             Expr::Parameter { .. } | Expr::HeapParameter { .. } | Expr::HashPairParameter { .. } | Expr::ArrayParameter { .. } | Expr::StackParameter { .. } => {
                 free.insert(id as u32);
+            }
+            Expr::FoldFields { array, parameter, fields } => {
+                for (_, _, body) in fields { add(&mut free, body); }
+                free.remove(&parameter.0);
+                for (slot, _, _) in fields { free.remove(&slot.0); }
+                add(&mut free, array);
+                for (_, initial, _) in fields { add(&mut free, initial); }
             }
             Expr::Fold {
                 array,

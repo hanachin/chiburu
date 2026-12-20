@@ -888,6 +888,7 @@ pub(crate) fn analyze_work(
                 crate::block_reuse::project_array_reads(&mut m, transfer_stop)?
             } else { 0 };
             let mut actions = Vec::new();
+            let mut alternate = None;
             let transferred = if array_reads != 0 {
                 combined_visits(array_reads - 1);
                 if let Some(profile) = profile {
@@ -897,7 +898,7 @@ pub(crate) fn analyze_work(
                 1
             } else if (leaf_results.effects && region.is_none()
                 && crate::block_reuse::pipeline::apply(
-                    &mut m, transfer_stop, &mut actions, &mut plan.instruction_visits,
+                    &mut m, transfer_stop, &mut actions, &mut plan.instruction_visits, &mut alternate,
                 )?)
                 || crate::call_operands::run(&mut m, transfer_stop)?
                 || crate::block_reuse::effects::interval::apply(
@@ -924,6 +925,16 @@ pub(crate) fn analyze_work(
                 let depth = m.stack.len();
                 if let Some(profile) = profile {
                     for _ in 0..transferred { profile.visit(transfer_rid, depth); }
+                }
+                if let Some((test, other)) = alternate {
+                    forks.expand(root, &m, 1)?;
+                    let tail = append_actions(plan, slot, actions);
+                    let yes = plan.push(placeholder());
+                    let no = plan.push(placeholder());
+                    plan.nodes[tail.0 as usize] = Node::Branch { test, yes, no };
+                    work.push((no, other));
+                    work.push((yes, m));
+                    break;
                 }
                 if !actions.is_empty() {
                     work.push((append_actions(plan, slot, actions), m));

@@ -1058,7 +1058,7 @@ module StaticCoreChecks
   def self.check_object_pipelines
     # Same byte sequences, distinct identities. Include an empty runtime
     # array, a short field and a multibyte field in the request set.
-    inputs = [['', ''], ['a,bb,ccc', 'ok'], ['海,空', '沖縄']]
+    inputs = [['', ''], ['a,bb,ccc', 'ok'], ['海,空', '沖縄'], ['single', ''], ['a,a', 'ok']]
     definitions = <<~'APP'
       class Element
         attr_reader :item
@@ -1070,6 +1070,18 @@ module StaticCoreChecks
         end
         def replace(value)
           @item = value
+        end
+      end
+      class Stats
+        attr_reader :total, :count
+        def initialize(total, count)
+          @total = total
+          @count = count
+        end
+        def add(width)
+          @total += width
+          @count += 1
+          self
         end
       end
       class Other < Element
@@ -1124,6 +1136,70 @@ module StaticCoreChecks
         seed = Element.new(0)
         fields.map { |s| Element.new(s) }.reduce(seed) { |t, o| t.replace(t.item + o.width); t }.item
       APP
+      retained_rows: <<~'APP',
+        c = fields.map { |s| Element.new(s) }.map { |o| Element.new(o) }
+        if (e = c.first)
+          e.item.replace('changed')
+          [c[0].item.item, e.equal?(c.last), c.last.item.item].join('/')
+        else
+          'empty'
+        end
+      APP
+      fresh_stats: <<~'APP',
+        seed = Stats.new(1, 0)
+        holder = Element.new(seed)
+        q = fields.map { |s| Element.new(s) }.select { |e| e.width > 2 }.reduce(seed) do |t, e|
+          Stats.new(t.total + e.width, t.count + 1)
+        end
+        q.add(7)
+        [q.total, q.count, q.equal?(holder.item), holder.item.total, seed.count].join('/')
+      APP
+      mutated_stats: <<~'APP',
+        seed = Stats.new(1, 0)
+        q = fields.map { |s| Element.new(s) }.reduce(seed) { |t, e| t.add(e.width) }
+        q.add(7)
+        [q.total, q.count, q.equal?(seed), seed.total, seed.count].join('/')
+      APP
+      parallel_fields: <<~'APP',
+        seed = Stats.new(1, 0)
+        q = fields.map { |s| Element.new(s) }.reduce(seed) do |t, e|
+          Stats.new(t.total + e.width, t.count + (t.total > 4 ? 1 : 0))
+        end
+        [q.total, q.count, q.equal?(seed)].join('/')
+      APP
+      replacement_field: <<~'APP',
+        seed = Stats.new(0, 0)
+        q = fields.map { |s| Element.new(s) }.reduce(seed) do |t, e|
+          Stats.new(t.total + e.width, e.width)
+        end
+        [q.total, q.count, q.equal?(seed)].join('/')
+      APP
+      text_field: <<~'APP',
+        seed = Stats.new(0, '')
+        q = fields.map { |s| Element.new(s) }.reduce(seed) do |t, e|
+          Stats.new(t.total + 1, e.item)
+        end
+        [q.total, q.count, q.equal?(seed)].join('/')
+      APP
+      reject_all: <<~'APP',
+        seed = Stats.new(1, 0)
+        q = fields.map { |s| Element.new(s) }.reject { |o| true }.reduce(seed) { |t, o| t.add(o.width) }
+        [q.total, q.count, q.equal?(seed)].join('/')
+      APP
+      captured_seed: <<~'APP',
+        seed = Element.new(5)
+        q = fields.map { |s| Element.new(s) }.reduce(seed) do |t, e|
+          Element.new(t.item + e.width + seed.item)
+        end
+        [q.item, seed.item, seed.equal?(q)].join('/')
+      APP
+      first_identity: <<~'APP',
+        seed = Element.new(3)
+        q = fields.map { |s| Element.new(s) }.reduce(seed) do |t, e|
+          Element.new(t.item + (seed.equal?(t) ? 7 : 1))
+        end
+        [q.item, seed.item, seed.equal?(q)].join('/')
+      APP
       aggregate: 'fields.map { |s| {val: [s, s.bytesize]} }.map { |obj| obj[:val][1] }.reduce(0, :+)',
       outer_write: <<~'APP',
         a.map { |o| Element.new(o) }.map { |o| o.item.replace('xx'); o.item.width }.reduce(0, :+)
@@ -1135,7 +1211,88 @@ module StaticCoreChecks
         list[1].item
       APP
     }
-    cases.each do |name, expression|
+    # Direct folds and arrays that remain observable between sends must
+    # work independently of the optimization for dead intermediate arrays.
+    visible = {
+      direct_fold: <<~'APP',
+        seed = Stats.new(1, 0)
+        q = fields.reduce(seed) { |t, s| Stats.new(t.total + s.bytesize, t.count + 1) }
+        [q.total, q.count, seed.equal?(q)].join('/')
+      APP
+      retained_fold: <<~'APP',
+        c = fields.map { |s| Element.new(s) }
+        seed = Stats.new(0, 0)
+        q = c.reduce(seed) { |t, e| t.add(e.width) }
+        [c.size, q.total, q.count, q.equal?(seed)].join('/')
+      APP
+      observed_fold: <<~'APP',
+        c = fields.map { |s| Element.new(s) }
+        seed = Stats.new(0, 0)
+        first = c.first
+        first.replace('hi') if first
+        q = c.reduce(seed) { |t, e| t.add(e.width) }
+        [c.size, q.total, q.count, q.equal?(seed)].join('/')
+      APP
+      observed_identity: <<~'APP',
+        c = fields.map { |s| Element.new(s) }
+        seed = Stats.new(1, 0)
+        first = c.first
+        q = c.reduce(seed) do |t, e|
+          Stats.new(t.total + (e.equal?(first) ? 42 : e.width), t.count + 1)
+        end
+        [c.size, q.total, q.count, q.equal?(seed)].join('/')
+      APP
+      shared_leaf: <<~'APP',
+        c = fields.map { |s| text = s + 'a'; Stats.new(text, text) }
+        e = c.first
+        e && [e.total.equal?(e.count), e.total, e.count].join('/')
+      APP
+      shared_child: <<~'APP',
+        c = fields.map { |s| child = Element.new(s); Stats.new(child, child) }
+        if (e = c.first)
+          e.total.replace('ok')
+          [e.total.equal?(e.count), e.count.item].join('/')
+        end
+      APP
+      frozen_row: <<~'APP',
+        c = fields.map { |s| Element.new(s).freeze }
+        e = c.first
+        e && e.frozen?
+      APP
+      indexed: <<~'APP',
+        c = fields.map { |s| Element.new(s) }
+        alias_of_c = c
+        if (e = c[y.bytesize - 1])
+          e.replace('changed')
+          [alias_of_c[0].item, c.last.item, c.at(-1).item].join('/')
+        else
+          'missing'
+        end
+      APP
+      cyclic_element: <<~'APP',
+        c = fields.map { |s| Ring.new(s) }
+        e = c.first
+        e && [e.equal?(e.link), e.link.item, c.size].join('/')
+      APP
+      identical_rows: <<~'APP',
+        c = fields.map { |s| Element.new(1) }
+        e = c.first
+        e.replace(5) if e
+        c.reduce(0) { |t, o| t + o.item }
+      APP
+      observed_map: <<~'APP',
+        c = fields.map { |s| Element.new(s) }
+        e = c.first
+        e.replace('ok') if e
+        c.map(&:width).reduce(0, :+)
+      APP
+      observed_alias: <<~'APP',
+        c = fields.map { |s| Element.new(s) }
+        e = c.first
+        c.reduce(0) { |t, o| t + (o.equal?(e) ? 7 : o.width) }
+      APP
+    }
+    cases.merge(visible).each do |name, expression|
       body = definitions + <<~RUBY
         def call(env)
           x = env['PATH_INFO'].to_s
@@ -1151,7 +1308,7 @@ module StaticCoreChecks
       RUBY
       StaticRackChecks.compare("object-pipeline-#{name}", inputs, oracle: :cruby, body: body) do |manifest|
         stages = manifest.fetch('pure_summaries').fetch('local_effects').fetch('fused_stages')
-        expected = !%i[outer_write escape].include?(name)
+        expected = !visible.key?(name) && !%i[outer_write escape].include?(name)
         raise "#{name} unexpectedly fused #{stages} stages" unless expected == stages.positive?
       end
     end

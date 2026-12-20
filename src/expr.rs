@@ -493,6 +493,12 @@ pub enum Expr {
     StackPop {
         stack: Value,
     },
+    // Each field binds a loop parameter, an initial value and a next value.
+    FoldFields {
+        array: Value,
+        parameter: ExprId,
+        fields: Vec<(ExprId, Value, Value)>,
+    },
     Fold {
         array: Value,
         initial: Value,
@@ -831,6 +837,13 @@ impl Expr {
                 visit(value);
                 visit(separator);
             }
+            Self::FoldFields { array, fields, .. } => {
+                visit(array);
+                for (_, initial, body) in fields {
+                    visit(initial);
+                    visit(body);
+                }
+            }
             Self::Fold {
                 array,
                 initial,
@@ -893,6 +906,9 @@ pub struct Expressions {
     pub nodes: Vec<Expr>,
     #[serde(skip)]
     pub(crate) runtime_branch_seen: bool,
+    /// Compiler-only layout of private object rows, keyed by the ordered Array snapshot.
+    #[serde(skip)]
+    pub(crate) object_rows: BTreeMap<ExprId, Rc<crate::arrays::objects::Layout>>,
     #[serde(skip)]
     index: ExpressionIndex,
     #[serde(default)]
