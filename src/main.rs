@@ -237,7 +237,7 @@ fn run() -> Result<(), String> {
         let input = fs::read(source).map_err(|e| e.to_string())?;
         let baseline = fs::read(baseline).map_err(|e| e.to_string())?;
         let (input_hash, baseline_hash) = (sha(&input), sha(&baseline));
-        if baseline_hash != "e737f569ee41b41eebcaba7877f50980dfaa278631e55e33abe166a2bc743ed4" {
+        if baseline_hash != "15575ff2ca046ffc1cd2812767b7d579941aae77f80c1091179160f28ed2b1e3" {
             return Err("unrecognized core semantic baseline".into());
         }
         Ok::<_, String>((input, baseline, input_hash, baseline_hash))

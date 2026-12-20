@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 require_relative 'native_core'
 require_relative '../chiburu/lib/core_semantic_upgrade'
+require_relative '../chiburu/lib/mrbc'
 module ChiburuPrototype
  module RubyIR
   module CoreCapture
@@ -11,6 +12,7 @@ module ChiburuPrototype
     @cache[key] ||= capture(source,mrbc)
    end
    def self.capture(source,mrbc)
+    Mrbc.check(mrbc)
     Dir.mktmpdir('chiburu-core-semantic') do |directory|
      core_source=File.join(directory,'core.rb');core_binary=File.join(directory,'core.mrb')
      app_source=File.join(directory,'bootstrap.rb');app_binary=File.join(directory,'bootstrap.mrb')

@@ -3459,8 +3459,14 @@ module StaticCoreChecks
 
     StaticRackChecks.compare('core-block-parameters', classes, body: <<~'RUBY')
 
-        def plain(value, &nil); value; end
-        def keyword(value, flag:, &nil); [value, flag].join('/'); end
+        def plain(value, &callback)
+          raise ArgumentError, 'unexpected block' if callback
+          value
+        end
+        def keyword(value, flag:, &callback)
+          raise ArgumentError, 'unexpected block' if callback
+          [value, flag].join('/')
+        end
         def call(env)
           input = env['PATH_INFO'].to_s
           messages = []
@@ -3474,7 +3480,7 @@ module StaticCoreChecks
           rescue ArgumentError => error
             messages << error.message
           end
-          runner = ->(value, &nil) { value }
+          runner = ->(value, &callback) { raise ArgumentError, 'unexpected block' if callback; value }
           begin
             runner.call(input) { nil }
           rescue ArgumentError => error

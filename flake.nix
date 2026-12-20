@@ -18,11 +18,16 @@
           );
           validationRuby = rubyWith (gems: [ gems.minitest ]);
           isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
-          # The pinned mruby package is marked broken on Darwin because of its tests.
-          mruby = if isDarwin then pkgs.mruby.overrideAttrs (old: {
-            doCheck = false;
+          # The release archive includes Prism. GitHub's tag archive omits it.
+          mruby = pkgs.mruby.overrideAttrs (final: old: {
+            version = "4.1.0";
+            src = pkgs.fetchurl {
+              url = "https://github.com/mruby/mruby/releases/download/${final.version}/mruby-${final.version}.tar.gz";
+              hash = "sha256-0/Lk4osUQvDK/foa35q9wIhhH6p9WDP6tmwwb8C43hU=";
+            };
+            doCheck = !isDarwin;
             meta = old.meta // { broken = false; };
-          }) else pkgs.mruby;
+          });
           java = if isDarwin then pkgs.zulu21 else pkgs.jdk21_headless;
           mrubyReference = mruby.overrideAttrs (_: {
             pname = "chiburu-mruby-reference";

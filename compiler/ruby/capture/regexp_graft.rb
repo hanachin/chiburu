@@ -4,6 +4,7 @@ require_relative 'core_capture'
 require_relative 'core_relocation'
 require_relative 'snapshot_identity'
 require_relative '../chiburu/lib/regexp_core_graft'
+require_relative '../chiburu/lib/mrbc'
 module ChiburuPrototype
   module RubyIR
     module RegexpGraft
@@ -12,7 +13,7 @@ module ChiburuPrototype
         raise ArgumentError, 'RubyIR::Program required' unless program.instance_of?(Program)
         snapshot = program.snapshot
         return program if snapshot.fetch('methods', {}).key?(METHOD_KEY) || snapshot.fetch('core_methods', {}).key?(METHOD_KEY)
-        raise ArgumentError, 'MRBC environment variable is required (mruby 4.0)' unless mrbc && File.executable?(mrbc)
+        Mrbc.check(mrbc)
         append = FunctionAppend.new(program)
         count = append.next_id
         SnapshotIdentity.validate!(app_rite, snapshot)

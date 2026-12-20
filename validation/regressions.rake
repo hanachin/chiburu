@@ -5,6 +5,7 @@ require_relative 'static_core_checks'
 require_relative 'static_core_profile_checks'
 require_relative 'static_hash_checks'
 require_relative 'static_string_checks'
+require_relative 'static_mruby41_checks'
 require_relative 'value_joins'
 
 namespace :check do
@@ -50,6 +51,11 @@ namespace :check do
   desc 'Compare runtime Hash operations against mruby'
   task hash: :compiler do
     StaticHashChecks.run
+  end
+
+  desc 'Compare mruby 4.1 language and String behavior against mruby and CRuby'
+  task mruby41: :compiler do
+    StaticMruby41Checks.run
   end
 
   desc 'Check both key types of the WIT JSON decoder on static Wasm'

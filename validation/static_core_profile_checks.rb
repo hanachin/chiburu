@@ -919,7 +919,7 @@ module StaticCoreProfileChecks
                              source: File.join(__dir__, 'return-fields/edges.rb'), oracle: :cruby,
                              join: 'joined_method_return_edges')
 
-    StaticRackChecks.compare('core-array-set-operations', collections, body: <<~'RUBY')
+    StaticRackChecks.compare('core-array-set-operations', collections, oracle: [:mruby, :cruby], body: <<~'RUBY')
       def call(env)
         first = 'one'
         data = [first, :t, 7, 7]

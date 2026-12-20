@@ -40,7 +40,27 @@ pub(crate) fn send(
         return returning(m, value, dest);
     }
     if !is_data(m, receiver)? { return Ok(None); }
-    if matches!(method, "with" | "deconstruct" | "deconstruct_keys" | "hash") {
+    if method == "with" {
+        verify(m, owner, method, implicit)?;
+        if !args.is_empty() { return Err(crate::exceptions::wrong_arguments(args.len(), 0)); }
+        if kw.is_empty() { return returning(m, receiver.clone(), dest); }
+        let class = records::class(m, receiver)?.ok_or("missing Data class")?;
+        let fields = records::names(m, &class)?;
+        let mut values = records::elements(m, receiver)?;
+        validate(&fields, &values)?;
+        for (field, value) in kw {
+            let Some(index) = fields.iter().position(|name| name == field) else {
+                let key = member_name(field)?;
+                return Err(records::error("ArgumentError", &format!("unknown keyword: {key}")));
+            };
+            values[index] = value.clone();
+        }
+        // Like mruby, copy the slots directly, bypassing a custom initializer.
+        let copy = allocate(m, &class, values)?;
+        m.state = m.state.freeze(&copy)?;
+        return returning(m, copy, dest);
+    }
+    if matches!(method, "deconstruct" | "deconstruct_keys" | "hash") {
         return Err("Data operation needs its native implementation".into());
     }
     let arity = match method {

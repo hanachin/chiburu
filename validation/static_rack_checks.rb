@@ -110,7 +110,12 @@ module StaticRackChecks
     file = File.join(directory, 'oracle.rb')
     # String#dump keeps NUL and invalid UTF-8 out of the generated source.
     vectors = requests.map do |fields|
-      entries = fields.map { |key, value| "#{key.dump} => #{value.b.dump}" }
+      entries = fields.map do |key, value|
+        # Preserve arbitrary Rack bytes. A dumped escape alone produces a
+        # UTF-8 literal, which mruby 4.1 correctly rejects in String#split.
+        binary = !value.dup.force_encoding(Encoding::UTF_8).valid_encoding?
+        "#{key.dump} => #{value.b.dump}#{'.b' if binary}"
+      end
       "{#{entries.join(', ')}}"
     end
     program = ORACLE + File.read(source) + "\n[#{vectors.join(",\n")}].each do |request|\n" + <<~'RUBY'

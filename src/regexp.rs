@@ -987,7 +987,8 @@ pub(crate) fn match_capture(
     implicit: bool,
     destination: usize,
 ) -> Result<Option<Step>, Failure> {
-    if !matches!((name, args), ("[]" | "__group", [_]) | ("captures", []))
+    if !matches!((name, args), ("[]" | "__group", [_])
+        | ("captures" | "pre_match" | "post_match" | "__pre_match" | "__post_match" | "__last_group", []))
         || *block != Value::Nil
         || m.world.owner(receiver, &m.state)? != "MatchData"
         || !matches!(receiver, Value::Local(_))
@@ -1004,6 +1005,30 @@ pub(crate) fn match_capture(
     let spans = m.resolve(spans);
     if expr::types(&subject) != Some(Types::BYTES) {
         return Ok(None);
+    }
+    if args.is_empty() && name != "captures" {
+        if !m.expressions.borrow().is_span_list(&spans) { return Ok(None); }
+        verify(m, "MatchData", name, implicit)?;
+        verify(m, "Array", "[]", false)?;
+        verify(m, "String", "byteslice", false)?;
+        let (op, types) = match name {
+            "pre_match" | "__pre_match" => (PureOp::MatchPrefix, Types::BYTES),
+            "post_match" | "__post_match" => {
+                verify(m, "String", "bytesize", false)?;
+                verify(m, "Integer", "-", false)?;
+                (PureOp::MatchSuffix, Types::BYTES)
+            }
+            "__last_group" => {
+                verify(m, "MatchData", "__group", true)?;
+                verify(m, "Array", "size", false)?;
+                verify(m, "Integer", "-", false)?;
+                verify(m, "Integer", ">", false)?;
+                (PureOp::MatchLastGroup, Types::OPTIONAL_BYTES)
+            }
+            _ => return Ok(None),
+        };
+        let value = m.expressions.borrow_mut().apply(op, vec![subject, spans], types);
+        return returning(m, value, destination);
     }
     let local = if m.expressions.borrow().is_span_list(&spans) {
         None
@@ -1603,6 +1628,7 @@ pub(crate) fn table_substitute(
             None => return Ok(Some(Step::Refine { value: binary, nil_test: false })),
         }
         verify_table_substitution(m, name, implicit)?;
+        verify(m, "MatchData", "__group", true)?;
         verify(m, "String", "ord", false)?;
         verify(m, "String", "%", false)?;
         return finish_substitution(m, receiver, regexp, name.ends_with('!'), table, destination);
@@ -1723,20 +1749,28 @@ fn unescape_binary_capture(
 
 const SUBSTITUTION_DATA_LIMIT: usize = 67_108_856;
 
+// mrbc 4.1 compiles $& and $1 as $~&.__group(n). Check the data flow,
+// including the nil branch, before eliminating these sends in a block.
+pub(crate) fn match_group(record: &crate::flow::Record, at: usize, index: u8) -> Option<i64> {
+    use Opcode::*;
+    let [backref, guard, number, group, next] = record.instructions.get(at..at + 5)? else {
+        return None;
+    };
+    let [text, global] = backref.args.as_ref() else { return None; };
+    let [source, skip] = guard.args.as_ref() else { return None; };
+    let [receiver, method, 1] = group.args.as_ref() else { return None; };
+    let load = match index { 0 => LoadI0, 1 => LoadI1, _ => return None };
+    (backref.op == GetGlobal && guard.op == JumpNil && number.op == load && group.op == Send
+        && text == source && text == receiver && number.args.as_ref() == [text.checked_add(1)?]
+        && i64::from(number.pc).checked_add(*skip)? == i64::from(next.pc)
+        && record.symbols.get(*global as usize)? == "$~"
+        && record.symbols.get(*method as usize)? == "__group").then_some(*text)
+}
+
 fn percent_escape_block(record: &crate::flow::Record) -> bool {
-    let expected: &[(Opcode, &[i64])] = &[
-        (Opcode::Enter, &[0]), (Opcode::StringLiteral, &[2, 0]),
-        (Opcode::GetGlobal, &[3, 0]), (Opcode::SendZero, &[3, 1]),
-        (Opcode::Send, &[2, 2, 1]), (Opcode::Return, &[2]),
-    ];
-    record.symbols == ["$&", "ord", "%"]
-        && record.children.is_empty() && record.catch_handlers.is_empty()
-        && record.pool.len() == 1 && record.pool[0]["type"] == 0
-        && record.pool[0]["bytes"] == "252525303258"
-        && record.instructions.len() == expected.len()
-        && record.instructions.iter().zip(expected).all(|(ins, (op, args))| {
-            &ins.op == op && ins.args.as_ref() == *args
-        })
+    crate::byte_format::format(record).is_some_and(|(prefix, suffix, upper)| {
+        prefix == b"%" && suffix.is_empty() && upper
+    })
 }
 
 fn percent_escape_table(source: &[u8]) -> Option<Vec<u8>> {

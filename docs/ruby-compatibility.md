@@ -2,13 +2,39 @@
 
 # Ruby compatibility
 
-Chiburu supports basic features of mruby 4.0.0, including Array, Hash, String, blocks, and exceptions. Build your application to check the behavior of the gems and standard libraries it uses.
+Chiburu supports basic features of mruby 4.1.0, including Array, Hash, String, blocks, and exceptions. Build your application to check the behavior of the gems and standard libraries it uses.
 
 During initialization, `eval`, `Binding#eval`, `class_eval`, and `module_eval` can define methods and constants. Request handlers can call the saved methods, procs, and lambdas in Wasm. Static AOT can also compile a known string of instance method definitions passed to `class_eval` or `module_eval`. Wasm cannot compile request input as Ruby or run a loaded C extension directly. See [the example and limits of generating methods](mruby.md#generate-methods-during-initialization).
 
 Known file inputs and local keys can also drive [partial evaluation of generators](mruby.md#partial-evaluation-of-generators). The generated method receives the actual request values in Wasm.
 
 Request-time GC controls, C APIs, and backticks for external commands have limitations.
+
+## mruby 4.1 and the Chiburu runtime
+
+The [build](mruby.md) uses the Prism version of `mrbc` from mruby 4.1.0. Initialization runs in CRuby’s `Ruby::Box`. Chiburu analyzes request handlers and compiles them to Wasm. A program can pass the parser and still fail to build if its runtime values or call targets cannot be resolved.
+
+| Area | Behavior covered |
+|---|---|
+| Syntax | Interpolation such as `"#$global #@ivar #@@cvar"`, string patterns and array rest patterns, numbered parameters and `break` with a value |
+| Dispatch | Protected calls check the caller’s `self`. Private `method_missing`, conversions such as `Kernel.Integer` and bare `nil?` in conditions work. |
+| Comparison | Recursive containers continue comparing the remaining elements after revisiting the same pair. Large integers retain their precision during comparison and sorting. |
+| Arrays | With no arguments, `intersection` copies the array including duplicates. With arguments, it returns elements common to every array. Calling `reverse!` on a frozen array raises `FrozenError` at any length. |
+| Records | `Data#with` returns a frozen copy with only the specified members updated. Calling it without arguments returns the original object. |
+| Symbols | `Symbol#[]` and `slice` return slices of the name as strings. The methods `=~`, `match` and `match?` also operate on the name. The expression `nil =~ pattern` returns `nil`. |
+| Strings | UTF-8 rejects overlong forms, surrogates and values above U+10FFFF. `scrub` replaces each malformed subpart. For example, `"\xe3\x81".scrub('?')` returns `"?"` and `"\xc0\xaf".scrub('?')` returns `"??"`. Binary strings retain their bytes. |
+
+`String#succ` and `next` propagate carries across Unicode letters and digits. For example, `"a-z".succ` returns `"b-a"`, `"９".succ` returns `"１０"`, and `"\xff\xff".b.succ.bytes` returns `[1, 0, 0]`. The block form of `scrub` works when analysis can isolate the invalid byte sequences. See the [string architecture](strings.md).
+
+Prism accepts calls such as `f(value, &nil)` to pass no block. Declaring a parameter as in `def f(value, &nil)`, formerly accepted by mruby 4.0, is a syntax error. To reject blocks, take `&block` and check it explicitly.
+
+Chiburu has no Ractor support and ignores the `shareable_constant_value` magic comment. Use `freeze` explicitly on values that need to be frozen.
+
+Regular expressions use Chiburu’s `Regexp` and `MatchData` with CRuby as the reference. When `mrbc` compiles `$1` or `$&` to a method call on `$~`, the call reads Chiburu’s saved match. The Wasm module does not include mruby’s regexp engine or promise its full feature set.
+
+The development interpreter and the Edge runtime expose different APIs. Requests have no bindings to the build machine’s environment, processes or signals through `mruby-env`, `mruby-process` or `mruby-signal`. The runtime also excludes `IO.pipe`, `Task::Queue` and the optional `mruby-string-bitops` extension. The guest’s `RUBY_VERSION` describes the CRuby compatibility target. Use the toolchain to identify the compiler version.
+
+Run `nix develop .#validation -c rake check:native_rite check:mruby41` to exercise initialization and request handling. The request tests compare Rack responses from generated Wasm with mruby 4.1.0 and CRuby. CRuby supplies the expected regexp results.
 
 ## Object lifetime and GC
 
@@ -60,7 +86,9 @@ Chiburu rejects file parts and invalid UTF-8 with `Rack::Multipart::Error`. For 
 
 [Rack form parsing](architecture.md#rack-form-parsing) and [input body transfers](strings.md#rack-input-bodies) trace the same example across the JS and Wasm boundary.
 
-## Compatibility test results
+## Historical results for mruby 4.0.0
+
+The following totals cover the 4.0.0 suite only. They exclude features added in 4.1.0.
 
 As of November 26, 2026, static AOT matched mruby's expected results in 1,118 of 1,133 cases selected from mruby 4.0.0 core and 25 extensions. Two Range cases were checked separately against CRuby 4.0.0. **These results do not cover `ruby/spec`.**
 

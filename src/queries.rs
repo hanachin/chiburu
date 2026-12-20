@@ -242,7 +242,7 @@ pub(crate) fn defined_method(
         let mut answers = Vec::new();
         for (domain, accepted, owner) in m.world.runtime_classes.clone().iter() {
             if types.contains(domain) {
-                answers.push((accepted, method_visible(&mut m.world, owner, selector)?));
+                answers.push((accepted, method_visible(m, owner, selector)?));
             }
         }
         let Some((_, first)) = answers.first().copied() else {
@@ -262,23 +262,24 @@ pub(crate) fn defined_method(
         return Err("method query receiver has no established dispatch class".into());
     }
     let owner = m.world.owner(&receiver, &m.state)?;
-    Ok(if method_visible(&mut m.world, &owner, selector)? {
+    Ok(if method_visible(m, &owner, selector)? {
         description(m, "method")
     } else {
         Value::Nil
     })
 }
 
-fn method_visible(world: &mut crate::world::World, owner: &str, selector: &str) -> Result<bool, Failure> {
-    let (found, visibility) = crate::reflection::presence(world, owner, selector)?;
+fn method_visible(m: &mut Machine, owner: &str, selector: &str) -> Result<bool, Failure> {
+    let (found, visibility) = crate::reflection::presence(&m.world, owner, selector)?;
     if found {
         return match visibility.as_str() {
             "public" => Ok(true),
             "private" => Ok(false),
-            _ => Err("protected defined? needs caller relation".into()),
+            "protected" => crate::reflection::protected_access(m, owner, selector),
+            _ => Err("unknown method visibility".into()),
         };
     }
-    if crate::reflection::response_hook(world, owner)?.is_some() {
+    if crate::reflection::response_hook(&mut m.world, owner)?.is_some() {
         return Err("defined? dynamic method hook requires protocol analysis".into());
     }
     Ok(false)

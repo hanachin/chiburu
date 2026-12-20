@@ -1244,8 +1244,8 @@ pub fn send(
                         "start_with?" => text.starts_with(other),
                         "end_with?" => text.ends_with(other),
                         _ => {
-                            other.is_empty()
-                                || text.windows(other.len()).any(|s| s == other.as_slice())
+                            other.is_empty() || (std::str::from_utf8(other).is_ok()
+                                && text.windows(other.len()).any(|s| s == other.as_slice()))
                         }
                     }))
                 }
@@ -1543,5 +1543,10 @@ pub fn send(
             }));
         }
     }
-    Ok(Some(m.expressions.borrow_mut().apply(op, values, result)))
+    let value = m.expressions.borrow_mut().apply(op, values, result);
+    if op == PureOp::Include {
+        verify(m, "String", "valid_encoding?", false)?;
+        return crate::character_strings::checked_search(m, &args[0], value, Value::Bool(false));
+    }
+    Ok(Some(value))
 }

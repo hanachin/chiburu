@@ -231,6 +231,8 @@ impl Expressions {
                 Expr::StringRange { value, bytes, .. } =>
                     input(value)?.transform(if *bytes { Transform::Bytes } else { Transform::Characters }),
                 Expr::StringCharacter { value } => input(value)?.transform(Transform::Characters),
+                Expr::Apply { op: PureOp::StringScrub, .. } =>
+                    Facts(Facts::new(self.encoding(current), ANY).0 & RUBY_VALID),
                 Expr::Apply { op: PureOp::CharSlice | PureOp::StringReverse | PureOp::UnicodeCase { .. }, args } =>
                     input(&args[0])?.transform(Transform::Characters),
                 Expr::Apply { op: PureOp::Slice | PureOp::ByteSliceOne | PureOp::StringDeleteEdge { .. }, args } =>

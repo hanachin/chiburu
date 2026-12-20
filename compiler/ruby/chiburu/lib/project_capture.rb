@@ -3,6 +3,7 @@ require 'json'
 require 'open3'
 require 'tmpdir'
 require_relative 'source_loader_plan'
+require_relative 'mrbc'
 require_relative 'defined_constant_lowering'
 require_relative 'keyword_default_local_lowering'
 require_relative 'implicit_super_block_lowering'
@@ -14,10 +15,7 @@ require_relative 'core_library_source'
 module ChiburuPrototype
   class ProjectCapture
     def initialize(mrbc: ENV['MRBC'])
-      @mrbc = mrbc
-      raise ArgumentError, 'MRBC environment variable is required (mruby 4.0)' unless @mrbc && File.executable?(@mrbc)
-      version, status = Open3.capture2e(@mrbc, '--version')
-      raise ArgumentError, "mrbc 4.0 required, got #{version.strip}" unless status.success? && version.include?('mruby 4.0')
+      @mrbc = Mrbc.check(mrbc)
     end
 
     def capture(entry, **options)

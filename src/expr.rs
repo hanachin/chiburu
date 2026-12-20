@@ -99,6 +99,11 @@ pub enum PureOp {
     SwapcaseAscii,
     Strip,
     StringReverse,
+    StringScrub,
+    StringSuccessor,
+    MatchPrefix,
+    MatchSuffix,
+    MatchLastGroup,
     StringDeleteEdge { suffix: bool },
     StringSplitLimit,
     Sha256Hex,
@@ -1501,6 +1506,8 @@ impl Expressions {
                 | PureOp::ByteSliceOne
                 | PureOp::Strip
                 | PureOp::StringReverse
+                | PureOp::StringScrub | PureOp::StringSuccessor
+                | PureOp::MatchPrefix | PureOp::MatchSuffix | PureOp::MatchLastGroup
                 | PureOp::StringDeleteEdge { .. }
                 | PureOp::StringSplitLimit
                 | PureOp::Sha256Hex
@@ -1923,6 +1930,8 @@ impl Expressions {
                         | PureOp::ByteSliceOne
                         | PureOp::Strip
                         | PureOp::StringReverse
+                        | PureOp::StringScrub | PureOp::StringSuccessor
+                        | PureOp::MatchPrefix | PureOp::MatchSuffix | PureOp::MatchLastGroup
                         | PureOp::StringDeleteEdge { .. }
                         | PureOp::StringRepeat
                         | PureOp::LStrip

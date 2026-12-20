@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-require_relative 'mruby_source_syntax'
+require 'prism'
 require 'rbs'
 
 module ChiburuPrototype
@@ -7,7 +7,7 @@ module ChiburuPrototype
   # Ruby syntax is parsed, never executed. No intermediate .rbs is generated.
   class InlineRbsContracts
     def self.read(text)
-      parsed = MrubySourceSyntax.parse(text)
+      parsed = Prism.parse(text)
       raise ArgumentError, 'invalid annotated Ruby source' unless parsed.success?
       comments = parsed.comments.to_h { |c| [c.location.start_line, c.location.slice] }
       methods = {}

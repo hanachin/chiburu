@@ -1,11 +1,10 @@
 # frozen_string_literal: true
 require 'digest'
-require_relative 'mruby_source_syntax'
+require 'prism'
 
 module ChiburuPrototype
   # Bind Prism's __FILE__ pseudo literal to the source file's canonical path
-  # before compiling from an importer-owned temporary file. Other source text,
-  # including comments and ordinary string contents, is left byte-for-byte.
+  # before compiling from an importer-owned temporary file.
   class SourceFileLiteralLowering
     attr_reader :source, :manifest, :input_sha256, :transformed_sha256
 
@@ -13,7 +12,7 @@ module ChiburuPrototype
       @path=File.expand_path(path)
       @source=source.dup.force_encoding(Encoding::UTF_8)
       @input_sha256=Digest::SHA256.hexdigest(@source.b)
-      parsed=MrubySourceSyntax.parse(@source,filepath:@path)
+      parsed=Prism.parse(@source,filepath:@path)
       unless parsed.success?
         raise ArgumentError,"#{@path}: source-file literal parse failed: #{parsed.errors.map(&:message).join('; ')}"
       end
@@ -28,6 +27,13 @@ module ChiburuPrototype
         end
       end
       bytes=@source.b.dup
+      # mrbc cannot generate PM_SHAREABLE_CONSTANT_NODE. Chiburu has no
+      # Ractors. Mask only the actual directive and preserve source offsets.
+      parsed.magic_comments.each do |comment|
+        next unless comment.key.tr('-', '_') == 'shareable_constant_value'
+        location = comment.key_loc
+        bytes[location.start_offset, location.length] = ' ' * location.length
+      end
       ordered=replacements.sort_by{|start,_,_,_|start}
       @manifest=ordered.map do |start,finish,replacement,node|
         old=bytes.byteslice(start,finish-start)

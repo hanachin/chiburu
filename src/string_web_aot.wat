@@ -4,27 +4,14 @@
  (call $string_from_span (i32.add (call $string_data (local.get $s))(local.get $start))
   (local.get $length)(i32.load16_u (local.get $s))))
 
-;; mruby's character count groups a UTF-8 lead byte and its continuations
-;; even when they encode an invalid Unicode scalar.
 (func $web_trim_span (param $start i32)(param $end i32)(param $count i32)(result i32)
- (local $p i32)(local $next i32)(local $limit i32)(local $lead i32)
+ (local $p i32)
  (local.set $p (local.get $start))
  (block $done (loop $characters
   (br_if $done (i32.or (i32.eqz (local.get $count))(i32.eq (local.get $p)(local.get $end))))
-  (local.set $lead (i32.load8_u (local.get $p)))
-  (local.set $p (i32.add (local.get $p)(i32.const 1)))
+  (local.set $p (i32.add (local.get $p)
+   (call $boundary_width (local.get $p)(i32.sub (local.get $end)(local.get $p)))))
   (local.set $count (i32.sub (local.get $count)(i32.const 1)))
-  (block $invalid
-   (br_if $invalid (i32.gt_u (i32.sub (local.get $lead)(i32.const 192))(i32.const 55)))
-   (local.set $next (local.get $p))
-   (local.set $limit (i32.add (local.get $p)(i32.add (i32.const 1)
-    (i32.add (i32.ge_u (local.get $lead)(i32.const 224))(i32.ge_u (local.get $lead)(i32.const 240))))))
-   (br_if $invalid (i32.gt_u (local.get $limit)(local.get $end)))
-   (loop $continuations
-    (br_if $invalid (i32.ne (i32.and (i32.load8_u (local.get $next))(i32.const 192))(i32.const 128)))
-    (local.set $next (i32.add (local.get $next)(i32.const 1)))
-    (br_if $continuations (i32.lt_u (local.get $next)(local.get $limit))))
-   (local.set $p (local.get $next)))
   (br $characters)))
  (i32.sub (local.get $p)(local.get $start)))
 

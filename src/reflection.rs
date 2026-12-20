@@ -63,7 +63,7 @@ pub(crate) fn core_extension_body(
     let supported = match owner {
         _ if matches!(name, "__sprintf" | "sprintf" | "format" | "__vm_format_field") => true,
         "String" => matches!(name, "partition" | "rpartition" | "hex" | "oct"
-            | "lines" | "each_line" | "clear" | "slice!" | "succ" | "succ!" | "next" | "next!"
+            | "lines" | "each_line" | "clear" | "slice!" | "scrub" | "succ" | "succ!" | "next" | "next!"
             | "insert" | "prepend" | "ljust" | "rjust" | "center" | "upto"
             | "+@" | "-@" | "%" | "__string_pad" | "__string_succ_chr"
             | "concat" | "<<" | "start_with?" | "end_with?"),
@@ -311,6 +311,32 @@ pub(crate) fn respond_to(
 
 pub(crate) fn truth(m: &Machine, value: RubyValue) -> RubyValue {
     m.expressions.borrow_mut().apply(PureOp::Truth, vec![value], Types::BOOL)
+}
+
+// The receiver determines the visibility entry. Access to a protected
+// method also depends on self at the call site, outside the lookup cache.
+pub(crate) fn protected_access(m: &Machine, owner: &str, name: &str) -> Result<bool, Failure> {
+    for scope in m.world.ancestor_chain(owner)?.iter() {
+        let key = format!("{scope}#{name}");
+        if let Some(visibility) = m.world.snapshot["method_visibility"][&key].as_str() {
+            if visibility != "protected" { return Ok(false); }
+            let caller = &m.stack.last().ok_or("protected call outside activation")?.receiver;
+            let class = m.world.owner(caller, &m.state)?;
+            return Ok(m.world.ancestor_chain(&class)?.contains(scope));
+        }
+        if m.world.snapshot["methods"][&key].is_u64() { break; }
+    }
+    Ok(false)
+}
+
+pub(crate) fn inaccessible(
+    m: &mut Machine, receiver: RubyValue, owner: &str, name: &str, args: Vec<RubyValue>,
+    block: RubyValue, keywords: Vec<(RubyValue, RubyValue)>, destination: usize,
+) -> Result<Step, Failure> {
+    if name != "method_missing" && m.world.lookup(owner, "method_missing", true, true, true, None)?.is_some() {
+        return invoke_missing(m, receiver, owner, name, args, block, keywords, destination);
+    }
+    crate::class_objects::inaccessible(m, &receiver, owner, name, args, keywords)
 }
 
 pub(crate) fn missing(

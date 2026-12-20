@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 require 'digest'
-require_relative '../chiburu/lib/mruby_source_syntax'
+require 'prism'
 
 module ChiburuPrototype
   module RubyIR
@@ -11,7 +11,7 @@ module ChiburuPrototype
       attr_reader :source, :manifest, :input_sha256, :transformed_sha256
       def initialize(path, source)
         @input_sha256=Digest::SHA256.hexdigest(source.b)
-        parsed=MrubySourceSyntax.parse(source,filepath:path)
+        parsed=Prism.parse(source,filepath:path)
         raise ArgumentError,'invalid source before heredoc lowering' unless parsed.success?
         replacements=[];@manifest=[];nodes=[parsed.value]
         until nodes.empty?
@@ -28,7 +28,7 @@ module ChiburuPrototype
         @source=source.b.dup
         replacements.sort_by(&:first).reverse_each{|start,finish,text|@source[start...finish]=text.b}
         @source.force_encoding(source.encoding)
-        raise ArgumentError,'invalid source after heredoc lowering' unless MrubySourceSyntax.parse(@source,filepath:path).success?
+        raise ArgumentError,'invalid source after heredoc lowering' unless Prism.parse(@source,filepath:path).success?
         raise ArgumentError,'heredoc lowering changed line count' unless @source.count("\n")==source.count("\n")
         @transformed_sha256=Digest::SHA256.hexdigest(@source.b)
       end

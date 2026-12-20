@@ -212,7 +212,11 @@ fn transfer(m: &mut Machine, r: &Record, owner: &str, flow: &Flow, pc: usize,
             let value = crate::application::lexical(&mut m.world, r.id, name()?).ok()?;
             (table(m, value, symbols)?, Op::Skip)
         }
-        GetGlobal if name()? == "$1" => (Kind::Byte, Op::Capture),
+        GetGlobal => {
+            dynamic::verify(m, "MatchData", "__group", true).ok()?;
+            *regs.get_mut(a+1)? = Kind::Unknown;
+            (Kind::Byte, Op::Capture)
+        }
         Hash if b == 0 => (Kind::Map, Op::NewMap),
         Array if b == 0 => (Kind::Array, Op::NewArray),
         Add => call(m, regs.get(a)?, "+", regs.get(a+1..a+2)?, pc)?,
@@ -326,6 +330,16 @@ fn analyze(m: &mut Machine, r: &Rc<Record>, owner: &str, optional: bool, byte_in
 
     let targets: std::collections::BTreeSet<_> = flow.targets.iter().flatten().copied().collect();
     let n = r.instructions.len();
+    // Contract each verified $1 read into one capture. Keep the original
+    // instruction offsets, and reject jumps into the contracted sequence.
+    let mut skip = vec![false; n];
+    for (pc, row) in r.instructions.iter().enumerate() {
+        if row.op != Opcode::GetGlobal { continue; }
+        crate::regexp::match_group(r, pc, 1)?;
+        if flow.targets[pc + 1] != Some(pc + 4)
+            || (pc + 1..pc + 4).any(|i| targets.contains(&i)) { return None; }
+        skip[pc + 1..pc + 4].fill(true);
+    }
     let mut code = vec![(0, Op::Skip); n];
     let mut states = vec![None; n];
     let mut start = vec![Kind::Unknown; r.nregs];
@@ -338,7 +352,9 @@ fn analyze(m: &mut Machine, r: &Rc<Record>, owner: &str, optional: bool, byte_in
         visits += 1;
         if visits > n * 12 { return None; }
         let mut state = states[pc].clone()?;
-        let (a, op) = transfer(m, r, owner, &flow, pc, &mut state, &mut symbols, byte_indices)?;
+        let (a, op) = if skip[pc] { (0, Op::Skip) } else {
+            transfer(m, r, owner, &flow, pc, &mut state, &mut symbols, byte_indices)?
+        };
         let mut edge = |to: usize, mut next: Vec<Kind>| -> Option<()> {
             if matches!(op, Op::Jump(_) | Op::Branch(..)) || targets.contains(&to) {
                 for ty in &mut next {

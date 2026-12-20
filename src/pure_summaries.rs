@@ -618,13 +618,16 @@ fn probe_instruction(
             }
             return Ok(None);
         }
-        Hash => {
+        Hash | HashAdd => {
             let count = operand(1)?;
-            if count > COLLECTION_LIMIT {
+            let (first, prior) = if ins.op == HashAdd {
+                (dest + 1, collection_len(m, reg(dest)?, "Hash").ok_or("Hash write needs a private target")?)
+            } else { (dest, 0) };
+            if prior.saturating_add(count) > COLLECTION_LIMIT {
                 return Err("private collection size budget");
             }
             for i in 0..count {
-                let key = reg(dest + 2 * i)?;
+                let key = reg(first + 2 * i)?;
                 if !scalar(key) && m.expressions.borrow().literal_content(key).is_none() {
                     return Err("Hash literal needs known keys");
                 }

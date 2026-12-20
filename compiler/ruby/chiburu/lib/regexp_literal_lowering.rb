@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 require 'digest'
 require 'json'
-require_relative 'mruby_source_syntax'
+require 'prism'
 
 module ChiburuPrototype
   # mruby emits Regexp.compile for literals, including an RITE-only third
@@ -101,7 +101,7 @@ module ChiburuPrototype
     def initialize(path,source,source_sha256:nil,original_source:nil,prior_replacements:[])
       @path=File.expand_path(path);@source=source.dup.force_encoding(Encoding::UTF_8)
       @original_source=(original_source || source).dup.force_encoding(Encoding::UTF_8)
-      result=MrubySourceSyntax.parse(@source,filepath:@path)
+      result=Prism.parse(@source,filepath:@path)
       unless result.success?
         raise ArgumentError,"#{@path}: Ruby parse failed: #{result.errors.map(&:message).join('; ')}"
       end

@@ -43,6 +43,7 @@ fn effects(ins: &Instruction, count: usize, all: &BigUint) -> (BigUint, BigUint)
                 (range(a()?, 2)?, dest()?)
             }
             HashConcat => (range(a()?, 2)?, empty()),
+            HashAdd => (range(a()?, slot(1)?.checked_mul(2)?.checked_add(1)?)?, empty()),
             SetIndex => (range(a()?, 3)?, dest()?),
             Array => (range(a()?, slot(1)?)?, dest()?),
             Array2 => (range(slot(1)?, slot(2)?)?, dest()?),

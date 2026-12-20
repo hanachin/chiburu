@@ -3,7 +3,7 @@
 # Shared by the Rake task and the parallel regression runner.
 module RegressionSuites
   TASKS = %i[
-    rust native_rite extension_adapters file_bodies autoload core hash string
+    rust native_rite extension_adapters file_bodies autoload core hash string mruby41
     json_symbol_keys cloudflare rack_http query_host multipart_host request_delegates erb_views optimizer
     host_strings method_reanalysis native_call_specialization regexp_affix_capture
     review_plan contracts diagnostics

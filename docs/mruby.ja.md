@@ -2,7 +2,11 @@
 
 # Chiburu が mruby を使うところ
 
-Chiburu は mruby 4.0 のコンパイラ `mrbc` で Ruby ソースをバイトコードに変換します。ビルド時には、リンクした命令列から Ruby を生成し、CRuby の `Ruby::Box` 内でアプリを初期化します。Rust のコンパイラは、その初期化で得た状態からリクエスト処理を解析します。[アーキテクチャ](architecture.ja.md)
+Chiburu は mruby 4.1.0 のコンパイラ `mrbc` で Ruby ソースをバイトコードに変換します。ビルド時には、リンクした命令列から Ruby を生成し、CRuby の `Ruby::Box` 内でアプリを初期化します。Rust のコンパイラは、その初期化で得た状態からリクエスト処理を解析します。[アーキテクチャ](architecture.ja.md)
+
+開発用の Nix シェルは Prism を同梱した [mruby 4.1.0 の公式配布物](https://github.com/mruby/mruby/releases/tag/4.1.0) から `mrbc` と `mruby` をビルドします。`nix develop .#validation` では、UTF-8 と `mruby-encoding` を有効にした比較用の `MRUBY_REFERENCE` も使えます。Nix を使わない場合は同じ版の `mrbc` を `MRBC` に指定します。
+
+`mrbc --version` で `RITE0400` と `Parser: Prism-…` を確認できます。4.0 と 4.1 では RITE の形式が同じでも生成する命令列が異なります。ビルドは `mrbc` の実行ファイルの SHA-256 も記録し、コンパイラを差し替えたときに古いバイトコードが再利用されるのを防ぎます。
 
 ## Gemfile とアプリを一つのビルドにまとめる
 

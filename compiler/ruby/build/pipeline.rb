@@ -9,6 +9,7 @@ require 'rbconfig'
 require 'tempfile'
 require_relative 'source_units'
 require_relative 'app_preparation'
+require_relative '../chiburu/lib/mrbc'
 
 module ChiburuBuild
   # Ordinary Rake file tasks own reuse, including final verification. No
@@ -164,7 +165,8 @@ module ChiburuBuild
       ruby = tool_stamp('ruby') { ruby_identity }
       mrbc = tool_stamp('mrbc') do
         @mrbc = executable(@environment.fetch('MRBC'))
-        {'version' => tool_version(@mrbc)}
+        # Standalone mrbc reports the parser version, shared by distinct builds.
+        {'version' => ChiburuPrototype::Mrbc.version(@mrbc), 'sha256' => Digest::SHA256.file(@mrbc).hexdigest}
       end
       assembler = tool_stamp('wat2wasm') do
         @wat2wasm = executable(@environment.fetch('WAT2WASM'))
@@ -280,7 +282,7 @@ module ChiburuBuild
       with_reference do
         program=@prepared ||= ChiburuPrototype::RubyIR::Program.new(JSON.parse(File.read(paths.fetch('prepared'))).fetch('snapshot'))
         wat, manifest=ChiburuWIT.compile_prepared(program,release:true,**@flags.transform_keys(&:to_sym))
-        manifest['build_dependencies']={'external_tools'=>'version identity; no executable digest dependency',
+        manifest['build_dependencies']={'external_tools'=>'tool versions and mrbc executable SHA-256',
           'core_reference'=>File.basename(paths.fetch('core')),'application'=>File.basename(paths.fetch('capture')),'prepared_ir'=>File.basename(paths.fetch('prepared')),
           'final_verification'=>'performed on a rebuild; checked output reused when all prerequisites are unchanged'}
         @checked={'wat'=>wat.to_s,'manifest'=>manifest}

@@ -18,6 +18,9 @@ pub(crate) fn send(
     implicit: bool,
     destination: usize,
 ) -> Result<Option<Step>, Failure> {
+    if name == "scrub" {
+        return scrub(m, receiver, args, implicit, destination);
+    }
     if name == "count" {
         return count_literal_byte(m, receiver, args, implicit, destination);
     }
@@ -243,19 +246,20 @@ fn successor(
     if expr::types(receiver) != Some(Types::BYTES) { return Ok(None); }
     verify(m, "String", name, implicit)?;
     if !args.is_empty() { return Err(crate::exceptions::wrong_arguments(args.len(), 0)); }
-    let Some((mut bytes, encoding)) = m.expressions.borrow().literal_content(receiver) else { return Ok(None); };
+    let literal = m.expressions.borrow().literal_content(receiver);
     let mutating = name.ends_with('!');
-    if mutating && bytes.is_empty() { return returning(m, receiver.clone(), destination); }
     if mutating {
         verify(m, "String", "succ", false)?;
         verify(m, "String", "__core_string_replace", true)?;
         string_mutability::check_for_content_change(m, receiver)?;
     }
-    advance(&mut bytes);
-    let value = {
+    let value = if let Some((mut bytes, encoding)) = literal {
+        advance(&mut bytes, encoding);
         let mut arena = m.expressions.borrow_mut();
         let copy = arena.fresh_copy(Value::Bytes(bytes.into()));
         arena.encoded(copy, encoding, Types::BYTES)
+    } else {
+        m.expressions.borrow_mut().apply(PureOp::StringSuccessor, vec![receiver.clone()], Types::BYTES)
     };
     if mutating {
         let (value, effect) = string_replace::apply(m, receiver, &value)?;
@@ -264,33 +268,131 @@ fn successor(
     returning(m, value, destination)
 }
 
-fn advance(bytes: &mut Vec<u8>) {
-    let Some(mut position) = bytes.iter().rposition(u8::is_ascii_alphanumeric) else {
-        if let Some(last) = bytes.last_mut() {
-            *last = last.wrapping_add(1);
-            if *last == 0 { bytes.insert(0, 1); }
-        }
-        return;
-    };
-    loop {
-        let (next, carry) = match bytes[position] {
-            b'9' => (b'0', b'1'),
-            b'Z' => (b'A', b'A'),
-            b'z' => (b'a', b'a'),
-            byte => {
-                bytes[position] = byte + 1;
-                return;
-            }
-        };
-        bytes[position] = next;
-        if position == 0 || !bytes[position - 1].is_ascii_alphanumeric() {
-            bytes.insert(position, carry);
-            return;
-        }
-        position -= 1;
+// The compiler and Wasm use the same sorted runs. A character increments
+// inside a run. Its last character has a possibly non-adjacent successor
+// and an optional carry character. All replacements preserve encoded width.
+fn successor_rows() -> &'static [[i32; 4]] {
+    #[derive(serde::Deserialize)]
+    struct Successors {
+        ranges: Vec<[i32; 2]>,
+        special: Vec<[i32; 3]>,
     }
+    static ROWS: std::sync::OnceLock<Vec<[i32; 4]>> = std::sync::OnceLock::new();
+    ROWS.get_or_init(|| {
+        let table: Successors = serde_json::from_str(include_str!(
+            "../compiler/ruby/chiburu/lib/string_succ_tables.json"
+        )).expect("String successor data");
+        let mut rows = Vec::new();
+        let mut special = table.special.into_iter().peekable();
+        for [mut low, high] in table.ranges {
+            while let Some([end, next, prefix]) = special.next_if(|row| row[0] <= high) {
+                assert!(low <= end);
+                rows.push([low, end, next, prefix]);
+                low = end + 1;
+            }
+            if low <= high { rows.push([low, high, high + 1, -1]); }
+        }
+        assert!(special.next().is_none());
+        rows
+    })
 }
 
+pub(crate) fn successor_table() -> Vec<u8> {
+    let rows = successor_rows();
+    (rows.len() as u32).to_le_bytes().into_iter()
+        .chain(rows.iter().flatten().flat_map(|code| code.to_le_bytes())).collect()
+}
+
+pub(crate) fn successor_info(code: i64, mode: Encoding) -> (bool, i64, Option<i64>) {
+    if mode == Encoding::Utf8 || code < 128 {
+        let rows = successor_rows();
+        let i = rows.partition_point(|row| i64::from(row[1]) < code);
+        if let Some(&[lo, hi, next, carry]) = rows.get(i) {
+            if code == i64::from(hi) {
+                return (true, i64::from(next), (carry >= 0).then_some(i64::from(carry)));
+            }
+            if code >= i64::from(lo) { return (true, code + 1, None); }
+        }
+    }
+    // Non-alphanumeric characters roll over within their encoded width.
+    let (next, carry) = match (mode, code) {
+        (Encoding::Binary, 255) => (0, Some(1)),
+        (Encoding::Binary, _) => (code + 1, None),
+        (_, 127) => (0, Some(1)),
+        (_, 0x7ff) => (0x80, Some(1)),
+        (_, 0xd7ff) => (0xe000, None),
+        (_, 0xffff) => (0x800, Some(1)),
+        (_, 0x10ffff) => (0x10000, Some(1)),
+        _ => (code + 1, None),
+    };
+    (false, next, carry)
+}
+
+fn advance(bytes: &mut Vec<u8>, encoding: Encoding) {
+    fn encoded(code: i64, encoding: Encoding, buffer: &mut [u8; 4]) -> &[u8] {
+        if encoding == Encoding::Binary {
+            buffer[0] = code as u8;
+            return &buffer[..1];
+        }
+        char::from_u32(code as u32).expect("valid successor").encode_utf8(buffer).as_bytes()
+    }
+    if bytes.is_empty() { return; }
+    let mut at = 0;
+    let mut tokens = Vec::new();
+    while at < bytes.len() {
+        let (code, width) = crate::string_units::decode_strict(&bytes[at..], encoding);
+        if code >= 0 { tokens.push((at, width as usize, code)); }
+        at += width as usize;
+    }
+    let last = tokens.iter().rposition(|&(_, _, code)| successor_info(code, encoding).0);
+    let mut carry = 1;
+    let mut insert_at = 0;
+    let mut buffer = [0; 4];
+    for &(start, width, code) in tokens[..last.map_or(tokens.len(), |i| i + 1)].iter().rev() {
+        let (alnum, next, prefix) = successor_info(code, encoding);
+        if last.is_some() {
+            if !alnum { continue; }
+            // A separator permits carry within one series ("a-z" -> "b-a")
+            // but separates numbers from letters ("9-z" -> "9-aa").
+            if start + width < insert_at && (48..=57).contains(&code) != (carry == 49) { break; }
+        }
+        bytes.splice(start..start + width, encoded(next, encoding, &mut buffer).iter().copied());
+        let Some(prefix) = prefix else { return; };
+        carry = prefix;
+        insert_at = start;
+    }
+    bytes.splice(insert_at..insert_at, encoded(carry, encoding, &mut buffer).iter().copied());
+}
+
+fn scrub(
+    m: &mut Machine, receiver: &Value, args: &[Value], implicit: bool, destination: usize,
+) -> Result<Option<Step>, Failure> {
+    if expr::types(receiver) != Some(Types::BYTES) { return Ok(None); }
+    verify(m, "String", "scrub", implicit)?;
+    let encoding = match crate::string_encoding::resolve_mode(m, receiver) {
+        Ok(mode) => mode,
+        Err(step) => return Ok(Some(step)),
+    };
+    let replacement = match args {
+        [] | [Value::Nil] => Value::text(if encoding == Encoding::Ascii { "?" } else { "�" }),
+        [value] if expr::types(value) == Some(Types::BYTES) => {
+            // Leave coercion, incompatible encodings and errors to the Ruby body.
+            if !branch_facts::ascii_content(m, value)
+                && (m.expressions.borrow().encoding(value) != Some(encoding)
+                    || !branch_facts::valid_content(m, &m.expressions.borrow(), value))
+            { return Ok(None); }
+            value.clone()
+        }
+        _ => return Ok(None),
+    };
+    let value = if encoding == Encoding::Binary || branch_facts::valid_content(m, &m.expressions.borrow(), receiver) {
+        m.expressions.borrow_mut().fresh_copy(receiver.clone())
+    } else {
+        m.expressions.borrow_mut().apply(PureOp::StringScrub,
+            vec![receiver.clone(), replacement], Types::BYTES)
+    };
+    returning(m, value, destination)
+}
 
 pub(crate) fn map_ascii_case(op: &PureOp, bytes: &mut [u8]) -> Option<()> {
     if !bytes.is_ascii() { return None; }
@@ -413,4 +515,39 @@ fn boundary(
         m.replace_string_alias(receiver, result.clone())?;
     }
     string_replace::finish(m, result, action, destination)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn successor_runs_preserve_width_for_in_place_wasm_edits() {
+        let width = |n: i32| char::from_u32(n as u32).unwrap().len_utf8();
+        let mut previous = -1;
+        for &[lo, hi, next, carry] in successor_rows() {
+            assert!(previous < lo && lo <= hi);
+            assert_eq!(width(hi), width(next));
+            if carry >= 0 { assert!(width(carry) <= 4); }
+            previous = hi;
+        }
+    }
+
+    #[test]
+    fn successor_leaves_bad_bytes_in_place_and_propagates_carries() {
+        for (input, expected) in [
+            ("a-z", "b-a"), ("9-z", "9-aa"), ("a-9", "a-10"), ("zz99", "aaa00"),
+            ("あ", "ぃ"), ("９", "１０"), ("Ρ", "Σ"), ("\u{d7ff}", "\u{e000}"),
+        ] {
+            let mut bytes = input.as_bytes().to_vec();
+            advance(&mut bytes, Encoding::Utf8);
+            assert_eq!(bytes, expected.as_bytes(), "{input}");
+        }
+        let mut broken = vec![b'a', 0xff];
+        advance(&mut broken, Encoding::Utf8);
+        assert_eq!(broken, [b'b', 0xff]);
+        let mut binary = vec![0xff, 0xff];
+        advance(&mut binary, Encoding::Binary);
+        assert_eq!(binary, [1, 0, 0]);
+    }
 }

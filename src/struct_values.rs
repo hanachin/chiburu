@@ -459,13 +459,13 @@ pub(crate) fn saved_accessor(
 }
 
 // Only the generated subclasses have the native class-level [] and members.
-// Some selectors from the previous Ruby implementation do not exist in 4.0.
+// Only expose the selectors implemented by the native record types.
 pub(crate) fn method_presence(m: &mut Machine, receiver: &Value, owner: &str, name: &str) -> R<Option<bool>> {
     let present = match receiver {
         Value::Class(target) if matches!(name, "define" | "new" | "members" | "__chiburu_root_class?")
             && m.world.ancestor_chain(target)?.iter().any(|c| c == "Data") =>
                 if target.as_ref() == "Data" { name == "define" } else { matches!(name, "new" | "members") },
-        _ if matches!(name, "with" | "deconstruct" | "deconstruct_keys") && crate::data_values::is_data(m, receiver)? => false,
+        _ if matches!(name, "with" | "deconstruct" | "deconstruct_keys") && crate::data_values::is_data(m, receiver)? => name == "with",
         Value::Class(target) if matches!(name, "[]" | "members" | "keyword_init?" | "__chiburu_root_class?")
             && m.world.ancestor_chain(target)?.iter().any(|c| c == "Struct") =>
                 target.as_ref() != "Struct" && matches!(name, "[]" | "members"),
@@ -501,7 +501,7 @@ pub(crate) fn send(
         if !matches!(method, "members" | "new" | "[]" | "keyword_init?") || target.as_ref() == "Struct"
             || !m.world.ancestor_chain(target)?.iter().any(|x| x == "Struct") { return Ok(None); }
         verify(m, owner, method, implicit)?;
-        if method == "keyword_init?" { return Err("legacy Struct class query is unavailable in mruby 4.0".into()); }
+        if method == "keyword_init?" { return Err("legacy Struct class query is unavailable in mruby 4.1".into()); }
         if method == "members" {
             if !args.is_empty() || !kw.is_empty() {
                 return Err(crate::exceptions::wrong_arguments(args.len() + usize::from(!kw.is_empty()), 0));

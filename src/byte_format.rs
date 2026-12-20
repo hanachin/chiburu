@@ -9,18 +9,17 @@ use crate::{
     value::Value,
 };
 
-fn format(record: &Record) -> Option<(Vec<u8>, Vec<u8>, bool)> {
-    let [enter, literal, backref, ordinal, modulo, ret] = record.instructions.as_slice() else {
+pub(crate) fn format(record: &Record) -> Option<(Vec<u8>, Vec<u8>, bool)> {
+    let [enter, literal, _, _, _, _, ordinal, modulo, ret] = record.instructions.as_slice() else {
         return None;
     };
     if [
         enter.op.clone(),
         literal.op.clone(),
-        backref.op.clone(),
         ordinal.op.clone(),
         modulo.op.clone(),
         ret.op.clone(),
-    ] != [Enter, StringLiteral, GetGlobal, SendZero, Send, Return]
+    ] != [Enter, StringLiteral, SendZero, Send, Return]
         || !record.catch_handlers.is_empty()
         || !record.children.is_empty()
         || enter.args.as_ref() != [0]
@@ -30,20 +29,17 @@ fn format(record: &Record) -> Option<(Vec<u8>, Vec<u8>, bool)> {
     let [reg, pool] = literal.args.as_ref() else {
         return None;
     };
-    let [matched, global] = backref.args.as_ref() else {
-        return None;
-    };
+    let matched = crate::regexp::match_group(record, 2, 0)?;
     let [argument, ord] = ordinal.args.as_ref() else {
         return None;
     };
     let [format, percent, 1] = modulo.args.as_ref() else {
         return None;
     };
-    if reg.checked_add(1)? != *matched
-        || argument != matched
+    if reg.checked_add(1)? != matched
+        || *argument != matched
         || format != reg
         || ret.args.as_ref() != [*reg]
-        || record.symbols.get(*global as usize)?.as_str() != "$&"
         || record.symbols.get(*ord as usize)?.as_str() != "ord"
         || record.symbols.get(*percent as usize)?.as_str() != "%"
     {

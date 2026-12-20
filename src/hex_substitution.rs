@@ -10,7 +10,7 @@ use crate::{
 };
 
 fn captured_encoding(record: &Record) -> Option<usize> {
-    let [enter, matched, one, two, slice, array, format, pack, encoding, force, ret] =
+    let [enter, _, _, _, _, one, two, slice, array, format, pack, encoding, force, ret] =
         record.instructions.as_slice()
     else {
         return None;
@@ -19,7 +19,6 @@ fn captured_encoding(record: &Record) -> Option<usize> {
         || !record.children.is_empty()
         || [
             &enter.op,
-            &matched.op,
             &one.op,
             &two.op,
             &slice.op,
@@ -31,7 +30,6 @@ fn captured_encoding(record: &Record) -> Option<usize> {
             &ret.op,
         ] != [
             &Enter,
-            &GetGlobal,
             &LoadI1,
             &LoadI2,
             &Send,
@@ -46,9 +44,7 @@ fn captured_encoding(record: &Record) -> Option<usize> {
     {
         return None;
     }
-    let [text, backref] = matched.args.as_ref() else {
-        return None;
-    };
+    let text = crate::regexp::match_group(record, 1, 0)?;
     let arg = text.checked_add(1)?;
     let [r, slice, 2] = slice.args.as_ref() else {
         return None;
@@ -69,11 +65,10 @@ fn captured_encoding(record: &Record) -> Option<usize> {
     let symbol = |index: &i64| record.symbols.get(*index as usize).map(String::as_str);
     (one.args.as_ref() == [arg]
         && two.args.as_ref() == [arg.checked_add(1)?]
-        && [r, p, f].into_iter().all(|reg| reg == text)
+        && [r, p, f].into_iter().all(|reg| *reg == text)
         && [fmt, e].into_iter().all(|reg| *reg == arg)
-        && array.args.as_ref() == [*text, 1]
-        && ret.args.as_ref() == [*text]
-        && symbol(backref) == Some("$&")
+        && array.args.as_ref() == [text, 1]
+        && ret.args.as_ref() == [text]
         && symbol(slice) == Some("[]")
         && symbol(pack) == Some("pack")
         && symbol(force) == Some("force_encoding")
@@ -161,7 +156,7 @@ pub(crate) fn send(
             ][..],
         ),
         ("Regexp", &["match", "__search"]),
-        ("MatchData", &["initialize", "[]", "begin"]),
+        ("MatchData", &["initialize", "__group", "[]", "begin"]),
         ("Array", &["[]", "pack", "length", "empty?"]),
         ("Integer", &["+", "-", "<="]),
     ] {

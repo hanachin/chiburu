@@ -166,7 +166,7 @@ impl Comparison<'_> {
             let b = crate::struct_values::storage(m, &right)?;
             let pair = (a.local()?, b.local()?);
             if self.active.len() >= 128 { return Err("Struct comparison exceeds nesting budget".into()); }
-            if !self.active.insert(pair) { return Ok(Value::Bool(false)); }
+            if !self.active.insert(pair) { return Ok(Value::Bool(true)); }
             let result = self.contents(m, &a, &b, "Array", ordered);
             self.active.remove(&pair);
             return result;
@@ -221,9 +221,10 @@ impl Comparison<'_> {
             if self.active.len() >= 128 {
                 return Err(Failure::Budget("collection equality exceeds nesting budget".into()));
             }
-            // mruby 4.0 returns false when distinct containers revisit the same pair.
+            // A back edge closes only this pair. The outer comparison still
+            // checks every other member, including those after the cycle.
             if !self.active.insert(pair) {
-                return Ok(Value::Bool(false));
+                return Ok(Value::Bool(true));
             }
             let result = self.contents(m, &left, &right, kind, ordered);
             self.active.remove(&pair);

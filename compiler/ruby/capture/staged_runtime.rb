@@ -77,7 +77,7 @@ module ::NativeRiteRuntime
     stage[:marker]
   end
 
-  def stage_guard(obj,key,args)
+  def stage_guard(obj,key,args,kw={},block=nil)
     stage = @stage
     throw :stage_refusal, 'partial evaluation budget exceeded' if (stage[:calls] += 1) > 50_000
     throw :stage_refusal, 'non-tail use of generated code' if stage[:body]
@@ -99,6 +99,9 @@ module ::NativeRiteRuntime
       throw :stage_refusal, 'generator mutates initialized state'
     end
     return if key == :super
+    # The transpiler handles these reads directly. They have no matching
+    # CRuby Method object and never invoke a guest method.
+    return if backref_read?(obj,key,args,kw,block)
     method = METHOD.bind_call(obj,key)
     return if method.source_location&.first == __FILE__
     # Allow pure core operations and the mechanisms used to install, retain

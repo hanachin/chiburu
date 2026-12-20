@@ -92,7 +92,7 @@ Browser POST requests must have an `Origin` that exactly matches `ADMIN_ORIGIN`.
 
 With Nix flakes enabled, run `nix develop` from the repository root on Linux (x86_64 or aarch64) or Apple Silicon macOS. The shell provides the build and local validation tools and sets `MRBC`, `WAT2WASM`, and `NODE`.
 
-Outside Nix, install CRuby 4.0, Rake, Cargo, mruby 4.0.0's `mrbc`, WABT's `wat2wasm`, and Node.js 24.22 or newer. Set `MRBC`, `WAT2WASM`, and `NODE` to their absolute paths.
+Outside Nix, install CRuby 4.0, Rake, Cargo, mruby 4.1.0's `mrbc`, WABT's `wat2wasm`, and Node.js 24.22 or newer. Set `MRBC`, `WAT2WASM`, and `NODE` to their absolute paths.
 
 Run from the repository root. Bundler installs gems in the app's `vendor/bundle`.
 

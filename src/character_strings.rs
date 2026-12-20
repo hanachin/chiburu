@@ -73,6 +73,19 @@ pub(crate) fn index(
     )))
 }
 
+// A malformed needle cannot match, even if its bytes occur in the receiver.
+// Valid literals, proven-valid request fields and binary strings need no test.
+pub(crate) fn checked_search(
+    m: &Machine, needle: &Value, result: Value, absent: Value,
+) -> Result<Option<Value>, Failure> {
+    if crate::branch_facts::valid_content(m, &m.expressions.borrow(), needle) {
+        return Ok(Some(result));
+    }
+    let mut arena = m.expressions.borrow_mut();
+    let valid = arena.apply(crate::expr::PureOp::ValidEncoding, vec![needle.clone()], Types::BOOL);
+    Ok(Some(arena.select(valid, result, absent)?))
+}
+
 pub(crate) fn search(
     m: &mut Machine,
     receiver: &Value,
@@ -106,10 +119,12 @@ pub(crate) fn search(
         verify(m, "String", helper, true)?;
     }
     verify(m, "Integer", "__to_int", false)?;
-    Ok(Some(m.expressions.borrow_mut().intern(
+    verify(m, "String", "valid_encoding?", false)?;
+    let result = m.expressions.borrow_mut().intern(
         Expr::StringSearch { value: receiver.clone(), needle: needle.clone(), offset, reverse },
         Types::NIL.union(Types::INT),
-    )))
+    );
+    checked_search(m, needle, result, Value::Nil)
 }
 
 pub(crate) fn rpartition(
@@ -163,13 +178,15 @@ pub(crate) fn normalize_slice(
             verify(m, "String", name, implicit)?;
             verify(m, "String", "index", false)?;
             verify(m, "String", "dup", false)?;
-            return Ok(Some(m.expressions.borrow_mut().fresh(
+            verify(m, "String", "valid_encoding?", false)?;
+            let result = m.expressions.borrow_mut().fresh(
                 Expr::Apply {
                     op: crate::expr::PureOp::StringNeedleSlice,
                     args: vec![receiver.clone(), needle.clone()],
                 },
                 Types::OPTIONAL_BYTES,
-            )));
+            );
+            return checked_search(m, needle, result, Value::Nil);
         }
     }
     if let [range @ Value::Local(_), _] = args {

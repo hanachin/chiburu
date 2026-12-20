@@ -2,7 +2,11 @@
 
 # How Chiburu uses mruby
 
-Chiburu uses mruby 4.0's compiler, `mrbc`, to turn Ruby source into bytecode. During the build, Chiburu transpiles linked bytecode to Ruby and initializes the app inside CRuby’s `Ruby::Box`. The Rust compiler then analyzes request handling from the initialized state. See the [architecture overview](architecture.md).
+Chiburu uses mruby 4.1.0's compiler, `mrbc`, to turn Ruby source into bytecode. During the build, Chiburu transpiles linked bytecode to Ruby and initializes the app inside CRuby’s `Ruby::Box`. The Rust compiler then analyzes request handling from the initialized state. See the [architecture overview](architecture.md).
+
+The Nix development shell builds `mrbc` and `mruby` from the [mruby 4.1.0 release archive](https://github.com/mruby/mruby/releases/tag/4.1.0), which includes Prism. In `nix develop .#validation`, `MRUBY_REFERENCE` selects a second build with UTF-8 and `mruby-encoding` enabled. Outside Nix, set `MRBC` to the path of the same release’s compiler.
+
+Look for both `RITE0400` and `Parser: Prism-…` in `mrbc --version`. Versions 4.0 and 4.1 share the RITE format but can emit different instructions. The build records the SHA-256 of the executable so replacing the compiler invalidates cached bytecode.
 
 ## Build the app and its Gemfile dependencies together
 

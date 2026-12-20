@@ -238,30 +238,11 @@ fn string_primitive(
                 .ok_or("linked String setbyte needs Integer arguments".into());
         }
         ("__core_string_succ_info", [Value::Integer(code)]) => {
-            use std::sync::OnceLock;
-            #[derive(serde::Deserialize)]
-            struct Successors {
-                ranges: Vec<[i64; 2]>,
-                special: Vec<[i64; 3]>,
-            }
-            static TABLE: OnceLock<Successors> = OnceLock::new();
-            let table = TABLE.get_or_init(|| serde_json::from_str(include_str!(
-                "../compiler/ruby/chiburu/lib/string_succ_tables.json"
-            )).expect("legacy String successor data"));
             let code = code.to_i64().filter(|code| (0..=0x10ffff).contains(code))
                 .ok_or("invalid String successor codepoint")?;
             let mode = m.expressions.borrow().encoding(&receiver)
                 .ok_or("String successor needs a known encoding")?;
-            let alnum = (mode != Encoding::Binary || code < 128)
-                && table.ranges.iter().any(|[first, last]| (*first..=*last).contains(&code));
-            let mut next = if mode == Encoding::Binary && code == 255 { 0 } else { code + 1 };
-            let mut carry = (mode == Encoding::Binary && code == 255).then_some(1);
-            if alnum {
-                if let Some([_, following, prefix]) = table.special.iter().find(|row| row[0] == code) {
-                    next = *following;
-                    carry = (*prefix >= 0).then_some(*prefix);
-                }
-            }
+            let (alnum, next, carry) = crate::string_transforms::successor_info(code, mode);
             let values = vec![Value::Bool(alnum), Value::int(next), carry.map_or(Value::Nil, Value::int)];
             let (result, state) = m.state.allocate("Array", "Array", Default::default(), values);
             m.state = state;

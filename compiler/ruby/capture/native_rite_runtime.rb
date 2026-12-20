@@ -18,6 +18,7 @@ module ::NativeRiteRuntime
   @globals = {}
   @visibility = {}
   @visibility_edits = {}.compare_by_identity
+  @protected_names = {}
   @module_function = {}
   @closures = {}.compare_by_identity
   @ruby2 = {}
@@ -43,10 +44,16 @@ module ::NativeRiteRuntime
   # Save core operations before application classes have a chance to hide
   # reflection methods. Identity slots are shared with the event stream.
   SEND = BasicObject.instance_method(:__send__)
+  PUBLIC_SEND = Kernel.instance_method(:public_send)
+  PROTECTED = Module.instance_method(:protected_method_defined?)
+  MEMBER = Module.instance_method(:===)
+  MATCH_GROUP = MatchData.instance_method(:[])
   FROZEN = Object.instance_method(:frozen?)
   TYPE = Object.instance_method(:class)
   RECORD = Struct
   RECORD_VALUES = Struct.instance_method(:values)
+  DATA_RECORD = Data
+  DATA_VALUES = Data.instance_method(:deconstruct)
   IVARS = Object.instance_method(:instance_variables)
   READ = Object.instance_method(:instance_variable_get)
   WRITE = Object.instance_method(:instance_variable_set)
@@ -439,20 +446,21 @@ module ::NativeRiteRuntime
         node[:module] = !(Class === obj)
         ancestors = ANCESTORS.bind_call(obj)
         parent = PARENT.bind_call(obj) if Class === obj
-        # CRuby stores Struct slots and their native accessors outside the
+        # CRuby stores Struct and Data slots and their native accessors outside the
         # instance variable table. Keep only bindings still owned by the class.
-        if parent.equal?(RECORD)
+        if parent.equal?(RECORD) || parent.equal?(DATA_RECORD)
           owner = SINGLETON.bind_call(obj)
           selectors = METHODS.bind_call(owner,false)
-          if [:members, :keyword_init?].all? { |key| selectors.include?(key) }
-            members = METHOD.bind_call(obj, :members)
-            keywords = METHOD.bind_call(obj, :keyword_init?)
-            if [members, keywords].all? { |method| method.owner == owner && !method.source_location } &&
-                members.original_name == :members && keywords.original_name == :keyword_init?
-              node[:struct_members] = members.call
-              node[:struct_keyword_init] = keywords.call
-              node[:struct_accessors] = {}
-            end
+          keys = parent.equal?(RECORD) ? [:members, :keyword_init?] : [:members]
+          native = keys.all? do |key|
+            next false unless selectors.include?(key)
+            method = METHOD.bind_call(obj, key)
+            method.owner == owner && !method.source_location && method.original_name == key
+          end
+          if native
+            node[:struct_members] = METHOD.bind_call(obj, :members).call
+            node[:struct_keyword_init] = METHOD.bind_call(obj, :keyword_init?).call if parent.equal?(RECORD)
+            node[:struct_accessors] = {}
           end
         end
         # A parent's prepends appear before that parent in ancestors.
@@ -542,6 +550,8 @@ module ::NativeRiteRuntime
         node[:superclass] = ref.call(parent) if parent
       when RECORD
         node[:struct_values] = ref.call(RECORD_VALUES.bind_call(obj))
+      when DATA_RECORD
+        node[:struct_values] = ref.call(DATA_VALUES.bind_call(obj))
       when Array
         node[:cell_sources] = eval_cells[obj] if eval_cells.key?(obj)
         node[:elements] = []
@@ -749,7 +759,9 @@ module ::NativeRiteRuntime
   def apply_visibility(type,key)
     # CRuby assigns private visibility to constructors and copy hooks.
     return if %i[initialize initialize_copy initialize_clone initialize_dup respond_to_missing?].include?(key)
-    SEND.bind_call(type,@visibility.fetch(type,:public),key)
+    visibility = @visibility.fetch(type,:public)
+    @protected_names[key] = true if visibility == :protected
+    SEND.bind_call(type,visibility,key)
   end
 
   def install(id,pc,type,key,child,scope)
@@ -827,14 +839,18 @@ module ::NativeRiteRuntime
     end
     block = has_block ? r[slot] : nil
     if @stage
-      stage_guard(obj,key,args)
+      stage_guard(obj,key,args,kw,block)
       if key == :bind_call && UnboundMethod === obj && kw.empty?
         return stage_bind(obj,args,block)
       end
     end
     event = [id,pc,:send,token(obj),key,args.map { |v| token(v) },kw.map { |k,v| [token(k),token(v)] },token(block)]
     @events << event
-    result = if frame && !block && kw.empty? && builtin_eval?(obj,key,args)
+    # __send__ bypasses visibility. Check the actual caller in register 0
+    # before dispatch, including calls from a block with lexical self.
+    result = if @protected_names[key] && protected_denied?(obj,key,r[0])
+      PUBLIC_SEND.bind_call(obj,key,*args,**kw,&block)
+    elsif frame && !block && kw.empty? && builtin_eval?(obj,key,args)
       evaluate(id,pc,obj,key,args,r,frame)
     elsif !@bindings.empty? && (context = captured_context(obj,key,block))
       with_eval_locals(context) { dispatch(path,obj,key,args,kw,block,mid,blk,id,pc,matches) }
@@ -865,7 +881,10 @@ module ::NativeRiteRuntime
     when :private, :protected, :public
       if Module === obj && !args.empty?
         edits = (@visibility_edits[obj] ||= {})
-        args.flatten.each { |name| edits[name.to_sym] = true }
+        args.flatten.each do |name|
+          edits[name.to_sym] = true
+          @protected_names[name.to_sym] = true if key == :protected
+        end
       end
     when :module_function
       args.each do |key_name|
@@ -898,6 +917,13 @@ module ::NativeRiteRuntime
     end
     event << token(result)
     result
+  end
+
+  def protected_denied?(obj,key,caller_self)
+    type = Module === obj ? SINGLETON.bind_call(obj) : TYPE.bind_call(obj)
+    return false unless PROTECTED.bind_call(type,key)
+    owner = INSTANCE_METHOD.bind_call(type,key).owner
+    !MEMBER.bind_call(owner,caller_self)
   end
 
   def extension_name(path)
@@ -954,7 +980,30 @@ module ::NativeRiteRuntime
     value
   end
 
+  def backref_read?(obj,key,args,kw,block)
+    return false unless MatchData === obj && kw.empty? && !block
+    case key
+    when :__group then args.size == 1 && Integer === args.first
+    when :__pre_match, :__post_match, :__last_group then args.empty?
+    else false
+    end
+  end
+
   def dispatch(path,obj,key,args,kw,block,mid,blk,id,pc,matches)
+    # Prism mrbc reads backreferences through internal MatchData sends.
+    # Read CRuby's special variables in this frame, even if the guest has
+    # overridden MatchData#[] or the public pre_match/post_match methods.
+    if backref_read?(obj,key,args,kw,block)
+      case key
+      when :__group
+        return MATCH_GROUP.bind_call(obj,args.first)
+      when :__pre_match, :__post_match, :__last_group
+        $~ = obj
+        return $` if key == :__pre_match
+        return $' if key == :__post_match
+        return $+
+      end
+    end
     return match_send(obj,key,args,block,matches) if matches && kw.empty?
     case key
     when :__dir__

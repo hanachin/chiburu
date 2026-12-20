@@ -199,7 +199,7 @@ module ChiburuPrototype
       'lib/core_operations_runtime.rb' => '9658e098bb9ffb8996516711f408e2292d0411b47e9f2420df52e863ed3c48b6',
       'lib/generic_hash_runtime.wat' => '736c5d67b83e78b5290740f31217ce1428e2ea5c0c761296b01986fac16c51ba',
       'lib/hash_error_lowering.rb' => 'b1bf46a62ff9aebbb0e0b54ff119629d9e14ca2ab70953045438f411f653f3b7',
-      '../../../src/contracts/mruby_method_tables.json' => '41cfd78f564587ed775d6d8b3a4c4b1837ffd1da3ad49fd0ee2e7dd3f6c2ade9',
+      '../../../src/contracts/mruby_method_tables.json' => '9ad0158cb65e2f534fb01587d15d67cab5af3c479750b3f1a2358b26b8a81493',
       'lib/proc_closure.rb' => '579214ae7a4d48a24e887670ad3f9da95d84892c9a217ed2f64f78840a65909d',
       'lib/string_runtime.wat' => '92e524156edb3b458b849601a385a675b3c8e027a2f41d2071e720246ffc0589',
       'lib/splat_coercion.rb' => '693439bb1579145d731613961c1f52eff08402572e17e811af555790524d2a4f',

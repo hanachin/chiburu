@@ -161,6 +161,100 @@ class NativeRiteTest < Minitest::Test
     end
   end
 
+  def test_prism_initialization_and_chiburu_backreferences
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir, 'prism.rb')
+      File.write(entry, <<~'SOURCE')
+        $tag = 'global'
+        class App
+          @@tag = 'class'
+          attr_reader :result
+          def initialize
+            @tag = 'instance'
+            values = ['first', 'middle', 'last'].map { _1 }
+            case values
+            in ['first', *rest, 'last']
+              text = rest.each { break _1 }
+            end
+            /i(dd)l/ =~ text
+            @result = ["#$tag/#@tag/#@@tag", $&, $1, $`, $', $+]
+          end
+        end
+        Chiburu.run App.new
+      SOURCE
+      box = capture(entry).fetch(:box)
+      assert_equal %w[global/instance/class iddl dd m e dd], box.eval('NativeRiteRuntime.app.result')
+    end
+  end
+
+  def test_protected_caller_and_private_missing_hook_in_the_box
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir, 'visibility.rb')
+      File.write(entry, <<~'SOURCE')
+        class Item
+          def read(other)
+            other.value
+          end
+          protected
+          def value
+            Kernel.String(42)
+          end
+        end
+        class Reader
+          def read(item)
+            item.value
+          rescue NoMethodError
+            blocked
+          end
+          private
+          def method_missing(name, *args)
+            name.to_s
+          end
+        end
+        Chiburu.run [Item.new.read(Item.new), Reader.new.read(Item.new)]
+      SOURCE
+      assert_equal %w[42 blocked], capture(entry).fetch(:box).eval('NativeRiteRuntime.app')
+    end
+  end
+
+  def test_prism_rejects_nil_as_a_formal_block_parameter
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir, 'parameters.rb')
+      File.write(entry, "def plain(value, &nil); value; end\n")
+      assert_raises(ArgumentError) { capture(entry) }
+    end
+  end
+
+  def test_mrbc_requires_prism_even_with_the_same_rite_version
+    require_relative '../compiler/ruby/chiburu/lib/mrbc'
+    assert_equal ENV.fetch('MRBC'), ChiburuPrototype::Mrbc.check(ENV.fetch('MRBC'))
+    Open3.stub(:capture2e, ["mrbc RITE0400 (unknown unknown unknown)\n", Struct.new(:success?).new(true)]) do
+      assert_raises(ArgumentError) { ChiburuPrototype::Mrbc.check(ENV.fetch('MRBC')) }
+    end
+  end
+
+  def test_prism_hash_add_and_unmatched_pattern_at_initialization
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir, 'literals.rb')
+      File.write(entry, <<~'SOURCE')
+        # shareable_constant_value: literal
+        SOURCE = {label: 'original'}
+        copy = {**SOURCE, label: 'new', flag: true}
+        different = begin
+          case ['mismatch']
+          in ['expected']
+            false
+          end
+        rescue NoMatchingPatternError
+          true
+        end
+        Chiburu.run [__FILE__, 'shareable_constant_value', SOURCE[:label], copy[:label], copy[:flag], different]
+      SOURCE
+      result = capture(entry).fetch(:box).eval('NativeRiteRuntime.app')
+      assert_equal [entry, 'shareable_constant_value', 'original', 'new', true, true], result
+    end
+  end
+
   def test_meta_programming_and_nonlocal_break
     Dir.mktmpdir do |dir|
       entry = File.join(dir,'meta.rb')
@@ -268,12 +362,12 @@ class NativeRiteTest < Minitest::Test
   def test_core_matches_reference_ir
     require_relative '../compiler/ruby/capture/core_capture'
     snapshot = ChiburuPrototype::RubyIR::CoreCapture.current_program(ENV.fetch('MRBC')).snapshot
-    # Reference captured with mrbc 4.0. The linker digest includes absolute
+    # Reference captured with mrbc 4.1. The linker digest includes absolute
     # compiler paths. Check it independently of the portable IR fingerprint.
     linkage = snapshot.fetch('core_intrinsic_linkage')
     assert_equal ChiburuPrototype::CoreIntrinsicLinker.source_digest, linkage.fetch('source_sha256')
     portable = snapshot.merge('core_intrinsic_linkage'=>linkage.except('source_sha256'))
-    assert_equal '6db22d0dd08e30bd2c22e4b812ec8d8da9c9c051cb4c6750e4b17ffdffcb68f1',
+    assert_equal '12545aa942989eadbb5848711ce7dbff95bb3edb5ad34176a36f63fcaafe1617',
                  Digest::SHA256.hexdigest(JSON.generate(canonical(portable)))
   end
 

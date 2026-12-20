@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 require 'digest'
-require_relative 'mruby_source_syntax'
+require 'prism'
 
 module ChiburuPrototype
   # Add source-derived call-origin facts only when the RITE debug line map and
@@ -27,7 +27,7 @@ module ChiburuPrototype
     module_function
 
     def annotate!(snapshot, source, source_path)
-      parsed = MrubySourceSyntax.parse(source, filepath: source_path)
+      parsed = Prism.parse(source, filepath: source_path)
       return snapshot unless parsed.success?
 
       visitor = Visitor.new

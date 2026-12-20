@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-require_relative 'mruby_source_syntax'
+require_relative 'mrbc'
 require 'digest'
 require 'json'
 require 'open3'
@@ -23,10 +23,7 @@ module ChiburuPrototype
     VERSION = 'autoload-inert-import-v1'
 
     def initialize(mrbc: ENV.fetch('MRBC'))
-      raise ArgumentError, 'mrbc 4.0 is required' unless File.executable?(mrbc)
-      version, status = Open3.capture2e(mrbc, '--version')
-      raise ArgumentError, "mrbc 4.0 required, got #{version.strip}" unless status.success? && version.include?('mruby 4.0')
-      @mrbc = mrbc
+      @mrbc = Mrbc.check(mrbc)
     end
 
     # `paths` is an optional allowlist; absent means all registered Ruby
@@ -182,7 +179,7 @@ module ChiburuPrototype
       calls.concat(SourceLoaderPlan::Calls.new(path, raw).tap do |visitor|
         begin
           require 'prism'
-          result = MrubySourceSyntax.parse(raw, filepath: path)
+          result = Prism.parse(raw, filepath: path)
           raise ArgumentError, "#{path}: imported Ruby failed Prism parse" unless result.success?
           visitor.visit(result.value)
         end
@@ -197,7 +194,7 @@ module ChiburuPrototype
 
     def source_calls(path, raw, load_path)
       require 'prism'
-      result = MrubySourceSyntax.parse(raw, filepath: path)
+      result = Prism.parse(raw, filepath: path)
       raise ArgumentError, "#{path}: imported Ruby parse failed: #{result.errors.map(&:message).join('; ')}" unless result.success?
       calls = SourceLoaderPlan::Calls.new(path, raw)
       calls.visit(result.value)

@@ -1192,8 +1192,11 @@ impl Machine {
                 && self.world.classes["Kernel"]["singleton_class"].is_null() => {
                 return crate::exceptions::raise(self, "Kernel", name, &args, &block, &keywords);
             }
-            Err(error) if error == "method visibility" && self.world.request_classes.contains(&class) => {
-                return crate::class_objects::inaccessible(self, &receiver, &class, name, args, keywords);
+            Err(error) if error == "method visibility" => {
+                if !crate::reflection::protected_access(self, &class, name)? {
+                    return crate::reflection::inaccessible(self, receiver, &class, name, args, block, keywords, destination);
+                }
+                self.world.lookup(&class, name, true, true, false, None)?
             }
             Err(error) if error.starts_with("undefined_methods: ") => {
                 return crate::reflection::missing(
@@ -1234,6 +1237,24 @@ impl Machine {
                 return Err(Failure::Refusal(error));
             }
         };
+        if class == "Symbol" && found.is_none() && keywords.is_empty()
+            && matches!(name, "[]" | "slice" | "=~" | "match" | "match?")
+        {
+            // Use the symbol's spelling even when Symbol#to_s is overridden.
+            // Reuse the String send in this frame so $~ belongs to the caller.
+            crate::dynamic::verify(self, "Symbol", name, implicit)?;
+            let text = crate::dynamic::send(self, &receiver, "__symbol_text", &[], true)?
+                .ok_or("Symbol needs a represented name")?;
+            let method = if name == "[]" { "slice" } else { name };
+            if method != "slice" { crate::dynamic::verify(self, "String", method, false)?; }
+            return self.call(text, method, args, block, false, keywords, destination);
+        }
+        if class == "NilClass" && name == "=~" && found.is_none() && keywords.is_empty() {
+            crate::dynamic::verify(self, "NilClass", name, implicit)?;
+            if args.len() != 1 { return Err(crate::exceptions::wrong_arguments(args.len(), 1)); }
+            return crate::arrays::returning(self, Value::Nil, destination)?
+                .ok_or("nil match continuation".into());
+        }
         if class == "ObjectSpace::WeakMap" && found.is_none() && matches!(name, "[]" | "[]=" | "delete") {
             let (Value::Saved(map), "[]", [key], Value::Nil, []) =
                 (&receiver, name, args.as_slice(), &block, keywords.as_slice())
@@ -1611,6 +1632,11 @@ impl Machine {
                 )
                 .map_err(|_| "send selector encoding")?,
             };
+            if name == "public_send" && matches!(crate::reflection::presence(&self.world, &class, &selector)?,
+                (true, visibility) if visibility != "public") {
+                return crate::reflection::inaccessible(self, receiver, &class, &selector,
+                    args.to_vec(), block, keywords, destination);
+            }
             return self.call(
                 receiver,
                 &selector,
@@ -2070,9 +2096,17 @@ impl Machine {
             }
         }
         let string_regexp = class == "String"
-            && matches!(name, "[]" | "slice" | "=~" | "match?")
+            && matches!(name, "[]" | "slice" | "=~" | "match" | "match?")
             && matches!(args.first(), Some(Value::Local(_) | Value::Saved(_)))
             && self.world.owner(&args[0], &self.state)? == "Regexp";
+        // String#=~ forwards to the pattern. An intervening Ruby activation
+        // would capture the new backreference instead of updating the caller.
+        if class == "String" && name == "=~" && args.len() == 1 && keywords.is_empty()
+            && (string_regexp || args[0] == Value::Nil)
+        {
+            crate::dynamic::verify(self, "String", name, implicit)?;
+            return self.call(args[0].clone(), name, vec![receiver], Value::Nil, false, keywords, destination);
+        }
         if string_regexp
             || matches!(
                 (class.as_str(), name),
@@ -2088,6 +2122,8 @@ impl Machine {
                 ) | (
                     "MatchData",
                     "[]" | "__group"
+                        | "__pre_match" | "__post_match" | "__last_group"
+                        | "pre_match" | "post_match"
                         | "offset"
                         | "byteoffset"
                         | "begin"
@@ -3602,9 +3638,8 @@ impl Machine {
                 }
                 Some(crate::hash_keys::build_scalar_literal(self, inputs)?)
             }
-            HashConcat => {
+            HashAdd | HashConcat => {
                 let target = reg(dest)?;
-                let source = reg(dest + 1)?;
                 let object = self.state.object(&target)?;
                 if object.kind != "Hash" {
                     return Err("keyword splat target needs a private Hash".into());
@@ -3614,9 +3649,15 @@ impl Machine {
                     return Err(Failure::Ruby(error));
                 }
                 let existing = object.pairs.clone();
-                let source = crate::saved::activation_collection(
-                    &self.state, &self.world, &source, "Hash", accepts_mutable_saved,
-                )?.pairs.clone();
+                let source = if matches!(op, HashAdd) {
+                    (0..q[1] as usize)
+                        .map(|i| Ok((reg(dest + 1 + 2 * i)?, reg(dest + 2 + 2 * i)?)))
+                        .collect::<Result<Vec<_>, Failure>>()?
+                } else {
+                    crate::saved::activation_collection(
+                        &self.state, &self.world, &reg(dest + 1)?, "Hash", accepts_mutable_saved,
+                    )?.pairs.clone()
+                };
                 if existing.len() + source.len() > crate::hash_keys::INLINE_CAPACITY || crate::hash_keys::custom(object)
                     || source.iter().any(|(key, _)| crate::hash_keys::special_key(key))
                 {

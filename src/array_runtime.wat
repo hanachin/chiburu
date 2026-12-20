@@ -597,6 +597,27 @@
  (local.set $last (i64.load offset=8 (call $array_item (local.get $pair)(i32.const 1))))
  (call $byteslice (local.get $subject)(local.get $first)(i64.sub (local.get $last)(local.get $first))))
 
+(func $match_side (param $subject i32)(param $spans i32)(param $after i32)(result i32)
+ (local $pair i32)(local $offset i64)
+ (local.set $pair (call $array_item (local.get $spans)(i32.const 0)))
+ (local.set $offset (i64.load offset=8 (call $array_item (local.get $pair)(local.get $after))))
+ (if (result i32) (local.get $after)
+  (then (call $byteslice (local.get $subject)(local.get $offset)
+   (i64.sub (i64.extend_i32_u (i32.load offset=4 (local.get $subject)))(local.get $offset))))
+  (else (call $byteslice (local.get $subject)(i64.const 0)(local.get $offset)))))
+
+;; $+ skips unmatched groups and never returns the whole match at index 0.
+(func $match_last_group (param $subject i32)(param $spans i32)(result i32)
+ (local $i i32)(local $value i32)
+ (local.set $i (i32.load offset=4 (local.get $spans)))
+ (block $done (loop $previous
+  (br_if $done (i32.le_u (local.get $i)(i32.const 1)))
+  (local.set $i (i32.sub (local.get $i)(i32.const 1)))
+  (local.set $value (call $match_capture (local.get $subject)(local.get $spans)
+   (i64.extend_i32_u (local.get $i))(i32.const 0)))
+  (br_if $previous (i32.eqz (local.get $value)))))
+ (local.get $value))
+
 (func $capture_list (param $subject i32)(param $spans i32)(result i32)
  (local $count i32)(local $output i32)(local $index i32)
  (local.set $count (i32.load offset=4 (local.get $spans)))

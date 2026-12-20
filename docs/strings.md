@@ -126,6 +126,12 @@ The runtime header records a smaller fact about validity. It says whether the by
 
 A `byteslice` can split a character. The two halves of the four bytes of `"🍓"` are each invalid in isolation, yet joining them in order restores valid UTF-8. When byte edits or writes through an alias invalidate a proof, the runtime can defer checking until an operation needs an answer.
 
+### Malformed sequences and character carries
+
+In `"\xe3\x81"` a three-byte character ends early. `chars` returns one byte at a time for malformed input. `scrub` replaces the longest prefix that could have formed a valid character as one unit. The [Wasm boundary routines](../src/string_boundaries.wat) distinguish the two cases and measure the repaired string before allocating it once. On binary or proven-valid input, `scrub` needs only a copy.
+
+`succ` and `next` propagate carries from right to left. [Constant evaluation](../src/string_transforms.rs) and the [request-time implementation](../src/string_successor.wat) share a Unicode range table. The compiler includes the table in Wasm only when a successor operation remains at runtime.
+
 ## Crossing the host boundary
 
 Public WIT `string` values require valid UTF-8. A `list<u8>` can carry arbitrary bytes. The matching `app.wasm` and `app.mjs` exchange references through `chiburu:text/v2` with linear memory and through GC fields at frame offsets with WasmGC. Deploy the two files together.

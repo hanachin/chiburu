@@ -271,6 +271,7 @@
     "undef_method"
   ],
   "NilClass": [
+    "=~",
     "nil?",
     "to_s"
   ],
@@ -355,9 +356,14 @@
   ],
   "Symbol": [
     "==",
+    "=~",
+    "[]",
     "eql?",
     "hash",
     "inspect",
+    "match",
+    "match?",
+    "slice",
     "to_s",
     "to_sym"
   ],

@@ -92,7 +92,7 @@ Workerは `ctx.access.aud` とオリジンを照合し、`ctx.access.getIdentity
 
 Linux（x86_64・aarch64）と Apple Silicon の macOS では、Flakesを有効にしたNixで、Chiburuのルートから `nix develop` を実行すると、コンパイラとローカル検証に使うツールが揃います。`MRBC`、`WAT2WASM`、`NODE` はNixシェルが設定します。
 
-Nixを使わない場合はCRuby 4.0、Rake、Cargo、mruby 4.0.0の `mrbc`、WABTの `wat2wasm`、Node.js 24.22以降を用意し、`MRBC`、`WAT2WASM`、`NODE` に各実行ファイルの絶対パスを設定します。
+Nixを使わない場合はCRuby 4.0、Rake、Cargo、mruby 4.1.0の `mrbc`、WABTの `wat2wasm`、Node.js 24.22以降を用意し、`MRBC`、`WAT2WASM`、`NODE` に各実行ファイルの絶対パスを設定します。
 
 リポジトリのルートで次を実行します。Gemはアプリの `vendor/bundle` にインストールします。
 

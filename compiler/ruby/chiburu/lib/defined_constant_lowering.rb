@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 require 'json'
 require 'digest'
-require_relative 'mruby_source_syntax'
+require 'prism'
 
 module ChiburuPrototype
   class DefinedConstantLowering
@@ -179,7 +179,7 @@ module ChiburuPrototype
     def initialize(path, source)
       @path = File.expand_path(path)
       @source = source.dup.force_encoding(Encoding::UTF_8)
-      result = MrubySourceSyntax.parse(@source, filepath: @path)
+      result = Prism.parse(@source, filepath: @path)
       unless result.success?
         raise ArgumentError, "#{@path}: Ruby parse failed: #{result.errors.map(&:message).join('; ')}"
       end

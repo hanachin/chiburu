@@ -56,6 +56,48 @@ class String
     end
     true
   end
+  # An incomplete but otherwise well-formed UTF-8 prefix is one replacement.
+  # A forbidden second byte starts its own subpart (Unicode 3.9).
+  def scrub(replacement=nil)
+    if __core_block_given
+      raise ArgumentError, 'both of block and replacement given' unless replacement.__core_nil
+    elsif replacement.__core_nil
+      replacement = __core_string_ascii? ? '?' : "\uFFFD"
+    else
+      replacement = replacement.__to_str
+      raise ArgumentError, 'replacement must be valid byte sequence' unless replacement.valid_encoding?
+      __core_ruby_string_compatible(replacement)
+    end
+    return dup if __core_string_binary? || valid_encoding?
+    result = byteslice(0,0)
+    at = start = 0
+    while at < __core_string_bytesize
+      code, width = __core_string_decode(at)
+      if code >= 0
+        at += width
+        next
+      end
+      result << byteslice(start,at-start)
+      first = __core_string_byte(at)
+      width = 1
+      if !__core_string_ascii? && first >= 224 && first <= 244 && at+1 < __core_string_bytesize
+        second = __core_string_byte(at+1)
+        low = first == 224 ? 160 : (first == 240 ? 144 : 128)
+        high = first == 237 ? 159 : (first == 244 ? 143 : 191)
+        if second >= low && second <= high
+          width = 2
+          if first >= 240 && at+2 < __core_string_bytesize
+            third = __core_string_byte(at+2)
+            width = 3 if third >= 128 && third <= 191
+          end
+        end
+      end
+      result << (__core_block_given ? yield(byteslice(at,width)).__to_str : replacement)
+      at += width
+      start = at
+    end
+    result << byteslice(start, __core_string_bytesize-start)
+  end
   def sum(bits=16)
     bits=bits.__to_int
     bits=0 if bits<0

@@ -181,6 +181,7 @@ pub(crate) struct Emitter<'a> {
     needs_ascii_string_ops: bool,
     needs_request_body: bool,
     unicode_case_modes: [bool; 2],
+    needs_string_successor: bool,
     needs_backtraces: bool,
     needs_backtrace_join: bool,
     needs_string_dump: bool,
@@ -333,6 +334,7 @@ impl<'a> Emitter<'a> {
             needs_ascii_string_ops: false,
             needs_request_body: false,
             unicode_case_modes: [false; 2],
+            needs_string_successor: false,
             needs_backtraces: false,
             needs_backtrace_join: false,
             needs_string_dump: false,
@@ -2042,16 +2044,30 @@ impl<'a> Emitter<'a> {
                         self.needs_string_web = true;
                         format!("(call $web_string_delete_edge {a} {b} (i32.const {}))", u8::from(suffix))
                     }
-                    PureOp::StringReverse | PureOp::StringReverseShort |
+                    PureOp::MatchPrefix | PureOp::MatchSuffix | PureOp::MatchLastGroup => {
+                        self.needs_arrays = true;
+                        if op == PureOp::MatchLastGroup {
+                            format!("(call $match_last_group {a} {b})")
+                        } else {
+                            format!("(call $match_side {a} {b} (i32.const {}))", u8::from(op == PureOp::MatchSuffix))
+                        }
+                    }
+                    PureOp::StringScrub | PureOp::StringReverse | PureOp::StringReverseShort |
                     PureOp::StringChopLength | PureOp::StringChompLength => {
                         self.needs_string_boundaries = true;
                         match op {
+                            PureOp::StringScrub => format!("(call $string_scrub {a} {b})"),
                             PureOp::StringReverse => format!("(call $string_reverse {a})"),
                             PureOp::StringReverseShort => format!("(call $bool (call $string_reverse_short {a}))"),
                             PureOp::StringChopLength => format!("(call $integer (i64.extend_i32_u (call $string_chop_length {a})))"),
                             PureOp::StringChompLength => format!("(call $integer (i64.extend_i32_u (call $string_chomp_length {a} {b})))"),
                             _ => unreachable!("String boundary operation"),
                         }
+                    }
+                    PureOp::StringSuccessor => {
+                        self.needs_string_successor = true;
+                        self.needs_string_boundaries = true;
+                        format!("(call $string_successor {a})")
                     }
                     PureOp::UnicodeCase { upper } => {
                         let mode = usize::from(upper);
@@ -3743,7 +3759,8 @@ fn lower_with_facts<'a>(
     let case_tables = [0, 1].map(|mode| {
         e.unicode_case_modes[mode].then(|| crate::string_case::table(mode == 1))
     });
-    let case_bytes: usize = case_tables.iter().flatten()
+    let successor_table = e.needs_string_successor.then(crate::string_transforms::successor_table);
+    let case_bytes: usize = case_tables.iter().flatten().copied().chain(successor_table.as_deref())
         .map(|bytes| bytes.len().next_multiple_of(8)).sum();
     let needs_views = e.needs_split_views || e.needs_runtime_hashes || e.needs_table_substitution || e.needs_byte_substitution
         || e.needs_request_body
@@ -3916,6 +3933,12 @@ fn lower_with_facts<'a>(
             crate::string_case::emit(mode, case_address, bytes, &mut data, &mut e.host_functions);
             case_address += bytes.len().next_multiple_of(8);
         }
+    }
+    if let Some(bytes) = successor_table {
+        crate::frame_files::passive(&mut data, "successor_data", &bytes);
+        e.host_functions.push_str(&include_str!("string_successor.wat")
+            .replace("@TABLE@", case_address)
+            .replace("@BYTES@", bytes.len()));
     }
     if e.needs_backtraces {
         let backtrace = include_str!("backtrace_runtime.wat");
@@ -4163,7 +4186,7 @@ fn lower_with_facts<'a>(
   (call $n{root}))
 )"#,
         runtime = runtime,
-        unicode_case = if e.unicode_case_modes.contains(&true) { include_str!("string_case.wat") } else { Code::new() },
+        unicode_case = if e.needs_string_successor || e.unicode_case_modes.contains(&true) { include_str!("string_case.wat") } else { Code::new() },
         non_ascii_octet = if e.needs_non_ascii_octet {
             include_str!("non_ascii_octet.wat")
         } else {
@@ -4324,7 +4347,7 @@ fn lower_with_facts<'a>(
         } else {
             Code::new()
         },
-        string_boundaries = if e.needs_string_boundaries || e.needs_string_inspect || e.needs_string_units || e.needs_string_edits {
+        string_boundaries = if e.needs_string_boundaries || e.needs_string_web || e.needs_string_split || e.needs_string_inspect || e.needs_string_units || e.needs_string_edits {
             include_str!("string_boundaries.wat")
         } else {
             Code::new()

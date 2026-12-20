@@ -2,7 +2,7 @@
 require 'json'
 require 'pathname'
 require 'digest'
-require_relative 'mruby_source_syntax'
+require 'prism'
 require 'rbconfig'
 
 module ChiburuPrototype
@@ -130,7 +130,7 @@ module ChiburuPrototype
         path = File.realpath(queue.shift)
         next if @files.key?(path)
         source = File.binread(@prepared_sources.fetch(path, path)).force_encoding(Encoding::UTF_8)
-        result = MrubySourceSyntax.parse(source, filepath: path)
+        result = Prism.parse(source, filepath: path)
         unless result.success?
           raise ArgumentError, "#{path}: Ruby parse failed: #{result.errors.map(&:message).join('; ')}"
         end

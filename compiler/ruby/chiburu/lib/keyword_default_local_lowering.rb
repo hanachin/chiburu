@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 require 'digest'
 require 'json'
-require_relative 'mruby_source_syntax'
+require 'prism'
 require_relative 'rite_lite'
 
 module ChiburuPrototype
@@ -61,7 +61,7 @@ module ChiburuPrototype
 
     def initialize(path,source)
       @path=File.expand_path(path);@source=source.dup.force_encoding(Encoding::UTF_8)
-      parsed=MrubySourceSyntax.parse(@source,filepath:@path)
+      parsed=Prism.parse(@source,filepath:@path)
       raise ArgumentError,"#{@path}: Ruby parse failed: #{parsed.errors.map(&:message).join('; ')}" unless parsed.success?
       visitor=Visitor.new(@path,@source);visitor.visit(parsed.value)
       @manifest=visitor.manifest;@replacements=visitor.replacements

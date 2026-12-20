@@ -1325,8 +1325,8 @@ fn finite_methods(
             array
         }
         ("reverse!", []) => {
+            crate::array_edits::mutable(m, receiver)?;
             if items.len() > 1 {
-                crate::array_edits::mutable(m, receiver)?;
                 items.reverse();
                 m.state = m.state.replace_data(receiver, items)?;
             }

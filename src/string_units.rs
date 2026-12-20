@@ -202,16 +202,17 @@ pub(crate) fn decode_strict(bytes: &[u8], encoding: Encoding) -> (i64, i64) {
     }
 }
 
-// mruby uses the lead byte and the continuation bits even for overlong units.
+// Invalid units occupy one character per byte. Scrubbing instead consumes
+// the maximal prefix of a well-formed sequence.
 pub(crate) fn utf8_width(bytes: &[u8]) -> usize {
     let width = match bytes[0] {
-        0xc0..=0xdf => 2,
+        0xc2..=0xdf => 2,
         0xe0..=0xef => 3,
-        0xf0..=0xf7 => 4,
+        0xf0..=0xf4 => 4,
         _ => return 1,
     };
-    match bytes.get(1..width) {
-        Some(tail) if tail.iter().all(|byte| byte & 0xc0 == 0x80) => width,
+    match bytes.get(..width) {
+        Some(unit) if std::str::from_utf8(unit).is_ok() => width,
         _ => 1,
     }
 }
@@ -232,4 +233,22 @@ fn literal_codepoint(unit: &[u8], encoding: Encoding) -> Result<Value, Failure> 
     codepoint(unit, encoding)
         .map(|number| Value::int(i64::from(number)))
         .ok_or_else(|| Failure::Ruby(argument("invalid UTF-8 byte sequence")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_width_rejects_non_scalar_sequences_and_truncated_input() {
+        for bad in [&b"\xc0\x80"[..], b"\xe0\x9f\xbf", b"\xed\xa0\x80",
+            b"\xf0\x8f\xbf\xbf", b"\xf4\x90\x80\x80", b"\xf5\x80\x80\x80", b"\xe3\x81"] {
+            assert_eq!(utf8_width(bad), 1);
+            assert_eq!(decode_strict(bad, Encoding::Utf8), (-1, 1));
+            assert_eq!(decode_strict(bad, Encoding::Binary), (i64::from(bad[0]), 1));
+        }
+        for ch in ['\u{80}', '\u{800}', '\u{d7ff}', '\u{e000}', '\u{10000}', '\u{10ffff}'] {
+            assert_eq!(utf8_width(ch.to_string().as_bytes()), ch.len_utf8());
+        }
+    }
 }

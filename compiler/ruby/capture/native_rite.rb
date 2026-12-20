@@ -224,6 +224,7 @@ module ChiburuPrototype
         when 'KEY_P' then "kw.key?(#{key})"
         when 'KARG' then "kw.delete(#{key}) { raise ArgumentError, 'missing keyword' }"
         when 'KEYEND' then return "raise ArgumentError, kw.inspect unless kw.empty?"
+        when 'MATCHERR' then return "raise NoMatchingPatternError, 'pattern not matched' unless #{x}"
         when 'RETURN' then return "return #{x}"
         when 'RETNIL' then return 'return nil'
         when 'RETSELF' then return 'return s'
@@ -246,6 +247,7 @@ module ChiburuPrototype
           p[:bytes] ? [p[:bytes]].pack('H*').dump + ".dup.force_encoding('UTF-8')" : (p[:integer] || p.fetch(:float)).inspect
         when "ARRAY" then b.zero? ? "[]" : "r[#{a},#{b}]"
         when 'HASH' then "Hash[*r[#{a},#{2*b}]]"
+        when 'HASHADD' then return b.times.map { |i| "#{x}[r[#{a+1+i*2}]]=r[#{a+2+i*2}]" }.join('; ')
         when 'HASHCAT' then "#{x}.merge(#{y})"
         when 'AREF' then "(Array === r[#{b}] ? r[#{b}][#{c}] : #{c.zero? ? "r[#{b}]" : 'nil'})"
         when 'APOST' then return "r[#{a},#{1+c}]=split_array(#{x},#{b},#{c})"

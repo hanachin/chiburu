@@ -194,7 +194,12 @@ module ChiburuPrototype
       while ins[prefix] && ins[prefix]['op'] == 'MOVE'
         a, b = ins[prefix]['args']; entry[a] = entry[b]; prefix += 1
       end
-      ins.drop(prefix).each { |i| entry.delete(i.fetch('args').first) }
+      ins.drop(prefix).each do |i|
+        # Jumps have no destination register. In particular a JMP +2
+        # after a send leaves the rest parameter in register 2 intact.
+        next if %w[JMP JMPIF JMPNOT JMPNIL JMPUW NOP].include?(i['op'])
+        entry.delete(i.fetch('args').first)
+      end
       return [] unless entry[1] == :selector && entry[2] == :rest
       incoming_targets = ins.each_with_index.filter_map do |i, index|
         ins[index + 1]['pc'] + i['args'].last if %w[JMP JMPIF JMPNOT JMPNIL JMPUW].include?(i['op']) && ins[index + 1]

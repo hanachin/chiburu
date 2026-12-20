@@ -42,27 +42,30 @@ pub(crate) fn send(m: &mut Machine, receiver: &Value, owner: &str, name: &str, a
     };
     let mut result = Vec::new();
     let mut seen = HashSet::new();
-    if matches!(name, "|" | "union") {
+    if others.is_empty() && matches!(name, "intersection" | "difference") {
+        // With no operands mruby 4.1 copies every element, including duplicates.
+        result = items;
+    } else if matches!(name, "|" | "union") {
         for item in items.into_iter().chain(others.into_iter().flatten()) {
             if seen.insert(key(&item)?) { result.push(item); }
         }
     } else {
-        let total: usize = others.iter().map(Vec::len).sum();
         let keys = others.iter().map(|array| array.iter().map(&mut key).collect())
             .collect::<Result<Vec<HashSet<_>>, Failure>>()?;
         let mut intersects = false;
         for item in items {
             let identity = key(&item)?;
-            let any = keys.iter().any(|set| set.contains(&identity));
-            match name {
-                "difference" | "-" if !any => result.push(item),
-                "intersect?" if any => { intersects = true; break; }
-                "&" | "intersection" => {
-                    // mruby 4.0 uses a single temporary table for more than 32 operand entries.
-                    let present = if total > 32 { any } else { !keys.is_empty() && keys.iter().all(|s| s.contains(&identity)) };
-                    if present && seen.insert(identity) { result.push(item); }
+            if matches!(name, "&" | "intersection") {
+                if keys.iter().all(|set| set.contains(&identity)) && seen.insert(identity) {
+                    result.push(item);
                 }
-                _ => {}
+            } else {
+                let any = keys.iter().any(|set| set.contains(&identity));
+                if name == "intersect?" {
+                    if any { intersects = true; break; }
+                } else if !any {
+                    result.push(item);
+                }
             }
         }
         if name == "intersect?" { return returning(m, Value::Bool(intersects), destination); }

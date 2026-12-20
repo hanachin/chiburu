@@ -66,19 +66,6 @@ fn transform(
     if mutation && !private_scalar(m, array) {
         return Ok(None);
     }
-    // mruby permits reverse! of a frozen array with fewer than two items.
-    if mutation && reverse && frozen(m, array) {
-        let test = {
-            let mut arena = m.expressions.borrow_mut();
-            let length = arena.apply(PureOp::ByteSize, vec![array.clone()], Types::INT);
-            arena.apply(PureOp::LessEqual, vec![length, Value::int(1)], Types::BOOL)
-        };
-        return match crate::branch_facts::known(m, &test) {
-            Some(true) => returning(m, array.clone(), destination),
-            Some(false) => Err(error("FrozenError", Value::text("can't modify frozen Array"))),
-            None => Ok(Some(Step::Refine { value: test, nil_test: false })),
-        };
-    }
     if mutation {
         mutable(m, array)?;
     }
