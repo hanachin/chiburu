@@ -135,9 +135,28 @@ items.map(&:bytesize).select { |n| n > 1 }.reduce(0) { |sum, n| sum + n }
 
 Ruby normally finishes one stage for all elements before starting the next. To process one element at a time, the analyzer verifies method dispatch and uses [callback analysis](../src/arrays.rs) to check that each call returns normally and leaves caller state unchanged. A temporary local can hold an intermediate array if no alias survives the consumer and no closure captures it. Possible exceptions, side effects, observable aliases or assignments during argument evaluation lead back to the source instructions.
 
-Supported stages include integer-valued `map` / `collect`, boolean `select` / `filter` / `reject`, `reduce` / `inject` with an integer seed, and `size` / `length`. Whole-method analysis can use the same fusion logic for literal Symbol callbacks. The per-call plan caches the instruction range and operations, then checks the current array contents on each invocation.
+Supported stages include `map` / `collect`, `select` / `filter` / `reject`, `reduce` / `inject` with an explicit seed, and `size` / `length`. Whole-method analysis can use the same fusion logic for literal Symbol callbacks. The per-call plan caches the instruction range and operations, then checks the current array contents on each invocation.
 
-Known elements become individual expressions. A string array of runtime length uses a single loop. Integer arithmetic requires [proven bounds](../src/integer_limits.rs). A chain of maps whose result is observable builds only the final array.
+Blocks can pass instances of user-defined classes to one another. Here the analyzer constructs a `Part` and traces the read of `@text` in `width` back to the input element. The runtime loop can sum the byte lengths without building an array of parts.
+
+```ruby
+class Part
+  def initialize(text)
+    @text = text
+  end
+
+  def width
+    @text.bytesize
+  end
+end
+
+input.split(',').map { |s| Part.new(s) }.map(&:width).reduce(0, :+)
+```
+
+After checking that caller state is unchanged, [result handling](../src/arrays/results.rs) transfers the new objects reachable from the return value to the next stage. It preserves shared children, cycles and frozen state. A callback can update an object private to the current element. A write through that object to an existing child visible to the caller prevents fusion. When two branches produce matching graphs, the branch predicate selects the differing scalar fields.
+
+- With known elements, the analyzer processes each element separately. Objects reachable from the final array or accumulator retain their identities for subsequent Ruby code.
+- With a runtime length, values that survive the loop need a Wasm representation. A [single-field accumulator](../src/block_reuse/pipeline/carry.rs) can carry its field alone if its class and shape remain stable and the seed has no observable aliases. This last check matters because an empty array returns the seed itself. Integer reductions require [proven bounds](../src/integer_limits.rs). A runtime array that must retain arbitrary Ruby instances falls outside this optimization.
 
 When a whole method cannot be summarized, the analyzer can apply the same plan to [an interval starting at the current instruction](../src/block_reuse/effects/interval.rs). An interval stays within one handler scope and respects continuation boundaries. An unknown call runs in its original frame. Analysis can resume with the registers and heap visible on return. If a store could raise, as on a frozen receiver, following the original instructions preserves all updates preceding the exception.
 

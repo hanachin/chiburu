@@ -837,7 +837,7 @@ mod tests {
     use crate::{flow::{Handler, Record}, machine::{Call, Step}, world::World, expr::Types, ids::ExprId};
     use serde_json::json;
 
-    fn machine(rows: &[(&str, Vec<i64>)]) -> Machine {
+    pub(super) fn machine(rows: &[(&str, Vec<i64>)]) -> Machine {
         let world = World::new(json!({"objects":[],"ireps":[],"classes":{},"methods":{}})).unwrap();
         let mut m = Machine::new(world).unwrap();
         let mut rows = rows.to_vec();

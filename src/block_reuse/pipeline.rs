@@ -1,10 +1,13 @@
 //! Eliminate private Array results between total iterator callbacks. Follow
 //! register copies up to a consumer and prove each earlier result dead before
 //! composing the callbacks. No intermediate array is published to Ruby.
+mod carry;
+use carry::Carry;
 use super::{Input, Operation};
 use crate::{
     arrays, builtins::Failure, dynamic::verify, expr::{self, Expr, Iteration, PureOp, Types},
-    flow::{Flow, Record}, frame_liveness::Liveness, ids::ExprId, integer_limits::{MAXIMUM, MINIMUM}, machine::{Activation, Machine}, opcode::Opcode::*,
+    flow::{Flow, Record}, frame_liveness::Liveness, ids::ExprId, integer_limits::{MAXIMUM, MINIMUM},
+    machine::{Activation, Machine}, opcode::Opcode::*,
     projection_reads::dependencies::stable_dispatch, runtime_hashes::Action, value::Value,
 };
 
@@ -139,6 +142,20 @@ fn integer(m: &Machine, value: &Value) -> Option<()> {
     (lo >= MINIMUM && hi <= MAXIMUM).then_some(())
 }
 
+// Intermediate object references stay in the analysis heap. Only the
+// final result of a runtime loop needs a Wasm representation.
+fn supported(m: &Machine, value: &Value) -> Option<()> {
+    match value {
+        Value::Local(id) => m.state.heap.contains_key(id).then_some(()),
+        Value::Saved(_) | Value::Class(_) | Value::Symbol(_) | Value::Float(_) => Some(()),
+        _ => match expr::types(value)? {
+            Types::INT => integer(m, value),
+            Types::NIL | Types::BOOL | Types::BYTES => Some(()),
+            _ => None,
+        },
+    }
+}
+
 impl Pipeline {
     pub(super) fn literal(r: &Record, flow: &Flow, start: usize, block: &Value) -> Option<Self> {
         let dst = starts(r, start)?;
@@ -165,7 +182,7 @@ impl Pipeline {
         let record = m.records.get(&rid)?.clone();
         self.verify(m, &record)?;
         let mut visits = 0;
-        let result = self.lower(m, array, &mut visits)?;
+        let result = self.lower(m, array, None, &mut visits)?;
         m.nested_analysis_visits += visits;
         if crate::predicate_values::capture(m, &result).ok()?.is_some() { return None; }
         Some(result)
@@ -197,8 +214,8 @@ impl Pipeline {
             { verify(m, owner, name, false).ok()?; }
         }
         if let Sink::Fold { initial, block } = &self.sink {
-            integer(m, initial)?;
             if let Value::Symbol(op) = block {
+                integer(m, initial)?;
                 if !matches!(op.as_ref(), "+" | "-") { return None; }
                 verify(m, "Integer", "__send__", false).ok()?;
                 verify(m, "Integer", op, false).ok()?;
@@ -207,21 +224,36 @@ impl Pipeline {
         Some(())
     }
 
-    fn item(&self, m: &Machine, mut value: Value, carried: Value, parameter: Option<ExprId>,
-        visits: &mut u64) -> Option<Value>
+    fn item(&self, m: &mut Machine, mut value: Value, carried: Value, parameter: Option<ExprId>,
+        carry: Option<&Carry>, visits: &mut u64) -> Option<Value>
     {
+        let caller = m.state.clone();
         let mut predicates = Vec::new();
         for stage in &self.stages {
-            let mapped = arrays::total_callback(m, stage.block(), std::slice::from_ref(&value), parameter, visits)?;
+            // A map transfers ownership of its private result. A filter
+            // keeps the input, so the predicate must leave it intact.
+            let protected = match stage {
+                Stage::Map(_) => &caller,
+                Stage::Filter { .. } => &m.state.clone(),
+            };
+            let mapped = arrays::total_callback(
+                m, protected, stage.block(), std::slice::from_ref(&value), parameter, visits,
+            )?;
             match stage {
                 Stage::Map(_) => {
-                    if expr::types(&mapped) != Some(Types::INT) { return None; }
-                    integer(m, &mapped)?;
+                    supported(m, &mapped)?;
                     value = mapped;
                 }
                 Stage::Filter { reject, .. } => {
-                    if expr::types(&mapped) != Some(Types::BOOL) { return None; }
-                    predicates.push((mapped, *reject));
+                    if let Some(truth) = mapped.truth_known() {
+                        if truth == *reject {
+                            m.state = caller;
+                            return Some(carried);
+                        }
+                    } else {
+                        if expr::types(&mapped) != Some(Types::BOOL) { return None; }
+                        predicates.push((mapped, *reject));
+                    }
                 }
             }
         }
@@ -237,65 +269,87 @@ impl Pipeline {
                     arena.apply(PureOp::Subtract, vec![carried.clone(), value], Types::INT)
                 }
             }
-            Sink::Fold { block, .. } =>
-                arrays::total_callback(m, block, &[carried.clone(), value], parameter, visits)?,
+            Sink::Fold { block, .. } => {
+                let input = match carry {
+                    Some(shape) => shape.wrap(m, carried.clone()),
+                    None => carried.clone(),
+                };
+                let result = arrays::total_callback(m, &caller, block, &[input, value], parameter, visits)?;
+                match carry {
+                    Some(shape) => shape.extract(m, &caller, &result)?,
+                    None => result,
+                }
+            }
         };
-        if expr::types(&next) != Some(Types::INT) { return None; }
         // Skipping an element must also skip its accumulator update.
         for (test, reject) in predicates.into_iter().rev() {
             let (yes, no) = if reject { (carried.clone(), next) } else { (next, carried.clone()) };
             next = m.expressions.borrow_mut().select(test, yes, no).ok()?;
         }
+        // Scalar results cannot refer to an intermediate Ruby object.
+        // Reclaim its local IDs before processing the next fixed element.
+        if expr::types(&next).is_some() { m.state = caller; }
         Some(next)
     }
 
-    fn lower(&self, m: &mut Machine, source: &Value, visits: &mut u64) -> Option<Value> {
+    fn lower(&self, m: &mut Machine, source: &Value, carry: Option<&Carry>, visits: &mut u64) -> Option<Value> {
+        let entry = m.state.clone();
+        let result = self.compose(m, source, carry, visits);
+        // A symbolic object for a runtime element may contain loop formals.
+        // None of these objects can survive the loop. A fixed array can
+        // publish its actual result graph, including shared children.
+        if entry.next_id != m.state.next_id {
+            let private = std::mem::replace(&mut m.state, entry);
+            arrays::retain_result(&mut m.state, &private, result.as_ref()?).ok()?;
+        }
+        result
+    }
+
+    fn compose(&self, m: &mut Machine, source: &Value, carry: Option<&Carry>, visits: &mut u64) -> Option<Value> {
         let initial = match &self.sink {
-            Sink::Fold { initial, .. } => initial.clone(),
+            Sink::Fold { initial, .. } => carry.map_or(initial, |shape| &shape.initial).clone(),
             _ => Value::int(0),
         };
         if let Value::Local(id) = *source {
-            let array = m.state.heap.get(&id)?;
+            let array = m.state.heap.get(&id)?.clone();
             if array.kind != "Array" || array.class != "Array" || !array.site.is_empty()
                 || m.state.runtime_arrays.contains_key(&id) || array.data.len() > 512
             { return None; }
+            supported(m, &initial)?;
             let mut total = initial;
             let mut items = vec![];
             for value in &array.data {
                 let value = m.resolve(value);
-                if !matches!(expr::types(&value), Some(Types::BYTES | Types::INT))
-                    || crate::heap_strings::tracked(&m.expressions.borrow(), &value)
+                supported(m, &value)?;
+                if crate::heap_strings::tracked(&m.expressions.borrow(), &value)
                 { return None; }
-                let next = self.item(m, value, total.clone(), None, visits)?;
-                integer(m, &next)?;
+                let next = self.item(m, value, total.clone(), None, None, visits)?;
+                supported(m, &next)?;
                 if matches!(self.sink, Sink::Collect) { items.push(next); } else { total = next; }
             }
             return Some(if matches!(self.sink, Sink::Collect) { m.allocate_literal_array(items) } else { total });
         }
+        if expr::types(&initial) == Some(Types::INT) { integer(m, &initial)?; }
         // A dense runtime array supplies one formal, shared by all stages.
         let (element, encoding, valid) = {
             let arena = m.expressions.borrow();
             let (element, encoding) = arena.element(source)?;
-            if element != Types::BYTES || arena.element_pair(source).is_some()
+            if !matches!(element, Types::BYTES | Types::INT | Types::BOOL) || arena.element_pair(source).is_some()
                 || crate::runtime_hashes::collection_origin(m, source)
             { return None; }
             (element, encoding, arena.element_valid(source))
         };
-        let (parameter, item) = arrays::formal(m, element, encoding, valid);
-        let (accumulator, carried) = arrays::formal(m, Types::INT, None, false);
-        let body = self.item(m, item, carried, Some(parameter), visits)?;
-        let mut arena = m.expressions.borrow_mut();
         if matches!(self.sink, Sink::Collect) {
-            return Some(arena.fresh(Expr::Iterate {
+            let (parameter, item) = arrays::formal(m, element, encoding, valid);
+            let body = self.item(m, item, initial, Some(parameter), None, visits)?;
+            if !matches!(expr::types(&body)?, Types::INT | Types::BYTES | Types::BOOL) { return None; }
+            return Some(m.expressions.borrow_mut().fresh(Expr::Iterate {
                 array: source.clone(), parameter, body, guard: None, mode: Iteration::Map,
             }, Types::ARRAY));
         }
-        let (body, bounds) = arena.bounded_fold(&initial, accumulator, &body)?;
-        let result = arena.fresh(Expr::Fold {
-            array: source.clone(), initial, parameter, accumulator, body: body.into(),
-            halt_on_false: false, halt_on_nil: false,
-        }, Types::INT);
-        Some(arena.apply(bounds, vec![result], Types::INT))
+        arrays::fold_pipeline(m, source.clone(), &initial, element, encoding, |m, parameter, carried, item| {
+            self.item(m, item, carried, Some(parameter), carry, visits)
+        })
     }
 }
 
@@ -312,7 +366,9 @@ pub(crate) fn apply(m: &mut Machine, stop: Option<usize>, actions: &mut Vec<Acti
     { return Ok(false); }
     let Some(source) = frame.registers.get(dst) else { return Ok(false) };
     let array = m.resolve(source);
-    if !matches!(array, Value::Local(_) | Value::Dynamic { types: Types::ARRAY, .. }) { return Ok(false); }
+    if !matches!(array, Value::Local(_) | Value::Saved(_) | Value::Dynamic { types: Types::ARRAY, .. }) {
+        return Ok(false);
+    }
     let Some(live) = m.register_liveness(frame) else { return Ok(false) };
     let regs = frame.registers.iter().map(|v| Some(m.resolve(v))).collect();
     let Some(Transfer { pipeline, registers, destination }) = read(
@@ -320,16 +376,33 @@ pub(crate) fn apply(m: &mut Machine, stop: Option<usize>, actions: &mut Vec<Acti
     ) else { return Ok(false) };
     let mut candidate = m.clone();
     if pipeline.verify(&mut candidate, &frame.record).is_none() { return Ok(false); }
+    let array = if let Value::Saved(id) = array {
+        if !candidate.world.objects.get(&id).is_some_and(|o| o["kind"] == "Array") { return Ok(false); }
+        let Ok(local @ Value::Local(_)) = candidate.materialize(&array) else { return Ok(false) };
+        local
+    } else { array };
     candidate.resolve_registers()?;
     candidate.flush()?;
-    let Some(mut value) = pipeline.lower(&mut candidate, &array, visits) else { return Ok(false) };
+    let carry = match (&array, &pipeline.sink) {
+        (Value::Dynamic { .. }, Sink::Fold { initial: seed @ Value::Local(_), .. }) => {
+            let Some(shape) = Carry::private(&candidate, seed, pipeline.end, &registers) else { return Ok(false) };
+            Some(shape)
+        }
+        _ => None,
+    };
+    let Some(mut value) = pipeline.lower(&mut candidate, &array, carry.as_ref(), visits) else {
+        return Ok(false);
+    };
     let saved = if matches!(array, Value::Dynamic { .. }) {
         Some(crate::predicate_values::snapshot(&candidate, value.clone())?)
     } else {
         crate::predicate_values::capture(&mut candidate, &value)?
     };
     if let Some((result, action)) = saved {
-        value = result;
+        value = if let Some(shape) = carry {
+            let Some(result) = shape.publish(&mut candidate, result) else { return Ok(false) };
+            result
+        } else { result };
         actions.push(action);
     }
     candidate.begin_instruction()?;

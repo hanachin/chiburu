@@ -13,6 +13,9 @@ use crate::{
 };
 use num_traits::ToPrimitive;
 use std::collections::BTreeSet;
+
+mod results;
+pub(crate) use results::retain_result;
 type R<T> = Result<T, Failure>;
 
 fn operation(m: &Machine, op: PureOp, args: Vec<Value>, types: Types) -> Value {
@@ -1853,6 +1856,45 @@ fn fold(
 ) -> R<(Value, Option<Value>)> {
     let boxed = crate::runtime_hashes::typed_params(m, initial);
     let initial = boxed.as_ref().unwrap_or(initial);
+    fold_with(m, array, initial, element, element_encoding, false, |m, parameter, carried, item, params| {
+        let mode = if params {
+            CallbackMode::Returning(m.stack.last().ok_or("reduce caller missing")?.frame.clone())
+        } else {
+            CallbackMode::Total
+        };
+        if let Some(slot) = capture {
+            if params {
+                return Err("captured accumulator must be scalar".into());
+            }
+            slot.write(&mut m.state, carried)?;
+            let summary = summarize(m, block, vec![item], parameter, None, CallbackMode::Capture(slot));
+            slot.write(&mut m.state, initial.clone())?;
+            summary
+        } else {
+            summarize(m, block, vec![carried, item], parameter, None, mode)
+        }
+    })
+}
+
+/// Use the ordinary fold's type and encoding fixpoint for a composed body.
+/// A speculative reduction must also prove a bound for integer arithmetic.
+pub(crate) fn fold_pipeline(
+    m: &mut Machine, array: Value, initial: &Value, element: Types, encoding: Option<Encoding>,
+    mut step: impl FnMut(&mut Machine, ExprId, Value, Value) -> Option<Value>,
+) -> Option<Value> {
+    if !matches!(expr::types(initial)?, Types::INT | Types::BOOL | Types::BYTES | Types::NIL) {
+        return None;
+    }
+    fold_with(m, array, initial, element, encoding, true, |m, parameter, carried, item, _| {
+        let value = step(m, parameter, carried, item).ok_or("unsupported pipeline step")?;
+        Ok(CallbackBody::total(value))
+    }).ok().map(|(value, _)| value)
+}
+
+fn fold_with(
+    m: &mut Machine, array: Value, initial: &Value, element: Types, element_encoding: Option<Encoding>,
+    pipeline: bool, mut step: impl FnMut(&mut Machine, ExprId, Value, Value, bool) -> R<CallbackBody>,
+) -> R<(Value, Option<Value>)> {
     let mut domain = expr::types(initial).ok_or("reduce requires a scalar accumulator")?;
     let params = domain == Types::QUERY_PARAMS && (m.iterator_append_target.is_some() || m.native_frame.is_some());
     let (mut encoding, mut valid, element_valid) = {
@@ -1874,22 +1916,7 @@ fn fold(
         {
             crate::heap_strings::annotate(&mut m.expressions.borrow_mut(), &item, crate::heap_strings::Slot::Array);
         }
-        let mode = if params {
-            CallbackMode::Returning(m.stack.last().ok_or("reduce caller missing")?.frame.clone())
-        } else {
-            CallbackMode::Total
-        };
-        let body = if let Some(slot) = capture {
-            if params {
-                return Err("captured accumulator must be scalar".into());
-            }
-            slot.write(&mut m.state, carried)?;
-            let summary = summarize(m, block, vec![item], parameter, None, CallbackMode::Capture(slot));
-            slot.write(&mut m.state, initial.clone())?;
-            summary?
-        } else {
-            summarize(m, block, vec![carried, item], parameter, None, mode)?
-        };
+        let body = step(m, parameter, carried, item, params)?;
         let types = expr::types(&body.value).ok_or("reduce result type unknown")?;
         let next = domain.union(if body.early_return {
             Types(types.0 & !Types::BOOL.0)
@@ -1910,6 +1937,9 @@ fn fold(
             } else {
                 None
             };
+            if pipeline && domain.contains(Types::INT) && bounded.is_none() {
+                return Err("unproven pipeline accumulator bound".into());
+            }
             let (value, bound) = match bounded {
                 Some((value, bound)) => (value, Some(bound)),
                 None => (body.value, None),
@@ -1959,7 +1989,7 @@ fn summarize(
     let mut visits = 0u64;
     loop {
         let (body, work, widened) =
-            summarize_entry(m, block, &args, Some(parameter), carry, &mode, &entry)?;
+            summarize_entry(m, block, &args, Some(parameter), carry, &mode, &entry, None)?;
         visits = visits.saturating_add(work);
         if widened.is_empty() {
             if carry.is_none() {
@@ -1985,13 +2015,17 @@ fn summarize(
 /// A fused callback must finish normally without changing even the loop's
 /// backreference. It can run on actual items or on a single loop formal.
 pub(crate) fn total_callback(
-    m: &Machine, block: &Value, args: &[Value], parameter: Option<ExprId>, visits: &mut u64,
+    m: &mut Machine, caller: &State, block: &Value, args: &[Value], parameter: Option<ExprId>,
+    visits: &mut u64,
 ) -> Option<Value> {
+    let mut state = caller.clone();
     let (body, work, widened) = summarize_entry(
-        m, block, args, parameter, None, &CallbackMode::Total, &m.state,
+        m, block, args, parameter, None, &CallbackMode::Total, caller, Some(&mut state),
     ).ok()?;
     *visits += work;
-    (widened.is_empty() && !body.early_return && body.failure.is_none()).then_some(body.value)
+    if !widened.is_empty() || body.early_return || body.failure.is_some() { return None; }
+    m.state = state;
+    Some(body.value)
 }
 
 fn summarize_entry(
@@ -2002,9 +2036,14 @@ fn summarize_entry(
     carry: Option<u64>,
     mode: &CallbackMode,
     entry: &State,
+    mut returned: Option<&mut State>,
 ) -> R<(CallbackBody, u64, BTreeSet<u64>)> {
     let mut child = m.clone();
-    child.state = entry.clone();
+    // A pipeline's input can include private objects from the preceding
+    // stage. Analyze with these objects present, but compare the exit with
+    // the caller before they were allocated. Other iterators may have
+    // widened their entry state before resuming callback analysis.
+    if returned.is_none() { child.state = entry.clone(); }
     child.stack.clear();
     child.effects.clear();
     child.node_budget = 4096;
@@ -2106,6 +2145,9 @@ fn summarize_entry(
                         if !invariant(entry, &child.state, &mut Default::default()) || !child.effects.is_empty() {
                             return Err("symbol iterator changes caller state".into());
                         }
+                        if let Some(state) = returned.as_deref_mut() {
+                            retain_result(state, &child.state, &result)?;
+                        }
                         return Ok((CallbackBody::returned(&m.expressions, result, mode), 1));
                     }
                     Step::Call(call) => {
@@ -2120,19 +2162,17 @@ fn summarize_entry(
             }
             _ => return Err("runtime iterator needs a source block or Symbol".into()),
         };
-        Ok((
-            pure_result(
-                &plan,
-                plan.root.ok_or("iterator root")?,
-                entry,
-                carry,
-                mode,
-                &crate::control_context::active(&m.stack),
-                &mut widened,
-                &mut Default::default(),
-            )?,
-            plan.instruction_visits,
-        ))
+        let root = plan.root.ok_or("iterator root")?;
+        let body = pure_result(
+            &plan, root, entry, carry, mode, &crate::control_context::active(&m.stack),
+            &mut widened, &mut Default::default(),
+        )?;
+        if let Some(state) = returned {
+            if matches!(&body.value, Value::Local(id) if !entry.heap.contains_key(id)) {
+                results::retain_exits(state, &plan, root, &body.value)?;
+            }
+        }
+        Ok((body, plan.instruction_visits))
     })();
     m.expressions.borrow_mut().scope = outer;
     result.map(|(body, work)| (body, work, widened))

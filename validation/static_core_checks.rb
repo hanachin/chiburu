@@ -1055,6 +1055,108 @@ module StaticCoreChecks
     end
   end
 
+  def self.check_object_pipelines
+    # Same byte sequences, distinct identities. Include an empty runtime
+    # array, a short field and a multibyte field in the request set.
+    inputs = [['', ''], ['a,bb,ccc', 'ok'], ['海,空', '沖縄']]
+    definitions = <<~'APP'
+      class Element
+        attr_reader :item
+        def initialize(item)
+          @item = item
+        end
+        def width
+          @item.bytesize
+        end
+        def replace(value)
+          @item = value
+        end
+      end
+      class Other < Element
+        def width
+          super + 2
+        end
+      end
+      class Ring
+        attr_reader :item, :link
+        def initialize(item)
+          @item = item
+          @link = self
+        end
+      end
+    APP
+    cases = {
+      dispatch: 'a.map(&:width).reduce(0, :+)',
+      heterogeneous: "[1, 'ok', Element.new(x)].map { |v| Element.new(v) }.map(&:item)[2].width",
+      frozen: 'b.map { |s| Element.new(s).freeze }.map { |o| o }.first.frozen?',
+      cycle: <<~'APP',
+        c = b.map { |s| Ring.new(s) }.map(&:link)
+        c[0].equal?(c[0].link) && !c[0].equal?(c[1])
+      APP
+      retained: <<~'APP',
+        c = b.map { |s| Element.new(s) }.map { |o| Element.new(o) }
+        c[0].item.replace('hi')
+        [c[0].equal?(c[1]), c[0].item.item, c[1].item.item].join('/')
+      APP
+      alias: <<~'APP',
+        c = a.map { |o| Element.new(o) }.map(&:item)
+        c[0].replace('changed')
+        [c[0].equal?(a[0]), a[0].item].join('/')
+      APP
+      fixed_fold: <<~'APP',
+        seed = Element.new(0)
+        a.map(&:width).reduce(seed) { |t, w| Element.new(t.item + w) }.item
+      APP
+      dynamic: <<~'APP',
+        fields.map { |s| Element.new(s) }.select { |o| o.width > 1 }.reduce(0) { |t, o| t + o.width }
+      APP
+      conditional: <<~'APP',
+        fields.map { |s| s.bytesize > 2 ? Element.new('ok') : Element.new(s) }.map(&:width).reduce(0, :+)
+      APP
+      local_write: <<~'APP',
+        fields.map { |s| Element.new(s) }.map { |o| o.replace(o.width); o.item }.reduce(0, :+)
+      APP
+      runtime_fold: <<~'APP',
+        seed = Element.new(0)
+        fields.map { |s| Element.new(s) }.reduce(seed) { |t, o| Element.new(t.item + o.width) }.item
+      APP
+      mutable_fold: <<~'APP',
+        seed = Element.new(0)
+        fields.map { |s| Element.new(s) }.reduce(seed) { |t, o| t.replace(t.item + o.width); t }.item
+      APP
+      aggregate: 'fields.map { |s| {val: [s, s.bytesize]} }.map { |obj| obj[:val][1] }.reduce(0, :+)',
+      outer_write: <<~'APP',
+        a.map { |o| Element.new(o) }.map { |o| o.item.replace('xx'); o.item.width }.reduce(0, :+)
+        a[0].item
+      APP
+      escape: <<~'APP'
+        list = []
+        b.map { |s| e = Element.new(s); list << e; e }.map(&:item)
+        list[1].item
+      APP
+    }
+    cases.each do |name, expression|
+      body = definitions + <<~RUBY
+        def call(env)
+          x = env['PATH_INFO'].to_s
+          y = env['QUERY_STRING'].to_s
+          b = [x, y, 'ab']
+          a = [Element.new(x), Other.new(y), Element.new('ab')]
+          fields = x.split(',')
+          result = begin
+            #{expression}
+          end
+          [200, {}, [result.to_s]]
+        end
+      RUBY
+      StaticRackChecks.compare("object-pipeline-#{name}", inputs, oracle: :cruby, body: body) do |manifest|
+        stages = manifest.fetch('pure_summaries').fetch('local_effects').fetch('fused_stages')
+        expected = !%i[outer_write escape].include?(name)
+        raise "#{name} unexpectedly fused #{stages} stages" unless expected == stages.positive?
+      end
+    end
+  end
+
   def self.check_effect_intervals
     source = <<~'APP'
       class Packet
@@ -2064,6 +2166,7 @@ module StaticCoreChecks
     check_local_effects
     check_effect_intervals
     check_iterator_pipelines
+    check_object_pipelines
     check_caller_retries
     check_dependency_graph
     check_intervals
