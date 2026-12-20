@@ -1959,7 +1959,7 @@ fn summarize(
     let mut visits = 0u64;
     loop {
         let (body, work, widened) =
-            summarize_entry(m, block, &args, parameter, carry, &mode, &entry)?;
+            summarize_entry(m, block, &args, Some(parameter), carry, &mode, &entry)?;
         visits = visits.saturating_add(work);
         if widened.is_empty() {
             if carry.is_none() {
@@ -1982,11 +1982,23 @@ fn summarize(
     }
 }
 
+/// A fused callback must finish normally without changing even the loop's
+/// backreference. It can run on actual items or on a single loop formal.
+pub(crate) fn total_callback(
+    m: &Machine, block: &Value, args: &[Value], parameter: Option<ExprId>, visits: &mut u64,
+) -> Option<Value> {
+    let (body, work, widened) = summarize_entry(
+        m, block, args, parameter, None, &CallbackMode::Total, &m.state,
+    ).ok()?;
+    *visits += work;
+    (widened.is_empty() && !body.early_return && body.failure.is_none()).then_some(body.value)
+}
+
 fn summarize_entry(
     m: &Machine,
     block: &Value,
     args: &[Value],
-    parameter: ExprId,
+    parameter: Option<ExprId>,
     carry: Option<u64>,
     mode: &CallbackMode,
     entry: &State,
@@ -2007,7 +2019,7 @@ fn summarize_entry(
     if matches!(mode, CallbackMode::ReverseReturn(_)) {
         child.region_materializations = Some(Default::default());
     }
-    let outer = m.expressions.borrow_mut().scope.replace(parameter);
+    let outer = std::mem::replace(&mut m.expressions.borrow_mut().scope, parameter);
     let mut widened = BTreeSet::new();
     let result = (|| {
         let plan = match block {

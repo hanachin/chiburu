@@ -895,7 +895,11 @@ pub(crate) fn analyze_work(
                     profile.join((transfer_rid, start), "projected_local_array_reads", 0);
                 }
                 1
-            } else if crate::call_operands::run(&mut m, transfer_stop)?
+            } else if (leaf_results.effects && region.is_none()
+                && crate::block_reuse::pipeline::apply(
+                    &mut m, transfer_stop, &mut actions, &mut plan.instruction_visits,
+                )?)
+                || crate::call_operands::run(&mut m, transfer_stop)?
                 || crate::block_reuse::effects::interval::apply(
                     &mut m, transfer_stop, leaf_results.effects && region.is_none(), &mut actions,
                 )?

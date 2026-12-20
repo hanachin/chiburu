@@ -31,7 +31,7 @@ pub(crate) fn send(
     }
     let result = match operation {
         Some(initial) => sum(m, selector, initial, &items),
-        None => map_sizes(m, &items),
+        None => sizes(m, &items).map(|values| m.allocate_literal_array(values)),
     };
     match result {
         Some(value) => crate::arrays::returning(m, value, destination),
@@ -67,28 +67,6 @@ fn sizes(m: &mut Machine, items: &[Value]) -> Option<Vec<Value>> {
     Some(sizes)
 }
 
-fn map_sizes(m: &mut Machine, items: &[Value]) -> Option<Value> {
-    let items = sizes(m, items)?;
-    Some(m.allocate_literal_array(items))
-}
-
-/// The mapped array has a single consumer. Share the dispatch and overflow
-/// proofs with the two ordinary sends, without creating an observable Array.
-pub(crate) fn sum_sizes(m: &mut Machine, receiver: &Value, map: &str, reduce: &str,
-    initial: &Value) -> Option<Value>
-{
-    let id = receiver.local().ok()?;
-    let array = m.state.heap.get(&id)?;
-    if array.kind != "Array" || array.class != "Array" || !array.site.is_empty()
-        || m.state.runtime_arrays.contains_key(&id) || array.data.len() > 512
-    { return None; }
-    let items = array.data.iter().map(|v| m.resolve(v)).collect::<Vec<_>>();
-    verify(m, "Array", map, false).ok()?;
-    verify(m, "Array", reduce, false).ok()?;
-    let sizes = sizes(m, &items)?;
-    sum(m, reduce, initial, &sizes)
-}
-
 fn sum(m: &mut Machine, selector: &str, initial: &Value, items: &[Value]) -> Option<Value> {
     {
         let arena = m.expressions.borrow();
@@ -106,31 +84,43 @@ fn sum(m: &mut Machine, selector: &str, initial: &Value, items: &[Value]) -> Opt
     verify_reduce(m, selector, "Integer").ok()?;
     let mut arena = m.expressions.borrow_mut();
     Some(items.iter().fold(initial.clone(), |total, item| {
-        match (total.small(), item.small()) {
-            (Ok(a), Ok(b)) => Value::int(a + b),
-            (Ok(0), _) => item.clone(),
-            _ => arena.apply(PureOp::Add, vec![total, item.clone()], Types::INT),
-        }
+        add(&mut arena, total, item)
     }))
 }
 
+// Both operands must fit in a tagged integer. Callers also prove the
+// resulting range before publishing the value.
+pub(crate) fn add(arena: &mut expr::Expressions, left: Value, right: &Value) -> Value {
+    match (left.small(), right.small()) {
+        (Ok(a), Ok(b)) => Value::int(a + b),
+        (Ok(0), _) => right.clone(),
+        (_, Ok(0)) => left,
+        _ => arena.apply(PureOp::Add, vec![left, right.clone()], Types::INT),
+    }
+}
 
 pub(crate) fn verify_reduce(m: &mut Machine, selector: &str, accumulator: &str) -> Result<(), Failure> {
+    verify_fold(m, selector)?;
+    verify(m, accumulator, "__send__", false)?;
+    verify(m, accumulator, "+", false)
+}
+
+pub(crate) fn verify_fold(m: &mut Machine, selector: &str) -> Result<(), Failure> {
     let rid = m.world.snapshot["core_methods"][format!("Enumerable#{selector}")].as_u64().ok_or("missing canonical Enumerable reduce body")?;
     let symbol_class = Value::Class("Symbol".into());
     if m.world.resolve_constant(rid, "Symbol", None)? != symbol_class {
         return Err("Enumerable reduce does not resolve the canonical Symbol".into());
     }
     let symbol = m.world.owner(&symbol_class, &m.state)?;
-    // Enumerable's Symbol arm pops its rest argument, then calls the
-    // selected method for each item using the explicit initial value.
+    // Enumerable passes each item to the block, wrapping a Symbol in a
+    // lambda when needed. The operation itself is verified by the caller.
     for (owner, selector, implicit) in [
-        ("Array", "length", false), ("Array", "empty?", false), ("Array", "[]", false),
+        ("Array", "size", false), ("Array", "length", false), ("Array", "empty?", false), ("Array", "[]", false),
         ("Array", "pop", false), ("Array", "each", true), ("Array", "block_given?", true),
         ("Array", "length", true), ("Array", "[]", true), ("Array", "__svalue", false),
         ("NilClass", "!", false), (symbol.as_str(), "===", false), ("Proc", "call", false),
-        (accumulator, "__send__", false), ("Integer", ">", false), ("Integer", "==", false),
-        ("Integer", "<", false), (accumulator, "+", false),
+        ("Integer", ">", false), ("Integer", "==", false), ("Integer", "<", false),
+        ("Integer", "+", false), ("Proc", "!", false),
     ] {
         verify(m, owner, selector, implicit)?;
     }

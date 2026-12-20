@@ -1,7 +1,7 @@
 //! Specialize a bounded forward path to a graph of allocations and local
 //! field updates. Only operand positions survive the call. One result slot
 //! can feed several fields, including a reference back to the receiver.
-use super::{Input, Operation};
+use super::{pipeline::Pipeline, Input, Operation};
 use crate::{
     builtins::Failure, expr::Types, flow::{Flow, Record}, machine::{Call, Machine},
     opcode::Opcode::*, runtime_hashes::Action, value::Value,
@@ -63,7 +63,7 @@ enum Node {
     Hash(Vec<(usize, usize)>),
     FrozenCopy(usize),
     ArrayOp { receiver: usize, selector: String },
-    SumSizes { receiver: usize, map: String, reduce: String, initial: Value },
+    Pipeline { receiver: usize, pipeline: Box<Pipeline> },
     Check { slot: usize, nil: bool, expected: bool },
     Store { field: String, value: usize },
     Constant { name: Rc<str>, namespace: Option<usize> },
@@ -212,36 +212,18 @@ impl Recipe {
                     effect = true;
                     put = Some((dst, Node::Indexed { receiver: read(&mut nodes, dst)?, key: read(&mut nodes, dst + 1)?, access }));
                 }
-                SendBlock if index(2)? == 0 => {
-                    // Only loads of the two reduction arguments may intervene.
-                    // The temporary returned by map is neither copied nor spilled.
+                SendBlock if end.is_none() => {
                     let dst = index(0)?;
-                    let map = r.symbols.get(index(1)?)?;
-                    let argument = read(&mut nodes, dst + 1)?;
-                    if !matches!(map.as_str(), "map" | "collect")
-                        || !matches!(&nodes[argument], Node::Literal(Value::Symbol(s)) if s.as_ref() == "bytesize")
-                    { return None; }
-                    let Operation::Write(a, Input::Constant(initial @ Value::Integer(_))) =
-                        super::decode(r, flow, next, r.instructions.get(next)?)? else { return None };
-                    let Operation::Write(b, Input::Constant(symbol @ Value::Symbol(_))) =
-                        super::decode(r, flow, next + 1, r.instructions.get(next + 1)?)? else { return None };
-                    let send = r.instructions.get(next + 2)?;
-                    let [out, method, 2] = send.args.as_ref() else { return None };
-                    let reduce = r.symbols.get(*method as usize)?;
-                    if a != dst + 1 || b != dst + 2 || send.op != Send || *out != dst as i64
-                        || !matches!(reduce.as_str(), "reduce" | "inject")
-                        || !matches!(&symbol, Value::Symbol(s) if s.as_ref() == "+")
-                    { return None; }
                     let receiver = read(&mut nodes, dst)?;
-                    regs[a] = Some(nodes.len());
-                    nodes.push(Node::Literal(initial.clone()));
-                    regs[b] = Some(nodes.len());
-                    nodes.push(Node::Literal(symbol));
-                    put = Some((dst, Node::SumSizes {
-                        receiver, map: map.clone(), reduce: reduce.clone(), initial,
-                    }));
+                    let callback = read(&mut nodes, dst + 1)?;
+                    let Node::Literal(symbol) = &nodes[callback] else { return None };
+                    let pipeline = Pipeline::literal(r, flow, pc, symbol)?;
+                    next = pipeline.end;
+                    // Only the consumer result survives. Do not reuse the
+                    // old temporaries that supplied the calls' arguments.
+                    regs[dst + 1..].fill(None);
+                    put = Some((dst, Node::Pipeline { receiver, pipeline: Box::new(pipeline) }));
                     effect = true;
-                    next += 3;
                 }
                 Send | SendZero | SendSelf | SendSelfZero => {
                     let dst = index(0)?;
@@ -408,7 +390,8 @@ pub(crate) struct Stats {
     absent_deletes: usize,
     shared_reads: usize,
     predicates: usize,
-    reductions: usize,
+    pub(super) reductions: usize,
+    pub(super) fused_stages: usize,
     initializers: usize,
     methods: usize,
     conditional: usize,
@@ -436,6 +419,7 @@ impl Stats {
         self.shared_reads += stats.shared_reads;
         self.predicates += stats.predicates;
         self.reductions += stats.reductions;
+        self.fused_stages += stats.fused_stages;
         self.field_writes += stats.field_writes;
         self.fresh_values += stats.fresh_values;
         self.hash_reads += stats.hash_reads;

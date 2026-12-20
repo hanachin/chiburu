@@ -127,7 +127,17 @@ The [per-call plan](../src/block_reuse/effects/plan.rs) assigns temporary number
 
 The analyzer caches the steps for each IREP, argument count and previously selected dispatch arm. It considers up to eight forward paths in methods of at most 64 instructions on ordinary instances. It follows `new` when it can verify ordinary allocation and a Ruby initializer. Each outer path has a budget of 256 nodes including nested attempts, with at most eight nested constructors. Small request-local Hashes can use symbols and known ASCII strings with verified key comparison. The plan can reuse [read-only predicates](../src/read_predicates.rs) for branch decisions. If a pending write could affect the test, the analyzer returns to the original instructions before consulting a stale field or table.
 
-For example, in `@sizes[:total] = items.map(&:bytesize).reduce(0, :+).to_s`, the analyzer can [sum byte lengths directly](../src/array_symbol.rs) for an ordinary array of strings. It checks method dispatch, element types, integer bounds and whether any other operation can see the intermediate array. Unknown lengths remain runtime expressions. Each call gets its own result string.
+The analyzer can [fuse adjacent Array operations](../src/block_reuse/pipeline.rs) when the intermediate arrays are private. In the following example it computes each byte length and updates the sum only for lengths greater than one.
+
+```ruby
+items.map(&:bytesize).select { |n| n > 1 }.reduce(0) { |sum, n| sum + n }
+```
+
+Ruby normally finishes one stage for all elements before starting the next. To process one element at a time, the analyzer verifies method dispatch and uses [callback analysis](../src/arrays.rs) to check that each call returns normally and leaves caller state unchanged. A temporary local can hold an intermediate array if no alias survives the consumer and no closure captures it. Possible exceptions, side effects, observable aliases or assignments during argument evaluation lead back to the source instructions.
+
+Supported stages include integer-valued `map` / `collect`, boolean `select` / `filter` / `reject`, `reduce` / `inject` with an integer seed, and `size` / `length`. Whole-method analysis can use the same fusion logic for literal Symbol callbacks. The per-call plan caches the instruction range and operations, then checks the current array contents on each invocation.
+
+Known elements become individual expressions. A string array of runtime length uses a single loop. Integer arithmetic requires [proven bounds](../src/integer_limits.rs). A chain of maps whose result is observable builds only the final array.
 
 When a whole method cannot be summarized, the analyzer can apply the same plan to [an interval starting at the current instruction](../src/block_reuse/effects/interval.rs). An interval stays within one handler scope and respects continuation boundaries. An unknown call runs in its original frame. Analysis can resume with the registers and heap visible on return. If a store could raise, as on a frozen receiver, following the original instructions preserves all updates preceding the exception.
 

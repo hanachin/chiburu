@@ -1009,6 +1009,52 @@ module StaticCoreChecks
     end
   end
 
+  def self.check_iterator_pipelines
+    inputs = [['', ''], ['a,bb,ccc', 'ok'], ['海,空', '沖縄']]
+    # Check both the result and whether the optimizer proved the stages
+    # independent. The counter can include multiple analysis passes.
+    cases = {
+      chain: [3, 'a.collect { |s| s.bytesize }.map { |n| n * 2 + 1 }.inject(4) { |t, n| t - n }'],
+      local: [2, 'p = a.map { |s| s.bytesize }; p.reduce(0) { |t, n| t + n }'],
+      filter: [3, 'a.filter { |s| s.bytesize > 1 }.map(&:bytesize).reduce(0, :+)'],
+      dynamic: [3, "x.split(',').map(&:bytesize).select { |n| n > 1 }.reduce(0, :+)"],
+      count: [2, "x.split(',').reject(&:empty?).size"],
+      array: [2, "x.split(',').map(&:bytesize).map { |n| n + 1 }.first"],
+      empty: [2, '[].map(&:bytesize).reduce(7, :+)'],
+      encoding: [2, "a = [x.b, y.dup.force_encoding('UTF-8')]; a.map { |s| s.size }.reduce(0, :+)"],
+      mutable: [2, "n = a.map(&:bytesize).reduce(1, :+); x << '7'; n"],
+      overflow: [0, '[1, 2].map { |v| v }.reduce(1152921504606846975, :+)'],
+      alias: [0, 'p = a.map(&:bytesize); b = p; total = p.reduce(0, :+); b[1] + total'],
+      captured: [0, 'p = a.map(&:bytesize); p.reduce(0) { |t, n| t + p[0] }'],
+      write: [0, 'd = 2; a.map(&:bytesize).reduce(d = 9) { |t, n| t + n + d }'],
+      break: [0, 'a.map(&:bytesize).reduce(0) { |t, n| break 13 if n > 1; t + n }'],
+      exception: [0, "a.map { |s| raise 'unused' if s.empty?; s.bytesize }.size rescue -1"],
+      effects: [0, <<~'RUBY']
+        log = ''
+        t = a.map { |s| log << 'm'; s.bytesize }.reduce(0) { |t, n| log << 'r'; t + n }
+        log + t.to_s
+      RUBY
+    }
+    cases.each do |name, (minimum, expression)|
+      body = <<~RUBY
+        def call(env)
+          x = env['PATH_INFO'].to_s
+          y = env['QUERY_STRING'].to_s
+          a = [x, y, 'ab']
+          result = begin
+            #{expression}
+          end
+          [200, {}, [result.to_s]]
+        end
+      RUBY
+      StaticRackChecks.compare("iterator-pipeline-#{name}", inputs, oracle: :cruby, body: body) do |manifest|
+        stages = manifest.fetch('pure_summaries').fetch('local_effects').fetch('fused_stages')
+        expected = minimum.zero? ? stages.zero? : stages >= minimum
+        raise "#{name} unexpectedly fused #{stages} stages" unless expected
+      end
+    end
+  end
+
   def self.check_effect_intervals
     source = <<~'APP'
       class Packet
@@ -2017,6 +2063,7 @@ module StaticCoreChecks
     check_graph_inputs
     check_local_effects
     check_effect_intervals
+    check_iterator_pipelines
     check_caller_retries
     check_dependency_graph
     check_intervals

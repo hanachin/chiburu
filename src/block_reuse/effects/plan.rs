@@ -453,11 +453,14 @@ impl Effects {
                     self.construct(m, &slots[*class], &inputs, depth, budget)?
                 }
                 Node::ArrayOp { receiver, selector } => self.array_op(m, &slots[*receiver], selector)?,
-                Node::SumSizes { receiver, map, reduce, initial } => {
-                    if m.contracts.is_none() || !stable_dispatch(m) { return None; }
-                    let sum = crate::array_symbol::sum_sizes(m, slots[*receiver].current()?, map, reduce, initial)?;
-                    self.stats.reductions += 1;
-                    Reference::checked(m, sum)?
+                Node::Pipeline { receiver, pipeline } => {
+                    // A callback must observe all earlier writes. Leave the
+                    // method in its own frame if this plan has pending edits.
+                    if self.array_edit.is_some() || !self.writes.is_empty() || !self.stores.is_empty()
+                    { return None; }
+                    let result = pipeline.bind(m, rid, slots[*receiver].current()?)?;
+                    pipeline.record(&mut self.stats);
+                    Reference::checked(m, result)?
                 }
                 Node::Attribute { receiver, name, implicit, value } =>
                     self.attribute(m, &slots[*receiver], name, *implicit, value.map(|i| &slots[i]))?,
@@ -591,7 +594,7 @@ impl Plan {
         let values = self.effects.commit_heap(m)?;
         self.effects.stats.ordered_sequences = usize::from(self.effects.actions.len() > 1);
         let Effects { outputs, spill, stats, actions, .. } = self.effects;
-        m.counts.calls += (stats.absent_deletes + stats.predicates + 2 * stats.reductions + stats.accessors
+        m.counts.calls += (stats.absent_deletes + stats.predicates + stats.fused_stages + stats.accessors
             + stats.integer_ops + stats.string_identities + stats.hash_reads + stats.hash_writes
             + stats.array_copies + stats.array_edits) as u64;
         // A send spills before publishing its return value. No operation
