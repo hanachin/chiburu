@@ -266,7 +266,7 @@ pub(crate) fn scalar_runtime(source: &Code) -> Code {
 
 #[chiburu_wasm_templates::lower]
 pub(crate) fn request_fields(fixed: bool) -> Code {
-    // Do not double the 8192-entry hash table for an open contract.
+    // Open contracts use one word per slot and read the width on demand.
     let source = include_str!("js_request_fields.wat");
     if fixed {
         source

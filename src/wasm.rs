@@ -572,6 +572,8 @@ impl<'a> Emitter<'a> {
                 let offset = layout.offset(slot, self.js_target);
                 format!("(call $lookup (i32.add (global.get $table)(i32.const {offset}))(i32.const {}))", encoding as u32)
             } else {
+                // Keep just the low bits for the largest possible mask
+                // (two slots per field, at most 4096 fields).
                 let slot = key.iter().fold(2_166_136_261u32, |hash, &byte| {
                     (hash ^ u32::from(byte)).wrapping_mul(16_777_619)
                 }) & 8191;
@@ -3753,7 +3755,8 @@ fn lower_with_facts<'a>(
     e.js_strings = js_request_fields;
     let mut request_field_checks = Code::new();
     let request_index = e.request_index.clone();
-    let table_bytes = request_index.as_ref().map_or(8192 * 4, |index| index.bytes(js_request_fields));
+    // Open contracts size their hash table at validation time.
+    let table_bytes = request_index.as_ref().map_or(0, |index| index.bytes(js_request_fields));
     let fixed_index = request_index.as_ref().map(|index| index.validation(&mut e)).transpose()?;
     for (name, text) in &app.plan.expressions.borrow().optional_request_fields {
         let condition = if let Some(index) = &request_index {

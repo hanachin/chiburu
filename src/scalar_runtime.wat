@@ -243,6 +243,7 @@
  (if (i32.lt_u (local.get $n)(i32.const 4))(then (return (i32.const 0))))
  (local.set $count (i32.load (local.get $p)))
  (if (i32.gt_u (local.get $count)(i32.const 4096))(then (return (i32.const 0))))
+ (call $init_request_slots (local.get $count))
  (local.set $limit (i32.add (local.get $p)(local.get $n)))
  (local.set $at (i32.add (local.get $p)(i32.const 4)))
  (block $done (loop $next (br_if $done (i32.eqz (local.get $count)))
@@ -255,13 +256,13 @@
   (if (i32.eqz (call $utf8 (local.get $name)(local.get $len)))(then (return (i32.const 0))))
   (if (i32.ge_u (local.get $len)(i32.const 5))(then
    (if (i32.and (i32.eq (i32.load (local.get $name))(i32.const 1801675122))(i32.eq (i32.load8_u offset=4 (local.get $name))(i32.const 46)))(then (return (i32.const 0))))))
-  (local.set $slot (i32.and (call $hash (local.get $name)(local.get $len))(i32.const 8191)))
+  (local.set $slot (i32.and (call $hash (local.get $name)(local.get $len))(global.get $request_mask)))
   (block $inserted (loop $probe
-   (local.set $cell (i32.add (global.get $table)(i32.shl (local.get $slot)(i32.const 2))))(local.set $old (i32.load (local.get $cell)))
+   (local.set $cell (i32.add (global.get $request_slots)(i32.shl (local.get $slot)(i32.const 2))))(local.set $old (i32.load (local.get $cell)))
    (if (i32.eqz (local.get $old))(then (i32.store (local.get $cell)(local.get $record))(br $inserted)))
    (if (i32.eq (i32.load (local.get $old))(local.get $len))(then
     (if (call $equal_bytes (i32.add (local.get $old)(i32.const 4))(local.get $name)(local.get $len))(then (return (i32.const 0))))))
-   (local.set $slot (i32.and (i32.add (local.get $slot)(i32.const 1))(i32.const 8191)))(br $probe)))
+   (local.set $slot (i32.and (i32.add (local.get $slot)(i32.const 1))(global.get $request_mask)))(br $probe)))
   ;; END_REQUEST_INDEX
   (if (i32.eqz (local.tee $at
    (; REQUEST_VALUE ;) (call $request_next (local.get $at)(local.get $limit))
@@ -276,12 +277,28 @@
  ;; REQUEST_BODY
  (i32.const 1))
 ;; BEGIN_REQUEST_LOOKUP
-;; The caller supplies the compile-time hash slot for its constant key.
+;; With no fixed key set, keep the same linear probe and at most half
+;; occupancy for the validated count (up to 4096 fields). Both globals
+;; belong to the request's RubyState in the WasmGC backend.
+(global $request_slots (mut i32) (i32.const 0))
+(global $request_mask (mut i32) (i32.const 0))
+(func $init_request_slots (param $count i32)(local $slots i32)(local $size i32)
+ (local.set $slots (i32.const 16))
+ (block $ready (loop $grow
+  (br_if $ready (i32.ge_u (local.get $slots)(i32.shl (local.get $count)(i32.const 1))))
+  (local.set $slots (i32.shl (local.get $slots)(i32.const 1)))
+  (br $grow)))
+ (global.set $request_mask (i32.sub (local.get $slots)(i32.const 1)))
+ (local.set $size (i32.shl (local.get $slots)(i32.const 2)))
+ (global.set $request_slots (call $alloc (local.get $size)))
+ (memory.fill (global.get $request_slots)(i32.const 0)(local.get $size)))
+;; The caller supplies the low hash bits for its constant key.
 ;; Return one String materialized directly in the requested encoding.
 (func $lookup (param $name i32)(param $len i32)(param $slot i32)(param $encoding i32)(result i32)
  (local $record i32)
+ (local.set $slot (i32.and (local.get $slot)(global.get $request_mask)))
  (loop $probe
-  (local.set $record (i32.load (i32.add (global.get $table)(i32.shl (local.get $slot)(i32.const 2)))))
+  (local.set $record (i32.load (i32.add (global.get $request_slots)(i32.shl (local.get $slot)(i32.const 2)))))
   (if (i32.eqz (local.get $record))(then (return (i32.const 0))))
   (if (i32.eq (i32.load (local.get $record))(local.get $len))(then
    (if (call $equal_bytes (i32.add (local.get $record)(i32.const 4))(local.get $name)(local.get $len))(then
@@ -289,7 +306,7 @@
     ;; JS_REQUEST_VALUE
     (return (call $string_from_span (i32.add (local.get $record)(i32.const 4))
       (i32.load (local.get $record))(i32.or (i32.const 3)(i32.shl (local.get $encoding)(i32.const 8)))))))))
-  (local.set $slot (i32.and (i32.add (local.get $slot)(i32.const 1))(i32.const 8191)))(br $probe)) unreachable)
+  (local.set $slot (i32.and (i32.add (local.get $slot)(i32.const 1))(global.get $request_mask)))(br $probe)) unreachable)
 ;; END_REQUEST_LOOKUP
 (func $put_string (param $p i32)(param $v i32)(result i32)(local $n i32)
  (local.set $n (i32.load offset=4 (local.get $v)))(i32.store (local.get $p)(local.get $n))

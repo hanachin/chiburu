@@ -166,6 +166,10 @@ namespace :check do
                                   environment: {'CHIBURU_BUILD_OPTIONS' => JSON.generate(request_field_names: names)})
       node = ENV.fetch('NODE', 'node')
       sh node, File.join(fixture, 'check.mjs'), release
+      open_release = RackRelease.build(File.join(fixture, 'app.rb'), File.join(dir, 'open-headers'),
+                                       environment: {'CHIBURU_BUILD_OPTIONS' => JSON.generate(capture: {})})
+      sh node, File.join(fixture, 'check.mjs'), open_release, '--open'
+      sh node, File.join(__dir__, 'check_request_wire.mjs'), File.join(open_release, 'app.wasm')
       if ENV['CHIBURU_TEST_WORKERD'] == '1'
         sh node, File.join(fixture, 'workerd.mjs'), release
         gemfile = File.join(RackRelease::ROOT, 'examples/sinatra-blog/Gemfile')

@@ -139,6 +139,8 @@ Public WIT `string` values require valid UTF-8. A `list<u8>` can carry arbitrary
 
 The [frame limit](../compiler/ruby/host/codec.mjs) is 1 MiB. A reference counts toward that limit at its full UTF-8 byte width. `callBytes` returns a regular byte frame, and `call` and `handle` return bodies as bytes. Reference IDs stay private.
 
+For a fixed set of permitted Rack input keys, the [compiler assigns a slot to each key](../src/wasm/request_index.rs). When arbitrary keys are allowed, [request validation](../src/scalar_runtime.wat) checks the field count and allocates a lookup table for that request. Its size is the smallest power of two at least twice the field count, with a minimum of 16 slots. Each slot stores a four-byte offset into the frame. Three fields use 64 bytes and the maximum of 4,096 fields uses 32 KiB.
+
 ### Rack input bodies
 
 For `call` and `fetch` with WasmGC and JS strings, the [adapter](../build/request_gc.mjs) encodes each request into a private frame and retains a read-only view of its body. Wasm reserves space for the whole frame. For bodies of 64 bytes or more, it initially receives only the final body byte so Rack can check for a trailing NUL.

@@ -34,4 +34,22 @@ assert.equal((await send("/", {}, {method: "HEAD"})).body, null);
 assert.equal(await (await send("/body", {}, {method: "POST", body: "data"})).text(), "data");
 await assert.rejects(() => send("/scalar"), TypeError);
 await assert.rejects(() => send("/element"), TypeError);
+if (process.argv.includes("--open")) {
+  // These names collide with PATH_INFO and HTTP_ACCEPT_LANGUAGE even
+  // with the largest mask. Probe through the collision on insert and read.
+  const field = (name, value) => ({name, value: enc.encode(value)});
+  const handle = fields => app.handle({fields, body: new Uint8Array()});
+  const path = field("PATH_INFO", "/");
+  const language = field("HTTP_ACCEPT_LANGUAGE", "ja");
+  const collisions = [field("HTTP_X_468", "/cookies"), field("HTTP_X_9647", "wrong")];
+  for (const n of [4, 8, 9, 16, 17, 32, 33, 2048, 2049, 4096]) {
+    const padding = Array.from({length: n - 4}, (_, i) => field("HTTP_PAD_" + i, ""));
+    const fields = [...collisions, ...padding, path, language];
+    assert.equal(dec.decode((await handle(fields)).body), "ja");
+    fields[0] = language;
+    await assert.rejects(() => handle(fields));
+  }
+  assert.equal(dec.decode((await handle([...collisions, path])).body), "missing");
+  assert.equal(dec.decode((await handle([])).body), "missing");
+}
 console.log("Rack HTTP request fields, body, repeated headers and field limits passed");

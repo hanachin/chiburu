@@ -73,6 +73,7 @@ impl Index {
 #[chiburu_wasm_templates::lower]
 pub(super) fn install(runtime: &Code, validation: Code) -> Code {
     let (before, rest) = runtime.split_once(";; BEGIN_REQUEST_INDEX").expect("request index");
+    let before = before.replace("(call $init_request_slots (local.get $count))", Code::new());
     let (_, rest) = rest.split_once(";; END_REQUEST_INDEX").expect("request index end");
     let (after, rest) = rest.split_once(";; BEGIN_REQUEST_LOOKUP").expect("request lookup");
     let (_, tail) = rest.split_once(";; END_REQUEST_LOOKUP").expect("request lookup end");
