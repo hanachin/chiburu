@@ -1,5 +1,5 @@
-//! Typed runtime collections. Iterator bodies are analyzed once with a formal
-//! element, and only total bodies with an invariant caller state are lowered.
+//! Typed runtime collections. Total callbacks can form expressions and
+//! pipelines. Ordered loops preserve observable writes and exceptional exits.
 use crate::{
     builtins::Failure,
     dynamic::verify,
@@ -877,8 +877,11 @@ pub fn send(
             }
             if name == "each" && element == Types::BYTES {
                 if let (Some(encoding), Some(captured)) = (encoding, captured_array(m, block)?) {
-                    carry_array(m, r.clone(), block, captured, encoding, valid)?;
-                    return returning(m, r, destination);
+                    match carry_array(m, r.clone(), block, captured, encoding, valid) {
+                        Ok(()) => return returning(m, r, destination),
+                        Err(Failure::Refusal(_)) if m.building_graph() && !m.pure_array_callback => {}
+                        Err(error) => return Err(error),
+                    }
                 }
             }
             if name == "each" && m.array_callback_depth == 0 && m.expressions.borrow().element_pair(&r).is_none() {
@@ -887,12 +890,16 @@ pub fn send(
                     verify(m, "Integer", "<", false)?;
                     verify(m, "Integer", "+", false)?;
                     let initial = slot.read(&m.state)?;
-                    let (result, _) = fold(m, r.clone(), &initial, block, element, encoding, Some(slot))?;
-                    // Evaluate once at the send, even when the caller uses the
-                    // captured result twice or subsequently mutates the array.
-                    let (saved, action) = crate::predicate_values::snapshot(m, result)?;
-                    slot.write(&mut m.state, saved)?;
-                    return returning_with_action(m, r, destination, Some(action));
+                    match fold(m, r.clone(), &initial, block, element, encoding, Some(slot)) {
+                        Ok((result, _)) => {
+                            // Snapshot once even when the caller uses the result twice.
+                            let (saved, action) = crate::predicate_values::snapshot(m, result)?;
+                            slot.write(&mut m.state, saved)?;
+                            return returning_with_action(m, r, destination, Some(action));
+                        }
+                        Err(Failure::Refusal(_)) if m.building_graph() && !m.pure_array_callback => {}
+                        Err(error) => return Err(error),
+                    }
                 }
             }
             let checked_map = (name == "map" || name == "collect"
@@ -904,21 +911,7 @@ pub fn send(
                 verify(m, "Integer", "<", false)?;
                 verify(m, "Integer", "+", false)?;
             }
-            let arena = m.expressions.borrow();
-            let (pair, private_pair) =
-                (arena.element_pair(receiver), arena.private_pairs(receiver));
-            let d1_rows = matches!(arena.wire_shape(receiver), Some(crate::host::Scalar::List(rows))
-                if **rows == crate::host::Scalar::D1Row);
-            drop(arena);
-            let (parameter, argument) = if d1_rows {
-                let argument = m.expressions.borrow_mut().fresh(
-                    Expr::HeapParameter { values: crate::host::D1_COLUMN_TYPES }, Types::HASH,
-                );
-                let Value::Dynamic { id, .. } = argument else { unreachable!("D1 row formal") };
-                (id, argument)
-            } else {
-                formal_with_pair(m, element, encoding, valid, pair, private_pair)
-            };
+            let (parameter, argument) = iteration_formal(m, receiver, element, encoding, valid);
             let callback_mode = if matches!(name, "map" | "collect") {
                 CallbackMode::Map { checked: checked_map }
             } else {
@@ -926,7 +919,19 @@ pub fn send(
             };
             let retain = mode == Iteration::Map && m.building_graph() && !m.pure_array_callback
                 && m.array_callback_depth == 0 && !crate::runtime_hashes::collection_origin(m, &r);
-            let (body, graph) = summarize_result(m, block, vec![argument], parameter, None, callback_mode, retain)?;
+            let ordered = m.building_graph() && !m.pure_array_callback
+                && matches!(name, "map" | "collect" | "each")
+                && matches!(block, Value::Block { strict: false, .. })
+                && (m.array_callback_depth == 0 || crate::return_region::native_body(m));
+            let mut changes = crate::host_each::Changes::default();
+            let summary = summarize_result(m, block, vec![argument], parameter, None, callback_mode,
+                retain, ordered.then_some(&mut changes));
+            if let Some(work) = changes.visits {
+                m.nested_analysis_visits += work;
+                return crate::host_each::ordered(m, r, block, name, element, encoding, valid,
+                    destination, changes).map(Some);
+            }
+            let (body, graph) = summary?;
             if let Some(state) = graph {
                 let (value, action) = objects::pack(m, r, parameter, state, body.value)?;
                 return returning_with_action(m, value, destination, Some(action));
@@ -1682,6 +1687,25 @@ pub(crate) fn formal(
     formal_with_pair(m, ty, encoding, valid, None, false)
 }
 
+pub(crate) fn iteration_formal(
+    m: &Machine, array: &Value, element: Types, encoding: Option<Encoding>, valid: bool,
+) -> (ExprId, Value) {
+    let arena = m.expressions.borrow();
+    let (pair, private_pair) = (arena.element_pair(array), arena.private_pairs(array));
+    let d1_rows = matches!(arena.wire_shape(array), Some(crate::host::Scalar::List(rows))
+        if **rows == crate::host::Scalar::D1Row);
+    drop(arena);
+    if d1_rows {
+        let argument = m.expressions.borrow_mut().fresh(
+            Expr::HeapParameter { values: crate::host::D1_COLUMN_TYPES }, Types::HASH,
+        );
+        let Value::Dynamic { id, .. } = argument else { unreachable!("D1 row formal") };
+        (id, argument)
+    } else {
+        formal_with_pair(m, element, encoding, valid, pair, private_pair)
+    }
+}
+
 pub(crate) fn formal_with_pair(
     m: &Machine,
     ty: Types,
@@ -2006,12 +2030,12 @@ fn summarize(
     carry: Option<u64>,
     mode: CallbackMode,
 ) -> R<CallbackBody> {
-    summarize_result(m, block, args, parameter, carry, mode, false).map(|(body, _)| body)
+    summarize_result(m, block, args, parameter, carry, mode, false, None).map(|(body, _)| body)
 }
 
 fn summarize_result(
     m: &mut Machine, block: &Value, args: Vec<Value>, parameter: ExprId, carry: Option<u64>,
-    mode: CallbackMode, retain: bool,
+    mode: CallbackMode, retain: bool, mut changes: Option<&mut crate::host_each::Changes>,
 ) -> R<(CallbackBody, Option<State>)> {
     if m.array_callback_depth >= 32 {
         return Err("runtime iterator analysis depth limit".into());
@@ -2021,7 +2045,7 @@ fn summarize_result(
     loop {
         let mut retained = retain.then(|| entry.clone());
         let (body, work, widened) =
-            summarize_entry(m, block, &args, Some(parameter), carry, &mode, &entry, retained.as_mut())?;
+            summarize_entry(m, block, &args, Some(parameter), carry, &mode, &entry, retained.as_mut(), changes.as_deref_mut())?;
         visits = visits.saturating_add(work);
         if widened.is_empty() {
             let object = retain && matches!(body.value, Value::Local(id) if id >= entry.next_id)
@@ -2070,7 +2094,7 @@ fn callback_result(
 ) -> Option<Value> {
     let mut state = caller.clone();
     let (body, work, widened) = summarize_entry(
-        m, block, args, parameter, None, &mode, caller, Some(&mut state),
+        m, block, args, parameter, None, &mode, caller, Some(&mut state), None,
     ).ok()?;
     *visits += work;
     if !widened.is_empty() || body.early_return || body.failure.is_some() { return None; }
@@ -2087,6 +2111,7 @@ fn summarize_entry(
     mode: &CallbackMode,
     entry: &State,
     mut returned: Option<&mut State>,
+    changes: Option<&mut crate::host_each::Changes>,
 ) -> R<(CallbackBody, u64, BTreeSet<u64>)> {
     let mut child = m.clone();
     // A pipeline's input can include private objects from the preceding
@@ -2113,6 +2138,13 @@ fn summarize_entry(
     let result = (|| {
         let plan = match block {
             Value::Block { rid, receiver, .. } => {
+                // Keep a break from the active iterator as a transfer. The
+                // expression-only probe has no physical yielding frame.
+                if changes.is_some() && m.stack.last().is_some_and(|caller|
+                    crate::proc_support::break_target(&caller.frame, block, block))
+                {
+                    child.iterator_blocks.push(*rid);
+                }
                 child.enter(Call {
                     rid: *rid,
                     receiver: receiver.as_ref().clone(),
@@ -2216,7 +2248,11 @@ fn summarize_entry(
         let body = pure_result(
             &plan, root, entry, carry, mode, &crate::control_context::active(&m.stack),
             &mut widened, &mut Default::default(),
-        )?;
+        ).inspect_err(|error| {
+            if let (Failure::Refusal(_), Some(changes)) = (error, changes) {
+                changes.observe(m, entry, &plan);
+            }
+        })?;
         if let Some(state) = returned {
             if let CallbackMode::Accumulator(id) = mode {
                 if body.value == Value::Local(*id) {

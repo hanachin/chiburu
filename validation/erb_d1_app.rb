@@ -12,7 +12,7 @@ class ErbD1App
   def call(env)
     db = env["cloudflare.env"].DB
     if env["PATH_INFO"] == "/"
-      posts = db.prepare("SELECT slug, title FROM posts ORDER BY id DESC LIMIT 3").all.rows
+      posts = db.prepare("SELECT slug, title FROM posts ORDER BY id DESC").all.rows
       [200, {"content-type" => "text/html"}, [page(:index, locals: {title: "Chiburu Blog", posts: posts})]]
     else
       post = db.prepare("SELECT title, body FROM posts WHERE slug = ?").bind(env["QUERY_STRING"].to_s).first

@@ -208,7 +208,13 @@ fn schedule_array_each(
     region: &mut Option<&mut Region<'_>>,
     unwind: &impl Fn(&mut Machine, Completion) -> R<Option<Completion>>,
 ) -> R<()> {
-    let crate::host_each::EachStep { iteration, exits, receiver, destination, after } = step;
+    let crate::host_each::EachStep { before, iteration, exits, receiver, destination, after } = step;
+    let mut slot = slot;
+    for action in before {
+        let next = plan.push(Node::Response);
+        plan.nodes[slot.0 as usize] = Node::IteratorHash { action: action.into(), next };
+        slot = next;
+    }
     crate::string_mutability::forget_runtime_frozen(&mut m);
     crate::runtime_hashes::forget_frozen_checks(&mut m);
     let uncaught = region.is_none() && crate::rack_response::uncaught_error(&m);

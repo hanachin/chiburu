@@ -359,7 +359,7 @@ fn iteration(
         .chain(exceptions).collect();
 
     let array = Value::Record("while initial registers".into(), initial.to_vec().into());
-    Ok((EachStep { iteration: ArrayEach {
+    Ok((EachStep { before: vec![], iteration: ArrayEach {
         array, hash_input: false, shared_array_input: false, reverse: false, map_in_place: false,
         input_start: None, hash: None, collect: false, shared_output: false,
         parameter, root: plan.root.ok_or("loop body is empty")?, nodes,

@@ -61,6 +61,32 @@ In `total = 7; items.each { |s| total += s.bytesize }`, the number of items can 
 
 Results are shared within a query. A retag preserves the bytes, while a possible write through an alias invalidates content proofs. When the character count always equals the byte count, generated code can load the header. For proven UTF-8 it can [count continuation bytes in Wasm](../src/utf8_length.wat). The general scan counts each invalid byte as one character. See [Ruby string architecture](strings.md) for the storage choices.
 
+### Ordered callbacks
+
+A block can read the state left by the previous call. Here `["a", "b"]` produces `["start", "a"]` and leaves `last` equal to `"b"`. With `["a", "bad", "c"]`, the handler sees `"bad"` and the block never visits `"c"`.
+
+```ruby
+last = "start"
+begin
+  labels = rows.map do |row|
+    begin
+      raise ArgumentError, "bad row" if row == "bad"
+      last
+    ensure
+      last = row
+    end
+  end
+rescue ArgumentError
+  labels = [last]
+end
+```
+
+When an expression cannot describe all the exits of an Array `map`, `collect` or `each` block, the analyzer can build an [ordered loop](../src/host_each.rs). The first analysis identifies writes to objects that already exist at the call site. [Loop state](../src/host_each/carry.rs) gives captured locals and existing instance variables slots for scalar values. Aliases of an initially empty Array or Hash can share a single runtime collection.
+
+The loop initializes the slots once, including for empty input. Each iteration reads a snapshot, executes the block and its `ensure` handlers, then commits the new values together. A raised exception transfers control to the caller with the changes made so far. A `break` targeting this iterator returns its operand. In either case the partial `map` result stays private. A temporary assignment followed by restoration may leave the original reference in place. Reads through another alias during the block still see the assignment.
+
+The slots can hold strings, integers, booleans and `nil`. The ordered pass checks every exit against the slot types, string encodings and integer bounds. If a write falls outside the representation, the compiler rejects the loop. The same analysis handles [rendering the blog’s list of articles](../examples/sinatra-blog/html_helpers.rb) without using the SQL row limit to generate code.
+
 ## What a method needs from its caller
 
 A `native` function in [src/recursive_methods.rs](../src/recursive_methods.rs) is a function the compiler extracts from Ruby bytecode. This term is separate from Ruby C extensions. The compiler may inline a body at its caller or create several functions for one IREP.

@@ -2,7 +2,7 @@
 //! Callbacks can access represented collections and perform Host calls.
 use crate::{
     arrays::{
-        captured_array, formal_with_pair, project_caller, prune_private_frozen_copies,
+        captured_array, iteration_formal, project_caller, prune_private_frozen_copies,
         returning,
     },
     builtins::Failure,
@@ -19,10 +19,14 @@ use crate::{
 };
 use std::rc::Rc;
 
+mod carry;
+pub(crate) use carry::Changes;
+
 type R<T> = Result<T, Failure>;
 
 #[derive(Clone, Debug)]
 pub struct EachStep {
+    pub before: Vec<Action>,
     pub iteration: ArrayEach,
     pub exits: Vec<EachExit>,
     pub receiver: Value,
@@ -446,7 +450,7 @@ pub(crate) fn yield_pairs(
     let target = crate::arrays::pair_collector(m, block)?;
     let analyze = |m: &mut Machine, target| analyze_loop_with_storage(
         m, pairs.clone(), block, target, Types::ARRAY, None, false, Value::Nil,
-        "Array#each", destination, Input::YieldPairs,
+        "Array#each", destination, Input::YieldPairs, Default::default(),
     );
     let step = if target.is_some() {
         analyze(m, target)?
@@ -545,7 +549,7 @@ pub(crate) fn analyze_shared_array(
     };
     let analyze = |m: &mut Machine, target| analyze_loop_with_storage(
         m, array.clone(), block, target, types, None, false,
-        receiver.clone(), method, destination, Input::Shared,
+        receiver.clone(), method, destination, Input::Shared, Default::default(),
     );
     with_hash_collector(m, receiver, &array, analyze)
 }
@@ -563,13 +567,32 @@ fn analyze_loop(
     destination: usize,
 ) -> R<Step> {
     analyze_loop_with_storage(m, array, block, target, input_type, encoding, valid,
-        result, method, destination, Input::Local)
+        result, method, destination, Input::Local, Default::default())
+}
+
+pub(crate) fn ordered(
+    m: &mut Machine, array: Value, block: &Value, name: &str, element: Types,
+    encoding: Option<Encoding>, valid: bool, destination: usize, changes: Changes,
+) -> R<Step> {
+    let (result, method) = match name {
+        "map" => (Value::Nil, "Array#map"),
+        "collect" => (Value::Nil, "Array#collect"),
+        "each" => (array.clone(), "Array#each"),
+        _ => return Err("unsupported ordered Array operation".into()),
+    };
+    if name != "each" {
+        verify(m, "Array", "block_given?", true)?;
+        verify(m, "Array", "<<", false)?;
+    }
+    let carry = changes.prepare(m)?;
+    analyze_loop_with_storage(m, array, block, None, element, encoding, valid,
+        result, method, destination, Input::Local, carry)
 }
 
 fn analyze_loop_with_storage(
     m: &mut Machine, array: Value, block: &Value, target: Option<u64>, input_type: Types,
     encoding: Option<Encoding>, valid: bool, result: Value, method: &str, destination: usize,
-    input: Input,
+    input: Input, carry: carry::Carry,
 ) -> R<Step> {
     let shared_array_input = input != Input::Local;
     let hash_input = matches!(method, "Hash#each" | "Hash#each_key" | "Hash#each_value");
@@ -723,10 +746,7 @@ fn analyze_loop_with_storage(
         };
         (parameter, argument)
     } else {
-        let arena = m.expressions.borrow();
-        let (pair, private_pair) = (arena.element_pair(&array), arena.private_pairs(&array));
-        drop(arena);
-        formal_with_pair(m, input_type, encoding, valid, pair, private_pair)
+        iteration_formal(m, &array, input_type, encoding, valid)
     };
     if shared_array_input {
         let mut arena = m.expressions.borrow_mut();
@@ -777,7 +797,7 @@ fn analyze_loop_with_storage(
     let mut pair_binding = None;
     let plan = (|| {
         // The line has a distinct String identity in each callback.
-        let (argument, input_position) = if input_lines {
+        let (mut argument, input_position) = if input_lines {
             let mut arena = m.expressions.borrow_mut();
             let line = arena.fresh_copy(argument);
             let position = arena.fresh(Expr::EachCursor { event: parameter }, Types::INT);
@@ -793,6 +813,7 @@ fn analyze_loop_with_storage(
                 child.state.escaped_bytes.insert(Value::Dynamic { id: parameter, types: Types::BYTES });
             }
         }
+        let snapshot = carry.enter(&mut child, &mut argument)?;
         let wrapper = mapping || forwarded_input_block;
         // A producer yielding k, v supplies two arguments even to a
         // single-argument block. Bind both reads at the start of the
@@ -830,10 +851,11 @@ fn analyze_loop_with_storage(
             child.iterator_return = Some((activation.frame.local()?, index + 1, register));
             child.flush()?;
         }
-        Ok::<_, Failure>((crate::symbolic::analyze(child)?, entry, input_position))
+        Ok::<_, Failure>((crate::symbolic::analyze(child)?, entry, input_position, snapshot))
     })();
     m.expressions.borrow_mut().scope = outer_scope;
-    let (mut plan, entry, input_position) = plan?;
+    let (mut plan, entry, input_position, snapshot) = plan?;
+    carry.check_integers(m, &entry, &plan)?;
     let (hash_effects, array_effects) = crate::effect_properties::callback_writes(&plan.nodes);
     if (map_in_place || reverse) && array_effects {
         return Err("shared Array callback may modify its source Array".into());
@@ -873,6 +895,7 @@ fn analyze_loop_with_storage(
         && crate::string_replace::nodes_may_write(&plan.nodes);
     let mut append_seen = false;
     for (index, node) in plan.nodes.into_iter().enumerate() {
+        let mut transfer = None;
         let body = match node {
             Node::RegionExit(usize::MAX) => EachNode::Invalid,
             Node::Jump(next) => EachNode::Jump(next),
@@ -883,7 +906,8 @@ fn analyze_loop_with_storage(
             Node::IteratorHash { action, next } => {
                 use crate::runtime_hashes::Action;
                 if mapping && match action.as_ref() {
-                    Action::PushArray { .. } | Action::PopArray { .. } | Action::ShiftArray { .. }
+                    Action::PushArray { array, .. } => !carry.arrays.contains(array),
+                    Action::PopArray { .. } | Action::ShiftArray { .. }
                     | Action::CompactArray { .. } => true,
                     Action::NativeCall { receiver: None, args, .. } => args.iter().any(|arg|
                         expr::types(arg).is_some_and(|types| types.contains(Types::ARRAY.union(Types::QUERY_PARAMS)))),
@@ -1009,7 +1033,21 @@ fn analyze_loop_with_storage(
                     exit.state.frozen_bytes.retain(|value| entry.frozen_bytes.contains(value)
                         || !matches!(value, Value::Dynamic { id, .. } if matches!(arena.nodes[id.0 as usize], Expr::ClassName { .. })));
                 }
+                // Only the callback can name these reads. Returned pointers
+                // retain their provenance in the expression arena.
+                if block_map || method == "Array#each" {
+                    exit.state.escaped_bytes.retain(|value| entry.escaped_bytes.contains(value)
+                        || !matches!(value, Value::Dynamic { id, .. }
+                            if arena.scopes.get(id) == Some(&parameter)
+                            && matches!(arena.nodes[id.0 as usize], Expr::HashLookup { .. } | Expr::HashReadSlot { .. })));
+                }
+                // Intrinsic literals (e.g. defined? descriptions) are frozen
+                // independently of whether the loop executes.
+                exit.state.frozen_bytes.retain(|value| entry.frozen_bytes.contains(value)
+                    || !matches!(value, Value::Dynamic { id, .. } if arena.frozen_strings.contains(id)
+                        && matches!(arena.nodes[id.0 as usize], Expr::Encoded { value: Value::Bytes(_), .. })));
                 drop(arena);
+                transfer = carry.leave(m, &entry, &mut exit.state, first_expression)?;
                 crate::capture::discard_restored(&m.world, &entry, &mut exit.state)?;
                 let cursor = if let Some(position) = &input_position {
                     let object = exit.state.object(&result)?;
@@ -1054,7 +1092,7 @@ fn analyze_loop_with_storage(
                         .filter_map(|(name, differs)| differs.then_some(name))
                         .collect();
                     return Err(format!(
-                        "effectful iterator changes caller state beyond the append: {}",
+                        "effectful iterator changes unrepresented caller state: {}",
                         changed.join(", ")
                     )
                     .into());
@@ -1277,8 +1315,10 @@ fn analyze_loop_with_storage(
                         EachNode::Stop { index, value: Some(*value), append, cursor }
                     }
                     Completion::Control(Value::Transfer { kind, target, value })
-                        if (method == "String#split" || hash_input || shared_array_input || input_lines) && kind.as_ref() == "break"
-                            && target.as_ref() == block =>
+                        if kind.as_ref() == "break" && target.as_ref() == block
+                            && (method == "String#split" || hash_input || shared_array_input || input_lines
+                                || m.stack.last().is_some_and(|caller|
+                                    crate::proc_support::break_target(&caller.frame, block, &target))) =>
                     {
                         let (saved, runtime) = match *value {
                             value @ (Value::Nil | Value::Bool(_) | Value::Integer(_) | Value::Bytes(_)) =>
@@ -1291,14 +1331,14 @@ fn analyze_loop_with_storage(
                                 let mut arena = m.expressions.borrow_mut();
                                 let types = expr::types(&value).filter(|t| t.subset(
                                     Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL)
-                                )).ok_or("split block break result is not represented")?;
+                                )).ok_or("iterator break result is not represented")?;
                                 let encoding = arena.encoding(&value);
                                 let saved = arena.fresh(Expr::EachValue {
                                     event: parameter, encoding, shared: true, pair: None,
                                 }, types);
                                 (saved, Some(value))
                             }
-                            _ => return Err("split block break result is not represented".into()),
+                            _ => return Err("iterator break result is not represented".into()),
                         };
                         let index = exits.len();
                         if frozen_break {
@@ -1316,7 +1356,13 @@ fn analyze_loop_with_storage(
             }
             _ => return Err("effectful iterator has an unsupported effect".into()),
         };
-        nodes.push(body);
+        if let Some(action) = transfer {
+            let next = crate::ids::NodeId((original_nodes + captured_stops.len()) as u32);
+            captured_stops.push(body);
+            nodes.push(EachNode::Hash { action: action.into(), next });
+        } else {
+            nodes.push(body);
+        }
     }
     nodes.extend(captured_stops);
     if target.is_some() && !hash && !append_seen && method != "String#split" {
@@ -1353,6 +1399,10 @@ fn analyze_loop_with_storage(
         m.array_facts.write(&m.expressions.borrow(), &array);
     }
     let mut root = plan.root.ok_or("iterator root")?;
+    if let Some(action) = snapshot {
+        nodes.push(EachNode::Hash { action: action.into(), next: root });
+        root = crate::ids::NodeId((nodes.len() - 1) as u32);
+    }
     if let Some((yielded, reads)) = pair_binding {
         if let Some(target) = target.filter(|_| !hash && !writes_strings && exits.is_empty()) {
             if collects_pairs(&m.expressions.borrow(), &nodes, root, &yielded) {
@@ -1390,6 +1440,7 @@ fn analyze_loop_with_storage(
         }
     }
     Ok(Step::ArrayEach(Box::new(EachStep {
+        before: carry.before,
         iteration: ArrayEach {
             array,
             hash_input,

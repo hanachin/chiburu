@@ -566,9 +566,9 @@ impl Expressions {
 
     /// Bound every partial sum, including intermediate writes within a single
     /// iteration. Only follow additive chains rooted at the accumulator.
-    pub(crate) fn bounded_fold(
-        &mut self, initial: &Value, accumulator: ExprId, body: &Value,
-    ) -> Option<(Value, PureOp)> {
+    fn fold_delta(
+        &self, accumulator: ExprId, body: &Value, steps: &mut Vec<ExprId>,
+    ) -> Option<Interval> {
         fn delta(
             arena: &Expressions, value: &Value, accumulator: ExprId,
             steps: &mut Vec<ExprId>, budget: &mut usize,
@@ -596,16 +596,45 @@ impl Expressions {
             Some(range)
         }
 
-        let mut steps = vec![];
-        let (lo, hi) = delta(self, body, accumulator, &mut steps, &mut 64)?;
-        let (a, b) = self.integer_interval(initial, 64)?;
+        delta(self, body, accumulator, steps, &mut 64)
+    }
+
+    // Any exit can feed another iteration. An assignment independent of
+    // the accumulator establishes another possible starting interval.
+    pub(crate) fn ordered_integer(
+        &self, initial: &Value, accumulator: ExprId, outputs: &[Value],
+    ) -> Option<PureOp> {
+        let (mut a, mut b) = self.integer_interval(initial, 64)?;
+        let (mut lo, mut hi) = (0, 0);
+        for output in outputs {
+            if let Some((l, h)) = self.fold_delta(accumulator, output, &mut vec![]) {
+                lo = lo.min(l);
+                hi = hi.max(h);
+            } else {
+                let (l, h) = self.integer_interval(output, 64)?;
+                a = a.min(l);
+                b = b.max(h);
+            }
+        }
+        Self::fold_range((a, b), (lo, hi))
+    }
+
+    fn fold_range((a, b): Interval, (lo, hi): Interval) -> Option<PureOp> {
         // Each dense array item occupies at least one byte.
         let low = a.checked_add(lo.checked_mul(MEMORY_LIMIT)?)?;
         let high = b.checked_add(hi.checked_mul(MEMORY_LIMIT)?)?;
         if !int61((low, high)) {
             return None;
         }
-        let bound = PureOp::BoundedInteger { low: low as i64, high: high as i64 };
+        Some(PureOp::BoundedInteger { low: low as i64, high: high as i64 })
+    }
+
+    pub(crate) fn bounded_fold(
+        &mut self, initial: &Value, accumulator: ExprId, body: &Value,
+    ) -> Option<(Value, PureOp)> {
+        let mut steps = vec![];
+        let bound = Self::fold_range(self.integer_interval(initial, 64)?,
+            self.fold_delta(accumulator, body, &mut steps)?)?;
         let carried = Value::Dynamic { id: accumulator, types: Types::INT };
         let mut rewritten = HashMap::from([(carried.clone(), self.apply(bound, vec![carried], Types::INT))]);
         for id in steps {
@@ -945,6 +974,22 @@ mod tests {
         assert!(arena.bounded_fold(&Value::int(MINIMUM as i64), id, &body).is_none());
         let double = arena.apply(PureOp::Add, vec![x.clone(), x], Types::INT);
         assert!(arena.bounded_fold(&Value::int(7), id, &double).is_none());
+    }
+
+    #[test]
+    fn ordered_updates_bound_every_exit_including_resets() {
+        let mut arena = Expressions::default();
+        let x = arena.fresh(Expr::Parameter {
+            encoding: None, valid: false, pair: None, private_pair: false,
+        }, Types::INT);
+        let Value::Dynamic { id, .. } = x else { unreachable!() };
+        let add = arena.apply(PureOp::Add, vec![x.clone(), Value::int(2)], Types::INT);
+        let sub = arena.apply(PureOp::Subtract, vec![x, Value::int(3)], Types::INT);
+        let outputs = [add.clone(), sub, Value::int(25)];
+        assert_eq!(arena.ordered_integer(&Value::int(7), id, &outputs), Some(PureOp::BoundedInteger {
+            low: (7 - 3 * MEMORY_LIMIT) as i64, high: (25 + 2 * MEMORY_LIMIT) as i64,
+        }));
+        assert!(arena.ordered_integer(&Value::int(7), id, &[add, Value::int(MAXIMUM as i64)]).is_none());
     }
 
     #[test]

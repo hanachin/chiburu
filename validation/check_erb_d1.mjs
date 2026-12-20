@@ -23,7 +23,7 @@ const DB = {
     };
   }
 };
-const inserts = [null, "one", '沖縄<&>"\'', "three", "four"];
+const inserts = [null, "one", '沖縄<&>"\'', "three", "four", ...Array.from({length: 16}, (_, i) => `記事${i + 5}`)];
 const titles = [];
 for (const [index, title] of inserts.entries()) {
   if (title !== null) {
@@ -35,7 +35,8 @@ for (const [index, title] of inserts.entries()) {
   assert.equal(response.status, 200);
   const html = new TextDecoder().decode(response.body);
   const links = [...html.matchAll(/<li><a href="([^"]+)">([^<]*)<\/a><\/li>/g)].map(match => match.slice(1));
-  assert.deepEqual(links, titles.slice(0, 3));
+  assert.deepEqual(links, titles);
+  assert.equal(html.match(/<li>/g)?.length ?? 0, titles.length);
 }
 for (const [slug, status, fragment] of [
   ["p2", 200, "<p>&lt;本文&gt;</p>"], ["missing", 404, "<title>Post not found</title>"]
@@ -46,4 +47,4 @@ for (const [slug, status, fragment] of [
   assert.ok(new TextDecoder().decode(response.body).includes(fragment), slug);
 }
 db.close();
-console.log("7 D1-backed ERB responses matched");
+console.log(`${inserts.length + 2} D1-backed ERB responses matched`);

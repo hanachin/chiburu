@@ -117,13 +117,11 @@ pub(crate) fn send(
         let value = arena.apply(
             expr::PureOp::Concat, vec![receiver.clone(), source.clone()], Types::BYTES,
         );
-        let value = match mode {
-            Some(mode) => arena.encoded(value, mode, Types::BYTES),
-            _ => value,
-        };
         drop(arena);
-        let (value, action) = apply(m, receiver, &value)?;
-        return finish(m, value, action, destination);
+        // An ASCII suffix preserves every supported receiver encoding.
+        // The contents write keeps the existing header, including its tag.
+        let action = write_shared_contents(m, receiver, &value)?;
+        return finish(m, receiver.clone(), Some(action), destination);
     }
     if !(name == "replace" || implicit && matches!(name, "__core_string_replace" | "__string_replace")) {
         return Ok(None);

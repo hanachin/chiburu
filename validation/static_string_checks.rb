@@ -406,7 +406,8 @@ module StaticStringChecks
       end
     APP
 
-    StaticRackChecks.compare('each-captured-break', [], refusal: 'LocalJumpError', body: <<~'APP')
+    stops = parts + ['stop', 'stop,a', 'a,stop,b', 'a,b,stop'].product([''])
+    StaticRackChecks.compare('each-captured-break', stops, oracle: :cruby, body: <<~'APP')
       def call(env)
         total = 7
         env['PATH_INFO'].to_s.split(',').each do |item|
@@ -414,6 +415,22 @@ module StaticStringChecks
           total += item.bytesize
         end
         [200, {}, [total.to_s]]
+      end
+    APP
+
+    StaticRackChecks.compare('map-ensure-break', stops, oracle: :cruby, body: <<~'APP')
+      def call(env)
+        last = 'none'
+        result = env['PATH_INFO'].to_s.split(',').map do |item|
+          begin
+            break 'done' if item == 'stop'
+            item
+          ensure
+            last = item
+          end
+        end
+        text = result.is_a?(Array) ? result.join(':') : result
+        [200, {}, [text, '/', last]]
       end
     APP
 

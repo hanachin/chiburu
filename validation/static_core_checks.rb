@@ -1009,6 +1009,169 @@ module StaticCoreChecks
     end
   end
 
+  def self.check_ordered_blocks
+    inputs = ['', 'a', 'a,b,c', '海,,空', 'bad,a', 'a,bad,c', 'a,b,bad', 'a,other,c', 'bad,other'].product([''])
+
+    StaticRackChecks.compare('ordered-restore-buffer', inputs, oracle: :cruby, body: <<~'APP')
+      class Renderer
+        attr_reader :buffer, :last
+        def initialize
+          @buffer = "outer"
+          @last = "none"
+        end
+        def wrap(item)
+          prev = @buffer
+          @buffer = item
+          yield
+        ensure
+          @last = @buffer
+          @buffer = prev
+        end
+      end
+      def call(env)
+        fields = env["PATH_INFO"].to_s.split(",")
+        r = Renderer.new
+        ref = r
+        begin
+          text = fields.collect do |s|
+            r.wrap(s) do
+              raise ArgumentError, "bad" if ref.buffer == "bad"
+              ref.buffer
+            end
+          end.join("!")
+        rescue ArgumentError
+          text = "error"
+        end
+        [200, {}, [text, "/", r.buffer, "/", r.last]]
+      end
+    APP
+
+    StaticRackChecks.compare('ordered-ensure-prefix', inputs, oracle: :cruby, body: <<~'APP')
+      def call(env)
+        fields = env["PATH_INFO"].to_s.split(",")
+        last = "start"
+        log = []
+        ref = log
+        begin
+          text = fields.map do |s|
+            begin
+              raise ArgumentError, "after " + last if s == "bad"
+              raise TypeError, "other" if s == "other"
+              last
+            ensure
+              last = s
+              log << s
+            end
+          end.join("-")
+        rescue ArgumentError => e
+          text = "raised/" + e.message
+        rescue TypeError => e
+          text = "type/" + e.message
+        end
+        [200, {}, [text, "/", last, "/", ref.join("!")]]
+      end
+    APP
+
+    StaticRackChecks.compare('ordered-parallel-assignment', inputs, oracle: :cruby, body: <<~'APP')
+      def call(env)
+        last = "initial"
+        prev = "previous"
+        text = env["PATH_INFO"].to_s.split(",").map do |s|
+          old = prev
+          prev = last
+          last = s
+          old
+        end.join("!")
+        [200, {}, [text, "/", last, "/", prev]]
+      end
+    APP
+
+    StaticRackChecks.compare('ordered-each-raise', inputs, oracle: :cruby, body: <<~'APP')
+      def call(env)
+        fields = env["PATH_INFO"].to_s.split(",")
+        last = "start"
+        begin
+          fields.each do |s|
+            begin
+              raise ArgumentError, "bad" if s == "bad"
+              raise TypeError, "other" if s == "other"
+            ensure
+              last = s
+            end
+          end
+          text = "ok"
+        rescue ArgumentError => e
+          text = "argument/" + e.message
+        rescue TypeError => e
+          text = "type/" + e.message
+        end
+        [200, {}, [text, "/", last]]
+      end
+    APP
+
+    StaticRackChecks.compare('ordered-alias-after-map', inputs, oracle: :cruby, body: <<~'APP')
+      def call(env)
+        fields = env['PATH_INFO'].to_s.split(',')
+        initial = 'start'
+        last = initial
+        items = fields.map { |s| last = s }
+        initial << '?'
+        last << '!'
+        [200, {}, [initial, '/', last, '/', items.join(':'), '/', fields.join('-')]]
+      end
+    APP
+
+    StaticRackChecks.compare('ordered-string-identity', inputs, oracle: :cruby, body: <<~'APP')
+      class Writer
+        attr_reader :value
+        def write
+          @value = "same".dup
+        end
+      end
+      def call(env)
+        writer = Writer.new
+        initial = writer.write
+        n = env["PATH_INFO"].to_s.split(",").map { |s| writer.write }.length
+        [200, {}, [n.to_s, "/", initial.equal?(writer.value).to_s]]
+      end
+    APP
+
+    StaticRackChecks.compare('ordered-integer-state', inputs, oracle: :cruby, body: <<~'APP')
+      class Writer
+        attr_reader :n
+        def initialize
+          @n = 0
+        end
+        def tick
+          @n += 1
+        end
+      end
+      def call(env)
+        writer = Writer.new
+        values = env["PATH_INFO"].to_s.split(",").map { |s| writer.tick }
+        [200, {}, [values.join("!"), "/", writer.n.to_s]]
+      end
+    APP
+
+    StaticRackChecks.compare('ordered-hash-alias', inputs, oracle: :cruby, body: <<~'APP')
+      def call(env)
+        fields = env["PATH_INFO"].to_s.split(",")
+        log = {}
+        ref = log
+        begin
+          text = fields.map do |s|
+            log["current"] = s
+            raise ArgumentError, "bad" if s == "bad"
+            s
+          end.join
+        rescue ArgumentError
+          text = "error"
+        end
+        [200, {}, [text, "/", ref["current"].to_s]]
+      end
+    APP
+  end
+
   def self.check_iterator_pipelines
     inputs = [['', ''], ['a,bb,ccc', 'ok'], ['海,空', '沖縄']]
     # Check both the result and whether the optimizer proved the stages
@@ -2740,6 +2903,7 @@ module StaticCoreChecks
     check_graph_inputs
     check_local_effects
     check_effect_intervals
+    check_ordered_blocks
     check_iterator_pipelines
     check_object_pipelines
     check_caller_retries

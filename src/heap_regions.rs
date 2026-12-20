@@ -142,9 +142,12 @@ impl Regions {
     }
 
     pub(crate) fn shared_scalar_array() -> Self {
+        Self::writable_array(Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL))
+    }
+
+    pub(crate) fn writable_array(items: Types) -> Self {
         let mut domains = Domains::default();
-        let scalars = Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL).0;
-        domains.levels[0] = Layer { arrays: scalars, array_writes: scalars, ..Layer::default() };
+        domains.levels[0] = Layer { arrays: items.0, array_writes: items.0, ..Layer::default() };
         Self::wide(domains)
     }
 
