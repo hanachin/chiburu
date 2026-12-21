@@ -623,38 +623,54 @@ impl Machine {
 
     pub(crate) fn enter_selected(&mut self, c: Call, return_to: ReturnTo,
         arm: Option<crate::guarded_store::Selection>, reason: Option<&'static str>) -> Result<(), Failure> {
+        self.enter_at(c, return_to, arm, reason, None)
+    }
+
+    pub(crate) fn enter_residual(&mut self, c: Call, pc: usize, registers: Vec<Value>) -> Result<(), Failure> {
+        self.enter_at(c, ReturnTo::Caller, None, Some("residual continuation"), Some((pc, registers)))
+    }
+
+    fn enter_at(&mut self, c: Call, return_to: ReturnTo, arm: Option<crate::guarded_store::Selection>,
+        reason: Option<&'static str>, residual: Option<(usize, Vec<Value>)>) -> Result<(), Failure> {
         let r = self.records.get(&c.rid).ok_or("missing method body")?.clone();
         let flow = self.flow_for(&r);
         if !flow.valid {
             return Err("invalid control flow".into());
         }
         self.prune_call_frame()?;
-        let mut registers = vec![Value::Nil; r.nregs];
-        registers[0] = c.receiver.clone();
-        if r.instructions.first().is_some_and(|x| x.op != Enter) {
-            for (i, v) in c.args.iter().enumerate() {
-                if i + 1 >= registers.len() {
-                    return Err("argument register overflow".into());
-                }
-                registers[i + 1] = v.clone();
-            }
-        }
+        let mut registers;
         let mut pc = 0;
         let mut deferred_prefix = None;
-        if let Some(arm) = arm {
-            pc = arm.bind(&mut registers, &c.args[0]);
-        } else if let Some(next) = crate::hash_delegate_prefix::apply(self, &c, &r, &flow, &mut registers) {
+        if let Some((next, values)) = residual {
+            // The partial evaluator already executed ENTER and the entire prefix.
             pc = next;
-        } else if let Some(next) = crate::call_prefix::guarded_entry(self, &c, &r, &flow, &mut registers) {
-            pc = next;
-        } else if let Some(prefix) = crate::call_prefix::applicable(self, &c, &r, &flow) {
-            pc = prefix.next;
-            if prefix.rest_from.is_some() || matches!(c.closure, Value::Block { .. }) {
-                deferred_prefix = Some(prefix);
-            } else if let Some(next) = crate::call_prefix::guards::apply(self, &c, &r, &prefix, &mut registers) {
+            registers = values;
+        } else {
+            registers = vec![Value::Nil; r.nregs];
+            registers[0] = c.receiver.clone();
+            if r.instructions.first().is_some_and(|x| x.op != Enter) {
+                for (i, v) in c.args.iter().enumerate() {
+                    if i + 1 >= registers.len() {
+                        return Err("argument register overflow".into());
+                    }
+                    registers[i + 1] = v.clone();
+                }
+            }
+            if let Some(arm) = arm {
+                pc = arm.bind(&mut registers, &c.args[0]);
+            } else if let Some(next) = crate::hash_delegate_prefix::apply(self, &c, &r, &flow, &mut registers) {
                 pc = next;
-            } else {
-                prefix.initialize(&mut registers, &c, &Value::Nil, &r);
+            } else if let Some(next) = crate::call_prefix::guarded_entry(self, &c, &r, &flow, &mut registers) {
+                pc = next;
+            } else if let Some(prefix) = crate::call_prefix::applicable(self, &c, &r, &flow) {
+                pc = prefix.next;
+                if prefix.rest_from.is_some() || matches!(c.closure, Value::Block { .. }) {
+                    deferred_prefix = Some(prefix);
+                } else if let Some(next) = crate::call_prefix::guards::apply(self, &c, &r, &prefix, &mut registers) {
+                    pc = next;
+                } else {
+                    prefix.initialize(&mut registers, &c, &Value::Nil, &r);
+                }
             }
         }
         let parent = if let Value::Block { frame, .. } = &c.closure {

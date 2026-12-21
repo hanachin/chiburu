@@ -91,6 +91,8 @@ TLC は各モデルの `Init` と `Next` で定めた有限の状態を探索し
 | --- | --- | --- |
 | [解析の反復](../src/application.rs) | `NativeRecursiveDiscovery`、`request-discovery`、`check_analysis_algorithms_tlc` | 解析のやり直し、分岐、途中再開、ヒープ文字列、呼び出し先への需要伝搬。訪問数、パス数、必要なフィールドと見積もり |
 | [入力の分割](../src/recursive_methods/input_sets/minimum.rs) | `check_graph_partition_tlc`、`check_partition_search_tlc` | 別名参照、循環、比較結果、列ごとの容量、探索予算。特殊化数、列の検査数、再解析の費用 |
+| [部分評価と再開](../spec/NativePartialEvaluation.tla) | `check_pure_summaries_tlc` | 依存先の更新、割り当ての同一性、例外までの書き込みと外部呼び出しの順序 |
+| [分岐の合流](../spec/NativeResidualJoin.tla) | `check_pure_summaries_tlc` | 連続する分岐のレジスタとフィールド、合流できない場合の再開位置、共通部分の訪問回数 |
 | [ローカルな生成と書き込み](../spec/NativeLocalEffects.tla) | `check_pure_summaries_tlc` | 2回の呼び出しで、レシーバーの別名、遅延生成、書き込み前の値、参照の同一性、凍結とメソッドの上書きを照合 |
 | [子オブジェクトと更新の反映](../spec/NativeStagedEffects.tla) | `check_pure_summaries_tlc` | 子から親への参照、別名を通したフィールドと Hash の読み書き、凍結済みの表への書き込みで例外が起きるまでの更新 |
 | [呼び出しをまたぐ更新](../spec/NativeEffectIntervals.tla) | `check_pure_summaries_tlc` | 呼び出し後の再開、別名経由の変更、キーの不在と nil、上書きされたメソッド、凍結、例外時の順序 |

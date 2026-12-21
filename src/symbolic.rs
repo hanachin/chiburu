@@ -1006,25 +1006,13 @@ pub(crate) fn analyze_work(
             }
             if crate::flow::conditional(&ins.op) {
                 use crate::opcode::Opcode::*;
-                let value = m.resolve(&a.registers[ins.args[0] as usize]);
-                let known = if ins.op == JumpNil {
-                    value.nil_known()
-                } else {
-                    value.truth_known()
-                };
+                let (value, known) = branch_value(&m, a, ins)?;
                 if known.is_some() {
                     crate::observed_shapes::guard(&m, site, known);
                 }
                 if known.is_none() {
                     let op = ins.op.clone();
-                    let target = a.flow.targets[a.pc].ok_or("invalid branch")?;
-                    let fallthrough = a.pc + 1;
-                    let test = condition(&m, &value, op == JumpNil);
-                    let (yes_pc, no_pc) = if op == JumpNot {
-                        (fallthrough, target)
-                    } else {
-                        (target, fallthrough)
-                    };
+                    let (test, yes_pc, no_pc) = branch_edges(&m, a, &op, &value)?;
                     plan.instruction_visits += 1;
                     let truth = crate::branch_facts::known(&m, &test);
                     crate::observed_shapes::guard(&m, site, truth);
@@ -1447,10 +1435,11 @@ pub(crate) fn analyze_work(
                         value @ Some(_) => value,
                         None => crate::source_leaf::result(&mut m, &c, leaf_results)?,
                     };
+                    use crate::memo_summaries::Outcome;
                     let summarized = match leaf {
-                        Some(value) => Ok(value),
+                        Some(value) => Ok(Outcome::Return(value)),
                         None => crate::memo_summaries::result(&mut m, &c, &mut visits)
-                            .map(Ok).unwrap_or_else(|| crate::pure_summaries::result(&mut m, &c, &mut visits))
+                            .map(Ok).unwrap_or_else(|| crate::pure_summaries::result(&mut m, &c, &mut visits).map(Outcome::Return))
                             .inspect(|_| m.profile_shortcut(c.rid, "source summary applied")),
                     };
                     plan.instruction_visits += visits;
@@ -1461,7 +1450,14 @@ pub(crate) fn analyze_work(
                             profile.join(site, "read_predicate_summary", 0);
                         }
                     }
-                    if let Ok(value) = summarized {
+                    if let Ok(outcome) = summarized {
+                        let value = match outcome {
+                            Outcome::Return(value) => value,
+                            Outcome::Resume { pc, registers } => {
+                                m.enter_residual(c, pc, registers)?;
+                                continue;
+                            }
+                        };
                         m.reload()?;
                         let caller = m.stack.last_mut().ok_or("summary caller")?;
                         caller.registers[c.destination] = value;
@@ -2220,6 +2216,27 @@ pub fn leaves(plan: &Plan) -> Vec<&Exit> {
         }
     }
     out
+}
+
+// Both the partial evaluator and the control graph must interpret Ruby
+// truth, nil tests and inverted jumps in exactly the same way.
+pub(crate) fn branch_value(
+    m: &Machine, frame: &crate::machine::Activation, ins: &crate::flow::Instruction,
+) -> R<(Value, Option<bool>)> {
+    let index = *ins.args.first().ok_or("branch operand")? as usize;
+    let value = m.resolve(frame.registers.get(index).ok_or("branch register")?);
+    let known = if ins.op == crate::opcode::Opcode::JumpNil { value.nil_known() } else { value.truth_known() };
+    Ok((value, known))
+}
+
+pub(crate) fn branch_edges(
+    m: &Machine, frame: &crate::machine::Activation, op: &crate::opcode::Opcode, value: &Value,
+) -> R<(Value, usize, usize)> {
+    use crate::opcode::Opcode::*;
+    let target = frame.flow.targets[frame.pc].ok_or("invalid branch")?;
+    let next = frame.pc + 1;
+    let (yes, no) = if *op == JumpNot { (next, target) } else { (target, next) };
+    Ok((condition(m, value, *op == JumpNil), yes, no))
 }
 
 pub(crate) fn condition(m: &Machine, value: &Value, nil_test: bool) -> Value {

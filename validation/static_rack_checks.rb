@@ -14,7 +14,7 @@ module StaticRackChecks
 
   module_function
 
-  def compare(name, cases, body: nil, source: nil, oracle: :mruby, includes: [], excludes: [], join: nil, refusal: nil, release_adapter: false, optional_request_fields: nil, environment: {})
+  def compare(name, cases, body: nil, source: nil, oracle: :mruby, includes: [], excludes: [], join: nil, refusal: nil, release_adapter: false, timestamps: nil, optional_request_fields: nil, environment: {})
     Dir.mktmpdir("chiburu-#{name}-") do |directory|
       if body
         source = File.join(directory, 'app.rb')
@@ -58,13 +58,16 @@ module StaticRackChecks
         end
       end
       requests_path = File.join(directory, 'requests.json')
-      File.write(requests_path, JSON.generate(requests.each_with_index.map do |fields, index|
+      rows = requests.each_with_index.map do |fields, index|
         entries = fields.flat_map do |key, value|
           [sized(key), sized(value)]
         end.join
         payload = [fields.length].pack('V') + entries + [0].pack('V')
-        { id: index.to_s, raw_hex: payload.unpack1('H*'), host: [] }
-      end))
+        replies = timestamps ? timestamps.fetch(index) : []
+        { id: index.to_s, raw_hex: payload.unpack1('H*'),
+          host: replies.map { |seconds| { hex: [seconds, 0].pack('q<V').unpack1('H*') } } }
+      end
+      File.write(requests_path, JSON.generate(rows))
       node = ENV.fetch('NODE', 'node')
       unless release_adapter
         actual = JSON.parse(capture(node, File.join(__dir__, 'execute_host.mjs'), wasm, requests_path, '--reject-imports'))
@@ -79,8 +82,8 @@ module StaticRackChecks
         end
         if release_adapter
           expected_path = File.join(directory, 'expected.json')
-          rows = expected.map.with_index { |hex, i| {id: i.to_s, status: 0, hex: hex} }
-          File.write(expected_path, JSON.generate(rows))
+          expected_rows = expected.map.with_index { |hex, i| {id: i.to_s, status: 0, hex: hex, calls: rows[i][:host]} }
+          File.write(expected_path, JSON.generate(expected_rows))
           capture(node, File.join(__dir__, 'execute_backend_release.mjs'), release, requests_path, expected_path)
           puts "#{name}: #{cases.size} Rack responses matched #{reference}"
           next

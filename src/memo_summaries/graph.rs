@@ -1,7 +1,8 @@
 //! Probe-local object and expression IDs never enter the requesting heap.
 use crate::{
-    expr::{Encoding, Expr, PureOp, Types},
+    expr::{Encoding, Expr, Scalar, Types},
     machine::Machine,
+    residual::{Operand as Slot, Program},
     state::Instance,
     value::Value,
 };
@@ -9,51 +10,46 @@ use std::{collections::HashMap, rc::Rc};
 
 #[derive(Debug)]
 pub(super) struct Graph {
-    nodes: Vec<Node>,
+    program: Program<Node>,
 }
 
 impl Graph {
+    pub(super) fn verify_writes(&self, reads: &super::Dependencies) -> Option<()> {
+        for (target, field, _) in &self.program.writes {
+            let owner @ Value::Saved(_) = target.current()? else { return None };
+            if !reads.wrote(owner, field) { return None; }
+        }
+        Some(())
+    }
+
     pub(super) fn instantiate(&self, m: &mut Machine, args: &[Value]) -> Vec<Value> {
         // Allocate all identities before wiring references, including cycles.
-        let mut values = Vec::with_capacity(self.nodes.len());
-        for node in &self.nodes {
+        let mut values = Vec::with_capacity(self.program.nodes.len());
+        for node in &self.program.nodes {
             values.push(node.instantiate(m, args, &values));
         }
-        for (node, value) in self.nodes.iter().zip(&values) {
+        for (node, value) in self.program.nodes.iter().zip(&values) {
             if let Node::Object { shape, fields, items, pairs, default, frozen } = node {
                 let mut object = shape.as_ref().clone();
-                object.ivars = fields.iter().map(|(name, slot)| (name.clone(), slot.get(&values))).collect();
-                object.data = items.iter().map(|slot| slot.get(&values)).collect();
-                object.pairs = pairs.iter().map(|(k, v)| (k.get(&values), v.get(&values))).collect();
-                object.default = default.get(&values);
+                object.ivars = fields.iter().map(|(name, slot)| (name.clone(), slot.resolve(&values))).collect();
+                object.data = items.iter().map(|slot| slot.resolve(&values)).collect();
+                object.pairs = pairs.iter().map(|(k, v)| (k.resolve(&values), v.resolve(&values))).collect();
+                object.default = default.resolve(&values);
                 let id = value.local().unwrap();
                 m.state.heap.insert(id, Rc::new(object));
                 if *frozen { m.state.frozen.insert(id); }
             }
         }
+        // Only saved, writable targets can be captured by this builder.
+        self.program.publish(m, &values).expect("verified saved field writes");
         values
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(super) enum Slot {
-    Fixed(Value),
-    Node(usize),
-}
-
-impl Slot {
-    pub(super) fn get(&self, values: &[Value]) -> Value {
-        match self {
-            Self::Fixed(value) => value.clone(),
-            Self::Node(index) => values[*index].clone(),
-        }
     }
 }
 
 #[derive(Debug)]
 enum Node {
     Input(usize),
-    Compute(PureOp, Vec<Slot>, Types),
+    Expression(Scalar<Slot>),
     String { bytes: Rc<Vec<u8>>, encoding: Encoding, frozen: bool },
     Object {
         shape: Box<Instance>,
@@ -69,10 +65,7 @@ impl Node {
     fn instantiate(&self, m: &mut Machine, args: &[Value], values: &[Value]) -> Value {
         match self {
             Self::Input(index) => args[*index].clone(),
-            Self::Compute(op, inputs, types) => {
-                let operands = inputs.iter().map(|slot| slot.get(values)).collect();
-                m.expressions.borrow_mut().apply(*op, operands, *types)
-            }
+            Self::Expression(expr) => expr.instantiate(&mut m.expressions.borrow_mut(), |s| s.resolve(values)),
             Self::String { bytes, encoding, frozen } => {
                 let mut arena = m.expressions.borrow_mut();
                 let mut value = arena.fresh_copy(Value::Bytes(bytes.clone()));
@@ -94,7 +87,7 @@ impl Node {
 #[derive(Default)]
 pub(super) struct Builder {
     slots: HashMap<Value, Slot>,
-    pending: Vec<Pending>,
+    program: Program<Pending>,
     edges: usize,
 }
 
@@ -103,20 +96,29 @@ enum Pending {
     Object(Value),
 }
 
+// Predicates erase path-local type tags. The expression, including a
+// bounded formal, still denotes the very same operand.
+fn key(value: &Value) -> Value {
+    match value {
+        Value::Dynamic { id, .. } => Value::Dynamic { id: *id, types: Types(0) },
+        _ => value.clone(),
+    }
+}
+
 impl Builder {
     pub(super) fn has_runtime_inputs(&self) -> bool {
-        !self.pending.is_empty()
+        !self.program.nodes.is_empty()
     }
 
     pub(super) fn input(&mut self, value: Value, index: usize) {
-        self.slots.insert(value, Slot::Node(self.pending.len()));
-        self.pending.push(Pending::Ready(Node::Input(index)));
+        let slot = self.program.define(Pending::Ready(Node::Input(index)));
+        self.slots.insert(key(&value), slot);
     }
 
     pub(super) fn record_inputs(&mut self, m: &Machine) -> Option<()> {
         for (saved, local) in m.state.aliases.iter() {
             if !matches!(saved, Value::Saved(_)) { return None; }
-            self.slots.insert(local.clone(), Slot::Fixed(saved.clone()));
+            self.slots.insert(key(local), Slot::Current(saved.clone()));
         }
         Some(())
     }
@@ -125,38 +127,50 @@ impl Builder {
         self.operand(m, value, 64)
     }
 
+    fn scalar(&mut self, m: &Machine, value: &Value, depth: usize) -> Option<Slot> {
+        crate::expr::types(value)?;
+        if matches!(value, Value::Bytes(_)) { return Some(Slot::Current(value.clone())); }
+        let slot = self.operand(m, value, depth)?;
+        // record_inputs may have recovered a saved identity for a local
+        // materialization. It is not an expression in the caller's arena.
+        if let Slot::Current(v) = &slot { crate::expr::types(v)?; }
+        Some(slot)
+    }
+
     // Residual operands are in dependency order. Only total scalar operations
     // that completed without a checked edge can be moved to the caller.
     fn operand(&mut self, m: &Machine, value: &Value, depth: usize) -> Option<Slot> {
         self.edges += 1;
         if self.edges > 2048 { return None; }
-        if super::stable(value) { return Some(Slot::Fixed(value.clone())); }
-        if let Some(slot) = self.slots.get(value) { return Some(slot.clone()); }
+        if super::stable(value) { return Some(Slot::Current(value.clone())); }
+        if let Some(slot) = self.slots.get(&key(value)) { return Some(slot.clone()); }
         if depth == 0 { return None; }
-        let node = if let Value::Dynamic { id, types: types @ (Types::INT | Types::BOOL) } = value {
-            let arena = m.expressions.borrow();
-            let Expr::Apply { op, args } = arena.nodes.get(id.0 as usize)? else { return None };
-            use PureOp::*;
-            if !matches!(op, Add | Subtract | Multiply | Greater | GreaterEqual | Less | LessEqual
-                | Not | Equal | Truth | IsNil | BoundedInteger { .. })
-                || !args.iter().all(|arg| matches!(arg, Value::Integer(_) | Value::Bool(_) | Value::Nil
-                    | Value::Dynamic { types: Types::INT | Types::BOOL, .. }))
-            { return None; }
-            let inputs = args.iter().map(|arg| self.operand(m, arg, depth - 1)).collect::<Option<_>>()?;
-            Pending::Ready(Node::Compute(*op, inputs, *types))
-        } else { Pending::Object(value.clone()) };
-        if self.pending.len() >= 256 { return None; }
-        let slot = Slot::Node(self.pending.len());
-        self.slots.insert(value.clone(), slot.clone());
-        self.pending.push(node);
+        let node = match value {
+            Value::Dynamic { id, types } if types.subset(Types::INT.union(Types::BOOL).union(Types::NIL)) => {
+                let arena = m.expressions.borrow();
+                let expr = arena.nodes.get(id.0 as usize)?
+                    .residual(*types, |arg| self.scalar(m, arg, depth - 1))?;
+                Pending::Ready(Node::Expression(expr))
+            }
+            _ => Pending::Object(value.clone()),
+        };
+        if self.program.nodes.len() >= 256 { return None; }
+        let slot = self.program.define(node);
+        self.slots.insert(key(value), slot.clone());
         Some(slot)
+    }
+
+    pub(super) fn store(&mut self, m: &Machine, receiver: &Value, field: String, value: &Value) -> Option<()> {
+        let operand = self.slot(m, value)?;
+        self.program.store(Slot::Current(receiver.clone()), field, operand);
+        Some(())
     }
 
     pub(super) fn finish(mut self, m: &Machine) -> Option<Graph> {
         let mut nodes = Vec::new();
         let mut total_bytes = 0;
-        while nodes.len() < self.pending.len() {
-            let value = match std::mem::replace(&mut self.pending[nodes.len()], Pending::Object(Value::Nil)) {
+        while nodes.len() < self.program.nodes.len() {
+            let value = match std::mem::replace(&mut self.program.nodes[nodes.len()], Pending::Object(Value::Nil)) {
                 Pending::Ready(node) => { nodes.push(node); continue; }
                 Pending::Object(value) => value,
             };
@@ -198,6 +212,6 @@ impl Builder {
                 _ => return None,
             });
         }
-        Some(Graph { nodes })
+        Some(Graph { program: Program { nodes, writes: self.program.writes } })
     }
 }

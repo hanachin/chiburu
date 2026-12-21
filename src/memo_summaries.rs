@@ -3,7 +3,7 @@
 //! The proof never observes values from a particular request.
 use crate::{
     environment_instances::Borrow,
-    expr::{Expr, PureOp, Types},
+    expr::{Encoding, Expr, PureOp, Types},
     projection_reads::dependencies::{Dependencies, stable_dispatch},
     machine::{Call, Completion, Machine, ReturnTo, Step},
     opcode::Opcode::*,
@@ -12,7 +12,10 @@ use crate::{
 use std::{collections::{BTreeMap, HashMap, HashSet}, rc::Rc};
 
 mod graph;
-use graph::{Builder, Graph, Slot};
+mod residual;
+use residual::{Control, Probe};
+use graph::{Builder, Graph};
+use crate::residual::Operand as Slot;
 
 const PROBE_LIMIT: u64 = 16_384;
 const MAX_SIGNATURES: usize = 64;
@@ -28,6 +31,7 @@ struct Signature {
 #[derive(Debug, PartialEq, Eq, Hash)]
 enum Receiver {
     Saved(u64),
+    Class(Rc<str>),
     Borrowed(Borrow),
 }
 
@@ -36,11 +40,12 @@ enum Input {
     Static(Value),
     Integer(i64, i64),
     Boolean,
+    String(Types, Encoding),
 }
 
 impl Input {
-    // The interval is the only fact about a runtime integer visible inside
-    // the probe. Never cache a caller's expression ID or path assumptions.
+    // Bind only facts carried in the key. Shared String content needs an
+    // ordered snapshot, so leave those reads in the caller's control graph.
     fn capture(m: &Machine, value: &Value) -> Option<(Self, Value)> {
         match value {
             Value::Dynamic { types: Types::INT, .. } => {
@@ -48,25 +53,32 @@ impl Input {
                 Some((Self::Integer(low, high), actual))
             }
             Value::Dynamic { types: Types::BOOL, .. } => Some((Self::Boolean, value.clone())),
+            Value::Dynamic { types: types @ (Types::BYTES | Types::OPTIONAL_BYTES), .. }
+                if !crate::string_mutability::shared(m, value)
+                    && !m.expressions.borrow().mutable_string_content(value) => {
+                let encoding = m.expressions.borrow().encoding(value)?;
+                Some((Self::String(*types, encoding), value.clone()))
+            }
             _ if stable(value) => Some((Self::Static(value.clone()), value.clone())),
             _ => None,
         }
     }
 
-    fn bind(&self, m: &Machine, index: usize, graph: &mut Builder) -> Value {
+    fn bind(&self, m: &Machine) -> Value {
         let mut arena = m.expressions.borrow_mut();
         let types = match self {
             Self::Static(value) => return value.clone(),
             Self::Integer(..) => Types::INT,
             Self::Boolean => Types::BOOL,
+            Self::String(types, _) => *types,
         };
         let mut value = arena.fresh(Expr::Parameter {
-            encoding: None, valid: false, pair: None, private_pair: false,
+            encoding: match self { Self::String(_, enc) => Some(*enc), _ => None },
+            valid: false, pair: None, private_pair: false,
         }, types);
         if let Self::Integer(low, high) = *self {
             value = arena.apply(PureOp::BoundedInteger { low, high }, vec![value], types);
         }
-        graph.input(value.clone(), index);
         value
     }
 }
@@ -81,6 +93,8 @@ pub(crate) struct Cache {
     work: u64,
     residual_uses: usize,
     disjoint_uses: usize,
+    control: Control,
+    resumes: usize,
 }
 
 impl Cache {
@@ -90,6 +104,8 @@ impl Cache {
             "proved": self.results.values().flatten().count(),
             "uses": self.uses.values().sum::<usize>(), "hits": self.hits,
             "residual_uses": self.residual_uses, "disjoint_uses": self.disjoint_uses,
+            "residual_branches": self.control.branches, "residual_joins": self.control.joins,
+            "residual_resumes": self.resumes,
             "context_misses": self.misses, "probe_visits": self.work, "methods": self.uses,
         })
     }
@@ -100,13 +116,24 @@ fn stable(value: &Value) -> bool {
         | Value::Symbol(_) | Value::Class(_) | Value::Saved(_))
 }
 
-pub(crate) fn result(m: &mut Machine, call: &Call, visits: &mut u64) -> Option<Value> {
-    let borrowed = match &call.receiver {
-        Value::Saved(id) if m.world.objects.get(id)?["kind"] == "Instance" => false,
-        Value::Local(_) if m.native_frame.is_none() && m.projection_capture.is_none()
-            && call.args.iter().any(|v| matches!(v, Value::Dynamic { types: Types::BOOL | Types::INT, .. })) => true,
+#[derive(Debug)]
+pub(crate) enum Exit<T> {
+    Return(T),
+    Resume { pc: usize, registers: Vec<T> },
+}
+
+pub(crate) type Outcome = Exit<Value>;
+
+pub(crate) fn result(m: &mut Machine, call: &Call, visits: &mut u64) -> Option<Outcome> {
+    let mixed = call.args.iter().any(|v| matches!(v, Value::Dynamic {
+        types: Types::BOOL | Types::INT | Types::BYTES | Types::OPTIONAL_BYTES, ..
+    }));
+    match &call.receiver {
+        Value::Saved(id) if m.world.objects.get(id)?["kind"] == "Instance" => {}
+        Value::Class(_) if mixed => {}
+        Value::Local(_) if mixed && m.native_frame.is_none() && m.projection_capture.is_none() => {}
         _ => return None,
-    };
+    }
     let shared = m.pure_summaries.borrow().memos.clone()?;
     if !m.fresh_strings || m.contracts.is_none() || call.closure != Value::Nil || call.block != Value::Nil
         || !call.keywords.is_empty() || !stable_dispatch(m)
@@ -126,18 +153,19 @@ pub(crate) fn result(m: &mut Machine, call: &Call, visits: &mut u64) -> Option<V
                 return None;
             }
         }
-        candidate |= matches!(ins.op, SetIvar | SendSelf | SendSelfZero | Send | SendZero
-            | Array | Array2 | Hash | GetIvar);
+        candidate |= (mixed && crate::flow::conditional(&ins.op))
+            || matches!(ins.op, SetIvar | SendSelf | SendSelfZero | Send | SendZero | Array | Array2 | Hash | GetIvar);
     }
     if !candidate { return None; }
     let (arguments, actuals): (Vec<_>, Vec<_>) = call.args.iter().map(|arg| Input::capture(m, arg))
         .collect::<Option<Vec<_>>>()?.into_iter().unzip();
-    let receiver = if borrowed {
-        let inputs = actuals.iter().collect::<Vec<_>>();
-        Receiver::Borrowed(Borrow::capture(&m.state, &call.receiver, &inputs)?)
-    } else {
-        let Value::Saved(id) = call.receiver else { return None };
-        Receiver::Saved(id)
+    let receiver = match &call.receiver {
+        Value::Saved(id) => Receiver::Saved(*id),
+        Value::Class(name) => Receiver::Class(name.clone()),
+        _ => {
+            let inputs = actuals.iter().collect::<Vec<_>>();
+            Receiver::Borrowed(Borrow::capture(&m.state, &call.receiver, &inputs)?)
+        }
     };
     let key = Signature { rid: call.rid, entry: entry.clone(), receiver, arguments };
     let mut cache = shared.borrow_mut();
@@ -157,6 +185,9 @@ pub(crate) fn result(m: &mut Machine, call: &Call, visits: &mut u64) -> Option<V
         cache.misses += 1;
         return None;
     }
+    cache.control.branches += summary.control.branches;
+    cache.control.joins += summary.control.joins;
+    cache.resumes += usize::from(matches!(summary.exit, Exit::Resume { .. }));
     cache.hits += usize::from(hit);
     cache.residual_uses += usize::from(summary.residual);
     cache.disjoint_uses += usize::from(summary.reads.owners().any(|owner| m.state.world_ivars.contains_key(owner)));
@@ -169,8 +200,8 @@ pub(crate) fn result(m: &mut Machine, call: &Call, visits: &mut u64) -> Option<V
 struct Summary {
     reads: Dependencies,
     residual: bool,
-    writes: Vec<(Value, String, Slot)>,
-    result: Slot,
+    control: Control,
+    exit: Exit<Slot>,
     graph: Graph,
 }
 
@@ -179,34 +210,59 @@ impl Summary {
         let inputs = &key.arguments;
         let (receiver, borrowed) = match &key.receiver {
             Receiver::Saved(id) => (Value::Saved(*id), None),
+            Receiver::Class(name) => (Value::Class(name.clone()), None),
             Receiver::Borrowed(graph) => {
                 let (receiver, formal) = graph.bind(&mut m.state, false, None).ok()?;
                 (receiver, Some(formal))
             }
         };
-        let mut graph = Builder::default();
-        let args = inputs.iter().enumerate().map(|(i, arg)| arg.bind(m, i, &mut graph)).collect();
+        let args = inputs.iter().map(|arg| arg.bind(m)).collect();
         let call = Call { args, receiver, ..call.clone() };
         let initial = m.state.clone();
-        let mut reads = HashSet::new();
-        let result = evaluate(m, &call, &mut reads)?;
+        let mixed = call.args.iter().any(|v| matches!(v, Value::Dynamic { .. }));
+        let mut probe = Probe::new(&initial, mixed && borrowed.is_none());
+        if let Some(result) = probe.run(m, &call) {
+            // A borrowed object may never be copied as a fresh result, escape
+            // through a write, or be changed by replaying a summary.
+            if let Some(formal) = borrowed { formal.verify(&m.state, &result).ok()?; }
+            if let Some(summary) = Self::finish(m, &initial, &call.args, probe.control,
+                std::mem::take(&mut probe.reads), Outcome::Return(result))
+            {
+                return Some(summary);
+            }
+        }
+        // The suffix may have run to completion but produced an object or
+        // expression that cannot be rebound. Reuse the same verified cut.
+        let outcome = probe.resume(m)?;
+        Self::finish(m, &initial, &call.args, probe.control, probe.reads, outcome)
+    }
+
+    fn finish(m: &mut Machine, initial: &crate::state::State, args: &[Value], control: Control,
+        mut reads: HashSet<Value>, outcome: Outcome) -> Option<Self> {
         if !stable_dispatch(m) || !m.effects.is_empty() || !m.types.is_empty() { return None; }
-        // A borrowed object may never be copied as a fresh result, escape
-        // through a write, or be changed by replaying a summary.
-        if let Some(formal) = borrowed { formal.verify(&m.state, &result).ok()?; }
-        let changes = std::mem::take(&mut m.state.world_ivars);
+        let mut graph = Builder::default();
+        for (index, value) in args.iter().enumerate() {
+            if matches!(value, Value::Dynamic { .. }) { graph.input(value.clone(), index); }
+        }
         let residual = graph.has_runtime_inputs();
+        let changes = std::mem::take(&mut m.state.world_ivars);
         // Leave read-only scalar proofs to the smaller independent cache.
-        if changes.is_empty() && !residual && stable(&result) { return None; }
+        if changes.is_empty() && !residual && matches!(&outcome, Outcome::Return(v) if stable(v)) {
+            return None;
+        }
 
         // A materialized input is still the original saved object, even
         // when it is reachable from the result or another written slot.
         graph.record_inputs(m)?;
         let saved = m.region_materializations.take()?;
-        crate::return_region::discard_materializations(&initial, &mut m.state, &saved)?;
+        crate::return_region::discard_materializations(initial, &mut m.state, &saved)?;
         reads.extend(saved.keys().copied().map(Value::Saved));
-        let result = graph.slot(m, &result)?;
-        let mut writes = Vec::new();
+        let exit = match outcome {
+            Outcome::Return(value) => Exit::Return(graph.slot(m, &value)?),
+            Outcome::Resume { pc, registers } => Exit::Resume {
+                pc, registers: registers.iter().map(|v| graph.slot(m, v)).collect::<Option<_>>()?,
+            },
+        };
         // Assign graph slots in deterministic order even for writes to
         // several initialized receivers. Keep field order within each one.
         let changes = changes.into_iter().map(|(receiver, fields)| match receiver {
@@ -215,10 +271,10 @@ impl Summary {
         }).collect::<Option<BTreeMap<_, _>>>()?;
         for (id, fields) in changes {
             let receiver = Value::Saved(id);
-            crate::saved_instance::writable(&m.world, &initial, id).ok()?;
+            crate::saved_instance::writable(&m.world, initial, id).ok()?;
             reads.insert(receiver.clone());
             for (field, value) in fields {
-                writes.push((receiver.clone(), field, graph.slot(m, &value)?));
+                graph.store(m, &receiver, field, &value)?;
             }
         }
         let graph = graph.finish(m)?;
@@ -226,57 +282,21 @@ impl Summary {
         // the proof. Captured slots/cells, code and other effects must be absent.
         m.state.captures.clear();
         m.state.frozen_bytes = initial.frozen_bytes.clone();
-        m.state = m.state.project(&[], &initial, false);
+        m.state = m.state.project(&[], initial, false);
         m.state.next_id = initial.next_id;
-        if m.state != initial { return None; }
+        if &m.state != initial { return None; }
         let reads = Dependencies::finish(m, reads)?;
-        if writes.iter().any(|(owner, field, _)| !reads.wrote(owner, field)) { return None; }
-        Some(Self { reads, residual, writes, result, graph })
+        graph.verify_writes(&reads)?;
+        Some(Self { reads, residual, control, exit, graph })
     }
 
-    fn apply(&self, m: &mut Machine, actuals: &[Value]) -> Value {
+    fn apply(&self, m: &mut Machine, actuals: &[Value]) -> Outcome {
         let values = self.graph.instantiate(m, actuals);
-        for (receiver, field, slot) in &self.writes {
-            m.state.world_ivars.entry(receiver.clone()).or_default().insert(field.clone(), slot.get(&values));
-            if let Some(capture) = &m.projection_capture {
-                capture.borrow_mut().observe(receiver, field, &Value::Nil, true);
-            }
-        }
-        self.result.get(&values)
-    }
-}
-
-fn evaluate(m: &mut Machine, call: &Call, reads: &mut HashSet<Value>) -> Option<Value> {
-    m.enter_for(call.clone(), "partial evaluation").ok()?;
-    loop {
-        let frame = m.stack.last()?;
-        let op = &frame.record.instructions.get(frame.pc)?.op;
-        if m.stack.len() > 96 || matches!(op, GetGlobal | SetGlobal | GetClassVariable | SetClassVariable
-            | SetConstant | SetQualifiedConstant | TargetDef | SingletonDef | Alias | Undef | ClassExec
-            | DeclareClass | DeclareModule | SingletonClass)
-        { return None; }
-        for v in std::iter::once(&frame.receiver).chain(&frame.registers) {
-            if matches!(v, Value::Saved(_) | Value::Class(_)) { reads.insert(v.clone()); }
-        }
-        let (callee, continuation) = match m.step().ok()? {
-            Step::Continue => continue,
-            Step::Call(c) => (c, ReturnTo::Caller),
-            Step::Construct(c) => {
-                let target = c.receiver.clone();
-                (c, ReturnTo::Constructor(target))
-            }
-            Step::RespondTo(c) => (c, ReturnTo::RespondTo),
-            Step::DefinedMethod(c, name) => (c, ReturnTo::DefinedMethod(name)),
-            Step::MethodResult(c, target) => (c, ReturnTo::Constructor(target)),
-            Step::Complete(Completion::Raise(_)) => return None,
-            Step::Complete(c) => match m.unwind(c).ok()? {
-                None => continue,
-                Some(Completion::Return(v)) => return Some(v),
-                _ => return None,
+        match &self.exit {
+            Exit::Return(slot) => Outcome::Return(slot.resolve(&values)),
+            Exit::Resume { pc, registers } => Outcome::Resume {
+                pc: *pc, registers: registers.iter().map(|slot| slot.resolve(&values)).collect(),
             },
-            _ => return None,
-        };
-        m.flush().ok()?;
-        m.enter_with(callee, continuation).ok()?;
+        }
     }
 }

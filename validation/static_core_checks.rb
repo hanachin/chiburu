@@ -219,6 +219,274 @@ module StaticCoreChecks
     end
   end
 
+  def self.check_residual_boundary
+    # Only one path creates @amount. The suffix reads a field already
+    # changed by the caller, so it must use the current caller state.
+    cases = [['', 'abc'], ['x', ''], ['abc', 'xy']]
+    StaticRackChecks.compare('residual-one-sided', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+      def initialize
+        @base = 7
+        @label = 'before'
+      end
+      def prepare(n)
+        value = n + @base
+        @amount = value if n > 1
+        [@label, @amount]
+      end
+      def call(env)
+        @label = env['QUERY_STRING'].to_s
+        result = prepare(env['PATH_INFO'].to_s.bytesize)
+        [200, {}, [result[0], '/', result[1].to_s, '/', @amount.nil?.to_s]]
+      end
+    RUBY
+      stats = manifest.dig('pure_summaries', 'memoized_writes')
+      unless stats['residual_resumes'].positive? && stats['disjoint_uses'].positive?
+        raise "residual prefix included a later read: #{stats}"
+      end
+    end
+  end
+
+  def self.check_residual_host
+    # Reply order and count are part of the assertion. Two distinct replies
+    # also detect a folded, replayed or duplicated external read.
+    times = [[], [41, 42], [71, 79]]
+    cases = [['', ''], ['x', ''], ['abc', '']]
+    expected = ->(env) { { '' => '1/7', 'x' => '1/8/41/42', 'abc' => '1/10/71/79' }.fetch(env['PATH_INFO']) }
+    StaticRackChecks.compare('residual-host', cases, oracle: expected, release_adapter: true,
+                             timestamps: times, body: <<~'RUBY') do |manifest|
+      def initialize
+        @base = 7
+        @count = 0
+      end
+      def sample(n)
+        @count += 1
+        amount = n + @base
+        return amount.to_s if n == 0
+        first = Time.now.to_i
+        second = Time.now.to_i
+        amount.to_s + '/' + first.to_s + '/' + second.to_s
+      end
+      def call(env)
+        result = sample(env['PATH_INFO'].to_s.bytesize)
+        [200, {}, [@count.to_s, '/', result]]
+      end
+    RUBY
+      stats = manifest.dig('pure_summaries', 'memoized_writes')
+      raise "missing residual Host continuation: #{stats}" unless stats['residual_resumes'].positive?
+    end
+  end
+
+  def self.check_residual_joins
+    # Each diamond must close before the next one. These ten tests exceed
+    # the speculation depth even along a single path if suffixes are copied.
+    cases = [['', 'abc'], ['x', ''], ['abc', 'xy'], ['海', '🌸'], ['0123456789', '']]
+    StaticRackChecks.compare('residual-sequence', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+      def initialize
+        @base = 7
+      end
+      def quote(n)
+        price = @base
+        price += 1 if n > 0
+        price += 2 if n > 1
+        price += 3 if n > 2
+        price += 4 if n > 3
+        price += 5 if n > 4
+        price += 6 if n > 5
+        price += 7 if n > 6
+        price += 8 if n > 7
+        price += 9 if n > 8
+        price += 10 if n > 9
+        price * 2
+      end
+      def call(env)
+        a = quote(env['PATH_INFO'].bytesize)
+        b = quote(env['QUERY_STRING'].to_s.bytesize)
+        [200, {}, [a.to_s, '/', b.to_s]]
+      end
+    RUBY
+      stats = manifest.dig('pure_summaries', 'memoized_writes')
+      unless stats['residual_joins'] >= 20 && stats['hits'].positive?
+        raise "repeated suffix after a join: #{stats}"
+      end
+    end
+
+    # The first merge is usable even though the second changes field
+    # presence. Neither arm of the failed merge may publish its writes.
+    StaticRackChecks.compare('residual-joined-cut', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+      def initialize
+        @base = 7
+        @count = 0
+      end
+      def bulk_price(n)
+        n * @base
+      end
+      def record(n)
+        @count += 1
+        if n > 1
+          @amount = bulk_price(n)
+        else
+          @amount = @base
+        end
+        @last = @amount if n > 0
+        @amount + @count
+      end
+      def call(env)
+        amount = record(env['PATH_INFO'].bytesize)
+        [200, {}, [amount.to_s, '/', @count.to_s, '/', @last.nil?.to_s]]
+      end
+    RUBY
+      stats = manifest.dig('pure_summaries', 'memoized_writes')
+      unless stats['residual_joins'].positive? && stats['residual_resumes'].positive?
+        raise "lost complete join before a rejected arm: #{stats}"
+      end
+    end
+
+    times = [[40, 41], [50, 52], [60, 63]]
+    expected = ->(env) { { '' => '1/7/8/40/41', 'x' => '1/8/10/50/52', 'abc' => '1/21/23/60/63' }.fetch(env['PATH_INFO']) }
+    StaticRackChecks.compare('residual-joined-host', [['', ''], ['x', ''], ['abc', '']],
+                             oracle: expected, release_adapter: true, timestamps: times, body: <<~'RUBY') do |manifest|
+      def initialize
+        @base = 7
+        @count = 0
+      end
+      def sample(n)
+        if n > 0
+          if n > 1
+            @price = n * @base
+          else
+            @price = n + @base
+          end
+          delta = 2
+        else
+          @price = @base
+          delta = 1
+        end
+        @count += 1
+        amount = @price + delta
+        first = Time.now.to_i
+        second = Time.now.to_i
+        amount.to_s + '/' + first.to_s + '/' + second.to_s
+      end
+      def call(env)
+        result = sample(env['PATH_INFO'].bytesize)
+        [200, {}, [@count.to_s, '/', @price.to_s, '/', result]]
+      end
+    RUBY
+      stats = manifest.dig('pure_summaries', 'memoized_writes')
+      unless stats['residual_joins'] >= 2 && stats['residual_resumes'].positive?
+        raise "lost joined state before Host: #{stats}"
+      end
+    end
+  end
+
+  def self.check_residual_programs
+    cases = [['', 'abc'], ['x', ''], ['abc', 'xy'], ['海', '🌸']]
+
+    StaticRackChecks.compare('residual-branches', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+      def initialize
+        @base = 7
+        @extra = 5
+      end
+      def quote(n)
+        price = @base * n
+        if n > 1
+          price + @extra
+        elsif n == 1
+          price
+        else
+          @base
+        end
+      end
+      def call(env)
+        n = env['PATH_INFO'].bytesize
+        a = quote(n)
+        b = quote(env['QUERY_STRING'].to_s.bytesize)
+        @extra = 8
+        [200, {}, [a.to_s, '/', b.to_s, '/', quote(n).to_s]]
+      end
+    RUBY
+      stats = manifest.dig('pure_summaries', 'memoized_writes')
+      raise "missing residual arms: #{stats}" unless stats['residual_branches'] >= 4 && stats['hits'].positive?
+      raise "lost dependencies from an arm: #{stats}" unless stats['context_misses'].positive?
+    end
+
+    StaticRackChecks.compare('residual-allocations', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+      def initialize
+        @base = 4
+      end
+      def make(n)
+        row = []
+        row << row
+        if n > 1
+          row << n + @base
+        else
+          row << @base
+        end
+        [row, row]
+      end
+      def call(env)
+        x = make(env['PATH_INFO'].to_s.bytesize)
+        y = make(env['QUERY_STRING'].to_s.bytesize)
+        x[0] << 12
+        [200, {}, [x[1][0][1].to_s, '/', x[1].length.to_s, '/', y[0][1].to_s, '/', y[1].length.to_s]]
+      end
+    RUBY
+      stats = manifest.dig('pure_summaries', 'memoized_writes')
+      raise "fresh graph not joined: #{stats}" unless stats['residual_branches'] >= 2 && stats['hits'].positive?
+    end
+
+    StaticRackChecks.compare('residual-fields', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+      def initialize
+        @base = 9
+      end
+      def record(text)
+        if text.empty?
+          @price = @base
+          @sale = false
+        else
+          @price = text.bytesize + @base
+          @sale = true
+        end
+        @price + 1
+      end
+      def call(env)
+        result = record(env['PATH_INFO'].to_s)
+        [200, {}, [result.to_s, '/', @price.to_s, '/', @sale.to_s]]
+      end
+    RUBY
+      stats = manifest.dig('pure_summaries', 'memoized_writes')
+      raise "missing residual field values: #{stats}" unless stats['residual_branches'].positive?
+    end
+
+    StaticRackChecks.compare('residual-resume', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+      def initialize
+        @base = 7
+        @count = 0
+      end
+      def total(n)
+        @count += 1
+        row = [n + @base]
+        @saved = row
+        raise 'empty' if n == 0
+        row << n
+        row[0]
+      end
+      def call(env)
+        begin
+          value = total(env['PATH_INFO'].bytesize)
+        rescue RuntimeError
+          value = @saved[0]
+        ensure
+          @count += 10
+        end
+        [200, {}, [value.to_s, '/', @count.to_s, '/', @saved.length.to_s]]
+      end
+    RUBY
+      stats = manifest.dig('pure_summaries', 'memoized_writes')
+      raise "missing residual continuation: #{stats}" unless stats['residual_resumes'].positive?
+    end
+  end
+
   def self.check_partial_evaluation
     cases = [['', 'abc'], ['x', ''], ['abc', 'xy']]
     # The first write is unrelated to any initializer. A different return
@@ -3035,6 +3303,10 @@ module StaticCoreChecks
     check_weak_cache
     check_memoized_writes
     check_partial_evaluation
+    check_residual_programs
+    check_residual_joins
+    check_residual_host
+    check_residual_boundary
     responses = [['', ''], ['x', 'text', nil, 'yes']]
     StaticRackChecks.compare('core-class-guards-and-arguments', responses, oracle: :cruby, body: <<~'RUBY')
       class ParentMatcher

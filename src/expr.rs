@@ -1,4 +1,6 @@
 //! Interned, source-derived expressions. No request samples enter this arena.
+mod residual;
+pub(crate) use residual::Scalar;
 use crate::{ids::ExprId, value::Value};
 use hashbrown::HashTable;
 use serde::{Deserialize, Serialize};

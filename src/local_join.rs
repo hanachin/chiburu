@@ -274,6 +274,30 @@ fn forward_join(frame: &Activation, limit: usize) -> Option<usize> {
         |pc| forward_step(frame, pc))
 }
 
+// The control proof and the live-in mask are identical for local folding
+// and partial evaluation. Each supplies its own policy for merging values.
+pub(crate) fn join_registers(
+    a: &mut Activation, b: &Activation, live: &num_bigint::BigUint,
+    mut merge: impl FnMut(usize, &Value, &Value) -> Option<Value>,
+) -> Option<()> {
+    if !std::rc::Rc::ptr_eq(&a.identity, &b.identity) || a.pc != b.pc
+        || a.handled != b.handled || a.exception_contexts != b.exception_contexts
+        || a.inherited_exception != b.inherited_exception || a.fresh_split != b.fresh_split
+        || a.registers.len() != b.registers.len()
+    {
+        return None;
+    }
+    for (index, register) in a.registers.iter_mut().enumerate() {
+        *register = if live.bit(index as u64) {
+            merge(index, register, &b.registers[index])?
+        } else {
+            Value::Nil
+        };
+    }
+    a.visits.merge_max(&b.visits);
+    Some(())
+}
+
 struct Predicate<'a> {
     original: &'a Value,
     test: &'a Value,
@@ -412,24 +436,15 @@ impl ForwardRegion {
         let stores = join_fields(m, predicate.test, &mut yes, &no)?;
         let a = yes.stack.last_mut()?;
         let b = no.stack.last()?;
-        if a.handled != b.handled || a.exception_contexts != b.exception_contexts
-            || a.inherited_exception != b.inherited_exception || a.fresh_split != b.fresh_split
-        {
-            return None;
-        }
-        for (index, register) in a.registers.iter_mut().enumerate() {
-            let right = &b.registers[index];
-            *register = if !live.before[stop].bit(index as u64) {
-                Value::Nil
-            } else if register == &yes_original[index] && right == &no_original[index] {
-                frame.registers[index].clone()
-            } else if let Some((_, _, stored)) = stores.iter().find(|(x, y, _)| x == register && y == right) {
-                stored.clone()
+        join_registers(a, b, &live.before[stop], |index, left, right| {
+            if left == &yes_original[index] && right == &no_original[index] {
+                Some(frame.registers[index].clone())
+            } else if let Some((_, _, stored)) = stores.iter().find(|(x, y, _)| x == left && y == right) {
+                Some(stored.clone())
             } else {
-                merge_value(m, predicate.test, register, right)?
-            };
-        }
-        a.visits.merge_max(&b.visits);
+                merge_value(m, predicate.test, left, right)
+            }
+        })?;
         yes.counts.instructions = yes.counts.instructions.max(no.counts.instructions);
         Some(yes)
     }

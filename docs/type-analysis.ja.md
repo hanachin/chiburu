@@ -128,9 +128,50 @@ end
 
 `@table ||= build` や早期リターンで書いた遅延初期化でも、実際に通った経路の戻り値と書き込みを一緒に扱います。[結果のグラフ](../src/memo_summaries/graph.rs)は呼び出しごとに引数を結び直し、新しいオブジェクトを確保してから参照をつなぎます。これで循環と別名を保ち、同じリクエストで再度呼ぶと更新済みのフィールドを参照できます。
 
-この仕組みで引数として残せるのは範囲を確認できた整数と真偽値です。リクエスト中に作った通常のインスタンスも、状態を再現でき、変更や外部への参照の持ち出しがない場合は読み取りに使えます。実行時に分かれる制御、例外を起こし得る演算、メソッドや定数の変更など、前提を確認できない呼び出しは通常の解析に戻します。[TLC の有限モデル](../spec/NativePartialEvaluation.tla)で依存先の変更、引数の再束縛、生成したオブジェクトの同一性を検査します。
+### 部分評価から残余コードへ
+
+リクエストが届くまで決まらない処理を**残余コード**と呼びます。例えば、数量が 0 なら基本料金だけを返し、それ以外では時刻も取得するメソッドを考えます。
+
+```ruby
+def quote(n)
+  @count += 1
+  amount = n + @base
+  return amount if n == 0
+  amount + Time.now.to_i
+end
+```
+
+`@base` が 7 なら、[部分評価器](../src/memo_summaries/residual.rs)は `n + 7` という式と `@count` の更新を記録できます。時刻を読むのは 0 以外のときだけです。分岐直前の命令位置と、その先で使うレジスタを保存し、[通常の記号実行](../src/symbolic.rs)がその位置から解析を続けます。これで `@count` を二重に増やさず、時刻取得と例外の経路を元の位置に残せます。この引き継ぎはコンパイル中に行います。Wasm にバイトコードの実行器を持ち込む必要はありません。
+
+```mermaid
+flowchart TD
+    Probe["既知の値と実行時引数で部分評価"] --> Join{"両方の枝を安全に式にできるか"}
+    Join -->|はい| Select["同じ条件でレジスタとフィールドの値を選ぶ"]
+    Select -->|共通の続きがある| Once["合流点から一度だけ解析"]
+    Once --> Probe
+    Join -->|いいえ| Cut{"途中までの状態を再現できるか"}
+    Cut -->|はい| Resume["更新と生きたレジスタを復元"]
+    Cut -->|いいえ| Entry["元の呼び出しから解析"]
+    Resume --> Graph["通常の記号実行で分岐・外部呼び出し・例外を記録"]
+    Entry --> Graph
+    Select -->|両側とも終了| Result["戻り値を選ぶ"]
+    Result --> Plan["Plan から Wasm を生成"]
+    Graph --> Plan
+```
+
+例えば `amount = n > 1 ? @rate * n : @base` の後で時刻を読む場合、[制御フローの解析](../src/block_flow.rs)が両側から到達する最初の共通命令を探します。部分評価はその手前で両側を止め、[通常解析と同じ規則](../src/local_join.rs)で、そこで必要なレジスタを合流させます。続きの解析は一度で済み、時刻を読む直前で通常の記号実行に渡せます。片側だけを評価した状態から再開することはありません。
+
+両方の枝が例外や外部への作用を伴わず、参照関係、フィールドの有無と順序、配列の長さや Hash のキーも一致すれば、異なるスカラー値を条件式で選べます。例えば `n == 1` が成り立つ枝では、[整数範囲の解析](../src/integer_limits.rs)で `7 * n` を 7 にできます。この前提はほかの枝や呼び出し元には引き継ぎません。片方でしか読まないフィールドも依存先です。途中までを再利用するときは、その地点までの依存先を照合し、続きの読み書きは呼び出し元の状態で解析します。
+
+引数には範囲が分かる整数、真偽値、エンコーディングが分かる文字列や `nil` を取り得る文字列を使えます。共有先から変更され得る文字列の読み取りは実行順を保てる通常の解析に任せます。リクエスト中に生成したインスタンスは、状態を再現でき、変更も参照の持ち出しもない場合に読み取りに使えます。両側を調べている未合流の分岐は最大 8 段です。合流後に続く分岐は同じ深さで調べます。探索全体には命令数の上限があります。途中から再開できるのは、対象メソッド内でブロックや例外ハンドラの復元が要らない地点です。再開できる地点もなければ、元の呼び出しから解析します。
+
+[TLC の有限モデル](../spec/NativePartialEvaluation.tla)では、引数と依存先を変えたときの戻り値、生成したオブジェクトの同一性、例外までに残った更新、外部呼び出しの回数と順序を直接実行と照合します。
+
+[合流のモデル](../spec/NativeResidualJoin.tla)では、連続する三つの分岐を左右どちらから調べてもレジスタとフィールドが直接実行と一致し、合流できた区間の続きを一度だけ解析することを検査します。
 
 ### リクエスト中の生成と書き込みを部分評価する
+
+[部分評価の結果](../src/memo_summaries/graph.rs)と[ブロック内の更新](../src/block_reuse/effects/plan.rs)は、[共通の残余プログラム](../src/residual.rs)で値の定義とフィールドへの書き込みを表します。書き込み先と値は、既知の値かプログラム内のスロットで指定します。スロットは適用ごとに結び直すので、呼び出しごとに新しいオブジェクトを作れます。[移動できる式](../src/expr/residual.rs)は呼び出し側の式に組み直し、書き込みは順序を保って反映します。
 
 ```ruby
 def attach(item)
@@ -461,7 +502,7 @@ p specializations: bodies.size, visits: bodies.sum { |f| f.fetch("instruction_vi
 | `execution_backend`、`entry_fallback`、`runtime_dynamic_imports` | まず実行方式を確認します。`--auto` では静的解析が処理を扱えない場合や解析予算を超えた場合に [src/returning_boundary/](../src/returning_boundary/) で別の実行方式を検討します。通常のホスト呼び出しは `host_imports` に記録されます。 |
 | `native_admission` | `passes` は採用した判定ラウンド内のパス数、`fields.reads` と `fields.writes` は読み書きの経路です。`projection_retries` と `environment_batches` から依存を補った状況が分かります。 |
 | `pure_summaries.source_intervals` | `sites` は使った区間の開始位置の数、`uses` は初回を含む適用回数、`source_instructions` は適用した区間に含まれる元の命令数の合計です。ほかのまとめ読みと重なるため、削減した訪問数とは一致しません。 |
-| `pure_summaries.memoized_writes` | 解析中の適用回数が `uses`、以前の計算を使えた回数が `hits` です。`residual_uses` は実行時引数を伴う適用、`disjoint_uses` は別のフィールドへの書き込みがあっても適用できた回数、`context_misses` は依存関係の照合で見送った回数です。 |
+| `pure_summaries.memoized_writes` | 解析中の適用回数が `uses`、以前の計算を使えた回数が `hits` です。`residual_uses` は実行時引数を伴う適用、`residual_branches` は適用時に式にまとめた分岐の延べ数、`residual_joins` はそのうち共通の続きに合流した延べ数、`residual_resumes` は途中から通常の解析を再開した回数です。`disjoint_uses` は別のフィールドへの書き込みがあっても適用できた回数、`context_misses` は依存関係の照合で見送った回数です。 |
 | `native_recursive_functions[]` | `record` ごとに `arguments`、`instance_projection`、`environment_dependencies`、`return_types`、`exceptions`、`fixed_point_passes` を比較できます。`forwarded_exception_cause` があれば、原因の型を呼び出し元に残した引数の添字（0 始まり）です。解析上の関数と最終 Wasm の関数は一対一に対応しません。 |
 | `control_nodes` と `emitted_control_nodes`、`expression_nodes` と `live_expression_nodes` | 解析で作ったグラフと出力に必要な部分の規模を比較できます。[src/cfg_sharing.rs](../src/cfg_sharing.rs) では同一の後続処理を共有します。 |
 | `emission_optimization.field_storage` | `scalar_cells` と `addressed_cells` は格納を簡約した共有セルの生成箇所数、`omitted_fields` は省いた項目数です。`projected_hashes` と `projected_lists` は、固定位置に値を格納する Hash とホストの行リストの生成箇所数です。 |

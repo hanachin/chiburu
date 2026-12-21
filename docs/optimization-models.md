@@ -91,6 +91,8 @@ TLC explores the finite states defined by each model's `Init` and `Next`. For ex
 | --- | --- | --- |
 | [Repeated analysis](../src/application.rs) | `NativeRecursiveDiscovery`, `request-discovery`, `check_analysis_algorithms_tlc` | Restarts, branches, resumption, heap strings and demand propagation. Counts visits, passes, required fields and estimated work |
 | [Input partitions](../src/recursive_methods/input_sets/minimum.rs) | `check_graph_partition_tlc`, `check_partition_search_tlc` | Aliases, cycles, comparisons, column capacity and search budget. Counts specializations, cell probes and replay work |
+| [Partial evaluation and resumption](../spec/NativePartialEvaluation.tla) | `check_pure_summaries_tlc` | Dependency changes, fresh identities, writes before exceptions and order of external calls |
+| [Joining branches](../spec/NativeResidualJoin.tla) | `check_pure_summaries_tlc` | Registers and fields across successive branches, cut position on incompatible shapes and visits to common continuations |
 | [Local allocations and writes](../spec/NativeLocalEffects.tla) | `check_pure_summaries_tlc` | Two calls that may alias, lazy allocation, prior values, shared identity, frozen receivers and dispatch changes |
 | [Nested allocations and staged writes](../spec/NativeStagedEffects.tla) | `check_pure_summaries_tlc` | Child-to-parent references, reads through aliases of fields and Hash entries, and the updates preceding a frozen store |
 | [Effects across a call](../spec/NativeEffectIntervals.tla) | `check_pure_summaries_tlc` | Resumption, alias writes, missing keys versus nil values, method overrides, frozen objects and exceptional exits |

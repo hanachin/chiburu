@@ -4,21 +4,9 @@
 use super::{recipes, Access, Action, Call, Failure, Machine, Node, Rc, Recipe, Stats, Types, Value};
 use crate::{dynamic::verify, projection_reads::dependencies::stable_dispatch};
 
-#[derive(Clone, PartialEq)]
-enum Reference {
-    Current(Value),
-    Fresh(usize),
-}
+use crate::residual::{Operand as Reference, Program};
 
 impl Reference {
-    fn current(&self) -> Option<&Value> {
-        match self { Self::Current(v) => Some(v), Self::Fresh(_) => None }
-    }
-
-    fn resolve(&self, values: &[Value]) -> Value {
-        match self { Self::Current(v) => v.clone(), Self::Fresh(i) => values[*i].clone() }
-    }
-
     fn checked(m: &Machine, v: Value) -> Option<Self> {
         if crate::request_environment::shared(&v).is_some()
             || !crate::decimal_integer::already_exact(&m.expressions.borrow(), &v)
@@ -55,8 +43,7 @@ fn token(m: &Machine, key: &Value) -> Option<crate::hash_constructor::Key> {
 
 #[derive(Default)]
 struct Effects {
-    allocations: Vec<Allocation>,
-    writes: Vec<(Reference, String, Reference)>,
+    program: Program<Allocation>,
     stats: Stats,
     array_edit: Option<(Value, Vec<Value>)>,
     pending: Option<Ordered>,
@@ -85,16 +72,14 @@ pub(super) struct Plan {
 
 impl Effects {
     fn allocate(&mut self, allocation: Allocation) -> Reference {
-        let reference = Reference::Fresh(self.allocations.len());
-        self.allocations.push(allocation);
-        reference
+        self.program.define(allocation)
     }
 
     fn instance(&self, m: &Machine, receiver: &Reference) -> Option<String> {
         match receiver {
             Reference::Current(v) if m.state.object(v).ok()?.kind == "Instance" && m.resolve(v) == *v =>
                 m.world.owner(v, &m.state).ok(),
-            Reference::Fresh(i) => match &self.allocations[*i] {
+            Reference::Slot(i) => match &self.program.nodes[*i] {
                 Allocation::Instance(class) => Some(class.clone()),
                 _ => None,
             },
@@ -129,15 +114,15 @@ impl Effects {
             }
         }
         if let Some(value) = write {
-            self.writes.push((target.clone(), name.to_owned(), value.clone()));
+            self.program.store(target.clone(), name.to_owned(), value.clone());
             return Some(value.clone());
         }
-        if let Some((_, _, value)) = self.writes.iter().rev().find(|(r, f, _)| r == target && f == name) {
+        if let Some(value) = self.program.latest(target, name) {
             return Some(value.clone());
         }
         match target {
             Reference::Current(v) => Reference::checked(m, super::super::plain_field(m, v, name)?),
-            Reference::Fresh(_) => Some(Reference::Current(Value::Nil)),
+            Reference::Slot(_) => Some(Reference::Current(Value::Nil)),
         }
     }
 
@@ -189,7 +174,7 @@ impl Effects {
             } else {
                 // The predicate can inspect a table through any alias. Never
                 // consult the entry heap past a staged update it could observe.
-                if !self.stores.is_empty() || self.writes.iter().any(|(r, _, _)| r == target) {
+                if !self.stores.is_empty() || self.program.writes.iter().any(|(r, _, _)| r == target) {
                     return None;
                 }
                 let result = crate::read_predicates::evaluate(m, rid, target.current()?)?;
@@ -224,12 +209,12 @@ impl Effects {
                 }
                 Some(o)
             }
-            Reference::Fresh(i) if matches!(&self.allocations[*i], Allocation::Hash(items) if items.is_empty()) => None,
+            Reference::Slot(i) if matches!(&self.program.nodes[*i], Allocation::Hash(items) if items.is_empty()) => None,
             _ => return None,
         };
         let key_value = match key {
             Reference::Current(v) => v.clone(),
-            Reference::Fresh(i) => match &self.allocations[*i] {
+            Reference::Slot(i) => match &self.program.nodes[*i] {
                 Allocation::String(bytes) => Value::Bytes(bytes.clone()),
                 _ => return None,
             },
@@ -305,7 +290,7 @@ impl Effects {
 
     fn saved_key(&mut self, m: &Machine, key: &Value) {
         if matches!(key, Value::Saved(_)) && m.resolve(key) == *key {
-            self.allocations.push(Allocation::SavedString(key.clone()));
+            self.program.nodes.push(Allocation::SavedString(key.clone()));
         }
     }
 
@@ -316,8 +301,8 @@ impl Effects {
         if m.iterator_append_target.is_some() || m.array_callback_depth != 0 || self.array_edit.is_some()
         { return None; }
         verify(m, "Array", name, false).ok()?;
-        if let Reference::Fresh(i) = target {
-            let Allocation::Array(items) = &mut self.allocations[*i] else { return None };
+        if let Reference::Slot(i) = target {
+            let Allocation::Array(items) = &mut self.program.nodes[*i] else { return None };
             if name == "dup" { return None; }
             self.stats.array_edits += 1;
             return Some(if items.is_empty() { Reference::Current(Value::Nil) }
@@ -367,7 +352,7 @@ impl Effects {
         let child = self.allocate(Allocation::Instance(name.to_string()));
         // Different paths may have already staged writes to their arguments.
         // Roll back only that suffix. Failed paths still consume the budget.
-        let start = (self.allocations.len(), self.writes.len(), self.stores.len());
+        let start = (self.program.nodes.len(), self.program.writes.len(), self.stores.len());
         let counts = self.stats;
         for path in paths.iter() {
             let start_expr = m.expressions.borrow().nodes.len();
@@ -378,8 +363,8 @@ impl Effects {
             }
             m.expressions.borrow_mut().truncate(start_expr);
             self.pending = None;
-            self.allocations.truncate(start.0);
-            self.writes.truncate(start.1);
+            self.program.nodes.truncate(start.0);
+            self.program.writes.truncate(start.1);
             self.stores.truncate(start.2);
             self.stats = counts;
         }
@@ -456,7 +441,7 @@ impl Effects {
                 Node::Pipeline { receiver, pipeline } => {
                     // A callback must observe all earlier writes. Leave the
                     // method in its own frame if this plan has pending edits.
-                    if self.array_edit.is_some() || !self.writes.is_empty() || !self.stores.is_empty()
+                    if self.array_edit.is_some() || !self.program.writes.is_empty() || !self.stores.is_empty()
                     { return None; }
                     let result = pipeline.bind(m, rid, slots[*receiver].current()?)?;
                     pipeline.record(&mut self.stats);
@@ -569,7 +554,7 @@ impl Plan {
         // publishes the candidate continuation and its ordered operations.
         if let Some(candidate) = &mut effects.backup { std::mem::swap(m, candidate); }
         if let Some(result) = result {
-            if !open || !effects.allocations.iter().any(|a| matches!(a, Allocation::SavedString(_) | Allocation::FrozenCopy(_))) {
+            if !open || !effects.program.nodes.iter().any(|a| matches!(a, Allocation::SavedString(_) | Allocation::FrozenCopy(_))) {
                 return Some(Self { effects: std::mem::take(effects), result });
             }
         }
@@ -609,7 +594,7 @@ impl Plan {
 
 impl Effects {
     fn perform(&mut self, m: &mut Machine, access: Ordered, slots: &mut [Reference]) -> Result<Value, Failure> {
-        if self.open && self.allocations.iter().any(|a| matches!(a, Allocation::SavedString(_))) {
+        if self.open && self.program.nodes.iter().any(|a| matches!(a, Allocation::SavedString(_))) {
             return Err("saved key needs source materialization".into());
         }
         if let Ordered::Hash { key: Reference::Current(key @ Value::Saved(_)), .. } = &access {
@@ -632,7 +617,7 @@ impl Effects {
         let values = self.commit_heap(m)?;
         if !values.is_empty() {
             for reference in slots.iter_mut().chain(self.outputs.iter_mut().map(|(_, r)| r)) {
-                if let Reference::Fresh(i) = reference { *reference = Reference::Current(values[*i].clone()); }
+                if let Reference::Slot(i) = reference { *reference = Reference::Current(values[*i].clone()); }
             }
         }
         let (result, action) = match access {
@@ -671,12 +656,12 @@ impl Effects {
     }
 
     fn commit_heap(&mut self, m: &mut Machine) -> Result<Vec<Value>, Failure> {
-        let allocations = std::mem::take(&mut self.allocations);
-        let writes = std::mem::take(&mut self.writes);
+        let mut program = std::mem::take(&mut self.program);
+        let allocations = std::mem::take(&mut program.nodes);
         let stores = std::mem::take(&mut self.stores);
         let stats = &mut self.stats;
         stats.hash_writes += stores.len();
-        stats.field_writes += writes.len();
+        stats.field_writes += program.writes.len();
         stats.fresh_values += allocations.len();
         let mut values = Vec::with_capacity(allocations.len());
         for allocation in allocations {
@@ -709,13 +694,8 @@ impl Effects {
             };
             values.push(value);
         }
-        // Preserve insertion order for instance_variables. Consecutive writes
-        // to one receiver cost one persistent-state update.
-        for group in writes.chunk_by(|a, b| a.0 == b.0) {
-            let target = group[0].0.resolve(&values);
-            m.state = m.state.update_ivars(&target, group.iter().map(|(_, k, v)| (k, v.resolve(&values))))?;
-        }
-        m.counts.heap_writes += writes.len() as u64;
+        program.publish(m, &values)?;
+        m.counts.heap_writes += program.writes.len() as u64;
         for store in stores {
             m.store_local_key(&store.target.resolve(&values), store.key.resolve(&values), store.value.resolve(&values))?;
         }

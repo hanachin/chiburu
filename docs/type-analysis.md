@@ -128,9 +128,50 @@ Ordinary method analysis and partial evaluation [observe the same field operatio
 
 For lazy initialization written with `@table ||= build` or an early return, the probe records the return value and writes along the path it took. The [result graph](../src/memo_summaries/graph.rs) binds each call's operands and allocates fresh objects before connecting their references. This preserves cycles and aliases. A later call in the same request sees the updated field.
 
-The probe can leave bounded integer and boolean arguments for runtime. It can also borrow a reproducible graph of ordinary request-local instances if they remain unchanged and their references do not escape. Runtime branches, operations that may raise, and changes to methods or constants can prevent reuse. In that case the analyzer processes the original call. A [bounded TLC model](../spec/NativePartialEvaluation.tla) checks dependency changes, argument rebinding and fresh identities.
+### From partial evaluation to residual code
+
+**Residual code** is the work that remains until a request arrives. Consider a method that reads the clock only when the quantity is nonzero.
+
+```ruby
+def quote(n)
+  @count += 1
+  amount = n + @base
+  return amount if n == 0
+  amount + Time.now.to_i
+end
+```
+
+With `@base` initialized to 7, the [partial evaluator](../src/memo_summaries/residual.rs) records the expression `n + 7` and the update to `@count`. It saves the instruction position before the branch and the registers needed from that point on. [Symbolic execution](../src/symbolic.rs) resumes there, so the increment happens once and the clock read and its exceptional edge stay inside the nonzero arm. This handoff happens at compile time. The Wasm module needs no bytecode interpreter for it.
+
+```mermaid
+flowchart TD
+    Probe["Evaluate with known values and runtime parameters"] --> Join{"Can both arms safely become expressions?"}
+    Join -->|Yes| Select["Select registers and fields with the same condition"]
+    Select -->|Common continuation| Once["Analyze the suffix once from the join"]
+    Once --> Probe
+    Join -->|No| Cut{"Can we reproduce the prefix state?"}
+    Cut -->|Yes| Resume["Restore writes and live registers"]
+    Cut -->|No| Entry["Analyze from the original call"]
+    Resume --> Graph["Record branches, external calls and exceptional edges"]
+    Entry --> Graph
+    Select -->|Both arms return| Result["Select the return value"]
+    Result --> Plan["Emit Wasm from the Plan"]
+    Graph --> Plan
+```
+
+Consider a clock read after `amount = n > 1 ? @rate * n : @base`. The [control-flow analysis](../src/block_flow.rs) finds the first instruction common to the two paths. The partial evaluator stops both arms there and uses the [same live-register merge](../src/local_join.rs) as ordinary analysis. It visits the continuation once and can hand off to symbolic execution immediately before the clock read. A partially explored arm can never supply a restart point.
+
+When both arms are free of external effects and exceptions, the compiler can select between scalar values if reference edges, field presence and order, array lengths and Hash keys agree. For example, [integer interval analysis](../src/integer_limits.rs) folds `7 * n` to 7 on the arm where `n == 1`. This fact stays local to that arm. A field read by just one arm still contributes a dependency. A reusable prefix carries only its own dependencies. The analyzer checks later reads and writes against the caller's state when it resumes.
+
+Runtime parameters include bounded integers, booleans and strings with a known encoding, including optional strings. Reads of potentially shared mutable string content stay in the ordered control graph. The probe can borrow a reproducible graph of ordinary request-local instances if they remain unchanged and no references escape. Up to eight unresolved branches can be nested. Sequential branches reuse the same depth after each join. An instruction budget bounds the whole probe. Resumption requires the outer frame of the probed method and no block or exception handler to reconstruct. If there is no safe point to resume, analysis starts from the original call.
+
+A [bounded TLC model](../spec/NativePartialEvaluation.tla) compares return values, fresh identities, updates visible on exceptions and the number and order of external calls against direct execution as arguments and dependencies change.
+
+The [join model](../spec/NativeResidualJoin.tla) explores three successive diamonds in either arm order. It checks register and field values against direct execution and counts one visit to the continuation of each successful join.
 
 ### Partially evaluating request-local allocations and writes
+
+[Call summaries](../src/memo_summaries/graph.rs) and [block updates](../src/block_reuse/effects/plan.rs) use the [same residual program](../src/residual.rs) for value definitions and field writes. A destination or value can be a known value or a slot in the program. Each application binds slots anew, so temporary object identities stay local to a call. The analyzer rebuilds [movable expressions](../src/expr/residual.rs) in the caller's arena and commits field writes in order.
 
 ```ruby
 def attach(item)
@@ -461,7 +502,7 @@ Build with `CHIBURU_STATIC_VERBOSE=1` to trace changes in the number of exceptio
 | `execution_backend`, `entry_fallback`, `runtime_dynamic_imports` | Check the backend first. With `--auto`, a static analysis refusal or exhausted budget can lead to another execution strategy in [src/returning_boundary/](../src/returning_boundary/). Ordinary host calls appear in `host_imports`. |
 | `native_admission` | `passes` counts passes in the selected admission round. `fields.reads` and `fields.writes` record paths. `projection_retries` and `environment_batches` describe work to supply missing dependencies. |
 | `pure_summaries.source_intervals` | `sites` counts distinct start positions used. `uses` includes the first application. `source_instructions` totals the source lengths of those applications. Other transfers can already combine instructions, so this total differs from visits saved. |
-| `pure_summaries.memoized_writes` | `uses` counts applications during analysis and `hits` counts applications of cached proofs. `residual_uses` counts applications with runtime arguments, `disjoint_uses` counts applications despite writes to unrelated fields, and `context_misses` counts failed dependency checks. |
+| `pure_summaries.memoized_writes` | `uses` counts applications during analysis and `hits` counts applications of cached proofs. `residual_uses` counts applications with runtime arguments. `residual_branches` counts branches combined into expressions across those applications. `residual_joins` counts the subset merged at a common continuation. `residual_resumes` counts resumptions from a prefix. `disjoint_uses` counts applications despite writes to unrelated fields, and `context_misses` counts failed dependency checks. |
 | `native_recursive_functions[]` | Compare `arguments`, `instance_projection`, `environment_dependencies`, `return_types`, `exceptions`, and `fixed_point_passes` by `record`. When present, `forwarded_exception_cause` is the zero-based index of the argument whose cause type stays with the caller. Analysis functions need not correspond one-to-one to final Wasm functions. |
 | `control_nodes` and `emitted_control_nodes`, `expression_nodes` and `live_expression_nodes` | Compare the graph constructed during analysis with the portion needed for emission. [src/cfg_sharing.rs](../src/cfg_sharing.rs) shares identical continuations. |
 | `emission_optimization.field_storage` | `scalar_cells` and `addressed_cells` count allocation sites for simplified cells. `omitted_fields` counts the fields removed. `projected_hashes` and `projected_lists` count Hash and host row list sites with fixed field positions. |

@@ -2,13 +2,12 @@
 EXTENDS Naturals, Sequences
 CONSTANT Fault
 
-\* The saved receiver has two paths to the same settings object. A probe
-\* observes rate, writes cache, and returns a fresh pair containing a
-\* residual expression. Compare two invocations with independent inputs.
+\* A prefix writes the cache, then either returns or calls a service twice.
+\* The two paths to settings alias. Only the nonzero arm observes rate.
 VARIABLES edit, quantity, step, actual, expected
 vars == <<edit, quantity, step, actual, expected>>
 
-Initial == [rate |-> 2, trace |-> 0, cache |-> 0]
+Initial == [rate |-> 2, trace |-> 0, cache |-> 0, count |-> 0]
 Init ==
     /\ edit \in {"none", "trace", "alias.rate", "cache", "method", "raise"}
     /\ quantity \in [1..2 -> 0..2]
@@ -21,11 +20,22 @@ Edit(h) ==
       [] edit = "cache" -> [h EXCEPT !.cache = 7]
       [] OTHER -> h
 
-\* Allocation identity is observable both within and between invocations.
-Result(h, n, id, rate, raises) ==
-    IF raises THEN <<"raised", h>>
-    ELSE LET v == IF h.cache # 0 THEN h.cache ELSE rate * n
-         IN <<id, id, v, [h EXCEPT !.cache = v]>>
+\* The caller can observe allocation identity, writes before exceptions,
+\* service order, and whether the short path performed any external read.
+Direct(h, n, id, rate, raises) ==
+    LET v == IF h.cache # 0 THEN h.cache ELSE IF n = 0 THEN 1 ELSE rate * n
+        saved == [h EXCEPT !.cache = v, !.count = @ + 1]
+    IN CASE n = 0 -> <<id, id, v, saved, <<>>>>
+         [] raises -> <<"raised", saved, <<"first">>>>
+         [] OTHER -> <<id, id, v, saved, <<"first", "second">>>>
+
+Residual(h, n, id, raises) ==
+    LET selected == IF n = 0 /\ Fault # "wrong-arm" THEN 1 ELSE Initial.rate * n
+        saved == [h EXCEPT !.cache = selected, !.count = @ + (IF Fault = "repeat-prefix" THEN 2 ELSE 1)]
+        events == IF Fault = "reverse-effects" THEN <<"second", "first">> ELSE <<"first", "second">>
+    IN CASE n = 0 -> <<id, id, selected, saved, IF Fault = "speculate" THEN events ELSE <<>>>>
+         [] raises /\ Fault # "drop-raise" -> <<"raised", saved, <<"first">>>>
+         [] OTHER -> <<id, id, selected, saved, events>>
 
 Run ==
     /\ step \in 1..2
@@ -36,11 +46,10 @@ Run ==
            reuse == /\ (h.rate = Initial.rate \/ Fault = "ignore-alias")
                     /\ (h.cache = Initial.cache \/ Fault = "ignore-write")
                     /\ (~changed \/ Fault = "ignore-dispatch")
-                    /\ (~raises \/ Fault = "drop-raise")
-           direct == Result(h, quantity[step], step, rate, raises)
+           direct == Direct(h, quantity[step], step, rate, raises)
            operand == IF Fault = "first-argument" THEN quantity[1] ELSE quantity[step]
            identity == IF Fault = "share-fresh" THEN 1 ELSE step
-           replay == Result([h EXCEPT !.cache = 0], operand, identity, Initial.rate, FALSE)
+           replay == Residual(h, operand, identity, raises)
        IN /\ actual' = Append(actual, IF reuse THEN replay ELSE direct)
           /\ expected' = Append(expected, direct)
     /\ step' = step + 1

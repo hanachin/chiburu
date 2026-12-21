@@ -767,6 +767,24 @@ impl Expressions {
         compare(other, interval, (limit, limit))
     }
 
+    // A conditional value can use the exact operand on the equality
+    // edge. The interval cache is local to that edge, even when the same
+    // expression is also live in the caller or the other arm.
+    pub(crate) fn integer_on_equality(&self, test: &Value, value: &Value) -> Option<Value> {
+        let Value::Dynamic { id, types: Types::BOOL } = test else { return None };
+        if !matches!(value, Value::Dynamic { types: Types::INT, .. }) { return None; }
+        let Expr::Apply { op: PureOp::Equal, args } = self.nodes.get(id.0 as usize)? else { return None };
+        let (id, n) = match args.as_slice() {
+            [Value::Dynamic { id, .. }, Value::Integer(n)] |
+            [Value::Integer(n), Value::Dynamic { id, .. }] => (*id, n.to_i128()?),
+            _ => return None,
+        };
+        // Equal erases type tags. interval only consults this entry for
+        // integer uses of the same expression ID.
+        let (lo, hi) = self.interval(value, 16, &mut HashMap::from([(id, (n, n))]))?;
+        (lo == hi && (MINIMUM..=MAXIMUM).contains(&lo)).then(|| Value::int(lo as i64))
+    }
+
     pub(crate) fn integer_interval(&self, value: &Value, limit: usize) -> Option<Interval> {
         self.interval(value, limit, &mut HashMap::new())
     }
@@ -955,6 +973,19 @@ fn byte_maximum(arena: &Expressions, value: &Value) -> i128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equality_folds_only_dependent_integer_payloads() {
+        let mut arena = Expressions::default();
+        let input = Expr::Parameter { encoding: None, valid: false, pair: None, private_pair: false };
+        let x = arena.fresh(input.clone(), Types::INT);
+        let y = arena.fresh(input, Types::INT);
+        let test = arena.apply(PureOp::Equal, vec![x.clone(), Value::int(3)], Types::BOOL);
+        let product = arena.apply(PureOp::Multiply, vec![Value::int(7), x], Types::INT);
+        assert_eq!(arena.integer_on_equality(&test, &product), Some(Value::int(21)));
+        assert_eq!(arena.integer_on_equality(&test, &y), None);
+        assert_eq!(arena.integer_interval(&product, 16), None);
+    }
 
     #[test]
     fn fold_bounds_include_intermediate_writes_and_reject_unbounded_steps() {
