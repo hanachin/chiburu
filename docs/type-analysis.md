@@ -81,7 +81,11 @@ rescue ArgumentError
 end
 ```
 
-When an expression cannot describe all the exits of an Array `map`, `collect` or `each` block, the analyzer can build an [ordered loop](../src/host_each.rs). The first analysis identifies writes to objects that already exist at the call site. [Loop state](../src/host_each/carry.rs) gives captured locals and existing instance variables slots for scalar values. Aliases of an initially empty Array or Hash can share a single runtime collection.
+When an expression cannot describe all the exits of an Array `map`, `collect` or `each` block, the analyzer can build an [ordered loop](../src/host_each.rs). The first analysis identifies writes to objects that already exist at the call site. [Loop state](../src/host_each/carry.rs) gives captured locals and instance variables slots for scalar values. Writes to an object captured at initialization belong to the current request. Aliases of an initially empty Array or Hash can share a single runtime collection.
+
+Suppose `writer.saved = s` in a block creates `@saved` for the first time. The loop carries the value and the presence of the field separately. Both an empty input and an assignment of `nil` leave a read of `@saved` returning `nil`. Only the assignment makes `instance_variable_defined?` return `true`. Every alias of the receiver uses the same slots.
+
+A field may receive a new type on a later iteration. For example, in `@previous = @current` followed by `@current = s`, the first assignment can copy a string only after the first trip. When the exit reveals another field or widens its possible values, the analyzer repeats the block with the wider input. It retains the original values for the empty input.
 
 The loop initializes the slots once, including for empty input. Each iteration reads a snapshot, executes the block and its `ensure` handlers, then commits the new values together. A raised exception transfers control to the caller with the changes made so far. A `break` targeting this iterator returns its operand. In either case the partial `map` result stays private. A temporary assignment followed by restoration may leave the original reference in place. Reads through another alias during the block still see the assignment.
 
@@ -387,6 +391,14 @@ This lowering handles methods taking one String or `nil` and mutating only local
 
 For example, `forwarded_values(header)&.[](:host)` returns `nil` for `host=a;bad=x` because Rack rejects the unknown name `bad`. The loop keeps scanning after the first `host`. Within a RubyState the generated code compares input encodings and bytes before reusing a private result. For request fields whose contents cannot change, a reference comparison replaces the byte comparison. Each successful lookup returns a fresh array and strings.
 
+### Object identity and field storage
+
+The analyzer tracks which references denote the same Ruby object and the values held in its fields. Once the call graph is known, [storage selection](../src/wasm/field_storage.rs) connects each actual argument to its formal parameter. It collects the observations required across the whole connected component, including recursive calls and nested blocks.
+
+- A compiler-owned cell represents a variable shared by several methods. If all callers refer to one cell created once per request, Wasm can hold its fields directly. Two instances using the same method or a fresh allocation on each loop iteration need distinct addresses. Both representations can omit unread fields among the value, presence flag and exception tag.
+- A Hash observed only through `[]` with known string keys can use one fixed slot per required key. The [host reply decoder](../src/wasm_host.rs) uses the same layout. For example, when a loop over D1 rows reads only `row["title"]`, the decoder validates every column in order and stores just the title. A missing column reads as `nil`.
+- Operations such as `key?`, enumeration, mutation and passing a Hash to an external consumer require the ordinary representation throughout the component. An unknown argument source also rules out a change of layout.
+
 ### Encodings of strings on the heap
 
 [src/heap_strings.rs](../src/heap_strings.rs) tracks the possible encodings of strings stored in shared arrays, hashes, function arguments and return values. If these facts narrow the possible encodings at a read, `heap_encoding_replay` can analyze the entry once more after convergence. The compiler accepts the result only if no unresolved dependencies remain and the observed encodings stay within the inferred bounds.
@@ -452,6 +464,7 @@ Build with `CHIBURU_STATIC_VERBOSE=1` to trace changes in the number of exceptio
 | `pure_summaries.memoized_writes` | `uses` counts applications during analysis and `hits` counts applications of cached proofs. `residual_uses` counts applications with runtime arguments, `disjoint_uses` counts applications despite writes to unrelated fields, and `context_misses` counts failed dependency checks. |
 | `native_recursive_functions[]` | Compare `arguments`, `instance_projection`, `environment_dependencies`, `return_types`, `exceptions`, and `fixed_point_passes` by `record`. When present, `forwarded_exception_cause` is the zero-based index of the argument whose cause type stays with the caller. Analysis functions need not correspond one-to-one to final Wasm functions. |
 | `control_nodes` and `emitted_control_nodes`, `expression_nodes` and `live_expression_nodes` | Compare the graph constructed during analysis with the portion needed for emission. [src/cfg_sharing.rs](../src/cfg_sharing.rs) shares identical continuations. |
+| `emission_optimization.field_storage` | `scalar_cells` and `addressed_cells` count allocation sites for simplified cells. `omitted_fields` counts the fields removed. `projected_hashes` and `projected_lists` count Hash and host row list sites with fixed field positions. |
 | `wasm_bytes` | This measures `application.wasm` at this stage. Measure `static/release/app.wasm` for the deployed size after further optimization. |
 
 See [tests/native_guards.rs](../tests/native_guards.rs) for type checks and branches in small instruction sequences, [validation/static_core_checks.rb](../validation/static_core_checks.rb) for comparisons with CRuby, and [validation/method_reanalysis_checks.rb](../validation/method_reanalysis_checks.rb) for checks on reanalysis reporting.

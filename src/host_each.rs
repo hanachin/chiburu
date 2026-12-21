@@ -592,7 +592,7 @@ pub(crate) fn ordered(
 fn analyze_loop_with_storage(
     m: &mut Machine, array: Value, block: &Value, target: Option<u64>, input_type: Types,
     encoding: Option<Encoding>, valid: bool, result: Value, method: &str, destination: usize,
-    input: Input, carry: carry::Carry,
+    input: Input, mut carry: carry::Carry,
 ) -> R<Step> {
     let shared_array_input = input != Input::Local;
     let hash_input = matches!(method, "Hash#each" | "Hash#each_key" | "Hash#each_value");
@@ -793,9 +793,8 @@ fn analyze_loop_with_storage(
             }
         }
     }
-    let outer_scope = m.expressions.borrow_mut().scope.replace(parameter);
     let mut pair_binding = None;
-    let plan = (|| {
+    let mut analyze = |m: &Machine, mut child: Machine, argument: Value, receiver: Value, carry: &carry::Carry| {
         // The line has a distinct String identity in each callback.
         let (mut argument, input_position) = if input_lines {
             let mut arena = m.expressions.borrow_mut();
@@ -852,9 +851,19 @@ fn analyze_loop_with_storage(
             child.flush()?;
         }
         Ok::<_, Failure>((crate::symbolic::analyze(child)?, entry, input_position, snapshot))
-    })();
-    m.expressions.borrow_mut().scope = outer_scope;
-    let (mut plan, entry, input_position, snapshot) = plan?;
+    };
+    let mut inputs = (child, argument, receiver);
+    let (mut plan, entry, input_position, snapshot) = loop {
+        let retry = carry.has_fields().then(|| inputs.clone());
+        let outer_scope = m.expressions.borrow_mut().scope.replace(parameter);
+        let result = analyze(m, inputs.0, inputs.1, inputs.2, &carry);
+        m.expressions.borrow_mut().scope = outer_scope;
+        let result = result?;
+        let Some(original) = retry else { break result };
+        if !carry.widen(m, &result.1, &result.0)? { break result; }
+        m.nested_analysis_visits += result.0.instruction_visits;
+        inputs = original;
+    };
     carry.check_integers(m, &entry, &plan)?;
     let (hash_effects, array_effects) = crate::effect_properties::callback_writes(&plan.nodes);
     if (map_in_place || reverse) && array_effects {

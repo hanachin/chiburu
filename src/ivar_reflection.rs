@@ -27,9 +27,13 @@ pub(crate) fn send(m: &mut Machine, receiver: &Value, owner: &str, method: &str,
         _ => return Ok(None),
     };
     let local_class = matches!(receiver, Value::Class(name) if crate::namespaces::is_local(m, name));
+    // Reads of initialized objects see the same request-local overlay as
+    // direct @ivar reads. Reflective writes still require a writable layout.
+    let saved_read = matches!(method, "instance_variable_get" | "instance_variable_defined?")
+        && matches!(receiver, Value::Saved(id) if m.world.objects[id]["kind"] == "Instance");
     // mruby Struct instances have no Ruby ivar table.
     let immediate = crate::struct_values::class(m, receiver)?.is_some() || matches!(receiver, Value::Nil | Value::Bool(_) | Value::Symbol(_) | Value::Integer(_) | Value::Float(_));
-    if !local_class && !immediate && !m.state.object(receiver).is_ok_and(|o| matches!(o.kind.as_str(), "Instance" | "Struct")) {
+    if !local_class && !saved_read && !immediate && !m.state.object(receiver).is_ok_and(|o| matches!(o.kind.as_str(), "Instance" | "Struct")) {
         return Ok(None);
     }
     verify(m, owner, method, implicit)?;
@@ -42,14 +46,36 @@ pub(crate) fn send(m: &mut Machine, receiver: &Value, owner: &str, method: &str,
     check_set_storage(m, receiver, &field)?;
     let result = match method {
         "instance_variable_get" if immediate => Value::Nil,
-        "instance_variable_get" => m.read_ivar(receiver, &field)?,
+        "instance_variable_get" => {
+            let binding = m.ivar_binding(receiver, &field)?;
+            if let Some((pointer, domain)) = crate::request_environment::shared(&binding) {
+                let (value, action) = crate::request_environment::read_field(m, pointer.clone(), domain);
+                return crate::arrays::returning_with_action(m, value, dest, action);
+            }
+            crate::ivar_decimal::read(m, crate::instance_projection::slot_value(&binding).clone())?
+        }
         "instance_variable_defined?" if immediate => Value::Bool(false),
         "instance_variable_defined?" if local_class => {
             let Value::Class(class) = receiver else { unreachable!() };
             Value::Bool(m.state.world_ivars.get(receiver).is_some_and(|fields| fields.contains_key(&field))
                 || m.world.classes[class.as_ref()]["ivars"].get(&field).is_some())
         }
-        "instance_variable_defined?" => m.local_ivar_presence(receiver, &field)?,
+        "instance_variable_defined?" => {
+            let binding = m.ivar_binding(receiver, &field)?;
+            if let Some((pointer, _)) = crate::request_environment::shared(&binding) {
+                let (value, action) = crate::request_environment::present_cell(m, pointer.clone());
+                return crate::arrays::returning_with_action(m, value, dest, Some(action));
+            }
+            if let Value::Saved(id) = receiver {
+                if m.state.world_ivars.get(receiver).is_some_and(|fields| fields.contains_key(&field)) {
+                    crate::instance_projection::slot_presence(&binding)
+                } else {
+                    Value::Bool(m.world.objects[id]["ivars"].get(&field).is_some())
+                }
+            } else {
+                m.local_ivar_presence(receiver, &field)?
+            }
+        }
         _ => {
             let remove = method == "remove_instance_variable";
             let missing = |m: &mut Machine| crate::namespaces::name_error(m, &field,

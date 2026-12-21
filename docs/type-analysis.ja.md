@@ -81,7 +81,11 @@ rescue ArgumentError
 end
 ```
 
-Array の `map`、`collect`、`each` のブロックに、式だけでは表せない書き込みや例外経路がある場合、[順序を保つループ](../src/host_each.rs)を生成できることがあります。最初の解析で、呼び出し前から存在するオブジェクトへの書き込みを調べます。[反復間で引き継ぐ状態](../src/host_each/carry.rs)として、捕捉したローカル変数や既存のインスタンス変数にはスカラー値の格納場所を用意します。最初は空の Array や Hash を複数の変数が参照している場合は、実行時にも同じコレクションを共有できます。
+Array の `map`、`collect`、`each` のブロックに、式だけでは表せない書き込みや例外経路がある場合、[順序を保つループ](../src/host_each.rs)を生成できることがあります。最初の解析で、呼び出し前から存在するオブジェクトへの書き込みを調べます。[反復間で引き継ぐ状態](../src/host_each/carry.rs)として、捕捉したローカル変数やインスタンス変数にはスカラー値の格納場所を用意します。初期化済みのオブジェクトへの書き込みも、リクエストごとの状態に保持します。最初は空の Array や Hash を複数の変数が参照している場合は、実行時にも同じコレクションを共有できます。
+
+例えば、ブロック内の `writer.saved = s` で初めて `@saved` が作られる場合、値と「定義済みか」を別々に引き継ぎます。反復が一度も実行されない場合と、`nil` を代入した場合は、どちらも読み取った値は `nil` です。`instance_variable_defined?` の結果は前者が `false`、後者が `true` です。別の変数が同じオブジェクトを指していれば、その変数を通した読み書きにも同じ格納場所を使います。
+
+例えば未定義の状態から `@previous = @current`、`@current = s` の順で更新すると、`@previous` に文字列が入るのは2回目以降です。出口で新たなフィールドや型が見つかると、反復の入口で使う型の範囲を広げてブロックを再解析します。反復が一度も実行されない経路には、元の値と定義状態を残します。
 
 入力が空でも初期値を一度設定します。各回の入口で読み取った値を保持し、ブロックと `ensure` を実行してから更新値をまとめて反映します。例外時は、それまでの変更を呼び出し側に引き継ぎます。この反復を抜ける `break` は指定された値を返します。どちらの場合も作りかけの `map` の結果は返しません。変数を一時的に書き換えてから同じ参照に戻す場合も、途中で別名を通して読み取った値は残ります。
 
@@ -387,6 +391,14 @@ Rack のミドルウェアや Sinatra のフィルターでも、解析器は呼
 
 例えば `forwarded_values(header)&.[](:host)` で `host=a;bad=x` を読むと、後続の未知の名前 `bad` があるため結果は `nil` です。最初の `host` が見つかっても解析を続けます。同じ RubyState 内で内部結果を再利用する際は、入力のエンコーディングとバイト列を照合します。内容が変化しないリクエストフィールドではバイト列の比較を参照の比較に置き換えます。該当する値があれば、呼び出しごとに新しい配列と文字列を作って返します。
 
+### オブジェクトの実体とフィールドの格納
+
+Ruby の解析では、同じオブジェクトを指す参照と、そのオブジェクトのフィールドの値を追跡します。Wasm にどの値を格納するかは、呼び出し先が決まった後に選べます。[格納方法の選択](../src/wasm/field_storage.rs)では、呼び出し元の実引数と呼び出し先の仮引数を結び、再帰呼び出しやブロックの中も含めて、つながったすべての参照が必要とする情報を集めます。
+
+- 複数のメソッドが読み書きする変数には、コンパイラ内部の共有セルを使います。リクエスト中に一度だけ作られ、どの呼び出し元からも同じセルを指す場合は、必要な値を直接保持できます。二つのインスタンスが同じメソッドを使う場合や、ループ内で毎回生成する場合はアドレスを分けます。どちらの場合も、値・定義状態・例外タグのうち、読み手のいる項目だけを格納できます。
+- Hash の利用が既知の文字列キーによる `[]` に限られるときは、キーごとに位置を決めて値を格納できます。[ホストの応答デコーダー](../src/wasm_host.rs)もこの配置を使います。例えば D1 の行を反復して `row["title"]` だけを読むときは、全列を順に検証し、タイトルの値だけを残します。列がなければ `nil` になります。
+- `key?`、列挙、更新や外部への受け渡しがある場合や、引数の由来をすべて確認できない場合は、該当する参照全体で通常の表現を使います。
+
 ### ヒープに格納した文字列のエンコーディング
 
 [src/heap_strings.rs](../src/heap_strings.rs) は、共有する配列や Hash、関数の引数・戻り値について、格納される文字列のエンコーディングを追跡します。読み出し時の候補を絞り込める場合は、収束後に `heap_encoding_replay` で一度だけ再解析します。新たな依存が未解決のまま残らず、再解析で確認したエンコーディングが最初に求めた範囲内に収まる場合に結果を採用します。
@@ -452,6 +464,7 @@ p specializations: bodies.size, visits: bodies.sum { |f| f.fetch("instruction_vi
 | `pure_summaries.memoized_writes` | 解析中の適用回数が `uses`、以前の計算を使えた回数が `hits` です。`residual_uses` は実行時引数を伴う適用、`disjoint_uses` は別のフィールドへの書き込みがあっても適用できた回数、`context_misses` は依存関係の照合で見送った回数です。 |
 | `native_recursive_functions[]` | `record` ごとに `arguments`、`instance_projection`、`environment_dependencies`、`return_types`、`exceptions`、`fixed_point_passes` を比較できます。`forwarded_exception_cause` があれば、原因の型を呼び出し元に残した引数の添字（0 始まり）です。解析上の関数と最終 Wasm の関数は一対一に対応しません。 |
 | `control_nodes` と `emitted_control_nodes`、`expression_nodes` と `live_expression_nodes` | 解析で作ったグラフと出力に必要な部分の規模を比較できます。[src/cfg_sharing.rs](../src/cfg_sharing.rs) では同一の後続処理を共有します。 |
+| `emission_optimization.field_storage` | `scalar_cells` と `addressed_cells` は格納を簡約した共有セルの生成箇所数、`omitted_fields` は省いた項目数です。`projected_hashes` と `projected_lists` は、固定位置に値を格納する Hash とホストの行リストの生成箇所数です。 |
 | `wasm_bytes` | この段階の `application.wasm` のサイズです。配布サイズは後段の最適化を経た `static/release/app.wasm` で確認します。 |
 
 小さな命令列で型判定や分岐の扱いを読むには [tests/native_guards.rs](../tests/native_guards.rs)、CRuby との比較には [validation/static_core_checks.rb](../validation/static_core_checks.rb)、再解析の集計の検証には [validation/method_reanalysis_checks.rb](../validation/method_reanalysis_checks.rb) が入口です。

@@ -223,7 +223,7 @@ impl Emitter<'_> {
             (global $h{event}_error (mut i32)(i32.const 0))");
         if define {
             self.needs_arrays |= search;
-            let reader = decoder(&output.kind, &mut self.host_decoders, &mut functions)?;
+            let reader = decoder(&output.kind, &[], &mut self.host_decoders, &mut functions)?;
             let (parameters, checks) = if search {
                 (
                     if fused { "(param $count i32)" } else { "(param $a2 i32)(param $count i32)" },
@@ -589,7 +589,8 @@ impl Emitter<'_> {
                             (local.set $n (i32.load8_u offset=4 (local.get $out)))
                             (if (i32.and (i32.ne (local.get $n)(i32.const 0))(i32.ne (local.get $n)(i32.const 7)))(then {invalid}))"));
                     }
-                    let reader = decoder(&slot.kind, &mut self.host_decoders, &mut readers)?;
+                    let keys = self.projected_keys(&slot.value)?;
+                    let reader = decoder(&slot.kind, &keys, &mut self.host_decoders, &mut readers)?;
                     code.push_str(&read_reply(&reader, "", &["$value"], invalid));
                     "(local.get $value)".into()
                 }
@@ -668,11 +669,12 @@ impl Emitter<'_> {
 #[chiburu_wasm_templates::lower]
 fn decoder(
     kind: &Scalar,
-    cache: &mut HashMap<Scalar, u32>,
+    keys: &[u32],
+    cache: &mut HashMap<(Scalar, Vec<u32>), u32>,
     functions: &mut Code,
 ) -> Result<String, String> {
     let next = cache.len() as u32;
-    match cache.entry(kind.clone()) {
+    match cache.entry((kind.clone(), keys.to_vec())) {
         std::collections::hash_map::Entry::Occupied(entry) => {
             return Ok(format!("$decode_{}", entry.get()));
         }
@@ -725,7 +727,7 @@ fn decoder(
             read_reply("$read_bytes", "", &["$p", "$n"], bad)
         ),
         Scalar::Option(value) => {
-            let read = decoder(value, cache, functions)?;
+            let read = decoder(value, &[], cache, functions)?;
             format!(
                 "(local $p i32)(local $tag i32)
                 {}
@@ -738,7 +740,7 @@ fn decoder(
             )
         }
         Scalar::List(element) => {
-            let read = decoder(element, cache, functions)?;
+            let read = decoder(element, keys, cache, functions)?;
             format!(
                 "(local $n i32)(local $p i32)(local $i i32)(local $value i32)
                 {}
@@ -765,7 +767,7 @@ fn decoder(
                 (i32.store offset=4 (local.get $p)(i32.const {n}))"
             );
             for (index, (_, kind)) in fields.iter().enumerate() {
-                let read = decoder(kind, cache, functions)?;
+                let read = decoder(kind, &[], cache, functions)?;
                 code.push_str(&read_reply(&read, "", &["$value"], bad));
                 code.push_str(&format!(
                     "
@@ -781,7 +783,7 @@ fn decoder(
                 (local.set $p (call $array_new (i32.const {n})))
                 (i32.store offset=4 (local.get $p)(i32.const {n}))");
             for (index, kind) in fields.iter().enumerate() {
-                let read = decoder(kind, cache, functions)?;
+                let read = decoder(kind, &[], cache, functions)?;
                 code.push_str(&read_reply(&read, "", &["$value"], bad));
                 write!(code, "(call $array_put (local.get $p)(i32.const {index})(local.get $value))").unwrap();
             }
@@ -804,19 +806,37 @@ fn decoder(
         }
         Scalar::JsonFixed(_) => return Err("JSON prefix is a Host input".into()),
         Scalar::D1Row => {
-            let name = decoder(&Scalar::Bytes { utf8: true }, cache, functions)?;
+            let name = decoder(&Scalar::Bytes { utf8: true }, &[], cache, functions)?;
             let count = read_reply("$word", "", &["$count"], bad);
             let key = read_reply(&name, "", &["$key"], bad);
             let tag = read_reply("$take", "(i32.const 1)", &["$tag"], bad);
             let integer = read_reply("$take", "(i32.const 8)", &["$integer"], bad);
             let text = read_reply("$read_host_text", "", &["$text"], bad);
             let bytes = read_reply("$read_bytes", "", &["$blob", "$blob_len"], bad);
+            // Decode and validate every column in wire order. The consumer
+            // plan alone determines storage. Repeated keys overwrite the same
+            // slot, missing keys retain nil, and the value keeps its identity.
+            let (init, store) = if keys.is_empty() {
+                (Code::from("(local.set $hash (call $runtime_hash_new))"),
+                 Code::from("(drop (call $runtime_hash_put (local.get $hash)(local.get $key)(local.get $value)(i32.const 1)))"))
+            } else {
+                let width = keys.len() * 4;
+                let mut store = format!("(block $stored");
+                for (i, key) in keys.iter().enumerate() {
+                    let offset = i * 4;
+                    store.push_str(&format!("(if (call $eq (local.get $key)(i32.const {key}))(then
+                        (i32.store offset={offset} (local.get $hash)(local.get $value))(br $stored)))"));
+                }
+                store.push_str(")");
+                (format!("(local.set $hash (call $alloc (i32.const {width})))
+                    (memory.fill (local.get $hash)(i32.const 0)(i32.const {width}))"), store)
+            };
             format!("(local $count i32)(local $index i32)(local $hash i32)(local $key i32)
                 (local $tag i32)(local $integer i32)(local $number i64)(local $text i32)
                 (local $blob i32)(local $blob_len i32)(local $value i32)
                 {count}
                 (if (i32.gt_u (local.get $count)(i32.const 4096))(then {bad}))
-                (local.set $hash (call $runtime_hash_new))
+                {init}
                 (block $done (loop $columns
                   (br_if $done (i32.eq (local.get $index)(local.get $count)))
                   {key}{tag}{integer}{text}{bytes}
@@ -835,7 +855,7 @@ fn decoder(
                     (if (i32.le_u (local.get $tag)(i32.const 5))(then
                       (br $cell (call $bool (i32.eq (local.get $tag)(i32.const 5))))))
                     {bad}))
-                  (drop (call $runtime_hash_put (local.get $hash)(local.get $key)(local.get $value)(i32.const 1)))
+                  {store}
                   (local.set $index (i32.add (local.get $index)(i32.const 1)))
                   (br $columns)))
                 (local.get $hash)")

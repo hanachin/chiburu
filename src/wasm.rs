@@ -90,6 +90,7 @@ impl Transfers<'_> {
     fn failure(&self) -> Code { format!("(i32.const 1){}", self.result().padding()) }
 }
 
+mod field_storage;
 mod frozen_literals;
 mod js_text;
 mod array_tuples;
@@ -150,7 +151,7 @@ pub(crate) struct Emitter<'a> {
     pub(crate) js_target: bool,
     pub(crate) js_strings: bool,
     pub(crate) host_frames: crate::host_frames::Frames,
-    pub(crate) host_decoders: HashMap<crate::host::Scalar, u32>,
+    pub(crate) host_decoders: HashMap<(crate::host::Scalar, Vec<u32>), u32>,
     pub(crate) wit_encoders: crate::wit_value_lower::Encoders,
     parameters: Vec<Vec<u32>>,
     pub(crate) active_parameters: BTreeSet<u32>,
@@ -158,6 +159,7 @@ pub(crate) struct Emitter<'a> {
     array_store_eight: bool,
     needs_split_views: bool,
     binding_runtime: bool,
+    storage: field_storage::Storage,
     needs_array_prefix: bool,
     needs_array_edits: bool,
     needs_array_slices: bool,
@@ -311,6 +313,7 @@ impl<'a> Emitter<'a> {
             array_store_eight: false,
             needs_split_views: false,
             binding_runtime: false,
+            storage: field_storage::Storage::analyze(app, &arena),
             needs_array_prefix: false,
             needs_array_edits: false,
             needs_array_slices: false,
@@ -389,6 +392,11 @@ impl<'a> Emitter<'a> {
         self.needs_table_substitution = true;
         self.needs_compact_substitution |= bytes.starts_with(&u32::MAX.to_le_bytes());
         self.value(table)
+    }
+
+    pub(crate) fn projected_keys(&mut self, list: &Value) -> R<Vec<u32>> {
+        let Some(keys) = self.storage.fields(list) else { return Ok(Vec::new()); };
+        keys.to_vec().into_iter().map(|bytes| self.constant(&Value::Bytes(bytes.into()))).collect()
     }
 
     fn constant(&mut self, v: &Value) -> R<u32> {
@@ -2788,11 +2796,43 @@ impl<'a> Emitter<'a> {
         let mut fill = Code::new();
         for allocation in allocations {
             if let Allocation::Binding { event, fields } = allocation {
+                if let Some(&cell) = self.storage.declarations.get(event) {
+                    if cell.scalar.is_none() {
+                        self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))"));
+                    }
+                    let mut init = std::array::from_fn(|_| Code::new());
+                    for i in cell.fields() { init[i] = self.value(&fields[i])?; }
+                    code.push_str(&cell.allocate(*event, init));
+                    continue;
+                }
                 self.request_binding_runtime();
                 let fields = fields.iter().map(|value| self.value(value)).collect::<R<Code>>()?;
                 self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))"));
                 code.push_str(&format!("(global.set $hr{event} (call $binding_new {fields}))"));
                 continue;
+            }
+            if let Allocation::Hash { event, pairs, .. } = allocation {
+                if let Some(width) = self.storage.width(*event) {
+                    self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))"));
+                    code.push_str(&format!("(global.set $hr{event} (call $alloc (i32.const {width})))
+                        (memory.fill (global.get $hr{event})(i32.const 0)(i32.const {width}))"));
+                    let target = if allocate_first { &mut fill } else { &mut code };
+                    let owner = Value::Dynamic { id: ExprId(*event), types: Types::HASH };
+                    for pair in pairs {
+                        let (offset, value) = {
+                            let arena = self.expressions();
+                            let (key, value) = field_storage::literal_pair(&arena, pair).ok_or("invalid projected pair")?;
+                            (self.storage.offset(&arena, &owner, key), value.clone())
+                        };
+                        let value = self.value(&value)?;
+                        if let Some(offset) = offset {
+                            target.push_str(&format!("(i32.store offset={offset} (global.get $hr{event}) {value})"));
+                        } else {
+                            target.push_str(&format!("(drop {value})"));
+                        }
+                    }
+                    continue;
+                }
             }
             if let Allocation::SplitArray { event, source } = allocation {
                 self.structured_heap_runtime();
@@ -2892,6 +2932,12 @@ impl<'a> Emitter<'a> {
 
     fn hash_lookup(&mut self, hash: &Value, key: &Value, contains: bool) -> R<Code> {
         self.needs_runtime_hashes = true;
+        let offset = self.storage.offset(&self.expressions(), hash, key);
+        if let Some(offset) = offset {
+            debug_assert!(!contains);
+            let owner = self.value(hash)?;
+            return Ok(format!("(i32.load offset={offset} {owner})"));
+        }
         let digest = if self.literal_hash_reads && expr::types(key) == Some(Types::BYTES) {
             self.expressions().literal_bytes(key)
                 .filter(|bytes| bytes.is_ascii() && bytes.len() >= 4)
@@ -2946,32 +2992,64 @@ impl<'a> Emitter<'a> {
         match action {
             Action::ReadBinding { event, binding, presence } => {
                 self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))"));
+                if let Some(cell) = self.storage.cell(binding) {
+                    let addr = cell.address(self, binding)?;
+                    let value = cell.read(&addr, usize::from(*presence));
+                    return Ok(format!("(global.set $hr{event} {value})"));
+                }
                 let binding = self.value(binding)?;
                 let offset = u32::from(*presence) * 4;
                 return Ok(format!("(global.set $hr{event} (i32.load offset={offset} {binding}))"));
             }
             Action::ReadExceptionBinding { event, binding } => {
-                self.request_binding_runtime();
                 if self.handler_slots.insert(*event) {
                     self.host_functions.push_str(&format!(
                         "(global $handler{event}_0 (mut i32)(i32.const 0))
                          (global $handler{event}_1 (mut i32)(i32.const 0))"));
                 }
+                if let Some(cell) = self.storage.cell(binding) {
+                    let addr = cell.address(self, binding)?;
+                    let value = cell.read(&addr, 0);
+                    let tag = cell.read(&addr, 2);
+                    return Ok(format!("(global.set $handler{event}_0 {value})(global.set $handler{event}_1 {tag})"));
+                }
+                self.request_binding_runtime();
                 let binding = self.value(binding)?;
                 return Ok(format!("(call $binding_error {binding})
                     (global.set $handler{event}_1)(global.set $handler{event}_0)"));
             }
             Action::WriteBinding { binding, value, tag, allocations } => {
+                let mut allocate = self.collection_allocations(allocations, false)?;
+                if let Some(cell) = self.storage.cell(binding) {
+                    let addr = cell.address(self, binding)?;
+                    let mut fields = std::array::from_fn(|_| Code::new());
+                    for i in cell.fields() {
+                        fields[i] = match i {
+                            0 => self.value(value)?,
+                            1 => self.value(&Value::Bool(true))?,
+                            _ => self.value(tag.as_ref().unwrap_or(&Value::int(0)))?,
+                        };
+                    }
+                    allocate.push_str(&cell.write(&addr, fields));
+                    return Ok(allocate);
+                }
                 self.request_binding_runtime();
-                let allocate = self.collection_allocations(allocations, false)?;
-                let binding = self.value(binding)?;
                 let value = self.value(value)?;
                 let tag = self.value(tag.as_ref().unwrap_or(&Value::int(0)))?;
+                let binding = self.value(binding)?;
                 return Ok(format!("{allocate}(call $binding_set {binding} {value} {tag})"));
             }
             Action::DeleteBinding { event, binding } => {
-                self.request_binding_runtime();
                 self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))"));
+                if let Some(cell) = self.storage.cell(binding) {
+                    let addr = cell.address(self, binding)?;
+                    let previous = cell.read(&addr, 0);
+                    let clear = cell.write(&addr, [
+                        self.value(&Value::Nil)?, self.value(&Value::Bool(false))?, self.value(&Value::int(0))?,
+                    ]);
+                    return Ok(format!("(global.set $hr{event} {previous}){clear}"));
+                }
+                self.request_binding_runtime();
                 let binding = self.value(binding)?;
                 return Ok(format!("(global.set $hr{event} (call $binding_delete {binding}))"));
             }
@@ -3047,7 +3125,11 @@ impl<'a> Emitter<'a> {
             Action::FreezeCollection { value } => Ok(format!("(call $freeze_collection {})", self.value(value)?)),
             Action::NativeCall { function, event, args, trace, allocations, .. } => {
                 let allocate = self.collection_allocations(allocations, false)?;
-                let args = args.iter().chain(std::iter::once(trace)).map(|v| self.value(v)).collect::<R<Code>>()?;
+                let args = args.iter().chain(std::iter::once(trace)).map(|v| {
+                    // No address crosses this edge. Unused ABI operands are
+                    // removed together with the corresponding formal.
+                    if self.storage.cell(v).is_some_and(|cell| cell.scalar.is_some()) { Ok("(i32.const 0)".into()) } else { self.value(v) }
+                }).collect::<R<Code>>()?;
                 let target = match self.native_specializations.target(*function, *event) {
                     Some(variant) => format!("$native{function}_special{variant}"),
                     None => format!("$native{function}"),
@@ -4013,6 +4095,12 @@ fn lower_with_facts<'a>(
 "#);
     }
     js_imports.push_str(e.js_text.imports());
+    for (&cell, layout) in &e.storage.declarations {
+        if layout.scalar.is_none() { continue; }
+        for field in layout.fields() {
+            e.host_functions.push_str(&format!("(global $cell{cell}_{field} (mut i32)(i32.const 0))"));
+        }
+    }
     let host_functions = std::mem::take(&mut e.host_functions);
     let (host_frame_functions, host_frames) =
         std::mem::take(&mut e.host_frames).finish(!e.imports.is_empty());
@@ -4468,6 +4556,7 @@ fn lower_with_facts<'a>(
     if e.js_strings {
         emission_facts.insert("js_text".into(), e.js_text.report());
     }
+    emission_facts.insert("field_storage".into(), e.storage.report());
     emission_facts.insert("elided_array_triples".into(), triples.into());
     emission_facts.insert("native_cfg".into(), serde_json::to_value(e.native_cfg)
         .map_err(|error| error.to_string())?);

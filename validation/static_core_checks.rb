@@ -880,9 +880,15 @@ module StaticCoreChecks
         y = b.outer(:read)
         z = c.outer(:write)
         w = d.outer(:write)
-        [200, {}, [x.to_s, y.to_s, z.to_s, w.to_s, a.value.to_s, b.value.to_s, c.value.to_s, d.value.to_s, a.check.to_s]]
+        [200, {}, [x.to_s, y.to_s, z.to_s, w.to_s, a.value.to_s, b.value.to_s, c.value.to_s, d.value.to_s, a.check.to_s,
+          a.instance_variable_get(:@value).to_s, c.instance_variable_get(:@value).to_s,
+          c.instance_variable_defined?(:@value).to_s]]
       end
     APP
+      layout = manifest.fetch('emission_optimization').fetch('field_storage')
+      %w[scalar_cells addressed_cells omitted_fields].each do |field|
+        raise "missing field storage case #{field}" unless layout.fetch(field).positive?
+      end
       # Reads distinguish a and b. Only the write to 4 matters for c and d,
       # including when inner raises and outer catches it.
       functions = manifest.fetch('native_recursive_functions')
@@ -1012,9 +1018,10 @@ module StaticCoreChecks
   def self.check_ordered_blocks
     inputs = ['', 'a', 'a,b,c', '海,,空', 'bad,a', 'a,bad,c', 'a,b,bad', 'a,other,c', 'bad,other'].product([''])
 
-    StaticRackChecks.compare('refused-field-through-alias', [],
-                             refusal: 'Array#map introduces @saved', body: <<~'APP')
+    field_inputs = inputs + %w[skip skip,other other stop a,stop,b].product([''])
+    StaticRackChecks.compare('ordered-field-through-alias', field_inputs, oracle: :cruby, body: <<~'APP')
       class Writer
+        attr_reader :saved
         def save(value)
           @saved = value
         end
@@ -1023,7 +1030,97 @@ module StaticCoreChecks
         writer = Writer.new
         ref = writer
         text = env['PATH_INFO'].to_s.split(',').map { |s| ref.save(s); s }.join
-        [200, {}, [text]]
+        [200, {}, [text, "/", writer.instance_variable_defined?(:@saved).to_s, "/", writer.saved.to_s]]
+      end
+    APP
+
+    StaticRackChecks.compare('ordered-saved-receiver', field_inputs, oracle: :cruby, body: <<~'APP')
+      def save(s)
+        @saved = s
+      end
+      def call(env)
+        ref = self
+        text = env['PATH_INFO'].to_s.split(',').map { |s| ref.save(s); s }.join
+        [200, {}, [text, "/", @saved.to_s, "/", (defined?(@saved) ? "P" : "A"),
+          "/", ref.instance_variable_defined?(:@saved).to_s, "/", ref.instance_variable_get(:@saved).to_s]]
+      end
+    APP
+
+    StaticRackChecks.compare('ordered-field-snapshots', field_inputs, oracle: :cruby, body: <<~'APP')
+      class Writer
+        attr_accessor :previous, :current
+      end
+      def call(env)
+        a = Writer.new
+        b = a
+        values = env["PATH_INFO"].to_s.split(",")
+        values.each do |s|
+          b.previous = a.current
+          a.current = s
+        end
+        copy = a.dup
+        b.current = "replaced"
+        [200, {}, [copy.instance_variable_defined?(:@previous).to_s, "/", copy.previous.to_s,
+          "/", copy.current.to_s, "/", a.current]]
+      end
+    APP
+
+    StaticRackChecks.compare('ordered-conditional-field', field_inputs, oracle: :cruby, body: <<~'APP')
+      class Writer
+        attr_reader :saved
+        def save(s)
+          @saved = s
+        end
+      end
+      def call(env)
+        writer = Writer.new
+        ref = writer
+        begin
+          text = env["PATH_INFO"].to_s.split(",").map do |s|
+            begin
+              raise ArgumentError, "bad" if s == "bad"
+              writer.instance_variable_defined?(:@saved) ? "Y" : "N"
+            ensure
+              ref.save(s == "other" ? nil : s) unless s == "skip"
+            end
+          end.join
+        rescue ArgumentError
+          text = "error"
+        end
+        [200, {}, [text, "/", writer.instance_variable_defined?(:@saved).to_s, "/", writer.saved.to_s]]
+      end
+    APP
+
+    StaticRackChecks.compare('ordered-nil-field', field_inputs, oracle: :cruby, body: <<~'APP')
+      class Writer
+        def save
+          @saved = nil
+        end
+      end
+      def call(env)
+        writer = Writer.new
+        env['PATH_INFO'].to_s.split(',').each { |s| writer.save }
+        [200, {}, [writer.instance_variable_defined?(:@saved).to_s]]
+      end
+    APP
+
+    StaticRackChecks.compare('ordered-break-field', field_inputs, oracle: :cruby, body: <<~'APP')
+      class Writer
+        attr_reader :saved
+        def save(s)
+          @saved = s
+        end
+      end
+      def call(env)
+        writer = Writer.new
+        env['PATH_INFO'].to_s.split(',').each do |s|
+          begin
+            break if s == "stop"
+          ensure
+            writer.save(s)
+          end
+        end
+        [200, {}, [writer.instance_variable_defined?(:@saved).to_s, "/", writer.saved.to_s]]
       end
     APP
 
