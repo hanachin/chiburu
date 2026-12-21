@@ -91,13 +91,15 @@ impl Run {
         }
     }
 
-    pub(crate) fn finish_admission(&self, pass: u32, outcome: &str, reason: Option<&str>) {
+    pub(crate) fn finish_admission(&self, pass: u32, outcome: &str, reason: Option<&str>,
+        change: Option<&str>) {
         let Some(saved) = &self.saved else { return };
         let mut saved = saved.borrow_mut();
         if let Some(row) = saved.passes.last_mut() {
             if row["phase"] == "admission" && row["pass"] == pass && row.get("outcome").is_none() {
                 row["outcome"] = outcome.into();
                 row["reason"] = json!(reason);
+                if let Some(change) = change { row["retry_change"] = change.into(); }
                 saved.write();
             }
         }

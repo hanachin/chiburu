@@ -411,6 +411,8 @@ Rack のミドルウェアや Sinatra のフィルターでも、解析器は呼
 
 ## 解析量を確認する
 
+`CHIBURU_NATIVE_ANALYSIS_PROFILE` に出力先を指定すると、失敗した場合も `passes` に各試行が残ります。`retry_change` は次の試行で変更する共有や射影の設定を示します。拒否された反復の解析に費やした命令訪問数も集計します。後続の試行で予算を使い切ったときは、最初に拒否した理由も診断に残ります。
+
 特殊化数が減っても、分割を決めるために解析をやり直すと総作業量は増えます。マニフェストの [`native_admission.work`](../src/convergence.rs) は、再試行や結果を破棄した追加解析を含む全パスの累計です。パスごとの内訳は `work_attempts`、採用したパスの命令訪問数は `analysis_instruction_visits` で確認できます。
 
 `native_body_reuse.dependency_edges` は採用パスで登録した暫定結果への依存の累計で、再登録も含みます。`changed_summaries` は読み取った結果の変化などで前回の情報を使えなかった回数です。`CHIBURU_STATIC_NATIVE_REUSE=0` を指定すると、再帰の各周で全体を解析し直し、呼び出し元の再試行やパス間の再利用も無効になります。

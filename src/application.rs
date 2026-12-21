@@ -304,7 +304,7 @@ pub fn analyze_with_partitions(
             report["initialized_program_sha256"] = world.initialized_program_sha256()?.into();
         }
         Ok(app)
-    })
+    }).map_err(|error| total_work.explain_failure(error))
 }
 
 fn with_representation_retry<T>(
@@ -822,6 +822,10 @@ fn analyze_passes(
         if verify_boundaries {
             admission.borrow_mut().compact_request_methods = true;
         }
+        if let Err(Failure::Refusal(reason)) = &result {
+            total_work.remember_refusal(reason);
+        }
+        let mut retry_change = None;
         let source_restart = match &result {
             Ok(_) => verify_boundaries || admission.borrow().dirty,
             Err(Failure::DiscoveryBranches(count)) if *count > 0 && admission.borrow().dirty => {
@@ -863,17 +867,19 @@ fn analyze_passes(
             }
             // A shared result may be too broad for an operation the inline
             // caller could prove separately on each source path.
-            Err(error @ Failure::Refusal(_))
-                if admission.borrow_mut().retry_without_input_sets(error) => true,
-            Err(error @ Failure::Refusal(_))
-                if admission.borrow_mut().retry_without_early_exception_sharing(error) => true,
-            Err(Failure::Refusal(_)) if value_producers && admission.borrow().value_producers_used => {
-                value_producers = false;
-                true
-            }
-            Err(Failure::Refusal(_)) if environment_projections && admission.borrow().environment_projections_used => {
-                environment_projections = false;
-                true
+            Err(error @ Failure::Refusal(_)) => {
+                let mut state = admission.borrow_mut();
+                retry_change = state.retry_without_grouping(error);
+                if retry_change.is_none() {
+                    if value_producers && state.value_producers_used {
+                        value_producers = false;
+                        retry_change = Some("disable_value_producers");
+                    } else if environment_projections && state.environment_projections_used {
+                        environment_projections = false;
+                        retry_change = Some("disable_environment_projections");
+                    }
+                }
+                retry_change.is_some()
             }
             Err(_) => false,
         };
@@ -892,16 +898,23 @@ fn analyze_passes(
         let sharing_restart = !source_restart && !reuse_restart && !inline_saved_array_on_refusal
             && result.as_ref().is_err_and(|error| {
                 let mut state = admission.borrow_mut();
-                state.retry_without_input_sets(error)
-                    || state.retry_without_early_exception_sharing(error)
-                    || state.retry_without_recursive_saved_sharing(error)
-                    || state.retry_without_recursive_byte_sharing(error)
+                retry_change = state.retry_without_grouping(error).or_else(|| {
+                    if state.retry_without_recursive_saved_sharing(error) {
+                        Some("disable_recursive_saved_sharing")
+                    } else if state.retry_without_recursive_byte_sharing(error) {
+                        Some("disable_recursive_byte_sharing")
+                    } else {
+                        None
+                    }
+                });
+                retry_change.is_some()
             });
         let inline_saved_array_restart = (inline_saved_array_on_refusal
             || (!source_restart && !reuse_restart && !sharing_restart
                 && matches!(&result, Err(Failure::Budget(_)))))
             && admission.borrow_mut().disable_shared_saved_arrays();
         if inline_saved_array_restart {
+            retry_change = Some("inline_saved_arrays");
             // Shared headers can widen value domains and multiply branches.
             // Rebuild the analysis from the initialization image so every
             // alias is materialized consistently in the inline analysis.
@@ -961,7 +974,7 @@ fn analyze_passes(
                 (false, Ok(_)) => ("fixed_point", None),
                 (false, Err(error)) => ("failed", Some(format!("{error:?}"))),
             };
-            profiles.finish_admission(pass, outcome, reason.as_deref());
+            profiles.finish_admission(pass, outcome, reason.as_deref(), retry_change.filter(|_| restart));
             if let Some(log) = log {
                 completed_visits += log.visits;
                 log.finish(outcome, reason, facts(&native_methods, result.as_ref().ok()));

@@ -411,6 +411,8 @@ A join can preserve a type without preserving a value. For example, if each path
 
 ## Measuring analysis work
 
+Set `CHIBURU_NATIVE_ANALYSIS_PROFILE` to a file path to keep the `passes` array even on failure. The `retry_change` field identifies the sharing or projection policy changed for the next attempt. Visits include work spent analyzing rejected callbacks. If a later attempt runs out of budget, the diagnostic preserves the first admission refusal.
+
 A smaller partition can take more work to discover. The [work ledger](../src/convergence.rs) in `native_admission.work` counts every entry pass, including retries and optional replays even when the compiler discards the result. `work_attempts` gives the breakdown by pass. `analysis_instruction_visits` covers only the selected pass.
 
 In the selected pass, `native_body_reuse.dependency_edges` counts registrations of provisional reads, including replacements. `changed_summaries` counts invalidated observations. Set `CHIBURU_STATIC_NATIVE_REUSE=0` to run full rounds and disable native replay across retries and passes.

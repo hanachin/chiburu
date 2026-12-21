@@ -1012,6 +1012,21 @@ module StaticCoreChecks
   def self.check_ordered_blocks
     inputs = ['', 'a', 'a,b,c', '海,,空', 'bad,a', 'a,bad,c', 'a,b,bad', 'a,other,c', 'bad,other'].product([''])
 
+    StaticRackChecks.compare('refused-field-through-alias', [],
+                             refusal: 'Array#map introduces @saved', body: <<~'APP')
+      class Writer
+        def save(value)
+          @saved = value
+        end
+      end
+      def call(env)
+        writer = Writer.new
+        ref = writer
+        text = env['PATH_INFO'].to_s.split(',').map { |s| ref.save(s); s }.join
+        [200, {}, [text]]
+      end
+    APP
+
     StaticRackChecks.compare('ordered-restore-buffer', inputs, oracle: :cruby, body: <<~'APP')
       class Renderer
         attr_reader :buffer, :last

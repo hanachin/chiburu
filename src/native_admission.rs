@@ -170,7 +170,17 @@ impl Pass {
         self.early_exception_sharing_used = false;
     }
 
-    pub(crate) fn retry_without_input_sets(&mut self, error: &Failure) -> bool {
+    pub(crate) fn retry_without_grouping(&mut self, error: &Failure) -> Option<&'static str> {
+        if self.retry_without_input_sets(error) {
+            Some("disable_input_sets")
+        } else if self.retry_without_early_exception_sharing(error) {
+            Some("disable_early_exception_sharing")
+        } else {
+            None
+        }
+    }
+
+    fn retry_without_input_sets(&mut self, error: &Failure) -> bool {
         if self.input_sets.is_empty() || !matches!(error, Failure::Refusal(_) | Failure::Budget(_)) {
             return false;
         }
@@ -180,7 +190,7 @@ impl Pass {
         true
     }
 
-    pub(crate) fn retry_without_early_exception_sharing(&mut self, error: &Failure) -> bool {
+    fn retry_without_early_exception_sharing(&mut self, error: &Failure) -> bool {
         if !self.early_exception_sharing_used || self.early_exception_sharing_disabled
             || !matches!(error, Failure::Refusal(_) | Failure::Budget(_))
         {

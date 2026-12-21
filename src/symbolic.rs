@@ -1324,6 +1324,9 @@ pub(crate) fn analyze_work(
                 }
                 Err(error @ (Failure::DiscoveryBranches(_) | Failure::Budget(_) | Failure::SharedArrayDomain | Failure::NeedSharedStringWrites | Failure::NeedSharedStringRetags | Failure::NeedSharedCollectionFreeze | Failure::NeedSharedSavedArray(_) | Failure::NeedHashCopyDomain | Failure::NeedHashPromotion(_) | Failure::NeedNativeBoundary(_) | Failure::NeedProjection(_))) => return Err(error),
                 Err(Failure::Refusal(e)) => {
+                    // A completed callback can be rejected by the caller's
+                    // projection check. Account for that work on failure too.
+                    plan.instruction_visits += m.nested_analysis_visits - nested_before;
                     return Err(format!(
                         "{e}; at {}",
                         m.stack

@@ -37,9 +37,24 @@ pub(crate) struct TotalWork {
     limit: Option<u64>,
     cost: Cell<AnalysisWork>,
     attempts: std::cell::RefCell<Vec<Attempt>>,
+    first_refusal: std::cell::OnceCell<String>,
 }
 
 impl TotalWork {
+    pub(crate) fn remember_refusal(&self, reason: &str) {
+        self.first_refusal.get_or_init(|| reason.to_owned());
+    }
+
+    pub(crate) fn explain_failure(&self, error: Failure) -> Failure {
+        match (error, self.first_refusal.get()) {
+            (Failure::Budget(limit), Some(first)) =>
+                Failure::Budget(format!("{limit}; first admission refusal: {first}")),
+            (Failure::Refusal(reason), Some(first)) if &reason != first =>
+                Failure::Refusal(format!("{reason}; first admission refusal: {first}")),
+            (other, _) => other,
+        }
+    }
+
     pub(crate) fn configured() -> Result<Self, Failure> {
         Ok(Self {
             limit: positive_setting("CHIBURU_NATIVE_ANALYSIS_TOTAL_BUDGET")?,
@@ -306,6 +321,16 @@ impl Work {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn budget_keeps_the_first_refusal_and_the_limit() {
+        let work = TotalWork::default();
+        work.remember_refusal("write at 12:4");
+        work.remember_refusal("different branch");
+        assert_eq!(work.explain_failure(Failure::Budget("limit 42".into())),
+            Failure::Budget("limit 42; first admission refusal: write at 12:4".into()));
+        assert_eq!(work.explain_failure(Failure::SharedArrayDomain), Failure::SharedArrayDomain);
+    }
 
     #[test]
     fn request_work_budget_follows_visits_across_passes() {

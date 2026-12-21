@@ -1067,6 +1067,27 @@ fn analyze_loop_with_storage(
                 };
                 let projected = project_caller(&entry, &exit.state, &mut scan);
                 if projected != entry {
+                    // A missing field and an existing field containing nil
+                    // have different zero-iteration behavior.
+                    let local = entry.heap.iter().filter(|(_, obj)| obj.kind == "Instance")
+                        .filter_map(|(id, before)| {
+                            let after = projected.heap.get(id)?;
+                            let field = after.ivars.keys().find(|key| !before.ivars.contains_key(*key))?;
+                            Some((before.class.as_str(), field))
+                        });
+                    let saved = projected.world_ivars.iter().filter_map(|(owner, fields)| {
+                        let Value::Saved(id) = owner else { return None };
+                        let object = m.world.objects.get(id)?;
+                        if object["kind"] != "Instance" { return None; }
+                        let field = fields.keys().find(|key| object["ivars"].get(key.as_str()).is_none()
+                            && !entry.world_ivars.get(owner).is_some_and(|old| old.contains_key(*key)))?;
+                        Some((object["class"].as_str()?, field))
+                    });
+                    if let Some((class, field)) = local.chain(saved).min() {
+                        return Err(format!(
+                            "effectful iterator changes unrepresented caller state: {method} introduces {field} on {class} (absent on zero iterations)"
+                        ).into());
+                    }
                     let fields = [
                         ("heap", projected.heap != entry.heap),
                         ("shared Arrays", projected.runtime_arrays != entry.runtime_arrays),
