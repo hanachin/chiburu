@@ -709,6 +709,34 @@ module StaticCoreChecks
       end
     RUBY
 
+    StaticRackChecks.compare('continuation-object-graph', cases, oracle: :cruby, body: <<~'RUBY')
+      LABEL = 'tag'.freeze
+      def initialize
+        @items = [LABEL]
+        @lookup = { label: LABEL }
+      end
+      class Link
+        attr_accessor :child, :payload
+      end
+      def call(env)
+        n = env['PATH_INFO'].bytesize
+        parent = Link.new
+        child = Link.new
+        parent.child = child
+        child.child = parent
+        if n < 2
+          child.payload = [@items, @lookup, LABEL]
+        else
+          child.payload = [@items.dup, @lookup.dup, LABEL.dup]
+        end
+        values = parent.child.child.child.payload
+        values[0] << n if n > 0
+        [200, {}, [values[0].equal?(@items).to_s, '/', values[1].equal?(@lookup).to_s,
+                   '/', values[2].equal?(LABEL).to_s, '/', values[2].frozen?.to_s,
+                   '/', @items.length.to_s, '/', values[1][:label].equal?(LABEL).to_s]]
+      end
+    RUBY
+
     StaticRackChecks.compare('continuation-captured-identity', cases, oracle: :cruby, body: <<~'RUBY')
       LABEL = 'snapshot'.freeze
       def observe(n)

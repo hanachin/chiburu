@@ -18,7 +18,7 @@ mod recursive_methods;
 mod exception_union;
 mod exception_phi;
 mod class_union;
-mod native_string_use;
+mod identity_use;
 mod native_transfers;
 mod middleware_reads;
 mod request_resources;

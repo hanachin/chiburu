@@ -3318,7 +3318,7 @@ fn solve(caller: &mut Machine, first: usize, reuse: bool) -> Result<(), Failure>
                         kind.bytes().filter(|types| types.contains(Types::BYTES))
                             .map(|_| (slot, function.parameters[slot]))
                     });
-                    private = crate::native_string_use::private_parameters(&plan, strings, &registry.functions);
+                    private = crate::identity_use::private_parameters(&plan, strings, &registry.functions);
                 }
                 let function = &mut registry.functions[id];
                 // Only a body that actually writes the argument needs

@@ -106,7 +106,27 @@ impl Run {
     }
 }
 
+#[derive(Default, serde::Serialize)]
+pub(crate) struct JoinIdentityChecks {
+    batches: usize,
+    nodes: usize,
+    paths: usize,
+    candidates: usize,
+    discarded: usize,
+}
+
+impl JoinIdentityChecks {
+    pub(crate) fn record(&mut self, nodes: usize, paths: usize, candidates: usize, discarded: usize) {
+        self.batches += 1;
+        self.nodes += nodes;
+        self.paths += paths;
+        self.candidates += candidates;
+        self.discarded += discarded;
+    }
+}
+
 pub(crate) struct Profile {
+    pub(crate) join_identity_checks: JoinIdentityChecks,
     pub(crate) census: Option<crate::branch_census::Census>,
     pub(crate) shapes: Option<Rc<RefCell<crate::observed_shapes::Method>>>,
     run: Run,
@@ -152,6 +172,7 @@ impl Profile {
             version_reasons: BTreeMap::new(),
             join_examples: Vec::new(),
             join_probe_visits: 0,
+            join_identity_checks: Default::default(),
             inlined_getters: 0,
             source_summary_hits: 0,
             pure_summaries: None,
@@ -269,6 +290,7 @@ impl Profile {
             "hot_fork_sites": sites.into_iter().take(8).map(|((id,index,kind),n)|
                 json!({"irep":id,"method":name(id),"index":index,"kind":kind,"count":n})).collect::<Vec<_>>(),
             "join_decisions": self.join_decisions, "join_probe_visits": self.join_probe_visits,
+            "join_identity_checks": self.join_identity_checks,
         });
         if let Some((methods, names)) = self.run.methods.as_ref().zip(self.run.names.as_ref()) {
             row["method_reanalysis"] = json!(methods.borrow().report(names));

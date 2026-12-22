@@ -3,6 +3,7 @@ use crate::{
     analysis_profile::Profile,
     effect_properties::JoinEffects,
     expr::{self, Expr, Expressions, Types},
+    identity_use::Uses,
     ids::NodeId,
     join_diagnostics::Status,
     machine::Machine,
@@ -70,12 +71,43 @@ enum Projection<'a> {
     Continuation(&'a crate::array_facts::Facts),
 }
 
+// Scoped to the immutable portion of the plan before any incoming
+// edges are rewritten. Sibling paths can have different objects at the
+// same local ID, so only the effects, never a heap walk, are shared.
+struct JoinUses<'a> {
+    nodes: &'a [Node],
+    first: &'a Machine,
+    effects: Option<Uses>,
+    candidates: usize,
+    paths: usize,
+    discarded: usize,
+}
+
+impl<'a> JoinUses<'a> {
+    fn new(nodes: &'a [Node], first: &'a Machine) -> Self {
+        Self { nodes, first, effects: None, candidates: 0, paths: 0, discarded: 0 }
+    }
+
+    fn effects(&mut self, arm: &Machine, arena: &Expressions) -> Option<&Uses> {
+        if !std::rc::Rc::ptr_eq(&arm.expressions, &self.first.expressions)
+            || !std::rc::Rc::ptr_eq(&arm.recursive_methods, &self.first.recursive_methods)
+        {
+            return None;
+        }
+        if self.effects.is_none() {
+            let registry = arm.recursive_methods.try_borrow().ok()?;
+            self.effects = Some(Uses::effects(arena, self.nodes, &registry.functions, false));
+        }
+        self.effects.as_ref()
+    }
+}
+
 impl Boundary {
     /// Compare the state needed at the successor, not the history of each
     /// incoming edge. The frame's live registers are compared separately so
     /// that value_join can bind differing scalar inputs on those edges.
     fn continuation_exit(
-        &self, arm: &Machine, scan: &mut crate::reference_scan::Scan, nodes: &[Node],
+        &self, arm: &Machine, scan: &mut crate::reference_scan::Scan, uses: &mut JoinUses,
         arrays: &crate::array_facts::Facts, hashes: &crate::hash_read_facts::Facts,
     ) -> Option<Machine> {
         if !arm.at_entry() || arm.region_materializations.is_some() || !arm.effects.is_empty()
@@ -113,7 +145,7 @@ impl Boundary {
         let restored = m.state.captures.len() > self.state.captures.len()
             || m.state.aliases.keys().any(|k| matches!(k, Value::Saved(_)) && !self.state.aliases.contains_key(k));
         if restored {
-            if let Some(state) = self.discard_restored_caches(&m, &self.state, &arena, nodes, scan) {
+            if let Some(state) = self.discard_restored_caches(&m, &self.state, &arena, uses, scan) {
                 m.state = state;
             }
         }
@@ -518,14 +550,14 @@ impl Boundary {
         if self.arrivals.len() < 2 { return; }
         let mut scan = crate::reference_scan::Scan::default();
         let mut groups: Vec<Vec<(usize, Machine)>> = Vec::new();
+        let mut uses = JoinUses::new(&plan.nodes[self.first_node..], &self.arrivals[0].1);
         for (index, (_, arm)) in self.arrivals.iter().enumerate() {
-            let nodes = &plan.nodes[self.first_node..];
             let mut m = match projection {
                 Projection::Continuation(arrays) => {
-                    let Some(exit) = self.continuation_exit(arm, &mut scan, nodes, arrays, hashes) else { continue };
+                    let Some(exit) = self.continuation_exit(arm, &mut scan, &mut uses, arrays, hashes) else { continue };
                     exit
                 }
-                Projection::Caller(_) => match self.caller_exit(arm, hashes, &mut scan, compact, nodes) {
+                Projection::Caller(_) => match self.caller_exit(arm, hashes, &mut scan, compact, &mut uses) {
                     Ok(m) => m,
                     Err(reason) => {
                         if compact {
@@ -546,6 +578,9 @@ impl Boundary {
             } else {
                 groups.push(vec![(index, m)]);
             }
+        }
+        if let (Some(profile), Some(effects)) = (profile.as_mut(), uses.effects.as_ref()) {
+            profile.join_identity_checks.record(effects.inspected_nodes, uses.paths, uses.candidates, uses.discarded);
         }
         let mut shared = vec![false; self.arrivals.len()];
         for mut group in groups.into_iter().filter(|group| group.len() > 1) {
@@ -616,7 +651,7 @@ impl Boundary {
 
     fn caller_exit(
         &self, arm: &Machine, hashes: &crate::hash_read_facts::Facts,
-        scan: &mut crate::reference_scan::Scan, compact: bool, nodes: &[Node],
+        scan: &mut crate::reference_scan::Scan, compact: bool, uses: &mut JoinUses,
     ) -> Result<Machine, &'static str> {
         let frame = arm.stack.last().ok_or("missing_frame")?;
         let live = arm.register_liveness(frame).ok_or("unknown_liveness")?;
@@ -646,16 +681,6 @@ impl Boundary {
                 m.region_materializations = Some(known.clone());
             }
         }
-        // Outside an outlined method there is no materialization log. A saved
-        // collection still in its initialized state is only a cache if its
-        // local identity disappears when we project the caller's roots.
-        let unused: Vec<_> = m.state.aliases.iter().filter_map(|(key, value)| {
-            let (Value::Saved(id), Value::Local(local)) = (key, value) else { return None };
-            (!self.state.aliases.contains_key(key) && !self.state.heap.contains_key(local)
-                && !m.state.runtime_hashes.contains_key(local) && !m.state.runtime_arrays.contains_key(local)
-                && arm.saved_unchanged(*id)).then(|| key.clone())
-        }).collect();
-        for key in unused { m.state.aliases.remove(&key); }
         m.array_facts = self.inherited_arrays.clone();
         m.iterator_hash_reads = hashes.clone();
         let mut base = self.state.clone();
@@ -668,9 +693,11 @@ impl Boundary {
         // one path. Prove that it is a cache before comparing exit states,
         // even at a two-way join. Outlined calls use their own log above.
         if self.materializations.is_none() && m.region_materializations.is_none()
-            && m.state.captures.len() > base.captures.len()
+            && (m.state.captures.len() > base.captures.len()
+                || m.state.aliases.iter().any(|(key, value)| matches!((key, value), (Value::Saved(_), Value::Local(_)))
+                    && !base.aliases.contains_key(key)))
         {
-            if let Some(state) = self.discard_restored_caches(&m, &base, &arena, nodes, scan) {
+            if let Some(state) = self.discard_restored_caches(&m, &base, &arena, uses, scan) {
                 m.state = state;
             }
         }
@@ -703,14 +730,48 @@ impl Boundary {
     }
 
     fn discard_restored_caches(
-        &self, machine: &Machine, entry: &State, arena: &Expressions, nodes: &[Node],
+        &self, machine: &Machine, entry: &State, arena: &Expressions, uses: &mut JoinUses,
         scan: &mut crate::reference_scan::Scan,
     ) -> Option<State> {
         // Drop restored lexical slots only if their initial values are intact
         // and no continuation root retains the restored frame.
         let mut state = machine.state.clone();
         crate::capture::discard_restored(&machine.world, entry, &mut state).ok()?;
-        let roots = crate::handler_flow::continuation_roots(machine);
+        // Only lazy materializations in exactly their snapshot state can be
+        // rebuilt. Ordinary instances are kept by projection; a reference
+        // through any of their fields protects the original identity.
+        let mut candidates = std::collections::HashMap::new();
+        for (key, value) in state.aliases.iter() {
+            let Value::Saved(saved) = key else { continue };
+            if entry.aliases.contains_key(key) || state.world_ivars.contains_key(key) { continue; }
+            let object = machine.world.objects.get(saved)?;
+            match value {
+                Value::Dynamic { id, types: Types::BYTES } if id.0 as usize >= self.first_expression
+                    && arena.saved_strings.contains(id) && object["kind"] == "String"
+                    && object["frozen"].as_bool() == Some(state.frozen_bytes.contains(value))
+                    && object["string_mode"].as_str().unwrap_or("utf8") == "utf8" => {
+                    let Expr::Copy { value: Value::Bytes(bytes) } = &arena.nodes[id.0 as usize] else { continue };
+                    if crate::value::unhex(object["bytes"].as_str()?).ok().as_ref() != Some(bytes.as_ref()) {
+                        continue;
+                    }
+                }
+                Value::Local(local) if !entry.heap.contains_key(local)
+                    && matches!(object["kind"].as_str(), Some("Array" | "Hash"))
+                    && machine.resolve(key) == *value && machine.saved_unchanged(*saved) => {}
+                _ => continue,
+            }
+            candidates.insert(*saved, value.clone());
+        }
+        let mut roots = crate::handler_flow::continuation_roots(machine);
+        if !candidates.is_empty() {
+            uses.candidates += candidates.len();
+            uses.paths += 1;
+            let effects = uses.effects(machine, arena)?;
+            candidates.retain(|_, value| !effects.protects(value));
+            // An IR use of a parent can also retain any of its children.
+            // Resolve those edges in this path's heap, not the first arm's.
+            roots.extend(effects.local_roots());
+        }
         state = state.project_with(&roots, entry, false, scan);
         if machine.state.captures.iter().any(|(saved, frame)| !entry.captures.contains_key(saved)
             && state.heap.contains_key(frame))
@@ -718,44 +779,13 @@ impl Boundary {
         {
             return None;
         }
-        let functions = machine.recursive_methods.try_borrow().ok()?;
-        let fresh: Vec<_> = state.aliases.iter().filter_map(|(saved, value)| {
-            let (Value::Saved(id), Value::Dynamic { id: allocation, types: Types::BYTES }) = (saved, value)
-                else { return None };
-            (!entry.aliases.contains_key(saved) && (allocation.0 as usize) >= self.first_expression)
-                .then_some((*id, *allocation, value.clone()))
-        }).collect();
-        for (saved, allocation, value) in fresh {
-            let object = machine.world.objects.get(&saved)?;
-            if object["kind"] != "String" || object["frozen"].as_bool() != Some(state.frozen_bytes.contains(&value))
-                || object["string_mode"].as_str().unwrap_or("utf8") != "utf8"
-                || !arena.saved_strings.contains(&allocation)
-            {
-                continue;
-            }
-            let Expr::Copy { value: Value::Bytes(bytes) } = &arena.nodes[allocation.0 as usize] else { continue };
-            if crate::value::unhex(object["bytes"].as_str()?).ok().as_ref() != Some(bytes.as_ref())
-            {
-                continue;
-            }
-            // The alias can be reconstructed from the snapshot on first
-            // use after the cut. Check effects as well as live values, since
-            // externally retained IR values do not appear in the store.
-            let mut proof = crate::native_string_use::Proof::new(arena, allocation);
-            if nodes.iter().any(|node| proof.node(node, &functions.functions, false).is_err())
-                || roots.iter().any(|value| proof.contains(value))
-                || state.frozen_bytes.iter().any(|v| *v != value && proof.contains(v))
-                || state.escaped_bytes.iter().any(|v| proof.contains(v))
-            {
-                continue;
-            }
-            let key = Value::Saved(saved);
-            state.aliases.remove(&key);
-            if proof.retained_by_state(&state, true) {
-                state.aliases.insert(key, value);
-            } else {
-                state.frozen_bytes.remove(&value);
-            }
+        if candidates.is_empty() { return Some(state); }
+        let retained = Uses::continuation(arena, &state, &roots, &candidates);
+        for (saved, value) in candidates {
+            if retained.protects(&value) { continue; }
+            state.aliases.remove(&Value::Saved(saved));
+            state.frozen_bytes.remove(&value);
+            uses.discarded += 1;
         }
         Some(state)
     }
@@ -1051,6 +1081,103 @@ mod tests {
             keywords: vec![], entry: None, destination: 0,
         }).unwrap();
         (machine, attempts)
+    }
+
+    fn saved_caller() -> Machine {
+        let (mut machine, _) = dispatch_caller();
+        let objects = Rc::make_mut(&mut machine.world.objects);
+        for id in 1..=64 {
+            objects.insert(id, serde_json::json!({"kind":"String","bytes":"6162","frozen":id % 2 == 0}));
+        }
+        objects.insert(65, serde_json::json!({"kind":"Array","elements":[],"frozen":false}));
+        objects.insert(66, serde_json::json!({"kind":"Hash","entries":[],"frozen":true}));
+        machine
+    }
+
+    fn discard(boundary: &Boundary, arm: &Machine, uses: &mut JoinUses) -> State {
+        boundary.discard_restored_caches(arm, &boundary.state, &arm.expressions.borrow(),
+            uses, &mut Default::default()).unwrap()
+    }
+
+    #[test]
+    fn one_effect_walk_for_all_candidates_and_arms() {
+        let entry = saved_caller();
+        let mut plan = Plan::default();
+        let boundary = Boundary::dispatch(&entry, &plan, 0, None).unwrap();
+        let mut left = entry.clone();
+        let values: Vec<_> = (1..=66).map(|id| left.materialize(&Value::Saved(id)).unwrap()).collect();
+        let mut right = left.clone();
+        left.state.env.insert(Value::text("path"), values[0].clone());
+        right.state.escaped_bytes.insert(values[1].clone());
+        for i in 0..32 {
+            plan.push(Node::IteratorHash {
+                action: Action::FreezeString { event: None, value: values[2 + i].clone() }.into(),
+                next: NodeId(0),
+            });
+        }
+        let mut uses = JoinUses::new(&plan.nodes, &entry);
+        for (arm, keep) in [(&left, 1), (&right, 2)] {
+            let state = discard(&boundary, arm, &mut uses);
+            for id in 1..=66 {
+                let retained = id == keep || (3..=34).contains(&id);
+                assert_eq!(state.aliases.contains_key(&Value::Saved(id)), retained, "id {id}");
+                if id <= 64 {
+                    assert_eq!(state.frozen_bytes.contains(&values[id as usize - 1]), retained && id % 2 == 0);
+                }
+            }
+        }
+        assert_eq!(uses.candidates, 132);
+        assert_eq!(uses.discarded, 66);
+        assert_eq!(uses.effects.unwrap().inspected_nodes, 32);
+    }
+
+    #[test]
+    fn effect_roots_follow_each_arms_cyclic_instance_graph() {
+        let entry = saved_caller();
+        let boundary = Boundary::dispatch(&entry, &Plan::default(), 0, None).unwrap();
+        let mut left = entry.clone();
+        let text = left.materialize(&Value::Saved(1)).unwrap();
+        let items = left.materialize(&Value::Saved(65)).unwrap();
+        let map = left.materialize(&Value::Saved(66)).unwrap();
+        let (parent, state) = left.state.allocate("Box", "Instance", Default::default(), vec![]);
+        let (child, state) = state.allocate("Box", "Instance", Default::default(), vec![]);
+        left.state = state.write(&parent, "@child", child.clone()).unwrap()
+            .write(&child, "@parent", parent.clone()).unwrap();
+        let mut right = left.clone();
+        left.state = left.state.write(&child, "@value", text).unwrap();
+        right.state = right.state.write(&child, "@value", Value::Sequence(vec![items, map].into())).unwrap();
+        let nodes = [Node::IteratorHash {
+            action: Action::HandlerValues { event: 0, values: vec![parent] }.into(), next: NodeId(0),
+        }];
+        let mut uses = JoinUses::new(&nodes, &entry);
+        for (arm, has_text) in [(&left, true), (&right, false), (&left, true)] {
+            let state = discard(&boundary, arm, &mut uses);
+            assert_eq!(state.aliases.contains_key(&Value::Saved(1)), has_text);
+            assert_eq!(state.aliases.contains_key(&Value::Saved(65)), !has_text);
+            assert_eq!(state.aliases.contains_key(&Value::Saved(66)), !has_text);
+        }
+    }
+
+    #[test]
+    fn changed_promoted_aliased_and_opaque_materializations_survive() {
+        let entry = saved_caller();
+        let boundary = Boundary::dispatch(&entry, &Plan::default(), 0, None).unwrap();
+        let mut arm = entry.clone();
+        let text = arm.materialize(&Value::Saved(1)).unwrap();
+        arm.state.aliases.insert(Value::Saved(3), text);
+        let array = arm.materialize(&Value::Saved(65)).unwrap();
+        let hash = arm.materialize(&Value::Saved(66)).unwrap();
+        arm.state = arm.state.replace_data(&array, vec![Value::int(5)]).unwrap();
+        arm.state.runtime_hashes.insert(hash.local().unwrap(), Value::text("storage"));
+        let mut uses = JoinUses::new(&[], &entry);
+        assert_eq!(discard(&boundary, &arm, &mut uses).aliases, arm.state.aliases);
+
+        arm.materialize(&Value::Saved(2)).unwrap();
+        let nodes = [Node::RegionExit(0)];
+        let mut uses = JoinUses::new(&nodes, &entry);
+        assert_eq!(discard(&boundary, &arm, &mut uses).aliases, arm.state.aliases);
+        let other = saved_caller();
+        assert!(uses.effects(&other, &other.expressions.borrow()).is_none());
     }
 
     #[test]
