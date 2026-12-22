@@ -16,8 +16,12 @@ pub(super) struct Graph {
 impl Graph {
     pub(super) fn verify_writes(&self, reads: &super::Dependencies) -> Option<()> {
         for (target, field, _) in &self.program.writes {
-            let owner @ Value::Saved(_) = target.current()? else { return None };
-            if !reads.wrote(owner, field) { return None; }
+            match target {
+                Slot::Current(owner @ Value::Saved(_)) if reads.wrote(owner, field) => {}
+                Slot::Slot(i) if matches!(self.program.nodes.get(*i), Some(Node::Input(index))
+                    if reads.wrote_input(*index, field)) => {}
+                _ => return None,
+            }
         }
         Some(())
     }
@@ -40,8 +44,7 @@ impl Graph {
                 if *frozen { m.state.frozen.insert(id); }
             }
         }
-        // Only saved, writable targets can be captured by this builder.
-        self.program.publish(m, &values).expect("verified saved field writes");
+        self.program.publish(m, &values).expect("verified residual field writes");
         values
     }
 }
@@ -65,7 +68,15 @@ impl Node {
     fn instantiate(&self, m: &mut Machine, args: &[Value], values: &[Value]) -> Value {
         match self {
             Self::Input(index) => args[*index].clone(),
-            Self::Expression(expr) => expr.instantiate(&mut m.expressions.borrow_mut(), |s| s.resolve(values)),
+            Self::Expression(expr) => {
+                let value = expr.instantiate(&mut m.expressions.borrow_mut(), |s| s.resolve(values));
+                // Path assumptions belong to this invocation, never to the
+                // proof. Fold a known predicate before it feeds a selection.
+                if matches!(value, Value::Dynamic { types: Types::BOOL, .. }) {
+                    if let Some(truth) = crate::branch_facts::known(m, &value) { return Value::Bool(truth); }
+                }
+                value
+            }
             Self::String { bytes, encoding, frozen } => {
                 let mut arena = m.expressions.borrow_mut();
                 let mut value = arena.fresh_copy(Value::Bytes(bytes.clone()));
@@ -163,6 +174,30 @@ impl Builder {
     pub(super) fn store(&mut self, m: &Machine, receiver: &Value, field: String, value: &Value) -> Option<()> {
         let operand = self.slot(m, value)?;
         self.program.store(Slot::Current(receiver.clone()), field, operand);
+        Some(())
+    }
+
+    // Only continuation parameters can be local here. Compare the full
+    // object apart from the fields, then stage stores to its original slot.
+    pub(super) fn local_changes(&mut self, m: &mut Machine, initial: &crate::state::State,
+        receiver: &Value) -> Option<()> {
+        let id = receiver.local().ok()?;
+        let before = initial.heap.get(&id)?;
+        let after = m.state.heap.get(&id)?.clone();
+        if !after.ivars.keys().take(before.ivars.len()).eq(before.ivars.keys()) { return None; }
+        if before == &after { return Some(()); }
+        if initial.frozen.contains(&id) || before.kind != "Instance" { return None; }
+        crate::saved_instance::plain_layout(&m.world, &before.class, "Instance").ok()?;
+        let mut shape = after.as_ref().clone();
+        shape.ivars.clone_from(&before.ivars);
+        if &shape != before.as_ref() { return None; }
+        let target = self.slots.get(receiver)?.clone();
+        for (name, value) in &after.ivars {
+            if before.ivars.get(name) == Some(value) { continue; }
+            let operand = self.slot(m, value)?;
+            self.program.store(target.clone(), name.clone(), operand);
+        }
+        m.state.heap.insert(id, before.clone());
         Some(())
     }
 

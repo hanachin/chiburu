@@ -152,6 +152,15 @@ pub(crate) fn read(state: &crate::state::State, frame: u64, depth: usize, index:
         Some((target, None)) => state.object(&target)?.data.get(index).cloned().ok_or("upvar slot".into()),
     }
 }
+// Both ordinary SETUPVAR and a committed residual write update the
+// physical frame and the Cell shared by restored lexical environments.
+pub(crate) fn write(state: &mut crate::state::State, target: &Value, index: usize,
+    cell: Option<u64>, value: Value) -> Result<(), String> {
+    state.write_frame_slot(target, index, value.clone())?;
+    if let Some(cell) = cell { state.capture_cells.insert(cell, value); }
+    Ok(())
+}
+
 /// Remove frames restored solely to read saved lexical cells inside a callback.
 /// A cell shared with an earlier activation must still have its entry value.
 pub(crate) fn discard_restored(

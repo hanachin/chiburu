@@ -17,7 +17,7 @@ pub(crate) const MINIMUM: i128 = -(1 << 60);
 pub(crate) const MAXIMUM: i128 = (1 << 60) - 1;
 pub(crate) const FINITE_LIMIT: usize = 6;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum IntegerDomain {
     Range(i64, i64),
     // Sorted distinct choices, padded with copies of the last choice.
@@ -434,30 +434,43 @@ fn narrow(m: &Machine, arena: &Expressions, value: &Value, interval: Interval) -
     for (test, outcome) in m.state.assumptions.iter() {
         let (Value::Dynamic { id, .. }, Value::Bool(truth)) = (test, outcome) else { continue };
         let Some(Expr::Apply { op, args }) = arena.nodes.get(id.0 as usize) else { continue };
-        let (op, constant) = match args.as_slice() {
-            [Value::Dynamic { id, .. }, Value::Integer(constant)] if id == value => (*op, constant),
-            [Value::Integer(constant), Value::Dynamic { id, .. }] if id == value => {
+        let (op, other) = match args.as_slice() {
+            [Value::Dynamic { id, .. }, other] if id == value => (*op, other),
+            [other, Value::Dynamic { id, .. }] if id == value => {
                 (match op {
                     PureOp::Less => PureOp::Greater,
                     PureOp::LessEqual => PureOp::GreaterEqual,
                     PureOp::Greater => PureOp::Less,
                     PureOp::GreaterEqual => PureOp::LessEqual,
                     op => *op,
-                }, constant)
+                }, other)
             }
             _ => continue,
         };
-        let Some(constant) = constant.to_i128() else { continue };
+        // A loop bound such as i < path.bytesize is dynamic, but its
+        // range is independent of this edge. Do not recursively assume
+        // comparisons about the other operand when deriving its bounds.
+        let (min, max) = match other {
+            Value::Integer(n) => {
+                let Some(n) = n.to_i128() else { continue };
+                (n, n)
+            }
+            Value::Dynamic { types: Types::INT, .. } if m.source_loop.is_some() => {
+                let Some(bounds) = arena.integer_interval(other, 64) else { continue };
+                bounds
+            }
+            _ => continue,
+        };
         match (op, truth) {
             (PureOp::Less, true) | (PureOp::GreaterEqual, false) =>
-                high = high.min(constant.saturating_sub(1)),
-            (PureOp::LessEqual, true) | (PureOp::Greater, false) => high = high.min(constant),
+                high = high.min(max.saturating_sub(1)),
+            (PureOp::LessEqual, true) | (PureOp::Greater, false) => high = high.min(max),
             (PureOp::Greater, true) | (PureOp::LessEqual, false) =>
-                low = low.max(constant.saturating_add(1)),
-            (PureOp::GreaterEqual, true) | (PureOp::Less, false) => low = low.max(constant),
+                low = low.max(min.saturating_add(1)),
+            (PureOp::GreaterEqual, true) | (PureOp::Less, false) => low = low.max(min),
             (PureOp::Equal, true) => {
-                low = low.max(constant);
-                high = high.min(constant);
+                low = low.max(min);
+                high = high.min(max);
             }
             _ => {}
         }

@@ -62,6 +62,7 @@ pub struct Report {
     pub joined_hash_header_sites: usize,
     pub checked_concat_sites: usize,
     pub fixed_chunk_sites: usize,
+    pub byte_choices: usize,
     pub staged_chunk_sites: usize,
     pub staged_chunk_slots: usize,
 }
@@ -308,23 +309,17 @@ impl Shape {
 }
 
 // The wire body only observes bytes once encoding compatibility is proven.
-fn body_bytes_source<'a>(arena: &'a Expressions, chunk: &'a Value) -> &'a Value {
-    if arena.mutates_strings() { return chunk; }
+fn body_bytes_source<'a>(arena: &'a Expressions, chunk: &'a Value) -> Option<&'a Value> {
     if let Value::Dynamic { id, .. } = chunk {
         // Direct literal copies already use the identity and source-frame analysis.
-        if matches!(arena.nodes[id.0 as usize], Expr::Copy { value: Value::Bytes(_) }) { return chunk; }
+        if matches!(arena.nodes[id.0 as usize], Expr::Copy { value: Value::Bytes(_) }) { return None; }
     }
-    let mut value = chunk;
-    while let Value::Dynamic { id, .. } = value {
-        if arena.source_frames.contains(id) { return chunk; }
-        match &arena.nodes[id.0 as usize] {
-            Expr::Copy { value: source } | Expr::Encoded { value: source, request_input: false, .. } => value = source,
-            Expr::Select { test, yes: Value::Bytes(_), no: Value::Bytes(_) }
-                if crate::expr::stable_request_test(arena, test) => return value,
-            _ => return chunk,
-        }
+    let source = crate::scalar_objects::byte_source(arena, chunk)?;
+    if let Value::Dynamic { id, .. } = source {
+        let Expr::Select { test, .. } = &arena.nodes[id.0 as usize] else { return None; };
+        if !crate::scalar_objects::stable_scalar(arena, test) { return None; }
     }
-    if matches!(value, Value::Bytes(_)) { value } else { chunk }
+    Some(source)
 }
 
 #[chiburu_wasm_templates::lower]
@@ -503,12 +498,16 @@ impl Emitter<'_> {
             code.push_str("(block $response_too_large (local.set $body (local.get $size))");
             for (offset, chunk) in chunks.iter().enumerate() {
                 let i = header_values + offset;
-                let source = if check_encoding { chunk.clone() } else {
-                    body_bytes_source(&self.expressions(), chunk).clone()
+                let source = if check_encoding { None } else {
+                    body_bytes_source(&self.expressions(), chunk).cloned()
                 };
+                if matches!(source, Some(Value::Dynamic { .. })) {
+                    self.wit_outputs.report.byte_choices += 1;
+                }
+                let source = source.as_ref().unwrap_or(chunk);
                 let check_type = crate::expr::types(chunk) != Some(crate::expr::Types::BYTES);
                 if !check_type && !check_encoding && chunks.len() == 1 {
-                    if let Some(text) = self.text_value(&source) {
+                    if let Some(text) = self.text_value(source) {
                         write!(locals, "(local $s{i} i32)(local $l{i} i32)").unwrap();
                         write!(code, "(call $js_reply {text} (local.get $size))
                             (local.set $l{i})(local.set $s{i})
@@ -517,7 +516,7 @@ impl Emitter<'_> {
                         continue;
                     }
                 }
-                let expression = self.value(&source)?;
+                let expression = self.value(source)?;
                 let saved = !staged || check_type || check_encoding;
                 let value = if saved {
                     write!(locals, "(local $s{i} i32)").unwrap();

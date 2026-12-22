@@ -160,6 +160,27 @@ module StaticCoreChecks
         [200, {}, [first.to_s, number(3).to_s, @number.to_s]]
       end
     RUBY
+      stats = manifest.dig('pure_summaries', 'memoized_writes', 'after_effect')
+      raise "calls with different seeds did not join: #{stats}" unless stats['joins'].positive?
+    end
+
+    # A field present on only one arm prevents a joint proof. The calls
+    # must still distinguish their seeds when analyzed independently.
+    StaticRackChecks.compare('memo-distinct-arguments', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+      def number(seed)
+        @number ||= seed + 1
+      end
+
+      def call(env)
+        if env['PATH_INFO'].empty?
+          first = number(1)
+        else
+          first = number(2)
+          @extra = first
+        end
+        [200, {}, [first.to_s, number(3).to_s, @number.to_s, @extra.to_s]]
+      end
+    RUBY
       raise 'expected two initial argument signatures' unless manifest.dig('pure_summaries', 'memoized_writes', 'proved') == 2
     end
 
@@ -243,6 +264,671 @@ module StaticCoreChecks
       unless stats['residual_resumes'].positive? && stats['disjoint_uses'].positive?
         raise "residual prefix included a later read: #{stats}"
       end
+    end
+  end
+
+  def self.check_partial_admission
+    cases = ['', 'a', 'abc', '沖縄'].map { |path| [path, 'x' + path] }
+    # The continuation only updates local registers. Alternate two
+    # request inputs with the same domain, keeping the current value.
+    calls = 12.times.map { |i| "a#{i} = wrap(#{i.even? ? 'n' : 'm'}) { |x| x + 1 }" }
+    StaticRackChecks.compare('partial-repeated-inputs', cases, oracle: :cruby, body: <<~APP) do |manifest|
+      def wrap(n)
+        base = yield n
+        adjusted = base * 3 + 7
+        adjusted * 2
+      end
+      def call(env)
+        n = env['PATH_INFO'].bytesize
+        m = env['QUERY_STRING'].bytesize
+        #{calls.join("\n")}
+        [200, {}, [#{12.times.map { |i| "a#{i}.to_s" }.join(', ')}]]
+      end
+    APP
+      stats = manifest.dig('pure_summaries', 'memoized_writes', 'after_effect')
+      unless stats['repeated'].positive? && stats['linear'].positive? && stats['hits'].positive?
+        raise "expected a reused arithmetic continuation, got #{stats}"
+      end
+    end
+
+    # The same PC with different integer bounds gives no evidence of reuse.
+    StaticRackChecks.compare('partial-distinct-inputs', cases, oracle: :cruby, body: <<~'APP') do |manifest|
+      def wrap(n)
+        base = yield n
+        adjusted = base * 3 + 7
+        adjusted * 2
+      end
+      def call(env)
+        n = env['PATH_INFO'].bytesize
+        a = wrap(n) { |x| x + 1 }
+        b = wrap(n) { |x| x + 4 }
+        [200, {}, [a.to_s, '/', b.to_s]]
+      end
+    APP
+      stats = manifest.dig('pure_summaries', 'memoized_writes', 'after_effect')
+      unless stats['deferred'].positive? && stats['repeated'].zero? && stats['probe_visits'].zero?
+        raise "unrelated inputs triggered a speculative proof, got #{stats}"
+      end
+    end
+
+    # A write on one arm prevents replay of the join. The receiver's
+    # existing @tag must still allow the prefix that only reads @base.
+    StaticRackChecks.compare('partial-later-write', cases, oracle: :cruby, body: <<~'APP') do |manifest|
+      def initialize
+        @base = 7
+      end
+      def choose(n)
+        result = n + @base
+        @tag = 'selected' if n > 1
+        [result, @tag]
+      end
+      def call(env)
+        @tag = env['QUERY_STRING']
+        x = choose(env['PATH_INFO'].bytesize)
+        [200, {}, [x[0].to_s, '/', x[1], '/', @tag]]
+      end
+    APP
+      stats = manifest.dig('pure_summaries', 'memoized_writes')
+      unless stats['residual_resumes'].positive? && stats['disjoint_uses'].positive?
+        raise "a later write blocked the prefix, got #{stats}"
+      end
+    end
+
+    # A failed probe after yield can exhaust the work budget before
+    # the next register transfer. Report the limit without publishing Wasm.
+    StaticRackChecks.compare('partial-probe-budget', [], refusal: 'request analysis total budget',
+                             environment: { 'CHIBURU_NATIVE_ANALYSIS_TOTAL_BUDGET' => '16' }, body: <<~'APP')
+      def change(n)
+        v = yield n
+        @stored = v.to_s + v.to_s
+        @stored
+      end
+      def call(env)
+        v = env['PATH_INFO'].bytesize
+        [200, {}, [change(v) { |i| i + 1 }]]
+      end
+    APP
+  end
+
+  def self.check_residual_representations
+    cases = ['', 'a', 'ab', 'あ', 'abcd'].map { |path| [path, ''] }
+    StaticRackChecks.compare('residual-representations', cases, oracle: :cruby, body: <<~'APP') do |manifest|
+      def call(env)
+        n = env['PATH_INFO'].bytesize
+        @count = n > 1 ? -12 : 4
+        text = @count.to_s
+        [200, {}, [text, '/', text.bytesize.to_s, '/', text.length.to_s,
+                   '/', text.empty?.to_s, '/', (n * 3 - 5).to_s]]
+      end
+    APP
+      raise 'no integer projection' unless manifest.dig('emission_optimization', 'direct_integer_sites').positive?
+      raise 'no byte projection' unless manifest.dig('wit_outputs', 'byte_choices').positive?
+    end
+
+    StaticRackChecks.compare('residual-string-alias', cases, oracle: :cruby, body: <<~'APP')
+      def call(env)
+        n = env['PATH_INFO'].bytesize
+        number = n > 1 ? -12 : 4
+        a = number.to_s
+        b = number.to_s
+        before = a.bytesize
+        same = a.equal?(b)
+        alias_of_a = a
+        alias_of_a.replace('changed')
+        [200, {}, [a, '/', b, '/', before.to_s, '/', a.bytesize.to_s, '/', same.to_s, '/', b.encoding.name]]
+      end
+    APP
+
+    # The clock supplies an ordered result. Only the decimal components
+    # of the formatted string can go directly to the integer formatter.
+    clock = [-1, 0, 951_782_400, 1_793_877_600]
+    requests = clock.each_index.map { |i| ['x' * i, ''] }
+    oracle = ->(env) { Time.at(clock.fetch(env['PATH_INFO'].bytesize)).getutc.strftime('%Y-%m-%dT%H:%M:%S') }
+    StaticRackChecks.compare('residual-time-digits', requests, release_adapter: true,
+                             timestamps: clock.map { |n| [n] }, oracle: oracle, body: <<~'APP')
+      def call(env)
+        [200, {}, [Time.now.getutc.strftime('%Y-%m-%dT%H:%M:%S')]]
+      end
+    APP
+  end
+
+  def self.check_native_continuations
+    # Two specializations differ in the back edge of an argument graph.
+    # A prefix needs only n. The branch must bind the current field paths,
+    # and a later read must still distinguish a cycle from a self-link.
+    calls = 8.times.map do |i|
+      <<~RUBY
+        a = Link.new(#{10 - i})
+        b = Link.new(#{i - 15})
+        a.link(b)
+        b.link(#{i.even? ? 'a' : 'b'})
+        y#{i} = visitor.run(a, b, key, key.bytesize)
+      RUBY
+    end
+    guards = 12.times.map { |i| "return #{i} if key == 'skip#{i}'" }
+    cases = [''].product(['', 'abc', 'abcd', 'skip7', 'とまと'])
+    StaticRackChecks.compare('native-continuations', cases, oracle: :cruby, body: <<~APP) do |manifest|
+      class Link
+        attr_reader :value, :child
+        def initialize(value)
+          @value = value
+        end
+        def link(child)
+          @child = child
+        end
+      end
+      class Visit
+        def run(left, right, key, n)
+          delta = n * 3 + 12
+          #{guards.join("\n")}
+          if n > 3
+            result = left.value + delta
+          else
+            result = left.child.value - delta
+          end
+          right.child.value + result
+        end
+      end
+      def call(env)
+        key = env['QUERY_STRING'].to_s
+        visitor = Visit.new
+        #{calls.join("\n")}
+        [200, {}, [#{8.times.map { |i| "y#{i}.to_s" }.join(', ')}]]
+      end
+    APP
+      native = manifest.dig('pure_summaries', 'memoized_writes', 'after_effect', 'native')
+      %w[entries projected hits joins].each do |metric|
+        raise "missing native continuation #{metric} in #{native}" unless native.fetch(metric).positive?
+      end
+    end
+  end
+
+  def self.check_flow_continuations
+    cases = ['', 'a', 'ab', 'abc'].map { |path| [path, ''] }
+    verify = lambda do |name, body, metrics, replies = nil, answers = nil|
+      oracle = answers ? ->(env) { answers.fetch(env['PATH_INFO'].bytesize) } : :cruby
+      StaticRackChecks.compare("continuation-#{name}", cases, oracle: oracle, body: body,
+                               release_adapter: !replies.nil?, timestamps: replies) do |manifest|
+        stats = manifest.dig('pure_summaries', 'memoized_writes', 'after_effect')
+        metrics.each do |key, minimum|
+          raise "#{name}: missing #{key} in #{stats}" unless stats.fetch(key.to_s) >= minimum
+        end
+      end
+    end
+
+    # Each yield reads the value written by the preceding invocation.
+    verify.call('yield', <<~'APP', { joins: 2, capture_writes: 2 })
+      def visit(n)
+        yield n
+        yield n + 1
+      end
+      def sum(n)
+        value = n
+        visit(n) do |x|
+          if x > 1
+            value = value + 7
+          else
+            value = value + 3
+          end
+        end
+        value.to_s
+      end
+      def call(env)
+        n = env['PATH_INFO'].bytesize
+        [200, {}, [sum(n), '/', sum(n + 1)]]
+      end
+    APP
+
+    # The unassigned arm must demand the previous value at the join.
+    verify.call('one', <<~'APP', { joins: 1, capture_writes: 1 })
+      def visit
+        yield
+      end
+      def call(env)
+        n = env['PATH_INFO'].bytesize
+        a = n
+        visit do
+          a = n + 5 if n > 1
+          a
+        end
+        [200, {}, [a.to_s]]
+      end
+    APP
+
+    # A cached proof must rebind the suspended caller and the clock reply.
+    verify.call('repeat', <<~'APP', { hits: 1, capture_writes: 2 }, [[10, 35], [35, 10], [45, 43], [3, 1]], %w[3/7 8/4 9/9 6/6])
+      def visit
+        yield
+      end
+      def sample(n)
+        value = 0
+        visit do
+          visit do
+            if Time.now.to_i > 20
+              value = n + 7
+            else
+              value = n + 3
+            end
+          end
+        end
+        value.to_s
+      end
+      def call(env)
+        n = env['PATH_INFO'].bytesize
+        [200, {}, [sample(n), '/', sample(n)]]
+      end
+    APP
+
+    # Straight-line updates need no conditional to restart evaluation.
+    verify.call('linear', <<~'APP', { linear: 1, capture_writes: 1 }, [[10, 2], [30, 1], [3, 29], [10, 42]], %w[19 40 43 65])
+      def visit
+        yield Time.now.to_i
+      end
+      def call(env)
+        n = env['PATH_INFO'].bytesize
+        a = 0
+        visit { |x| a = x + n + 7 }
+        visit { |x| a = a + x + n }
+        [200, {}, [a.to_s]]
+      end
+    APP
+
+    # Return from a block, normal return and raised errors all run ensure.
+    verify.call('unwind', <<~'APP', { joins: 1, capture_writes: 1 }, [['first'], [12], ['third'], []], %w[first/3 ok/4 third/9 early/10])
+      def visit
+        yield
+      end
+      def sample(n)
+        value = n
+        begin
+          visit do
+            if n > 1
+              value = n + 7
+            else
+              value = n + 3
+            end
+            return 'early' if n > 2
+            Time.now.to_i
+          end
+          'ok'
+        rescue RuntimeError
+          $!.message
+        ensure
+          @result = value
+        end
+      end
+      def call(env)
+        result = sample(env['PATH_INFO'].bytesize)
+        [200, {}, [result, '/', @result.to_s]]
+      end
+    APP
+
+    # An error enters rescue with its own exception and then runs ensure.
+    verify.call('handlers', <<~'APP', { handlers: 2, joins: 2 }, [['x'], [23], ['y'], [4]], %w[x/3/2 ok/24/2 y/9/4 ok/7/4])
+      def sample(n)
+        begin
+          @value = Time.now.to_i + n
+          'ok'
+        rescue RuntimeError => e
+          if n > 1
+            @value = n + 7
+          else
+            @value = n + 3
+          end
+          e.message
+        ensure
+          if n > 1
+            @count = 4
+          else
+            @count = 2
+          end
+        end
+      end
+      def call(env)
+        result = sample(env['PATH_INFO'].bytesize)
+        [200, {}, [result, '/', @value.to_s, '/', @count.to_s]]
+      end
+    APP
+
+    # A reply returns through two frames before the first fork.
+    verify.call('return', <<~'APP', { flow_uses: 1, joins: 1 }, [[10], [35], [45], [3]], %w[3 8 9 6])
+      def leaf
+        Time.now.to_i
+      end
+      def parent
+        leaf
+      end
+      def call(env)
+        n = env['PATH_INFO'].bytesize
+        if parent > 20
+          @total = n + 7
+        else
+          @total = n + 3
+        end
+        [200, {}, [@total.to_s]]
+      end
+    APP
+
+    # A dynamic upper bound must converge even for zero or one iteration.
+    verify.call('loop', <<~'APP', { loops: 1, joins: 1 })
+      def sample(n)
+        i = 0
+        value = 0
+        while i < n
+          if i > 1
+            value = n + 7
+          else
+            value = n + 3
+          end
+          i += 1
+        end
+        value
+      end
+      def call(env)
+        [200, {}, [sample(env['PATH_INFO'].bytesize).to_s]]
+      end
+    APP
+
+    # A failed clock read must leave the loop immediately.
+    verify.call('loop-error', <<~'APP', { loops: 1, joins: 1 }, [[], ['first'], [10, 'second'], [4, 31, 19]], %w[0 first second 6])
+      def sample(n)
+        i = 0
+        value = 0
+        while i < n
+          if Time.now.to_i > 20
+            value = n + 7
+          else
+            value = n + 3
+          end
+          i += 1
+        end
+        value
+      end
+      def call(env)
+        begin
+          value = sample(env['PATH_INFO'].bytesize).to_s
+        rescue RuntimeError => e
+          value = e.message
+        end
+        [200, {}, [value]]
+      end
+    APP
+
+    # A runtime iterator invokes the same block with new operands.
+    verify.call('iterator', <<~'APP', { blocks: 1, capture_writes: 1 })
+      def call(env)
+        sum = 0
+        env['PATH_INFO'].split('b').each do |item|
+          n = item.bytesize
+          if n > 0
+            sum = n + 7
+          else
+            sum = n + 3
+          end
+        end
+        [200, {}, [sum.to_s]]
+      end
+    APP
+
+    # Hash aliases and later array updates remain on the ordered graph.
+    verify.call('array', <<~'APP', { flow_uses: 1, joins: 1 })
+      def call(env)
+        parts = env['PATH_INFO'].split('b')
+        sizes = {}
+        alias_map = sizes
+        sizes['n'] = parts.length
+        n = alias_map['n']
+        if n > 1
+          @total = n + 7
+        else
+          @total = n + 3
+        end
+        parts << @total.to_s
+        [200, {}, [parts.join('/'), '/', sizes['n'].to_s]]
+      end
+    APP
+  end
+
+  def self.check_effect_continuations
+    # Each call has two independent replies. Reuse the code between events
+    # with a different live argument and a different receiver overlay.
+    limit = 8_640_000_000_000
+    clock = {
+      '' => [1, 2, 31, 4], 'x' => [35, 7, 5, 9], 'abc' => [13, 1, 22, 2],
+      'limits' => [limit, -limit, -limit, limit]
+    }
+    expected = lambda do |env|
+      n = env['PATH_INFO'].bytesize
+      clock.fetch(env['PATH_INFO']).each_slice(2).with_index.map do |(first, second), i|
+        price = n + i + (first > 20 ? 7 : 3)
+        [first, price, price + second].join('/')
+      end.join('|')
+    end
+    StaticRackChecks.compare('residual-events', clock.keys.map { |path| [path, path + 'x'] }, oracle: expected,
+                             release_adapter: true, timestamps: clock.values, body: <<~'RUBY') do |manifest|
+      def initialize
+        @rate = 7
+        @base = 3
+      end
+      def quote(n)
+        @price = n
+        first = Time.now.to_i
+        if first > 20
+          @price = @price + @rate
+        else
+          @price = @price + @base
+        end
+        second = Time.now.to_i
+        total = @price + second
+        first.to_s + '/' + @price.to_s + '/' + total.to_s
+      end
+      def call(env)
+        n = env['PATH_INFO'].bytesize
+        a = quote(n)
+        b = quote(env['QUERY_STRING'].to_s.bytesize)
+        [200, {}, [a, '|', b]]
+      end
+    RUBY
+      stats = manifest.dig('pure_summaries', 'memoized_writes', 'after_effect')
+      unless stats['uses'] >= 4 && stats['joins'] >= 2 && stats['hits'].positive?
+        raise "missing ordered partial evaluation: #{stats}"
+      end
+    end
+  end
+
+  def self.check_effect_projection
+    check = lambda do |manifest|
+      stats = manifest.dig('pure_summaries', 'memoized_writes', 'after_effect')
+      raise "missing projected continuation: #{stats}" unless stats['joins'].positive? && stats['carried'].positive?
+      stats
+    end
+
+    # env stays live both in a register and in the receiver, without any
+    # dependency on its contents between the two clock reads.
+    cases = [['', 'z'], ['a', 'xx'], ['abc', 'y']]
+    clock = [[1, 4], [25, 2], [40, 7]]
+    oracle = ->(env) { { '' => '3//z/4', 'a' => '8/a/xx/2', 'abc' => '10/abc/y/7' }.fetch(env['PATH_INFO']) }
+    StaticRackChecks.compare('residual-opaque-env', cases, oracle: oracle, release_adapter: true,
+                             timestamps: clock, body: <<~'RUBY', &check)
+      def call(env)
+        @unrelated = env
+        n = env['PATH_INFO'].bytesize
+        t = Time.now.to_i
+        if t > 20
+          @total = n + 7
+        else
+          @total = n + 3
+        end
+        later = Time.now.to_i
+        [200, {}, [@total.to_s, '/', env['PATH_INFO'], '/', @unrelated['QUERY_STRING'], '/', later.to_s]]
+      end
+    RUBY
+
+    # Different input shapes share code. Mutating the copied register
+    # after the cut must update the current array via its original alias.
+    expected = { '' => 'a!/3/4|b!/7/2', 'a' => 'a!/8/2|b!/4/1', 'abc' => 'a!/10/7|b!/10/5' }
+    oracle = ->(env) { expected.fetch(env['PATH_INFO']) }
+    StaticRackChecks.compare('residual-opaque-reuse', cases, oracle: oracle, release_adapter: true,
+                             timestamps: [[1, 4, 40, 2], [25, 2, 5, 1], [40, 7, 25, 5]], body: <<~'RUBY') do |manifest|
+      def measure(items, n)
+        @items = items
+        @total = n
+        stamp = Time.now.to_i
+        later = items
+        if stamp > 20
+          @total = n + 7
+        else
+          @total = n + 3
+        end
+        last = Time.now.to_i
+        later[0] = later[0] + '!'
+        @items[0] + '/' + @total.to_s + '/' + last.to_s
+      end
+      def call(env)
+        n = env['PATH_INFO'].bytesize
+        a = measure(['a'], n)
+        b = measure(['b', env], n)
+        [200, {}, [a, '|', b]]
+      end
+    RUBY
+      stats = check.call(manifest)
+      raise "different arrays prevented reuse: #{stats}" unless stats['hits'] >= 2
+    end
+
+    # Both a reader and an ordinary Ruby method can demand a single
+    # nested field while a sibling points into the request environment.
+    cases = [['', 'b'], ['aa', 'x'], ['abc', 'y']]
+    [
+      ['graph', 'attr_reader :weight', { '' => '3/b/4', 'aa' => '9/x/2', 'abc' => '10/y/7' }],
+      ['method', 'def weight = @weight + 2', { '' => '5/b/4', 'aa' => '11/x/2', 'abc' => '12/y/7' }]
+    ].each do |kind, method, answers|
+      oracle = ->(env) { answers.fetch(env['PATH_INFO']) }
+      StaticRackChecks.compare("residual-opaque-#{kind}", cases, oracle: oracle, release_adapter: true,
+                               timestamps: clock, body: <<~RUBY, &check)
+        class Input
+          attr_reader :env
+          #{method}
+          def initialize(env)
+            @env = env
+            @weight = env['PATH_INFO'].bytesize
+          end
+        end
+        def call(env)
+          @input = Input.new(env)
+          t = Time.now.to_i
+          if t > 20
+            @total = @input.weight + 7
+          else
+            @total = @input.weight + 3
+          end
+          later = Time.now.to_i
+          [200, {}, [@total.to_s, '/', @input.env['QUERY_STRING'], '/', later.to_s]]
+        end
+      RUBY
+    end
+  end
+
+  def self.check_effect_checked_arithmetic
+    # Two overflow checks, with observable writes between the checks.
+    cases = ['', 'a', 'aa', 'aaa', 'aaaa'].map { |path| [path, ''] }
+    expected = ->(env) { %w[ok/3 ok/6 error/7 error/8 error/4].fetch(env['PATH_INFO'].bytesize) }
+    StaticRackChecks.compare('residual-checked-products', cases, oracle: expected, body: <<~'RUBY') do |manifest|
+      def product(n)
+        @stage = n
+        big = n * 288230376151711744
+        if big > 0
+          @stage = n + 5
+        else
+          @stage = n + 3
+        end
+        @value = big * 2
+        'ok'
+      rescue RangeError
+        'error'
+      end
+      def call(env)
+        result = product(env['PATH_INFO'].bytesize)
+        [200, {}, [result, '/', @stage.to_s]]
+      end
+    RUBY
+      stats = manifest.dig('pure_summaries', 'memoized_writes', 'after_effect')
+      raise "missing evaluation after integer check: #{stats}" unless stats['joins'].positive?
+    end
+  end
+
+  def self.check_effect_exceptions
+    # A failed import unwinds from its own instruction. The handler sees
+    # exactly the writes that preceded that call, including joined writes.
+    cases = [['', ''], ['a', ''], ['ab', ''], ['abc', '']]
+    replies = [['first'], [40, 'second'], [10, 'second'], [40, 23]]
+    expected = lambda do |env|
+      { '' => 'first/0/1', 'a' => 'second/41/1', 'ab' => 'second/8/1', 'abc' => 'ok/66/1' }.fetch(env['PATH_INFO'])
+    end
+    StaticRackChecks.compare('residual-event-errors', cases, oracle: expected,
+                             release_adapter: true, timestamps: replies, body: <<~'RUBY') do |manifest|
+      def initialize
+        @count = 0
+      end
+      def sample(n)
+        @value = n
+        begin
+          first = Time.now.to_i
+          if first > 20
+            @value = first + n
+          else
+            @value = first - n
+          end
+          second = Time.now.to_i
+          @value += second
+          'ok'
+        rescue RuntimeError => error
+          error.message
+        ensure
+          @count += 1
+        end
+      end
+      def call(env)
+        result = sample(env['PATH_INFO'].bytesize)
+        [200, {}, [result, '/', @value.to_s, '/', @count.to_s]]
+      end
+    RUBY
+      stats = manifest.dig('pure_summaries', 'memoized_writes', 'after_effect')
+      raise "missing evaluation inside protected region: #{stats}" unless stats['joins'].positive?
+    end
+  end
+
+  def self.check_effect_local_aliases
+    cases = [['', ''], ['a', ''], ['abc', '']]
+    expected = ->(env) { { '' => '6/2/0', 'a' => '36/3/1', 'abc' => '31/3/3' }.fetch(env['PATH_INFO']) }
+    StaticRackChecks.compare('residual-local-identity', cases, oracle: expected, release_adapter: true,
+                             timestamps: [[6, 2], [35, 3], [28, 3]], body: <<~'RUBY') do |manifest|
+      class Box
+        attr_reader :amount
+        def initialize(n)
+          @amount = n
+          @link = self
+        end
+        def update
+          first = Time.now.to_i
+          if first > 20
+            @amount += first
+          else
+            @amount = first
+          end
+          second = Time.now.to_i
+          @link.amount.to_s + "/" + second.to_s
+        end
+      end
+      def call(env)
+        n = env['PATH_INFO'].bytesize
+        box = Box.new(n)
+        other = Box.new(n)
+        result = box.update
+        [200, {}, [result, '/', other.amount.to_s]]
+      end
+    RUBY
+      stats = manifest.dig('pure_summaries', 'memoized_writes', 'after_effect')
+      raise "missing cyclic receiver update: #{stats}" unless stats['joins'].positive?
     end
   end
 
@@ -3306,6 +3992,15 @@ module StaticCoreChecks
     check_residual_programs
     check_residual_joins
     check_residual_host
+    check_partial_admission
+    check_residual_representations
+    check_native_continuations
+    check_flow_continuations
+    check_effect_continuations
+    check_effect_projection
+    check_effect_checked_arithmetic
+    check_effect_exceptions
+    check_effect_local_aliases
     check_residual_boundary
     responses = [['', ''], ['x', 'text', nil, 'yes']]
     StaticRackChecks.compare('core-class-guards-and-arguments', responses, oracle: :cruby, body: <<~'RUBY')

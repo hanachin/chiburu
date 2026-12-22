@@ -1291,6 +1291,9 @@ impl Expressions {
         }
         if let Some(value) = self.fold_selected_integer(op, &args) { return value; }
         if let [value] = args.as_slice() {
+            if matches!(op, PureOp::ByteSize | PureOp::Empty | PureOp::CharacterLength) {
+                if let Some(result) = crate::scalar_objects::measure(self, op, value) { return result; }
+            }
             if op == PureOp::Truth && self::types(value) == Some(Types::BOOL) {
                 return value.clone();
             }

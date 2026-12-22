@@ -3,17 +3,6 @@ use crate::wasm_commands::Code;
 use super::*;
 use crate::{plan::{Node, Plan}, runtime_hashes::Action};
 
-fn constant_source<'a>(arena: &'a Expressions, mut value: &'a Value) -> &'a Value {
-    while let Value::Dynamic { id, .. } = value {
-        if arena.source_frames.contains(id) { break; }
-        match &arena.nodes[id.0 as usize] {
-            Expr::Copy { value: input } | Expr::Encoded { value: input, request_input: false, .. } => value = input,
-            _ => break,
-        }
-    }
-    value
-}
-
 // In a forward application graph a slot with mutually exclusive writers is
 // immutable after its first assignment. Nested invocations have a separate CFG.
 fn stable_slot(plan: &Plan, arena: &Expressions, test: &Value) -> bool {
@@ -51,9 +40,9 @@ impl Emitter<'_> {
         let mut test = None;
         let (mut yes, mut no) = (Vec::new(), Vec::new());
         for chunk in chunks {
-            let (a, b) = match constant_source(&arena, chunk) {
-                Value::Bytes(bytes) => (bytes, bytes),
-                Value::Dynamic { id, .. } => {
+            let (a, b) = match crate::scalar_objects::byte_source(&arena, chunk) {
+                Some(Value::Bytes(bytes)) => (bytes, bytes),
+                Some(Value::Dynamic { id, .. }) => {
                     let Expr::Select { test: predicate, yes: Value::Bytes(a), no: Value::Bytes(b) } =
                         &arena.nodes[id.0 as usize] else { return Ok(None); };
                     if test.is_some_and(|prior| prior != predicate.as_ref()) { return Ok(None); }
@@ -67,7 +56,7 @@ impl Emitter<'_> {
             yes.extend_from_slice(a); no.extend_from_slice(b);
         }
         let Some(test) = test else { return Ok(None); };
-        if !crate::expr::stable_request_test(&arena, test) && !stable_slot(&self.app.plan, &arena, test) {
+        if !crate::scalar_objects::stable_scalar(&arena, test) && !stable_slot(&self.app.plan, &arena, test) {
             return Ok(None);
         }
         let test = test.clone();

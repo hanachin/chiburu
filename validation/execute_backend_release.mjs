@@ -21,7 +21,9 @@ if (recipe.execution_backend === "static-aot") {
   for (const [index, row] of rows.entries()) {
     let calls = 0;
     const now = () => {
-      const reply = Buffer.from(row.host[calls++].hex, "hex");
+      const next = row.host[calls++];
+      if (Object.hasOwn(next, "error")) return {err: next.error};
+      const reply = Buffer.from(next.hex, "hex");
       return {ok: {seconds: reply.readBigInt64LE(0), nanoseconds: reply.readUInt32LE(8)}};
     };
     const app = await instantiate(wasm, {loadFullVM: () => ++loads, services: {timestamp: {now}}});

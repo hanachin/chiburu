@@ -40,16 +40,18 @@ pub(crate) struct Formal {
 impl Borrow {
     /// A source proof may borrow an ordinary request-local graph. It must
     /// not see native resources or depend on an environment binding.
-    pub(crate) fn capture(state: &State, root: &Value, other_inputs: &[&Value]) -> Option<Self> {
+    pub(crate) fn capture(state: &State, root: &Value, other_inputs: &[&Value],
+        complete: impl Fn(&Value) -> bool) -> Option<Self> {
         if state.object(root).ok()?.kind != "Instance" {
             return None;
         }
-        let graph = Self::capture_roots(state, &[(b"", root)], other_inputs)?;
+        let graph = Self::capture_roots(state, &[(b"", root)], other_inputs, complete)?;
         graph.objects.iter().all(|o| o.resource.is_none() && o.kind == "Instance" && o.site.is_empty())
             .then_some(graph)
     }
 
-    fn capture_roots(state: &State, roots: &[(&[u8], &Value)], other_inputs: &[&Value]) -> Option<Self> {
+    fn capture_roots(state: &State, roots: &[(&[u8], &Value)], other_inputs: &[&Value],
+        complete: impl Fn(&Value) -> bool) -> Option<Self> {
         let mut ids = Vec::new();
         let mut objects = Vec::new();
         let mut bindings = Vec::with_capacity(roots.len());
@@ -58,6 +60,7 @@ impl Borrow {
             bindings.push((key.to_vec(), index));
         }
         let objects = objects.into_iter().collect::<Option<Vec<_>>>()?;
+        if !ids.iter().all(|&id| complete(&Value::Local(id))) { return None; }
         let borrowed = ids.into_iter().collect();
         let external_env = state.env.iter().filter(|(key, value)| {
             let Value::Bytes(bytes) = key else { return true };
@@ -246,7 +249,7 @@ mod tests {
         if roots.is_empty() || roots.len() > LIMIT {
             return None;
         }
-        Borrow::capture_roots(state, &roots, other_inputs)
+        Borrow::capture_roots(state, &roots, other_inputs, |_| true)
     }
 
     fn bind(state: &mut State, key: &str, value: &Value) {

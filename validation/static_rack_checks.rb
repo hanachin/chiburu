@@ -65,7 +65,9 @@ module StaticRackChecks
         payload = [fields.length].pack('V') + entries + [0].pack('V')
         replies = timestamps ? timestamps.fetch(index) : []
         { id: index.to_s, raw_hex: payload.unpack1('H*'),
-          host: replies.map { |seconds| { hex: [seconds, 0].pack('q<V').unpack1('H*') } } }
+          host: replies.map { |reply|
+            reply.is_a?(String) ? { error: reply } : { hex: [reply, 0].pack('q<V').unpack1('H*') }
+          } }
       end
       File.write(requests_path, JSON.generate(rows))
       node = ENV.fetch('NODE', 'node')

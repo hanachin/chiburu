@@ -121,6 +121,7 @@ pub(crate) struct Emitter<'a> {
     borrowed_literal_sites: usize,
     literal_observations: Option<Vec<bool>>,
     direct_scalars: usize,
+    direct_integers: usize,
     direct_conditions: usize,
     data: Vec<u8>,
     saved_arrays: BTreeMap<u64, u32>,
@@ -275,6 +276,7 @@ impl<'a> Emitter<'a> {
             borrowed_literal_sites: 0,
             literal_observations,
             direct_scalars: 0,
+            direct_integers: 0,
             direct_conditions: 0,
             data,
             saved_arrays: BTreeMap::new(),
@@ -995,16 +997,46 @@ impl<'a> Emitter<'a> {
             && expr::types(right) == Some(Types::INT)
     }
 
+    fn render_integer(&mut self, integer: crate::scalar_emission::Integer) -> R<Code> {
+        use crate::scalar_emission::Integer;
+        match integer {
+            Integer::Constant(n) => Ok(format!("(i64.const {n})")),
+            Integer::Length(value) => Ok(format!("(i64.extend_i32_u (i32.load offset=4 {}))", self.value(&value)?)),
+            Integer::Binary(op, left, right) => {
+                let operation = match op {
+                    PureOp::Add => "i64.add",
+                    PureOp::Subtract => "i64.sub",
+                    PureOp::Multiply => "i64.mul",
+                    _ => unreachable!(),
+                };
+                Ok(format!("({operation} {} {})", self.render_integer(*left)?, self.render_integer(*right)?))
+            }
+            Integer::Choice(test, yes, no) => {
+                let condition = self.condition(&test)?;
+                let yes = self.render_integer(*yes)?;
+                let no = self.render_integer(*no)?;
+                Ok(format!("(if (result i64) {condition} (then {yes})(else {no}))"))
+            }
+        }
+    }
+
     fn integer_operand(&mut self, value: &Value) -> R<Code> {
         if let Value::Dynamic { id, .. } = value {
             if matches!(self.expressions().nodes[id.0 as usize], Expr::IterationIndex { .. }) {
                 return Ok(format!("(i64.extend_i32_u (local.get $p{}))", id.0));
             }
         }
-        if let Ok(number) = value.small() {
-            return Ok(format!("(i64.const {number})"));
+        if let Value::Integer(n) = value {
+            if let Some(number) = n.to_i64() {
+                return Ok(format!("(i64.const {number})"));
+            }
         }
         if crate::expr::types(value) == Some(Types::INT) {
+            let direct = crate::scalar_emission::Integer::plan(&self.expressions(), value);
+            if let Some(integer) = direct {
+                self.direct_integers += 1;
+                return self.render_integer(integer);
+            }
             if let Some(event) = self.character_position_slot(value) {
                 return Ok(format!("(i64.extend_i32_u (i32.sub (global.get $hr{event}) (i32.const 1)))"));
             }
@@ -1896,6 +1928,8 @@ impl<'a> Emitter<'a> {
                 format!("(call $integer (i64.extend_i32_u {length}))")
             } else if op == PureOp::Equal && self.index_comparison(&args[0], &args[1]) {
                 format!("(call $bool (i64.eq {} {}))", self.integer_operand(&args[0])?, self.integer_operand(&args[1])?)
+            } else if op == PureOp::ToString && expr::types(&args[0]) == Some(Types::INT) {
+                format!("(call $integer_text {})", self.integer_operand(&args[0])?)
             } else if op == PureOp::StringRepeat {
                 self.needs_string_repeat = true;
                 let source = self.value(&args[0])?;
@@ -4575,6 +4609,7 @@ fn lower_with_facts<'a>(
         emission_facts.insert("literal_borrows_skipped".into(), reason.into());
     }
     emission_facts.insert("direct_scalar_sites".into(), e.direct_scalars.into());
+    emission_facts.insert("direct_integer_sites".into(), e.direct_integers.into());
     emission_facts.insert("direct_condition_sites".into(), e.direct_conditions.into());
     if let Some(report) = frame_report {
         emission_facts.insert("frame_files".into(), serde_json::to_value(report)

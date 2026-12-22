@@ -449,6 +449,7 @@ pub(crate) fn analyze_work(
 ) -> R<()> {
     let budget = initial.node_budget;
     let native = initial.native_frame.is_some() && initial.array_callback_depth == 1;
+    let mut native_entry = native && region.is_none() && plan.root == Some(root);
     let meter = initial.request_work.clone().filter(|_| native || initial.at_entry());
     let entry_queue = region.is_none() && initial.at_entry()
         && plan.root == Some(root);
@@ -776,6 +777,12 @@ pub(crate) fn analyze_work(
     let placeholder = || Node::Response;
     let mut handlers = crate::handler_flow::Queue::default();
     const EFFECT_DEPTH_LIMIT: usize = 16;
+    // Only a committed successor can supply inputs to another proof.
+    // Keep pending control joins and the effect's exceptional edges intact.
+    let resume_effect = |m: &mut Machine, plan: &mut Plan, cuts: &[crate::effect_join::Boundary]| {
+        let stop = cuts.iter().filter_map(|b| b.stop(m)).min();
+        crate::memo_summaries::after_effect(m, stop, &mut plan.instruction_visits);
+    };
     let mut effect_boundaries: Vec<crate::effect_join::Boundary> = Vec::new();
     loop {
         let ready = loop {
@@ -890,6 +897,14 @@ pub(crate) fn analyze_work(
                 .chain(m.iterator_return.and_then(|(frame, stop, _)| {
                     (m.stack.last()?.frame == Value::Local(frame)).then_some(stop)
                 })).min();
+            // A cached call prefix may already have executed ENTER.
+            // Otherwise leave arity checks and binding to the machine.
+            let entry = native_entry && m.stack.last().is_some_and(|frame|
+                frame.record.instructions[frame.pc].op != crate::opcode::Opcode::Enter);
+            if entry { native_entry = false; }
+            if crate::memo_summaries::at_linear(&mut m, transfer_stop, entry, &mut plan.instruction_visits).is_some() {
+                continue;
+            }
             let array_reads = if combine_array_reads {
                 crate::block_reuse::project_array_reads(&mut m, transfer_stop)?
             } else { 0 };
@@ -914,8 +929,9 @@ pub(crate) fn analyze_work(
             {
                 1
             } else {
+                // An unsuccessful probe can consume the remaining budget.
                 let count = crate::block_reuse::analyze(
-                    &mut m, (budget - plan.instruction_visits).min(32) as usize, transfer_stop,
+                    &mut m, budget.saturating_sub(plan.instruction_visits).min(32) as usize, transfer_stop,
                 ).map_err(|error| match error {
                     Failure::Refusal(message) => Failure::Refusal(format!("{message}; at {}", analysis_limits::stack(&m))),
                     other => other,
@@ -943,7 +959,9 @@ pub(crate) fn analyze_work(
                     break;
                 }
                 if !actions.is_empty() {
-                    work.push((append_actions(plan, slot, actions), m));
+                    let tail = append_actions(plan, slot, actions);
+                    resume_effect(&mut m, plan, &effect_boundaries);
+                    work.push((tail, m));
                     break;
                 }
                 // The transfer stays inside this activation. Give the queue
@@ -1106,6 +1124,11 @@ pub(crate) fn analyze_work(
                         if let Some(profile) = profile {
                             profile.join(site, "joined_dead_iteration", call_visits);
                         }
+                        continue;
+                    }
+                    if crate::memo_summaries::at_fork(&mut m, transfer_stop, &mut plan.instruction_visits).is_some() {
+                        plan.merged_forward_regions += 1;
+                        if let Some(profile) = profile { profile.join(site, "residual_continuation", 0); }
                         continue;
                     }
                     let (joined, visits) =
@@ -1463,7 +1486,9 @@ pub(crate) fn analyze_work(
                         caller.registers[c.destination] = value;
                         caller.pc += 1;
                         if !ordered.is_empty() {
-                            work.push((append_actions(plan, slot, ordered), m));
+                            let tail = append_actions(plan, slot, ordered);
+                            resume_effect(&mut m, plan, &effect_boundaries);
+                            work.push((tail, m));
                             break;
                         }
                         if continue_source_returns {
@@ -1635,6 +1660,7 @@ pub(crate) fn analyze_work(
                     } else {
                         work.push((no, m));
                     }
+                    resume_effect(&mut success, plan, &effect_boundaries);
                     work.push((yes, success));
                     break;
                 }
@@ -1655,6 +1681,7 @@ pub(crate) fn analyze_work(
                             if let Some(Step::IteratorHash(action)) = continuation {
                                 let next = plan.push(placeholder());
                                 plan.nodes[slot.0 as usize] = Node::IteratorHash { action: action.into(), next };
+                                resume_effect(&mut m, plan, &effect_boundaries);
                                 work.push((next, m));
                                 break;
                             }
@@ -1698,6 +1725,7 @@ pub(crate) fn analyze_work(
                     } else {
                         y
                     };
+                    resume_effect(&mut success, plan, &effect_boundaries);
                     work.push((next, success));
                     break;
                 }
@@ -1773,6 +1801,7 @@ pub(crate) fn analyze_work(
                             crate::host::error(&call)
                         };
                         let continuation = call.continue_with.take();
+                        let direct = continuation.is_none() && substitution.is_none();
                         let mut next_host = None;
                         let mut split_step = None;
                         let mut ruby_argument_error = None;
@@ -1837,6 +1866,7 @@ pub(crate) fn analyze_work(
                             let frame = error.stack.last_mut().ok_or("Host error continuation")?;
                             frame.registers[destination] = error_value;
                             frame.pc += 1;
+                            resume_effect(&mut error, plan, &effect_boundaries);
                             work.push((n, error));
                         } else if !terminal {
                             if let Some(c) = unwind(&mut error, Completion::Raise(error_value))? {
@@ -1866,7 +1896,12 @@ pub(crate) fn analyze_work(
                             plan.nodes[r.0 as usize] = if crate::rack_response::mode(&range).is_some() {
                                 plan.rack_responses.insert(r.0 as usize, None);
                                 Node::Response
-                            } else if range.array_callback_depth == 1 && range.native_frame.is_some() {
+                            } else if range.array_callback_depth == 1 && range.native_frame.is_some()
+                                || region.is_none() && range.source_loop.is_some()
+                            {
+                                // A proved-impossible range error has no exit state.
+                                // In a loop an empty heap would look like a mutation
+                                // of every object carried into the next iteration.
                                 Node::RegionExit(usize::MAX)
                             } else {
                                 Node::Exit(std::rc::Rc::new(Exit {
@@ -1942,6 +1977,7 @@ pub(crate) fn analyze_work(
                             } else {
                                 work.push((no, invalid));
                             }
+                            resume_effect(&mut success, plan, &effect_boundaries);
                             work.push((yes, success));
                         } else if let Some(invalid) = after_pairs {
                             schedule_after_each(plan, &mut work, y, root, success, invalid,
@@ -1951,7 +1987,10 @@ pub(crate) fn analyze_work(
                                 Some(Step::ArrayEach(step)) => schedule_array_each(
                                     plan, &mut work, y, root, success, *step, forks, &mut region, &unwind,
                                 )?,
-                                None | Some(Step::Continue) => work.push((y, success)),
+                                None | Some(Step::Continue) => {
+                                    if direct { resume_effect(&mut success, plan, &effect_boundaries); }
+                                    work.push((y, success));
+                                }
                                 _ => return Err("unexpected split block continuation".into()),
                             }
                         }
@@ -1962,6 +2001,7 @@ pub(crate) fn analyze_work(
                 Step::IteratorHash(action) => {
                     let next = plan.push(placeholder());
                     plan.nodes[slot.0 as usize] = Node::IteratorHash { action: action.into(), next };
+                    resume_effect(&mut m, plan, &effect_boundaries);
                     work.push((next, m));
                     break;
                 }

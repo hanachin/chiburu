@@ -93,6 +93,12 @@ TLC explores the finite states defined by each model's `Init` and `Next`. For ex
 | [Input partitions](../src/recursive_methods/input_sets/minimum.rs) | `check_graph_partition_tlc`, `check_partition_search_tlc` | Aliases, cycles, comparisons, column capacity and search budget. Counts specializations, cell probes and replay work |
 | [Partial evaluation and resumption](../spec/NativePartialEvaluation.tla) | `check_pure_summaries_tlc` | Dependency changes, fresh identities, writes before exceptions and order of external calls |
 | [Joining branches](../spec/NativeResidualJoin.tla) | `check_pure_summaries_tlc` | Registers and fields across successive branches, cut position on incompatible shapes and visits to common continuations |
+| [Continuation inputs](../spec/NativeContinuationInputs.tla) | `check_pure_summaries_tlc` | Field presence, alias writes, rebinding and reuse across unrelated changes |
+| [Continuing after effects](../spec/NativeEffectContinuation.tla) | `check_pure_summaries_tlc` | Fresh replies, writes through aliases, state on failure and event count and order |
+| [Control transfers](../spec/NativeControlContinuation.tla) | `check_pure_summaries_tlc` | Conditional writes to captured locals, loop-carried values, updates and event order on exceptional exits |
+| [Rebinding in specialized functions](../spec/NativeSpecializedContinuation.tla) | `check_pure_summaries_tlc` | Unobserved and absent fields, read and write permissions, target identity and current arguments |
+| [When to try partial evaluation](../spec/NativePartialAdmission.tla) | `check_pure_summaries_tlc` | Repeated inputs, immediate updates, probe budgets and access checks limited to the verified prefix |
+| [Representing partial results](../spec/NativeResidualRepresentation.tla) | `check_pure_summaries_tlc` | Stable inputs, writes through aliases, String identity, character counts and intermediate overflow |
 | [Local allocations and writes](../spec/NativeLocalEffects.tla) | `check_pure_summaries_tlc` | Two calls that may alias, lazy allocation, prior values, shared identity, frozen receivers and dispatch changes |
 | [Nested allocations and staged writes](../spec/NativeStagedEffects.tla) | `check_pure_summaries_tlc` | Child-to-parent references, reads through aliases of fields and Hash entries, and the updates preceding a frozen store |
 | [Effects across a call](../spec/NativeEffectIntervals.tla) | `check_pure_summaries_tlc` | Resumption, alias writes, missing keys versus nil values, method overrides, frozen objects and exceptional exits |

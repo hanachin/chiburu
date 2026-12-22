@@ -191,9 +191,9 @@ fn now(m: &mut Machine, implicit: bool, destination: usize) -> Result<Option<Ste
     };
     *min = -crate::timestamp_lower::CALENDAR_LIMIT;
     *max = crate::timestamp_lower::CALENDAR_LIMIT;
-    if crate::time_vm_format::enabled() {
-        // The VM's native Fixnum addition must not wrap when applying an
-        // offset. Carry the decoder's bound into the operation's AOT proof.
+    {
+        // The decoder rejects out-of-calendar replies on every backend.
+        // Give the symbolic result exactly the bounds checked by that edge.
         let Value::Dynamic { id, .. } = &seconds.value else {
             return Err("timestamp seconds slot".into());
         };

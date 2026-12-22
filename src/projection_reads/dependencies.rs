@@ -7,6 +7,17 @@ use std::collections::{BTreeSet, HashMap};
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Dependencies {
     objects: HashMap<Value, Access>,
+    inputs: Vec<InputAccess>,
+}
+
+// Record operand positions, never the temporary IDs of a probe. Preserve
+// order so reading a child establishes its path before observing its fields.
+#[derive(Debug, Clone)]
+struct InputAccess {
+    owner: usize,
+    field: String,
+    child: Option<usize>,
+    write: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -36,6 +47,41 @@ pub(crate) fn available(m: &Machine, value: &Value) -> bool {
 }
 
 impl Dependencies {
+    pub(super) fn observe_input(&mut self, owner: usize, field: &str, child: Option<usize>, write: bool) {
+        self.inputs.push(InputAccess { owner, field: field.to_owned(), child, write });
+    }
+
+    pub(crate) fn wrote_input(&self, index: usize, field: &str) -> bool {
+        self.inputs.iter().any(|a| a.write && a.owner == index && a.field == field)
+    }
+
+    pub(crate) fn covered(&self, receiver: &Value, includes: impl Fn(usize, &str) -> bool) -> bool {
+        self.inputs.iter().all(|a| includes(a.owner, &a.field))
+            && self.objects.get(receiver).is_none_or(|access| {
+                !access.whole && access.reads.iter().chain(&access.writes).all(|k| includes(0, k))
+            })
+    }
+
+    // The probe operates on a private heap. Its successful reads and stores
+    // are not evidence that the caller's specialized ABI provides those slots.
+    // Recheck on every binding, even for identical (possibly absent) fields.
+    pub(crate) fn permits_inputs(&self, m: &Machine, actuals: &[Value]) -> bool {
+        self.inputs.iter().all(|access| {
+            let owner = &actuals[access.owner];
+            (access.write || !m.state.forbidden_saved_reads.contains(owner))
+                && m.check_projected_field(owner, &access.field, access.write).is_ok()
+        })
+    }
+
+    pub(crate) fn replay_inputs(&self, m: &Machine, actuals: &[Value]) {
+        let Some(capture) = &m.projection_capture else { return };
+        let mut capture = capture.borrow_mut();
+        for access in &self.inputs {
+            let child = access.child.map_or(&Value::Nil, |i| &actuals[i]);
+            capture.observe(&actuals[access.owner], &access.field, child, access.write);
+        }
+    }
+
     pub(super) fn observe(&mut self, owner: &Value, field: &str, write: bool) {
         let access = self.objects.entry(owner.clone()).or_default();
         if write { access.writes.insert(field.into()); }
@@ -64,13 +110,21 @@ impl Dependencies {
     }
 
     pub(crate) fn permits(&self, m: &Machine) -> bool {
+        self.permits_bound(m, None)
+    }
+
+    // A continuation has verified coverage of each observed receiver field.
+    // Other objects must still be disjoint from the fields in the proof.
+    pub(crate) fn permits_bound(&self, m: &Machine, bound: Option<&Value>) -> bool {
         self.objects.iter().all(|(owner, access)| {
             if !available(m, owner) { return false; }
             if let Some(changes) = m.state.world_ivars.get(owner) {
                 // Only ordinary instances with tracked accesses can be split.
-                if access.whole || access.reads.is_empty() && access.writes.is_empty()
-                    || !matches!(owner, Value::Saved(id) if m.world.objects[id]["kind"] == "Instance")
-                    || changes.keys().any(|key| access.reads.contains(key) || access.writes.contains(key))
+                if access.whole || !matches!(owner, Value::Saved(id) if m.world.objects[id]["kind"] == "Instance") {
+                    return false;
+                }
+                if bound != Some(owner) && (access.reads.is_empty() && access.writes.is_empty()
+                    || changes.keys().any(|key| access.reads.contains(key) || access.writes.contains(key)))
                 { return false; }
             }
             access.reads.iter().all(|key| m.check_projected_field(owner, key, false).is_ok())

@@ -67,6 +67,7 @@ pub struct Flow {
     pub(crate) argument_returns: std::cell::OnceCell<Option<crate::call_prefix::ArgumentReturns>>,
     pub(crate) hash_delegate_prefix: crate::hash_delegate_prefix::Cache,
     pub(crate) loop_shapes: std::cell::OnceCell<BTreeMap<usize, crate::source_while::Shape>>,
+    pub(crate) partial_evaluation: std::cell::OnceCell<crate::memo_summaries::admission::Sites>,
     context_live: std::cell::OnceCell<BTreeMap<(u32, u32), Vec<bool>>>,
 }
 pub fn terminal(op: &Opcode) -> bool {
@@ -201,6 +202,7 @@ impl Flow {
             argument_returns: Default::default(),
             hash_delegate_prefix: Default::default(),
             loop_shapes: Default::default(),
+            partial_evaluation: Default::default(),
             context_live: Default::default(),
         }
     }

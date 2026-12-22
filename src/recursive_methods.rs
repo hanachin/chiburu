@@ -4183,6 +4183,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn residual_inputs_recheck_the_current_projection_even_when_both_rows_are_empty() {
+        use crate::projection_reads::{Capture, Graph};
+        let world = crate::world::World::new(serde_json::json!({
+            "objects": [], "ireps": [], "classes": {}, "methods": {},
+        })).unwrap();
+        let mut m = Machine::new(world).unwrap();
+        let (root, state) = m.state.allocate("Node", "Instance", Default::default(), vec![]);
+        let (child, state) = state.allocate("Node", "Instance", Default::default(), vec![]);
+        let state = state.write(&root, "@child", child.clone()).unwrap();
+        let (graph, args) = Graph::capture(&state, &root,
+            &[vec!["@child".into(), "@absent".into()]], |_| None).unwrap();
+        let (receiver, formal) = graph.bind(&mut m.state, 1, 0, &args);
+        let nested = m.state.object(&receiver).unwrap().ivars["@child"].clone();
+        let projection = Projection { class: "Node".into(), graph, object_inputs: false, field: Some("@out".into()) };
+        m.native_frame = Some(Frame {
+            function: 0, cell_demands: Default::default(), receiver: None, arguments: args,
+            distinct_exception_roots: false, trace: Value::Nil, first_local: 0, first_expression: 0,
+            exception_arrays: vec![], projection: Some((formal, projection)), environment: false,
+            environment_learning: None, string_producer: false, value_producer: false,
+            throw_targets: Default::default(), assignment: None,
+        });
+
+        // Observe on the probe's heap, then bind the same access log to
+        // other heap identities. Only the root may return an @out store.
+        let (free, next) = m.state.allocate("Node", "Instance", Default::default(), vec![]);
+        m.state = next;
+        let log = |name: &str, write| {
+            let mut capture = Capture::summary();
+            capture.bind_inputs(std::slice::from_ref(&child));
+            capture.observe(&child, name, &Value::Nil, write);
+            capture.saved.unwrap()
+        };
+        let unknown = log("@unknown", false);
+        assert!(unknown.permits_inputs(&m, std::slice::from_ref(&free)));
+        assert!(!unknown.permits_inputs(&m, std::slice::from_ref(&nested)));
+        assert!(log("@absent", false).permits_inputs(&m, std::slice::from_ref(&nested)));
+        assert!(!log("@absent", true).permits_inputs(&m, std::slice::from_ref(&nested)));
+        let write = log("@out", true);
+        assert!(write.permits_inputs(&m, &[receiver]));
+        assert!(!write.permits_inputs(&m, &[nested]));
+        m.state.forbidden_saved_reads.insert(free.clone());
+        assert!(!unknown.permits_inputs(&m, &[free]));
+    }
+
+    #[test]
     fn an_unsuccessful_producer_probe_is_still_a_restart_dependency() {
         let world = crate::world::World::new(serde_json::json!({
             "classes": {}, "methods": {"Example#result": 7}, "objects": [],

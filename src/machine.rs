@@ -3413,10 +3413,7 @@ impl Machine {
                     let (target, cell) = crate::capture::slot(&self.state, *frame, depth, index)?
                         .ok_or("capture write has no lexical slot")?;
                     let value = reg(dest)?;
-                    self.state.write_frame_slot(&target, index, value.clone())?;
-                    if let Some(cell) = cell {
-                        self.state.capture_cells.insert(cell, value);
-                    }
+                    crate::capture::write(&mut self.state, &target, index, cell, value)?;
                     self.counts.heap_writes += 1;
                     None
                 }

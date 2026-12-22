@@ -11,6 +11,12 @@ fn mask(count: usize) -> BigUint {
     (BigUint::from(1u8) << count) - 1u8
 }
 
+/// Registers whose contents can be observed by a single instruction.
+/// Unknown opcodes conservatively consume the entire frame.
+pub(crate) fn operands(ins: &Instruction, count: usize) -> (BigUint, BigUint) {
+    effects(ins, count, &mask(count))
+}
+
 fn effects(ins: &Instruction, count: usize, all: &BigUint) -> (BigUint, BigUint) {
     let slot = |at| ins.args.get(at).and_then(|&n| usize::try_from(n).ok());
     let range = |start: usize, width: usize| {

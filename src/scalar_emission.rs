@@ -119,3 +119,77 @@ impl Plan {
             .flatten()
     }
 }
+
+// Lower a short, repeatable integer computation directly at a consumer
+// that accepts an i64. Leave a checked operation or an ordered read at its
+// existing producer. Each arithmetic node needs its own overflow proof.
+#[derive(Debug)]
+pub(crate) enum Integer {
+    Constant(i64),
+    Length(Value),
+    Binary(PureOp, Box<Integer>, Box<Integer>),
+    Choice(Value, Box<Integer>, Box<Integer>),
+}
+
+impl Integer {
+    pub(crate) fn plan(arena: &Expressions, value: &Value) -> Option<Self> {
+        Self::operand(arena, value, &mut 8)
+    }
+
+    fn operand(arena: &Expressions, value: &Value, fuel: &mut usize) -> Option<Self> {
+        // Literal operands need no producer. Charge each dynamic use,
+        // including repeated traversals of the same shared expression.
+        if matches!(value, Value::Integer(_)) { return Some(Self::Constant(value.small().ok()?)); }
+        if *fuel == 0 { return None; }
+        *fuel -= 1;
+        let Value::Dynamic { id, types: Types::INT } = value else { return None; };
+        match &arena.nodes[id.0 as usize] {
+            Expr::Select { test, yes, no } if crate::scalar_objects::stable_scalar(arena, test) =>
+                Some(Self::Choice(test.as_ref().clone(),
+                    Box::new(Self::operand(arena, yes, fuel)?),
+                    Box::new(Self::operand(arena, no, fuel)?))),
+            Expr::Apply { op: PureOp::BoundedInteger { .. } | PureOp::KnownIntegers(_), args } =>
+                Self::operand(arena, &args[0], fuel),
+            Expr::Apply { op: PureOp::ByteSize, args }
+                if crate::scalar_objects::stable_scalar(arena, &args[0]) =>
+                Some(Self::Length(crate::scalar_objects::length_source(arena, &args[0]).0)),
+            Expr::Apply { op: op @ (PureOp::Add | PureOp::Subtract | PureOp::Multiply), args } => {
+                let left = Self::operand(arena, &args[0], fuel)?;
+                let right = Self::operand(arena, &args[1], fuel)?;
+                let (low, high) = arena.integer_interval(value, 16)?;
+                if low < crate::integer_limits::MINIMUM || high > crate::integer_limits::MAXIMUM {
+                    return None;
+                }
+                Some(Self::Binary(*op, Box::new(left), Box::new(right)))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_integer_checks_each_intermediate_and_bounds_duplicated_work() {
+        let mut arena = Expressions::default();
+        let field = arena.intern(Expr::Field(b"path".to_vec()), Types::BYTES);
+        let n = arena.apply(PureOp::ByteSize, vec![field], Types::INT);
+        let x = arena.apply(PureOp::Multiply, vec![n.clone(), Value::int(3)], Types::INT);
+        let y = arena.apply(PureOp::Subtract, vec![x, Value::int(5)], Types::INT);
+        assert!(matches!(Integer::plan(&arena, &y), Some(Integer::Binary(PureOp::Subtract, ..))));
+
+        let max = Value::int(crate::integer_limits::MAXIMUM as i64);
+        let sum = arena.apply(PureOp::Add, vec![n.clone(), max.clone()], Types::INT);
+        let difference = arena.apply(PureOp::Subtract, vec![sum, max], Types::INT);
+        assert!(Integer::plan(&arena, &difference).is_none());
+        let mut shared = n.clone();
+        for _ in 0..4 {
+            shared = arena.apply(PureOp::Add, vec![shared.clone(), shared], Types::INT);
+        }
+        assert!(Integer::plan(&arena, &shared).is_none());
+        arena.shared_string_writes = true;
+        assert!(Integer::plan(&arena, &n).is_none());
+    }
+}

@@ -22,7 +22,7 @@ impl Expr {
                 // Predicate inputs may have had their path-local type erased.
                 // Recover only types determined by the operator itself.
                 let result = match op {
-                    Add | Subtract | Multiply | BoundedInteger { .. }
+                    Add | Subtract | Multiply | BoundedInteger { .. } | KnownIntegers(_)
                     | ByteSize | CharacterLength | CountByte(_) => Types::INT,
                     Greater | GreaterEqual | Less | LessEqual | Not | Equal | Truth | IsNil
                     | Empty | AsciiOnly | ValidEncoding | StartsWith | EndsWith | Include => Types::BOOL,

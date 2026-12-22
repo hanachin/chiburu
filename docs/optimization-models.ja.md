@@ -93,6 +93,12 @@ TLC は各モデルの `Init` と `Next` で定めた有限の状態を探索し
 | [入力の分割](../src/recursive_methods/input_sets/minimum.rs) | `check_graph_partition_tlc`、`check_partition_search_tlc` | 別名参照、循環、比較結果、列ごとの容量、探索予算。特殊化数、列の検査数、再解析の費用 |
 | [部分評価と再開](../spec/NativePartialEvaluation.tla) | `check_pure_summaries_tlc` | 依存先の更新、割り当ての同一性、例外までの書き込みと外部呼び出しの順序 |
 | [分岐の合流](../spec/NativeResidualJoin.tla) | `check_pure_summaries_tlc` | 連続する分岐のレジスタとフィールド、合流できない場合の再開位置、共通部分の訪問回数 |
+| [継続の入力](../spec/NativeContinuationInputs.tla) | `check_pure_summaries_tlc` | フィールドの有無、別名経由の更新、入力の再束縛と不要な依存の排除 |
+| [副作用の後の継続](../spec/NativeEffectContinuation.tla) | `check_pure_summaries_tlc` | 外部応答の再束縛、別名から見える更新、例外時の状態、作用の回数と順序 |
+| [制御移動後の継続](../spec/NativeControlContinuation.tla) | `check_pure_summaries_tlc` | 外側の変数への条件付き代入、ループで持ち越す値、例外時の更新と作用の順序 |
+| [特殊化関数での再利用](../spec/NativeSpecializedContinuation.tla) | `check_pure_summaries_tlc` | 未取得のフィールドと不在の区別、読み書きの許可、更新対象と現在の引数の照合 |
+| [部分評価を試す条件](../spec/NativePartialAdmission.tla) | `check_pure_summaries_tlc` | 同じ入力条件の再出現、初回の更新、探索上限と検証済みの区間に限った依存関係の照合 |
+| [部分評価結果の表現](../spec/NativeResidualRepresentation.tla) | `check_pure_summaries_tlc` | 条件の安定性、別名経由の更新、文字列の同一性、文字数と途中の整数演算の範囲 |
 | [ローカルな生成と書き込み](../spec/NativeLocalEffects.tla) | `check_pure_summaries_tlc` | 2回の呼び出しで、レシーバーの別名、遅延生成、書き込み前の値、参照の同一性、凍結とメソッドの上書きを照合 |
 | [子オブジェクトと更新の反映](../spec/NativeStagedEffects.tla) | `check_pure_summaries_tlc` | 子から親への参照、別名を通したフィールドと Hash の読み書き、凍結済みの表への書き込みで例外が起きるまでの更新 |
 | [呼び出しをまたぐ更新](../spec/NativeEffectIntervals.tla) | `check_pure_summaries_tlc` | 呼び出し後の再開、別名経由の変更、キーの不在と nil、上書きされたメソッド、凍結、例外時の順序 |

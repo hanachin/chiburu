@@ -449,6 +449,7 @@ impl Formal {
 #[derive(Debug)]
 pub(crate) struct Capture {
     pub(crate) saved: Option<dependencies::Dependencies>,
+    input_slots: HashMap<u64, usize>,
     start: State,
     roots: HashMap<u64, Path>,
     pub(crate) reads: BTreeSet<Path>,
@@ -458,22 +459,33 @@ pub(crate) struct Capture {
 impl Capture {
     pub(crate) fn summary() -> Self {
         Self {
-            saved: Some(Default::default()), start: State::default(), roots: HashMap::new(),
+            saved: Some(Default::default()), input_slots: HashMap::new(), start: State::default(), roots: HashMap::new(),
             reads: BTreeSet::new(), writes: BTreeSet::new(),
         }
     }
 
     pub(crate) fn new(state: &State, receiver: &Value) -> Option<Self> {
         (state.object(receiver).ok()?.kind == "Instance").then(|| Self {
-            saved: None, start: state.clone(), roots: HashMap::from([(receiver.local().unwrap(), vec![])]),
+            saved: None, input_slots: HashMap::new(), start: state.clone(), roots: HashMap::from([(receiver.local().unwrap(), vec![])]),
             reads: BTreeSet::new(), writes: BTreeSet::new(),
         })
+    }
+
+    pub(crate) fn bind_inputs(&mut self, inputs: &[Value]) {
+        for (index, value) in inputs.iter().enumerate() {
+            if let Value::Local(id) = value { self.input_slots.insert(*id, index); }
+        }
     }
 
     pub(crate) fn observe(&mut self, receiver: &Value, field: &str, value: &Value, write: bool) {
         if let Some(saved) = &mut self.saved {
             if matches!(receiver, Value::Saved(_) | Value::Class(_)) {
                 saved.observe(receiver, field, write);
+            } else if let Value::Local(id) = receiver {
+                if let Some(&index) = self.input_slots.get(id) {
+                    let child = value.local().ok().and_then(|id| self.input_slots.get(&id).copied());
+                    saved.observe_input(index, field, child, write);
+                }
             }
             return;
         }

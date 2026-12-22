@@ -5,7 +5,7 @@
 
 (func $time_digit (param $out i32) (param $value i64) (param $width i32) (result i32)
   (local $text i32) (local $length i32) (local $pad i32)
-  (local.set $text (call $to_s (call $integer (local.get $value))))
+  (local.set $text (call $integer_text (local.get $value)))
   (local.set $length (i32.load offset=4 (local.get $text)))
   (if (i32.gt_u (local.get $width) (local.get $length)) (then
     (local.set $pad (i32.sub (local.get $width) (local.get $length)))

@@ -128,6 +128,25 @@ Ordinary method analysis and partial evaluation [observe the same field operatio
 
 For lazy initialization written with `@table ||= build` or an early return, the probe records the return value and writes along the path it took. The [result graph](../src/memo_summaries/graph.rs) binds each call's operands and allocates fresh objects before connecting their references. This preserves cycles and aliases. A later call in the same request sees the updated field.
 
+#### Deciding when to try partial evaluation
+
+The analyzer makes two decisions. It estimates whether a region is worth exploring. After interpreting that region in isolation, it checks which part can safely run with the caller's current inputs.
+
+```ruby
+def adjusted(n)
+  base = yield n
+  (base * 3 + 7) * 2
+end
+```
+
+The [candidate analysis](../src/memo_summaries/admission.rs) records straight-line regions once per control graph. At function entry and after a control transfer, it considers a region with a field or captured-variable store immediately. For a region with only computation, such as the arithmetic after `yield`, it waits for the same input conditions at the same location and looks for at least three operations, excluding register transfers and constant loads. This heuristic allows one operation each for binding inputs and restoring the frame. If the probe stops early, the verified prefix must satisfy the same test on its own.
+
+For a computation following a series of register transfers, the first consumer is the starting point. Different request values can share the required input conditions. Different integer bounds can separate them. Seeing the same inputs once in ordinary analysis and once during specialization gives no evidence of recurrence within either context. The analyzer counts observations separately and shares verified results across contexts. A new Ruby call ends the linear probe so that its own result can be shared across callers.
+
+Whole calls, forward forks and continuations after an ordered operation can be tried on the first encounter. The analyzer keeps separate limits on new probes for each kind of entry. When the limits are reached, existing proofs remain available. A repeated input signature is only a reason to try a proof. Every reuse still checks the actual dependencies.
+
+For example, a method may read `@base`, compute a value, then conditionally assign `@tag`. Even if the caller has changed `@tag`, the prefix that reads only `@base` can be reused. If the first operation already reads a changed field, the initialized heap cannot supply that input. The [probe](../src/memo_summaries/residual.rs) keeps the work and dependencies at each usable cut together. When only part of a method can be replayed, an operation beyond the cut cannot justify replaying a prefix consisting solely of register transfers. The [bounded model](../spec/NativePartialAdmission.tla) checks scheduling and the access checks at that cut.
+
 ### From partial evaluation to residual code
 
 **Residual code** is the work that remains until a request arrives. Consider a method that reads the clock only when the quantity is nonzero.
@@ -156,6 +175,7 @@ flowchart TD
     Entry --> Graph
     Select -->|Both arms return| Result["Select the return value"]
     Result --> Plan["Emit Wasm from the Plan"]
+    Graph -->|Known inputs on the normal successor of an effect| Probe
     Graph --> Plan
 ```
 
@@ -163,11 +183,81 @@ Consider a clock read after `amount = n > 1 ? @rate * n : @base`. The [control-f
 
 When both arms are free of external effects and exceptions, the compiler can select between scalar values if reference edges, field presence and order, array lengths and Hash keys agree. For example, [integer interval analysis](../src/integer_limits.rs) folds `7 * n` to 7 on the arm where `n == 1`. This fact stays local to that arm. A field read by just one arm still contributes a dependency. A reusable prefix carries only its own dependencies. The analyzer checks later reads and writes against the caller's state when it resumes.
 
-Runtime parameters include bounded integers, booleans and strings with a known encoding, including optional strings. Reads of potentially shared mutable string content stay in the ordered control graph. The probe can borrow a reproducible graph of ordinary request-local instances if they remain unchanged and no references escape. Up to eight unresolved branches can be nested. Sequential branches reuse the same depth after each join. An instruction budget bounds the whole probe. Resumption requires the outer frame of the probed method and no block or exception handler to reconstruct. If there is no safe point to resume, analysis starts from the original call.
+Runtime parameters include bounded integers, booleans and strings with a known encoding, including optional strings. Reads of potentially shared mutable string content stay in the ordered control graph. The probe can borrow a reproducible graph of ordinary request-local instances if they remain unchanged and no references escape. Up to eight unresolved branches can be nested. Sequential branches reuse the same depth after each join. An instruction budget bounds the whole probe. For a probe starting at method entry, resumption requires a point in the outer frame where no block or exception handler needs reconstruction. If there is no safe point to resume, analysis starts from the original call.
 
 A [bounded TLC model](../spec/NativePartialEvaluation.tla) compares return values, fresh identities, updates visible on exceptions and the number and order of external calls against direct execution as arguments and dependencies change.
 
 The [join model](../spec/NativeResidualJoin.tla) explores three successive diamonds in either arm order. It checks register and field values against direct execution and counts one visit to the continuation of each successful join.
+
+### Continuing partial evaluation after an effect
+
+Both timestamps below are unknown until the request runs. Treating the first reply as a parameter lets the compiler build the calculation that precedes the second read.
+
+```ruby
+@price = n
+first = Time.now.to_i
+if first > 20
+  @price += @rate
+else
+  @price += @base
+end
+second = Time.now.to_i
+@price + second
+```
+
+[Symbolic execution](../src/symbolic.rs) records external calls, checks that can raise and ordered updates in the control graph. On the normal successor, [partial evaluation](../src/memo_summaries/continuation.rs) can start again and proceed up to the next effect. The request still reads the clock twice. If the second read fails, `rescue` and `ensure` observe the value of `@price` just before that read. The range of seconds checked by the decoder also lets the compiler omit overflow checks on additions that fit within the integer range.
+
+For example, if `@rate` is 7 and `@base` is 3 and both additions are safe, the compiler builds `n + (first > 20 ? 7 : 3)`. This requires the same integer operation and left operand, with only the constant on the right differing. The shared calculation stays in a single expression even when the price feeds both a subsequent addition and a string conversion.
+
+#### Inputs used now and inputs carried forward
+
+Suppose the request's `env` is needed after the second clock read. The arithmetic above is independent of its contents. Even an assignment to another local can carry the original reference through the interval. Each use binds the slot to the current input, so a later mutation through the other local reaches the original object.
+
+The [input analysis](../src/memo_summaries/continuation/demand.rs) uses [register reads and writes](../src/frame_liveness.rs) to follow values through moves, field accesses and calls. If `input.weight` only reads the weight field, the compiler can skip the environment stored alongside it. The probe checks actual dispatch and [recorded accesses](../src/projection_reads/dependencies.rs) on both branches. A missing input can refine the projection within the same work budget.
+
+Cache entries match the restart position, upper bound, types and ranges used by the computation, field presence and alias relationships. A slot carried forward has no constraint on its contents or type. Partial evaluation stops before testing or computing with an opaque operand. An operation that may inspect the entire object requires its full layout. The [input model](../spec/NativeContinuationInputs.tla) checks that a write reaches the current array when the reference changes and that unrelated inputs do not prevent reuse.
+
+The original frame and its handlers stay in place, allowing evaluation inside a single protected region. At a back edge, a change of protection or a value that cannot be reproduced, symbolic execution continues from the last verified point. The [continuation model](../spec/NativeEffectContinuation.tla) compares two uses of an interval with direct execution, including replies, aliased writes, state on failure and event order.
+
+#### Resuming after a control transfer
+
+```ruby
+total = 0
+items.each do |item|
+  n = item.bytesize
+  total = n + 7 if n > 1
+end
+total
+```
+
+The false arm has no assignment, yet the join needs the incoming value of `total`. The probe maps [captured locals](../src/memo_summaries/continuation/lexical.rs) to extra registers. A join of differing values counts as a read. Each application locates the slots in the current activation and publishes only the changes in the verified interval. Restored closures sharing a cell use the same write operation as ordinary assignment. If two coordinates cannot be treated independently, symbolic execution handles the original instructions.
+
+The [control graph](../src/flow.rs) identifies straight-line regions following a call, a branch or a handler prologue. At a runtime branch, the evaluator also looks for a common forward continuation. Ordered array and hash operations, loop back edges, non-local returns, raising an exception and selecting its handler stay on the graph. Inside `rescue` and `ensure` the original frame retains `$!`. The probe accepts operations that can be reproduced independently of this context. An operation whose write target cannot be identified remains on the control graph.
+
+When a short-circuit expression such as `if a && b` tests the same register again at the join, [local branch merging](../src/local_join.rs) can use facts learned about the left operand on the path that evaluates the right operand.
+
+[Loop analysis](../src/source_while.rs) checks the body until the ranges of values carried between iterations stabilize. On the edge where `i < path.bytesize` holds, the upper bound of the right operand limits `i` even when the length is unknown at compile time. A failed external call takes the exceptional edge in that iteration. The [bounded model](../spec/NativeControlContinuation.tla) compares results and event order across two invocations with different loop inputs, conditional assignments and failures.
+
+#### Partial evaluation in specialized functions
+
+When [specialization](../src/recursive_methods.rs) produces a separate Wasm function, partial evaluation can start after argument binding and resume after ordered operations and control transfers. Two specializations can reuse a result for the same interval of Ruby instructions if the facts used by that computation agree. These include integer ranges or finite sets, string encoding, validity and any known literal content. A known string still binds to the current argument object. For a borrowed string, evaluation starts after the callee binds the argument. Reads that could observe a change in bytes or encoding through an alias retain their original order.
+
+For example, the projected fields of `item.child` might omit `@rate`. A read yields `nil` if the projection explicitly records its absence. If the field has yet to be examined, the evaluator leaves the caller unchanged and lets the original instruction [request the field](../src/projection_reads.rs). Each reuse checks read and write permissions separately, including on intermediate objects. Enumerating all fields requires a complete object.
+
+#### Choosing a representation for each use of a partial result
+
+```ruby
+n = env["PATH_INFO"].bytesize
+count = n > 1 ? -12 : 4
+text = count.to_s
+[200, {}, [text, "/", text.bytesize.to_s, "/", (n * 3 - 5).to_s]]
+```
+
+At the join, the input determines `count`, but the only possible results of `to_s` are `"-12"` and `"4"`. The [string analysis](../src/scalar_objects.rs) can use the same condition to choose 3 or 1 for `text.bytesize`. Both alternatives give `false` for `empty?`. Using the byte count for `length` also requires both alternatives to be ASCII. When encoding compatibility is known, the [WIT response writer](../src/wit_output.rs) can use the selected bytes directly.
+
+A Ruby observer still sees the fresh US-ASCII string returned by `Integer#to_s`. For example, a read after `replace` through an alias of `text` must see the new content. A condition that could change if read again also keeps its original evaluation point.
+
+The value of `n * 3 - 5` varies with the request. For a short [integer expression](../src/scalar_emission.rs) whose intermediate results all fit the supported integer range, [Wasm emission](../src/wasm.rs) can pass an `i64` directly to a comparison or decimal formatter. A bound on expansion limits repeated work on shared expressions. Calculations that exceed the bound or require exception checks keep their ordinary producers.
 
 ### Partially evaluating request-local allocations and writes
 
@@ -503,6 +593,10 @@ Build with `CHIBURU_STATIC_VERBOSE=1` to trace changes in the number of exceptio
 | `native_admission` | `passes` counts passes in the selected admission round. `fields.reads` and `fields.writes` record paths. `projection_retries` and `environment_batches` describe work to supply missing dependencies. |
 | `pure_summaries.source_intervals` | `sites` counts distinct start positions used. `uses` includes the first application. `source_instructions` totals the source lengths of those applications. Other transfers can already combine instructions, so this total differs from visits saved. |
 | `pure_summaries.memoized_writes` | `uses` counts applications during analysis and `hits` counts applications of cached proofs. `residual_uses` counts applications with runtime arguments. `residual_branches` counts branches combined into expressions across those applications. `residual_joins` counts the subset merged at a common continuation. `residual_resumes` counts resumptions from a prefix. `disjoint_uses` counts applications despite writes to unrelated fields, and `context_misses` counts failed dependency checks. |
+| `pure_summaries.memoized_writes.after_effect` | Counters for intervals at specialized function entry and after effects and control transfers. `attempts` counts distinct signatures tried, `probe_visits` counts instructions visited to prove them, `uses` counts applications during analysis and `hits` counts reused proofs. `branches` and `joins` count branches and joins across those applications. `carried` counts opaque input slots across applications. These counts exclude runtime calls. |
+| Breakdown of `pure_summaries.memoized_writes.after_effect` | `flow_attempts` and `flow_uses` count probes and applications triggered by control flow. `linear` counts the straight-line subset of those applications. `blocks`, `handlers` and `loops` count applications in each context and can overlap. `capture_writes` counts changes published to captured locals. |
+| Scheduling in `pure_summaries.memoized_writes.after_effect` | `deferred` counts linear candidates left to ordinary analysis pending another observation. `repeated` counts probes started on recurrence. A probe may fail or stop early. |
+| `pure_summaries.memoized_writes.after_effect.native` | Subset of the counters above for analysis inside specialized functions. `entries` counts applications at function entry, `projected` counts applications with a projected object among the inputs and `projection_misses` counts applications declined by the current field access checks. |
 | `native_recursive_functions[]` | Compare `arguments`, `instance_projection`, `environment_dependencies`, `return_types`, `exceptions`, and `fixed_point_passes` by `record`. When present, `forwarded_exception_cause` is the zero-based index of the argument whose cause type stays with the caller. Analysis functions need not correspond one-to-one to final Wasm functions. |
 | `control_nodes` and `emitted_control_nodes`, `expression_nodes` and `live_expression_nodes` | Compare the graph constructed during analysis with the portion needed for emission. [src/cfg_sharing.rs](../src/cfg_sharing.rs) shares identical continuations. |
 | `emission_optimization.field_storage` | `scalar_cells` and `addressed_cells` count allocation sites for simplified cells. `omitted_fields` counts the fields removed. `projected_hashes` and `projected_lists` count Hash and host row list sites with fixed field positions. |
