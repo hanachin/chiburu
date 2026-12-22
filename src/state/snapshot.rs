@@ -23,7 +23,7 @@ impl Reads {
             || matches!(owner, Value::Saved(id) if !ids.contains(id)))
     }
 
-    fn include(&self, callee: Option<&Self>) {
+    pub(crate) fn include(&self, callee: Option<&Self>) {
         if callee.is_some_and(|other| Rc::ptr_eq(&self.0, &other.0)) { return; }
         let mut reads = self.0.borrow_mut();
         let Some(ids) = reads.as_mut() else { return };

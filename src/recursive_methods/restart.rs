@@ -148,6 +148,16 @@ impl Options {
         }
     }
 
+    // A plain native activation installs its own node and branch limits.
+    // The compact policy only affects discovery of projected boundaries.
+    pub(super) fn for_body(m: &Machine) -> Self {
+        Self {
+            budgets: (super::PLAIN_BODY_LIMIT, super::BODY_BRANCH_LIMIT),
+            compact_request_methods: false,
+            ..Self::current(m)
+        }
+    }
+
     /// During windowed analysis the remaining cumulative allowance shrinks
     /// between passes. Closed native bodies keep their own per-body limits.
     /// Keep every other option and require enough room for the original solve.
@@ -177,7 +187,7 @@ impl Options {
     }
 }
 
-fn admission_flags(pass: &native_admission::Pass) -> [bool; 5] {
+pub(super) fn admission_flags(pass: &native_admission::Pass) -> [bool; 5] {
     [pass.value_producers_used, pass.environment_projections_used, pass.recursive_byte_sharing_used,
         pass.early_exception_sharing_used, pass.used_discovery_inlining]
 }
@@ -218,11 +228,15 @@ impl Speculation {
 }
 
 pub(super) fn same_inputs(first: &Function, second: &Function) -> bool {
+    first.id == second.id && same_contract(first, second)
+}
+
+pub(super) fn same_contract(first: &Function, second: &Function) -> bool {
     macro_rules! equal {
         ($($field:ident),+ $(,)?) => { $(first.$field == second.$field)&&+ };
     }
     equal!(
-        id, rid, entry, kinds, receiver, receiver_kind, projection, environment,
+        rid, entry, kinds, receiver, receiver_kind, projection, environment,
         source_arity, environment_inputs, assignment, string_producer, value_producer, throw_targets, active_exception,
         distinct_exception_roots, ambient_independent, excluded_objects,
     )

@@ -43,6 +43,10 @@ pub(crate) struct Shape {
 }
 
 impl Shape {
+    pub(crate) fn scalar_only(&self) -> bool {
+        self.hashes.is_empty() && self.hash_origins.is_empty()
+    }
+
     fn from_items(arena: &Expressions, items: &[Value], allocations: &[Allocation]) -> Self {
         let integers = items.iter().take(crate::heap_regions::INDEX_LIMIT).enumerate()
             .filter(|(_, value)| crate::expr::types(value) == Some(Types::INT))

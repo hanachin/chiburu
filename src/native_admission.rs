@@ -112,12 +112,19 @@ impl Pass {
     }
 
     pub(crate) fn satisfies_reads(&self, recorded: &Self, records: &BTreeSet<u64>) -> bool {
+        self.binding_error_shapes == recorded.binding_error_shapes
+            && self.satisfies_summary_reads(recorded, records)
+    }
+
+    // A summary contains no arena-local error cells. An existing domain
+    // names tags by bit position, so appended tags cannot affect its reads.
+    pub(crate) fn satisfies_summary_reads(&self, recorded: &Self, records: &BTreeSet<u64>) -> bool {
         // Previously installed forwarding edges make the same calls no-ops.
         // A new edge elsewhere does not change a recorded method's input.
         self.hash_copy_domains == recorded.hash_copy_domains
             && self.shared_saved_arrays == recorded.shared_saved_arrays
             && self.shared_saved_arrays_disabled == recorded.shared_saved_arrays_disabled
-            && self.binding_error_shapes == recorded.binding_error_shapes
+            && self.binding_error_shapes.starts_with(&recorded.binding_error_shapes)
             && self.recursive_byte_sharing_disabled == recorded.recursive_byte_sharing_disabled
             && self.recursive_saved_sharing_disabled == recorded.recursive_saved_sharing_disabled
             && recorded.environment_callers.iter().all(|(callee, callers)| {
@@ -485,6 +492,21 @@ pub(crate) fn verify(plan: &Plan, records: &im_rc::HashMap<u64, Rc<Record>>) -> 
 mod tests {
     use super::*;
     use crate::{ids::NodeId, plan::Exit, value::Value};
+
+    #[test]
+    fn a_summary_can_keep_old_tag_positions_but_not_renumber_them() {
+        use crate::native_arguments::Shape;
+        let mut recorded = Pass::default();
+        recorded.binding_error_shapes.push(Shape::CallerCause);
+        let mut current = recorded.clone();
+        current.binding_error_shapes.push(Shape::Alternatives(Vec::new()));
+        let records = BTreeSet::from([7]);
+        assert!(current.satisfies_summary_reads(&recorded, &records));
+        assert!(!current.satisfies_reads(&recorded, &records));
+        current.binding_error_shapes.swap(0, 1);
+        assert!(!current.satisfies_summary_reads(&recorded, &records));
+        assert!(!Pass::default().satisfies_summary_reads(&recorded, &records));
+    }
 
     #[test]
     fn only_promoted_producer_sites_change_the_next_pass() {

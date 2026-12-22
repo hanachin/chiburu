@@ -135,6 +135,28 @@ impl Facts {
             && self.bounds == published.bounds
     }
 
+    // No query ran in the skipped transfer. Only the target slots can
+    // have changed. Check their original facts even for idempotent writes,
+    // since a plain before/after diff would lose such writes on replay.
+    pub(crate) fn replay_stores(&mut self, before: &Self, after: &Self, writes: &BTreeSet<Slot>) -> bool {
+        if self == before {
+            *self = after.clone();
+            return true;
+        }
+        if self.bounds != before.bounds || writes.iter().any(|slot| {
+            self.written.get(slot) != before.written.get(slot)
+                || self.may_be_mutable.contains(slot) != before.may_be_mutable.contains(slot)
+        }) || before.edges.iter().any(|edge| writes.contains(&edge.1) && !self.edges.contains(edge)) {
+            return false;
+        }
+        for slot in writes {
+            if let Some(modes) = after.written.get(slot) { self.written.insert(*slot, *modes); }
+            if after.may_be_mutable.contains(slot) { self.may_be_mutable.insert(*slot); }
+        }
+        self.edges.extend(after.edges.iter().filter(|(_, target)| writes.contains(target)).copied());
+        true
+    }
+
     pub(crate) fn replay(&self) -> Option<Self> {
         let domains = self.domains();
         self.observed.iter().any(|slot| domains.get(slot).is_some_and(|domain| {
@@ -303,13 +325,19 @@ fn filtered_origin(arena: &Expressions, value: &Value, depth: u8) -> Option<Slot
     }
 }
 
+fn note_store(m: &Machine, slot: Slot) {
+    if let Some(reads) = &m.native_dependencies { reads.borrow_mut().note_store(slot); }
+}
+
 pub(crate) fn flow(m: &Machine, source: Slot, target: Slot) {
     if source != target {
+        note_store(m, target);
         m.heap_strings.borrow_mut().edges.insert((source, target));
     }
 }
 
 pub(crate) fn store_unfrozen(m: &Machine, target: Slot, encoding: Option<Encoding>) {
+    note_store(m, target);
     let encodings = encoding.map_or(Modes::ALL, Modes::one);
     let mut facts = m.heap_strings.borrow_mut();
     facts.may_be_mutable.insert(target);
@@ -327,6 +355,7 @@ pub(crate) fn store_with(m: &Machine, state: &crate::state::State, target: Slot,
         return;
     }
     let arena = m.expressions.borrow();
+    note_store(m, target);
     let mut facts = m.heap_strings.borrow_mut();
     let mut pending = vec![value];
     let mut seen = BTreeSet::new();
@@ -520,4 +549,42 @@ pub(crate) fn require(
     }
     facts.required.insert((slot, encoding));
     Ok(true)
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+
+    #[test]
+    fn a_write_only_round_preserves_other_callers_and_their_edges() {
+        let target = Slot::Argument(7, 0);
+        let unrelated = Slot::Return(12);
+        let mut before = Facts::default();
+        before.written.insert(Slot::Return(5), Modes::ALL);
+        let mut after = before.clone();
+        after.written.insert(target, Modes::ALL);
+        after.may_be_mutable.insert(target);
+        after.edges.insert((Slot::Array, target));
+        let mut current = Facts::default();
+        current.written.insert(unrelated, Modes::default());
+        current.edges.insert((Slot::Hash, unrelated));
+        let mut expected = current.clone();
+        expected.written.insert(target, Modes::ALL);
+        expected.may_be_mutable.insert(target);
+        expected.edges.insert((Slot::Array, target));
+        assert!(current.replay_stores(&before, &after, &BTreeSet::from([target])));
+        assert_eq!(current, expected);
+    }
+
+    #[test]
+    fn an_idempotent_store_still_checks_the_destination_before_any_update() {
+        let mut before = Facts::default();
+        before.written.insert(Slot::Array, Modes::ALL);
+        let mut after = before.clone();
+        after.written.insert(Slot::Hash, Modes::ALL);
+        let mut current = Facts::default();
+        let writes = BTreeSet::from([Slot::Hash, Slot::Array]);
+        assert!(!current.replay_stores(&before, &after, &writes));
+        assert_eq!(current, Facts::default());
+    }
 }

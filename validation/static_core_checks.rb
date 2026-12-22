@@ -4107,6 +4107,58 @@ module StaticCoreChecks
     end
   end
 
+  # The even/odd cycle forces another pass after tail and walk converge.
+  # walk first returns true or raises, then its self-edge also admits false.
+  # Both changes must reach the caller before we emit a fresh body.
+  def self.check_recursive_restarts
+    cases = ['', 'q', 'xx', 'abc', 'abcd'].product(['', 'a', 'two', 'four'])
+    visits = {}
+    %w[1 0].each do |mode|
+      StaticRackChecks.compare("recursive-restart-#{mode}", cases, oracle: :cruby,
+                               environment: { 'CHIBURU_STATIC_NATIVE_REUSE' => mode }, body: <<~'APP') do |manifest|
+        def even(text)
+          return 'even' if text.empty?
+          odd(text.byteslice(1, text.bytesize - 1))
+        end
+
+        def odd(text)
+          return 'odd' if text.empty?
+          even(text.byteslice(1, text.bytesize - 1))
+        end
+
+        def tail(text)
+          return text if text.bytesize <= 1
+          tail(text.byteslice(1, text.bytesize - 1))
+        end
+
+        def walk(text)
+          return true if text.empty?
+          raise ArgumentError, 'odd' if text.bytesize == 1
+          !walk(text.byteslice(2, text.bytesize - 2))
+        end
+
+        def call(env)
+          text = env['PATH_INFO'].to_s.b
+          last = tail(text)
+          n = walk(text) ? 'true' : 'false'
+          [200, {}, [last, n, even(env['QUERY_STRING'].to_s.b)]]
+        rescue ArgumentError => e
+          [422, {}, [e.message]]
+        end
+      APP
+        visits[mode] = manifest.fetch('native_admission').fetch('work').fetch('instruction_visits')
+        reuse = manifest.fetch('native_body_reuse')
+        if mode == '1'
+          raise 'missing recursive transition' unless reuse.fetch('transition_hits') >= 3 &&
+            reuse.fetch('transition_visits').positive?
+        elsif reuse.fetch('transition_hits').positive?
+          raise 'unexpected transition in full iteration'
+        end
+      end
+    end
+    raise 'recursive restart did not reduce work' unless visits.fetch('1') < visits.fetch('0')
+  end
+
   def self.check_intervals
     # The same instructions are reached with different graphs. The final
     # edge can point back at either node. Neither actual value is a constant
@@ -4499,6 +4551,7 @@ module StaticCoreChecks
     check_object_pipelines
     check_caller_retries
     check_dependency_graph
+    check_recursive_restarts
     check_intervals
     check_interval_exits
     check_context_errors

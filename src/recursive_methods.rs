@@ -22,6 +22,7 @@ pub(crate) mod input_sets;
 pub(crate) use callback_inputs::entry_key;
 pub(crate) mod partitions;
 mod restart;
+mod transitions;
 mod retry;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -272,6 +273,8 @@ pub(crate) struct RetryStats {
 pub(crate) struct ReuseStats {
     hits: u64,
     restart_hits: u64,
+    transition_hits: u64,
+    transition_visits: u64,
     #[serde(skip)]
     pub(crate) retry: RetryStats,
     restart_groups_stored: u64,
@@ -283,9 +286,8 @@ pub(crate) struct ReuseStats {
     instruction_visits_saved: u64,
 }
 
-// Across admission restarts only a complete, closed prefix can be replayed.
-// Exact arena equality makes expression/event IDs and their scopes identical.
-// Heap writes and newly learned admission facts make the prefix ineligible.
+// Plans require matching arena and function IDs. A discarded recursive
+// iteration can instead reuse just the summary and its heap effects.
 #[derive(Debug, Default)]
 pub(crate) struct RestartCache {
     pub(crate) declined_outlines: BTreeSet<crate::return_region::DeclinedOutline>,
@@ -295,12 +297,14 @@ pub(crate) struct RestartCache {
     declined_borrowed_writes: BTreeSet<BorrowedWriteSite>,
     entry: Option<RestartEntry>,
     groups: restart::Cache,
+    transitions: transitions::Cache,
     pub(crate) observed_exception_arguments: ExceptionGroups,
 }
 
 impl RestartCache {
     pub(crate) fn advance_pass(&mut self, profile: &crate::analysis_profile::Run) {
         self.groups.advance(profile);
+        self.transitions.advance();
     }
 
     pub(crate) fn has_completed_groups(&self) -> bool {
@@ -519,12 +523,19 @@ impl ObservedResult {
 // and their expression arena already share the lifetime of the registry.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BodyReads {
+    published_call: bool,
+    projected_inline: bool,
+    writes: Option<BTreeSet<Slot>>,
     pending: BTreeMap<usize, ObservedResult>,
     heap: BTreeMap<heap_strings::Query, heap_strings::Answer>,
     unstable: bool,
 }
 
 impl BodyReads {
+    pub(crate) fn note_store(&mut self, slot: Slot) {
+        if let Some(writes) = &mut self.writes { writes.insert(slot); }
+    }
+
     pub(crate) fn note_heap(&mut self, query: heap_strings::Query, answer: heap_strings::Answer) {
         self.unstable |= *self.heap.entry(query).or_insert(answer) != answer;
     }
@@ -1569,6 +1580,11 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
     // An isolated handler can rebuild its callees for each new request
     // binding. Inline short protected methods with the caller's actual
     // bindings, retaining normal Ruby rescue and ensure handling.
+    if projected && inputs.is_none() && !writes_receiver && !delegated && record.instructions.len() > 8 {
+        if let Some(reads) = &m.native_dependencies {
+            reads.borrow_mut().projected_inline = true;
+        }
+    }
     let inline_limit = if m.native_admission.borrow().compact_request_methods {
         8
     } else if record.catch_handlers.is_empty() {
@@ -2649,6 +2665,8 @@ fn invoke_with_encoding(
         if let Some(reads) = &m.native_dependencies {
             if function.body.is_none() {
                 reads.borrow_mut().note(id, function);
+            } else {
+                reads.borrow_mut().published_call = true;
             }
         }
         let receiver = function.receiver_kind.as_ref().map(|_| m.world.runtime_classes.class(&function.receiver).to_owned());
@@ -3145,6 +3163,7 @@ fn solve(caller: &mut Machine, first: usize, reuse: bool) -> Result<(), Failure>
     // reaches a fixed point and all transitive calls can be published together.
     let initial_visits = caller.recursive_methods.borrow().visits;
     let mut plans = BTreeMap::<usize, PendingBody>::new();
+    let mut transitions = Vec::new();
     let mut work = dependencies::Worklist::default();
     let mut discovered = first;
     let mut rounds = crate::convergence::Rounds::new(caller.world.records.len());
@@ -3154,6 +3173,7 @@ fn solve(caller: &mut Machine, first: usize, reuse: bool) -> Result<(), Failure>
         let mut independent_binding = false;
         let mut guards_changed = false;
         let mut heap_changed = false;
+        let mut deferred = 0;
         loop {
             // A solve can append an arbitrary subgraph, including functions
             // already published by a nested solve. Only enqueue new work.
@@ -3177,12 +3197,28 @@ fn solve(caller: &mut Machine, first: usize, reuse: bool) -> Result<(), Failure>
                 }
                 (id, reason, ObservedResult::of(&registry.functions[id]))
             };
+            let candidate = reuse && transitions::eligible(caller, id);
+            if candidate && transitions::restore(caller, id) {
+                // Replay precisely the discarded round. Readers still wake
+                // in their usual order and a fresh body is mandatory.
+                changed = true;
+                heap_changed = true;
+                deferred += 1;
+                work.changed(id);
+                work.invalidate(id, "native: callee summary changed");
+                continue;
+            }
             let binding = id == first && caller.recursive_methods.borrow().functions[id]
                 .projection.as_ref().is_some_and(|projection| projection.field.is_some());
             let admission = binding.then(|| caller.native_admission.borrow().revision);
             let reads = (reuse || binding).then(|| Rc::new(RefCell::new(BodyReads::default())));
             let before = reuse.then(|| BodyConditions::snapshot(caller));
-            let (plan, summary, entry_expression) = analyze_body(caller, id, reads.clone(), reason)?;
+            let capture = candidate.then(|| transitions::Capture::start(
+                caller, id, &mut reads.as_ref().expect("recorded body reads").borrow_mut(),
+            ));
+            let result = analyze_body(caller, id, reads.clone(), reason);
+            let capture = capture.map(|capture| capture.finish(caller));
+            let (plan, summary, entry_expression) = result?;
             let mut registry = caller.recursive_methods.borrow_mut();
             if registry.visits > registry.budget {
                 return Err(Failure::Budget("recursive fixed-point total-work budget".into()));
@@ -3228,6 +3264,13 @@ fn solve(caller: &mut Machine, first: usize, reuse: bool) -> Result<(), Failure>
                     caller.profile_shortcut(record, "native retention refused: earlier functions changed");
                     return None;
                 }
+                if let Some((capture, dependencies)) = capture.filter(|_| updated) {
+                    if let Some(transition) = capture.retain(
+                        caller, &registry, &conditions, &reads.borrow(), dependencies,
+                    ) {
+                        transitions.push(transition);
+                    }
+                }
                 // A body can reference functions created while it was built.
                 // Include those incarnations alongside the observed summaries.
                 conditions.functions = registry.functions.iter().map(BodyStamp::of).collect();
@@ -3247,7 +3290,8 @@ fn solve(caller: &mut Machine, first: usize, reuse: bool) -> Result<(), Failure>
             if updated { work.changed(id); }
             plans.insert(id, PendingBody { plan, entry_expression, reuse });
         }
-        let closed = plans.len() == 1 && {
+        let count = plans.len() + deferred;
+        let closed = count == 1 && {
             let registry = caller.recursive_methods.borrow();
             let function = &registry.functions[first];
             function.environment || function.string_producer || function.value_producer
@@ -3256,13 +3300,13 @@ fn solve(caller: &mut Machine, first: usize, reuse: bool) -> Result<(), Failure>
             let heap = caller.heap_strings.borrow();
             work.check_heap(|query| query.answer(&heap));
         }
-        let another_round = changed && !closed && !(plans.len() == 1 && independent_binding);
+        let another_round = changed && !closed && !(count == 1 && independent_binding);
         // A closed, single-body solve already used the decisions it made
         // (e.g. inlining after a rejected projection). Only reconsider
         // these guards when carrying a plan into a new round or when a
         // different body could have changed its assumptions. Heap and
         // recursive reads above can independently require another visit.
-        let recheck = guards_changed && (another_round || plans.len() > 1);
+        let recheck = guards_changed && (another_round || count > 1);
         if recheck || another_round && !reuse {
             let registry = caller.recursive_methods.borrow();
             for (&id, body) in &plans {
@@ -3345,6 +3389,10 @@ fn solve(caller: &mut Machine, first: usize, reuse: bool) -> Result<(), Failure>
                     function.body.as_deref().unwrap(), &function.parameters, &registry.functions);
                 registry.functions[id].binding_postconditions = bindings;
             }
+            if !transitions.is_empty() {
+                let cache = caller.restart_reuse.as_ref().expect("transition cache");
+                cache.borrow_mut().transitions.publish(transitions, &registry);
+            }
             return Ok(());
         }
         let registry = caller.recursive_methods.borrow();
@@ -3354,6 +3402,9 @@ fn solve(caller: &mut Machine, first: usize, reuse: bool) -> Result<(), Failure>
     }
     Err("recursive summaries did not reach a joint fixed point".into())
 }
+
+const PLAIN_BODY_LIMIT: u64 = 262_144;
+const BODY_BRANCH_LIMIT: usize = 65_536;
 
 fn analyze_body(
     caller: &mut Machine, id: usize,
@@ -3397,9 +3448,9 @@ fn analyze_body(
     } else if f.string_producer {
         16_384
     } else {
-        262144
+        PLAIN_BODY_LIMIT
     };
-    child.branch_budget = 65536;
+    child.branch_budget = BODY_BRANCH_LIMIT;
     child.nested_analysis_visits = 0;
     child.array_callback_depth = 1;
     child.capture_iterator_backtrace = true;
