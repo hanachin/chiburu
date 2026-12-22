@@ -22,7 +22,7 @@ pub(super) struct Input {
     source: im_rc::HashMap<u64, Rc<serde_json::Value>>,
     arena: expr::ArenaCheckpoint,
     admission: native_admission::Pass,
-    speculative_counts: [Option<usize>; 3],
+    speculation: Speculation,
     initial_producer_observations: u64,
     heap: heap_strings::Facts,
     rejections: Vec<RejectedProjection>,
@@ -182,10 +182,39 @@ fn admission_flags(pass: &native_admission::Pass) -> [bool; 5] {
         pass.early_exception_sharing_used, pass.used_discovery_inlining]
 }
 
-pub(super) fn speculative_counts(pass: &native_admission::Pass) -> [Option<usize>; 3] {
-    [pass.hash_merge_budget.as_ref().map(|(_, count)| count.get()),
-        pass.mixed_reference_attempts.as_ref().map(|count| count.get()),
-        pass.extended_continuation_joins.as_ref().map(|count| count.get())]
+// A continuation join is not a budget. Its counter asks the owner
+// to retry without sharing if representation later fails. A published
+// body can be reused within that attempt while the original joins
+// remain accounted for. Never transfer it into a separate-path replay.
+#[derive(Debug)]
+pub(super) struct Speculation {
+    budgets: [Option<usize>; 2],
+    joins: Option<(Rc<std::cell::Cell<usize>>, usize)>,
+}
+
+impl Speculation {
+    pub(super) fn capture(pass: &native_admission::Pass) -> Self {
+        Self {
+            budgets: [pass.hash_merge_budget.as_ref().map(|(_, count)| count.get()),
+                pass.mixed_reference_attempts.as_ref().map(|count| count.get())],
+            joins: pass.extended_continuation_joins.as_ref().map(|cell| (cell.clone(), cell.get())),
+        }
+    }
+
+    pub(super) fn accounted_for(&self, pass: &native_admission::Pass) -> bool {
+        match (&self.joins, &pass.extended_continuation_joins) {
+            (None, None) => true,
+            (Some((owner, count)), Some(now)) => Rc::ptr_eq(owner, now) && now.get() >= *count,
+            _ => false,
+        }
+    }
+
+    pub(super) fn seal(&mut self, pass: &native_admission::Pass) -> bool {
+        let end = Self::capture(pass);
+        if self.budgets != end.budgets || !self.accounted_for(pass) { return false; }
+        *self = end;
+        true
+    }
 }
 
 pub(super) fn same_inputs(first: &Function, second: &Function) -> bool {
@@ -239,7 +268,7 @@ impl Input {
             source: m.world.records.clone(),
             arena: arena.checkpoint(),
             admission: admission.clone(),
-            speculative_counts: speculative_counts(&admission),
+            speculation: Speculation::capture(&admission),
             initial_producer_observations: registry.value_producer_observations,
             heap: m.heap_strings.borrow().clone(),
             rejections: registry.rejected_projections.clone(),
@@ -270,14 +299,14 @@ impl Cache {
         }
     }
 
-    pub(super) fn store(&mut self, m: &Machine, input: Input, visits: u64, reads: Reads) -> &'static str {
+    pub(super) fn store(&mut self, m: &Machine, mut input: Input, visits: u64, reads: Reads) -> &'static str {
         let admission = m.native_admission.borrow();
         let mut registry = m.recursive_methods.borrow_mut();
         let arena = m.expressions.borrow();
         if visits < MIN_VISITS { return "below retention threshold"; }
         if self.current.len() >= MAX_GROUPS { return "group capacity"; }
         if arena.nodes.len() > MAX_EXPRESSIONS { return "arena capacity"; }
-        if input.speculative_counts != speculative_counts(&admission) { return "changed speculative decisions"; }
+        if !input.speculation.seal(&admission) { return "changed speculative decisions"; }
         if !input.admission.same_inputs(&admission) || input.admission.dirty != admission.dirty
             || input.admission.revision != admission.revision
         {
@@ -374,6 +403,9 @@ impl Group {
         if let Some(reason) = self.input.options.mismatch(options, self.reads.array_domain, reuse_array_independent) {
             return Err(reason);
         }
+        if !self.input.speculation.accounted_for(&m.native_admission.borrow()) {
+            return Err("continuation_replay");
+        }
         if !m.native_admission.borrow().satisfies_reads(&self.input.admission, &self.reads.admission) {
             return Err("admission_facts");
         }
@@ -436,5 +468,35 @@ impl Group {
         registry.reuse.restart_hits += 1;
         registry.reuse.instruction_visits_saved += self.visits;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod speculative_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn retained_joins_are_tied_to_one_attempt_and_survive_only_while_counted() {
+        let mut pass = native_admission::Pass::default();
+        let owner = Rc::new(Cell::new(0));
+        pass.extended_continuation_joins = Some(owner.clone());
+        let mut proof = Speculation::capture(&pass);
+        owner.set(2);
+        assert!(proof.seal(&pass));
+        owner.set(3);
+        assert!(proof.accounted_for(&pass));
+        owner.set(1);
+        assert!(!proof.accounted_for(&pass));
+        pass.extended_continuation_joins = Some(Rc::new(Cell::new(3)));
+        assert!(!proof.accounted_for(&pass));
+        pass.extended_continuation_joins = None;
+        assert!(!proof.accounted_for(&pass));
+
+        let mixed = Rc::new(Cell::new(0));
+        pass.mixed_reference_attempts = Some(mixed.clone());
+        let mut proof = Speculation::capture(&pass);
+        mixed.set(1);
+        assert!(!proof.seal(&pass));
     }
 }

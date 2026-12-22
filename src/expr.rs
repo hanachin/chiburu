@@ -660,9 +660,8 @@ pub enum Expr {
         event: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         field: Option<usize>,
-        encoding: Option<Encoding>,
         #[serde(default)]
-        text_encoding: bool,
+        modes: crate::heap_strings::Modes,
         #[serde(default)]
         integer_bounds: Option<(i64, i64)>,
     },
@@ -1841,11 +1840,6 @@ impl Expressions {
         }
     }
 
-    /// A String may have either text encoding even if no single mode is known.
-    pub(crate) fn text_encoding_only(&self, value: &Value) -> bool {
-        crate::heap_strings::expression_modes(self, value, 32).only_text()
-    }
-
     pub fn encoding(&self, value: &Value) -> Option<Encoding> {
         if self.shared_string_retags && self.may_alias_retagged_string(value) {
             return None;
@@ -1871,7 +1865,7 @@ impl Expressions {
                 } else {
                     Encoding::Utf8
                 }),
-                Expr::RegionValue { encoding, .. } => *encoding,
+                Expr::RegionValue { modes, .. } => modes.singleton(),
                 Expr::HandlerValue { encoding, .. } => *encoding,
                 Expr::NativeValue { encoding, .. } | Expr::NativeErrorField { encoding, .. } => *encoding,
                 Expr::HostSlot { kind, .. } | Expr::WireField { kind, .. }

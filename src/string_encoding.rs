@@ -362,6 +362,7 @@ pub fn send(
 pub(crate) fn validate_bytes(m: &Machine, subject: &Value) -> Result<Option<Step>, Failure> {
     let arena = m.expressions.borrow();
     if arena.non_ascii_encoding(subject) == Some(Encoding::Binary)
+        || crate::heap_strings::initial_input_mode(m, &arena, subject) == Some(Encoding::Binary)
         || crate::branch_facts::valid_content(m, &arena, subject)
         || crate::branch_facts::ascii_content(m, subject)
     {
@@ -443,6 +444,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_sibling_escape_does_not_change_a_later_inputs_initial_tag() {
+        let world = crate::world::World::new(serde_json::json!({
+            "objects": [], "ireps": [], "classes": {}, "methods": {}
+        })).unwrap();
+        let mut machine = Machine::new(world).unwrap();
+        machine.rack_binary = true;
+        machine.expressions.borrow_mut().shared_string_retags = true;
+        let old = crate::request_environment::value(&machine, b"OLD");
+        crate::string_replace::invalidate(&mut machine);
+        let input = crate::request_environment::value(&machine, b"NEW");
+        let mut sibling = machine.clone();
+        crate::runtime_hashes::mark_escape(&mut sibling, &old);
+        crate::runtime_hashes::mark_escape(&mut sibling, &input);
+        crate::string_replace::invalidate(&mut sibling);
+        let copy = machine.expressions.borrow_mut().fresh_copy(input.clone());
+        assert!(machine.expressions.borrow().encoding(&input).is_none());
+        assert_eq!(resolve_mode(&machine, &copy).ok(), Some(Encoding::Binary));
+        assert!(resolve_mode(&sibling, &copy).is_err());
+        assert!(resolve_mode(&machine, &old).is_err());
+        // A new read of an existing field is the same Ruby object.
+        assert_eq!(old, crate::request_environment::value(&machine, b"OLD"));
+        machine.array_callback_depth = 1;
+        assert!(resolve_mode(&machine, &input).is_err());
+    }
+
+    #[test]
     fn ordered_retag_proves_one_mode_until_the_next_write() {
         let world = crate::world::World::new(serde_json::json!({
             "objects": [], "ireps": [], "classes": {}, "methods": {}
@@ -455,6 +482,8 @@ mod tests {
             arena.note_string_escape(&value);
             value
         };
+        assert_eq!(resolve_mode(&machine, &value).ok(), Some(Encoding::Utf8));
+        crate::string_replace::invalidate(&mut machine);
         assert!(resolve_mode(&machine, &value).is_err());
         assume_retag(&mut machine, &value, Encoding::Ascii);
         assert_eq!(resolve_mode(&machine, &value).ok(), Some(Encoding::Ascii));

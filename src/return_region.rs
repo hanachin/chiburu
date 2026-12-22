@@ -5,7 +5,8 @@ use crate::{
     analysis_profile::Profile,
     arrays::project_caller,
     builtins::Failure,
-    expr::{self, Encoding, Expr, Expressions, PureOp, Types},
+    expr::{self, Expr, Expressions, PureOp, Types},
+    heap_strings::{self, Modes},
     ids::NodeId,
     instance_projection::{Bindings, Slot},
     join_diagnostics::Status,
@@ -42,8 +43,7 @@ pub(crate) struct Region<'a> {
 
 struct Output {
     types: Types,
-    encoding: Option<Encoding>,
-    text_encoding: bool,
+    modes: Modes,
     bounds: Option<(i64, i64)>,
     exact: Option<Value>,
     decimal: bool,
@@ -58,14 +58,14 @@ struct ExitValue {
 
 impl Default for Output {
     fn default() -> Self {
-        Self { types: Types(0), encoding: None, text_encoding: false, bounds: None, exact: None, decimal: false, ordinary: Types(0), collection: None }
+        Self { types: Types(0), modes: Modes::default(), bounds: None, exact: None, decimal: false, ordinary: Types(0), collection: None }
     }
 }
 
 impl Output {
     fn record(
-        &mut self, types: Types, encoding: Option<Encoding>, text: bool,
-        bounds: Option<(i64, i64)>, split: Option<Types>, binding: bool,
+        &mut self, types: Types, modes: Modes,
+        bounds: Option<(i64, i64)>, split: Option<Types>, require_static_mode: bool,
     ) -> Result<(), &'static str> {
         if self.exact.is_some() {
             return Err("outline_mixed_results");
@@ -74,19 +74,13 @@ impl Output {
         self.decimal |= split.is_some();
         let ordinary = split.unwrap_or(types);
         if ordinary.contains(Types::BYTES) {
-            let prior_bytes = self.ordinary.contains(Types::BYTES);
-            // A region returns the original String pointer. A union of text
-            // encodings keeps its runtime tag, including in an instance field.
-            let text_only = (!prior_bytes || self.text_encoding) && text;
-            if binding && !text_only && (encoding.is_none() || prior_bytes && self.encoding != encoding) {
+            // The wire carries the original pointer with its runtime tag.
+            // Keep the exact union until an operation observes the encoding.
+            let merged = self.modes.union(modes);
+            if require_static_mode && !merged.only_text() && merged.singleton().is_none() {
                 return Err("outline_instance_binding_encoding");
             }
-            self.text_encoding = text_only;
-            if !prior_bytes {
-                self.encoding = encoding;
-            } else if self.encoding != encoding {
-                self.encoding = None;
-            }
+            self.modes = merged;
         }
         if let Some((low, high)) = bounds {
             self.bounds = Some(self.bounds.map_or((low, high),
@@ -113,11 +107,11 @@ impl Output {
         if self.uses_two_slots() {
             let field = field.expect("decimal ivar uses two packed slots");
             let ordinary = arena.fresh(Expr::RegionValue {
-                event, field: Some(field), encoding: self.encoding, text_encoding: self.text_encoding,
+                event, field: Some(field), modes: self.modes,
                 integer_bounds: None,
             }, Types(self.ordinary.0 & !Types::INT.0).union(Types::NIL));
             let decimal = arena.fresh(Expr::RegionValue {
-                event, field: Some(field + 1), encoding: None, text_encoding: false,
+                event, field: Some(field + 1), modes: Modes::default(),
                 integer_bounds: None,
             }, Types::OPTIONAL_BYTES);
             return crate::ivar_decimal::cell(ordinary, decimal);
@@ -125,12 +119,12 @@ impl Output {
         if self.decimal {
             let wire = if self.types.contains(Types::NIL) { Types::OPTIONAL_BYTES } else { Types::BYTES };
             let source = arena.fresh(Expr::RegionValue {
-                event, field, encoding: None, text_encoding: false, integer_bounds: None,
+                event, field, modes: Modes::default(), integer_bounds: None,
             }, wire);
             return crate::ivar_decimal::restore(arena, source, self.types);
         }
         let value = arena.fresh(Expr::RegionValue {
-            event, field, encoding: self.encoding, text_encoding: self.text_encoding,
+            event, field, modes: self.modes,
             integer_bounds: self.bounds,
         }, self.types);
         if let Some(regions) = &self.collection {
@@ -423,7 +417,8 @@ pub(crate) fn outline(
         // A group restored here costs few new visits but is still expensive to
         // rebuild after rollback. Use that cost for retention and inline decisions, never for the visit budget.
         let restored_work = registry.reuse.restored_group_visits.saturating_sub(restored_visits_at_entry);
-        let costly = !suffix.is_empty() && discarded_work.saturating_add(restored_work) >= 4096;
+        const COSTLY_VISITS: u64 = 4096;
+        let costly = !suffix.is_empty() && discarded_work.saturating_add(restored_work) >= COSTLY_VISITS;
         let closed = cache.is_some() && costly && suffix.clone().all(|id|
             crate::native_admission::proven(id, &caller.records, &registry.functions, false));
         // Preserve the budget for the optional proof across repeated failures
@@ -441,7 +436,11 @@ pub(crate) fn outline(
                     if decline { cache.outline_work.remove(&attempt); }
                     decline
                 }));
-        if constant.is_none() && (inline
+        // A failed return join may interpret a large body even when it
+        // creates no native functions. Inline subsequent calls at this
+        // site once that optional proof consumes the same work budget.
+        let costly_return = joining_returns && rejected == Some("outline_caller_state") && cost >= COSTLY_VISITS;
+        if constant.is_none() && (inline || costly_return
             || costly && suffix.clone().any(|id| registry.functions[id].body.is_some()))
         {
             if let (Some(cache), Some(key), Some(reason)) = (cache, key, rejected) {
@@ -574,6 +573,13 @@ pub(crate) fn outline(
             failures: abrupt.iter().map(|(target, _, _)| *target).collect(),
         }
     };
+    if region.outputs.iter().any(|output| output.modes.contains(crate::expr::Encoding::Binary)
+        && output.modes.singleton().is_none())
+    {
+        if let Some(joins) = &caller.native_admission.borrow().extended_continuation_joins {
+            joins.set(joins.get() + 1);
+        }
+    }
     let reason = if binding.is_some() || region.binding.is_some() {
         "outlined_instance_binding"
     } else if let Some(reason) = collection_reason {
@@ -787,13 +793,12 @@ impl Region<'_> {
         if bounds.is_none() && cell.is_none() && self.exact_candidate(&value) {
             self.record_exact(index, &value)?;
         } else {
-            let (types, encoding, text, split) = if let Some((ordinary, _)) = &cell {
+            let (types, modes, split) = if let Some((ordinary, _)) = &cell {
                 let types = expr::types(ordinary).ok_or("outline_instance_binding_type")?;
                 let arena = machine.expressions.borrow();
-                (expr::types(&value).unwrap_or(types.union(Types::INT)), arena.encoding(ordinary),
-                 arena.text_encoding_only(ordinary), Some(types))
+                (expr::types(&value).unwrap_or(types.union(Types::INT)), heap_strings::expression_modes(&arena, ordinary, 32), Some(types))
             } else if bounds.is_some() {
-                (Types::INT.union(types.unwrap_or(Types::INT)), None, false, None)
+                (Types::INT.union(types.unwrap_or(Types::INT)), Modes::default(), None)
             } else if binding && types.is_some_and(|types| types.contains(crate::heap_regions::COLLECTIONS)) {
                 let types = types.ok_or("outline_instance_binding_type")?;
                 let arena = machine.expressions.borrow();
@@ -802,13 +807,14 @@ impl Region<'_> {
                 output.collection = Some(output.collection.as_ref().map_or_else(
                     || regions.clone(), |previous| previous.join(regions),
                 ));
-                (types, None, false, None)
+                (types, Modes::default(), None)
             } else {
-                let (types, encoding) = self.return_type(machine, &value).ok_or("outline_return_identity")?;
-                let text = types.contains(Types::BYTES) && machine.expressions.borrow().text_encoding_only(&value);
-                (types, encoding, text, None)
+                let (types, modes) = self.return_type(machine, &value).ok_or("outline_return_identity")?;
+                (types, modes, None)
             };
-            self.outputs[index].record(types, encoding, text, bounds, split, binding || self.joining_returns)?;
+            let require_static_mode = (binding || self.joining_returns)
+                && self.caller.native_admission.borrow().extended_continuation_joins.is_none();
+            self.outputs[index].record(types, modes, bounds, split, require_static_mode)?;
         }
         Ok(ExitValue { value, cell })
     }
@@ -975,7 +981,7 @@ impl Region<'_> {
         project_caller(entry, state, &mut self.references) == *entry
     }
 
-    fn return_type(&self, machine: &Machine, value: &Value) -> Option<(Types, Option<Encoding>)> {
+    fn return_type(&self, machine: &Machine, value: &Value) -> Option<(Types, Modes)> {
         let types = expr::types(value)?;
         let arena = machine.expressions.borrow();
         if types.contains(Types::BYTES) {
@@ -987,7 +993,7 @@ impl Region<'_> {
             }
         }
         (types != Types(0) && types.subset(Types::OPTIONAL_BYTES.union(Types::BOOL)))
-            .then(|| (types, arena.encoding(value)))
+            .then(|| (types, heap_strings::expression_modes(&arena, value, 32)))
     }
 }
 
@@ -1167,18 +1173,35 @@ pub(crate) fn frozen_result(arena: &Expressions, value: &Value, state: &State) -
 #[cfg(test)]
 mod encoding_tests {
     use super::*;
+    use crate::expr::Encoding;
+
+    #[test]
+    fn returned_string_keeps_only_the_possible_encodings() {
+        for pair in [[Encoding::Utf8, Encoding::Binary], [Encoding::Binary, Encoding::Utf8]] {
+            let mut output = Output::default();
+            for mode in pair {
+                output.record(Types::BYTES, Modes::one(mode), None, None, false).unwrap();
+            }
+            let mut arena = Expressions::default();
+            let value = output.read(&mut arena, 0, None);
+            let copy = arena.fresh_copy(value);
+            assert_eq!(arena.encoding(&copy), None);
+            assert_eq!(heap_strings::expression_modes(&arena, &copy, 32),
+                Modes::one(Encoding::Utf8).union(Modes::one(Encoding::Binary)));
+        }
+    }
 
     #[test]
     fn mixed_text_binding_retains_its_tag_across_a_region_and_copy() {
         let mut output = Output::default();
         for mode in [Encoding::Utf8, Encoding::Ascii] {
-            output.record(Types::BYTES, Some(mode), true, None, None, true).unwrap();
+            output.record(Types::BYTES, Modes::one(mode), None, None, true).unwrap();
         }
         let mut arena = Expressions::default();
         let value = output.read(&mut arena, 0, None);
         let copy = arena.fresh_copy(value);
         assert_eq!(arena.encoding(&copy), None);
-        assert!(arena.text_encoding_only(&copy));
-        assert!(output.record(Types::BYTES, Some(Encoding::Binary), false, None, None, true).is_err());
+        assert!(heap_strings::expression_modes(&arena, &copy, 32).only_text());
+        assert!(output.record(Types::BYTES, Modes::one(Encoding::Binary), None, None, true).is_err());
     }
 }

@@ -119,10 +119,14 @@ impl Queue {
                 .then_with(|| left.point.handled.cmp(&right.point.handled))
                 .then_with(|| left.slot.0.cmp(&right.slot.0))
         })?;
-        if let Some(merged) = self.merge_exceptions(plan, index)
-            .or_else(|| self.merge_native_exceptions(plan, index))
-        {
-            return Some(merged);
+        // Both phi builders need a detachable pending exception. No
+        // partition of these arrivals can change the anchor's frame.
+        if exception_phi::detachable(&self.0[index].machine) {
+            if let Some(merged) = self.merge_exceptions(plan, index)
+                .or_else(|| self.merge_native_exceptions(plan, index))
+            {
+                return Some(merged);
+            }
         }
         let mut first = self.0.swap_remove(index);
         let mut predecessors = vec![first.slot];

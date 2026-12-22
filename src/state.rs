@@ -121,6 +121,10 @@ pub struct State {
     pub frozen_bytes: im_rc::HashSet<Value>,
     #[serde(default)]
     pub frozen_arrays: im_rc::HashSet<Value>,
+    // Expressions below this frontier already existed when a shared
+    // string could last have been modified on this path.
+    #[serde(skip)]
+    pub(crate) string_write_end: usize,
     pub escaped_bytes: im_rc::HashSet<Value>,
     pub escaped_arrays: im_rc::HashSet<u64>,
 }

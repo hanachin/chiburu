@@ -218,6 +218,25 @@ module StaticStringChecks
       end
     APP
 
+    cases = ["ascii", "海", "\xff".b].product(%w[utf8 binary ascii])
+    StaticRackChecks.compare('request-tag-through-alias', cases, oracle: :cruby, body: <<~'APP')
+      def call(env)
+        text = env["PATH_INFO"].to_s
+        key = env["QUERY_STRING"].to_s
+        other = [text].first
+        if key == "utf8"
+          other.force_encoding(Encoding::UTF_8)
+        elsif key == "ascii"
+          other.force_encoding(Encoding::US_ASCII)
+        else
+          other.force_encoding(Encoding::BINARY)
+        end
+        copy = env["PATH_INFO"].to_s.dup
+        result = copy.valid_encoding?.to_s
+        [200, {}, [text.encoding.name, "/", copy.encoding.name, "/", result]]
+      end
+    APP
+
     encoding_cases = ["a:b", "海:a", "\xff:a".b, ""].product(%w[utf8 ascii binary], %w[test search index past])
     StaticRackChecks.compare('regexp-search-encoding', encoding_cases, oracle: :cruby, body: <<~'APP')
       def call(env)

@@ -226,6 +226,7 @@ fn schedule_array_each(
     forks.expand(root, &m, resumable)?;
     let next = plan.push(Node::Response);
     let failure = (resumable < exits.len()).then(|| plan.rack_failure());
+    let source_loop = iteration.source_loop_initial().is_some();
     let mut failures = Vec::with_capacity(exits.len());
     for exit in exits {
         if let Some(target) = failure {
@@ -236,7 +237,19 @@ fn schedule_array_each(
         }
         let target = plan.push(Node::Response);
         let mut branch = m.clone();
+        if source_loop && !matches!(exit, crate::host_each::EachExit::Resume { .. }) {
+            // The child has unwound the entire activation, including any
+            // ensure protecting the latch. Do not run those handlers again.
+            let frame = branch.stack.last_mut().unwrap();
+            frame.handled.extend(frame.flow.protection[frame.pc].iter().copied());
+        }
         match exit {
+            crate::host_each::EachExit::Resume { pc, registers } => {
+                let frame = branch.stack.last_mut().unwrap();
+                frame.pc = pc;
+                for (i, value) in registers { frame.registers[i] = value; }
+                work.push((target, branch));
+            }
             crate::host_each::EachExit::Raise(error) => {
                 if let Some(completion) = unwind(&mut branch, Completion::Raise(error))? {
                     finish(plan, target, branch, completion, region)?;
@@ -263,7 +276,6 @@ fn schedule_array_each(
         }
         failures.push(target);
     }
-    let source_loop = iteration.source_loop_initial().is_some();
     plan.nodes[slot.0 as usize] = Node::ArrayEach {
         iteration: Rc::new(iteration),
         next,
@@ -773,6 +785,7 @@ pub(crate) fn analyze_work(
     let shapes = entry_queue.then(|| profile.as_ref()?.shapes.clone()).flatten();
     let _shape_scope = shapes.as_ref().map(crate::observed_shapes::Method::scope);
     let mut measured_cuts = Vec::new();
+    let mut entering_loop = initial.source_loop.is_some();
     let mut work = vec![(root, initial)];
     let placeholder = || Node::Response;
     let mut handlers = crate::handler_flow::Queue::default();
@@ -782,6 +795,19 @@ pub(crate) fn analyze_work(
     let resume_effect = |m: &mut Machine, plan: &mut Plan, cuts: &[crate::effect_join::Boundary]| {
         let stop = cuts.iter().filter_map(|b| b.stop(m)).min();
         crate::memo_summaries::after_effect(m, stop, &mut plan.instruction_visits);
+    };
+    // A raise within either arm or within an inlined callee can return
+    // through rescue. Schedule that outer meeting before the inner cut.
+    let protect = |m: &Machine, plan: &Plan, floor: usize, stop: Option<usize>,
+                   cuts: &mut Vec<crate::effect_join::Boundary>| {
+        if cuts.len() < EFFECT_DEPTH_LIMIT {
+            if let Some(boundary) = crate::effect_join::Boundary::graph(m, plan, floor, stop, true) {
+                let target = boundary.stop(m);
+                cuts.push(boundary);
+                return target.or(stop);
+            }
+        }
+        stop
     };
     let mut effect_boundaries: Vec<crate::effect_join::Boundary> = Vec::new();
     loop {
@@ -799,7 +825,13 @@ pub(crate) fn analyze_work(
             let before = work.len();
             let releasing = effect_boundaries.pop().unwrap();
             let inputs = releasing.trial_inputs;
-            releasing.resume(plan, &mut work, profile);
+            if let Some(next) = releasing.resume(plan, &mut work, profile) {
+                let owner = &work[before].1;
+                let outer = effect_boundaries.iter().filter_map(|b| b.stop(owner)).min();
+                if outer.is_none_or(|end| next.target() < end) {
+                    effect_boundaries.push(next);
+                }
+            }
             if measured_cuts.last().is_some_and(|&(d, _, _)| d == depth) {
                 let (_, start, site) = measured_cuts.pop().unwrap();
                 let c = profile.as_mut().unwrap().census.as_mut().unwrap();
@@ -850,7 +882,7 @@ pub(crate) fn analyze_work(
                 join.compact(policy, plan, profile);
                 break;
             }
-            if let Some(result) = m.source_loop.as_ref().and_then(|stop| stop.result(&m)) {
+            if let Some(result) = m.source_loop.as_ref().and_then(|stop| stop.result(&m, std::mem::take(&mut entering_loop))) {
                 finish(plan, slot, m, Completion::Return(result), &mut region)?;
                 break;
             }
@@ -891,12 +923,21 @@ pub(crate) fn analyze_work(
                 )));
             }
             let transfer_rid = m.stack.last().ok_or("missing activation")?.record.id;
-            let transfer_stop = effect_boundaries.iter().filter_map(|join| join.stop(&m))
-                .chain(m.source_loop.as_ref().filter(|stop| m.stack.last().is_some_and(|frame| frame.frame == stop.frame)).map(|stop| stop.pc))
+            let region_stop = m.source_loop.as_ref().and_then(|stop| stop.next(m.stack.last()?)).into_iter()
                 .chain(prefix.map(|prefix| prefix.end))
                 .chain(m.iterator_return.and_then(|(frame, stop, _)| {
                     (m.stack.last()?.frame == Value::Local(frame)).then_some(stop)
                 })).min();
+            let mut pipeline_stop = region_stop;
+            let mut transfer_stop = region_stop;
+            for join in &effect_boundaries {
+                if let Some(pc) = join.stop(&m) {
+                    transfer_stop = Some(transfer_stop.map_or(pc, |end| end.min(pc)));
+                    if !join.retry() {
+                        pipeline_stop = Some(pipeline_stop.map_or(pc, |end| end.min(pc)));
+                    }
+                }
+            }
             // A cached call prefix may already have executed ENTER.
             // Otherwise leave arity checks and binding to the machine.
             let entry = native_entry && m.stack.last().is_some_and(|frame|
@@ -919,7 +960,7 @@ pub(crate) fn analyze_work(
                 1
             } else if (leaf_results.effects && region.is_none()
                 && crate::block_reuse::pipeline::apply(
-                    &mut m, transfer_stop, &mut actions, &mut plan.instruction_visits, &mut alternate,
+                    &mut m, pipeline_stop, &mut actions, &mut plan.instruction_visits, &mut alternate,
                 )?)
                 || crate::call_operands::run(&mut m, transfer_stop)?
                 || crate::block_reuse::effects::interval::apply(
@@ -1222,6 +1263,7 @@ pub(crate) fn analyze_work(
                     if let Some(profile) = profile {
                         profile.fork(site, "condition");
                     }
+                    let transfer_stop = protect(&m, plan, work.len(), transfer_stop, &mut effect_boundaries);
                     if effect_boundaries.len() < EFFECT_DEPTH_LIMIT {
                         if let Some(boundary) = crate::effect_join::Boundary::new(
                             &m, plan, work.len(), transfer_stop,
@@ -1355,6 +1397,13 @@ pub(crate) fn analyze_work(
             if let Some(profile) = profile {
                 profile.inlined_getters += getters;
             }
+            let transfer_stop = if !matches!(step, Step::Continue | Step::Complete(..) | Step::IteratorHash(..))
+                && m.stack.last().is_some_and(|f| f.pc == site.1 && !f.flow.exceptional[f.pc].is_empty())
+            {
+                protect(&m, plan, work.len(), transfer_stop, &mut effect_boundaries)
+            } else {
+                transfer_stop
+            };
             match step {
                 Step::Continue => {
                     let reader_test = getters != 0 && crate::call_operands::finish_reader_case_test(&mut m, site.1, transfer_stop)?;

@@ -90,6 +90,7 @@ struct Group {
     input: heap_strings::Facts,
     output: heap_strings::Facts,
     admission: native_admission::Pass,
+    speculation: restart::Speculation,
     reads: restart::Reads,
     options: restart::Options,
     producer_dependent: bool,
@@ -103,7 +104,7 @@ pub(super) struct Capture {
     revision: u64,
     rejections: usize,
     input: heap_strings::Facts,
-    speculative: [Option<usize>; 3],
+    speculation: restart::Speculation,
     producers: u64,
 }
 
@@ -129,13 +130,13 @@ impl Capture {
         Some(Self {
             start, scope: index,
             revision: pass.revision, rejections: registry.rejected_projections.len(),
-            speculative: restart::speculative_counts(&pass),
+            speculation: restart::Speculation::capture(&pass),
             input: m.heap_strings.borrow().clone(),
             producers: registry.value_producer_observations,
         })
     }
 
-    pub(super) fn finish(self, m: &Machine, visits: u64, complete: bool) {
+    pub(super) fn finish(mut self, m: &Machine, visits: u64, complete: bool) {
         let escapes = m.expressions.borrow_mut().end_escape_reads();
         let mut registry = m.recursive_methods.borrow_mut();
         let index = self.scope;
@@ -147,7 +148,7 @@ impl Capture {
         let functions = &registry.functions[first..];
         if end.saturating_sub(self.start) > MAX_EXPRESSIONS
             || registry.rejected_projections.len() != self.rejections
-            || pass.revision != self.revision || restart::speculative_counts(&pass) != self.speculative
+            || pass.revision != self.revision || !self.speculation.seal(&pass)
             || !(first..registry.functions.len()).all(|id|
                 native_admission::proven(id, &m.records, &registry.functions, false))
         { return; }
@@ -167,6 +168,7 @@ impl Capture {
         let group = Group {
             dependencies, functions: functions.to_vec(), start: self.start, end, escapes,
             facts: arena.retry_facts(ExprId(self.start as u32), ExprId(end as u32)),
+            speculation: self.speculation,
             input: self.input, output: m.heap_strings.borrow().clone(), admission: pass.clone(),
             reads, options: restart::Options::current(m),
             producer_dependent: !registry.independent_of_value_producers_since(self.producers),
@@ -193,6 +195,8 @@ pub(super) fn restore(m: &Machine, first: usize, formals: usize) -> bool {
         || saved.options != restart::Options::current(m)
         || saved.reads.discovered.iter().any(|(id, found)| m.discovered_native_methods.contains(id) != *found) {
         Some("dispatch")
+    } else if !saved.speculation.accounted_for(&pass) {
+        Some("continuation_replay")
     } else if !pass.satisfies_reads(&saved.admission, &saved.reads.admission) {
         Some("admission")
     } else if registry.rejected_projections.len() != saved.rejections {

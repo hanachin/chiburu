@@ -286,6 +286,7 @@ mod character_strings;
 mod byte_boundaries;
 mod hash_read_facts;
 mod effect_properties;
+mod continuation_demand;
 mod effect_join;
 mod instance_projection;
 mod projection_reads;

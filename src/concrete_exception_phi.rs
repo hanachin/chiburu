@@ -24,6 +24,11 @@ pub(crate) fn merge(handler: usize, arrivals: &[&Machine]) -> Option<(Machine, V
     result
 }
 
+pub(crate) fn detachable(m: &Machine) -> bool {
+    m.stack.last().is_some_and(|frame| frame.record.children.is_empty()
+        && frame.closure == Value::Nil && frame.block == Value::Nil)
+}
+
 pub(crate) fn detach(handler: usize, arrivals: &[&Machine]) -> Option<(Vec<Machine>, (u32, u32))> {
     let mut machines = Vec::with_capacity(arrivals.len());
     let mut interval = None;
@@ -32,7 +37,7 @@ pub(crate) fn detach(handler: usize, arrivals: &[&Machine]) -> Option<(Vec<Machi
         let error = pending(m)?.clone();
         let frame = next.stack.last_mut()?;
         // No captured Ruby frame may still observe the pending value.
-        if !frame.record.children.is_empty() || frame.closure != Value::Nil || frame.block != Value::Nil {
+        if !detachable(m) {
             return None;
         }
         let context = control_context::take_handler_error(frame, handler, &error)?;

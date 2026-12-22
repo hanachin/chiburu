@@ -1,4 +1,4 @@
-//! Outline a tail-position Ruby loop as a Wasm loop. Live registers written
+//! Outline a Ruby loop as a Wasm loop. Live registers written
 //! in its body become loop parameters, and the original branches decide exit.
 use crate::{
     builtins::Failure,
@@ -17,15 +17,50 @@ use std::rc::Rc;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Stop {
     pub frame: Value,
-    pub pc: usize,
+    header: usize,
+    latches: Rc<[usize]>,
+    resume: bool,
     slots: Vec<usize>,
     pub boundary: usize,
 }
 
 impl Stop {
-    pub fn result(&self, m: &Machine) -> Option<Value> {
+    pub(crate) fn retain(&self, required: &mut num_bigint::BigUint) {
+        for &slot in &self.slots { required.set_bit(slot as u64, true); }
+    }
+
+    pub(crate) fn next(&self, frame: &crate::machine::Activation) -> Option<usize> {
+        if frame.frame != self.frame { return None; }
+        self.latches.get(self.latches.partition_point(|pc| *pc < frame.pc)).copied()
+            .or_else(|| self.resume.then_some(*self.latches.last().unwrap() + 1).filter(|&pc| pc >= frame.pc))
+    }
+
+    pub fn result(&self, m: &Machine, initial: bool) -> Option<Value> {
         let frame = m.stack.last()?;
-        (frame.frame == self.frame && frame.pc == self.pc).then(|| Value::Record(
+        if frame.frame != self.frame { return None; }
+        if self.resume && frame.pc > *self.latches.last()? {
+            // A normal exit rejoins this activation. A handler must first
+            // consume its pending error or transfer in the original scope.
+            if m.state.object(&self.frame).ok()?.ivars.get("pending").is_none_or(|v| *v == Value::Nil)
+                && crate::control_context::active(&m.stack) == Value::Nil
+            {
+                let live = m.register_liveness(frame)?;
+                let mut values = vec![Value::int(frame.pc as i64)];
+                for (i, value) in frame.registers.iter().enumerate().skip(1) {
+                    if live.at_join[frame.pc].bit(i as u64) {
+                        values.push(Value::int(i as i64));
+                        values.push(m.resolve(value));
+                    }
+                }
+                return Some(Value::Record("while resume".into(), values.into()));
+            }
+            return None;
+        }
+        // A JMPUW crossing an ensure is not a backedge until the
+        // pending transfer actually reaches this header.
+        let backedge = frame.pc == self.header && !initial
+            || self.next(frame) == Some(frame.pc) && direct_jump(frame, self.header);
+        backedge.then(|| Value::Record(
             "while backedge".into(),
             self.slots.iter().map(|&slot| {
                 let value = m.resolve(&frame.registers[slot]);
@@ -76,27 +111,39 @@ impl Operand {
         self.array_items = self.array_items.union(value.array_items);
         self.hash_items = self.hash_items.union(value.hash_items);
         self.integer = match (self.integer, value.integer) {
-            (Some((low, high)), Some((a, b))) => {
-                // Widen a moving endpoint. Validate the resulting bound
-                // for every transition before emitting the Wasm loop.
-                Some((if a < low { a.min(i32::MIN as i64) } else { low },
-                      if b > high { b.max(i32::MAX as i64) } else { high }))
-            }
+            (Some((low, high)), Some((a, b))) => Some((low.min(a), high.max(b))),
             (bound, None) | (None, bound) => bound,
         };
     }
+
+    // Join all backedges before widening. Moving an endpoint beyond the
+    // first threshold must not keep growing it by one on every traversal.
+    // At the outer thresholds integer lowering emits checked arithmetic.
+    fn widen(&mut self, prior: Self) {
+        let (Some((lo, hi)), Some((a, b))) = (&mut self.integer, prior.integer) else { return };
+        if *lo < a {
+            *lo = if *lo >= i32::MIN as i64 { i32::MIN as i64 } else { crate::integer_limits::MINIMUM as i64 };
+        }
+        if *hi > b {
+            *hi = if *hi <= i32::MAX as i64 { i32::MAX as i64 } else { crate::integer_limits::MAXIMUM as i64 };
+        }
+    }
 }
 
-fn eligible(record: &Record, header: usize, backedge: usize, flow: &crate::flow::Flow) -> bool {
-    if !record.children.is_empty() || !record.catch_handlers.is_empty() || !flow.valid || record.nregs > 256 {
+fn direct_jump(frame: &crate::machine::Activation, header: usize) -> bool {
+    frame.record.instructions[frame.pc].op == Opcode::Jump
+        || frame.flow.handler(&frame.record, frame.pc, &frame.handled, true, Some(header)).is_none()
+}
+
+fn eligible(record: &Record, header: usize, end: usize, flow: &crate::flow::Flow) -> bool {
+    if !record.children.is_empty() || !flow.valid || !flow.context_known || record.nregs > 256 {
         return false;
     }
-    record.instructions.iter().enumerate().skip(header).all(|(pc, row)| {
+    record.instructions.iter().enumerate().take(end + 1).skip(header).all(|(pc, row)| {
         !matches!(row.op, Opcode::GetUpvar | Opcode::SetUpvar | Opcode::BlockPush
-            | Opcode::BlockCall | Opcode::JumpUnwind | Opcode::Break | Opcode::ArgumentArray)
-            && flow.targets[pc].is_none_or(|to| {
-                (to > pc && to >= header) || (pc == backedge && to == header)
-            })
+            | Opcode::BlockCall | Opcode::Break | Opcode::ArgumentArray)
+            && flow.targets[pc].is_none_or(|to| to > pc
+                || to >= header && to < pc && matches!(row.op, Opcode::Jump | Opcode::JumpUnwind))
     })
 }
 
@@ -105,58 +152,108 @@ fn eligible(record: &Record, header: usize, backedge: usize, flow: &crate::flow:
 #[derive(Clone, Debug)]
 pub(crate) struct Shape {
     header: usize,
-    slots: std::cell::OnceCell<Rc<[usize]>>,
+    latches: Rc<[usize]>,
+    slots: Rc<std::cell::OnceCell<Rc<[usize]>>>,
 }
 
 fn outline_shape<'a>(m: &Machine, frame: &'a crate::machine::Activation) -> Option<&'a Shape> {
-    if m.source_loop.is_some() || frame.closure != Value::Nil
+    if frame.closure != Value::Nil
         || m.world.request_dispatch_changed || m.world.request_constants_changed
         || !matches!(frame.return_to, crate::machine::ReturnTo::Caller)
     {
         return None;
     }
-    frame.flow.loop_shapes.get_or_init(|| {
-        frame.flow.targets.iter().enumerate().filter_map(|(pc, &target)| {
-            let header = target.filter(|&header| header < pc)?;
-            (frame.record.instructions[pc].op == Opcode::Jump
-                && eligible(&frame.record, header, pc, &frame.flow))
-                .then(|| (pc, Shape { header, slots: Default::default() }))
-        }).collect()
-    }).get(&frame.pc)
+    let shape = frame.flow.loop_shapes.get_or_init(|| {
+        // Every jump to the same header feeds one vector of loop
+        // parameters. In particular, next may skip the final assignment.
+        let mut jumps = std::collections::BTreeMap::<usize, Vec<usize>>::new();
+        for (pc, &target) in frame.flow.targets.iter().enumerate() {
+            if let Some(header) = target.filter(|&header| header < pc) {
+                jumps.entry(header).or_default().push(pc);
+            }
+        }
+        let mut shapes = std::collections::BTreeMap::new();
+        for (header, jumps) in jumps {
+            if !eligible(&frame.record, header, *jumps.last().unwrap(), &frame.flow) { continue; }
+            let latches: Rc<[usize]> = jumps.into();
+            let shape = Shape { header, latches, slots: Default::default() };
+            // A protected next may be the only reachable backedge.
+            // Here the loop parameters are known after running ensure.
+            if frame.flow.unwind_headers.contains(&header) {
+                shapes.insert(header, shape.clone());
+            }
+            for &pc in shape.latches.iter() {
+                shapes.insert(pc, shape.clone());
+            }
+        }
+        shapes
+    }).get(&frame.pc)?;
+    if frame.pc != shape.header && !direct_jump(frame, shape.header) { return None; }
+    if let Some(parent) = &m.source_loop {
+        if parent.frame != frame.frame || shape.header <= parent.header
+            || shape.latches.last() >= parent.latches.last() { return None; }
+    }
+    Some(shape)
 }
 
 pub(crate) fn can_outline(m: &Machine, frame: &crate::machine::Activation) -> bool {
     outline_shape(m, frame).is_some()
 }
 
+// Only an input to the loop guard warrants outlining a loop whose
+// carried variables are still constants. An unrelated dynamic value
+// consumed after the loop must not prevent constant evaluation.
+fn dynamic_guard(m: &Machine, frame: &crate::machine::Activation, header: usize, latch: usize) -> bool {
+    let body = &frame.record.instructions[header..latch];
+    let Some(end) = body.iter().position(|row| crate::flow::conditional(&row.op)) else { return false };
+    let mut inputs = crate::frame_liveness::operands(&body[end], frame.record.nregs).0;
+    for row in body[..end].iter().rev() {
+        if matches!(row.op, Opcode::Jump | Opcode::JumpUnwind) { return false; }
+        let (uses, defs) = crate::frame_liveness::operands(row, frame.record.nregs);
+        let replaced = &inputs & defs;
+        if replaced.bits() != 0 {
+            inputs ^= replaced;
+            inputs |= uses;
+        }
+    }
+    frame.registers.iter().enumerate().any(|(i, value)| {
+        inputs.bit(i as u64) && matches!(m.resolve(value), Value::Dynamic { .. })
+    })
+}
+
 pub(crate) fn outline(m: &mut Machine) -> Result<Option<(EachStep, u64)>, Failure> {
     let Some(frame) = m.stack.last() else { return Ok(None) };
-    let backedge = frame.pc;
-    if !frame.record.instructions.get(backedge).is_some_and(|row| row.op == Opcode::Jump)
-        || !frame.flow.targets[backedge].is_some_and(|header| header < backedge)
+    let at_header = frame.flow.unwind_headers.contains(&frame.pc);
+    if !at_header && !frame.flow.targets.get(frame.pc).is_some_and(|to| to.is_some_and(|header| header < frame.pc))
     {
         return Ok(None);
     }
     let Some(shape) = outline_shape(m, frame) else { return Ok(None) };
     let header = shape.header;
+    let latches = shape.latches.clone();
+    let Some(live) = m.register_liveness(frame) else { return Ok(None) };
     let slots = shape.slots.get_or_init(|| crate::frame_liveness::loop_slots(
-        &frame.record, &frame.flow, header, backedge,
+        &frame.record, &live.at_join[header], header, *latches.last().unwrap(),
     ).into()).clone();
     let initial = slots.iter().map(|&slot| m.resolve(&frame.registers[slot])).collect::<Vec<_>>();
-    if !initial.iter().any(|value| matches!(value, Value::Dynamic { .. })) {
-        return Ok(None);
-    }
+    // The counter can start as a literal on every incoming edge.
+    // A dynamic, invariant upper bound still requires a runtime loop.
+    if !initial.iter().any(|value| matches!(value, Value::Dynamic { .. }))
+        && (initial.is_empty() || !dynamic_guard(m, frame, header, *latches.last().unwrap()))
+    { return Ok(None); }
     let Some(mut types) = initial.iter().map(|value| Operand::from_value(m, value)).collect::<Option<Vec<_>>>() else { return Ok(None) };
-    // The first traversal has run normally. Widen only from values the
-    // source actually carries on a succeeding edge.
+    // Widen only from values carried by actual backedges.
     let home = frame.frame.clone();
     let scope = m.expressions.borrow().scope;
     let state = m.state.clone();
     let mut visits = 0;
-    for _ in 0..=8 {
-        let outcome = iteration(m, header, backedge, &slots, &types, &initial, &home);
+    // All type masks grow monotonically and every integer endpoint
+    // has a finite chain. A register may depend on many other slots.
+    loop {
+        let outcome = iteration(m, header, latches.clone(), &slots, &types, &initial, &home);
         m.expressions.borrow_mut().scope = scope;
-        let (result, incoming, effort) = outcome?;
+        let (result, mut incoming, effort) = outcome?;
+        for (next, prior) in incoming.iter_mut().zip(&types) { next.widen(*prior); }
         visits += effort;
         if incoming == types {
             return Ok(Some((result, visits)));
@@ -164,11 +261,10 @@ pub(crate) fn outline(m: &mut Machine) -> Result<Option<(EachStep, u64)>, Failur
         m.state = state.clone();
         types = incoming;
     }
-    Err("Ruby loop register domains did not converge".into())
 }
 
 fn iteration(
-    m: &mut Machine, header: usize, backedge: usize, slots: &[usize], types: &[Operand],
+    m: &mut Machine, header: usize, latches: Rc<[usize]>, slots: &[usize], types: &[Operand],
     initial: &[Value], home: &Value,
 ) -> Result<(EachStep, Vec<Operand>, u64), Failure> {
     let mut child = m.clone();
@@ -177,7 +273,14 @@ fn iteration(
     child.node_budget = 16_384;
     child.nested_analysis_visits = 0;
     child.array_callback_depth = child.array_callback_depth.max(2);
-    child.source_loop = Some(Stop { frame: home.clone(), pc: backedge, slots: slots.to_vec(), boundary: m.stack.len() - 1 });
+    let frame = m.stack.last().unwrap();
+    // Keeping a subsequent loop in this body's tail would duplicate its
+    // work at every exit, or recursively re-enter an enclosing loop.
+    let resume = frame.flow.targets.iter().enumerate().skip(*latches.last().unwrap() + 1)
+        .any(|(pc, target)| target.is_some_and(|to| to < pc));
+    child.source_loop = Some(Stop {
+        frame: home.clone(), header, latches, resume, slots: slots.to_vec(), boundary: m.stack.len() - 1,
+    });
     child.iterator_return = None;
     let lexical = m.state.object(home)?.ivars.get("backref_owner").ok_or("loop lexical scope")?.clone();
     child.state = child.state.write(&lexical, "backref", crate::loop_backref::unknown())?;
@@ -218,7 +321,7 @@ fn iteration(
     let mut nodes = Vec::with_capacity(plan.nodes.len());
     let mut transfers = Vec::new();
     let tail_start = plan.nodes.len() as u32;
-    let mut exceptions = Vec::new();
+    let mut exits = Vec::new();
     let mut normal = Types(0);
     let mut widened = types.to_vec();
     for node in plan.nodes {
@@ -230,6 +333,8 @@ fn iteration(
                 || matches!(action.as_ref(), Action::FreezeString { value, .. }
                     if private_copy(&m.expressions.borrow(), value, parameter)) =>
                 EachNode::Hash { action, next },
+            Node::ArrayEach { iteration, next, failures } if iteration.source_loop_initial().is_some() =>
+                EachNode::Loop { iteration, next, failures },
             Node::RegionExit(usize::MAX) => EachNode::Invalid,
             Node::Exit(exit) if exit.effects.is_empty() => {
                 let mut state = exit.state.clone();
@@ -237,7 +342,7 @@ fn iteration(
                 crate::loop_backref::restore_for_projection(&entry, &mut state, &mut Default::default())?;
                 let arena = m.expressions.borrow();
                 let returned = match &exit.completion {
-                    Completion::Return(Value::Record(tag, values)) if tag.as_ref() == "while backedge" =>
+                    Completion::Return(Value::Record(tag, values)) if matches!(tag.as_ref(), "while backedge" | "while resume") =>
                         values.as_slice(),
                     Completion::Return(value) => std::slice::from_ref(value),
                     _ => &[],
@@ -312,18 +417,35 @@ fn iteration(
                             event: parameter.0, values: values.to_vec(),
                         }), next }
                     }
-                    Completion::Return(value) => {
+                    Completion::Return(value) if !matches!(value, Value::Record(tag, _) if tag.as_ref() == "while resume") => {
                         let types = expr::types(value).filter(|types| types.subset(Types::NIL.union(Types::BOOL).union(Types::INT)))
                             .ok_or("loop return needs a represented scalar")?;
                         normal = normal.union(types);
                         EachNode::Stop { index: 0, value: Some(value.clone()), append: None, cursor: None }
                     }
-                    Completion::Raise(error) => {
+                    Completion::Raise(_) | Completion::Return(Value::Record(..)) => {
                         let event = m.expressions.borrow().nodes.len() as u32;
-                        let mut export = Export { outer: m, state: &exit.state, event, values: Vec::new(), outputs: std::collections::HashMap::new() };
-                        let error = export.error(error)?;
-                        let index = exceptions.len() + 1;
-                        exceptions.push(EachExit::Raise(error));
+                        let mut export = Export {
+                            outer: m, state: &exit.state, prior: &baseline, event,
+                            values: Vec::new(), outputs: std::collections::HashMap::new(),
+                        };
+                        let index = exits.len() + 1;
+                        exits.push(match &exit.completion {
+                            Completion::Raise(error @ Value::Error { .. }) => EachExit::Raise(export.value(error)?),
+                            Completion::Raise(_) => return Err("loop exception has unknown class".into()),
+                            Completion::Return(Value::Record(_, fields)) => {
+                                let pc = fields[0].small()? as usize;
+                                let mut registers = Vec::new();
+                                for pair in fields[1..].chunks_exact(2) {
+                                    let i = pair[0].small()? as usize;
+                                    if pair[1] != export.outer.stack.last().unwrap().registers[i] {
+                                        registers.push((i, export.value(&pair[1])?));
+                                    }
+                                }
+                                EachExit::Resume { pc, registers }
+                            }
+                            _ => unreachable!(),
+                        });
                         let stop = EachNode::Stop { index, value: None, append: None, cursor: None };
                         if export.values.is_empty() {
                             stop
@@ -350,13 +472,35 @@ fn iteration(
     }
     nodes.extend(transfers);
     if normal == Types(0) {
-        return Err("Ruby loop needs a normal exit".into());
+        if exits.is_empty() { return Err("Ruby loop needs an exit".into()); }
+        for node in &mut nodes {
+            if let EachNode::Stop { index, .. } = node { *index -= 1; }
+        }
+    } else {
+        let returned = m.expressions.borrow_mut().fresh(Expr::EachValue {
+            event: parameter, encoding: None, pair: None, shared: false,
+        }, normal);
+        // EachValue carries the selected exit at runtime. Retain the union
+        // of its normal integer bounds so a caller can perform arithmetic
+        // without depending on one particular branch or on an exception exit.
+        let returned = if normal == Types::INT {
+            let mut arena = m.expressions.borrow_mut();
+            let bounds = nodes.iter().filter_map(|node| match node {
+                EachNode::Stop { index: 0, value: Some(value), .. } => Some(value),
+                _ => None,
+            }).try_fold((i128::MAX, i128::MIN), |(low, high), value| {
+                let (a, b) = arena.integer_interval(value, 64)?;
+                Some((low.min(a), high.max(b)))
+            });
+            match bounds {
+                Some((low, high)) if low <= high && low >= crate::integer_limits::MINIMUM
+                    && high <= crate::integer_limits::MAXIMUM =>
+                    arena.apply(PureOp::BoundedInteger { low: low as i64, high: high as i64 }, vec![returned], normal),
+                _ => returned,
+            }
+        } else { returned };
+        exits.insert(0, EachExit::Return { home: home.clone(), value: returned });
     }
-    let returned = m.expressions.borrow_mut().fresh(Expr::EachValue {
-        event: parameter, encoding: None, pair: None, shared: false,
-    }, normal);
-    let exits = std::iter::once(EachExit::Return { home: home.clone(), value: returned })
-        .chain(exceptions).collect();
 
     let array = Value::Record("while initial registers".into(), initial.to_vec().into());
     Ok((EachStep { before: vec![], iteration: ArrayEach {
@@ -384,40 +528,24 @@ fn readonly(action: &Action) -> bool {
         | Action::LastArray { .. } | Action::Count { .. } | Action::HandlerValues { .. })
 }
 
-// Export exception fields before leaving the loop's runtime register scope.
+// Export live registers and exception fields before leaving the loop's runtime register scope.
 struct Export<'a> {
     outer: &'a mut Machine,
     state: &'a crate::state::State,
+    prior: &'a crate::state::State,
     event: u32,
     values: Vec<Value>,
     outputs: std::collections::HashMap<Value, Value>,
 }
 
 impl Export<'_> {
-    fn error(&mut self, value: &Value) -> Result<Value, Failure> {
-        let Value::Error { class, message, identity, backtrace, cause, cause_explicit } = value else {
-            return Err("loop exception has unknown class".into());
-        };
-        if **cause != Value::Nil && **cause != crate::control_context::active(&self.outer.stack) {
-            return Err("loop exception cause is not represented".into());
-        }
-        Ok(Value::Error {
-            class: class.clone(),
-            message: Box::new(self.value(message)?),
-            identity: Box::new(self.value(identity)?),
-            backtrace: Box::new(self.value(backtrace)?),
-            cause: cause.clone(),
-            cause_explicit: *cause_explicit,
-        })
-    }
-
     fn value(&mut self, value: &Value) -> Result<Value, Failure> {
         self.field(value, 0)
     }
 
     fn field(&mut self, value: &Value, depth: usize) -> Result<Value, Failure> {
         if depth >= 32 || self.values.len() > 255 {
-            return Err("loop exception has too many fields".into());
+            return Err("loop exit has too many fields".into());
         }
         if let Some(output) = self.outputs.get(value) {
             return Ok(output.clone());
@@ -435,8 +563,23 @@ impl Export<'_> {
                     shared_heap_read: false, encoding, modes: None, element,
                 }, *types);
                 self.values.push(value.clone());
-                result
+                if let Some((low, high)) = arena.integer_interval(value, 64).filter(|&(low, high)|
+                    *types == Types::INT && low >= crate::integer_limits::MINIMUM && high <= crate::integer_limits::MAXIMUM) {
+                    arena.apply(PureOp::BoundedInteger { low: low as i64, high: high as i64 }, vec![result], *types)
+                } else { result }
             }
+            Value::Error { class, message, identity, backtrace, cause, cause_explicit } => Value::Error {
+                class: class.clone(),
+                message: Box::new(self.field(message, depth + 1)?),
+                identity: Box::new(self.field(identity, depth + 1)?),
+                backtrace: Box::new(self.field(backtrace, depth + 1)?),
+                cause: if **cause == crate::control_context::active(&self.outer.stack) {
+                    cause.clone()
+                } else {
+                    Box::new(self.field(cause, depth + 1)?)
+                },
+                cause_explicit: *cause_explicit,
+            },
             Value::Record(kind, fields) => {
                 let fields: Result<Vec<_>, _> = fields.iter().map(|field| self.field(field, depth + 1)).collect();
                 Value::Record(kind.clone(), fields?.into())
@@ -449,12 +592,16 @@ impl Export<'_> {
                 let fields: Result<Vec<_>, _> = fields.iter().map(|field| self.field(field, depth + 1)).collect();
                 Value::Sequence(fields?.into())
             }
+            // The projection above checked every identity live on
+            // entry. A surviving alias must keep that identity, even
+            // when it leaves the loop in a different register.
+            Value::Local(id) if self.prior.heap.contains_key(id) => value.clone(),
             Value::Local(_) => {
                 let object = self.state.object(value)?;
                 if !matches!(object.kind.as_str(), "Array" | "ExceptionIdentity")
                     || !object.pairs.is_empty() || object.default != Value::Nil || !object.site.is_empty()
                 {
-                    return Err(format!("loop exception cannot export a local {}", object.kind).into());
+                    return Err(format!("loop exit cannot export a local {}", object.kind).into());
                 }
                 let data = object.data.iter().map(|item| self.field(item, depth + 1)).collect::<Result<Vec<_>, _>>()?;
                 let ivars = object.ivars.iter().map(|(name, value)| {
@@ -467,7 +614,7 @@ impl Export<'_> {
                 }
                 copy
             }
-            _ => return Err(format!("loop exception field is not represented: {:?}", std::mem::discriminant(value)).into()),
+            _ => return Err(format!("loop exit field is not represented: {:?}", std::mem::discriminant(value)).into()),
         };
         if self.state.escaped_bytes.contains(value) {
             self.outer.state.escaped_bytes.insert(output.clone());
@@ -477,5 +624,31 @@ impl Export<'_> {
         }
         self.outputs.insert(value.clone(), output.clone());
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_every_latch_before_widening_both_integer_endpoints() {
+        let range = |a, b| Operand {
+            types: Types::INT, integer: Some((a, b)), array_items: Types(0), hash_items: Types(0),
+        };
+        let start = range(0, 0);
+        let mut joined = start;
+        joined.add(range(-1, 0));
+        joined.add(range(0, 3));
+        joined.widen(start);
+        let small = range(i32::MIN as i64, i32::MAX as i64);
+        assert_eq!(joined, small);
+        joined.add(range(i32::MIN as i64 - 1, i32::MAX as i64 + 1));
+        joined.widen(small);
+        assert_eq!(joined, range(crate::integer_limits::MINIMUM as i64, crate::integer_limits::MAXIMUM as i64));
+        let full = joined;
+        joined.add(small);
+        joined.widen(full);
+        assert_eq!(joined, full);
     }
 }

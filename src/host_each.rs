@@ -42,6 +42,7 @@ pub(crate) struct AfterEach {
 
 #[derive(Clone, Debug)]
 pub enum EachExit {
+    Resume { pc: usize, registers: Vec<(usize, Value)> },
     Raise(Value),
     Break(Value),
     Return { home: Value, value: Value },

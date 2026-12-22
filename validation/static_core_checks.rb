@@ -689,6 +689,291 @@ module StaticCoreChecks
     APP
   end
 
+  def self.check_loop_continuations
+    cases = [0, 1, 2, 3, 4, 8, 33].map { |n| ['a' * n, ''] }
+    # The inner loop returns to the same activation. The third loop
+    # starts after the outer one and uses both live outputs.
+    StaticRackChecks.compare('continuation-nested-loops', cases, oracle: :cruby, body: <<~'APP')
+      def sum(n)
+        i = value = 0
+        while i < n
+          j = 0
+          while j < i
+            break if j > 4
+            value += j + 1
+            j += 1
+          end
+          value += i
+          i += 1
+        end
+        while i > 0
+          value += i
+          i -= 1
+        end
+        value
+      end
+      def call(env)
+        [200, {}, [sum(env['PATH_INFO'].bytesize).to_s]]
+      end
+    APP
+
+    # next and break run ensure exactly once. A rescue can read the
+    # pre-raise value even when normal execution overwrites it.
+    StaticRackChecks.compare('continuation-loop-handlers', cases, oracle: :cruby, body: <<~'APP')
+      def sum(n)
+        i = value = 0
+        while i < n
+          i += 1
+          begin
+            raise 'bad' if i == 2
+            next if i == 3
+            break if i == 7
+            value += i
+          rescue RuntimeError
+            value += 10
+          ensure
+            value += 2
+          end
+        end
+        value
+      end
+      def call(env)
+        [200, {}, [sum(env['PATH_INFO'].bytesize).to_s]]
+      end
+    APP
+
+    StaticRackChecks.compare('continuation-loop-unwind', cases, oracle: :cruby, body: <<~'APP')
+      def sum(n)
+        i = value = 0
+        while i < n
+          i += 1
+          begin
+            raise 'bad' if i == 3
+            value += i
+          ensure
+            value += 1
+          end
+        end
+        value
+      rescue RuntimeError
+        value + 12
+      end
+      def call(env)
+        [200, {}, [sum(env['PATH_INFO'].bytesize).to_s]]
+      end
+    APP
+
+    # No normal latch is ever taken. The loop still has to consume
+    # the pending transfer, including the write performed by ensure.
+    StaticRackChecks.compare('continuation-ensure-only-backedge', cases, oracle: :cruby, body: <<~'APP')
+      def sum(n)
+        i = value = 0
+        while i < n
+          begin
+            i += 1
+            next
+          ensure
+            value += i
+          end
+        end
+        value
+      end
+      def call(env)
+        [200, {}, [sum(env['PATH_INFO'].bytesize).to_s]]
+      end
+    APP
+
+    StaticRackChecks.compare('continuation-loop-identity', cases, oracle: :cruby, body: <<~'APP')
+      def sum(n)
+        before = [n]
+        i = 0
+        while i < n
+          i += 1
+          if i > 2
+            selected = before
+            break
+          end
+        end
+        while i < n
+          i += 1
+        end
+        selected.equal?(before) ? 1 : 0
+      end
+      def call(env)
+        [200, {}, [sum(env['PATH_INFO'].bytesize).to_s]]
+      end
+    APP
+  end
+
+  def self.check_graph_continuations
+    cases = ['', 'a', 'ab', 'abc', 'abcdef', 'あいう'].map { |path| [path, ''] }
+    graph = <<~'APP'
+      class Box
+        attr_accessor :child, :item
+      end
+      def call(env)
+        n = env['PATH_INFO'].bytesize
+        a = [n]
+        b = [n, n]
+        root = Box.new
+        node = Box.new
+        root.child = node
+        node.child = root
+        if n < 2
+          root.child.item = a
+        else
+          root.child.item = b
+        end
+        size = node.item.length
+        root.child.child.child.item = nil
+        [200, {}, [size.to_s, '/', (n+1).to_s, '/', node.item.nil?.to_s]]
+      end
+    APP
+    StaticRackChecks.compare('continuation-cycle', cases, oracle: :cruby, body: graph, join: 'joined_control_flow_values')
+    # Both aliases can outlive the last direct register reference.
+    indirect = graph.gsub('root', '@root').gsub('node', '@node')
+    StaticRackChecks.compare('continuation-saved-parent', cases, oracle: :cruby,
+                             body: indirect, join: 'joined_control_flow_values')
+    # A different owner with the same field name is not a kill.
+    retained = graph.sub('root.child.child.child.item = nil', 'root.item = nil')
+                    .sub('node.item.nil?', 'node.item.equal?(a)')
+    StaticRackChecks.compare('continuation-cycle-retained', cases, oracle: :cruby, body: retained)
+    collection = graph.sub('if n < 2', "roots = [root]\nif n < 2")
+                      .sub('root.child.child.child.item = nil', 'roots[0].child.item = nil')
+    StaticRackChecks.compare('continuation-array', cases, oracle: :cruby, body: collection, join: 'joined_control_flow_values')
+
+    # The entry plan does not contain diagnostics for nested bodies.
+    shared = lambda do |name, body|
+      StaticRackChecks.compare("continuation-#{name}", cases, oracle: :cruby, body: body) do |manifest|
+        stats = manifest.fetch('native_admission').fetch('extended_continuation_join')
+        raise "#{name}: no sharing in nested body" unless stats.fetch('committed_joins').positive?
+        raise "#{name}: replayed separate paths" if stats.fetch('replayed_separate_paths')
+        if name == 'recursive' && manifest.fetch('native_recursive_functions').empty?
+          raise 'expected a separate recursive function'
+        end
+      end
+    end
+    shared.call('recursive', <<~'APP')
+      def score(n)
+        return '' if n < 1
+        a = [n]
+        b = [n, n]
+        val = n > 2 ? a : b
+        len = val.length
+        len.to_s + score(n - 1)
+      end
+      def call(env)
+        [200, {}, [score(env['PATH_INFO'].bytesize)]]
+      end
+    APP
+    shared.call('callback', <<~'APP')
+      def call(env)
+        n = env['PATH_INFO'].bytesize
+        text = env['PATH_INFO'].split('b').map do |piece|
+          a = [n]
+          b = [n, n]
+          val = piece.bytesize > 1 ? a : b
+          len = val.length
+          (len + n).to_s + '/' + (n + 1).to_s
+        end
+        [200, {}, [text.join(',')]]
+      end
+    APP
+    shared.call('loop-cycle', <<~'APP')
+      class Box
+        attr_accessor :child, :item
+      end
+      def sum(n)
+        i = 0
+        value = 0
+        while i < n
+          i += 1
+          root = Box.new
+          node = Box.new
+          root.child = node
+          node.child = root
+          if i < 4
+            root.child.item = [n]
+          else
+            root.child.item = [n, n]
+          end
+          size = node.item.length
+          root.child.child.child.item = nil
+          value += size
+        end
+        value
+      end
+      def call(env)
+        [200, {}, [sum(env['PATH_INFO'].bytesize).to_s]]
+      end
+    APP
+    shared.call('loop-arithmetic', <<~'APP')
+      def sum(n)
+        value = 0
+        while n > 0
+          if n > 2
+            value += 3
+          else
+            value += 1
+          end
+          n -= 1
+        end
+        value
+      end
+      def call(env)
+        [200, {}, [sum(env['PATH_INFO'].bytesize).to_s]]
+      end
+    APP
+    # The caller needs the union of normal exit ranges for subtraction.
+    # Only Chiburu overflows here, at its 61-bit Integer boundary.
+    expected = lambda do |env|
+      n = env['PATH_INFO'].bytesize
+      delta = [n, 2].min + [n - 2, 0].max * 3
+      delta > 7 ? 'overflow' : delta.to_s
+    end
+    StaticRackChecks.compare('continuation-loop-overflow', cases, oracle: expected, body: <<~'APP')
+      def sum(n)
+        value = 1152921504606846968
+        while n > 0
+          if n > 2
+            value += 3
+          else
+            value += 1
+          end
+          n -= 1
+        end
+        value
+      end
+      def call(env)
+        n = env['PATH_INFO'].bytesize
+        result = (sum(n) - 1152921504606846968).to_s
+        [200, {}, [result]]
+      rescue RangeError
+        [200, {}, ['overflow']]
+      end
+    APP
+
+    # Both latches carry i, but the early one replaces the running sum.
+    StaticRackChecks.compare('continuation-next', cases, oracle: :cruby, body: <<~'APP')
+      def sum(n)
+        value = 0
+        i = 0
+        while i < n
+          i += 1
+          if i == 2
+            value = 8
+            next
+          end
+          value += 3
+        end
+        value
+      end
+      def call(env)
+        [200, {}, [sum(env['PATH_INFO'].bytesize).to_s]]
+      end
+    APP
+  end
+
   def self.check_continuation_dependencies
     cases = [['', ''], ['a', ''], ['ab', ''], ['abc', '']]
     StaticRackChecks.compare('overwritten-ivar', cases, oracle: :cruby, join: 'joined_continuation_state', body: <<~'RUBY')
@@ -763,6 +1048,117 @@ module StaticCoreChecks
       def call(env)
         text = observe(env['PATH_INFO'].bytesize)
         [200, {}, [text, '/', @path]]
+      end
+    RUBY
+
+    # The nearest meeting lies beyond the small straight-line probe.
+    StaticRackChecks.compare('long-continuation', cases, oracle: :cruby, join: 'joined_control_flow_state', body: <<~RUBY)
+      class Box
+        def choose(n, a, b)
+          if n < 2
+            @item = a
+            #{Array.new(28, "@item = b\n@item = a").join("\n")}
+          else
+            @item = b
+          end
+          @item = nil
+          a = n + 1
+          b = n + 2
+          (a + b).to_s + "/" + (n + 4).to_s + "/" + (n + 5).to_s
+        end
+      end
+      def call(env)
+        n = env['PATH_INFO'].bytesize
+        [200, {}, [Box.new.choose(n, [n], [n, n])]]
+      end
+    RUBY
+
+    # The arrays cannot merge. Their lengths can be passed to a shared tail.
+    StaticRackChecks.compare('continuation-last-read', cases, oracle: :cruby, join: 'joined_control_flow_values', body: <<~'RUBY')
+      def call(env)
+        n = env['PATH_INFO'].bytesize
+        a = [n]
+        b = [n, n]
+        if n < 2
+          @item = a
+        else
+          @item = b
+        end
+        value = @item.length
+        @item = nil
+        [200, {}, [value.to_s, '/', (n + 3).to_s, '/', (n + 1).to_s]]
+      end
+    RUBY
+
+    # Both exceptions enter the same clause. A second raise must keep
+    # the original object and its class as the implicit cause.
+    StaticRackChecks.compare('continuation-rescue-cause', cases, oracle: :cruby, body: <<~'APP')
+      def check(n)
+        begin
+          raise ArgumentError, 'first' if n < 2
+          raise RuntimeError, 'second'
+        rescue ArgumentError, RuntimeError => original
+          begin
+            raise 'wrapped'
+          rescue RuntimeError => wrapped
+            return (wrapped.cause.equal?(original) ? wrapped.cause.class.name : 'wrong')
+          end
+        end
+      end
+      def call(env)
+        [200, {}, [check(env['PATH_INFO'].bytesize)]]
+      end
+    APP
+
+    StaticRackChecks.compare('continuation-rescue', cases, oracle: :cruby, join: 'joined_control_flow_state', body: <<~'RUBY')
+      def call(env)
+        n = env['PATH_INFO'].bytesize
+        @item = [n]
+        begin
+          raise 'stop' if n < 2
+        rescue RuntimeError
+          @item = [n, n]
+        end
+        @item = nil
+        [200, {}, [(n + 1).to_s, (n + 2).to_s, (n + 3).to_s]]
+      end
+    RUBY
+
+    expected = ->(env) { "true/#{env.fetch('PATH_INFO').bytesize + 1}" }
+    StaticRackChecks.compare('continuation-host-rescue', cases, oracle: expected, release_adapter: true,
+                             timestamps: [[42], ['no'], [12], ['stop']], join: 'joined_control_flow_state', body: <<~'RUBY')
+      def choose(n)
+        begin
+          @item = [n]
+          Time.now.to_i
+        rescue RuntimeError
+          @item = [n, n]
+        end
+        @item = nil
+        [@item.nil?.to_s, (n + 1).to_s].join('/')
+      end
+      def call(env)
+        n = env['PATH_INFO'].bytesize
+        [200, {}, [choose(n)]]
+      end
+    RUBY
+
+    # The return edge carries the String pointer with its encoding tag.
+    StaticRackChecks.compare('return-encoding-tags', [['/', ''], ['/', '', 'set']],
+                             oracle: :cruby, join: 'joined_method_returns', body: <<~'RUBY')
+      def make(text)
+        value = text.dup
+        value
+      end
+      def choose(flag)
+        return make('set'.b) if flag
+        return make('none')
+      end
+      def call(env)
+        value = choose(env['HTTP_X_SHIFT'])
+        pair = [value, value, 200]
+        mode = pair[0].encoding.name
+        [200, {}, [mode, ':', pair[1], ':', pair[2].to_s]]
       end
     RUBY
   end
@@ -4125,6 +4521,8 @@ module StaticCoreChecks
     check_residual_representations
     check_native_continuations
     check_flow_continuations
+    check_graph_continuations
+    check_loop_continuations
     check_continuation_dependencies
     check_effect_continuations
     check_effect_projection

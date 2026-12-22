@@ -135,6 +135,7 @@ fn capture_slots(
 #[derive(Clone, Debug)]
 pub(crate) struct Liveness {
     pub(crate) captured: BigUint,
+    pub(crate) stores: std::cell::OnceCell<crate::continuation_demand::Stores>,
     pub(crate) overwritten: Vec<Option<usize>>,
     pub(crate) at_join: Vec<BigUint>,
     pub(crate) before: Vec<BigUint>,
@@ -147,17 +148,31 @@ pub(crate) struct Liveness {
 /// and is checked separately at the join.
 fn overwritten_fields(record: &Record, flow: &Flow) -> Vec<Option<usize>> {
     let mut writes = vec![None; record.instructions.len()];
-    for (pc, ins) in record.instructions.iter().enumerate().rev() {
-        if ins.core_fixed.is_some() || ins.core_operation.is_some() || !flow.protection[pc].is_empty() {
-            continue;
-        }
-        if ins.op == SetIvar {
+    let mut pending = Vec::new();
+    let direct = |pc: usize| {
+        let row = &record.instructions[pc];
+        row.core_fixed.is_none() && row.core_operation.is_none() && flow.protection[pc].is_empty()
+    };
+    for (pc, ins) in record.instructions.iter().enumerate() {
+        if ins.op == SetIvar && direct(pc) {
             writes[pc] = ins.args.get(1).and_then(|index| usize::try_from(*index).ok());
-        } else if crate::register_spans::pure(&ins.op) || matches!(ins.op, Jump | JumpIf | JumpNot | JumpNil) {
-            let mut successors = flow.normal[pc].iter();
-            let Some(first) = successors.next().and_then(|&next| writes[next]) else { continue };
-            if successors.all(|&next| writes[next] == Some(first)) {
-                writes[pc] = Some(first);
+            if writes[pc].is_some() { pending.push(pc); }
+        }
+    }
+    if pending.is_empty() { return writes; }
+    let Some(pred) = flow.predecessors() else { return writes };
+    // Least fixed point. A cycle cannot prove its own overwrite, but
+    // instruction order does not matter for jumps to an earlier store.
+    while let Some(next) = pending.pop() {
+        let field = writes[next];
+        for &pc in &pred[next] {
+            if writes[pc].is_some() || !direct(pc) { continue; }
+            let op = &record.instructions[pc].op;
+            if (crate::register_spans::pure(op) || matches!(op, Jump | JumpIf | JumpNot | JumpNil))
+                && flow.normal[pc].iter().all(|&i| writes.get(i) == Some(&field))
+            {
+                writes[pc] = field;
+                pending.push(pc);
             }
         }
     }
@@ -198,7 +213,7 @@ pub(crate) fn analyze(
             let after = flow.unwind.iter().zip(&flow.exceptional).map(|(normal, exceptional)| {
                 &kept | &lexical | successors(&live, normal) | successors(&live, exceptional)
             }).collect();
-            return Some(Liveness { captured: kept, before: live, after, at_join,
+            return Some(Liveness { stores: Default::default(), captured: kept, before: live, after, at_join,
                 overwritten: overwritten_fields(record, flow) });
         }
     }
@@ -224,30 +239,15 @@ pub(crate) fn clear_dead(registers: &mut [Value], live: &BigUint) -> bool {
 }
 
 pub(crate) fn loop_slots(
-    record: &Record, flow: &Flow, header: usize, backedge: usize,
+    record: &Record, live: &BigUint, header: usize, backedge: usize,
 ) -> Vec<usize> {
     let all = mask(record.nregs);
     let writes = record.instructions[header..backedge].iter().fold(BigUint::default(), |mut written, row| {
         written |= effects(row, record.nregs, &all).1;
         written
     });
-    // Recompute without the conservative requirement of retaining all
-    // lexical slots. This is only applicable to a frame with no closures.
-    let mut live = vec![BigUint::default(); record.instructions.len() + 1];
-    loop {
-        let mut changed = false;
-        for pc in (header..record.instructions.len()).rev() {
-            let (uses, defs) = effects(&record.instructions[pc], record.nregs, &all);
-            let mut before = successors(&live, &flow.normal[pc]);
-            let killed = &before & defs;
-            before ^= killed;
-            before |= uses;
-            changed |= before != live[pc];
-            live[pc] = before;
-        }
-        if !changed { break; }
-    }
-    let carried = &live[header] & writes;
+    // Handler edges can read values that are dead on normal paths.
+    let carried = live & writes;
     (1..record.nregs).filter(|slot| carried.bit(*slot as u64)).collect()
 }
 
@@ -255,6 +255,23 @@ pub(crate) fn loop_slots(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_backward_jump_can_prove_a_store_but_a_cycle_cannot() {
+        let mut record: Record = serde_json::from_value(json!({
+            "id": 1, "nregs": 3, "ilen": 4, "symbols": ["@a"],
+            "instructions": [
+                {"pc": 0, "op": "JMP", "args": [1]},
+                {"pc": 1, "op": "SETIV", "args": [2, 0]},
+                {"pc": 2, "op": "JMPIF", "args": [1, -2]},
+                {"pc": 3, "op": "JMP", "args": [-3]}
+            ]
+        })).unwrap();
+        let first = |r: &Record| overwritten_fields(r, &Flow::decode(r))[0];
+        assert_eq!(first(&record), Some(0));
+        record.instructions[3].args = Rc::from([-2]);
+        assert_eq!(first(&record), None);
+    }
 
     #[test]
     fn only_a_mandatory_first_store_kills_the_previous_value() {

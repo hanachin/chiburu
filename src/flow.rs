@@ -58,6 +58,7 @@ pub struct Flow {
     pub valid: bool,
     pub context_known: bool,
     pub indices: BTreeMap<u32, usize>,
+    pub(crate) continuations: crate::block_flow::Continuations,
     pub(crate) producer_shape: std::cell::OnceCell<Option<crate::recursive_methods::ProducerShape>>,
     pub(crate) output_fields: std::cell::OnceCell<Option<u32>>,
     pub(crate) source_leaf: std::cell::OnceCell<Option<crate::source_leaf::Leaf>>,
@@ -66,6 +67,7 @@ pub struct Flow {
     pub(crate) call_prefix: crate::call_prefix::Cache,
     pub(crate) argument_returns: std::cell::OnceCell<Option<crate::call_prefix::ArgumentReturns>>,
     pub(crate) hash_delegate_prefix: crate::hash_delegate_prefix::Cache,
+    pub(crate) unwind_headers: Vec<usize>,
     pub(crate) loop_shapes: std::cell::OnceCell<BTreeMap<usize, crate::source_while::Shape>>,
     pub(crate) partial_evaluation: std::cell::OnceCell<crate::memo_summaries::admission::Sites>,
     context_live: std::cell::OnceCell<BTreeMap<(u32, u32), Vec<bool>>>,
@@ -98,6 +100,7 @@ impl Flow {
         let mut protection = vec![];
         let mut exceptional = vec![];
         let mut delayed = IndexSet::new();
+        let mut unwind_headers = Vec::new();
         for (i, s) in r.instructions.iter().enumerate() {
             context_known &= s.aot_jump_target.is_none() && !matches!(s.op, Unknown(_));
             let mut dest = IndexSet::from([if terminal(&s.op) { n } else { i + 1 }]);
@@ -113,6 +116,11 @@ impl Flow {
                     dest.insert(j);
                     if s.op == JumpUnwind {
                         delayed.insert(j);
+                        if j < i && r.catch_handlers.iter().any(|h| h.kind == 1 && h.begin <= s.pc
+                            && s.pc < h.end && r.instructions[j].pc < h.begin)
+                        {
+                            unwind_headers.push(j);
+                        }
                     }
                 } else {
                     valid = false
@@ -193,6 +201,7 @@ impl Flow {
             valid,
             context_known,
             indices,
+            continuations: Default::default(),
             producer_shape: Default::default(),
             output_fields: Default::default(),
             source_leaf: Default::default(),
@@ -201,6 +210,7 @@ impl Flow {
             call_prefix: Default::default(),
             argument_returns: Default::default(),
             hash_delegate_prefix: Default::default(),
+            unwind_headers,
             loop_shapes: Default::default(),
             partial_evaluation: Default::default(),
             context_live: Default::default(),
@@ -236,7 +246,11 @@ impl Flow {
             let Some(predecessors) = self.predecessors() else {
                 return BTreeMap::new();
             };
-            self.extents.values().map(|&(begin, end)| {
+            // An active exception uses its handler extent. A handled flag
+            // is observable only on a path back to the protected interval.
+            let intervals = self.extents.values().copied()
+                .chain(r.catch_handlers.iter().map(|h| (h.begin, h.end)));
+            intervals.map(|(begin, end)| {
                 let mut live = vec![false; r.instructions.len()];
                 let mut pending: Vec<_> = r.instructions.iter().enumerate()
                     .filter(|(_, ins)| (begin..end).contains(&ins.pc))

@@ -47,6 +47,10 @@ impl Modes {
     pub(crate) const ALL: Self = Self(7);
     const TEXT: Self = Self(bit(Encoding::Utf8) | bit(Encoding::Ascii));
 
+    pub(crate) fn singleton(self) -> Option<Encoding> {
+        self.iter().find(|&mode| self == Self::one(mode))
+    }
+
     pub(crate) fn only_text(self) -> bool {
         self != Self::default() && self.subset(Self::TEXT)
     }
@@ -371,7 +375,7 @@ pub(crate) fn expression_modes(arena: &Expressions, value: &Value, fuel: u8) -> 
     }
     let Value::Dynamic { id, .. } = value else { return Modes::ALL };
     match &arena.nodes[id.0 as usize] {
-        Expr::RegionValue { text_encoding: true, .. } => Modes::TEXT,
+        Expr::RegionValue { modes, .. } if *modes != Modes::default() => *modes,
         Expr::HandlerValue { modes: Some(modes), .. } => *modes,
         Expr::Select { yes, no, .. } => {
             expression_modes(arena, yes, fuel - 1).union(expression_modes(arena, no, fuel - 1))
@@ -381,8 +385,48 @@ pub(crate) fn expression_modes(arena: &Expressions, value: &Value, fuel: u8) -> 
     }
 }
 
+/// The arena records escapes across *all* successors. A sibling can
+/// expose an input to mutation without reaching this read. The request
+/// boundary interns each field once. A write before its first reference
+/// cannot target that field, even through an alias. Require this for
+/// the original field, not just a later copy of its possibly changed tag.
+pub(crate) fn initial_input_mode(m: &Machine, arena: &Expressions, value: &Value) -> Option<Encoding> {
+    // Once the admission contract changes, entry exploration samples
+    // branches and discards the graph. Leave it on the shared facts:
+    // removing a fork there can change which other branches it samples.
+    if !arena.shared_string_retags || !m.at_entry() || m.source_loop.is_some()
+        || m.native_admission.borrow().dirty
+    {
+        return None;
+    }
+    let mut cursor = value;
+    let mut tag = None;
+    for _ in 0..32 {
+        let Value::Dynamic { id, .. } = cursor else { return None };
+        let index = id.0 as usize;
+        if index < m.state.string_write_end { return None; }
+        match &arena.nodes[index] {
+            Expr::Field(_) => return Some(tag.unwrap_or(Encoding::Utf8)),
+            Expr::Encoded { value, encoding, request_input: true } => {
+                tag = Some(*encoding);
+                cursor = value;
+            }
+            Expr::Snapshot { value, .. } | Expr::Copy { value }
+            | Expr::StringRange { value, .. }
+            | Expr::MatchCapture { subject: value, .. } => cursor = value,
+            _ => return None,
+        }
+    }
+    None
+}
+
 pub(crate) fn modes(m: &Machine, value: &Value) -> Modes {
     let arena = m.expressions.borrow();
+    // A copy has a new identity, but inherits the source's tag. Check
+    // provenance even when the copy itself has never escaped.
+    if let Some(mode) = initial_input_mode(m, &arena, value) {
+        return Modes::one(mode);
+    }
     if arena.shared_string_retags && arena.may_alias_retagged_string(value) {
         return Modes::ALL;
     }

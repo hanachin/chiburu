@@ -565,7 +565,7 @@ fn resume(m: &mut Machine, stop: Option<usize>, origin: Origin, visits: &mut u64
     let assignment = m.native_frame.as_ref().and_then(|f| f.assignment.as_ref())
         .filter(|_| m.stack.len() == 1).map(|(prefix, _)| prefix.end);
     let limit = stop.into_iter().chain(assignment)
-        .chain(m.source_loop.as_ref().filter(|s| frame.frame == s.frame).map(|s| s.pc))
+        .chain(m.source_loop.as_ref().and_then(|s| s.next(frame)))
         .chain(m.iterator_return.and_then(|(id, pc, _)| (frame.frame == Value::Local(id)).then_some(pc)))
         .min().unwrap_or(frame.record.instructions.len()).min(frame.record.instructions.len());
     if frame.pc + 1 >= limit || !m.fresh_strings || m.contracts.is_none()

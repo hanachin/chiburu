@@ -416,6 +416,9 @@ pub(crate) fn invalidate(m: &mut Machine) {
     if !m.expressions.borrow().mutates_strings() {
         return;
     }
+    if m.at_entry() && m.expressions.borrow().shared_string_retags {
+        m.state.string_write_end = m.state.string_write_end.max(m.expressions.borrow().nodes.len());
+    }
     let sensitive = |value: &Value| {
         let arena = m.expressions.borrow();
         crate::predicate_values::reads_mutable_text(&arena, value)

@@ -390,7 +390,7 @@ fn ready(
                 Ok(Some(_))
             )
         }),
-        Followup::UnwindJump => frame
+        Followup::UnwindJump => !crate::source_while::can_outline(m, frame) && frame
             .flow
             .targets
             .get(frame.pc)
