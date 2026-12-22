@@ -689,6 +689,56 @@ module StaticCoreChecks
     APP
   end
 
+  def self.check_continuation_dependencies
+    cases = [['', ''], ['a', ''], ['ab', ''], ['abc', '']]
+    StaticRackChecks.compare('overwritten-ivar', cases, oracle: :cruby, join: 'joined_continuation_state', body: <<~'RUBY')
+      class Box
+        def choose(n, a, b)
+          if n < 2
+            @item = a
+          else
+            @item = b
+          end
+          @item = nil
+          @item.nil?.to_s
+        end
+      end
+      def call(env)
+        n = env['PATH_INFO'].bytesize
+        [200, {}, [Box.new.choose(n, [n], [n, n])]]
+      end
+    RUBY
+
+    StaticRackChecks.compare('continuation-captured-identity', cases, oracle: :cruby, body: <<~'RUBY')
+      LABEL = 'snapshot'.freeze
+      def observe(n)
+        saved = LABEL
+        copy = saved.dup
+        chosen = nil
+        begin
+          if n < 2
+            chosen = saved
+          else
+            chosen = copy
+          end
+          [n].each do |i|
+            return 'early' if i == 1
+            raise 'stop' if i == 2
+          end
+          'done'
+        rescue RuntimeError => e
+          e.message
+        ensure
+          @path = chosen.equal?(saved).to_s + '/' + chosen.frozen?.to_s
+        end
+      end
+      def call(env)
+        text = observe(env['PATH_INFO'].bytesize)
+        [200, {}, [text, '/', @path]]
+      end
+    RUBY
+  end
+
   def self.check_effect_continuations
     # Each call has two independent replies. Reuse the code between events
     # with a different live argument and a different receiver overlay.
@@ -3996,6 +4046,7 @@ module StaticCoreChecks
     check_residual_representations
     check_native_continuations
     check_flow_continuations
+    check_continuation_dependencies
     check_effect_continuations
     check_effect_projection
     check_effect_checked_arithmetic

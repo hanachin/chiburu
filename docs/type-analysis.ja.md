@@ -546,7 +546,26 @@ Ruby の解析では、同じオブジェクトを指す参照と、そのオブ
 
 [src/local_join.rs](../src/local_join.rs) は、例えば `@part = nil` の後の `@part = s if s && s.size > 0` を解析するとき、既存のフィールドの値だけが異なる経路を合流できます。条件に応じて元の文字列か `nil` を選び、代入式の結果も使う場合は同じ値を渡します。片方の経路だけでフィールドが新しく作られると、`instance_variable_defined?` の結果が変わるため、この合流を使いません。
 
-[src/effect_join.rs](../src/effect_join.rs) は、分岐から合流した後の処理を共有します。例えば、片方の経路だけでクロージャを呼ぶと、初期化時に保存した変数のためにフレームが復元されます。[src/capture.rs](../src/capture.rs) で変数が元の値を保っていると確認し、合流後にフレームへの参照が残らなければ、復元の有無を経路の違いに数えません。復元した文字列の参照を取り除くには、変更や凍結がなく、呼び出し先も参照を保持しないことを確かめます。各経路で行う書き込みは元の位置に残し、例外やブロックの脱出先が異なる経路は分けます。
+### 後続処理が必要とする状態で経路を分ける
+
+```ruby
+if flag
+  @item = left
+else
+  @item = right
+end
+@item = nil
+finish
+```
+
+[src/effect_join.rs](../src/effect_join.rs) は同じ呼び出しの同じ再開位置に達した経路を集めます。分岐内のホスト呼び出しや書き込みを元の位置に残し、合流後の Ruby の処理を何通り解析する必要があるかを判断します。直後の条件の成否が既に分かる場合は、まず行き先ごとに分けます。
+
+1. [後続から逆向きにレジスタの読み書きを調べ](../src/frame_liveness.rs)、クロージャや例外ハンドラーが読む変数も残します。上の例で通常の可変インスタンスの `@item` が全経路で先に上書きされるなら、代入前の値の違いは消せます。途中に読み出しや呼び出しがある場合、凍結により代入が失敗し得る場合、共有セルへの書き込みでは元の値を保持します。
+2. 各経路で共通の配列やハッシュの観測結果を求め、[再開時に使える参照](../src/handler_flow.rs)から[オブジェクトグラフ](../src/state.rs)をたどります。区間の入口のオブジェクト、呼び出し元、別名、例外と脱出先も照合します。新たに復元したクロージャの変数や初期化済み文字列は、復元時のままで参照が残らないと証明できれば比較から外せます。文字列ではバイト列、エンコーディング、凍結状態、呼び出し先による保持や変更も確認します。
+3. 後続から見える状態が同じなら、解析を一度だけ続けます。値だけが違い、評価済みの整数などを安全に渡せる場合は、[経路ごとの代入](../src/value_join.rs)で実際の値を共通の入力に渡します。観測できる参照関係や制御の違いが残る場合は別々に解析します。
+
+この判定は通常のエントリーポイントの前向きの合流で使います。別の呼び出しに属するフレームや、巻き戻し中の例外を直接まとめることはありません。`continuation_boundary_diagnostics.counts` の `Joined:joined_continuation_state` は状態が一致した合流、`Joined:joined_continuation_values` は値を渡した合流を数えます。
+
 
 合流後も値そのものと型は区別します。例えば、各経路で `h[key]` が別々の文字列になるとき、[src/hash_read_facts.rs](../src/hash_read_facts.rs) は文字列型を引き継ぎます。`h[key] && f()` では必ず右辺に進み、左辺の値がそこで不要なら [src/runtime_hashes.rs](../src/runtime_hashes.rs) は Hash 検索を省けます。`h[key] || f()` の結果を返す場合は、どの文字列を返すかが必要なので検索します。
 
@@ -563,6 +582,20 @@ Ruby の解析では、同じオブジェクトを指す参照と、そのオブ
 `work_attempts[].caller_retry` の `hits` は再利用した回数、うち `later_hits` は先頭以外のグループを再利用した回数です。`misses` は見送った理由別の回数です。`recorded_visits` は再利用したグループの初回の命令訪問数を再利用のたびに足した参考値です。実際の削減量は全パスの累計で比較します。
 
 `CHIBURU_GRAPH_PARTITIONS=0` でビルドすると、入力オブジェクトグラフの分割を無効にできます。設定は `graph_partitions_enabled` に記録されます。[最適化の検証](optimization-models.ja.md)では、分割数や解析量に関して証明できる性質と、Wasm のサイズや実行命令数が増える入力例を示します。
+
+### ルートの追加に伴う解析量の測り方
+
+[計測用スクリプト](../validation/route_scaling.rb) は `articles-api` の詳細表示と同じ処理を行う別 URL を一時ディレクトリ内で 0、1、2 本追加します。各版で同じツールチェーンとビルド設定を使い、比較する版の解析器でそれぞれ実行します。
+
+```sh
+CHIBURU_ANALYSIS=/path/to/baseline/chiburu-analysis ruby validation/route_scaling.rb > baseline.jsonl
+CHIBURU_ANALYSIS=/path/to/candidate/chiburu-analysis ruby validation/route_scaling.rb > candidate.jsonl
+ruby validation/route_scaling.rb --compare baseline.jsonl candidate.jsonl
+```
+
+- 正しさの条件は[共通の10リクエスト](../validation/route_scaling.mjs)のステータス、ヘッダー、本文の一致です。追加 URL の成功と 404 も元の URL と照合します。共通リクエストの Wasm 実行命令数に追加分は含めません。
+- 共有の効果は、ルートを 1 本増やすごとの採用パスの命令訪問数と制御グラフのノード数の増分で見ます。2 本目の増分が 1 本目と同程度かを確かめます。合流の件数だけでは、共通の後続処理の大きさは分かりません。
+- 解析全体への効果は全試行の訪問数と分岐数で確認します。グラフ分割の再解析、特殊化数、Wasm と JS のバイト数、実行命令数も併記します。`delta` は同じルート数での候補版と基準版の差、`baseline_growth` と `candidate_growth` は各版で前のルート数から増えた量です。個別リクエストの命令数の差は `request_instruction_deltas` で調べられます。ビルド時間は各計測の `build_seconds` に残ります。時間を比較するときは単独で繰り返し測定します。
 
 ## 成果物から実装をたどる
 

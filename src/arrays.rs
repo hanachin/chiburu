@@ -2281,6 +2281,12 @@ pub(crate) fn project_caller(entry: &State, exit: &State, scan: &mut crate::refe
     // Actual aliases to a new object and writes to an existing object are effects.
     let mut projected = exit.project_with(&[], entry, false, scan);
     projected.assumptions = entry.assumptions.clone();
+    forget_refinements(entry, &mut projected);
+    projected.next_id = entry.next_id;
+    projected
+}
+
+pub(crate) fn forget_refinements(entry: &State, projected: &mut State) {
     projected.aliases.retain(|key, value| {
         if entry.aliases.contains_key(key) {
             return true;
@@ -2291,8 +2297,6 @@ pub(crate) fn project_caller(entry: &State, exit: &State, scan: &mut crate::refe
         !matches!(value, Value::Nil | Value::Bool(_))
             && !matches!(value, Value::Dynamic { id: other, .. } if id == other)
     });
-    projected.next_id = entry.next_id;
-    projected
 }
 
 fn pure_result(

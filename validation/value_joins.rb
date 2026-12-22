@@ -79,9 +79,13 @@ module ValueJoinChecks
         File.write(prepared, JSON.generate(program))
         output, status = Open3.capture2e(ENV.fetch('CHIBURU_ANALYSIS'), prepared, baseline, dir)
         raise "#{mode}: #{output}" unless status.success?
-        counts = JSON.parse(File.read(File.join(dir, 'manifest.json'))).fetch('continuation_boundary_diagnostics').fetch('counts')
-        value_count = %w[joined_values joined_values_after_writes joined_caller_values].sum { |kind| counts.fetch("Joined:#{kind}", 0) }
-        exact_count = %w[joined_effects joined_caller_state].sum { |kind| counts.fetch("Joined:#{kind}", 0) }
+        manifest = JSON.parse(File.read(File.join(dir, 'manifest.json')))
+        counts = manifest.fetch('continuation_boundary_diagnostics').fetch('counts')
+        value_count = %w[joined_values joined_values_after_writes joined_caller_values joined_continuation_values].sum { |kind| counts.fetch("Joined:#{kind}", 0) }
+        exact_count = %w[joined_effects joined_caller_state joined_continuation_state].sum { |kind| counts.fetch("Joined:#{kind}", 0) }
+        # Replacing the writes leaves a scalar diamond in the capture fixture.
+        # Its two integer results can already merge in the local forward region.
+        value_count += manifest.fetch('merged_forward_regions') if mode == 'capture' && !ordered
         expected_values = ordered && ORDER_SENSITIVE.include?(mode) ? 0 : fixture.fetch('value_joins')
         raise "#{mode}: expected #{expected_values} value joins, got #{value_count}" unless value_count == expected_values
         raise "#{mode}: expected #{fixture.fetch('exact_joins')} exact joins, got #{exact_count}" unless exact_count == fixture.fetch('exact_joins')

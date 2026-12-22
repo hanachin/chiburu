@@ -546,7 +546,26 @@ In `factory.build(text).label`, the intermediate object can have a different cla
 
 For `@part = nil` followed by `@part = s if s && s.size > 0`, [src/local_join.rs](../src/local_join.rs) can join paths that differ only in the values of existing fields. A conditional expression selects the original string or `nil`. If the assignment also supplies the result, both uses share that value. Creating a field on just one path prevents this join because `instance_variable_defined?` could distinguish the two paths.
 
-[src/effect_join.rs](../src/effect_join.rs) shares the continuation after a branch. For example, calling a closure on just one path can restore a frame for variables saved at initialization. If [src/capture.rs](../src/capture.rs) verifies that the cells still hold their original values and no reference to the frame survives, the paths can agree even though only one restored the frame. Discarding a restored string reference also requires proof that the string was neither mutated nor frozen and that no callee retained it. Writes stay on their original paths. Different exception or block exit targets keep paths separate.
+### Partitioning paths by what the continuation observes
+
+```ruby
+if flag
+  @item = left
+else
+  @item = right
+end
+@item = nil
+finish
+```
+
+[src/effect_join.rs](../src/effect_join.rs) collects paths at the same resume point in one activation. Each path retains its own host calls and writes. The analyzer decides how many versions of the remaining Ruby code it needs. If the next branch already has a known outcome, it first groups paths by destination.
+
+1. [Backward register liveness](../src/frame_liveness.rs) includes reads by closures and exception handlers. In this example, every path overwrites `@item` before observing its previous value. An ordinary mutable instance can therefore discard the difference. An intervening read or call, a potentially frozen receiver or a shared cell requires keeping the original binding.
+2. The analyzer intersects observations of arrays and hashes and follows the [references needed at resumption](../src/handler_flow.rs) through the [object graph](../src/state.rs). It preserves identities present on entry, callers, aliases, pending exceptions and transfer targets. A restored closure frame or snapshot string can be omitted when its initial state is intact and no reference survives. The string check covers bytes, encoding, frozen status, mutation and retention by callees.
+3. Paths with equal observable states share one analysis of the suffix. If only values differ, [edge assignments](../src/value_join.rs) can supply inputs such as evaluated integers without repeating a mutable read. Observable differences in reference relationships or control flow keep the paths separate.
+
+This comparison applies at forward joins in entry analysis. It does not combine different activations or intercept an exception during unwinding. In `continuation_boundary_diagnostics.counts`, `Joined:joined_continuation_state` counts matches on state and `Joined:joined_continuation_values` counts joins with edge assignments.
+
 
 A join can preserve a type without preserving a value. For example, if each path gives `h[key]` a different string, [src/hash_read_facts.rs](../src/hash_read_facts.rs) can retain the String type. In `h[key] && f()`, evaluation always proceeds to the right operand. If the left operand is dead there, [src/runtime_hashes.rs](../src/runtime_hashes.rs) can skip the lookup. Returning `h[key] || f()` still requires the actual string.
 
@@ -563,6 +582,20 @@ In the selected pass, `native_body_reuse.dependency_edges` counts registrations 
 In `work_attempts[].caller_retry`, `later_hits` counts hits on groups after the first one and is included in `hits`. The `misses` map gives the reasons for declining reuse. Each hit adds the group's original visit count to `recorded_visits`. Compare cumulative visits across all passes to measure the actual change.
 
 Set `CHIBURU_GRAPH_PARTITIONS=0` to build with input graph partitioning disabled. The manifest records this setting in `graph_partitions_enabled`. [Optimization models](optimization-models.md) describes the bounds on partitions and analysis work and gives examples of increases in Wasm size or executed instructions.
+
+### Measuring the cost of additional routes
+
+[The benchmark](../validation/route_scaling.rb) adds zero, one and two alternative URLs for the same article detail operation in a temporary copy of `articles-api`. Run the first two commands with the respective analyzer versions, keeping the toolchain and build options fixed.
+
+```sh
+CHIBURU_ANALYSIS=/path/to/baseline/chiburu-analysis ruby validation/route_scaling.rb > baseline.jsonl
+CHIBURU_ANALYSIS=/path/to/candidate/chiburu-analysis ruby validation/route_scaling.rb > candidate.jsonl
+ruby validation/route_scaling.rb --compare baseline.jsonl candidate.jsonl
+```
+
+- Require identical status, headers and body for the [ten common requests](../validation/route_scaling.mjs). Also verify success and 404 responses at each added URL against the original. Only the common requests contribute to the Wasm instruction total.
+- Measure sharing by how much the selected pass grows in instruction visits and control nodes per added route. Compare the second increment with the first. A join count alone says little about the amount of work shared.
+- Check overall visits and forks across all attempts. Report graph partition replay work, specialization count, Wasm and JS bytes and executed instructions alongside them. `delta` gives the candidate minus the baseline at the same route count. `baseline_growth` and `candidate_growth` measure the change from the previous route count within each version. Inspect `request_instruction_deltas` for differences on individual requests. Each run records `build_seconds`. For timing comparisons, repeat the runs in isolation.
 
 ## Tracing an artifact back to the source
 

@@ -135,9 +135,33 @@ fn capture_slots(
 #[derive(Clone, Debug)]
 pub(crate) struct Liveness {
     pub(crate) captured: BigUint,
+    pub(crate) overwritten: Vec<Option<usize>>,
     pub(crate) at_join: Vec<BigUint>,
     pub(crate) before: Vec<BigUint>,
     pub(crate) after: Vec<BigUint>,
+}
+
+/// The first observable instruction must replace the same receiver field on
+/// every path. A call, a read, an unwind or an unproved back edge is a barrier.
+/// Whether the write can raise or goes through a cell depends on the receiver
+/// and is checked separately at the join.
+fn overwritten_fields(record: &Record, flow: &Flow) -> Vec<Option<usize>> {
+    let mut writes = vec![None; record.instructions.len()];
+    for (pc, ins) in record.instructions.iter().enumerate().rev() {
+        if ins.core_fixed.is_some() || ins.core_operation.is_some() || !flow.protection[pc].is_empty() {
+            continue;
+        }
+        if ins.op == SetIvar {
+            writes[pc] = ins.args.get(1).and_then(|index| usize::try_from(*index).ok());
+        } else if crate::register_spans::pure(&ins.op) || matches!(ins.op, Jump | JumpIf | JumpNot | JumpNil) {
+            let mut successors = flow.normal[pc].iter();
+            let Some(first) = successors.next().and_then(|&next| writes[next]) else { continue };
+            if successors.all(|&next| writes[next] == Some(first)) {
+                writes[pc] = Some(first);
+            }
+        }
+    }
+    writes
 }
 
 pub(crate) fn analyze(
@@ -174,7 +198,8 @@ pub(crate) fn analyze(
             let after = flow.unwind.iter().zip(&flow.exceptional).map(|(normal, exceptional)| {
                 &kept | &lexical | successors(&live, normal) | successors(&live, exceptional)
             }).collect();
-            return Some(Liveness { captured: kept, before: live, after, at_join });
+            return Some(Liveness { captured: kept, before: live, after, at_join,
+                overwritten: overwritten_fields(record, flow) });
         }
     }
 }
@@ -230,6 +255,30 @@ pub(crate) fn loop_slots(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_a_mandatory_first_store_kills_the_previous_value() {
+        let mut record: Record = serde_json::from_value(json!({
+            "id": 1, "nregs": 3, "ilen": 5, "symbols": ["@a", "@b"],
+            "instructions": [
+                {"pc": 0, "op": "JMPIF", "args": [1, 2]},
+                {"pc": 1, "op": "LOADNIL", "args": [2]},
+                {"pc": 2, "op": "SETIV", "args": [2, 0]},
+                {"pc": 3, "op": "SETIV", "args": [1, 0]},
+                {"pc": 4, "op": "RETNIL"}
+            ]
+        })).unwrap();
+        let first = |r: &Record| overwritten_fields(r, &Flow::decode(r))[0];
+        assert_eq!(first(&record), Some(0));
+        record.instructions[3].args = Rc::from([1, 1]);
+        assert_eq!(first(&record), None);
+        record.instructions[3].args = Rc::from([1, 0]);
+        for op in [GetIvar, SendZero, ReturnNil] {
+            record.instructions[1].op = op;
+            record.instructions[1].args = Rc::from([2, 0]);
+            assert_eq!(first(&record), None);
+        }
+    }
 
     #[test]
     fn join_keeps_slots_read_by_closures_and_exception_handlers() {
