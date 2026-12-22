@@ -582,7 +582,7 @@ fn state_uses_loop(state: &State, labels: &BTreeMap<LoopId, LoopId>) -> bool {
         .any(|(key, value)| contains(key) || contains(value))
         || state.capture_cells.values().chain(state.runtime_arrays.values()).chain(state.runtime_hashes.values())
             .chain(&state.frozen_bytes).chain(&state.frozen_arrays).chain(&state.escaped_bytes)
-            .chain(&state.forbidden_saved_reads).any(contains)
+            .chain(state.forbidden_saved_reads.iter()).any(contains)
         || state.world_ivars.iter().any(|(key, fields)| contains(key) || fields.values().any(contains))
         || state.code.iter().any(|instruction| contains(instruction.value()))
 }
@@ -639,7 +639,7 @@ fn rename_state(state: &mut State, labels: &BTreeMap<LoopId, LoopId>) {
     state.frozen_bytes = state.frozen_bytes.iter().cloned().map(rename).collect();
     state.frozen_arrays = state.frozen_arrays.iter().cloned().map(rename).collect();
     state.escaped_bytes = state.escaped_bytes.iter().cloned().map(rename).collect();
-    state.forbidden_saved_reads = state.forbidden_saved_reads.iter().cloned().map(rename).collect();
+    state.forbidden_saved_reads.rename(rename);
     for (_, object) in state.heap.iter_mut() {
         let object = std::rc::Rc::make_mut(object);
         for v in object

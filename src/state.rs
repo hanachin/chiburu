@@ -1,3 +1,5 @@
+pub(crate) mod snapshot;
+
 use crate::value::Value;
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
@@ -91,7 +93,7 @@ pub struct State {
     /// Saved objects changed by the caller cannot be read from the frozen
     /// snapshot while analyzing an isolated native function.
     #[serde(skip)]
-    pub(crate) forbidden_saved_reads: im_rc::HashSet<Value>,
+    pub(crate) forbidden_saved_reads: snapshot::Exclusions,
     pub heap: im_rc::HashMap<u64, Rc<Instance>>,
     #[serde(default)]
     pub runtime_arrays: im_rc::HashMap<u64, Value>,

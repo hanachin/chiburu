@@ -211,6 +211,7 @@ pub(crate) struct Function {
     distinct_exception_roots: bool,
     ambient_independent: bool,
     excluded_objects: im_rc::HashSet<Value>,
+    snapshot_reads: crate::state::snapshot::Reads,
     pub parameters: Vec<ExprId>,
     pub arguments: Vec<Value>,
     pub trace: Value,
@@ -2339,17 +2340,19 @@ fn invoke_with_encoding(
         let registry = m.recursive_methods.borrow();
         let mut matches = registry.functions.iter().filter(|f| f.kinds == kinds && compatible(f));
         let first = matches.next();
-        // An already analyzed body is usable only if it excluded every
-        // snapshot object whose contents the caller cannot rely on.
+        // Only a closed body can prove that an additional change to
+        // the caller's snapshot is irrelevant, including in its callees.
+        let accepts_snapshot = |f: &Function| excluded_objects.is_subset(&f.excluded_objects)
+            || f.body.is_some() && f.snapshot_reads.permits(&f.excluded_objects, &excluded_objects);
         let found = first.into_iter().chain(matches)
-            .find(|f| excluded_objects.is_subset(&f.excluded_objects)).map(|f| f.id);
+            .find(|f| accepts_snapshot(f)).map(|f| f.id);
         let found = found.or_else(|| {
             if !projected_environment || !exception_arguments {
                 return None;
             }
             registry.functions.iter().find(|f| {
                 f.body.is_some() && f.kinds.len() == kinds.len() && compatible(f)
-                    && excluded_objects.is_subset(&f.excluded_objects)
+                    && accepts_snapshot(f)
                     && f.kinds.iter().zip(&kinds).all(|(formal, actual)| formal.accepts_exception_encoding(actual))
             }).map(|f| f.id)
         });
@@ -2530,6 +2533,7 @@ fn invoke_with_encoding(
             distinct_exception_roots,
             ambient_independent,
             excluded_objects,
+            snapshot_reads: Default::default(),
             parameters,
             arguments,
             trace,
@@ -2638,6 +2642,9 @@ fn invoke_with_encoding(
         let registry = m.recursive_methods.borrow();
         let function = &registry.functions[id];
         retry::observe_call(&registry, id);
+        // A folded call still depends on snapshot reads. An open recursive
+        // edge has no complete read set, so keep the strict contract.
+        m.state.forbidden_saved_reads.include_callee(function.body.as_ref().map(|_| &function.snapshot_reads));
         cell_demands::Demands::forward(m, function, &args);
         if let Some(reads) = &m.native_dependencies {
             if function.body.is_none() {
@@ -3376,7 +3383,8 @@ fn analyze_body(
         }
     }
     child.projection_capture = None;
-    child.state.forbidden_saved_reads = f.excluded_objects.clone();
+    child.state.forbidden_saved_reads = crate::state::snapshot::Exclusions::tracking(
+        f.excluded_objects.clone(), f.snapshot_reads.clone());
     child.counts = Default::default();
     child.node_budget = if f.environment && f.projection.is_none() {
         4_096

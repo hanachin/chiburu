@@ -236,7 +236,7 @@ The [control graph](../src/flow.rs) identifies straight-line regions following a
 
 When a short-circuit expression such as `if a && b` tests the same register again at the join, [local branch merging](../src/local_join.rs) can use facts learned about the left operand on the path that evaluates the right operand.
 
-[Loop analysis](../src/source_while.rs) checks the body until the ranges of values carried between iterations stabilize. On the edge where `i < path.bytesize` holds, the upper bound of the right operand limits `i` even when the length is unknown at compile time. A failed external call takes the exceptional edge in that iteration. The [bounded model](../spec/NativeControlContinuation.tla) compares results and event order across two invocations with different loop inputs, conditional assignments and failures.
+[Loop analysis](../src/source_while.rs) checks the body until the ranges of values carried between iterations stabilize. On the edge where `i < path.bytesize` holds, the upper bound of the right operand limits `i` even when the length is unknown at compile time. For a conditional update such as `n += 1 if n < 10`, [integer range analysis](../src/integer_limits.rs) applies the guard to each arm before combining the two ranges, even if the branch has already folded into a single expression. A failed external call takes the exceptional edge in that iteration. The [bounded model](../spec/NativeControlContinuation.tla) compares results and event order across two invocations with different loop inputs, conditional assignments and failures.
 
 #### Partial evaluation in specialized functions
 
@@ -450,6 +450,8 @@ For example, a method that starts by setting `@status = 500` can ignore whether 
 Suppose a field in the caller admits `1, 2, 3` and the last assignment set it to `1`. A body proved for `1, 2` can read that field if its writes also fit the caller’s range. A write through an alias or a branch join can invalidate the known value.
 
 ### Partitioning specializations by object graph
+
+A caller may have changed objects since initialization. When an isolated method consults the [snapshot](../src/state/snapshot.rs), the analyzer records which objects it was allowed to read. The record includes reads on either branch and in callees, even if the result becomes a constant. For example, after changing a second counter, the caller can reuse a method that reads only the first counter. Changing the first counter requires a fresh proof. If a recursive call still has an incomplete read set, the caller keeps the full exclusion check.
 
 [Input set analysis](../src/recursive_methods/input_sets.rs) records the receiver and arguments of each call together, including calls that reused a body. [Graph normalization](../src/projection_reads/inputs.rs) uses the paths the method reads or writes and the indices assigned to objects within that call. For example, `f(a, a)` and `f(a, b)` have different graphs when `a` and `b` are distinct, even with equal field values. Cycles, classes, frozen state, missing fields and explicit `nil` are also significant.
 

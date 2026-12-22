@@ -1964,6 +1964,56 @@ module StaticCoreChecks
     end
   end
 
+  def self.check_snapshot_dependencies
+    # Make the reader large enough to outline. A constant result can still
+    # depend on an object that changed between calls.
+    branches = 12.times.map { |i| "return #{i} if key == 'skip#{i}'" }
+    %w[OTHER SAVED].each do |target|
+      cases = %w[next skip3].product(%w[yes no])
+      StaticRackChecks.compare("snapshot-#{target}", cases, oracle: :cruby, body: <<~APP) do |manifest|
+        class Counter
+          def initialize
+            @n = 10
+          end
+
+          def change(n)
+            @n = n
+          end
+
+          attr_reader :n
+        end
+        SAVED = Counter.new
+        OTHER = Counter.new
+
+        class Visit
+          def initialize(env)
+            @env = env
+          end
+
+          def run
+            key = @env['PATH_INFO'].to_s
+            #{branches.join("\n")}
+            SAVED.n
+          end
+        end
+
+        def call(env)
+          visit = Visit.new(env)
+          x = visit.run
+          #{target}.change(20)
+          y = visit.run
+          #{target}.change(10)
+          [200, {}, [x.to_s, '/', y.to_s]]
+        end
+      APP
+        next unless target == 'OTHER'
+
+        bodies = manifest.fetch('native_recursive_functions').count { |f| f['entry'].to_s.end_with?('Visit#run') }
+        raise "expected shared snapshot reader, got #{bodies} bodies" unless (1..2).cover?(bodies)
+      end
+    end
+  end
+
   def self.check_graph_inputs
     # Eight different int values exceed the finite-set capacity. Traversing
     # a cycle must find the original node. Equal roots are a separate shape.
@@ -4017,6 +4067,7 @@ module StaticCoreChecks
     check_context_fields
     check_ordered_inputs
     check_graph_inputs
+    check_snapshot_dependencies
     check_local_effects
     check_effect_intervals
     check_ordered_blocks

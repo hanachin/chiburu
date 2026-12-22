@@ -723,6 +723,19 @@ module StaticCoreProfileChecks
     end
   end
 
+  # Partial evaluation can handle the conditional return before outlining.
+  # Exercise the return join on the same source without the summary too.
+  def self.check_collection_return(name, cases, join:, residual: 'residual_branches', **options)
+    StaticRackChecks.compare(name, cases, **options) do |manifest|
+      writes = manifest.fetch('pure_summaries').fetch('memoized_writes')
+      unless writes.fetch('residual_uses').positive? && writes.fetch(residual).positive?
+        raise "#{name}: missing #{residual} for the conditional return"
+      end
+    end
+    StaticRackChecks.compare("#{name}-without-summary", cases, **options, join: join,
+                             environment: { 'CHIBURU_STATIC_MEMO_SUMMARIES' => '0' })
+  end
+
   def self.run
     check_delegated_array_read
     check_delegated_collection
@@ -783,8 +796,8 @@ module StaticCoreProfileChecks
                                source: File.join(__dir__, "#{name}.rb"))
     end
 
-    StaticRackChecks.compare('array-return-join', [['/', ''], ['/', '', 'set']],
-                             oracle: :cruby, join: 'joined_method_array_returns', body: <<~'RUBY')
+    check_collection_return('array-return-join', [['/', ''], ['/', '', 'set']],
+                            oracle: :cruby, join: 'joined_method_array_returns', body: <<~'RUBY')
       def wrap(value)
         [value, false]
       end
@@ -802,8 +815,8 @@ module StaticCoreProfileChecks
       end
     RUBY
 
-    StaticRackChecks.compare('nested-hash-return-join', [['/', ''], ['/', '', 'set']],
-                             oracle: :cruby, join: 'joined_method_collection_returns', body: <<~'RUBY')
+    check_collection_return('nested-hash-return-join', [['/', ''], ['/', '', 'set']],
+                            oracle: :cruby, join: 'joined_method_collection_returns', body: <<~'RUBY')
       def wrap(value)
         inner = [value, false]
         {first: inner, second: inner}
@@ -904,20 +917,21 @@ module StaticCoreProfileChecks
       end
     RUBY
 
-    %w[instance default string].each do |name|
-      join = 'joined_method_collection_returns' unless name == 'string'
-      StaticRackChecks.compare("return-fields-#{name}", [['/', ''], ['/', '', 'set']],
-                               source: File.join(__dir__, 'return-fields', "#{name}.rb"),
-                               oracle: :cruby, join: join)
+    %w[instance default].each do |name|
+      check_collection_return("return-fields-#{name}", [['/', ''], ['/', '', 'set']],
+                              source: File.join(__dir__, 'return-fields', "#{name}.rb"),
+                              oracle: :cruby, join: 'joined_method_collection_returns')
     end
+    StaticRackChecks.compare('return-fields-string', [['/', ''], ['/', '', 'set']],
+                             source: File.join(__dir__, 'return-fields/string.rb'), oracle: :cruby)
 
     StaticRackChecks.compare('return-fields-partition', [['/', ''], ['/', '', 'x'], ['/', '', nil, 'y'], ['/', '', 'x', 'y']],
                              source: File.join(__dir__, 'return-fields/partition.rb'), oracle: :cruby,
                              join: 'joined_method_return_partitions')
 
-    StaticRackChecks.compare('return-fields-edges', [['/', ''], ['/', '', '1'], ['/', '', nil, 'set'], ['/', '', '1', 'set']],
-                             source: File.join(__dir__, 'return-fields/edges.rb'), oracle: :cruby,
-                             join: 'joined_method_return_edges')
+    check_collection_return('return-fields-edges', [['/', ''], ['/', '', '1'], ['/', '', nil, 'set'], ['/', '', '1', 'set']],
+                            source: File.join(__dir__, 'return-fields/edges.rb'), oracle: :cruby,
+                            join: 'joined_method_return_edges', residual: 'residual_resumes')
 
     StaticRackChecks.compare('core-array-set-operations', collections, oracle: [:mruby, :cruby], body: <<~'RUBY')
       def call(env)

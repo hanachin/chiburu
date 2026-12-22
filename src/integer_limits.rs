@@ -402,21 +402,39 @@ fn state_interval(m: &Machine, arena: &Expressions, value: &Value) -> Option<Int
 
 // Bounds for a carried loop value include the conditions taken on that edge.
 pub(crate) fn loop_interval(m: &Machine, value: &Value) -> Option<(i64, i64)> {
-    fn bounds(m: &Machine, arena: &Expressions, value: &Value, depth: usize) -> Option<Interval> {
-        if depth > 0 {
+    fn bounds(
+        m: &Machine, arena: &Expressions, value: &Value,
+        assumptions: &crate::state::SharedValues, depth: usize, fuel: &mut usize,
+    ) -> Option<Interval> {
+        if depth > 0 && *fuel > 0 {
+            *fuel -= 1;
             if let Value::Dynamic { id, types: Types::INT } = value {
-                if let Some(Expr::Apply { op: op @ (PureOp::Add | PureOp::Subtract | PureOp::Multiply), args }) =
-                    arena.nodes.get(id.0 as usize)
-                {
-                    let left = bounds(m, arena, &args[0], depth - 1)?;
-                    let right = bounds(m, arena, &args[1], depth - 1)?;
-                    return Some(narrow(m, arena, value, arithmetic_bounds(*op, left, right)?));
-                }
+                let result = match arena.nodes.get(id.0 as usize)? {
+                    Expr::Apply { op: op @ (PureOp::Add | PureOp::Subtract | PureOp::Multiply), args } => {
+                        let left = bounds(m, arena, &args[0], assumptions, depth - 1, fuel)?;
+                        let right = bounds(m, arena, &args[1], assumptions, depth - 1, fuel)?;
+                        arithmetic_bounds(*op, left, right)?
+                    }
+                    // A local join can fold a guarded update into a select
+                    // before the loop sees the backedge. Restore the guard
+                    // only while bounding that arm, then take the union.
+                    Expr::Select { test, yes, no } if expr::types(yes) == Some(Types::INT)
+                        && expr::types(no) == Some(Types::INT) => {
+                        let mut branch = assumptions.clone();
+                        branch.insert((**test).clone(), Value::Bool(true));
+                        let (a, b) = bounds(m, arena, yes, &branch, depth - 1, fuel)?;
+                        branch.insert((**test).clone(), Value::Bool(false));
+                        let (c, d) = bounds(m, arena, no, &branch, depth - 1, fuel)?;
+                        (a.min(c), b.max(d))
+                    }
+                    _ => arena.integer_interval(value, 64)?,
+                };
+                return Some(narrow_under(m, arena, value, result, assumptions));
             }
         }
-        state_interval(m, arena, value)
+        Some(narrow_under(m, arena, value, arena.integer_interval(value, 64)?, assumptions))
     }
-    let range = bounds(m, &m.expressions.borrow(), value, 16)?;
+    let range = bounds(m, &m.expressions.borrow(), value, &m.state.assumptions, 16, &mut 128)?;
     int61(range).then_some((range.0 as i64, range.1 as i64))
 }
 
@@ -429,9 +447,16 @@ pub(crate) fn compare_on_path(m: &Machine, op: PureOp, left: &Value, right: &Val
 }
 
 fn narrow(m: &Machine, arena: &Expressions, value: &Value, interval: Interval) -> Interval {
+    narrow_under(m, arena, value, interval, &m.state.assumptions)
+}
+
+fn narrow_under(
+    m: &Machine, arena: &Expressions, value: &Value, interval: Interval,
+    assumptions: &crate::state::SharedValues,
+) -> Interval {
     let Value::Dynamic { id: value, .. } = value else { return interval };
     let (mut low, mut high) = interval;
-    for (test, outcome) in m.state.assumptions.iter() {
+    for (test, outcome) in assumptions.iter() {
         let (Value::Dynamic { id, .. }, Value::Bool(truth)) = (test, outcome) else { continue };
         let Some(Expr::Apply { op, args }) = arena.nodes.get(id.0 as usize) else { continue };
         let (op, other) = match args.as_slice() {
@@ -986,6 +1011,29 @@ fn byte_maximum(arena: &Expressions, value: &Value) -> i128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loop_select_bounds_use_guards_only_on_their_own_edge() {
+        let world = crate::world::World::new(serde_json::json!({
+            "objects": [], "ireps": [], "classes": {}, "methods": {},
+        })).unwrap();
+        let m = Machine::new(world).unwrap();
+        let (x, guarded, unguarded) = {
+            let mut arena = m.expressions.borrow_mut();
+            let input = arena.fresh(Expr::Parameter {
+                encoding: None, valid: false, pair: None, private_pair: false,
+            }, Types::INT);
+            let x = arena.apply(PureOp::BoundedInteger { low: 0, high: 20 }, vec![input], Types::INT);
+            let test = arena.apply(PureOp::Less, vec![x.clone(), Value::int(10)], Types::BOOL);
+            let next = arena.apply(PureOp::Add, vec![x.clone(), Value::int(1)], Types::INT);
+            let guarded = arena.select(test.clone(), next.clone(), x.clone()).unwrap();
+            let unguarded = arena.select(test, x.clone(), next).unwrap();
+            (x, guarded, unguarded)
+        };
+        assert_eq!(loop_interval(&m, &guarded), Some((1, 20)));
+        assert_eq!(loop_interval(&m, &unguarded), Some((0, 21)));
+        assert_eq!(loop_interval(&m, &x), Some((0, 20)));
+    }
 
     #[test]
     fn equality_folds_only_dependent_integer_payloads() {
