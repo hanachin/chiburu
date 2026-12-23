@@ -15,6 +15,21 @@ pub(super) struct Control {
     pub(super) joins: usize,
 }
 
+// Arithmetic can be a dedicated opcode or an ordinary send. Check
+// actual operands in both cases. Explicit sends keep self live for
+// dispatch, but do not pass it to the primitive.
+fn static_operands(frame: &crate::machine::Activation, ins: &crate::flow::Instruction) -> bool {
+    if !matches!(ins.op, Send | SendZero | Add | Subtract | Multiply | Divide | Less | Greater
+        | LessEqual | GreaterEqual | Equal | AddImmediate | SubtractImmediate)
+    { return false; }
+    let (mut reads, _) = crate::frame_liveness::operands(ins, frame.registers.len());
+    if matches!(ins.op, Send | SendZero) && ins.args.first().is_some_and(|i| *i > 0) {
+        reads.set_bit(0, false);
+    }
+    frame.registers.iter().enumerate().all(|(i, v)| !reads.bit(i as u64)
+        || matches!(v, Value::Nil | Value::Bool(_) | Value::Integer(_) | Value::Float(_) | Value::Symbol(_)))
+}
+
 struct Boundary {
     activation: Rc<()>,
     pc: usize,
@@ -106,12 +121,18 @@ pub(super) struct Probe<'a> {
     resumable: bool,
     checkpoints: Vec<Cut>,
     interval: Option<Interval<'a>>,
+    pub(super) field_only: bool,
+    pub(super) blocks: Option<&'a mut super::static_calls::Cache>,
+    pub(super) methods: Option<&'a mut super::static_calls::Cache>,
     pub(super) control: Control,
 }
 
 impl<'a> Probe<'a> {
     pub(super) fn new(initial: &'a State, resumable: bool) -> Self {
-        Self { initial, reads: HashSet::new(), resumable, checkpoints: Vec::new(), interval: None, control: Control::default() }
+        Self {
+            initial, reads: HashSet::new(), resumable, checkpoints: Vec::new(), interval: None,
+            field_only: false, blocks: None, methods: None, control: Control::default(),
+        }
     }
 
     pub(super) fn run(&mut self, m: &mut Machine, call: &Call) -> Option<Value> {
@@ -120,6 +141,18 @@ impl<'a> Probe<'a> {
             Reached::Return(value) => Some(value),
             Reached::Join => None,
         }
+    }
+
+    pub(super) fn block_result(mut self, m: &mut Machine, inputs: &[Value], dst: usize) -> Option<Summary> {
+        let frame = m.stack.last()?;
+        let end = Boundary { activation: frame.identity.clone(), pc: frame.pc + 2 };
+        if !matches!(self.evaluate(m, Some(&end), 0)?, Reached::Join) { return None; }
+        let frame = m.stack.last()?;
+        if m.state.object(&frame.frame).ok()?.ivars.get("backref") != Some(&Value::Nil)
+            || !frame.handled.is_empty() || !frame.exception_contexts.is_empty()
+        { return None; }
+        let value = frame.registers.get(dst)?.clone();
+        Summary::finish(m, self.initial, inputs, self.control, self.reads, Outcome::Return(value))
     }
 
     // Keep the actual return and the next effect on the ordinary graph.
@@ -146,9 +179,17 @@ impl<'a> Probe<'a> {
             if stop.is_some_and(|b| b.pc == frame.pc && Rc::ptr_eq(&frame.identity, &b.activation)) {
                 return Some(Reached::Join);
             }
+            if m.stack.len() > 96 { return None; }
+            if stop.is_none() && (m.stack.len() > 1 || !self.resumable)
+                && self.blocks.is_some() && frame.record.instructions.get(frame.pc)?.op == Block
+                && self.blocks.as_deref_mut()?.block(m).is_some()
+            {
+                self.field_only = false;
+                continue;
+            }
+            let frame = m.stack.last()?;
             let ins = frame.record.instructions.get(frame.pc)?;
             let op = &ins.op;
-            if m.stack.len() > 96 { return None; }
             let structural = crate::register_spans::pure(op) || matches!(op, Enter | Jump);
             if self.resumable && m.stack.len() == 1 {
                 if let Some(interval) = &mut self.interval {
@@ -223,7 +264,26 @@ impl<'a> Probe<'a> {
                     continue;
                 }
             }
+            // A normal source call continues the same inspection in its
+            // callee. Native operations on an instance can read its whole
+            // layout without going through the individual ivar hooks.
+            let source_receiver = if self.field_only && !structural && !crate::flow::conditional(op)
+                && !matches!(op, GetIvar | SetIvar | Array | Array2 | Return | ReturnSelf | ReturnNil | ReturnTrue | ReturnFalse)
+            {
+                if static_operands(frame, ins) {
+                    None
+                } else if matches!(op, Send | SendZero | SendSelf | SendSelfZero) {
+                    let index = if matches!(op, SendSelf | SendSelfZero) { 0 } else { *ins.args.first()? as usize };
+                    Some(frame.registers.get(index)?.clone())
+                } else {
+                    self.field_only = false;
+                    None
+                }
+            } else { None };
             let step = m.step().ok()?;
+            if let Some(receiver) = source_receiver {
+                self.field_only &= matches!(&step, Step::Call(call) if call.receiver == receiver);
+            }
             // A linear interval must not swallow a call: the method can
             // have its own proof shared by unrelated caller locations.
             if self.interval.as_ref().is_some_and(|i| i.guard.stay_in_frame())
@@ -236,7 +296,17 @@ impl<'a> Probe<'a> {
             }
             let (callee, continuation) = match step {
                 Step::Continue => continue,
-                Step::Call(c) => (c, ReturnTo::Caller),
+                Step::Call(c) => {
+                    if let Some(result) = self.methods.as_deref_mut().filter(|_| stop.is_none())
+                        .and_then(|methods| methods.method(m, &c, self.blocks.as_deref_mut()))
+                    {
+                        let frame = m.stack.last_mut()?;
+                        frame.registers[c.destination] = result;
+                        frame.pc += 1;
+                        continue;
+                    }
+                    (c, ReturnTo::Caller)
+                }
                 Step::Construct(c) => {
                     let target = c.receiver.clone();
                     (c, ReturnTo::Constructor(target))

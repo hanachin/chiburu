@@ -109,6 +109,16 @@ impl Dependencies {
         self.objects.keys()
     }
 
+    // A nested proof must leave the same guards as walking its body.
+    pub(crate) fn include_saved(&mut self, other: &Self) {
+        for (owner, evidence) in &other.objects {
+            let access = self.objects.entry(owner.clone()).or_default();
+            access.whole |= evidence.whole;
+            access.reads.extend(evidence.reads.iter().cloned());
+            access.writes.extend(evidence.writes.iter().cloned());
+        }
+    }
+
     pub(crate) fn permits(&self, m: &Machine) -> bool {
         self.permits_bound(m, None)
     }

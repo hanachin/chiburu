@@ -12,6 +12,7 @@ use std::{collections::{BTreeMap, HashMap, HashSet}, rc::Rc};
 
 pub(crate) mod admission;
 mod continuation;
+mod static_calls;
 pub(crate) use continuation::{after_effect, at_fork, at_linear};
 mod graph;
 mod residual;
@@ -106,6 +107,8 @@ impl Input {
 pub(crate) struct Cache {
     // Shared by the admission passes of one initialized program only.
     continuations: continuation::Cache,
+    calls: static_calls::Calls,
+    shared_entries: HashSet<u64>,
     results: HashMap<Signature, Option<Rc<Summary>>>,
     uses: BTreeMap<String, usize>,
     hits: usize,
@@ -120,6 +123,7 @@ pub(crate) struct Cache {
 impl Cache {
     pub(crate) fn report(&self) -> serde_json::Value {
         serde_json::json!({
+            "static_blocks": self.calls.blocks.report(), "static_methods": self.calls.methods.report(),
             "attempts": self.results.len(), "after_effect": self.continuations.report(),
             "proved": self.results.values().flatten().count(),
             "uses": self.uses.values().sum::<usize>(), "hits": self.hits,
@@ -198,11 +202,17 @@ pub(crate) fn result(m: &mut Machine, call: &Call, visits: &mut u64) -> Option<O
     let (summary, hit) = match cache.results.get(&key) {
         Some(summary) => (summary.clone()?, true),
         None => {
-            if cache.results.len() >= MAX_SIGNATURES { return None; }
+            // Reserve a bounded second set for methods which have already
+            // shared part of a successful proof across initialized inputs.
+            if cache.results.len() >= MAX_SIGNATURES && (cache.results.len() >= 2 * MAX_SIGNATURES
+                || !matches!(key.receiver, Receiver::Saved(_)) || !cache.shared_entries.contains(&key.rid))
+            { return None; }
+            let hits = cache.calls.hits();
             let mut probe = m.summary_probe(PROBE_LIMIT);
-            let summary = Summary::prove(&mut probe, call, &key).map(Rc::new);
+            let summary = Summary::prove(&mut probe, call, &key, &mut cache.calls).map(Rc::new);
             *visits += probe.counts.instructions;
             cache.work += probe.counts.instructions;
+            if summary.is_some() && cache.calls.hits() > hits { cache.shared_entries.insert(key.rid); }
             cache.results.insert(key, summary.clone());
             (summary?, false)
         }
@@ -232,7 +242,7 @@ struct Summary {
 }
 
 impl Summary {
-    fn prove(m: &mut Machine, call: &Call, key: &Signature) -> Option<Self> {
+    fn prove(m: &mut Machine, call: &Call, key: &Signature, calls: &mut static_calls::Calls) -> Option<Self> {
         let inputs = &key.arguments;
         let (receiver, borrowed) = match &key.receiver {
             Receiver::Saved(id) => (Value::Saved(*id), None),
@@ -247,6 +257,8 @@ impl Summary {
         let initial = m.state.clone();
         let mixed = call.args.iter().any(|v| matches!(v, Value::Dynamic { .. }));
         let mut probe = Probe::new(&initial, mixed && borrowed.is_none());
+        probe.blocks = Some(&mut calls.blocks);
+        probe.methods = Some(&mut calls.methods);
         if let Some(result) = probe.run(m, &call) {
             // A borrowed object may never be copied as a fresh result, escape
             // through a write, or be changed by replaying a summary.
@@ -319,6 +331,9 @@ impl Summary {
         // the proof. Captured slots/cells, code and other effects must be absent.
         m.state.world_ivars.clone_from(&initial.world_ivars);
         m.state.captures.clear();
+        if args.iter().any(|v| matches!(v, Value::Dynamic { types: Types::BYTES, .. })
+            && m.state.frozen_bytes.contains(v) != initial.frozen_bytes.contains(v))
+        { return None; }
         m.state.frozen_bytes = initial.frozen_bytes.clone();
         m.state = m.state.project(&[], initial, false);
         m.state.next_id = initial.next_id;

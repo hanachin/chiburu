@@ -125,6 +125,295 @@ module StaticCoreChecks
     end
   end
 
+  # The first two receivers differ in an unrelated field. Sharing the
+  # computation must still give each receiver its own mutable result.
+  def self.check_static_block_summaries
+    {
+      'fields' => ['[1, 2, 3].map { |x| x * @rate }', 1],
+      'seed' => ['[[1, 2].inject(@note) { |n, x| n + x * @rate }]', 0],
+      'order' => ['a = @note == 3 ? [1, 2] : [2, 1]; a.map { |x| x * @rate }', 0],
+      'capture' => ['rate = @note; [1, 2].map { |x| x * rate }', 0],
+      'write' => ['[1, 2].map { |x| @count += 1; x * @rate }', 0]
+    }.each do |name, (expression, hits)|
+      StaticRackChecks.compare("memo-block-#{name}", [['', ''], ['x', '']], oracle: :cruby, body: <<~RUBY) do |manifest|
+        class Item
+          def initialize(rate, note)
+            @rate = rate
+            @note = note
+            @count = 0
+          end
+
+          def compute
+            @table ||= (#{expression})
+          end
+
+          def count
+            @count
+          end
+        end
+
+        def initialize
+          @a = Item.new(2, 3)
+          @b = Item.new(2, 5)
+          @c = Item.new(3, 6)
+        end
+
+        def call(env)
+          one = @a.compute
+          two = @b.compute
+          three = @c.compute
+          one << 40
+          [200, {}, [one.join(','), '/', two.join(','), '/', three.join(','), '/',
+                     @a.compute.join(','), '/', @a.count.to_s, '/', @b.count.to_s]]
+        end
+      RUBY
+        stats = manifest.dig('pure_summaries', 'memoized_writes', 'static_blocks')
+        raise "unexpected sharing for #{name}: #{stats}" unless stats['hits'] == hits
+        if name == 'fields'
+          raise "expected two projections: #{stats}" unless stats['attempts'] == 2 && stats['uses'] == 3
+        end
+      end
+    end
+
+    # A constant is also a path to mutable state. Restore it before the
+    # next request because the CRuby reference shares constants.
+    StaticRackChecks.compare('memo-block-external', [['', ''], ['x', '']], oracle: :cruby, body: <<~'RUBY') do |manifest|
+      class Config
+        def initialize
+          @rate = 2
+        end
+        def rate
+          @rate
+        end
+        def change(rate)
+          @rate = rate
+        end
+      end
+
+      CONFIG = Config.new
+      class Item
+        def compute
+          @table ||= [1, 2].map { |x| x * CONFIG.rate }
+        end
+      end
+
+      def initialize
+        @a = Item.new
+        @b = Item.new
+      end
+
+      def call(env)
+        one = @a.compute
+        CONFIG.change(3)
+        two = @b.compute
+        CONFIG.change(2)
+        [200, {}, [one.join(','), '/', two.join(',')]]
+      end
+    RUBY
+      stats = manifest.dig('pure_summaries', 'memoized_writes')
+      raise "expected a nested read to invalidate the caller: #{stats}" unless
+        stats.dig('static_blocks', 'hits').positive? && stats['context_misses'].positive?
+    end
+  end
+
+  def self.check_static_call_graphs
+    # The first two inputs have different identities and equal graphs.
+    # The third has a different scalar, back edge, argument or alias set.
+    checks = {
+      'back-edge' => ['@root = Node.new(n); @root.link(@root)',
+                      '[@root, @root].map { |x| x.peer.step }'],
+      'aliases' => ['@root = Node.new(2); @other = n == 3 ? Node.new(2) : @root',
+                    '[@root, @other].map { |x| x.step }'],
+      'local' => ['@n = n', 'x = Node.new(@n); x.link(x); [x, x].map { |y| y.peer.step }'],
+      'nested' => ['@root = [{slot: Node.new(n)}]', '@root.map { |h| h[:slot].value }'],
+      'array-cycle' => ['@root = [n]; @root << @root', '[@root].map { |x| x[1][0] }'],
+      'hash-order' => ['@root = n == 3 ? {b: 2, a: 1} : {a: 1, b: 2}', '[@root].map { |h| h.keys[0].to_s }'],
+      'hash-default' => ['@root = Hash.new(n)', '[@root].map { |h| h[:missing] }'],
+      'frozen' => ['@root = Node.new(2); @root.freeze if n == 3', '[@root].map { |x| x.frozen? ? 1 : 0 }'],
+      'encoding' => ['@root = n == 3 ? "a".b : "a"', '[@root].map { |x| x.encoding.name }'],
+      'string' => ['@root = n == 3 ? "abcd".dup : "abc".dup', '[@root].map { |x| x.size }'],
+      'yield' => ['@root = Node.new(n)', '[@root.apply(3) { |x| x * 5 }]'],
+      'argument' => ['@root = Node.new(n)', '[[1, 2].inject(@root) { |acc, i| acc.step; acc }.value]'],
+      'class-arguments' => ['@root = Node.new(2); @root.link(@root); @other = n == 3 ? Node.new(2) : @root',
+                            '[Transform.calc([@root], @other)]'],
+      'self-cycle' => ['@root = [self]', '@root.map { |x| x.tag }'],
+      'array-write' => ['@root = [n]', '[@root].map { |x| x << 9; x[1] }']
+    }
+    checks.each do |name, (setup, computation)|
+      StaticRackChecks.compare("graph-#{name}", [['', '']], oracle: :cruby, body: <<~RUBY) do |manifest|
+        class Node
+          def initialize(n)
+            @n = n
+          end
+          def link(node)
+            @peer = node
+          end
+          def peer
+            @peer
+          end
+          def value
+            @n
+          end
+          def step
+            @n += 1
+          end
+          def apply(n)
+            yield @n + n
+          end
+        end
+        class Transform
+          def self.calc(pair, other)
+            pair[0].peer.step + other.value
+          end
+        end
+        class Item
+          def initialize(n, tag)
+            @tag = tag
+            #{setup}
+          end
+          def tag
+            @tag
+          end
+          def compute
+            @table ||= (#{computation})
+          end
+        end
+        def initialize
+          @a = Item.new(2, 3)
+          @b = Item.new(2, 5)
+          @c = Item.new(3, 6)
+        end
+        def call(env)
+          [200, {}, [@a.compute.join(','), '/', @b.compute.join(','), '/', @c.compute.join(',')]]
+        end
+      RUBY
+        cache = name == 'class-arguments' ? 'static_methods' : 'static_blocks'
+        stats = manifest.dig('pure_summaries', 'memoized_writes', cache)
+        hits = %w[self-cycle array-write].include?(name) ? 0 : 1
+        raise "unexpected sharing for #{name}: #{stats}" unless stats['hits'] == hits
+        if %w[back-edge aliases local argument class-arguments].include?(name)
+          raise "missing graph stores in #{name}: #{stats}" unless stats['with_stores'] == 3
+        end
+        raise "shared an array mutation: #{stats}" if name == 'array-write' && stats['uses'].positive?
+      end
+    end
+  end
+
+  def self.check_rebound_graphs
+    # Store a new object on the input, give the new object a back edge,
+    # then mutate the returned graph to check which identities escaped.
+    StaticRackChecks.compare('graph-rebind', [['', ''], ['x', '']], oracle: :cruby, body: <<~'RUBY') do |manifest|
+      class Node
+        def initialize(n)
+          @n = n
+        end
+        def link(node)
+          @peer = node
+        end
+        def peer
+          @peer
+        end
+        def value
+          @n
+        end
+        def step
+          @n += 1
+        end
+        def build(node)
+          @peer = Node.new(node.value + 5)
+          @peer.link(node)
+          @peer
+        end
+      end
+      class Item
+        def initialize(n)
+          @root = Node.new(n)
+        end
+        def root
+          @root
+        end
+        def compute
+          @table ||= [@root.build(@root)]
+        end
+      end
+      def initialize
+        @a = Item.new(2)
+        @b = Item.new(2)
+        @c = Item.new(3)
+      end
+      def call(env)
+        x = @a.compute[0]
+        y = @b.compute[0]
+        z = @c.compute[0]
+        [200, {}, [x.peer.step.to_s, @a.root.value.to_s, y.peer.value.to_s, z.value.to_s, @b.root.peer.value.to_s]]
+      end
+    RUBY
+      stats = manifest.dig('pure_summaries', 'memoized_writes', 'static_methods')
+      raise "failed to rebind method stores: #{stats}" unless stats['hits'].positive? && stats['with_stores'] >= 3
+    end
+
+    # The third input is also loaded independently through the constant.
+    # Only the first two can use a private copy of the argument.
+    StaticRackChecks.compare('graph-constant-alias', [['', '']], oracle: :cruby, body: <<~'RUBY') do |manifest|
+      class Counter
+        def initialize
+          @n = 2
+        end
+        def step
+          @n += 1
+        end
+        def value
+          @n
+        end
+      end
+      FIXED = Counter.new
+      class Item
+        def initialize(root)
+          @root = root
+        end
+        def compute
+          @table ||= [@root].map { |x| x.step; FIXED.value }
+        end
+      end
+      def initialize
+        @a = Item.new(Counter.new)
+        @b = Item.new(Counter.new)
+        @c = Item.new(FIXED)
+      end
+      def call(env)
+        [200, {}, [@a.compute.join, @b.compute.join, @c.compute.join]]
+      end
+    RUBY
+      stats = manifest.dig('pure_summaries', 'memoized_writes', 'static_blocks')
+      raise "missed external alias: #{stats}" unless stats['uses'] == 2 && stats['hits'] == 1
+    end
+
+    # dup reads a complete layout even though the caller mentions no
+    # individual fields of the source.
+    StaticRackChecks.compare('graph-whole-copy', [['', ''], ['x', '']], oracle: :cruby, body: <<~'RUBY') do |manifest|
+      class Source
+        attr_accessor :payload
+      end
+      def initialize
+        @source = Source.new
+        @source.payload = 'old'
+      end
+      def copy
+        @source.dup
+      end
+      def snapshot
+        @snapshot ||= copy
+      end
+      def call(env)
+        @source.payload = env['PATH_INFO']
+        [200, {}, [snapshot.payload]]
+      end
+    RUBY
+      stats = manifest.dig('pure_summaries', 'memoized_writes')
+      raise "missed a whole-object read: #{stats}" unless stats['context_misses'].positive?
+    end
+  end
+
   def self.check_memoized_writes
     cases = [['', ''], ['x', '']]
     StaticRackChecks.compare('memo-graph', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
@@ -4714,6 +5003,9 @@ module StaticCoreChecks
     check_struct_slots
     check_weak_cache
     check_memoized_writes
+    check_static_block_summaries
+    check_static_call_graphs
+    check_rebound_graphs
     check_partial_evaluation
     check_residual_programs
     check_residual_joins

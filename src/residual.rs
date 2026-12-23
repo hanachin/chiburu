@@ -3,7 +3,7 @@
 //! program, never IDs in the heap or expression arena of the proving machine.
 use crate::{builtins::Failure, machine::Machine, value::Value};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Operand {
     Current(Value),
     Slot(usize),

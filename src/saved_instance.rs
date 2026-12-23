@@ -5,15 +5,19 @@ pub(crate) fn writable(world: &World, state: &State, id: u64) -> Result<(), Stri
     if state.world_ivars.contains_key(&Value::Saved(id)) {
         return Ok(());
     }
+    if world.objects.get(&id).is_some_and(|object| object["frozen"] == true) {
+        return Err("saved frozen Instance write".into());
+    }
+    readable(world, id)
+}
+
+pub(crate) fn readable(world: &World, id: u64) -> Result<(), String> {
     let object = world
         .objects
         .get(&id)
         .ok_or("saved write receiver missing")?;
     if object["kind"] != "Instance" || !object["singleton_class"].is_null() {
         return Err("saved write requires a plain Instance".into());
-    }
-    if object["frozen"] == true {
-        return Err("saved frozen Instance write".into());
     }
     let fields = object.as_object().ok_or("saved write receiver fields")?;
     if fields.keys().any(|key| {

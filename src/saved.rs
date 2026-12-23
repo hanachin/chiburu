@@ -298,16 +298,7 @@ impl Machine {
             if object.get("class").is_some_and(|c| c != "String") {
                 return Ok(value);
             }
-            let bytes = crate::value::unhex(object["bytes"].as_str().ok_or("saved String bytes")?)?;
-            // The snapshot's encoding field describes its byte transport.
-            // Guest String character semantics use string_mode, defaulting to UTF-8.
-            let mode = object["string_mode"].as_str().unwrap_or("utf8");
-            let encoding = match mode {
-                "utf8" => Encoding::Utf8,
-                "binary" => Encoding::Binary,
-                "us_ascii" | "usascii" | "ascii" => Encoding::Ascii,
-                _ => return Err(format!("saved String mode: {mode}")),
-            };
+            let (bytes, encoding) = string_content(&object)?;
             let mut arena = self.expressions.borrow_mut();
             let mut v = arena.fresh_copy(Value::Bytes(Rc::new(bytes)));
             if let Value::Dynamic { id, .. } = &v {
@@ -329,7 +320,7 @@ impl Machine {
         {
             return Err("saved Hash identity/default proc requires specialized dispatch".into());
         }
-        let initial = saved_collection(&self.world, &object, kind)?;
+        let initial = saved_contents(&self.world, &object, kind)?;
         let (v, state) = self.state.allocate(&initial.class, kind, IndexMap::new(), vec![]);
         self.state = state;
         self.state.aliases.insert(value, v.clone());
@@ -389,7 +380,7 @@ impl Machine {
                 let Ok(current) = self.state.object(&resolved) else { return false };
                 !self.state.escaped_arrays.contains(&id)
                     && self.state.frozen.contains(&id) == frozen
-                    && saved_collection(&self.world, saved, kind).as_ref() == Ok(current)
+                    && saved_contents(&self.world, saved, kind).as_ref() == Ok(current)
             }
             _ => false,
         }
@@ -558,7 +549,7 @@ pub(crate) fn activation_collection<'a>(
         if kind == "Hash" && (object["compare_by_identity"] == true || !object["default_proc"].is_null()) {
             return Err("saved Hash identity/default proc requires specialized dispatch".into());
         }
-        return Ok(Cow::Owned(saved_collection(world, object, kind)?));
+        return Ok(Cow::Owned(saved_contents(world, object, kind)?));
     }
     let object = state.object(value)?;
     if object.kind != kind {
@@ -567,7 +558,21 @@ pub(crate) fn activation_collection<'a>(
     Ok(Cow::Borrowed(object))
 }
 
-fn saved_collection(
+pub(crate) fn string_content(object: &serde_json::Value) -> Result<(Vec<u8>, Encoding), String> {
+    let bytes = crate::value::unhex(object["bytes"].as_str().ok_or("saved String bytes")?)?;
+    // The snapshot's encoding field describes its byte transport.
+    // Guest String character semantics use string_mode, defaulting to UTF-8.
+    let mode = object["string_mode"].as_str().unwrap_or("utf8");
+    let encoding = match mode {
+        "utf8" => Encoding::Utf8,
+        "binary" => Encoding::Binary,
+        "us_ascii" | "usascii" | "ascii" => Encoding::Ascii,
+        _ => return Err(format!("saved String mode: {mode}")),
+    };
+    Ok((bytes, encoding))
+}
+
+pub(crate) fn saved_contents(
     world: &crate::world::World,
     object: &serde_json::Value,
     kind: &str,

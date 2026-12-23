@@ -147,6 +147,14 @@ Whole calls, forward forks and continuations after an ordered operation can be t
 
 For example, a method may read `@base`, compute a value, then conditionally assign `@tag`. Even if the caller has changed `@tag`, the prefix that reads only `@base` can be reused. If the first operation already reads a changed field, the initialized heap cannot supply that input. The [probe](../src/memo_summaries/residual.rs) keeps the work and dependencies at each usable cut together. When only part of a method can be replayed, an operation beyond the cut cannot justify replaying a prefix consisting solely of register transfers. The [bounded model](../spec/NativePartialAdmission.tla) checks scheduling and the access checks at that cut.
 
+Separately initialized objects can share the [partial evaluation of methods and block calls](../src/memo_summaries/static_calls.rs). For example, in `@table ||= @rows.map { |row| row.price * @rate }`, two receivers of the same class can differ in unrelated fields if their directly read `@rate` and the values and references in the rows agree. A send to the implicit receiver or another path from an input back to that receiver requires its complete layout.
+
+The [input graph](../src/memo_summaries/static_calls/inputs.rs) assigns slots in encounter order from the receiver and arguments. Passing the same row twice repeats a slot. Two distinct rows with equal values occupy different slots. Cycles point back to existing slots. The comparison also covers array and Hash order, Hash defaults, string bytes and encodings, and frozen state.
+
+Replay binds input slots to the current objects, allocates fresh result identities, connects references and applies verified instance variable writes. The analyzer continues normally when a constant independently reaches an input, a block captures outer locals, a call changes collection contents, or the proof exceeds its graph or instruction budget.
+
+Dependencies from the callee also guard the enclosing method. For example, if `@settings.multiplier * 30` only reads a field and performs integer arithmetic, updating `@trace` on the same settings object preserves the result. A call to `@settings.dup` copies even fields that the source never names, so it requires a guard on the whole object.
+
 ### From partial evaluation to residual code
 
 **Residual code** is the work that remains until a request arrives. Consider a method that reads the clock only when the quantity is nonzero.

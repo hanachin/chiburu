@@ -14,6 +14,16 @@ pub(super) struct Graph {
 }
 
 impl Graph {
+    // verify_writes has already proved that slot targets are input objects.
+    // A bound String may still be a saved reference in the parent. It can
+    // flow through the result but cannot feed a residual scalar expression.
+    pub(super) fn static_call_safe(&self) -> bool {
+        self.program.writes.iter().all(|(target, _, _)| matches!(target, Slot::Slot(_)))
+            && !self.program.nodes.iter().any(|node| matches!(node, Node::Expression(_)))
+    }
+
+    pub(super) fn has_writes(&self) -> bool { !self.program.writes.is_empty() }
+
     pub(super) fn verify_writes(&self, reads: &super::Dependencies) -> Option<()> {
         for (target, field, _) in &self.program.writes {
             match target {
@@ -177,7 +187,7 @@ impl Builder {
         Some(())
     }
 
-    // Only continuation parameters can be local here. Compare the full
+    // Continuations and nested calls can borrow local inputs. Compare the full
     // object apart from the fields, then stage stores to its original slot.
     pub(super) fn local_changes(&mut self, m: &mut Machine, initial: &crate::state::State,
         receiver: &Value) -> Option<()> {
