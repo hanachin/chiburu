@@ -552,9 +552,9 @@ export async function instantiate(input, options={}) {
     : regexpRuntime === "deferred" ? "await loadRegexp()" : null;
   const regexpBinding = regexpProvider ? ",regexp:" + regexpProvider : "";
   const d1Service = cloudflareD1 ? `
-    services.d1={...cloudflare.createCloudflareD1Service(options.databases??{}),...services.d1};` : "";
+    services.d1={...cloudflare.createCloudflareD1Service(bindings.databases??{}),...services.d1};` : "";
   const accessService = cloudflareAccess ? `
-    services.access={...access.createAccessService(options.accessIdentity),...services.access};` : "";
+    services.access={...access.createAccessService(bindings.accessIdentity),...services.access};` : "";
   const d1Async = cloudflareD1 ? "!options.services?.d1?.execute||" : "";
   const multipartAsync = multipartHost ? "!options.services?.multipart?.parse||" : "";
   // The Rack entry has already compiled the module. Only linking is
@@ -576,7 +576,7 @@ export async function instantiate(input, options={}) {
   ${stringBuiltins ? `if(${requestGC ? "!requestGC.linked.has(module)&&" : hasHost ? "!hostContract.links.has(module)&&" : ""}WebAssembly.Module.imports(module).some(i=>i.module==="wasm:js-string"||i.module==="wasm:js/string-constants"))
     throw Error('Compile with WebAssembly JavaScript String Builtins enabled (builtins: ["js-string"], importedStringConstants: "wasm:js/string-constants")');` : ""}
   ${requestGC ? `const run=requestGC.link(module,${hasHost ? "operations" : "[]"});` : ""}
-  ${entryLoader}${operationLoader}return rackApplication(async (bytes,rackInput,http)=>{
+  ${entryLoader}${operationLoader}return rackApplication(async (bytes,rackInput,http,bindings=options)=>{
     ${selectEntry}${requestGC ? `${requestSetup}
     return run(bytes,${operations.length ? "services" : "null"},${providers(libraries)},${asyncHost},rackInput,http);` : hasHost ? `${serviceSetup}
     const binding=binder.bind(hostContract,module,services,
@@ -606,7 +606,8 @@ const acceptedFields = !proof.request_field_names ? "null"
   : usesText && !entryDispatch && !operationBoundary
     ? `(()=>{const encoder=new TextEncoder();return new Map(${fieldNames}.map(name=>[name,encoder.encode(name)]));})()`
     : `new Set(${fieldNames})`;
-source += `const acceptedFields=${acceptedFields};
+source += `const canDeferBody=${requestGC} && typeof WebAssembly.Suspending==="function" && typeof WebAssembly.promising==="function";
+const acceptedFields=${acceptedFields};
 function rackApplication(run) {
   const callBytes=bytes=>run(bytes);
   const encoder=new TextEncoder(), decoder=new TextDecoder();
@@ -615,16 +616,15 @@ function rackApplication(run) {
     if(response.status<100||response.status>599)throw Error("Rack status");
     return response;
   };
-  async function callRack(env,body,http=false) {
+  async function callRack(env,body,http=false,bindings) {
     const bytes=value=>value instanceof Uint8Array?value:encoder.encode(String(value));
-    ${usesText && !entryDispatch && !operationBoundary ? `const fields=Object.entries(env).map(([name,value])=>({
+    const fields=Object.entries(env).map(([name,value])=>({
       name:name==='rack.url_scheme'?'CHIBURU_URL_SCHEME':name,
-      value:typeof value==="string"?value:bytes(value)
+      value:${usesText && !entryDispatch && !operationBoundary ? 'typeof value==="string"?value:' : ''}bytes(value)
     }));
-    const result=await run(null,{fields,body:bytes(body)},http);
-    const response=http?result:codec.decode(entry[1],result);
-    if(response.status<100||response.status>599)throw Error("Rack status");` : `const fields=Object.entries(env).map(([name,value])=>({name:name==='rack.url_scheme'?'CHIBURU_URL_SCHEME':name,value:bytes(value)}));
-    const response=await handle({fields,body:bytes(body)});`}
+    ${requestGC || (usesText && !entryDispatch && !operationBoundary) ? `const result=await run(null,{fields,body:bytes(body)},http,bindings);
+    const response=http?result:codec.decode(entry[1],result);` : `const response=codec.decode(entry[1],await run(codec.encode(entry[0],{fields,body:bytes(body)}),null,false,bindings));`}
+    if(response.status<100||response.status>599)throw Error("Rack status");
     return response;
   }
   return {callBytes,handle,async call(env={}, {body=new Uint8Array()}={}) {
@@ -635,17 +635,8 @@ function rackApplication(run) {
       headers[name]=Object.hasOwn(headers,name)?headers[name]+"\\n"+text:text;
     }
     return {...response,headers:{...headers}};
-  },async fetch(request,{fields={},body}={}) {
-    if(body===undefined) body=await rackRequestBody(request.body);
-    if(body===null) return new Response(null,{status:413});
-    const response=await callRack(rackRequestFields(request,acceptedFields,fields),body,true);
-    const headers=new Headers();
-    for (const {name,value} of response.headers) headers.append(name,decoder.decode(value));
-    const result=new Response(request.method==="HEAD" || [204,205,304].includes(response.status)?null:response.body,
-      {status:response.status,headers});
-    ${usesText && !entryDispatch && !operationBoundary ? `// Fetch supplies a default Content-Type for a string. Rack owns the headers.
-    if(typeof response.body==="string"&&!headers.has("content-type"))result.headers.delete("content-type");` : ""}
-    return result;
+  },fetch(request, options) {
+    return rackFetch(callRack,request,options);
   }};
 }
 `;

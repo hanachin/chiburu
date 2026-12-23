@@ -27,32 +27,73 @@ function rackRequestFields(request, accepted, overrides) {
   return fields;
 }
 
-// Buffer an unconsumed Fetch body under the WIT frame ceiling.
-async function rackRequestBody(stream) {
-  if (!stream) return new Uint8Array();
+const bodyTooLarge = Symbol();
+const headerDecoder = new TextDecoder();
+
+// Copy each chunk before the next read. A custom stream can reuse its
+// backing buffer and the snapshot may outlive a JSPI suspension.
+async function rackRequestBody(stream, limit) {
   const reader = stream.getReader();
-  const chunks = [];
-  let size = 0;
+  let bytes = new Uint8Array(), size = 0;
   try {
     for (;;) {
       const {value, done} = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > 1048576) {
+      if (done) return bytes.subarray(0, size);
+      if (value.byteLength > limit - size) {
         await reader.cancel();
-        return null;
+        throw bodyTooLarge;
       }
-      chunks.push(value);
+      const next = size + value.byteLength;
+      if (next > bytes.length) {
+        const grown = new Uint8Array(Math.min(limit, Math.max(next, 256, 2 * bytes.length)));
+        grown.set(bytes);
+        bytes = grown;
+      }
+      bytes.set(value, size);
+      size = next;
     }
   } finally {
     reader.releaseLock();
   }
-  if (chunks.length === 1) return chunks[0];
-  const body = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    body.set(chunk, offset);
-    offset += chunk.byteLength;
+}
+
+async function rackFetch(callRack, request, {
+  fields = {}, bindings, body, bodyLimit = 1048576, deferBody = false, measuredLength = false,
+  onBodyTooLarge = () => new Response(null, {status: 413}),
+} = {}) {
+  if (!Number.isSafeInteger(bodyLimit) || bodyLimit < 0 || bodyLimit > 1048576) throw RangeError("bodyLimit");
+  if (deferBody && (measuredLength || body !== undefined)) throw Error("cannot defer body");
+  const env = rackRequestFields(request, acceptedFields, fields);
+  const http = {};
+  let response;
+  try {
+    if (body === undefined) {
+      const stream = request.body;
+      if (stream && deferBody && canDeferBody) {
+        http.stream = stream;
+        http.limit = bodyLimit;
+        body = new Uint8Array();
+      } else {
+        body = stream ? await rackRequestBody(stream, bodyLimit) : new Uint8Array();
+        http.owned = true;
+      }
+    } else if (body !== null && !(body instanceof Uint8Array)) {
+      body = new TextEncoder().encode(String(body));
+    }
+    if (!body || body.length > bodyLimit) throw bodyTooLarge;
+    if (measuredLength && (!acceptedFields || acceptedFields.has("CONTENT_LENGTH"))) {
+      env.CONTENT_LENGTH = String(body.length);
+    }
+    response = await callRack(env, body, http, bindings);
+  } catch (error) {
+    if (error === bodyTooLarge) return onBodyTooLarge();
+    throw error;
   }
-  return body;
+  const headers = new Headers();
+  for (const {name, value} of response.headers) headers.append(name, headerDecoder.decode(value));
+  const result = new Response(request.method === "HEAD" || [204, 205, 304].includes(response.status) ? null : response.body,
+    {status: response.status, headers});
+  // Fetch supplies a default Content-Type for a string. Rack owns the headers.
+  if (typeof response.body === "string" && !headers.has("content-type")) result.headers.delete("content-type");
+  return result;
 }

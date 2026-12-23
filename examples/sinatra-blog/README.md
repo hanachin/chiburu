@@ -4,7 +4,7 @@
 
 The blog publishes articles stored in D1. Editors authenticate with Cloudflare Access to create posts. The Rack entry point is `config.ru`, and `Gemfile.lock` pins Sinatra and its dependencies.
 
-For admin POST requests, the Worker accepts up to 32 KiB of URL-encoded or multipart form data. A multipart Content-Type must include the boundary. The packaged JavaScript parses UTF-8 text fields on Rack's first request for the multipart form. Rack receives field order and duplicates, expands the form, and caches it.
+For admin POST requests, the Worker checks Access and Origin and accepts URL-encoded or multipart forms. The generated adapter reads up to 32 KiB and sends the actual byte count to Rack as `CONTENT_LENGTH`. A multipart Content-Type must include the boundary. The packaged JavaScript parses UTF-8 text fields on Rack's first request for the multipart form. Rack receives field order and duplicates, expands the form, and caches it.
 
 Rack parses search queries and form data. The app reads them from Sinatra's `params`. For example, `/?q=沖縄` returns the three newest articles containing “沖縄” in the title or body. An empty query returns the latest three articles. For repeated scalar fields, the last value wins. Form fields take precedence over query parameters. Malformed percent encoding returns 400. Blank required fields or invalid UTF-8 return 422.
 
@@ -48,7 +48,7 @@ get "/articles/:slug" do
 end
 ```
 
-Chiburu uses the syntax trees Mustermann builds when Sinatra registers routes and filters to determine which parameters need conversion. For example, the compiler can tell that `:slug` has no custom converter. The Worker extracts the actual slug from the request path.
+Chiburu uses the syntax trees Mustermann builds when Sinatra registers routes and filters to determine which parameters need conversion. For example, the compiler can tell that `:slug` has no custom converter. The compiled Ruby code extracts the slug from the request path.
 
 ## ERB views
 

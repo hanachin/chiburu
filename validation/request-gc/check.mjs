@@ -81,13 +81,21 @@ const url = "https://blog.example/api/articles";
 const fields = {CONTENT_TYPE: "application/json"};
 const decoder = new TextDecoder();
 const article = i => ({slug: "post-" + i, title: "沖縄 " + i, body: "🍓".repeat(1997) + "/" + i});
-const send = (app, row) => app.fetch(new Request(url, {method: "POST"}), {
-  fields, body: Buffer.from(JSON.stringify(row)),
-});
+const shared = await instantiate(module);
 
 try {
-  // Every facade has a different D1 binding. All 24 activations must
-  // reach the suspension point before any is permitted to finish.
+  // Ruby can reject these requests before the adapter locks a stream.
+  for (const [path, type, expected] of [
+    ["", "application/x-www-form-urlencoded", 415], ["", "text/plain", 415],
+    ["/other", "application/json", 405], ["/bad%2Fslug", "application/json", 404],
+  ]) {
+    const request = new Request(url + path, {method: "POST", headers: {"content-type": type}, body: "too long"});
+    assert.equal((await shared.fetch(request, {deferBody: true, bodyLimit: 1})).status, expected);
+    assert.equal(request.bodyUsed, false);
+    assert.equal(request.body.locked, false);
+  }
+  // All 24 fetches use the same app with different D1 bindings. Hold
+  // every call at its suspension point before letting any finish.
   const requests = [];
   for (let i = 0; i < 24; i++) {
     const row = article(i);
@@ -100,8 +108,12 @@ try {
         return {run() { entered.resolve(); return gate.promise; }};
       }};
     }};
-    const app = await instantiate(module, {databases: {DB}});
-    const result = send(app, row);
+    const bytes = Buffer.from(JSON.stringify(row));
+    const result = i % 2
+      ? shared.fetch(new Request(url, {method: "POST", body: bytes}),
+          {fields, bindings: {databases: {DB}}, deferBody: true})
+      : shared.fetch(new Request(url, {method: "POST"}),
+          {fields, bindings: {databases: {DB}}, body: bytes});
     await Promise.race([entered.promise, result.then(() => assert.fail("did not reach D1"))]);
     requests.push({row, gate, result, i});
   }

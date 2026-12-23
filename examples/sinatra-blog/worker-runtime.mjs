@@ -6,36 +6,14 @@ function reject(status, message) {
   return new Response(message, {status, headers: {"cache-control": "no-store"}});
 }
 
-async function readForm(request) {
-  if (!request.body) return new Uint8Array();
-
-  const reader = request.body.getReader();
-  const buffer = new Uint8Array(formLimit);
-  let size = 0;
-  try {
-    while (true) {
-      const {done, value} = await reader.read();
-      if (done) return buffer.subarray(0, size);
-      if (size + value.length > buffer.length) {
-        await reader.cancel();
-        return null;
-      }
-      buffer.set(value, size);
-      size += value.length;
-    }
-  } finally {
-    reader.releaseLock();
-  }
-}
-
-export function createWorker(wasm, instantiate) {
+export function createWorker(app) {
   return {
     async fetch(request, env, ctx) {
       const url = new URL(request.url);
       const admin = url.pathname === "/admin" || url.pathname.startsWith("/admin/");
       // The admin gate validates and bounds form bodies before exposing their metadata.
       const fields = {CONTENT_TYPE: null, CONTENT_LENGTH: null};
-      let body = new Uint8Array();
+      let input = {body: new Uint8Array()};
       let accessIdentity;
       if (admin) {
         if (!env.ACCESS_AUD || ctx?.access?.aud !== env.ACCESS_AUD || url.origin !== env.ADMIN_ORIGIN) {
@@ -55,15 +33,16 @@ export function createWorker(wasm, instantiate) {
           const contentType = header?.split(";", 1)[0].trim().toLowerCase();
           const multipart = contentType === "multipart/form-data";
           if (!multipart && contentType !== optionalFields.CONTENT_TYPE) return reject(415, "Form required");
-          body = await readForm(request);
-          if (body === null) return reject(413, "Form too large");
+          input = {
+            bodyLimit: formLimit, measuredLength: true,
+            onBodyTooLarge: () => reject(413, "Form too large"),
+          };
           fields.CONTENT_TYPE = multipart ? header : contentType;
-          fields.CONTENT_LENGTH = String(body.length);
         }
       }
 
-      const app = await instantiate(wasm, {databases: {DB: env.DB}, accessIdentity});
-      const response = await app.fetch(request, {fields, body});
+      const bindings = {databases: {DB: env.DB}, accessIdentity};
+      const response = await app.fetch(request, {fields, bindings, ...input});
       if (admin) response.headers.set("cache-control", "no-store");
       return response;
     },

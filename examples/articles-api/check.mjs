@@ -32,9 +32,13 @@ try {
   server = await startArticlesAPI(serverOptions);
   await check(collection, 200, [newer, older]);
   await check(`${collection}/island-notes`, 200, {...newer, body: "A short note from Okinawa."});
+  await check(`${collection}/%69sland-notes`, 200, {...newer, body: "A short note from Okinawa."});
   await check(`${collection}/unknown`, 404, {error: "not_found"});
   await check(`${collection}/bad%2Fslug`, 404, {error: "not_found"});
   await check(`${collection}/%FF`, 404, {error: "not_found"});
+  await check(`${collection}/%ZZ`, 404, {error: "not_found"});
+  await check(`${collection}/%FF`, 404, null, {method: "HEAD"});
+  await check(`${collection}/%2569sland-notes`, 404, {error: "not_found"});
   await check("/unknown", 404, {error: "not_found"});
 
   await check(collection, 201, article, post({...article}), {location: detail});
@@ -48,11 +52,22 @@ try {
   await check(`${collection}/unknown`, 404, null, {method: "HEAD"});
 
   await check(collection, 405, {error: "method_not_allowed"}, {method: "DELETE"}, {allow: "GET, HEAD, POST"});
+  await check(`${collection}/%73pring-notes`, 405, {error: "method_not_allowed"}, {method: "DELETE"}, {allow: "GET, HEAD"});
+  await check(`${collection}/%FF`, 404, {error: "not_found"}, {method: "DELETE"});
+  await check(`${collection}/bad%ZZ`, 404, {error: "not_found"}, {method: "DELETE"});
+  await check(`${collection}/%2573pring-notes`, 404, {error: "not_found"}, {method: "DELETE"});
   await check(detail, 405, {error: "method_not_allowed"}, post(article), {allow: "GET, HEAD"});
   await check(collection, 415, {error: "expected_application_json"}, {method: "POST", body: "{}"});
   await check(collection, 415, {error: "expected_application_json"}, {
     ...post(article), headers: {"Content-Type": "application/x-www-form-urlencoded"},
   });
+  await check(collection, 415, {error: "expected_application_json"}, {
+    method: "POST", headers: {"content-type": "application/jsonx"}, body: " ".repeat(32769),
+  });
+  await check(collection, 415, {error: "expected_application_json"}, {
+    ...post(article), headers: {"content-type": "application/json, text/plain"},
+  });
+  await check(collection, 400, {error: "invalid_json"}, {...post(article), body: " ".repeat(32768)});
   await check(collection, 413, {error: "payload_too_large"}, {...post(article), body: " ".repeat(32769)});
   await check(collection, 400, {error: "invalid_json"}, {...post(article), body: "{"});
   await check(collection, 400, {error: "invalid_json"}, {...post(article), body: new Uint8Array([123, 255])});

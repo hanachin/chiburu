@@ -3,28 +3,51 @@
 require "sinatra/base"
 require "json"
 
+# Sinatra asks Rack for form parameters before dispatch. This API only
+# accepts JSON, so reserve the input stream for the route that consumes it.
+class ArticleInput
+  def initialize(app)
+    @app = app
+  end
+
+  def call(env)
+    env["articles.input"] = env.delete("rack.input")
+    @app.call(env)
+  end
+end
+
 class ArticlesAPI < Sinatra::Base
   disable :logging, :sessions, :protection, :static, :dump_errors, :show_exceptions
   set :mustermann_opts, {uri_decode: false}
 
   COLLECTION = "/api/articles"
   DETAIL = "/api/articles/"
+  DETAIL_ROUTE = Mustermann.new(DETAIL + ":slug", uri_decode: false)
   SLUG = /\A[a-z0-9]+(?:-[a-z0-9]+)*\z/
 
   get COLLECTION do
     list(env["cloudflare.env"].DB)
   end
 
-  get "/api/articles/:slug" do
+  get DETAIL_ROUTE do
     slug = params["slug"]
     valid_slug?(slug) ? detail(env["cloudflare.env"].DB, slug) : json_error(404, "not_found")
   end
 
   post COLLECTION do
-    create(env["cloudflare.env"].DB, request.body.read)
+    if json_request?(env)
+      create(env["cloudflare.env"].DB, env["articles.input"].read)
+    else
+      json_error(415, "expected_application_json")
+    end
   end
 
   not_found { unmatched(env) }
+
+  def json_request?(env)
+    type = env["CONTENT_TYPE"].to_s.b.force_encoding(Encoding::UTF_8)
+    /\Aapplication\/json[ \t]*(?:;|\z)/i.match?(type)
+  end
 
   def unmatched(env)
     method = env["REQUEST_METHOD"]
@@ -32,10 +55,8 @@ class ArticlesAPI < Sinatra::Base
       path = env["PATH_INFO"]
       return json_error(405, "method_not_allowed", "GET, HEAD, POST") if path == COLLECTION
 
-      if path.start_with?(DETAIL)
-        slug = path.byteslice(DETAIL.bytesize, path.bytesize - DETAIL.bytesize)
-        return json_error(405, "method_not_allowed", "GET, HEAD") if valid_slug?(slug)
-      end
+      values = DETAIL_ROUTE.params(path)
+      return json_error(405, "method_not_allowed", "GET, HEAD") if values && valid_slug?(values["slug"])
     end
     json_error(404, "not_found")
   end
@@ -80,7 +101,7 @@ class ArticlesAPI < Sinatra::Base
   end
 
   def valid_slug?(slug)
-    slug.bytesize <= 80 && SLUG.match?(slug)
+    slug.bytesize <= 80 && slug.ascii_only? && SLUG.match?(slug)
   end
 
   def article(slug, title, body)

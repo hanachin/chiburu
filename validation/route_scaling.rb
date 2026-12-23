@@ -11,10 +11,10 @@ module RouteScaling
 
   def self.source(count)
     app = File.read(File.join(EXAMPLE, 'app.rb'))
-    route = app[%r{^  get "/api/articles/:slug" do\n.*?^  end\n}m]
+    route = app[%r{^  get DETAIL_ROUTE do\n.*?^  end\n}m]
     raise 'Missing article detail route' unless route
 
-    copies = (1..count).map { |i| route.sub('/api/articles', "/api/v#{i}/articles") }
+    copies = (1..count).map { |i| route.sub('DETAIL_ROUTE', %("/api/v#{i}/articles/:slug")) }
     app.sub(route) { [route, *copies].join("\n") }
   end
 

@@ -16,7 +16,9 @@ const shared = WebAssembly.Module.exports(wasm).some(e => e.name === "new_ruby_s
 assert.deepEqual(services.map(item => item.name), ["execute"]);
 assert.match(services[0].module, /^chiburu:cloudflare\/d1@/);
 if (shared) {
-  assert.equal(imports.some(i => i.module === "chiburu:bridge/v1"), !process.argv.includes("--d1-only"));
+  const bridge = imports.filter(i => i.module === "chiburu:bridge/v1");
+  assert.ok(bridge.some(i => i.name === "fetch-body"));
+  assert.equal(bridge.some(i => i.name !== "fetch-body"), !process.argv.includes("--d1-only"));
 }
 assert.deepEqual(text.map(item => item.name), shared || process.argv.includes("--d1-only") ? [] : [
   "size", "write", "response-body", "characters", "decode-ref", "borrow-ref", "spill-ref", "response-ref", "decode",

@@ -203,7 +203,15 @@ if (process.argv[2]) {
     fills = borrows = 0;
     const bytes = Uint8Array.from({length: size}, (_, i) => (i * 171) & 255);
     const reply = await call("/read", bytes, "application/octet-stream");
-    assert.deepEqual(reply.body, Uint8Array.from([...bytes.slice(0, 3), 124, ...bytes.slice(3), 124, ...bytes]));
+    const expected = Uint8Array.from([...bytes.slice(0, 3), 124, ...bytes.slice(3), 124, ...bytes]);
+    assert.deepEqual(reply.body, expected);
+    assert.equal(fills, size < 64 ? 0 : 1);
+    fills = 0;
+    const request = new Request("https://example.test/read", {method: "POST", body: bytes});
+    const response = await app.fetch(request, {deferBody: true});
+    assert.deepEqual(new Uint8Array(await response.arrayBuffer()), expected);
+    assert.equal(request.bodyUsed, true);
+    assert.equal(request.body.locked, false);
     assert.equal(fills, size < 64 ? 0 : 1);
   }
   // Replacing the original String must not invalidate a pending view,

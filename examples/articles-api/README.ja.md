@@ -53,7 +53,9 @@ POSTには `slug`、`title`、`body` の3つの文字列を指定します。キ
 
 ## 実装と動作確認
 
-Workerは記事作成時に本文を読む前にメディア型を検査し、`application/json` だけを受け付けます。Rackに渡す `CONTENT_TYPE` は、ほかのルートで渡す空の入力も含めて `application/json` に固定します。この条件からコンパイラがフォーム解析を省けます。GETやHEADを送るクライアントがヘッダーを付ける必要はありません。
+Workerは起動時に共有の `app` を作り、リクエストごとにD1を渡します。パスとメディア型はRubyで判定します。記事詳細のGETと405の判定には同じMustermannのルートを使い、どちらでもスラッグを一度だけデコードします。Sinatraがルート選択前に本文をフォームとして読まないよう、Rackミドルウェアの `ArticleInput` が入力を `env["articles.input"]` に移します。
+
+記事作成ルートで `application/json` を確認してから本文を読みます。生成したJSは[遅延読み込み](../../docs/app.ja.md#http-本文を読むタイミング)で受信量を32 KiBに制限します。パスやメディア型の検査で拒否したリクエストの本文は読みません。GETとHEADでは `Content-Type` を省略できます。
 
 `app.rb` は `require "json"` を使います。POSTの本文を `JSON.parse` でHashに変換し、入力項目を検証します。不正なJSONは `JSON::ParserError` を捕まえて400を返します。一覧はD1の行の配列を使い、詳細・作成・エラーはHashを作ります。どの応答も `JSON.generate` でJSON文字列に変換します。
 

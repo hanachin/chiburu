@@ -149,11 +149,11 @@ For a fixed set of permitted Rack input keys, the [compiler assigns a slot to ea
 
 ### Rack input bodies
 
-For `call` and `fetch` with WasmGC and JS strings, the [adapter](../build/request_gc.mjs) encodes each request into a private frame and retains a read-only view of its body. Wasm reserves space for the whole frame. For bodies of 64 bytes or more, it initially receives only the final body byte so Rack can check for a trailing NUL.
+For WasmGC `call` and `fetch`, the [adapter](../build/request_gc.mjs) transfers Rack fields and body separately. JS can skip building a combined buffer. With JS strings enabled and a body of at least 64 bytes, Wasm reserves space for the body and initially receives only the final byte so Rack can check for a trailing NUL.
 
 A Ruby string returned by `rack.input.read` can refer to a range of the body. When Wasm needs the contents, the [input runtime](../src/lazy_input.wat) transfers the remaining bytes once. When a host service such as a form parser needs that range, the adapter can copy it from the [JS snapshot](../build/request_text.mjs) straight into the service frame. Mutations to a service argument cannot affect what Ruby reads after `rewind`.
 
-The [form example](architecture.md#rack-form-parsing) has a 65-byte body. JS reads the full HTTP body. The adapter defers the transfer from JS to the byte array in `RubyState`.
+The [form example](architecture.md#rack-form-parsing) has a 65-byte body. In this example JS reads the full HTTP body first and defers transfer into the byte array in `RubyState`. [On-demand input](app.md#reading-http-bodies) can also defer reading the stream itself.
 
 ```mermaid
 flowchart TD
@@ -169,7 +169,7 @@ flowchart TD
 
 The [input object](../compiler/ruby/host/application.rb) tracks its position independently of which bytes are resident in Wasm. `rewind` only resets the cursor to zero. Storing the string in `env["rack.request.form_vars"]` also leaves the remaining bytes pending. Copying a short slice inline or comparing pending bytes in Wasm can trigger the transfer earlier.
 
-Bodies under 64 bytes and the `handle` and `callBytes` entry points that use canonical WIT frames always transfer the full input up front. The entire body counts toward the frame limit on every path.
+Bodies under 64 bytes transfer in full when read. The `handle` and `callBytes` entry points always transfer complete WIT frames up front. The entire body counts toward the frame limit on every path.
 
 The URL-encoded parser returns bytes tagged as UTF-8 in Ruby. For values longer than 16 bytes, a strict decode that preserves the BOM allows the adapter to pass a JS string reference. Invalid UTF-8 travels as the original bytes.
 

@@ -534,7 +534,7 @@ impl<'a> Emitter<'a> {
                 format!("(global.get $hr{event})"),
             Expr::HandlerValue { event, field, .. } => format!("(global.get $handler{event}_{field})"),
             Expr::RegionValue { event, field: None, .. } => format!("(global.get $region{event})"),
-            Expr::Body => "(global.get $request_body_header)".into(),
+            Expr::Body => "(call $input_body)".into(),
             _ => return None,
         })
     }
@@ -4110,7 +4110,13 @@ fn lower_with_facts<'a>(
     if !e.imports.is_empty() {
         e.host_functions.push_str(&crate::js_string::reader(e.js_strings));
     }
-    let lazy_input = e.needs_request_body && e.js_strings && crate::wasm_compact::request_gc_enabled();
+    let fetch_input = e.needs_request_body && crate::wasm_compact::request_gc_enabled();
+    if fetch_input {
+        e.host_functions.push_str(include_str!("fetch_input.wat"));
+    } else if e.needs_request_body {
+        e.host_functions.push_str("(func $input_body (result i32) (global.get $request_body_header))");
+    }
+    let lazy_input = fetch_input && e.js_strings;
     if lazy_input {
         e.host_functions = e.host_functions
             .replace("(func $string_data ", "(func $string_span ")
@@ -4138,6 +4144,9 @@ fn lower_with_facts<'a>(
 (import "chiburu:bridge/v1" "materialize-body" (func $materialize_body (param i32 i32)))
 (import "chiburu:bridge/v1" "borrow-body" (func $borrow_body (param i32 i32 i32)))
 "#);
+    }
+    if fetch_input {
+        js_imports.push_str(r#"(import "chiburu:bridge/v1" "fetch-body" (func $fetch_body (result i32 i32)))"#);
     }
     js_imports.push_str(e.js_text.imports());
     for (&cell, layout) in &e.storage.declarations {

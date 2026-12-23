@@ -10,15 +10,16 @@ use super::{
 
 const PREFIX: &str = "__chiburu_global:";
 pub(super) const REQUEST_GUARD_MARKER: &str = "__chiburu_global:used";
-const ROLES: [&str; 6] = ["heap", "string_view_next", "string_view_end", "used",
-    "input_start", "input_pending"];
-const MARKERS: [&str; 6] = [
+const ROLES: [&str; 7] = ["heap", "string_view_next", "string_view_end", "used",
+    "input_start", "input_pending", "stream_pending"];
+const MARKERS: [&str; 7] = [
     "__chiburu_global:heap",
     "__chiburu_global:string_view_next",
     "__chiburu_global:string_view_end",
     REQUEST_GUARD_MARKER,
     "__chiburu_global:input_start",
     "__chiburu_global:input_pending",
+    "__chiburu_global:stream_pending",
 ];
 
 pub(crate) fn is_runtime_role(name: &str) -> bool {
@@ -199,10 +200,11 @@ mod tests {
             (global $string_view_end (mut i32) (i32.const 0))
             (global $input_pending (mut i32) (i32.const 0))
             (global $input_start (mut i32) (i32.const 0))
-            (func (export "read") (result i32 i32 i32 i32 i32 i32 i32)
+            (global $stream_pending (mut i32) (i32.const 0))
+            (func (export "read") (result i32 i32 i32 i32 i32 i32 i32 i32)
                 (global.get $used) (global.get $constant) (global.get $string_view_next)
                 (global.get $heap) (global.get $string_view_end)
-                (global.get $input_start) (global.get $input_pending)))"#;
+                (global.get $input_start) (global.get $input_pending) (global.get $stream_pending)))"#;
         let (marked, _) = crate::function_locals::fixture(wat, false, true).unwrap();
         let (plain, _) = crate::function_locals::fixture(wat, false, false).unwrap();
         let (sealed, roles) = seal(&marked).unwrap();

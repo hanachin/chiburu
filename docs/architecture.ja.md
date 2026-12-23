@@ -115,42 +115,43 @@ flowchart TD
 ```mermaid
 sequenceDiagram
     participant C as クライアント
-    participant H as Worker / app.mjs
-    participant W as app.wasm
+    participant W as Worker
+    participant A as 生成 JS
+    participant R as Ruby（WasmGC）
     participant D as D1
-    opt WasmGC（isolate の初期化時に一度）
-        H->>W: 共有インスタンスを作成
+    W->>A: isolate 起動時に instantiate
+    A->>R: 共有インスタンスを作成
+    C->>W: HTTP リクエスト
+    W->>W: 必要な認証と Origin の検査
+    W->>A: app.fetch に Request と今回の bindings を渡す
+    A->>R: new_ruby_state
+    R-->>A: RubyState の参照
+    A->>R: wit_call で Rack 入力、状態、ホスト参照を渡す
+    R->>R: ルートを選び、入力条件を検査
+    opt deferBody を指定し、本文が必要になった場合
+        R->>A: fetch-body に RubyState を渡す
+        A->>A: 上限まで読み、超過したらキャンセル
+        A-->>R: 同じ状態の本文の位置と長さ
     end
-    C->>H: HTTP request
-    alt WasmGC（標準）
-        H->>W: new_ruby_state()
-        W-->>H: RubyState の参照
-        H->>W: Rack の入力、RubyState、今回のホスト参照を渡す
-    else 線形メモリ
-        H->>W: リクエスト専用インスタンスを作成
-        H->>W: Rack の入力を渡す
-    end
-    W->>W: コンパイル済みの call を実行
-    opt WasmGC で JSON を解析する場合
-        W->>H: 位置、長さ、RubyState を渡す
-        H-->>W: 同じ RubyState に結果を書き込む
+    opt JSON を解析する場合
+        R->>A: フレームの位置、長さ、RubyState
+        A-->>R: 同じ状態に結果を書き込む
     end
     opt D1 を使う場合
-        W->>H: WIT 経由でクエリを依頼
-        H->>D: 今回の D1 バインディングで SQL を実行
-        Note over H,W: WasmGC では待機中も別の RubyState で実行できる
-        D-->>H: 結果
-        H-->>W: 結果を渡す
+        R->>A: WIT 経由でクエリを依頼
+        A->>D: 今回のバインディングで SQL を実行
+        Note over A,R: 本文や D1 の待機中も別の RubyState で実行できる
+        D-->>A: 結果
+        A-->>R: 元の RubyState で再開
     end
-    W->>W: 本文を含む応答のバイト数を確認
-    opt 本文に JS 上の文字列がある場合
-        W-->>H: 文字列の参照と挿入位置
-    end
-    W-->>H: ステータス・ヘッダー・残りのバイト列
-    H-->>C: HTTP response
+    R-->>A: ステータス、ヘッダー、本文のバイト列と文字列参照
+    A-->>W: Fetch の Response
+    W-->>C: HTTP 応答
 ```
 
-[記事 API](../examples/articles-api/worker.mjs) は Worker のモジュール直下で `await instantiate(wasm)` を実行します。最初の `fetch` が呼ばれる時点で、共有インスタンスは作成済みです。`fetch` 内で同じモジュールと今回の D1 バインディングを渡すと、ホストはインスタンスを再利用します。RubyState は Rack の呼び出しごとに作成します。
+[記事 API](../examples/articles-api/worker.mjs) は `app` を isolate 内で共有し、呼び出しごとに D1 を渡します。パスの解釈、メディア型の判定、応答の内容は Ruby が決めます。[生成 JS](../build/rack_http.mjs) が Fetch と Rack の間でヘッダーを変換し、HEAD、204、205、304 では応答本文を省きます。HTTP 応答のバイト列は転送済みフレームの範囲をそのまま使い、文字列参照がある場合はその位置に組み込みます。
+
+標準の WasmGC 構成では、`deferBody: true` を指定すると [本文の取得待ち](../src/fetch_input.wat)を RubyState に記録します。アダプターは同じ参照にストリームを対応させます。コンパイル後の処理が本文を必要とすると JSPI で中断し、一度だけ読み取ります。未使用ならストリームをロックしません。入力のサイズ検査を Ruby の実行前に済ませる方法は[アプリの設定](app.ja.md#http-本文を読むタイミング)を参照してください。
 
 Cloudflare はリクエストを受けてから新しい isolate を起動することもあります。この場合、初回応答にはモジュールの評価時間も含まれます。インスタンスの作成は [Worker の起動時間の上限](https://developers.cloudflare.com/workers/platform/limits/#worker-startup-time)に含まれます。
 
@@ -274,7 +275,7 @@ request.POST       # => {"tags" => ["Ruby", "Wasm"], "title" => "沖縄 & Ruby"}
 
 - Ruby オブジェクトのデータと入出力フレームを置くバイト配列
 - JS 文字列を使う場合の[型付き参照フィールド](strings.ja.md#wasmgc-での文字列の保持)
-- ヒープの割り当て位置、転送を保留した本文の開始位置と長さ、Rack の入口を一度だけ通すためのフラグ
+- ヒープの割り当て位置、本文の読み込み待ち、転送を保留した本文の開始位置と長さ、Rack の入口を一度だけ通すためのフラグ
 
 `app.mjs` は Rack の呼び出しごとに新しい状態を作り、`wit_call(p, n, state, host)` に渡します。`host` は、このアプリが使う外部サービスだけを渡す `externref` です。たとえば記事 API では D1、Sinatra ブログでは D1 と Cloudflare Access が入ります。外部サービスを使わない場合は `null` を渡します。RubyState にこの参照を保存するフィールドはありません。D1 の待機中は JSPI が呼び出しを中断し、再開するときに同じ状態とホストの組み合わせを引き継ぎます。
 
@@ -283,7 +284,7 @@ request.POST       # => {"tags" => ["Ruby", "Wasm"], "title" => "沖縄 & Ruby"}
 | Wasm 内の処理 | 追加の引数 |
 |---|---|
 | 純粋な計算、標準 String Builtins | なし |
-| ヒープ操作、[文字列の転送](strings.ja.md#string-の操作と入出力)、正規表現、JSON、URI、クエリ、multipart の処理 | `state` |
+| ヒープ操作、本文の取得、[文字列の転送](strings.ja.md#string-の操作と入出力)、正規表現、JSON、URI、クエリ、multipart の処理 | `state` |
 | 現在時刻の取得など、スカラー値を返す外部サービス | `host` |
 | D1、Access、タイムスタンプなど、WIT フレームで結果を返す外部サービス | `state` と `host` |
 

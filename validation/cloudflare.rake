@@ -83,7 +83,7 @@ namespace :check do
         RackRelease.build(File.join(fixture, "#{name}.rb"), File.join(build, name), environment: env)
       end
       sh({'BUNDLE_GEMFILE' => gemfile}, ENV.fetch('NODE', 'node'), File.join(fixture, 'check.mjs'), *releases)
-      sh ENV.fetch('NODE', 'node'), File.join(fixture, 'worker.mjs')
+      sh ENV.fetch('NODE', 'node'), File.join(fixture, 'worker.mjs'), releases.first
     end
   end
 
@@ -166,6 +166,13 @@ namespace :check do
                                   environment: {'CHIBURU_BUILD_OPTIONS' => JSON.generate(request_field_names: names)})
       node = ENV.fetch('NODE', 'node')
       sh node, File.join(fixture, 'check.mjs'), release
+      if ENV['CHIBURU_REQUEST_GC'] != '0'
+        sh node, File.join(fixture, 'input.mjs'), release
+        bytes = RackRelease.build(File.join(fixture, 'app.rb'), File.join(dir, 'byte-headers'),
+                                  environment: {'CHIBURU_JS_STRINGS' => '0',
+                                                'CHIBURU_BUILD_OPTIONS' => JSON.generate(request_field_names: names)})
+        sh node, File.join(fixture, 'input.mjs'), bytes
+      end
       open_release = RackRelease.build(File.join(fixture, 'app.rb'), File.join(dir, 'open-headers'),
                                        environment: {'CHIBURU_BUILD_OPTIONS' => JSON.generate(capture: {})})
       sh node, File.join(fixture, 'check.mjs'), open_release, '--open'

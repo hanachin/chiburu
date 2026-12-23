@@ -12,12 +12,6 @@ export function stringRuntime(exports, readFrame, transfers) {
     if (!value) transfers.set(state, value = {});
     return value;
   }
-  function snapshot(io, bytes, base, size) {
-    // Only the adapter's own immutable encoding can be borrowed. Never
-    // retain the caller's input to callBytes or a mutable Request body.
-    io.body = bytes.subarray(bytes.length - size);
-    io.start = base + bytes.length - size;
-  }
   function materialize(start, size, state) {
     const input = transfers.get(state);
     if (start !== input?.start || size !== input.body.length - 1) throw Error("invalid body transfer");
@@ -60,7 +54,7 @@ export function stringRuntime(exports, readFrame, transfers) {
   }
   const bridge = {measure, write, "trim-ref": trimText, "decode-ref": decode, "substitute-ascii": substitute, reserve, offer,
     "materialize-body": materialize, "borrow-body": borrow};
-  return {bridge, snapshot};
+  return {bridge};
 }
 
 // WIT frame layout and HTTP response ownership belong to the invocation.
@@ -76,13 +70,14 @@ export function bindText(wasm, state) {
   function fields(base = 0, length = 0) {
     let pending;
     return {
-      keep, measured,
+      keep, measured, referenced: 0,
       lookup(bytes, offset) {
         if (offset === undefined) return bytes;
         if (!Number.isSafeInteger(offset) || offset < 0 || offset + 4 + bytes > length) throw Error("WIT text bounds");
         return {text: wasm.get_text(base + offset, state), bytes};
       },
       place(offset, entry) {
+        this.referenced += entry.bytes;
         entry.offset = offset;
         (pending ??= []).push(entry);
         return entry.bytes | (entry.bytes === entry.text.length ? 0x40000000 : 0);

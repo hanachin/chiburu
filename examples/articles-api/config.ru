@@ -10,5 +10,5 @@ require "chiburu/cloudflare"
 require_relative "app"
 
 use Cloudflare::Rack, d1: ["DB"]
-# The Chiburu stack is configured here; the Worker handles HEAD response bodies.
+use ArticleInput
 run defined?(Chiburu) ? ArticlesAPI.new! : ArticlesAPI

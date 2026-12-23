@@ -13,10 +13,17 @@ const db = new DatabaseSync(":memory:");
 db.exec("CREATE TABLE posts (email TEXT, form TEXT)");
 
 let rackCalls = 0;
-const worker = createWorker(wasm, async (...args) => {
-  rackCalls++;
-  return instantiate(...args);
-});
+// Count entries, including any erroneous entry before the Worker gate.
+const {promising} = WebAssembly;
+WebAssembly.promising = fn => {
+  const enter = promising(fn);
+  return (...args) => {
+    rackCalls++;
+    return enter(...args);
+  };
+};
+const worker = createWorker(await instantiate(wasm));
+WebAssembly.promising = promising;
 const origin = "https://blog.example.com";
 const audience = "expected-audience";
 const email = "editor@example.com";

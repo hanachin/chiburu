@@ -41,8 +41,21 @@ try {
     if (email) assert.deepEqual(html.match(/editor-\d+@example\.org/g), [email]);
     else assert.equal(html, "Access required");
   }
+  // One shared app, distinct per-fetch identities. Supplying a binding
+  // object must not inherit an identity from instantiate, even if empty.
+  const app = await instantiate(module, {accessIdentity: {email: "default@example.org"}});
+  const visit = async (bindings, email) => {
+    const response = await app.fetch(new Request("https://blog.example/admin/posts/new"), {bindings});
+    assert.equal(response.status, email ? 200 : 403);
+    const html = await response.text();
+    if (email) assert.deepEqual(html.match(/[a-z0-9-]+@example\.org/g), [email]);
+    else assert.equal(html, "Access required");
+  };
+  await Promise.all([visit({}, null), visit(undefined, "default@example.org"),
+    visit({accessIdentity: {email: "one@example.org"}}, "one@example.org"),
+    visit({accessIdentity: {email: "two@example.org"}}, "two@example.org")]);
   assert.equal(count, 1);
-  console.log("One instance: 12 authenticated and 6 anonymous Access requests isolated");
+  console.log("One instance: suspended and per-fetch Access identities isolated");
 } finally {
   stop();
 }

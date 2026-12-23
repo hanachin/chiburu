@@ -4,7 +4,7 @@
 
 D1に保存した記事を公開し、Cloudflare Accessで認証した編集者が投稿を作成できます。`config.ru` がRackアプリの入口です。`Gemfile.lock` でSinatraと依存Gemのバージョンを固定しています。
 
-Workerは管理画面のPOSTで `application/x-www-form-urlencoded` または `multipart/form-data` の本文を最大32 KiBまで渡します。multipartの `Content-Type` には境界パラメーターを含めます。Rackが初めてmultipartのフォームを要求したときに、生成したJSがUTF-8のテキストフィールドを解析します。Rackはフィールドの順序と重複を受け取り、フォームの展開とキャッシュを行います。
+管理画面のPOSTでは、WorkerがAccessとOriginを検査し、`application/x-www-form-urlencoded` と `multipart/form-data` を受け付けます。生成したJSが本文を最大32 KiBまで読み、実測したバイト数を `CONTENT_LENGTH` としてRackに渡します。multipartの `Content-Type` には境界パラメーターを含めます。Rackが初めてmultipartのフォームを要求したときに、生成したJSがUTF-8のテキストフィールドを解析します。Rackはフィールドの順序と重複を受け取り、フォームの展開とキャッシュを行います。
 
 一覧の検索語と投稿フォームはRackが解析し、アプリはSinatraの `params` から値を取得します。`/?q=沖縄` は題名または本文に「沖縄」を含む最新3件を表示します。`q` が空なら最新3件を表示します。同じ名前の単一値を複数送ると最後の値が使われ、クエリとフォームで同名ならフォームの値が優先されます。壊れたパーセント表記は400、必須項目の空欄や無効なUTF-8は422です。
 

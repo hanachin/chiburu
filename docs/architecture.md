@@ -115,42 +115,43 @@ Before deployment, Chiburu checks the mutable runtime globals and removes their 
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant H as Worker / app.mjs
-    participant W as app.wasm
+    participant W as Worker
+    participant A as Generated JS
+    participant R as Ruby (WasmGC)
     participant D as D1
-    opt WasmGC (once at isolate startup)
-        H->>W: Create the shared instance
+    W->>A: instantiate at isolate startup
+    A->>R: Create the shared instance
+    C->>W: HTTP request
+    W->>W: Check authentication and Origin where required
+    W->>A: app.fetch with Request and per-call bindings
+    A->>R: new_ruby_state
+    R-->>A: RubyState reference
+    A->>R: wit_call with Rack input, state and host binding
+    R->>R: Route and validate the request
+    opt deferBody enabled and the route needs the body
+        R->>A: fetch-body with RubyState
+        A->>A: Read up to the limit and cancel on overflow
+        A-->>R: Body offset and length in the same state
     end
-    C->>H: HTTP request
-    alt WasmGC (default)
-        H->>W: new_ruby_state()
-        W-->>H: RubyState reference
-        H->>W: Pass Rack inputs, RubyState and the host binding
-    else Linear memory
-        H->>W: Create a request-local instance
-        H->>W: Pass Rack inputs
-    end
-    W->>W: Run compiled call logic
-    opt Parse JSON with WasmGC
-        W->>H: Pass frame offset, length and RubyState
-        H-->>W: Write the result into the same RubyState
+    opt Parse JSON
+        R->>A: Frame offset, length and RubyState
+        A-->>R: Write the result into the same state
     end
     opt Database access
-        W->>H: Request a query via WIT
-        H->>D: Execute SQL with this request's D1 binding
-        Note over H,W: WasmGC can run another RubyState while this call waits
-        D-->>H: Result
-        H-->>W: Pass the result back
+        R->>A: Request a query via WIT
+        A->>D: Execute SQL with this request's binding
+        Note over A,R: Other states can run while awaiting a body or D1
+        D-->>A: Result
+        A-->>R: Resume the original RubyState
     end
-    W->>W: Check the size of the full response in bytes
-    opt Body includes text held by JavaScript
-        W-->>H: Text references and insertion points
-    end
-    W-->>H: Status, headers and remaining bytes
-    H-->>C: HTTP response
+    R-->>A: Status, headers, body bytes and text references
+    A-->>W: Fetch Response
+    W-->>C: HTTP response
 ```
 
-The [articles API](../examples/articles-api/worker.mjs) runs `await instantiate(wasm)` at Worker module scope. The shared instance is ready before the first `fetch` handler runs. Inside `fetch`, passing the same module with the current D1 binding reuses the instance. Each Rack call gets a fresh RubyState.
+The [articles API](../examples/articles-api/worker.mjs) shares one `app` per isolate and passes D1 on each call. Ruby interprets the path, checks the media type and chooses the response. The [generated JS](../build/rack_http.mjs) maps headers between Fetch and Rack and omits the body for HEAD, 204, 205 and 304. It uses byte ranges from the transferred response frame and inserts any text references at the specified positions.
+
+With WasmGC, `deferBody: true` records a [pending body read](../src/fetch_input.wat) in RubyState. The adapter associates the stream with that same reference. When the compiled code needs the body, JSPI suspends execution for a single read of the full stream. If the body is unused, the stream stays unlocked. See [reading HTTP bodies](app.md#reading-http-bodies) for enforcing size limits before Ruby runs.
 
 Cloudflare can start a new isolate in response to a request. In that case the first response includes module evaluation time. Creating the instance counts toward the [Worker startup time limit](https://developers.cloudflare.com/workers/platform/limits/#worker-startup-time).
 
@@ -274,7 +275,7 @@ With [WasmGC instance sharing](development.md#wasmgc-instance-sharing), the [hos
 
 - a packed byte array for Ruby object data and I/O frames,
 - [typed reference fields](strings.md#storing-text-in-wasmgc) when JS strings are enabled, and
-- runtime values including the heap cursor, the start and length of any deferred input, and a flag that limits Rack entry to one call per state.
+- runtime values including the heap cursor, a pending stream flag, the start and length of any deferred input, and a flag that limits Rack entry to one call per state.
 
 For each Rack call, `app.mjs` passes a fresh state to `wit_call(p, n, state, host)`. The `host` argument is an `externref` containing only the external services the app uses. The articles API receives D1. The Sinatra blog receives D1 and Cloudflare Access. Apps without external services receive `null`. RubyState has no field for this binding. When JSPI suspends a call waiting for D1, the suspended stack retains the pair so calls can resume in any order.
 
@@ -283,7 +284,7 @@ The [compiler](../src/wasm_compact/request_gc.rs) propagates each operation's pa
 | Operation in Wasm | Additional arguments |
 |---|---|
 | Pure computations and standard String Builtins | None |
-| Heap access, [text transfer](strings.md#string-operations-and-io), regexp, JSON, URI, query and multipart processing | `state` |
+| Heap access, body reads, [text transfer](strings.md#string-operations-and-io), regexp, JSON, URI, query and multipart processing | `state` |
 | External services returning scalar values, such as a clock reading | `host` |
 | External services returning WIT frames, including D1, Access and timestamps | `state` and `host` |
 

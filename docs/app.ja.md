@@ -69,12 +69,19 @@ CHIBURU_URI_HOST=1 APP="$app_dir/config.ru" BUILD_DIR="$app_dir/build" \
 
 ## Cloudflare Workers で動かす
 
-Worker から生成した `app.mjs` の `instantiate` に Wasm モジュールを渡します。戻ってきたアプリの `app.fetch(request)` が HTTP 応答を返します。データベースを使う場合は、リクエストの D1 バインディングも `instantiate` に渡します。Worker の起動手順と設定例は以下を参照してください。
+Worker から生成した `app.mjs` の `instantiate` に Wasm モジュールを渡します。戻ってきたアプリの `app.fetch(request)` が HTTP 応答を返します。データベースを使う場合は、リクエストの D1 バインディングを `app.fetch(request, {bindings: {databases: {DB: env.DB}}})` として渡します。Worker の起動手順と設定例は以下を参照してください。
 
 - [ローカルで Worker を起動する](../examples/sinatra-blog/README.ja.md#cfでworkerを起動する)
 - [D1 を接続する](cloudflare-d1.ja.md)
 
 Ruby の実行状態はリクエストごとに作ります。リクエストをまたいで保存するデータには D1 などを使います。
+
+### HTTP 本文を読むタイミング
+
+既定では `app.fetch` が本文を読み終えてから Rack を呼びます。`bodyLimit` は本文の上限バイト数です。上限を超えるとストリームをキャンセルし、413 を返します。`onBodyTooLarge` で応答を指定できます。Rack 入力フレーム全体の上限は 1 MiB です。
+
+- **先に長さを確定する**　`{bodyLimit: 32768, measuredLength: true}` は受信バイト数を `CONTENT_LENGTH` に設定します。[ブログ](../examples/sinatra-blog/worker-runtime.mjs)は Access と Origin の検査後にこの方法でフォームを渡します。
+- **必要になってから読む**　WasmGC と JSPI を使う場合、`{bodyLimit: 32768, deferBody: true}` で Ruby が本文を必要とするまで読み込みを遅らせられます。最初に全体を読み、その後の `rewind` では保存したバイト列を使います。`body` や `measuredLength` と併用できません。本文を使わない経路ではサイズも検査しません。WasmGC または JSPI が使えない場合は先に本文を読みます。上限超過を必ず副作用より先に検出したい場合は既定の読み方を使ってください。
 
 ## ビルドが止まったら
 

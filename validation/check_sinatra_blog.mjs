@@ -55,7 +55,7 @@ async function createSqliteHarness() {
   }};
   const origin = "https://blog.example.com";
   const env = {ACCESS_AUD: "blog", ADMIN_ORIGIN: origin, DB};
-  const worker = createWorker(wasm, instantiate);
+  const worker = createWorker(await instantiate(wasm));
   return {
     origin,
     failD1() { d1Unavailable = true; },

@@ -53,7 +53,9 @@ POST accepts three strings, `slug`, `title`, and `body`, in any key order. A slu
 
 ## Implementation and checks
 
-The Worker accepts only `application/json` for article creation. It checks the media type before reading the body and passes the normalized type to Rack. The Worker also sets `CONTENT_TYPE` to `application/json` for empty input streams on other routes. This lets the compiler rule out form parsing. Clients can omit the header on GET and HEAD.
+The Worker creates a shared `app` at startup and supplies D1 per request. Ruby checks the path and media type. The GET handler and the 405 check share a Mustermann route so that both decode the slug exactly once. Sinatra normally looks for form parameters before selecting a route. The `ArticleInput` Rack middleware moves the stream to `env["articles.input"]` so that only the JSON handler reads it.
+
+The creation route checks for `application/json` before reading. The generated adapter [reads on demand](../../docs/app.md#reading-http-bodies) and enforces a 32 KiB limit. Requests rejected by the path or media type check leave the stream untouched. Clients can omit `Content-Type` on GET and HEAD.
 
 `app.rb` uses `require "json"`, parses POST bodies with `JSON.parse`, and checks the resulting hash. It catches `JSON::ParserError` and returns 400. The list uses an array of D1 rows. Create, detail, and error responses use hashes. `JSON.generate` serializes each response.
 

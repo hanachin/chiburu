@@ -69,12 +69,19 @@ CHIBURU_URI_HOST=1 APP="$app_dir/config.ru" BUILD_DIR="$app_dir/build" \
 
 ## Run on Cloudflare Workers
 
-In your Worker, pass the Wasm module to `instantiate` from the generated `app.mjs`. Call `app.fetch(request)` for an HTTP response. If the app uses D1, pass the request's database bindings to `instantiate`.
+In your Worker, pass the Wasm module to `instantiate` from the generated `app.mjs`. Call `app.fetch(request)` for an HTTP response. For D1, use `app.fetch(request, {bindings: {databases: {DB: env.DB}}})`.
 
 - [Run the Worker locally](../examples/sinatra-blog/README.md#run-the-worker-with-cf)
 - [Connect D1](cloudflare-d1.md)
 
 Each request gets its own Ruby execution state. Use D1 or another persistent service to keep data across requests.
+
+### Reading HTTP bodies
+
+By default, `app.fetch` reads the body before entering Rack. Set `bodyLimit` in bytes. If exceeded, the adapter cancels the stream and returns 413. Supply `onBodyTooLarge` to customize the response. The entire Rack input frame is limited to 1 MiB.
+
+- **Measure first.** With `{bodyLimit: 32768, measuredLength: true}`, the adapter sets `CONTENT_LENGTH` to the bytes received. The [blog](../examples/sinatra-blog/worker-runtime.mjs) uses this for forms after checking Access and Origin.
+- **Read on demand.** With WasmGC and JSPI, `{bodyLimit: 32768, deferBody: true}` delays the read until Ruby needs the body. The adapter reads the whole stream once and reuses the bytes on `rewind`. This option is incompatible with `body` and `measuredLength`. Routes that ignore the body skip the size check. Without WasmGC or JSPI the adapter reads eagerly. Use the default mode when the limit must be enforced before any side effects.
 
 ## Troubleshoot a build
 
