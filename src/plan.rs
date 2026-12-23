@@ -468,9 +468,10 @@ fn rename_hash_action(
         }
         Action::LastArray { array, .. } | Action::PopArray { array, .. } | Action::ShiftArray { array, .. }
         | Action::CompactArray { array, .. } => rename_value(array, labels),
-        Action::ArrayAt { array, index, .. } => {
-            rename_value(array, labels);
-            rename_value(index, labels);
+        Action::StoreField { row: a, value: b, .. }
+        | Action::ArrayAt { array: a, index: b, .. } => {
+            rename_value(a, labels);
+            rename_value(b, labels);
         }
         Action::JoinArray { array, separator, .. } => {
             rename_value(array, labels);

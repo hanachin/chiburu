@@ -74,6 +74,9 @@ pub(crate) fn snapshot(m: &Machine, value: Value) -> Result<(Value, Action), Fai
     let event = arena.nodes.len() as u32;
     let types = expr::types(&value).ok_or("ordered result needs a represented type")?;
     let captured = arena.fresh(Expr::Snapshot { event, value: value.clone(), frozen: false }, types);
+    if let Some(shape) = crate::arrays::objects::live::shape(&arena, &value) {
+        crate::arrays::objects::live::bind(&mut arena, &captured, shape);
+    }
     Ok((captured, Action::Snapshot { event, value }))
 }
 

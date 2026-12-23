@@ -1,6 +1,7 @@
 //! State crossing the back edge of an ordered Ruby block. The first analysis
 //! finds candidate locations. The ordered analysis must prove the proposed
 //! domains on every exit, including the paths that run an ensure and raise.
+use crate::arrays::objects::live;
 use crate::instance_projection::{slot, slot_presence, slot_value};
 use super::{Action, Expr, Machine, Node, R, State, Types, Value, expr};
 use crate::{plan::Plan, runtime_hashes::{Allocation, collection_slot}};
@@ -39,6 +40,7 @@ impl Location {
 struct Domain {
     types: Types,
     encoding: Option<expr::Encoding>,
+    shape: Option<live::Shape>,
 }
 
 // A virtual field has a stable owner, but neither its payload nor its
@@ -125,16 +127,20 @@ impl Changes {
         let new = slot_value(new);
         if let (Some(a), Some(b)) = (expr::types(&initial), expr::types(new)) {
             let domain = a.union(b);
-            if domain.subset(Types::OPTIONAL_BYTES.union(Types::BOOL).union(Types::INT)) {
+            if domain.subset(Types::OPTIONAL_BYTES.union(Types::BOOL).union(Types::INT))
+                || domain.subset(Types::INSTANCE.union(Types::NIL))
+            {
                 let arena = m.expressions.borrow();
+                let shape = live::shape(&arena, &initial).or_else(|| live::shape(&arena, new));
                 let field = self.slots.entry(location).or_insert_with(|| Field {
                     domain: Domain {
-                        types: a, encoding: (a == Types::BYTES).then(|| arena.encoding(&initial)).flatten(),
+                        types: a, shape, encoding: (a == Types::BYTES).then(|| arena.encoding(&initial)).flatten(),
                     },
                     initial,
                     presence: (presence != Value::Bool(true)).then_some(presence),
                 });
                 field.domain.types = field.domain.types.union(b);
+                field.domain.shape = field.domain.shape.or(shape);
                 if field.domain.encoding != arena.encoding(new) { field.domain.encoding = None; }
             }
         }
@@ -167,12 +173,16 @@ impl Changes {
 }
 
 fn operand(m: &Machine, event: u32, field: usize, domain: Domain) -> R<Value> {
-    let Domain { types, encoding } = domain;
+    let Domain { types, encoding, shape } = domain;
+    if types.contains(Types::INSTANCE) && (!types.subset(Types::INSTANCE.union(Types::NIL)) || shape.is_none()) {
+        return Err("iterator needs a stable instance layout".into());
+    }
     let mut arena = m.expressions.borrow_mut();
     let value = arena.fresh(Expr::HandlerValue {
         event, field: field.try_into().map_err(|_| "too many iterator state slots")?,
         joined_string: false, shared_heap_read: true, encoding, modes: None, element: None,
     }, types);
+    if let Some(shape) = shape { live::bind(&mut arena, &value, shape); }
     if types == Types::INT {
         // check_integers discharges this assumption on every outgoing edge.
         return Ok(arena.apply(expr::PureOp::BoundedInteger {
@@ -182,7 +192,7 @@ fn operand(m: &Machine, event: u32, field: usize, domain: Domain) -> R<Value> {
     Ok(value)
 }
 
-const PRESENCE: Domain = Domain { types: Types::BOOL, encoding: None };
+const PRESENCE: Domain = Domain { types: Types::BOOL, encoding: None, shape: None };
 
 impl Field {
     // Keep the two projections independent. Unobserved presence can be
@@ -242,13 +252,14 @@ impl Carry {
     // finite set of locations and type bits and only forgets encodings.
     // Neither a back-edge value nor its presence replaces the entry value.
     pub fn widen(&mut self, m: &mut Machine, entry: &State, plan: &Plan) -> R<bool> {
-        if !self.has_fields() { return Ok(false); }
+        let initialized = self.has_fields();
         let mut next = Changes::default();
         next.observe(m, entry, plan);
         let mut changed = false;
         for (location, observed) in next.slots {
             if let Some(field) = self.slots.get_mut(&location) {
                 let types = field.domain.types.union(observed.domain.types);
+                field.domain.shape = field.domain.shape.or(observed.domain.shape);
                 changed |= types != field.domain.types;
                 field.domain.types = types;
                 if field.domain.encoding.is_some() && field.domain.encoding != observed.domain.encoding {
@@ -263,8 +274,10 @@ impl Carry {
         if changed {
             // Only the stable transfer is emitted. Keep any collection
             // allocations that precede the initial scalar assignments.
-            debug_assert!(matches!(self.before.last(), Some(Action::HandlerValues { .. })));
-            self.before.pop();
+            if initialized {
+                debug_assert!(matches!(self.before.last(), Some(Action::HandlerValues { .. })));
+                self.before.pop();
+            }
             self.initialize(m)?;
         }
         Ok(changed)
@@ -284,7 +297,7 @@ impl Carry {
         }
         if store_argument {
             let encoding = child.expressions.borrow().encoding(argument);
-            let input = operand(child, event, values.len(), Domain { types: Types::BYTES, encoding })?;
+            let input = operand(child, event, values.len(), Domain { types: Types::BYTES, encoding, shape: None })?;
             values.push(std::mem::replace(argument, input));
             crate::runtime_hashes::mark_escape(child, argument);
         }
@@ -314,6 +327,7 @@ impl Carry {
             let value = slot_value(&field).clone();
             if !expr::types(&value).is_some_and(|ty| ty.subset(domain.types))
                 || domain.encoding.is_some_and(|enc| m.expressions.borrow().encoding(&value) != Some(enc))
+                || (value != Value::Nil && live::shape(&m.expressions.borrow(), &value) != domain.shape)
                 || state.aliases.contains_key(&value)
             {
                 return Err("iterator state escapes its carried domain".into());

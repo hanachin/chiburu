@@ -296,6 +296,7 @@ impl Uses {
                 return;
             }
             Delete { hash: a, key: b, .. } | JoinArray { array: a, separator: b, .. }
+            | StoreField { row: a, value: b, .. }
             | ArrayAt { array: a, index: b, .. } | ReplaceString { target: a, source: b } => {
                 self.escape(a);
                 return self.escape(b);

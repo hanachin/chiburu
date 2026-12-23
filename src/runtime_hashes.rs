@@ -129,6 +129,7 @@ pub enum Action {
         array: Value,
         index: Value,
     },
+    StoreField { row: Value, index: usize, value: Value },
     PopArray {
         event: u32,
         array: Value,

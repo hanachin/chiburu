@@ -353,6 +353,22 @@ When `map` produces independent instance graphs with a common layout, [object ro
 
 An indexed read reconstructs the graph in the analyzer. All aliases of the array identify the element by its [position](../src/arrays/objects/positions.rs). For two entries, `rows[-1]` and `rows[1]` are the same object. The objects at `rows[0]` and `rows[1]` remain distinct even when their fields are equal. Subsequent maps and reductions account for edits and identity comparisons on previously read elements. For scalar callbacks the analyzer can omit a runtime branch when it proves that the calculation at an observed position is the ordinary calculation for that element.
 
+When an element selected by `each` remains visible after the loop, [runtime references](../src/arrays/objects/live.rs) preserve its identity.
+
+```ruby
+posts = rows.map { |row| Post.new(row) }
+chosen = nil
+posts.each { |post| chosen = post if post.slug == key }
+chosen.rename('selected') if chosen
+posts.map { |post| post.title }
+```
+
+The row address varies at runtime. The analyzer knows the node within that row, its class, field offsets and links, including cycles. Equal field values in different rows denote distinct objects. A parent and its child also have distinct identities within a row.
+
+References returned by `break` or a method return, or copied into another array by `map`, follow the same rules. When several positions refer to the same element, a write through any of them changes the original object. Nullable fields have separate storage so that a present object with a nil field remains distinguishable from a missing element.
+
+Each independently assignable field gets its own slot. The compiler reuses existing rows when they already meet this condition. For elements previously read by index it preserves earlier scalar reads and redirects object aliases to the same storage. [Loop analysis](../src/host_each/carry.rs) checks the zero-trip input and the references carried by each exit. Compilation declines incompatible layouts, changes to graph links and assignments outside the represented field types.
+
 ```ruby
 rows = fields.map { |s| Entry.new(s) }
 total = 0

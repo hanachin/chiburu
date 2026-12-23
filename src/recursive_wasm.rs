@@ -543,7 +543,7 @@ fn native_action_globals(action: &crate::runtime_hashes::Action, globals: &mut B
         | Action::PopArray { event, .. } | Action::ShiftArray { event, .. } | Action::CompactArray { event, .. } => (Some(*event), &[]),
         Action::FreezeString { event, .. } => (*event, &[]),
         Action::ReplaceString { .. } | Action::RetagString { .. }
-        | Action::Clear { .. } | Action::FreezeCollection { .. } => (None, &[]),
+        | Action::StoreField { .. } | Action::Clear { .. } | Action::FreezeCollection { .. } => (None, &[]),
     };
     if let Some(event) = event {
         globals.insert(format!("hr{event}"));

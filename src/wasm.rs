@@ -1383,6 +1383,11 @@ impl<'a> Emitter<'a> {
             Expr::CollectionFrozen { value } => {
                 format!("(call $bool (i32.and (i32.shr_u (i32.load {}) (i32.const 8)) (i32.const 1)))", self.value(&value)?)
             }
+            Expr::InstanceView { row, .. } => self.value(&row)?,
+            Expr::LoadField { row, index } => {
+                self.needs_arrays = true;
+                format!("(call $array_item {} (i32.const {index}))", self.value(&row)?)
+            }
             Expr::SamePointer { left, right } => format!(
                 "(call $bool (i32.eq {} {}))", self.value(&left)?, self.value(&right)?,
             ),
@@ -3282,6 +3287,12 @@ impl<'a> Emitter<'a> {
                     code.push_str(&format!("(call $runtime_shared_array_push {array} {item})"));
                 }
                 Ok(code)
+            }
+            Action::StoreField { row, index, value } => {
+                self.needs_arrays = true;
+                let base = self.value(row)?;
+                let stored = self.value(value)?;
+                Ok(format!("(call $array_put {base} (i32.const {index}) {stored})"))
             }
             Action::ArrayAt { event, array, index } => {
                 let array = self.value(array)?;

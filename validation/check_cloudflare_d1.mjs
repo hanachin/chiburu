@@ -71,6 +71,7 @@ async function call(app, path, query = "", body = "") {
 
 const left = databaseAdapter("沖縄");
 const right = databaseAdapter("another database");
+const nullable = databaseAdapter(null);
 try {
   const app = await instantiate(wasm, {databases: {DB: left.binding}});
   const other = await instantiate(wasm, {databases: {DB: right.binding}});
@@ -102,8 +103,15 @@ try {
   assert.deepEqual(await call(app, "/copy", "1"), [200, "1:沖縄:true:kept"]);
   assert.deepEqual(await call(app, "/copy", "2"), [200, "2:second:true:kept"]);
   assert.deepEqual(await call(app, "/copy", "999"), [404, "missing"]);
-  console.log(JSON.stringify({passed: 13, imports, sqlite_calls: left.calls, isolation: true}));
+  assert.deepEqual(await call(app, "/models", "2"), [200, "沖縄|selected|new note"]);
+  assert.deepEqual(await call(app, "/models", "999"), [200, "沖縄|second|new note"]);
+  assert.deepEqual(await call(other, "/models", "1"), [200, "selected|second"]);
+  const withNull = await instantiate(wasm, {databases: {DB: nullable.binding}});
+  assert.deepEqual(await call(withNull, "/models", "2"), [200, "|selected"]);
+  assert.deepEqual(await call(withNull, "/models", "1"), [200, "selected|second"]);
+  console.log(JSON.stringify({passed: 18, imports, sqlite_calls: left.calls, isolation: true}));
 } finally {
   left.close();
   right.close();
+  nullable.close();
 }

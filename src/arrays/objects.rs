@@ -1,6 +1,7 @@
 //! Runtime-length maps whose elements have a fixed private object graph.
-//! Only leaf values cross into Wasm. Rebuild the Ruby identities lazily on
-//! indexed reads, with one cache per Array shared by all its aliases.
+//! Indexed reads rebuild the identities lazily. Ordered loops use reference
+//! storage. All aliases of an Array share one cache across this transition.
+pub(crate) mod live;
 pub(super) mod positions;
 use super::*;
 use std::{collections::BTreeMap, rc::Rc};
@@ -34,7 +35,7 @@ impl Layout {
     pub(super) fn scan_field(&self) -> Option<(&str, &str, Option<PureOp>)> {
         let [object] = self.objects.as_slice() else { return None };
         let [(name, Field::Column { bound, .. })] = object.fields.as_slice() else { return None };
-        (!object.frozen).then_some((&object.class, name, *bound))
+        (!object.frozen && self.column.is_some()).then_some((&object.class, name, *bound))
     }
 
     pub(super) fn after_scan(&self, mode: Option<Encoding>, range: Option<PureOp>) -> Self {
@@ -71,7 +72,9 @@ impl Layout {
                         Field::Constant(value.clone()),
                     _ => {
                         let ty = expr::types(value)?;
-                        if !matches!(ty, Types::INT | Types::BYTES | Types::BOOL) { return None; }
+                        if ty == Types(0) || !ty.subset(Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL)) {
+                            return None;
+                        }
                         let bound = if ty == Types::INT {
                             let (lo, hi) = arena.integer_interval(value, 64)?;
                             if lo < crate::integer_limits::MINIMUM || hi > crate::integer_limits::MAXIMUM { return None; }
@@ -162,7 +165,10 @@ pub(crate) fn pack(m: &mut Machine, array: Value, parameter: ExprId, state: Stat
         // input cannot serve as the presence test for an object row.
         layout.column = input;
         array
-    } else if let [item] = items.as_slice() {
+    } else if items.len() == 1 && items[0].nil_known() == Some(false) {
+        // A nullable field needs a row of its own: a missing element and
+        // a present element whose only field is nil are different.
+        let item = &items[0];
         layout.column = Some((expr::types(item).ok_or("invalid object column")?,
             m.expressions.borrow().encoding(item)));
         if matches!(item, Value::Dynamic { id, .. } if *id == parameter)
@@ -300,6 +306,7 @@ pub(crate) fn fold_input(m: &mut Machine, receiver: &Value)
     let Value::Record(kind, parts) = receiver else { return None };
     if kind.as_ref() != KIND { return None; }
     let [rows @ Value::Dynamic { id, .. }, cache] = parts.as_slice() else { return None };
+    if !m.state.object(cache).ok()?.data.is_empty() { return None; }
     let layout = m.expressions.borrow().object_rows.get(id)?.clone();
     let (ty, encoding) = layout.column.unwrap_or((Types::ARRAY, None));
     let (parameter, row) = formal(m, ty, encoding, false);
@@ -316,7 +323,13 @@ pub(crate) fn send(m: &mut Machine, receiver: &Value, name: &str, args: &[Value]
     let [rows @ Value::Dynamic { id, .. }, cache] = parts.as_slice() else { unreachable!() };
     let layout = m.expressions.borrow().object_rows.get(id).cloned().ok_or("missing object row layout")?;
     verify(m, "Array", name, implicit)?;
-    let (ty, encoding) = layout.column.unwrap_or((Types::ARRAY, None));
+    let storage = m.state.object(cache)?.data.first().cloned();
+    if name == "each" && args.is_empty() && matches!(block, Value::Block { strict: false, .. }) {
+        return live::ordered(m, receiver, name, block, destination);
+    }
+    let live = storage.is_some();
+    let rows = storage.as_ref().unwrap_or(rows);
+    let (ty, encoding) = if live { (Types::INSTANCE, None) } else { layout.column.unwrap_or((Types::ARRAY, None)) };
     let result = match (name, args, block) {
         ("size" | "length" | "empty?", [], Value::Nil) => {
             let (op, types) = if name == "empty?" { (PureOp::Empty, Types::BOOL) } else { (PureOp::ByteSize, Types::INT) };
@@ -324,11 +337,13 @@ pub(crate) fn send(m: &mut Machine, receiver: &Value, name: &str, args: &[Value]
         }
         ("first" | "last", [], Value::Nil) => {
             let index = Value::int(if name == "first" { 0 } else { -1 });
-            lookup(m, &layout, rows, cache, index, destination)?
+            if live { live::lookup(m, rows, index, destination)? }
+            else { lookup(m, &layout, rows, cache, index, destination)? }
         }
         ("[]" | "at" | "slice", [index], Value::Nil) if expr::types(index) == Some(Types::INT) =>
-            lookup(m, &layout, rows, cache, index.clone(), destination)?,
-        ("each_index", [], Value::Block { strict: false, .. }) if !m.pure_array_callback => {
+            if live { live::lookup(m, rows, index.clone(), destination)? }
+            else { lookup(m, &layout, rows, cache, index.clone(), destination)? },
+        ("each_index", [], Value::Block { strict: false, .. }) if !live && !m.pure_array_callback => {
             if layout.scan_field().is_none() || !m.state.object(cache)?.pairs.is_empty() {
                 each_index(m, receiver, rows, block, destination)?
             } else if CaptureSlot::single_write(m, block)?.is_none() {
@@ -354,18 +369,25 @@ pub(crate) fn send(m: &mut Machine, receiver: &Value, name: &str, args: &[Value]
             let mut visits = 0;
             let mut invoke = |m: &mut Machine, parameter, row, mut args: Vec<Value>| {
                 let entry = m.state.clone();
-                args.push(layout.restore(&mut m.expressions.borrow_mut(), &mut m.state, &row).ok()?);
+                if live {
+                    live::root(m, rows, &row);
+                    args.push(row.clone());
+                } else {
+                    args.push(layout.restore(&mut m.expressions.borrow_mut(), &mut m.state, &row).ok()?);
+                }
                 let protected = m.state.clone();
-                let mut result = total_callback(m, &protected, block, &args, Some(parameter), &mut visits)?;
+                let result = total_callback(m, &protected, block, &args, Some(parameter), &mut visits);
                 m.state = entry.clone();
+                let mut result = result?;
                 // A previously exposed object can have new fields or be
                 // compared to a captured alias. Analyze it under its actual
                 // identity and select its result only for that row.
                 let ordinary = result.clone();
                 for (key, object) in &observed {
                     *args.last_mut()? = object.clone();
-                    let updated = total_callback(m, &entry, block, &args, Some(parameter), &mut visits)?;
+                    let updated = total_callback(m, &entry, block, &args, Some(parameter), &mut visits);
                     m.state = entry.clone();
+                    let updated = updated?;
                     let original = layout.element(&mut m.expressions.borrow_mut(), rows, key);
                     if projected(&m.expressions.borrow(), &ordinary, &updated, &row, &original, &mut 64) {
                         continue;
@@ -381,7 +403,13 @@ pub(crate) fn send(m: &mut Machine, receiver: &Value, name: &str, args: &[Value]
                     |m, p, acc, row| invoke(m, p, row, vec![acc])).ok_or("unsupported object Array fold")?
             } else {
                 let (parameter, row) = formal(m, ty, encoding, false);
-                let body = invoke(m, parameter, row, vec![]).ok_or("unsupported object Array map")?;
+                let Some(body) = invoke(m, parameter, row, vec![]) else {
+                    m.nested_analysis_visits += visits;
+                    if matches!(block, Value::Block { .. }) {
+                        return live::ordered(m, receiver, name, block, destination);
+                    }
+                    return Err("unsupported object Array map".into());
+                };
                 m.expressions.borrow_mut().fresh(Expr::Iterate {
                     array: rows.clone(), parameter, body, guard: None, mode: Iteration::Map,
                 }, Types::ARRAY)

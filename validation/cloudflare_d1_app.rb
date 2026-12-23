@@ -5,6 +5,19 @@ class CloudflareD1App
   SELECT_ALL = "SELECT id, title FROM notes ORDER BY id"
   INSERT_NOTE = "INSERT INTO notes (title) VALUES (?)"
 
+  class Note
+    attr_reader :id, :title
+
+    def initialize(row)
+      @id = row["id"]
+      @title = row["title"]
+    end
+
+    def rename(title)
+      @title = title
+    end
+  end
+
   def call(env)
     db = env["cloudflare.env"].DB
     value = env["QUERY_STRING"].to_s
@@ -53,6 +66,11 @@ class CloudflareD1App
     when "/list"
       rows = db.prepare(SELECT_ALL).all.rows
       [200, {}, [rows.map { |row| row["title"].to_s }.join("|")]]
+    when "/models"
+      notes = db.prepare(SELECT_ALL).all.rows.map { |row| Note.new(row) }
+      notes.each { |note| @selected = note if note.id.to_s == value }
+      @selected.rename("selected") if @selected
+      [200, {}, [notes.map { |note| note.title.to_s }.join("|")]]
     when "/error"
       begin
         db.prepare("not valid SQL").run

@@ -179,6 +179,7 @@ impl Uses {
             | Expr::Apply { op: PureOp::Concat, .. } => (),
             Expr::Snapshot { value, .. } | Expr::KnownBytes { value, .. } => self.bind(id, value),
             Expr::Select { yes, no, .. } => { self.bind(id, yes); self.bind(id, no); }
+            Expr::InstanceView { row, .. } | Expr::LoadField { row, .. } => self.bind(id, row),
             Expr::Apply { op: PureOp::ArrayAt, args } => self.bind(id, &args[0]),
             Expr::HashLookup { hash, contains: false, .. } => self.bind(id, hash),
             Expr::ResponseField { packed: array, .. } | Expr::SharedArrayContents { array, .. }
@@ -295,6 +296,7 @@ impl Uses {
                 }
                 allocations
             }
+            StoreField { row, value, .. } => { self.store(row, std::slice::from_ref(value)); return; }
             PushArray { array, items, allocations } => { self.store(array, items); allocations }
             Scanner { event, args, .. } => {
                 for arg in args { self.event_value(*event, arg); self.protect(arg); }

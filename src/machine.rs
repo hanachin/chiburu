@@ -853,6 +853,14 @@ impl Machine {
             return Err("callback observes a Hash index during rebuild".into());
         }
         crate::native_blocks::validate_send(&receiver, &args, &keywords)?;
+        if let Value::Dynamic { types, .. } = &receiver {
+            if types.contains(crate::expr::Types::INSTANCE) {
+                if types.contains(crate::expr::Types::NIL) {
+                    return Ok(Step::Refine { value: receiver, nil_test: true });
+                }
+                return crate::arrays::objects::live::call(self, receiver, name, args, block, implicit, keywords, destination);
+            }
+        }
         if matches!(&receiver, Value::Record(kind, _) if kind.as_ref() == crate::arrays::scan::KIND) {
             if !keywords.is_empty() || block != Value::Nil { return Err("indexed scan needs a plain access".into()); }
             return crate::arrays::scan::send(self, &receiver, name, &args, implicit, destination);
@@ -3158,6 +3166,16 @@ impl Machine {
         let op = ins.op.clone();
         if matches!(op, GetIvar | SetIvar) {
             let field = &a.record.symbols[q[1] as usize];
+            if matches!(a.receiver, Value::Dynamic { types: crate::expr::Types::INSTANCE, .. }) {
+                let receiver = a.receiver.clone();
+                let field = field.clone();
+                let write = (op == SetIvar).then(|| a.registers[dest].clone());
+                let (value, action) = crate::arrays::objects::live::field(self, receiver, &field, write)?;
+                let frame = self.stack.last_mut().ok_or("instance accessor frame")?;
+                frame.registers[dest] = value;
+                frame.pc += 1;
+                return Ok(action.map_or(Step::Continue, Step::IteratorHash));
+            }
             if let Some(index) = field.strip_prefix("$struct:") {
                 let index = index.parse::<usize>().map_err(|_| "invalid Struct accessor")?;
                 let receiver = a.receiver.clone();

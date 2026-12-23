@@ -14,7 +14,7 @@ pub(crate) fn writes(action: &Action) -> Option<Writes<'_>> {
         Action::Materialize { .. } | Action::FreshCollection { .. } | Action::HandlerValues { .. } | Action::ExceptionCause { .. } | Action::FreezeString { .. } | Action::ReplaceString { .. } | Action::RetagString { .. } => None,
         Action::Write { .. } | Action::Delete { .. } | Action::ShiftHash { .. } | Action::Clear { .. } | Action::FreezeCollection { .. }
         | Action::Merge { .. } | Action::WriteBinding { .. } | Action::DeleteBinding { .. } => Some(Writes::Hash),
-        Action::PushArray { array, .. } | Action::PopArray { array, .. }
+        Action::StoreField { row: array, .. } | Action::PushArray { array, .. } | Action::PopArray { array, .. }
         | Action::ShiftArray { array, .. } | Action::CompactArray { array, .. } => Some(Writes::Array(array)),
         Action::Snapshot { .. } | Action::Count { .. } | Action::Read { .. }
         | Action::Copy { .. } | Action::LastArray { .. } | Action::ArrayAt { .. }

@@ -204,6 +204,10 @@ impl<'a> Scan<'a> {
                     }
                 }
             }
+            Action::StoreField { row, value, .. } => {
+                self.value(row);
+                self.value(value);
+            }
             Action::PushArray { array, items, allocations } => {
                 self.value(array);
                 self.values(items);

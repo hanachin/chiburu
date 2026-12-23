@@ -22,6 +22,9 @@ impl Types {
     pub const QUERY_PARAMS: Self = Self(64);
     pub const INDIFFERENT_HASH: Self = Self(128);
     pub const SYMBOL: Self = Self(256);
+    /// Request-local reference with a statically known instance layout.
+    /// The backing record is private and must never dispatch as a Ruby Array.
+    pub const INSTANCE: Self = Self(512);
     pub const OPTIONAL_BYTES: Self = Self(9);
     pub fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -268,6 +271,8 @@ pub enum Expr {
         array: Value,
         element: Types,
     },
+    InstanceView { row: Value, member: usize },
+    LoadField { row: Value, index: usize },
     SamePointer {
         left: Value,
         right: Value,
@@ -675,6 +680,7 @@ impl Expr {
             }
             Self::NativeErrorIn { status, .. } => visit(status),
             Self::NativeErrorField { pointer, .. } => visit(pointer),
+            Self::InstanceView { row, .. } | Self::LoadField { row, .. } => visit(row),
             Self::SamePointer { left, right } => {
                 visit(left);
                 visit(right);
@@ -962,6 +968,9 @@ pub struct Expressions {
     #[serde(skip)]
     pub(crate) object_rows: BTreeMap<ExprId, Rc<crate::arrays::objects::Layout>>,
     #[serde(skip)]
+    // References and the element layout of arrays produced by mapping references.
+    pub(crate) instance_refs: BTreeMap<ExprId, crate::arrays::objects::live::Shape>,
+    #[serde(skip)]
     index: ExpressionIndex,
     #[serde(default)]
     pub scopes: BTreeMap<ExprId, ExprId>,
@@ -1187,6 +1196,8 @@ impl Expressions {
             self.array_copy_sources.remove(&id);
             self.array_child_hash_origins.remove(&id);
             self.hash_copy_sites.remove(&id);
+            self.instance_refs.remove(&id);
+            self.object_rows.remove(&id);
         }
         self.index.interned.truncate(len);
         while self.index.interned.last() == Some(&false) {
@@ -1580,6 +1591,15 @@ impl Expressions {
         let types = types(&yes)
             .ok_or("join requires scalar values")?
             .union(types(&no).ok_or("join requires scalar values")?);
+        let reference = if types.contains(Types::INSTANCE) {
+            use crate::arrays::objects::live::shape;
+            match (shape(self, &yes), shape(self, &no)) {
+                (Some(a), Some(b)) if a == b => Some(a),
+                (Some(a), None) if no == Value::Nil => Some(a),
+                (None, Some(b)) if yes == Value::Nil => Some(b),
+                _ => return Err("join changes instance layout".into()),
+            }
+        } else { None };
         let regions = match (self.heap_regions(&yes), self.heap_regions(&no)) {
             (Some(left), Some(right)) => Some(left.join(right)),
             (Some(regions), None) if no == Value::Nil => Some(regions.clone()),
@@ -1587,6 +1607,9 @@ impl Expressions {
             _ => None,
         };
         let value = self.intern(Expr::Select { test: test.into(), yes, no }, types);
+        if let Some(reference) = reference {
+            crate::arrays::objects::live::bind(self, &value, reference);
+        }
         if let Some(regions) = regions {
             self.set_heap_regions(&value, regions);
         }
@@ -1724,7 +1747,7 @@ impl Expressions {
                 | Expr::HashReadSlot { .. } | Expr::EachValue { shared: true, .. }
                 | Expr::NativeValue { .. } | Expr::NativeErrorField { .. }
                 | Expr::Parameter { .. } | Expr::HandlerValue { .. } | Expr::RegionValue { .. } => return true,
-                Expr::Apply { op: PureOp::ArrayAt, .. } => return true,
+                Expr::LoadField { .. } | Expr::Apply { op: PureOp::ArrayAt, .. } => return true,
                 Expr::Snapshot { value, .. } | Expr::KnownBytes { value, .. } => pending.push(value),
                 Expr::Select { yes, no, .. } => pending.extend([yes, no]),
                 _ => {}
@@ -1988,7 +2011,7 @@ impl Expressions {
                 return true;
             }
             match &self.nodes[id.0 as usize] {
-                Expr::HandlerValue { shared_heap_read: true, .. } => return true,
+                Expr::LoadField { .. } | Expr::HandlerValue { shared_heap_read: true, .. } => return true,
                 Expr::Snapshot { value, .. } | Expr::KnownBytes { value, .. } => pending.push(value),
                 Expr::Select { yes, no, .. } => pending.extend([yes, no]),
                 _ => {}
@@ -2399,6 +2422,7 @@ impl Expressions {
             Expr::HashLookup {
                 contains: false, ..
             }
+            | Expr::LoadField { .. }
             | Expr::HashReadSlot { owned_string: false, .. }
             | Expr::HandlerValue { shared_heap_read: true, .. }
             | Expr::EachValue { shared: true, .. }

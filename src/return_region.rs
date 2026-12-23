@@ -1100,7 +1100,7 @@ pub(crate) fn private_string(
         Expr::Copy { .. }
         | Expr::MatchCapture { .. }
         | Expr::Apply {
-            op: PureOp::Slice | PureOp::Concat | PureOp::Downcase | PureOp::Upcase
+            op: PureOp::Slice | PureOp::Concat | PureOp::JoinEncodingError | PureOp::Downcase | PureOp::Upcase
                 | PureOp::CapitalizeAscii | PureOp::SwapcaseAscii | PureOp::UnicodeCase { .. }
                 | PureOp::Strip | PureOp::LStrip | PureOp::RStrip,
             ..

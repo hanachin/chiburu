@@ -77,6 +77,15 @@ fn class_test(m: &Machine, value: &Value, target: &str) -> R<Value> {
             .any(|ancestor| ancestor == target))
     };
     if let Value::Dynamic { types, .. } = value {
+        if types.contains(Types::INSTANCE) {
+            let accepted = matches(&crate::arrays::objects::live::class(m, value)?)?;
+            if !types.contains(Types::NIL) || matches("NilClass")? == accepted {
+                return Ok(Value::Bool(accepted));
+            }
+            let mut arena = m.expressions.borrow_mut();
+            let nil = arena.apply(PureOp::IsNil, vec![value.clone()], Types::BOOL);
+            return Ok(if accepted { arena.apply(PureOp::Not, vec![nil], Types::BOOL) } else { nil });
+        }
         let mut possible = 0;
         let mut accepted = 0;
         for (domain, tag, class) in m.world.runtime_classes.clone().iter() {

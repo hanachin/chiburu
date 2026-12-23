@@ -2,7 +2,7 @@
 //! Callbacks can access represented collections and perform Host calls.
 use crate::{
     arrays::{
-        captured_array, iteration_formal, project_caller, prune_private_frozen_copies,
+        captured_array, iteration_formal, objects::live, project_caller, prune_private_frozen_copies,
         returning,
     },
     builtins::Failure,
@@ -639,7 +639,7 @@ fn analyze_loop_with_storage(
         None
     };
     let return_home = match block {
-        Value::Block { frame, strict: false, .. } if hash_input || shared_array_input => {
+        Value::Block { frame, strict: false, .. } if hash_input || shared_array_input || input_type == Types::INSTANCE => {
             m.state.object(&Value::Local(*frame))?.ivars.get("return_home")
                 .filter(|home| m.stack.iter().any(|frame| &frame.frame == *home))
                 .cloned()
@@ -749,6 +749,9 @@ fn analyze_loop_with_storage(
     } else {
         iteration_formal(m, &array, input_type, encoding, valid)
     };
+    if input_type == Types::INSTANCE {
+        live::root(m, &array, &argument);
+    }
     if shared_array_input {
         let mut arena = m.expressions.borrow_mut();
         arena.inherit_heap_regions(&array, &argument);
@@ -853,9 +856,11 @@ fn analyze_loop_with_storage(
         }
         Ok::<_, Failure>((crate::symbolic::analyze(child)?, entry, input_position, snapshot))
     };
+    // Object iteration enters the ordered path directly. Its first
+    // analysis discovers the locations that may carry references.
     let mut inputs = (child, argument, receiver);
     let (mut plan, entry, input_position, snapshot) = loop {
-        let retry = carry.has_fields().then(|| inputs.clone());
+        let retry = (carry.has_fields() || input_type == Types::INSTANCE).then(|| inputs.clone());
         let outer_scope = m.expressions.borrow_mut().scope.replace(parameter);
         let result = analyze(m, inputs.0, inputs.1, inputs.2, &carry);
         m.expressions.borrow_mut().scope = outer_scope;
@@ -897,6 +902,7 @@ fn analyze_loop_with_storage(
     let mut nodes = Vec::with_capacity(original_nodes);
     let mut captured_stops = Vec::new();
     let mut element = Types(0);
+    let mut reference = None;
     let mut item_encoding = None;
     let mut item_pair: Option<PairShape> = None;
     let mut private_pairs = true;
@@ -1152,6 +1158,13 @@ fn analyze_loop_with_storage(
                         item_encoding = None;
                     }
                     element = element.union(types);
+                    if element.contains(Types::INSTANCE) {
+                        let shape = live::shape(&arena, &item).ok_or("iterator item lost its instance layout")?;
+                        if !mapping || element != Types::INSTANCE || reference.is_some_and(|prior| prior != shape) {
+                            return Err("iterator items require a common instance layout".into());
+                        }
+                        reference = Some(shape);
+                    }
                     append_seen = true;
                     Some(item)
                 } else {
@@ -1335,11 +1348,15 @@ fn analyze_loop_with_storage(
                         let types = expr::types(&value).filter(|types|
                             types.subset(Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL))
                                 || *types == Types::ARRAY && pair.is_some()
-                        ).ok_or("iterator nonlocal return needs a represented scalar or pair")?;
+                                || live::shape(&arena, &value).is_some()
+                        ).ok_or("iterator nonlocal return needs a represented value")?;
                         let encoding = arena.encoding(&value);
                         let saved = arena.fresh(Expr::EachValue {
                             event: parameter, encoding, shared: true, pair,
                         }, types);
+                        if let Some(shape) = live::shape(&arena, &value) {
+                            live::bind(&mut arena, &saved, shape);
+                        }
                         heap_strings::copy_slot(&mut arena, &value, &saved);
                         let index = exits.len();
                         exits.push(EachExit::Return { home: *target, value: saved });
@@ -1362,11 +1379,14 @@ fn analyze_loop_with_storage(
                                 let mut arena = m.expressions.borrow_mut();
                                 let types = expr::types(&value).filter(|t| t.subset(
                                     Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL)
-                                )).ok_or("iterator break result is not represented")?;
+                                ) || live::shape(&arena, &value).is_some()).ok_or("iterator break result is not represented")?;
                                 let encoding = arena.encoding(&value);
                                 let saved = arena.fresh(Expr::EachValue {
                                     event: parameter, encoding, shared: true, pair: None,
                                 }, types);
+                                if let Some(shape) = live::shape(&arena, &value) {
+                                    live::bind(&mut arena, &saved, shape);
+                                }
                                 (saved, Some(value))
                             }
                             _ => return Err("iterator break result is not represented".into()),
@@ -1464,7 +1484,10 @@ fn analyze_loop_with_storage(
                 arena.set_heap_regions(&output, crate::heap_regions::Regions::collected_pairs(fields));
             }
         }
-        if mapping {
+        drop(arena);
+        if let Some(shape) = reference {
+            result = live::collection(m, output, shape)?;
+        } else if mapping {
             result = output;
         } else if let Some(target) = target {
             m.state.runtime_arrays.insert(target, output);

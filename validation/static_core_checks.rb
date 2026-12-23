@@ -3265,6 +3265,113 @@ module StaticCoreChecks
     end
   end
 
+  def self.check_live_instances
+    cases = [['', ''], ['a', 'a'], ['a,b', 'b'], ['a,b', 'a'], ['a,b', 'z'],
+             ['x,x,y', 'x'], ['海,星', '海'], [(['a'] * 257).join(','), 'a']]
+    definitions = <<~'APP'
+      class Post
+        attr_reader :slug, :title
+        def initialize(s)
+          @slug = s
+          @title = s
+        end
+        def rename(t)
+          @title = t
+        end
+      end
+    APP
+    # A single column suffices until an assignment replaces just one
+    # reference. The last match wins even among rows with identical values.
+    StaticRackChecks.compare('retained-row', cases, oracle: :cruby, body: definitions + <<~'APP')
+      def select_post(posts, key)
+        found = nil
+        posts.each { |p| found = p if p.slug == key }
+        found
+      end
+      def call(env)
+        posts = env['PATH_INFO'].to_s.split(',').map { |s| Post.new(s) }
+        chosen = select_post(posts, env['QUERY_STRING'].to_s)
+        chosen.rename('new') if chosen
+        text = posts.map { |p| p.equal?(chosen) ? p.slug + ':' + p.title : p.title }.join('/')
+        [200, {}, [text]]
+      end
+    APP
+    StaticRackChecks.compare('retained-projection', cases, oracle: :cruby, body: definitions + <<~'APP')
+      def find(posts, key)
+        posts.each { |p| return p if p.slug == key }
+        nil
+      end
+      def call(env)
+        posts = env['PATH_INFO'].to_s.split(',').map { |s| Post.new(s) }
+        chosen = find(posts, env['QUERY_STRING'].to_s)
+        aliases = posts.map { |p| chosen || p }
+        aliases.each { |p| p.rename('new') }
+        [200, {}, [posts.map { |p| p.title }.join('/')]]
+      end
+    APP
+    StaticRackChecks.compare('retained-break', cases, oracle: :cruby, body: definitions + <<~'APP')
+      def call(env)
+        posts = env['PATH_INFO'].to_s.split(',').map { |s| Post.new(s) }
+        key = env['QUERY_STRING'].to_s
+        match = posts.each { |p| break p if p.slug == key }
+        match.rename('new') unless match.equal?(posts)
+        [200, {}, [posts.map { |p| p.title }.join('/')]]
+      end
+    APP
+    StaticRackChecks.compare('retained-incompatible', cases, oracle: :cruby,
+                             refusal: 'instance write escapes the represented field domain',
+                             body: definitions + <<~'APP')
+      def call(env)
+        posts = env['PATH_INFO'].to_s.split(',').map { |s| Post.new(s) }
+        posts.each { |p| p.rename(42) }
+        [200, {}, [posts.map { |p| p.title.to_s }.join('/')]]
+      end
+    APP
+    # An earlier read is a snapshot. The object itself remains shared.
+    StaticRackChecks.compare('retained-index', cases, oracle: :cruby, body: definitions + <<~'APP')
+      def call(env)
+        posts = env['PATH_INFO'].to_s.split(',').map { |s| Post.new(s) }
+        key = env['QUERY_STRING'].to_s
+        first = posts.first
+        if first
+          old = first.title
+          first.rename('before')
+        end
+        posts.each { |p| p.rename('after') if p.slug == key }
+        text = first ? old + '|' + first.title + '|' + posts.first.equal?(first).to_s : 'none'
+        [200, {}, [text]]
+      end
+    APP
+    StaticRackChecks.compare('retained-cycle', cases, oracle: :cruby, body: <<~'APP')
+      class Parent
+        attr_reader :child
+        def initialize(text)
+          @child = Child.new(self, text)
+        end
+      end
+      class Child
+        attr_reader :parent, :title
+        def initialize(parent, text)
+          @parent = parent
+          @title = text
+        end
+        def rename(title)
+          @title = title
+        end
+      end
+      def call(env)
+        rows = env['PATH_INFO'].to_s.split(',').map { |s| Parent.new(s) }
+        previous = current = nil
+        rows.each { |p| previous = current; current = p.child }
+        previous.rename('new') if previous
+        text = rows.map do |p|
+          p.child.parent.equal?(p) && !p.equal?(p.child) ? p.child.title : 'wrong'
+        end.join('/')
+        [200, {}, [text]]
+      end
+    APP
+  end
+
   def self.check_object_pipelines
     # Same byte sequences, distinct identities. Include an empty runtime
     # array, a short field and a multibyte field in the request set.
@@ -4985,6 +5092,7 @@ module StaticCoreChecks
     check_effect_intervals
     check_ordered_blocks
     check_iterator_pipelines
+    check_live_instances
     check_object_pipelines
     check_caller_retries
     check_dependency_graph
