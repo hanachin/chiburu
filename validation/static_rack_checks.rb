@@ -51,7 +51,10 @@ module StaticRackChecks
         raise "#{name}: missing #{join}" unless counts.fetch("Joined:#{join}", 0).positive?
       end
 
-      requests = cases.map do |first, second, shift, alt|
+      requests = cases.map do |row|
+        next row if row.is_a?(Hash)
+
+        first, second, shift, alt = row
         { 'PATH_INFO' => first, 'QUERY_STRING' => second }.tap do |fields|
           fields['HTTP_X_SHIFT'] = shift if shift
           fields['HTTP_X_ALT'] = alt if alt

@@ -107,7 +107,7 @@ impl Pipeline {
         let mut visits = 0;
         let result = self.lower(m, array, None, &mut visits)?;
         m.nested_analysis_visits += visits;
-        if crate::predicate_values::capture(m, &result).ok()?.is_some() { return None; }
+        if crate::predicate_values::capture_fused(m, &result).ok()?.is_some() { return None; }
         Some(result)
     }
 
@@ -373,7 +373,7 @@ pub(crate) fn apply(m: &mut Machine, stop: Option<usize>, actions: &mut Vec<Acti
         let saved = if matches!(array, Value::Dynamic { .. }) {
             Some(crate::predicate_values::snapshot(&candidate, value.clone())?)
         } else {
-            crate::predicate_values::capture(&mut candidate, &value)?
+            crate::predicate_values::capture_fused(&mut candidate, &value)?
         };
         if let Some((result, action)) = saved {
             actions.push(action);

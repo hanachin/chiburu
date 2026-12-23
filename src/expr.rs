@@ -1719,7 +1719,8 @@ impl Expressions {
                 return true;
             }
             match &self.nodes[id.0 as usize] {
-                Expr::Field(_) | Expr::Body | Expr::HashLookup { contains: false, .. }
+                Expr::Field(_) | Expr::Encoded { request_input: true, .. } | Expr::Body
+                | Expr::HashLookup { contains: false, .. }
                 | Expr::HashReadSlot { .. } | Expr::EachValue { shared: true, .. }
                 | Expr::NativeValue { .. } | Expr::NativeErrorField { .. }
                 | Expr::Parameter { .. } | Expr::HandlerValue { .. } | Expr::RegionValue { .. } => return true,

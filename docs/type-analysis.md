@@ -564,7 +564,21 @@ finish
 
 1. [Backward register liveness](../src/frame_liveness.rs) includes reads by closures and exception handlers. In this example, every path overwrites `@item` before observing its previous value. An ordinary mutable instance can therefore discard the difference. An intervening read or call, a potentially frozen receiver or a shared cell requires keeping the original binding.
 2. The analyzer intersects observations of arrays and hashes and follows the [references needed at resumption](../src/handler_flow.rs) through the [object graph](../src/state.rs). It preserves identities present on entry, callers, aliases, pending exceptions and transfer targets. A restored closure frame or snapshot string can be omitted when its initial state is intact and no reference survives. The string check covers bytes, encoding, frozen status, mutation and retention by callees.
-3. Paths with equal observable states share one analysis of the suffix. If only values differ, [edge assignments](../src/value_join.rs) can supply inputs such as evaluated integers without repeating a mutable read. Observable differences in reference relationships or control flow keep the paths separate.
+3. Paths with equal observable states share one analysis of the suffix. [Edge assignments](../src/value_join.rs) can pass evaluated integers and runtime references to a common continuation. Paths stay separate when these assignments cannot preserve a distinction the continuation needs.
+
+For example, consider two calls that can each return a different String.
+
+```ruby
+title = row["title"].to_s
+body = row["body"].to_s
+render(title, body)
+```
+
+If each column contains a String or `nil`, `String#to_s` returns the original String and `nil.to_s` returns a frozen empty String. Both results have runtime references. Joining after the first call lets the analyzer process the second column once. It can then analyze `render` once for all combinations of the two columns.
+
+Paths through different methods or blocks can supply references to registers or existing fields of the same instance on return to a common caller. If two variables alias a String on only one path, the original references preserve `equal?`, frozen status and the visibility of mutations. The analyzer marks mutable source Strings as shared so a write through either the original variable or the result updates the same object. Arrays and hashes also require tracked heap regions. Repeating a mutable hash lookup or allocating another String cannot supply the original reference.
+
+A field that holds a joined String can pass its encoding to a [specialized method](../src/recursive_methods.rs) at runtime. A calculation such as `text.bytesize` observes the bytes at the time of the call. If a later write can change them, the analyzer [saves the result](../src/predicate_values.rs) at that point. When [block fusion](../src/block_reuse/pipeline.rs) combines several operations into one expression, the analyzer follows the operands down to the original read or an already saved result.
 
 This comparison applies at forward joins in entry analysis. It does not combine different activations or intercept an exception during unwinding. In `continuation_boundary_diagnostics.counts`, `Joined:joined_continuation_state` counts matches on state and `Joined:joined_continuation_values` counts joins with edge assignments.
 

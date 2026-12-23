@@ -20,14 +20,22 @@ struct Slot {
     element: Option<(Types, Option<Encoding>)>,
 }
 
-/// These values name an ordered read or a call result. An edge assignment
-/// can carry the original Ruby pointer, including nil, without reading the
-/// container again or allocating a copy of the String.
+/// An edge can carry the original pointer without repeating a mutable
+/// lookup or allocating another String. Input fields are cached on first use.
 pub(crate) fn stored_string(arena: &expr::Expressions, value: &Value) -> bool {
-    matches!(value, Value::Dynamic { id, types } if types.contains(Types::BYTES)
-        && types.subset(Types::OPTIONAL_BYTES) && matches!(arena.nodes.get(id.0 as usize),
-            Some(Expr::HashReadSlot { .. } | Expr::HandlerValue { shared_heap_read: true, .. }
-                | Expr::NativeValue { field: 0, .. })))
+    let Value::Dynamic { id, types } = value else { return false };
+    if !types.contains(Types::BYTES) || !types.subset(Types::OPTIONAL_BYTES) { return false; }
+    match arena.nodes.get(id.0 as usize) {
+        Some(Expr::HashReadSlot { .. } | Expr::Snapshot { .. } | Expr::HandlerValue { .. }
+            | Expr::NativeValue { field: 0, .. } | Expr::Parameter { .. } | Expr::HostSlot { .. }
+            | Expr::RegionValue { field: None, .. } | Expr::Field(_) | Expr::Body
+            | Expr::Encoded { request_input: true, .. }) => true,
+        // $to_s returns singleton strings for nil, true and false.
+        // Formatting an Integer allocates a new String.
+        Some(Expr::Apply { op: PureOp::ToString, args }) =>
+            matches!(args.as_slice(), [Value::Nil | Value::Bool(_)]),
+        _ => false,
+    }
 }
 
 pub(crate) fn represented_collection(arena: &expr::Expressions, value: &Value, types: Types)
@@ -47,11 +55,16 @@ pub(crate) fn represented_collection(arena: &expr::Expressions, value: &Value, t
     Some((regions, element))
 }
 
+pub(crate) fn stored_reference(arena: &expr::Expressions, value: &Value) -> bool {
+    stored_string(arena, value) || expr::types(value).is_some_and(|types|
+        matches!(types, Types::ARRAY | Types::HASH) && represented_collection(arena, value, types).is_some())
+}
+
 pub(crate) fn same_shape(left: &Machine, right: &Machine, allow_mixed: bool) -> bool {
     let a = &left.stack.last().unwrap().registers;
     let b = &right.stack.last().unwrap().registers;
     a.iter().zip(b).all(|(a, b)| compatible_value(a, b, true, allow_mixed))
-        && compatible_store(&left.state, &right.state)
+        && same_store(&left.state, &right.state, Some(&left.expressions.borrow()))
 }
 
 fn compatible_value(a: &Value, b: &Value, register: bool, allow_mixed: bool) -> bool {
@@ -69,6 +82,12 @@ fn compatible_value(a: &Value, b: &Value, register: bool, allow_mixed: bool) -> 
 /// private ivars to differ. A new field or a different reference stays on
 /// its own path. This check also rejects changes to aliases and frozen state.
 pub(crate) fn compatible_store(base: &State, end: &State) -> bool {
+    same_store(base, end, None)
+}
+
+// Two exits can supply different runtime references to a private field.
+// An entry-vs-exit check has no such edge assignment.
+fn same_store(base: &State, end: &State, arena: Option<&expr::Expressions>) -> bool {
     if base == end {
         return true;
     }
@@ -88,7 +107,12 @@ pub(crate) fn compatible_store(base: &State, end: &State) -> bool {
             continue;
         }
         if old.kind != "Instance"
-            || !old.ivars.values().zip(new.ivars.values()).all(|(a, b)| compatible_value(a, b, false, false))
+            || !old.ivars.values().zip(new.ivars.values()).all(|(a, b)| {
+                compatible_value(a, b, false, false) || arena.is_some_and(|arena| {
+                    compatible_value(a, b, true, false)
+                        && [a, b].iter().all(|v| **v == Value::Nil || stored_reference(arena, v))
+                })
+            })
         {
             return false;
         }
@@ -234,7 +258,7 @@ mod tests {
                 assert!(merge(&[&arms[0], &arms[1]], &[&arms[0], &arms[1]], first_expression, false).is_none());
             }
             let (joined, edges, mixed) = merge(&[&arms[0], &arms[1]], &[&arms[0], &arms[1]], first_expression, true).unwrap();
-            assert_eq!(mixed, mixed_expected);
+            assert_eq!(mixed.mixed, mixed_expected);
             let registers = &joined.stack.last().unwrap().registers;
             assert_eq!(registers[1], registers[2]);
             assert_eq!(expr::types(&registers[1]), Some(collections[0].union(collections[1])));
@@ -312,7 +336,12 @@ mod tests {
     }
 }
 
-pub(crate) fn merge(machines: &[&Machine], edges: &[&Machine], first_expression: usize, allow_mixed: bool) -> Option<(Machine, Vec<Action>, bool)> {
+pub(crate) struct References {
+    pub mixed: bool,
+    pub extended: bool,
+}
+
+pub(crate) fn merge(machines: &[&Machine], edges: &[&Machine], first_expression: usize, allow_mixed: bool) -> Option<(Machine, Vec<Action>, References)> {
     let mut merged = (*machines.first()?).clone();
     if machines.len() < 2 {
         return None;
@@ -327,12 +356,14 @@ pub(crate) fn merge(machines: &[&Machine], edges: &[&Machine], first_expression:
             return Some(None);
         }
         let slot = Slot::new(values, machines, first_expression, allow_mixed)?;
-        // Reuse one edge slot for provably identical aliases. With two
-        // different byte columns an arm could reference the same object.
+        // Equal columns share a slot. Distinct columns may alias on only
+        // some paths. Both must carry the original pointers in that case.
         let field = if let Some(field) = slots.iter().position(|prior| prior.incoming == slot.incoming) {
             field
         } else {
-            if slot.types.contains(Types::BYTES) && slots.iter().any(|prior| prior.types.contains(Types::BYTES)) {
+            if slot.types.contains(Types::BYTES) && slots.iter().any(|prior|
+                prior.types.contains(Types::BYTES) && !(slot.shared_string && prior.shared_string))
+            {
                 return None;
             }
             slots.push(slot);
@@ -369,7 +400,16 @@ pub(crate) fn merge(machines: &[&Machine], edges: &[&Machine], first_expression:
     if slots.is_empty() {
         return None;
     }
+    // A representation retry must not rediscover the same wider join
+    // through an ordinary readonly boundary.
     let mut arena = merged.expressions.borrow_mut();
+    let mut strings = slots.iter().filter(|slot| slot.shared_string);
+    let extended = strings.next().is_some_and(|slot| strings.next().is_some() ||
+        slot.incoming.iter().any(|v| matches!(v, Value::Dynamic { id, .. } if !matches!(
+            arena.nodes[id.0 as usize], Expr::HashReadSlot { .. }
+            | Expr::HandlerValue { shared_heap_read: true, .. } | Expr::NativeValue { field: 0, .. }
+        ))));
+    if extended && merged.native_admission.borrow().extended_continuation_joins.is_none() { return None; }
     let event = arena.nodes.len() as u32;
     let mut values = Vec::with_capacity(slots.len());
     for (field, slot) in slots.iter().enumerate() {
@@ -421,6 +461,16 @@ pub(crate) fn merge(machines: &[&Machine], edges: &[&Machine], first_expression:
         event, values: slots.iter().map(|slot| slot.incoming[index].clone()).collect(),
     }).collect();
     drop(arena);
+    // A write through the original reference must update the same header
+    // held by the continuation. Local alias substitution alone would leave
+    // the edge slot pointing at the old String.
+    for slot in slots.iter().filter(|s| s.shared_string) {
+        for value in &slot.incoming {
+            if !crate::string_mutability::shared(&merged, value) && !crate::string_mutability::frozen(&merged, value) {
+                crate::runtime_hashes::mark_escape(&mut merged, value);
+            }
+        }
+    }
     let mixed = slots.iter().any(|slot| Types(slot.types.0 & !Types::NIL.0) == MIXED_COLLECTION);
-    Some((merged, assignments, mixed))
+    Some((merged, assignments, References { mixed, extended }))
 }

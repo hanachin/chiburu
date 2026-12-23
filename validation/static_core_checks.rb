@@ -1163,18 +1163,154 @@ module StaticCoreChecks
     RUBY
   end
 
+  def self.check_call_path_continuations
+    cases = [['', 'q'], ['a', 'x', 'value'], ['abc', 'y', nil, 'alt'],
+             ['abcd', 'z', '値', 'y'], ['', '', '', ''], ['f', 'q', 'same', 'same'], ['abc', 'q', 'same', 'same']]
+
+    shared = lambda do |manifest|
+      counts = manifest.fetch('continuation_boundary_diagnostics').fetch('counts')
+      raise "expected two shared continuations: #{counts}" unless counts.fetch('Joined:joined_continuation_values', 0) >= 2
+      raise 'replayed separate paths' if manifest.dig('native_admission', 'extended_continuation_join', 'replayed_separate_paths')
+    end
+
+    # Different callees return to one consumer. Mutating the original
+    # after the call must also update the selected reference. Two missing
+    # fields compare equal even though they came from different lookups.
+    StaticRackChecks.compare('call-path-returns', cases, oracle: :cruby, join: 'joined_caller_values', body: <<~'APP')
+      def left(env)
+        env['HTTP_X_SHIFT']
+      end
+      def right(env)
+        env['HTTP_X_ALT']
+      end
+      def call(env)
+        x = env['HTTP_X_SHIFT']
+        y = env['HTTP_X_ALT']
+        result = env['PATH_INFO'].bytesize > 1 ? left(env) : right(env)
+        text = result.to_s
+        x << '!' if x
+        y << '?' if y
+        [200, {}, [text, '/', text.bytesize.to_s, '/', result.equal?(x).to_s, '/',
+                   result.equal?(y).to_s, '/', text.equal?(result).to_s]]
+      end
+    APP
+
+    # The first read precedes the join that makes the input shared.
+    # A subsequent write through either alias must not change that read.
+    StaticRackChecks.compare('call-path-earlier-read', cases, oracle: :cruby, body: <<~'APP')
+      def call(env)
+        left = env['HTTP_X_SHIFT']
+        return [200, {}, ['missing']] unless left
+        before = left.bytesize
+        text = (env['PATH_INFO'].bytesize > 1 ? left : env['HTTP_X_ALT']).to_s
+        text << '!' unless text.frozen?
+        left << '?'
+        [200, {}, [text, '/', before.to_s, '/', left.bytesize.to_s]]
+      end
+    APP
+
+    # Independent optional calls should meet before the next lookup. The
+    # consumer can still distinguish an absent value from a mutable empty String.
+    StaticRackChecks.compare('call-path-optional', cases, oracle: :cruby, body: <<~'APP', &shared)
+      def call(env)
+        a = env['HTTP_X_SHIFT'].to_s
+        b = env['HTTP_X_ALT'].to_s
+        [200, {}, [a, '/', b, '/', a.frozen?.to_s, '/', b.frozen?.to_s, '/',
+                   a.equal?(env['HTTP_X_SHIFT']).to_s, '/', env['HTTP_X_ALT'].equal?(b).to_s]]
+      end
+    APP
+
+    # Each new call should add one fork, regardless of the preceding results.
+    # Exercise every combination so swapped, missing or reused slots are visible.
+    keys = Array.new(8) { |i| "HTTP_X_#{i}" }
+    requests = (0...2**keys.size).map do |bits|
+      keys.each_with_index.with_object({}) do |(key, i), env|
+        env[key] = "v#{i}" if bits[i] == 1
+      end
+    end
+    StaticRackChecks.compare('call-path-sequence', requests, oracle: :cruby, body: <<~'APP') do |manifest|
+      def call(env)
+        a = env['HTTP_X_0'].to_s
+        b = env['HTTP_X_1'].to_s
+        c = env['HTTP_X_2'].to_s
+        d = env['HTTP_X_3'].to_s
+        e = env['HTTP_X_4'].to_s
+        f = env['HTTP_X_5'].to_s
+        g = env['HTTP_X_6'].to_s
+        h = env['HTTP_X_7'].to_s
+        [200, {}, [a, b, c, d, e, f, g, h]]
+      end
+    APP
+      forks = manifest.fetch('native_admission').fetch('work').fetch('branch_forks')
+      raise "duplicated optional calls: #{forks} forks" if forks > keys.size
+    end
+
+    # Only one path aliases the two results. Mutating through one result
+    # must affect the other on that path, including across ensure.
+    StaticRackChecks.compare('call-path-alias', cases, oracle: :cruby, join: 'joined_control_flow_values', body: <<~'APP')
+      def left(env)
+        env['HTTP_X_SHIFT'].to_s
+      end
+      def right(env)
+        env['HTTP_X_ALT'].to_s
+      end
+      def call(env)
+        if env['PATH_INFO'].bytesize < 2
+          a = left(env)
+          b = a
+        else
+          a = right(env)
+          b = left(env)
+        end
+        begin
+          a << '!'
+          status = 'mutated'
+        rescue FrozenError
+          status = 'frozen'
+        ensure
+          tail = b.bytesize
+        end
+        [200, {}, [status, '/', a, '/', b, '/', tail.to_s, '/', a.equal?(b).to_s]]
+      end
+    APP
+
+    # One meeting for the optional value and one for the assignment to pair.a.
+    StaticRackChecks.compare('call-path-fields', cases, oracle: :cruby, body: <<~'APP', &shared)
+      class Pair
+        attr_accessor :a, :b
+      end
+      def call(env)
+        pair = Pair.new
+        x = env['PATH_INFO']
+        y = env['QUERY_STRING'].to_s
+        if x.bytesize < 2
+          pair.a = x
+          pair.b = x
+        else
+          pair.a = y
+          pair.b = x
+        end
+        pair.a << '!'
+        [200, {}, [pair.a, '/', pair.b, '/', x, '/', y, '/', pair.a.equal?(pair.b).to_s]]
+      end
+    APP
+  end
+
   def self.check_effect_continuations
     # Each call has two independent replies. Reuse the code between events
     # with a different live argument and a different receiver overlay.
+    # Repeat the first argument explicitly so reuse does not depend on
+    # splitting the second call into separate paths for String and nil.
     limit = 8_640_000_000_000
     clock = {
-      '' => [1, 2, 31, 4], 'x' => [35, 7, 5, 9], 'abc' => [13, 1, 22, 2],
-      'limits' => [limit, -limit, -limit, limit]
+      '' => [1, 2, 31, 4, 10, 3], 'x' => [35, 7, 5, 9, 27, 1], 'abc' => [13, 1, 22, 2, 32, 5],
+      'limits' => [limit, -limit, -limit, limit, 0, -limit]
     }
     expected = lambda do |env|
       n = env['PATH_INFO'].bytesize
       clock.fetch(env['PATH_INFO']).each_slice(2).with_index.map do |(first, second), i|
-        price = n + i + (first > 20 ? 7 : 3)
+        size = i == 1 ? env['QUERY_STRING'].bytesize : n
+        price = size + (first > 20 ? 7 : 3)
         [first, price, price + second].join('/')
       end.join('|')
     end
@@ -1200,11 +1336,12 @@ module StaticCoreChecks
         n = env['PATH_INFO'].bytesize
         a = quote(n)
         b = quote(env['QUERY_STRING'].to_s.bytesize)
-        [200, {}, [a, '|', b]]
+        c = quote(n)
+        [200, {}, [a, '|', b, '|', c]]
       end
     RUBY
       stats = manifest.dig('pure_summaries', 'memoized_writes', 'after_effect')
-      unless stats['uses'] >= 4 && stats['joins'] >= 2 && stats['hits'].positive?
+      unless stats['uses'] >= 6 && stats['joins'] >= 3 && stats['hits'].positive?
         raise "missing ordered partial evaluation: #{stats}"
       end
     end
@@ -1436,11 +1573,20 @@ module StaticCoreChecks
     end
   end
 
+  # A cache hit requires two actual calls with the same input domain.
+  # Optional String conversions may share the second call as part of a
+  # continuation instead. Exercise both contracts with the same Ruby code.
+  def self.compare_summary_inputs(name, cases, body:, &check)
+    required = { 'CHIBURU_BUILD_OPTIONS' => JSON.generate(required_request_fields: %w[PATH_INFO QUERY_STRING]) }
+    StaticRackChecks.compare(name, cases, oracle: :cruby, environment: required, body: body, &check)
+    StaticRackChecks.compare("#{name}-optional", cases, oracle: :cruby, body: body, join: 'joined_continuation_values')
+  end
+
   def self.check_residual_joins
     # Each diamond must close before the next one. These ten tests exceed
     # the speculation depth even along a single path if suffixes are copied.
     cases = [['', 'abc'], ['x', ''], ['abc', 'xy'], ['海', '🌸'], ['0123456789', '']]
-    StaticRackChecks.compare('residual-sequence', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+    compare_summary_inputs('residual-sequence', cases, body: <<~'RUBY') do |manifest|
       def initialize
         @base = 7
       end
@@ -1542,7 +1688,7 @@ module StaticCoreChecks
   def self.check_residual_programs
     cases = [['', 'abc'], ['x', ''], ['abc', 'xy'], ['海', '🌸']]
 
-    StaticRackChecks.compare('residual-branches', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+    compare_summary_inputs('residual-branches', cases, body: <<~'RUBY') do |manifest|
       def initialize
         @base = 7
         @extra = 5
@@ -1570,7 +1716,7 @@ module StaticCoreChecks
       raise "lost dependencies from an arm: #{stats}" unless stats['context_misses'].positive?
     end
 
-    StaticRackChecks.compare('residual-allocations', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+    compare_summary_inputs('residual-allocations', cases, body: <<~'RUBY') do |manifest|
       def initialize
         @base = 4
       end
@@ -1595,7 +1741,7 @@ module StaticCoreChecks
       raise "fresh graph not joined: #{stats}" unless stats['residual_branches'] >= 2 && stats['hits'].positive?
     end
 
-    StaticRackChecks.compare('residual-fields', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+    compare_summary_inputs('residual-fields', cases, body: <<~'RUBY') do |manifest|
       def initialize
         @base = 9
       end
@@ -1691,7 +1837,7 @@ module StaticCoreChecks
       raise 'unrelated write invalidated a proof' unless stats['disjoint_uses'] >= 4
     end
 
-    StaticRackChecks.compare('partial-price', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+    compare_summary_inputs('partial-price', cases, body: <<~'RUBY') do |manifest|
       class Settings
         attr_accessor :multiplier, :trace
         def initialize
@@ -1722,7 +1868,7 @@ module StaticCoreChecks
       raise 'changed rate reused' unless stats['context_misses'].positive?
     end
 
-    StaticRackChecks.compare('partial-fresh-graphs', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+    compare_summary_inputs('partial-fresh-graphs', cases, body: <<~'RUBY') do |manifest|
       def initialize
         @offset = 8
       end
@@ -1743,7 +1889,7 @@ module StaticCoreChecks
       raise "missing fresh allocation replay: #{stats}" unless stats['residual_uses'] >= 2 && stats['hits'].positive?
     end
 
-    StaticRackChecks.compare('partial-borrow', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+    compare_summary_inputs('partial-borrow', cases, body: <<~'RUBY') do |manifest|
       class Calculator
         def initialize(rate)
           @rate = rate
@@ -3948,6 +4094,8 @@ module StaticCoreChecks
   def self.check_caller_retries
     # The child writes through the current environment before returning
     # or raising. The parent discovers additional fields after that call.
+    # Keep the child above the retry cache's retention threshold even
+    # when both optional inputs join before the loop.
     cases = %w[short another].product(%w[zero length write raise other])
     body = <<~'RUBY'
       class Worker
@@ -3959,7 +4107,7 @@ module StaticCoreChecks
           key = @env['QUERY_STRING'].to_s
           n = @env['PATH_INFO'].to_s.size
           last = 0
-          48.times do |i|
+          200.times do |i|
             last = i + 2
           end
           @env['seen'] = key
@@ -4577,6 +4725,7 @@ module StaticCoreChecks
     check_graph_continuations
     check_loop_continuations
     check_continuation_dependencies
+    check_call_path_continuations
     check_effect_continuations
     check_effect_projection
     check_effect_checked_arithmetic

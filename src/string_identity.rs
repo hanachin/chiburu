@@ -27,8 +27,8 @@ pub(crate) fn send(
         }
         return Ok(None);
     }
-    // Hash#shift/assoc return the stored object. Comparing that reference
-    // to a materialized string allocation also works when the key may be nil.
+    // Only one incoming path may alias another, possibly absent String.
+    // Compare the original pointers, including nil, without a second lookup.
     if name == "equal?" && [receiver, other].iter().all(|v|
         expr::types(v).is_some_and(|ty| ty.subset(Types::OPTIONAL_BYTES))) {
         let represented = {
@@ -36,7 +36,9 @@ pub(crate) fn send(
             let stored_key = |v: &Value| matches!(v, Value::Dynamic { id, .. }
                 if matches!(&arena.nodes[id.0 as usize], Expr::Apply { op: PureOp::ArrayAt, args }
                     if arena.hash_api_pair(&args[0]).is_some() && matches!(args[1].small(), Ok(0 | -2))));
-            (stored_key(receiver) && allocation(&arena, other).is_some())
+            (receiver != other && crate::value_join::stored_string(&arena, receiver)
+                && crate::value_join::stored_string(&arena, other))
+                || (stored_key(receiver) && allocation(&arena, other).is_some())
                 || (stored_key(other) && allocation(&arena, receiver).is_some())
         };
         if represented {

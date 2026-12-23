@@ -239,7 +239,8 @@ impl Boundary {
         let arena = a.expressions.borrow();
         let scalar = |v: &Value| Self::joinable_scalar(v)
             && (self.edge_scalar(&arena, v) || self.stable(&arena, v));
-        let compatible = |(x, y): (&Value, &Value)| x == y || scalar(x) && scalar(y);
+        let reference = |v: &Value| *v == Value::Nil || crate::value_join::stored_reference(&arena, v);
+        let compatible = |(x, y): (&Value, &Value)| x == y || scalar(x) && scalar(y) || reference(x) && reference(y);
         a.stack.last().unwrap().registers.iter().zip(&b.stack.last().unwrap().registers).all(compatible)
             && a.state.heap.iter().all(|(id, left)| {
                 let right = &b.state.heap[id];
@@ -754,9 +755,11 @@ impl Boundary {
             let (mut joined, actions) = if same {
                 (first.clone(), None)
             } else if self.extended_joins.is_some() {
-                if matches!(projection, Projection::Continuation(..)) && machines.iter().any(|m|
-                    m.stack.last().unwrap().registers.iter().any(|v| !self.prior(v) && !self.edge_scalar(&m.expressions.borrow(), v)))
-                {
+                if matches!(projection, Projection::Continuation(..)) && machines.iter().any(|m| {
+                    let arena = m.expressions.borrow();
+                    m.stack.last().unwrap().registers.iter().any(|v| !self.prior(v)
+                        && !self.edge_scalar(&arena, v) && !crate::value_join::stored_reference(&arena, v))
+                }) {
                     continue;
                 }
                 let Some((m, actions, _)) =
@@ -1005,10 +1008,10 @@ impl Boundary {
             let machines = group.iter().map(|&index| arrivals[index].projected.as_ref().unwrap())
                 .collect::<Vec<_>>();
             let edges = group.iter().map(|&index| &arrivals[index].original).collect::<Vec<_>>();
-            let Some((mut machine, assignments, mixed_references)) =
+            let Some((mut machine, assignments, references)) =
                 crate::value_join::merge(&machines, &edges, self.first_expression, allow_mixed)
             else { continue };
-            if let Some(attempts) = mixed.as_ref().filter(|_| mixed_references) {
+            if let Some(attempts) = mixed.as_ref().filter(|_| references.mixed) {
                 attempts.set(attempts.get() + 1);
             }
             let target = plan.push(Node::Response);
@@ -1022,7 +1025,7 @@ impl Boundary {
             }
             machine.flush().expect("joined continuation frame");
             arrivals[group[0]] = Arrival { edges: vec![target], original: machine, projected: None };
-            self.record_extended_join(after_writes);
+            self.record_extended_join(after_writes || references.extended);
             let decision = self.decision(if after_writes { "joined_values_after_writes" } else { "joined_values" });
             plan.continuation_boundary_diagnostics.record(self.site, Status::Joined, decision, &[self.target]);
             if let Some(profile) = profile {
@@ -1107,7 +1110,7 @@ impl Boundary {
                         // Edge assignments carry an already computed value
                         // or reference, even after writes through an alias.
                         || self.extended_joins.is_some() && (Self::materialized_scalar(&arena, value)
-                            || Self::materialized_collection(&arena, value) || crate::value_join::stored_string(&arena, value))
+                            || crate::value_join::stored_reference(&arena, value))
                 })
             {
                 return None;
@@ -1588,6 +1591,75 @@ mod tests {
             hash: Value::Nil, key: Value::text("key"), contains: false,
         }, Types::OPTIONAL_BYTES);
         assert!(!crate::value_join::stored_string(&entry.expressions.borrow(), &lookup));
+    }
+
+    #[test]
+    fn caller_receives_both_original_references_even_when_one_path_aliases_them() {
+        use serde_json::json;
+        let (entry, attempts) = dispatch_caller_with_tail(vec![
+            json!({"pc": 1, "op": "ARRAY", "args": [1, 2]}),
+            json!({"pc": 2, "op": "RETURN", "args": [1]}),
+        ]);
+        let mut plan = Plan::default();
+        let mut cut = Boundary::capture(&entry, &plan, 0, 1, Kind::Graph, true).unwrap();
+        let mut arena = entry.expressions.borrow_mut();
+        let input = arena.fresh(Expr::Field(b"input".to_vec()), Types::BYTES);
+        let snapshot = arena.fresh(Expr::Snapshot { event: 1, value: input, frozen: false }, Types::BYTES);
+        let empty = arena.intern(Expr::Apply {
+            op: expr::PureOp::ToString, args: vec![Value::Nil],
+        }, Types::BYTES);
+        let read = arena.fresh(Expr::HashReadSlot {
+            event: 2, types: Types::BYTES, encoding: None, environment_string: false, owned_string: false,
+        }, Types::BYTES);
+        drop(arena);
+        let mut incoming = Vec::new();
+        for values in [[snapshot.clone(), snapshot], [empty, read]] {
+            let mut m = entry.clone();
+            m.stack[0].pc = 1;
+            m.stack[0].registers[1..3].clone_from_slice(&values);
+            let edge = plan.push(Node::Response);
+            cut.suspend(edge, m);
+            incoming.push((edge, values));
+        }
+        let mut work = Vec::new();
+        cut.resume(&mut plan, &mut work, &mut None);
+        let [(target, joined)] = work.as_slice() else { panic!("one shared continuation expected") };
+        assert_eq!(attempts.get(), 1);
+        let arena = joined.expressions.borrow();
+        let regs = &joined.stack[0].registers;
+        assert_ne!(regs[1], regs[2]);
+        for value in &regs[1..3] {
+            let Value::Dynamic { id, types: Types::BYTES } = value else { panic!("expected String") };
+            assert!(matches!(arena.nodes[id.0 as usize],
+                Expr::HandlerValue { shared_heap_read: true, joined_string: true, .. }));
+        }
+        for (edge, row) in incoming {
+            let Node::IteratorHash { action, next } = plan.get(edge) else { panic!("missing edge assignment") };
+            assert_eq!(next, target);
+            assert!(matches!(action.as_ref(), Action::HandlerValues { values, .. } if values == &row));
+        }
+    }
+
+    #[test]
+    fn string_carrier_does_not_repeat_lookups_or_allocate_again() {
+        let (entry, _) = dispatch_caller();
+        let mut arena = entry.expressions.borrow_mut();
+        for source in [Value::Nil, Value::Bool(false), Value::Bool(true), Value::int(1)] {
+            let singleton = !matches!(source, Value::Integer(_));
+            let output = arena.fresh(Expr::Apply { op: expr::PureOp::ToString, args: vec![source] }, Types::BYTES);
+            assert_eq!(crate::value_join::stored_string(&arena, &output), singleton);
+        }
+        let copy = arena.fresh_copy(Value::text("a"));
+        assert!(!crate::value_join::stored_string(&arena, &copy));
+        let field = arena.fresh(Expr::Field(b"field".to_vec()), Types::OPTIONAL_BYTES);
+        let tagged = arena.fresh(Expr::Encoded {
+            value: field.clone(), encoding: expr::Encoding::Binary, request_input: true,
+        }, Types::OPTIONAL_BYTES);
+        assert!(crate::value_join::stored_string(&arena, &tagged));
+        let retag = arena.fresh(Expr::Encoded {
+            value: field, encoding: expr::Encoding::Binary, request_input: false,
+        }, Types::OPTIONAL_BYTES);
+        assert!(!crate::value_join::stored_string(&arena, &retag));
     }
 
     #[test]

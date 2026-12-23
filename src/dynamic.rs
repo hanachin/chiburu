@@ -624,7 +624,7 @@ pub fn send(
             )));
         }
     }
-    if let (Value::Nil, "==" | "eql?", [other]) = (receiver, name, args) {
+    if let (Value::Nil, "==" | "eql?" | "equal?", [other]) = (receiver, name, args) {
         if name == "eql?" {
             if let Some(nil) = other.nil_known() {
                 verify(m, "NilClass", name, implicit)?;

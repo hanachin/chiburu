@@ -1291,7 +1291,14 @@ pub(crate) fn projected_field(m: &Machine, input: &Value) -> Option<(Kind, Value
         Kind::Bytes { types, encoding: Encoding::Utf8 }
     } else if types.subset(Types::OPTIONAL_BYTES) {
         let arena = m.expressions.borrow();
-        Kind::ProjectedBytes { types, encoding: arena.encoding(&value)?, valid: arena.known_valid(&value) }
+        // A field can hold the original String from either side of a
+        // join. Pass its runtime tag just as for a direct argument.
+        match arena.encoding(&value) {
+            Some(encoding) => Kind::ProjectedBytes { types, encoding, valid: arena.known_valid(&value) },
+            None if arena.shared_string_retags && crate::value_join::stored_string(&arena, &value) =>
+                Kind::BytesWithRuntimeEncoding { types, valid: arena.known_valid(&value), non_binary: false },
+            None => return None,
+        }
     } else if types.subset(Types::INT.union(Types::NIL)) {
         // Unlike the general integer helper this probe must not allocate an expression.
         let present = match value {

@@ -9,6 +9,15 @@ use crate::{
 use std::collections::HashSet;
 
 pub(crate) fn capture(m: &mut Machine, value: &Value) -> Result<Option<(Value, Action)>, Failure> {
+    capture_result(m, value, false)
+}
+
+/// Fused stages bypass the usual capture at each Ruby instruction.
+pub(crate) fn capture_fused(m: &mut Machine, value: &Value) -> Result<Option<(Value, Action)>, Failure> {
+    capture_result(m, value, true)
+}
+
+fn capture_result(m: &mut Machine, value: &Value, fused: bool) -> Result<Option<(Value, Action)>, Failure> {
     if m.pure_array_callback {
         return Ok(None);
     }
@@ -31,7 +40,7 @@ pub(crate) fn capture(m: &mut Machine, value: &Value) -> Result<Option<(Value, A
                         ..
                     }
             ));
-        scoped_character_operation || reads_mutable_text(&arena, value)
+        scoped_character_operation || text_dependency(&arena, value, fused)
     };
     if save_string_result {
         return snapshot(m, value.clone()).map(Some);
@@ -69,6 +78,12 @@ pub(crate) fn snapshot(m: &Machine, value: Value) -> Result<(Value, Action), Fai
 }
 
 pub(crate) fn reads_mutable_text(arena: &Expressions, value: &Value) -> bool {
+    text_dependency(arena, value, false)
+}
+
+// Ordinarily the operands have already been evaluated. Only walk into
+// their definitions when the entire expression is evaluated as one unit.
+fn text_dependency(arena: &Expressions, value: &Value, fused: bool) -> bool {
     if !arena.mutates_strings() {
         return false;
     }
@@ -80,9 +95,15 @@ pub(crate) fn reads_mutable_text(arena: &Expressions, value: &Value) -> bool {
             continue;
         }
         let reads_contents = match &arena.nodes[id.0 as usize] {
-            Expr::Select { test, .. } => {
+            Expr::Select { test, yes, no } => {
                 if let Value::Dynamic { id, .. } = test.as_ref() {
                     pending.push(*id);
+                }
+                if !fused { continue; }
+                for input in [yes, no] {
+                    if let Value::Dynamic { id, .. } = input {
+                        pending.push(*id);
+                    }
                 }
                 continue;
             }
@@ -101,7 +122,11 @@ pub(crate) fn reads_mutable_text(arena: &Expressions, value: &Value) -> bool {
             {
                 return true;
             }
-            Expr::Apply { op: PureOp::ArrayAt | PureOp::ArrayLength, .. }
+            // The input cache holds the String header for both kinds of
+            // field. Returning it reads a pointer, even after a byte write.
+            // Only an application-level conversion reads the current bytes.
+            Expr::Encoded { request_input: true, .. }
+            | Expr::Apply { op: PureOp::ArrayAt | PureOp::ArrayLength, .. }
             | Expr::Snapshot { .. } | Expr::KnownBytes { .. } | Expr::ArrayLiteral { .. }
             | Expr::SamePointer { .. } | Expr::StringFrozen { .. }
             | Expr::TypeTest { .. } | Expr::HashReadSlot { .. } | Expr::NativeValue { .. }
@@ -114,6 +139,14 @@ pub(crate) fn reads_mutable_text(arena: &Expressions, value: &Value) -> bool {
         reads_contents.visit_inputs(|input| {
             reads |= arena.mutable_string_content(input)
                 || (arena.shared_string_retags && arena.may_alias_retagged_string(input));
+            // A fused expression can consume a String indirectly, e.g.
+            // a sum of byte lengths. Preserve the value at the original
+            // read, stopping at already materialized results above.
+            if fused {
+                if let Value::Dynamic { id, .. } = input {
+                    pending.push(*id);
+                }
+            }
         });
         if reads {
             return true;
@@ -148,6 +181,24 @@ fn reads_current_heap(arena: &Expressions, value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fused_sum_reads_bytes_until_its_operand_has_been_saved() {
+        let mut arena = Expressions::default();
+        arena.shared_string_writes = true;
+        let field = arena.intern(Expr::Field(b"input".to_vec()), Types::BYTES);
+        let input = arena.intern(Expr::Encoded {
+            value: field, encoding: expr::Encoding::Binary, request_input: true,
+        }, Types::BYTES);
+        assert!(!reads_mutable_text(&arena, &input));
+        let size = arena.apply(PureOp::ByteSize, vec![input], Types::INT);
+        assert!(reads_mutable_text(&arena, &size));
+        let sum = arena.apply(PureOp::Add, vec![Value::int(1), size.clone()], Types::INT);
+        assert!(text_dependency(&arena, &sum, true));
+        let saved = arena.fresh(Expr::Snapshot { event: 2, value: size, frozen: false }, Types::INT);
+        let sum = arena.apply(PureOp::Add, vec![Value::int(1), saved], Types::INT);
+        assert!(!text_dependency(&arena, &sum, true));
+    }
 
     #[test]
     fn an_ordered_array_integer_is_independent_of_string_retags() {
