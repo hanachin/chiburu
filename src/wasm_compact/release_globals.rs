@@ -12,8 +12,9 @@ const PREFIX: &str = "__chiburu_global:";
 pub(super) const REQUEST_GUARD_MARKER: &str = "__chiburu_global:used";
 const ROLES: [&str; 7] = ["heap", "string_view_next", "string_view_end", "used",
     "input_start", "input_pending", "stream_pending"];
+const HEAP_MARKER: &str = "__chiburu_global:heap";
 const MARKERS: [&str; 7] = [
-    "__chiburu_global:heap",
+    HEAP_MARKER,
     "__chiburu_global:string_view_next",
     "__chiburu_global:string_view_end",
     REQUEST_GUARD_MARKER,
@@ -260,6 +261,23 @@ fn validate_roles(marked: &BTreeMap<usize, &str>, mutable: impl Iterator<Item = 
         return Err(format!("unexpected mutable Wasm globals at indices {unexpected:?}"));
     }
     Ok(())
+}
+
+// Use the final, optimizer-renumbered heap marker. Active data alone
+// omits zero-filled scratch and the reserved view and frame slots.
+pub(super) fn heap_start(module: &super::Module<'_>) -> Result<Option<u32>> {
+    let Some((_, _, index)) = module.export_items.iter().find(|(name, _, _)| name == HEAP_MARKER) else {
+        return Ok(None);
+    };
+    let Some([0x7f, 1, 0x41, bytes @ .., 0x0b]) = module.initializers.get(*index).map(Vec::as_slice) else {
+        return Err("invalid initial heap".into());
+    };
+    let mut reader = BinaryReader::new(bytes, 0);
+    let start = read(reader.read_var_i32())?;
+    if !reader.eof() || start < 0 {
+        return Err("invalid heap offset".into());
+    }
+    Ok(Some(start as u32))
 }
 
 pub(super) fn seal_plan(module: &mut super::Module<'_>) -> Result<Vec<&'static str>> {

@@ -47,8 +47,8 @@ impl Text {
             &mut f,
             &[
                 I::LocalGet(0),
-                I::I32Const(PAGE_SHIFT - BITS),
-                I::I32Shl,
+                I::I32Const(BITS),
+                I::I32ShrU,
                 I::ArrayNewDefault(self.root),
                 I::LocalTee(2),
                 I::I32Const(0),

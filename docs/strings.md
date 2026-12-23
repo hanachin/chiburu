@@ -151,7 +151,7 @@ For a fixed set of permitted Rack input keys, the [compiler assigns a slot to ea
 
 For WasmGC `call` and `fetch`, the [adapter](../build/request_gc.mjs) transfers Rack fields and body separately. JS can skip building a combined buffer. With JS strings enabled and a body of at least 64 bytes, Wasm reserves space for the body and initially receives only the final byte so Rack can check for a trailing NUL.
 
-A Ruby string returned by `rack.input.read` can refer to a range of the body. When Wasm needs the contents, the [input runtime](../src/lazy_input.wat) transfers the remaining bytes once. When a host service such as a form parser needs that range, the adapter can copy it from the [JS snapshot](../build/request_text.mjs) straight into the service frame. Mutations to a service argument cannot affect what Ruby reads after `rewind`.
+A Ruby string returned by `rack.input.read` can refer to a range of the body. When Wasm needs the contents, the [input runtime](../src/lazy_input.wat) transfers the remaining bytes once. When a host service such as a form parser needs that range, the adapter can copy it from the [JS snapshot](../build/request_text.mjs) into the service argument. Wasm allocates only the length word for that field in the argument frame. Mutations to a service argument cannot affect what Ruby reads after `rewind`.
 
 The [form example](architecture.md#rack-form-parsing) has a 65-byte body. In this example JS reads the full HTTP body first and defers transfer into the byte array in `RubyState`. [On-demand input](app.md#reading-http-bodies) can also defer reading the stream itself.
 
@@ -181,7 +181,7 @@ The [article creation handler](../examples/articles-api/app.rb) passes the HTTP 
 2. The article body limit applies to the UTF-8 bytes after JSON escapes have been resolved. Both `"🍓"` and `"\ud83c\udf53"` contribute four bytes to this limit.
 3. The [JSON serializer](../runtime/host/json/service.mjs) computes the output width including quotes and escapes. Passing that width with the JS reference lets Wasm enforce the frame limit without receiving the entire JSON text.
 
-The JSON argument reserves each string's full UTF-8 width even when it carries a reference. The WasmGC adapter skips large reserved spans during transfer. With linear memory the packaged `generate-value` handler reads the tree synchronously before allocating the reply, so it can read Wasm memory directly and skip copying the reserved space. Custom handlers receive a copy that survives suspension and memory growth. When the binding replaces reference IDs with inline bytes, it writes only to that copy.
+With WasmGC, the packaged [`generate-value` handler](../runtime/host/json/service.mjs) walks the JSON tree and reads JS string keys and values by reference. For a custom handler the [adapter](../runtime/host/json/value-tree.mjs) expands the strings into UTF-8 and passes a regular `list<u8>` that remains valid across suspension. Linear memory frames reserve the full string widths. The packaged handler reads them synchronously before allocating the reply.
 
 ## Storing text in WasmGC
 
@@ -199,9 +199,16 @@ The [compiler](../src/wasm_compact/request_gc.rs) selects additional parameters 
 |---|---|
 | Standard `wasm:js-string` builtins, UTF-8 byte counts and trimming JS strings | None |
 | UTF-8 reads and writes, ASCII substitution | `RubyState` |
-| Recording ranges to skip in WIT transfers, offering text to the HTTP response | `RubyState` |
+| Marking input body spans, offering text to the HTTP response | `RubyState` |
 
-`reserve` records long byte ranges in a WIT frame that the adapter can recover from string references. The next frame read skips those bytes. `offer` accepts a string and its insertion point for an HTTP response. When the caller requests bytes, `offer` declines the string and Wasm writes the bytes in place.
+Host arguments have two sizes. The same rules apply to [flat arguments](../src/host_frames.rs) and [nested values such as lists and records](../src/wit_value_lower.rs).
+
+- **Logical size** includes the full UTF-8 width of each string and the contents of every byte sequence. The 1 MiB WIT limit applies to this size.
+- **Packed size** determines how much space Wasm and JS allocate and transfer. A JS string reference or a byte span borrowed from the saved input body takes only a four-byte length word. The reference belongs to that exact position. The next field starts immediately after the word.
+
+For example, a referenced 3,500-byte `string` followed by a `u32` has a logical size of 3,508 bytes and a packed size of 8 bytes. JS reads the reference at the start and the integer at offset 4. For nested values, the first traversal computes both sizes and the second writes the frame.
+
+`offer` accepts a string and its insertion point for an HTTP response. When the caller requests bytes, `offer` declines the string and Wasm writes the bytes in place.
 
 The [adapter](../build/request_gc.mjs) keeps transfer data in a `WeakMap` keyed by the active `RubyState` reference. The [String runtime](../build/request_text.mjs) uses the same key for scratch space, a substitution table and an immutable span of the adapter's own encoded input body. Without a cached span the decoder reads the Wasm byte array. The map holds no external service bindings. The adapter removes the entry on both success and failure.
 

@@ -121,7 +121,7 @@ export function decode(type,bytes,storage,borrowBytes){
         const width=number(4,'getUint32');
         if(storage && width>=0x80000000){
           const entry=storage.lookup(width-0x80000000,pos-4);
-          advance(entry.bytes);
+          if(!storage.packed)advance(entry.bytes);
           return entry.text;
         }
         return decoder.decode(span(width));
@@ -131,6 +131,7 @@ export function decode(type,bytes,storage,borrowBytes){
       case 'list':{
         const n=number(4,'getUint32');
         if(t.args[0].kind==='u8'){
+          if(storage?.packed && n>=0x80000000)return storage.body(n-0x80000000,pos-4);
           const data=span(n);
           return borrowBytes ? data : data.slice();
         }

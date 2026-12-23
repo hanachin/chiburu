@@ -4,11 +4,11 @@ use std::sync::OnceLock;
 
 const SOURCES: &[(&str, &str, &str)] = &[
     ("scalar_runtime.wat", include_str!("scalar_runtime.wat"),
-     "316e22f2c26473aa6e00ca20bd618744ad7bae80244dc30871caf869bd83d4ef"),
+     "09397b82a8cf802b8e291a8bbdd2e4dd10cfafc703f1fda02e99d0e1fc9d6893"),
     ("request_body.wat", include_str!("request_body.wat"),
      "c6b21ccfec4d7323297ca66aa00fd589549dd345141784dbb3a944c69d8a81af"),
     ("lazy_input.wat", include_str!("lazy_input.wat"),
-     "5ee3d8cb4576c451f740a9bce1453dc1807e0982f216e28bf539569e1cc398fe"),
+     "88f1bb32ae74e3ab9f92dd1ead2c953d25c90c17bae798f785063e31d786c4c2"),
     ("array_runtime.wat", include_str!("array_runtime.wat"),
      "e6b54cc2d737a3f4eb8b62e8dae34ba4862267d1dd89bcbe2132dc1a3b702cd7"),
     ("array_equality.wat", include_str!("array_equality.wat"),

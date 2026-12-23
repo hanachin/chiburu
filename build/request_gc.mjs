@@ -3,21 +3,10 @@
 const linked = new WeakMap();
 const limit = 1048576;
 
-function readFrame(wasm, state, p, n, reserved) {
+function readFrame(wasm, state, p, n) {
   if (p < 0 || n < 0 || n > limit || p + n > 67108864) throw Error("WIT frame bounds");
   const output = new Uint8Array(n);
-  // Reserved spans preserve canonical sizes and offsets. Transfer only
-  // the intervening bytes. A failed encoding can leave an older range
-  // outside this frame, which cannot affect a subsequent allocation.
-  let cursor = p;
-  if (reserved) for (const {start, end, source} of reserved) {
-    if (end <= p) continue;
-    if (start < cursor || end > p + n) throw Error("WIT reserved span");
-    wasm.read_frame(new DataView(output.buffer, cursor - p), cursor, start - cursor, state);
-    if (source) output.set(source, start - p);
-    cursor = end;
-  }
-  if (cursor < p + n) wasm.read_frame(new DataView(output.buffer, cursor - p), cursor, p + n - cursor, state);
+  if (n) wasm.read_frame(new DataView(output.buffer), p, n, state);
   return output;
 }
 
@@ -74,8 +63,8 @@ function transfer(wasm, state, libraries, asyncHost) {
     }
     return [base, length];
   }
-  function take(p, n, reserved) {
-    return readFrame(wasm, state, p, n, reserved);
+  function take(p, n) {
+    return readFrame(wasm, state, p, n);
   }
   return io;
 }

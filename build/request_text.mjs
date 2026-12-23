@@ -1,3 +1,7 @@
+import {textCodec} from "../compiler/ruby/host/text-codec.mjs";
+import {substituteAscii} from "../compiler/ruby/host/text-substitution.mjs";
+import {trimText} from "../compiler/ruby/host/text-trim.mjs";
+
 // The standard JS String Builtins run in the engine. Supplement them with
 // UTF-8 and substitution operations that work with a RubyState alone.
 const encoder = new TextEncoder();
@@ -21,7 +25,7 @@ export function stringRuntime(exports, readFrame, transfers) {
     const input = transfers.get(state);
     const from = start - input.start;
     if (from < 0 || size < 0 || from + size > input.body.length) throw Error("invalid body span");
-    input.text.reserve(target, size, input.body.subarray(from, from + size));
+    input.text.borrow(target, input.body.subarray(from, from + size));
   }
   function decode(ptr, n, state) {
     const input = ptr >= 0 && transfers.get(state);
@@ -46,13 +50,10 @@ export function stringRuntime(exports, readFrame, transfers) {
     }
     return substituteAscii(value, {text: value, bytes}, ptr, data.table, (p, n) => decode(p, n, state), s => s);
   }
-  function reserve(start, size, state) {
-    transfers.get(state).text.reserve(start, size);
-  }
   function offer(text, bytes, cursor, state) {
     return transfers.get(state)?.text?.offer(text, bytes, cursor) ?? 0;
   }
-  const bridge = {measure, write, "trim-ref": trimText, "decode-ref": decode, "substitute-ascii": substitute, reserve, offer,
+  const bridge = {measure, write, "trim-ref": trimText, "decode-ref": decode, "substitute-ascii": substitute, offer,
     "materialize-body": materialize, "borrow-body": borrow};
   return {bridge};
 }
@@ -61,20 +62,38 @@ export function stringRuntime(exports, readFrame, transfers) {
 export function bindText(wasm, state) {
   const {keep, measured, offer, enableResponse, responseBody} =
     textCodec((text, bytes, characters) => ({text, bytes, characters}));
-  let gaps;
-  function reserve(start, size, source) {
-    (gaps ??= []).push({start, end: start + size, source});
+  // Like a text reference, a borrowed body span belongs to the exact
+  // address of its marker in one request. Consume the map on dispatch.
+  let spans;
+  function borrow(target, source) {
+    (spans ??= new Map()).set(target, source);
   }
   // A frame's addresses are known only after encoding and allocation.
   // Stage its writes until then. No identifier is returned to the guest.
   function fields(base = 0, length = 0) {
-    let pending;
+    const sources = spans;
+    spans = undefined;
+    let pending, remaining = 1048576 - length;
+    function charge(offset, bytes) {
+      // The physical frame includes the marker. Charge the omitted payload
+      // to the same logical budget, including references inside a JSON tree.
+      if (!Number.isSafeInteger(offset) || offset < 0 || offset + 4 > length ||
+          !Number.isSafeInteger(bytes) || bytes < 0 || bytes > remaining) throw Error("WIT field bounds");
+      remaining -= bytes;
+    }
     return {
-      keep, measured, referenced: 0,
+      keep, measured, packed: true, referenced: 0,
       lookup(bytes, offset) {
         if (offset === undefined) return bytes;
-        if (!Number.isSafeInteger(offset) || offset < 0 || offset + 4 + bytes > length) throw Error("WIT text bounds");
+        charge(offset, bytes);
         return {text: wasm.get_text(base + offset, state), bytes};
+      },
+      body(bytes, offset) {
+        charge(offset, bytes);
+        const source = sources?.get(base + offset);
+        if (source?.length !== bytes) throw Error("WIT body span");
+        // Providers may retain or mutate the argument across suspension.
+        return new Uint8Array(source);
       },
       place(offset, entry) {
         this.referenced += entry.bytes;
@@ -93,10 +112,5 @@ export function bindText(wasm, state) {
       },
     };
   }
-  function ranges() {
-    const result = gaps;
-    gaps = undefined;
-    return result;
-  }
-  return {offer, enableResponse, responseBody, reserve, fields, ranges};
+  return {offer, enableResponse, responseBody, borrow, fields};
 }

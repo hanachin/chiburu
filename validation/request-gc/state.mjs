@@ -16,6 +16,40 @@ assert.equal(wasm.new_ruby_state.length, 0);
 assert.equal(wasm.alloc_input.length, 2);
 assert.equal(wasm.wit_call.length, 4);
 
+// Exercise the byte limit at both ends of growth. A tiny application
+// starts below one linear-memory page. Filling it exactly must not grow.
+{
+  const state = wasm.new_ruby_state();
+  const start = wasm.alloc_input(0, state);
+  const word = new DataView(new ArrayBuffer(4));
+  const check = p => wasm.read_frame(word, p, 4, state);
+  const limit = 64 * 1024 * 1024;
+  assert.throws(() => check(65536), WebAssembly.RuntimeError);
+  let boundary = 0;
+  while (boundary < 65536) {
+    try { check(boundary); }
+    catch (error) { assert.ok(error instanceof WebAssembly.RuntimeError); break; }
+    boundary += 256;
+  }
+  assert.ok(start < boundary && boundary < 65536);
+  assert.equal(wasm.alloc_input(boundary - start, state), start);
+  assert.throws(() => check(boundary), WebAssembly.RuntimeError);
+  word.setUint32(0, 0x12345678);
+  wasm.write_frame(word, boundary - 4, 4, state);
+  assert.equal(wasm.alloc_input(1, state), boundary);
+  check(boundary);
+  assert.equal(word.getUint32(0), 0);
+  check(boundary - 4);
+  assert.equal(word.getUint32(0), 0x12345678);
+  const end = wasm.alloc_input(0, state);
+  assert.throws(() => wasm.alloc_input(limit - end + 1, state), WebAssembly.RuntimeError);
+  assert.equal(wasm.alloc_input(limit - end, state), end);
+  check(limit - 4);
+  assert.throws(() => check(limit - 3), WebAssembly.RuntimeError);
+  assert.equal(wasm.alloc_input(0, state), limit);
+  assert.throws(() => wasm.alloc_input(1, state), WebAssembly.RuntimeError);
+}
+
 // An empty Rack field list and an empty body each occupy one length word.
 const input = new DataView(new ArrayBuffer(8));
 const pending = Array.from({length: 32}, () => {

@@ -16,6 +16,7 @@ use wasm_encoder::{
 use wasmparser::{BinaryReader, DataKind, DataSectionReader, Operator};
 
 const VIEW: [&str; 4] = ["getInt32", "getUint8", "setInt32", "setUint8"];
+const STORAGE: &str = "chiburu:arena/v1";
 const FIELD: &str = "chiburu:field/v1";
 const BUILTIN: &str = "wasm:js-string";
 const BRIDGE: &str = "chiburu:bridge/v1";
@@ -140,7 +141,7 @@ fn effects(m: &Module<'_>, imports: &[(&str, &str)]) -> Result<Effects> {
     for (id, &(module, name)) in imports.iter().enumerate() {
         needs[id] = match (module, name) {
             (BUILTIN, _) | (BRIDGE, "measure" | "trim-ref") => Context::PURE,
-            (FIELD, _) | (BRIDGE, "decode-ref" | "write" | "substitute-ascii" | "reserve" | "offer" | "materialize-body" | "borrow-body" | "fetch-body") => {
+            (STORAGE | FIELD, _) | (BRIDGE, "decode-ref" | "write" | "substitute-ascii" | "offer" | "materialize-body" | "borrow-body" | "fetch-body") => {
                 Context::STATE
             }
             (BRIDGE, _) => return Err(format!("unknown text bridge operation {name}")),
@@ -237,6 +238,7 @@ struct Lower {
     fixed: BTreeMap<(u8, i64), u32>,
     bulk: BTreeMap<(i64, u32), u32>,
     passive: Vec<bool>,
+    capacity: Option<usize>,
 }
 
 impl Lower {
@@ -429,55 +431,51 @@ impl Lower {
         Ok(index)
     }
 
+    // The arena allocator supplies an absolute byte end. Modules with native
+    // memory.grow still use deltas and must return the previous page count.
     fn grow(&mut self, max: i32) -> u32 {
-        // Publish the replacement only after all previous bytes are copied.
-        // The allocator observes the exact length in 64 KiB pages.
+        let bytes = self.capacity.is_some();
         let a = self.state.array;
         let mut f = Function::new([(2, I32), (1, reference(a))]);
-        emit(
-            &mut f,
-            &[
-                I::LocalGet(1),
-                self.state.get(ARENA),
-                I::ArrayLen,
-                I::I32Const(PAGE_SHIFT),
-                I::I32ShrU,
-                I::LocalSet(2),
-                I::LocalGet(0),
-                I::I32Const(max),
-                I::LocalGet(2),
-                I::I32Sub,
-                I::I32GtU,
-                I::If(BlockType::Empty),
-                I::I32Const(-1),
-                I::Return,
-                I::End,
-                I::LocalGet(0),
-                I::LocalGet(2),
-                I::I32Add,
-                I::LocalSet(3),
-                I::LocalGet(3),
-                I::I32Const(PAGE_SHIFT),
-                I::I32Shl,
-                I::ArrayNewDefault(a),
-                I::LocalSet(4),
-                I::LocalGet(4),
-                I::I32Const(0),
-                I::LocalGet(1),
-                self.state.get(ARENA),
-                I::I32Const(0),
-                I::LocalGet(2),
-                I::I32Const(PAGE_SHIFT),
-                I::I32Shl,
-                I::ArrayCopy { array_type_index_dst: a, array_type_index_src: a },
-            ],
-        );
+        emit(&mut f, &[I::LocalGet(1), self.state.get(ARENA), I::ArrayLen, I::LocalSet(2)]);
+        if bytes {
+            // Leave room for follow-up allocations after a large input.
+            // Geometric growth bounds repeated copies for long sequences.
+            const STEP: i32 = 16 * 1024;
+            let limit = max << PAGE_SHIFT;
+            emit(&mut f, &[
+                I::LocalGet(0), I::I32Const(limit), I::I32GtU,
+                I::If(BlockType::Empty), I::Unreachable, I::End,
+                I::LocalGet(0), I::I32Const(STEP / 2), I::I32Add, I::LocalSet(3),
+                I::LocalGet(2), I::LocalGet(2), I::I32Const(1), I::I32ShrU, I::I32Add, I::LocalTee(0),
+                I::LocalGet(3), I::I32GtU,
+                I::If(BlockType::Empty), I::LocalGet(0), I::LocalSet(3), I::End,
+                I::LocalGet(3), I::I32Const(STEP - 1), I::I32Add, I::I32Const(-STEP), I::I32And,
+                I::LocalTee(3), I::I32Const(limit), I::I32GtU,
+                I::If(BlockType::Empty), I::I32Const(limit), I::LocalSet(3), I::End,
+            ]);
+        } else {
+            emit(&mut f, &[
+                I::LocalGet(0), I::I32Const(max), I::LocalGet(2), I::I32Const(PAGE_SHIFT), I::I32ShrU,
+                I::I32Sub, I::I32GtU,
+                I::If(BlockType::Empty), I::I32Const(-1), I::Return, I::End,
+                I::LocalGet(0), I::I32Const(PAGE_SHIFT), I::I32Shl, I::LocalGet(2), I::I32Add, I::LocalSet(3),
+            ]);
+        }
+        emit(&mut f, &[
+            I::LocalGet(3), I::ArrayNewDefault(a), I::LocalTee(4), I::I32Const(0),
+            I::LocalGet(1), self.state.get(ARENA), I::I32Const(0), I::LocalGet(2),
+            I::ArrayCopy { array_type_index_dst: a, array_type_index_src: a },
+        ]);
         if let Some(text) = self.state.text {
             let resize = text.grow(self);
             emit(&mut f, &[I::LocalGet(3), I::LocalGet(1), I::Call(resize)]);
         }
-        emit(&mut f, &[I::LocalGet(1), I::LocalGet(4), self.state.set(ARENA), I::LocalGet(2)]);
-        self.helper(&[I32, self.state.reference()], &[I32], f)
+        emit(&mut f, &[I::LocalGet(1), I::LocalGet(4), self.state.set(ARENA)]);
+        if !bytes {
+            emit(&mut f, &[I::LocalGet(2), I::I32Const(PAGE_SHIFT), I::I32ShrU]);
+        }
+        self.helper(&[I32, self.state.reference()], if bytes { &[] } else { &[I32] }, f)
     }
 
     // Cross the JS -> Wasm boundary once per frame. V8 can inline the
@@ -591,6 +589,9 @@ impl Lower {
                         _ => I::If(ty),
                     });
                 }
+                0x10 if self.capacity == Some(arg) => {
+                    emit(&mut f, &[I::LocalGet(state), self.state.get(ARENA), I::ArrayLen]);
+                }
                 0x10 => {
                     self.effects.direct[arg].pass(&mut f, state, host);
                     f.instruction(&I::Call(self.mapped[arg]));
@@ -640,6 +641,9 @@ impl Lower {
                     };
                     emit(&mut f, &[I::LocalGet(state), I::Call(access)]);
                 }
+                0x3f | 0x40 if self.capacity.is_some() => {
+                    return Err("mixed arena and linear memory sizing".into());
+                }
                 0x3f => emit(
                     &mut f,
                     &[
@@ -673,7 +677,7 @@ pub(super) struct Lowered {
     pub library_modules: BTreeSet<String>,
 }
 
-pub(super) fn lower(m: &Module<'_>) -> Result<Lowered> {
+pub(super) fn lower(m: &Module<'_>, heap: Option<u32>) -> Result<Lowered> {
     if m.start.is_some() || m.opaque_table {
         return Err("request GC requires a closed static module without a start function".into());
     }
@@ -687,6 +691,7 @@ pub(super) fn lower(m: &Module<'_>) -> Result<Lowered> {
         return Err("invalid request memory limit".into());
     }
     let Incoming { functions: incoming, constants } = imports_of(m)?;
+    let capacity = incoming.iter().position(|&entry| entry == (STORAGE, "capacity"));
     let mut types = TypeSection::new();
     let state = RubyState::declare(&mut types, m, incoming.iter().any(|&(module, _)| module == FIELD))?;
     let mut lower = Lower {
@@ -703,11 +708,22 @@ pub(super) fn lower(m: &Module<'_>) -> Result<Lowered> {
         fixed: BTreeMap::new(),
         bulk: BTreeMap::new(),
         passive: vec![],
+        capacity,
     };
     let mut imports = ImportSection::new();
     let mut first_view = 0;
     let mut intrinsics = Vec::new();
+    let mut resize = None;
     for (id, &(module, name)) in incoming.iter().enumerate() {
+        if module == STORAGE {
+            let (params, results) = &m.types[m.ids[id]];
+            match (name, params.as_slice(), results.as_slice()) {
+                ("capacity", [], [0x7f]) if Some(id) == capacity => (),
+                ("grow", [0x7f], []) if resize.is_none() => resize = Some(id),
+                _ => return Err("invalid request arena operation".into()),
+            }
+            continue;
+        }
         if module == FIELD {
             intrinsics.push((id, name));
             continue;
@@ -758,7 +774,19 @@ pub(super) fn lower(m: &Module<'_>) -> Result<Lowered> {
             _ => return Err(format!("unexpected request export {name}")),
         }
     }
-    let (constructor, data) = lower.state.constructor(m, (min as i32) << PAGE_SHIFT, &mut lower.passive)?;
+    let mut initial = min << PAGE_SHIFT;
+    if capacity.is_some() {
+        let start = heap.ok_or("missing request arena heap marker")?;
+        if start > initial || resize.is_none() {
+            return Err("invalid request arena layout".into());
+        }
+        // Allow space for the first frame and small allocations. All
+        // capacities are multiples of the reference index leaf width.
+        initial = initial.min((start + 2048).next_multiple_of(4096));
+    } else if resize.is_some() {
+        return Err("missing request arena capacity".into());
+    }
+    let (constructor, data) = lower.state.constructor(m, initial as i32, &mut lower.passive)?;
     let new = lower.helper(&[], &[lower.state.reference()], constructor);
     lower.exports.export("new_ruby_state", ExportKind::Func, new);
     if let Some(text) = lower.state.text {
@@ -769,6 +797,9 @@ pub(super) fn lower(m: &Module<'_>) -> Result<Lowered> {
         }
     }
     let grow = lower.grow(max as i32);
+    if let Some(id) = resize {
+        lower.mapped[id] = grow;
+    }
     for (i, body) in m.bodies.iter().enumerate() {
         code.function(&lower.body(m, i + m.imports, body, grow)?);
     }
@@ -834,6 +865,52 @@ mod tests {
     }
 
     #[test]
+    fn arena_uses_the_marked_heap_after_zero_filled_scratch() {
+        let bytes = wat::parse_str(
+            r#"(module
+            (import "chiburu:arena/v1" "capacity" (func $cap (result i32)))
+            (import "chiburu:arena/v1" "grow" (func $grow (param i32)))
+            (memory 2 1024)
+            (data (i32.const 8) "abc")
+            (global (export "__chiburu_global:used") (mut i32) (i32.const 0))
+            (global (export "__chiburu_global:heap") (mut i32) (i32.const 70000))
+            (func (export "alloc_input") (param i32) (result i32)
+              (call $grow (local.get 0)) (call $cap))
+            (func (export "wit_call") (param i32 i32) (result i32 i32 i32)
+              (i32.const 0) (i32.const 0) (call $cap)))"#,
+        ).unwrap();
+        let mut m = Module::parse(&bytes).unwrap();
+        let heap = super::super::release_globals::heap_start(&m).unwrap();
+        assert_eq!(heap, Some(70000));
+        super::super::release_globals::seal_plan(&mut m).unwrap();
+        assert!(lower(&m, None).is_err());
+        assert!(lower(&m, Some(131073)).is_err());
+        let gc = lower(&m, heap).unwrap().wasm;
+        check_state_abi(&gc);
+        assert!(!gc.windows(STORAGE.len()).any(|w| w == STORAGE.as_bytes()));
+        // Scratch extends well beyond the active segment. Capacity must
+        // cover it and can still be smaller than two linear-memory pages.
+        let mut allocations = Vec::new();
+        for payload in Parser::new(0).parse_all(&gc) {
+            if let Payload::CodeSectionEntry(body) = payload.unwrap() {
+                let mut previous = None;
+                for op in body.get_operators_reader().unwrap() {
+                    let op = op.unwrap();
+                    if let Operator::ArrayNewDefault { .. } = op {
+                        if let Some(Operator::I32Const { value }) = previous {
+                            allocations.push(value);
+                        }
+                    }
+                    previous = Some(op);
+                }
+            }
+        }
+        assert_eq!(allocations.len(), 1);
+        assert!((70000..131072).contains(&allocations[0]));
+        assert_eq!(allocations[0] % 256, 0);
+    }
+
+    #[test]
     fn host_and_state_propagate_independently_through_cycles_and_tables() {
         let bytes = wat::parse_str(
             r#"(module
@@ -869,7 +946,7 @@ mod tests {
                 Context::BOTH
             ]
         );
-        check_state_abi(&lower(&m).unwrap().wasm);
+        check_state_abi(&lower(&m, None).unwrap().wasm);
     }
 
     #[test]
@@ -879,7 +956,7 @@ mod tests {
             (import "chiburu:bridge/v1" "decode-ref" (func $decode (param i32 i32) (result externref)))
             (import "chiburu:bridge/v1" "write" (func $write (param externref i32 i32)))
             (import "chiburu:bridge/v1" "substitute-ascii" (func $replace (param externref i32 i32) (result externref i32 i32)))
-            (import "chiburu:bridge/v1" "reserve" (func $reserve (param i32 i32)))
+            (import "chiburu:bridge/v1" "borrow-body" (func $borrow (param i32 i32 i32)))
             (import "chiburu:bridge/v1" "offer" (func $offer (param externref i32 i32) (result i32)))
             (memory 1 1024)
             (func $length (param externref) (result i32) (call $size (local.get 0)))
@@ -889,14 +966,14 @@ mod tests {
             (func $copy (param i32 i32) (call $materialize (local.get 0) (local.get 1)))
             (func (export "wit_call") (param i32 i32) (result i32 i32 i32)
               (call $copy (local.get 0) (local.get 1))
-              (call $reserve (local.get 0) (local.get 1))
+              (call $borrow (local.get 0) (local.get 0) (local.get 1))
               (i32.const 0) (local.get 0) (local.get 1)))"#).unwrap();
         let m = Module::parse(&bytes).unwrap();
         let needs = effects(&m, &imports_of(&m).unwrap().functions).unwrap().direct;
         use Context as C;
         assert_eq!(&needs[..6], &[C::PURE, C::STATE, C::STATE, C::STATE, C::STATE, C::STATE]);
         assert_eq!(&needs[6..], &[C::PURE, C::STATE, C::STATE, C::BOTH]);
-        check_state_abi(&lower(&m).unwrap().wasm);
+        check_state_abi(&lower(&m, None).unwrap().wasm);
     }
 
     #[test]
@@ -918,7 +995,7 @@ mod tests {
         let needs = effects(&m, &imports_of(&m).unwrap().functions).unwrap();
         use Context as C;
         assert_eq!(needs.direct, [C::STATE, C::BOTH, C::BOTH, C::HOST, C::STATE, C::BOTH, C::BOTH]);
-        let gc = lower(&m).unwrap();
+        let gc = lower(&m, None).unwrap();
         assert_eq!(gc.library_modules, BTreeSet::from(["chiburu:json-values/json@0.1.0".into()]));
         check_state_abi(&gc.wasm);
     }
@@ -951,7 +1028,7 @@ mod tests {
         use Context as C;
         assert_eq!(needs.direct, [C::HOST, C::STATE, C::STATE, C::BOTH, C::BOTH, C::STATE, C::BOTH, C::BOTH]);
         assert_eq!(needs.indirect[..3], [C::STATE, C::STATE, C::BOTH]);
-        check_state_abi(&lower(&m).unwrap().wasm);
+        check_state_abi(&lower(&m, None).unwrap().wasm);
     }
 
     #[test]
@@ -966,7 +1043,7 @@ mod tests {
         )
         .unwrap();
         let m = Module::parse(&bytes).unwrap();
-        assert!(lower(&m).unwrap_err().contains("must not depend on host"));
+        assert!(lower(&m, None).unwrap_err().contains("must not depend on host"));
     }
 
     #[test]
@@ -994,7 +1071,7 @@ mod tests {
             effects(&module, &imports_of(&module).unwrap().functions).unwrap().direct,
             [Context::HOST, Context::PURE, Context::HOST, Context::HOST, Context::STATE, Context::BOTH]
         );
-        let gc = lower(&module).unwrap().wasm;
+        let gc = lower(&module, None).unwrap().wasm;
         check_state_abi(&gc);
         for item in Parser::new(0).parse_all(&gc) {
             match item.unwrap() {
@@ -1029,7 +1106,7 @@ mod tests {
         ))
         .unwrap();
         let module = Module::parse(&bytes).unwrap();
-        let gc = lower(&module).unwrap().wasm;
+        let gc = lower(&module, None).unwrap().wasm;
         check_state_abi(&gc);
         // The hot offset belongs to one wrapper. Keep the rare one
         // as a parameter to the same checked access implementation.
@@ -1072,7 +1149,7 @@ mod tests {
             effects(&module, &imports.functions).unwrap().direct,
             [Context::STATE, Context::PURE, Context::STATE, Context::PURE, Context::PURE, Context::BOTH]
         );
-        let gc = lower(&module).unwrap().wasm;
+        let gc = lower(&module, None).unwrap().wasm;
         check_state_abi(&gc);
         assert!(!gc.windows(FIELD.len()).any(|w| w == FIELD.as_bytes()));
     }
@@ -1086,7 +1163,7 @@ mod tests {
         ] {
             let bytes = wat::parse_str(format!("(module {body} (memory 1 1024))")).unwrap();
             let module = Module::parse(&bytes).unwrap();
-            assert!(lower(&module).is_err());
+            assert!(lower(&module, None).is_err());
         }
     }
 }

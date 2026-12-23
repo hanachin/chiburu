@@ -1,3 +1,5 @@
+import {bindText} from "../../build/request_text.mjs";
+import {decode} from "../../compiler/ruby/host/codec.mjs";
 import {stringOptions} from "../compile_options.mjs";
 import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
@@ -21,7 +23,7 @@ assert.ok(manifest.request_fields.includes("heap"));
 assert.deepEqual(info.memories, []);
 assert.ok(!info.sections.some(s => s.id === 6 || s.id === 8), "global or start section");
 assert.ok(info.imports.every(i => (i.kind === "function" || i.module === "wasm:js/string-constants")
-  && !["chiburu:text/v2", "chiburu:field/v1"].includes(i.module)));
+  && !["chiburu:text/v2", "chiburu:field/v1", "chiburu:arena/v1"].includes(i.module)));
 const direct = info.exports.some(e => e.name === "set_text");
 assert.ok(info.exports.every(e => e.kind === "function"));
 const module = await WebAssembly.compile(bytes, stringOptions);
@@ -41,17 +43,28 @@ WebAssembly.promising = fn => {
     finally { active.delete(state); }
   };
 };
-let reserves = 0, offers = 0, lastOffer, rejectOffer = false;
+// Observe actual import arguments before JSPI suspends. A small transfer
+// alone would not prove that the guest also skipped the allocation.
+const frames = new WeakMap();
+function recordFrame(name) {
+  return (p, n, state) => {
+    const observed = frames.get(state) ?? {};
+    observed[name] = {p, n, extent: wasm.alloc_input(0, state) - p};
+    frames.set(state, observed);
+  };
+}
+let offers = 0, lastOffer, rejectOffer = false;
 const stop = observeInstances({
+  frames: direct && {
+    "parse-value": recordFrame("parse-value"),
+    execute: recordFrame("execute"),
+    "generate-value": recordFrame("generate-value"),
+  },
   imports(imports) {
     if (direct) {
       bridge = imports["chiburu:bridge/v1"];
-      const {reserve, offer, write, "decode-ref": decode} = bridge;
-      bridge.reserve = (p, n, state) => {
-        assert.ok(active.has(state));
-        reserves++;
-        return reserve(p, n, state);
-      };
+      assert.ok(!info.imports.some(i => i.name === "reserve"));
+      const {offer, write, "decode-ref": decode} = bridge;
       bridge.offer = (text, n, cursor, state) => {
         if (!active.has(state)) return offer(text, n, cursor, state);
         lastOffer = state;
@@ -115,7 +128,16 @@ try {
       : shared.fetch(new Request(url, {method: "POST"}),
           {fields, bindings: {databases: {DB}}, body: bytes});
     await Promise.race([entered.promise, result.then(() => assert.fail("did not reach D1"))]);
-    requests.push({row, gate, result, i});
+    if (direct) {
+      const state = [...active].at(-1);
+      const {"parse-value": input, execute} = frames.get(state);
+      assert.equal(input.n, 4);
+      assert.equal(wasm.get_text(input.p, state), bytes.toString());
+      assert.ok(input.extent >= 4 && input.extent < 12);
+      // SQL and the list of parameters share one aggregate frame.
+      assert.ok(execute.n < 256 && execute.extent >= execute.n && execute.extent < execute.n + 8);
+    }
+    requests.push({row, gate, result, i, state: [...active].at(-1)});
   }
   assert.equal(count, 1);
   assert.equal(active.size, requests.length);
@@ -145,6 +167,32 @@ try {
     wasm.set_text(base + 1, "犬", 3, 1, right);
     assert.equal(wasm.get_text(base + 1, left), "猫");
     assert.equal(wasm.get_text(base + 1, right), "犬");
+    // An unaligned option and a borrowed binary field precede an inline
+    // string, a flag and a final reference. All count against one budget.
+    const string = {kind: "string"};
+    const type = {kind: "list", args: [{kind: "record", fields: {
+      key: {kind: "option", args: [string]}, data: {kind: "list", args: [{kind: "u8"}]},
+      label: string, active: {kind: "bool"}, value: string,
+    }}]};
+    const packed = Uint8Array.of(1,0,0,0, 1, 3,0,0,128, 2,0,0,128, 1,0,0,0,98, 1, 0,0,0,0);
+    const field = bindText(wasm, left);
+    const binary = Uint8Array.of(255, 0);
+    const limit = 1048576 - packed.length - 3 - binary.length;
+    wasm.set_text(base + 5, "猫", 3, 1, left);
+    function readPacked(length, at = 9) {
+      wasm.set_text(base + 19, "x".repeat(length), length, length, left);
+      new DataView(packed.buffer).setUint32(19, 0x80000000 + length, true);
+      field.borrow(base + at, binary);
+      return decode(type, packed, field.fields(base, packed.length));
+    }
+    const [exact] = readPacked(limit);
+    assert.deepEqual(exact, {key: "猫", data: binary, label: "b", active: true, value: "x".repeat(limit)});
+    exact.data.fill(42);
+    assert.deepEqual(binary, Uint8Array.of(255, 0));
+    assert.throws(() => readPacked(limit + 1), /WIT field bounds/);
+    assert.throws(() => readPacked(0, 8), /WIT body span/);
+    assert.throws(() => decode(type, packed, field.fields(base, packed.length)), /WIT body span/);
+
     // Growing one packed arena must preserve existing references and leave
     // the other request's index at its original size.
     const far = wasm.alloc_input(400000, left) + 399996;
@@ -192,10 +240,33 @@ try {
   // reserved JSON or D1 payload, or response would exceed this budget.
   if (direct) {
     assert.ok(info.imports.some(i => i.module === "wasm:js-string"));
-    assert.ok(reserves > 0 && offers > 0);
+    assert.ok(offers > 0);
+    for (const {state} of requests) {
+      const tree = frames.get(state)["generate-value"];
+      assert.ok(tree.n < 128 && tree.extent >= tree.n && tree.extent < tree.n + 8);
+    }
     assert.equal(active.size, 0);
     assert.equal(bridge.offer("late", 4, 0, lastOffer), 0);
     assert.ok(returnedBytes < 24 * 1024, "copied large text spans back from Wasm");
+  }
+
+  // JSON whitespace varies the wire length without changing the Ruby
+  // values. The same four-byte field covers short and long references.
+  {
+    const row = {slug: "boundary", title: "猫", body: "🍓"};
+    const json = Buffer.from(JSON.stringify(row));
+    const DB = {prepare() { return {bind(...args) {
+      assert.deepEqual(args, [row.slug, row.title, row.body]);
+      return {async run() { return {success: true, results: [], meta: {changes: 1, last_row_id: 1}}; }};
+    }}; }};
+    for (const n of [255, 256, 257, 32768, 32769]) {
+      const body = Buffer.concat([json, Buffer.alloc(n - json.length, 32)]);
+      const response = await shared.fetch(new Request(url, {method: "POST", body}), {
+        fields, bindings: {databases: {DB}}, deferBody: true, bodyLimit: 32768,
+      });
+      assert.equal(response.status, n > 32768 ? 413 : 201);
+      if (response.ok) assert.deepEqual(await response.json(), row);
+    }
   }
 
   // Reenter the same module before the outer service returns. A large

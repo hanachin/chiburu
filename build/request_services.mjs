@@ -62,8 +62,8 @@ function invoke({put, take, text, asyncHost}, handler, params, result, tree, p, 
     // Only the packaged JSON encoder can borrow the complete frame.
     const useText = accepts && handler.withTextStorage;
     const borrow = tree && handler === defaults.json?.["generate-value"] && (!storage || useText);
-    const args = codec.decode(params, take(p, n, text?.ranges()), storage, borrow);
-    if (tree && storage && !useText) values.inlineTree(args[0], storage);
+    const args = codec.decode(params, take(p, n), storage, borrow);
+    if (tree && storage && !useText) args[0] = values.inlineTree(args[0], storage);
     const value = useText ? handler.withTextStorage(storage, ...args) : handler(...args);
     if (value && typeof value.then === "function") {
       if (!asyncHost) { Promise.resolve(value).catch(() => {}); throw Error("JSPI required"); }

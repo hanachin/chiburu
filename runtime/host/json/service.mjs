@@ -37,8 +37,7 @@ function stringifyTree(bytes, storage) {
         // The outer list<u8> length adds four bytes, and length()
         // already advanced offset past this field's four-byte marker.
         const entry = storage.lookup(size - 0x80000000, offset);
-        // Outgoing guest frames reserve the canonical payload width.
-        take(entry.bytes);
+        if (!storage.packed) take(entry.bytes);
         return quote(entry.text, entry.bytes);
       }
       const start = take(size);

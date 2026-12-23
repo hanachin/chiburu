@@ -21,15 +21,22 @@
  (if (result i32) (i32.and (local.get $s)(i32.const 4))
   (then (call $resident (call $string_span (local.get $s))))
   (else (i32.add (local.get $s)(i32.const 8)))))
-;; A service receives the exact WIT bytes it normally would. A pending
-;; span can be copied from the private JS snapshot directly into its frame.
-(func $put_host_bytes (param $p i32)(param $v i32)(result i32)
- (local $n i32)(local $src i32)
+;; The private JS snapshot remains valid after materialization. Use the
+;; original body bounds, so reading another argument between the measuring
+;; and writing passes cannot change this field's representation.
+(func $host_bytes_omitted (param $v i32)(result i32)
+ (local $offset i32)(local $length i32)(local $n i32)
+ (if (i32.eqz (global.get $input_start))(then (return (i32.const 0))))
+ (if (call $js_id (local.get $v))(then (return (i32.const 0))))
+ (local.set $offset (i32.sub (call $string_span (local.get $v))(global.get $input_start)))
+ (local.set $length (i32.load offset=4 (global.get $request_body_header)))
+ (if (i32.ge_u (local.get $offset)(local.get $length))(then (return (i32.const 0))))
  (local.set $n (i32.load offset=4 (local.get $v)))
- (local.set $src (call $string_span (local.get $v)))
- (i32.store (local.get $p)(local.get $n))
- (local.set $p (i32.add (local.get $p)(i32.const 4)))
- (if (call $input_missing (local.get $src))
-  (then (call $borrow_body (local.get $p)(local.get $src)(local.get $n)))
-  (else (memory.copy (local.get $p)(local.get $src)(local.get $n))))
- (i32.add (local.get $p)(local.get $n)))
+ (select (local.get $n)(i32.const 0)(i32.le_u (local.get $n)(i32.sub (local.get $length)(local.get $offset)))))
+(func $put_host_bytes (param $p i32)(param $v i32)(result i32)
+ (local $n i32)
+ (if (local.tee $n (call $host_bytes_omitted (local.get $v)))(then
+  (i32.store (local.get $p)(i32.or (local.get $n)(i32.const 0x80000000)))
+  (call $borrow_body (local.get $p)(call $string_span (local.get $v))(local.get $n))
+  (return (i32.add (local.get $p)(i32.const 4)))))
+ (call $put_string (local.get $p)(local.get $v)))

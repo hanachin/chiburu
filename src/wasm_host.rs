@@ -455,12 +455,13 @@ impl Emitter<'_> {
         if c.args.iter().any(|arg| crate::wit_value_lower::aggregate(&arg.kind)) {
             self.needs_arrays = true;
             self.host_frames.aggregate_request();
-            locals.push_str("(local $written i32)(local $part i32)");
+            locals.push_str("(local $written i32)(local $part i32)(local $logical i32)
+                             (local $packed i32)(local $remaining i32)");
             let json_tree = c.owner == "Host::JSON" && c.name == "generate-value";
             if json_tree {
                 self.needs_js_decode |= self.js_target;
                 self.js_strings |= self.js_target;
-                code.push_str("(local.set $size (i32.const 4))");
+                code.push_str("(local.set $size (i32.const 4))(local.set $logical (i32.const 4))");
             }
             let mut copy = Code::new();
             for (i, arg) in c.args.iter().enumerate() {
@@ -472,27 +473,35 @@ impl Emitter<'_> {
                 let value = self.value(&arg.value)?;
                 code.push_str(&format!(
                     "(local.set $a{i} {value})
-                     (local.set $part (call $wit_value_{encoder} (local.get $a{i})(i32.const 0)
-                       (i32.sub (i32.const 1048576)(local.get $size))))
+                     (call $wit_value_{encoder} (local.get $a{i})(i32.const 0)
+                       (i32.sub (i32.const 1048576)(local.get $logical)))
+                     (local.set $packed)(local.set $part)
                      (if (i32.lt_s (local.get $part)(i32.const 0))(then (return (i32.const 2))))
-                     (local.set $size (i32.add (local.get $size)(local.get $part)))"
+                     (local.set $logical (i32.add (local.get $logical)(local.get $part)))
+                     (local.set $size (i32.add (local.get $size)(local.get $packed)))"
                 ));
                 copy.push_str(&format!(
-                    "(local.set $part (call $wit_value_{encoder} (local.get $a{i})
-                       (i32.add (local.get $base)(local.get $written))
-                       (i32.sub (local.get $size)(local.get $written))))
+                    "(call $wit_value_{encoder} (local.get $a{i})
+                       (i32.add (local.get $base)(local.get $written))(local.get $remaining))
+                     (local.set $packed)(local.set $part)
                      (if (i32.lt_s (local.get $part)(i32.const 0))(then (return (i32.const 2))))
-                     (local.set $written (i32.add (local.get $written)(local.get $part)))"
+                     (local.set $remaining (i32.sub (local.get $remaining)(local.get $part)))
+                     (local.set $written (i32.add (local.get $written)(local.get $packed)))"
                 ));
+            }
+            if crate::wasm_compact::request_gc_enabled() {
+                code.push_str("(call $check_host_extent (local.get $logical))");
             }
             code.push_str("(local.set $base (call $alloc (local.get $size)))");
             if json_tree {
                 code.push_str("(i32.store (local.get $base)(i32.sub (local.get $size)(i32.const 4)))
                     (local.set $written (i32.const 4))");
             }
+            code.push_str("(local.set $remaining (i32.sub (local.get $logical)(local.get $written)))");
             code.push_str(&copy);
             code.push_str(
-                "(if (i32.ne (local.get $written)(local.get $size))(then (return (i32.const 2))))"
+                "(if (i32.or (local.get $remaining)(i32.ne (local.get $written)(local.get $size)))
+                   (then (return (i32.const 2))))"
             );
         } else {
             self.flat_host_request(c, &mut locals, &mut code, false)?;

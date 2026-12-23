@@ -23,7 +23,6 @@ pub(crate) fn imports() -> Code {
 (import "chiburu:field/v1" "put" (func $field_put (param i32 externref i32 i32)))
 (import "chiburu:field/v1" "copy" (func $field_copy (param i32 i32)))
 (import "chiburu:field/v1" "characters" (func $field_chars (param i32)(result i32)))
-(import "chiburu:bridge/v1" "reserve" (func $reserve_text (param i32 i32)))
 (import "chiburu:field/v1" "get" (func $field_get (param i32)(result externref)))
 (import "chiburu:field/v1" "width" (func $field_width (param i32)(result i32)))
 (import "chiburu:bridge/v1" "write" (func $write_ref (param externref i32 i32)))
@@ -67,15 +66,20 @@ pub(crate) fn decode_import() -> Code {
 }
 
 // A JS serializer must decode inline bytes to quote them. Perform that
-// conversion only in the copy pass, once the entire tree fits. Reserve
-// the original width and reject invalid text before any provider runs.
+// conversion only in the copy pass, once the entire tree fits. Both
+// passes use the same rule to distinguish references from inline bytes.
 #[chiburu_wasm_templates::lower]
 pub(crate) fn json_writer(js_decode: bool) -> Code {
     let text = if js_decode && request_gc_enabled() {
         r#"
+   (if (i32.or (call $js_id (local.get $v))(i32.gt_u (local.get $count)(i32.const 16)))(then
+    (if (local.get $p)(then
+     (br_if $bad (i32.eqz (call $js_send_json
+      (i32.add (local.get $p)(i32.const 1))(local.get $v)(local.get $count))))))
+    (return (i32.add (local.get $count)(i32.const 5))(i32.const 5))))
    (if (local.get $p)(then
-    (br_if $bad (i32.eqz (call $js_send_json
-     (i32.add (local.get $p)(i32.const 1))(local.get $v)(local.get $count))))))"#
+    (br_if $bad (i32.eqz (call $host_text_valid (local.get $v))))
+    (drop (call $put_string (i32.add (local.get $p)(i32.const 1))(local.get $v)))))"#
     } else if js_decode {
         r#"
    (if (local.get $p)(then
@@ -116,7 +120,8 @@ pub(crate) fn runtime(view_pool: bool, literal_end: usize) -> Code {
             .replace(";; JS_OWNER", "(i32.or (local.get $s)(i32.load offset=8 (local.get $s)))")
             .replace(
                 ";; JS_SEND",
-                "(call $js_send (local.get $p)(local.get $id)(i32.load offset=4 (local.get $s)))",
+                "(call $js_send (local.get $p)(local.get $id)(i32.load offset=4 (local.get $s)))
+                 (return (i32.add (local.get $p)(i32.const 4)))",
             );
         runtime.push_str(include_str!("js_string_gc.wat"));
         runtime.push_str(
@@ -126,7 +131,8 @@ pub(crate) fn runtime(view_pool: bool, literal_end: usize) -> Code {
     } else {
         runtime = runtime.replace(";; JS_OWNER", "(i32.load offset=8 (local.get $s))").replace(
             ";; JS_SEND",
-            "(i32.store (local.get $p)(i32.or (local.get $id)(i32.const 0x80000000)))",
+            "(i32.store (local.get $p)(i32.or (local.get $id)(i32.const 0x80000000)))
+             (return (i32.add (i32.add (local.get $p)(i32.const 4))(i32.load offset=4 (local.get $s))))",
         );
         runtime.push_str(
             "(func $js_field (param $p i32)(param $word i32)(result i32)

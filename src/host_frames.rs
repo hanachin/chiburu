@@ -109,7 +109,7 @@ impl Frames {
             || !self.counts.get(&shape).is_some_and(|&count| count > 1)
         {
             locals.push_str("(local $p i32)");
-            return Ok(encode(&shape)?);
+            return encode(&shape);
         }
         self.report.shared_request_sites += 1;
         let args = (0..shape.len())
@@ -125,8 +125,8 @@ impl Frames {
                 let body = encode(entry.key())?;
                 writeln!(
                     self.functions,
-                    "(func $host_request_{next} (param $size i32){params} (result i32)
-                      (local $base i32)(local $p i32){body}(local.get $base))"
+                    "(func $host_request_{next} (param $size i32){params} (result i32 i32)
+                      (local $base i32)(local $p i32){body}(local.get $base)(local.get $size))"
                 )
                 .unwrap();
                 self.report.request_functions += 1;
@@ -134,7 +134,7 @@ impl Frames {
             }
         };
         Ok(format!(
-            "(local.set $base (call $host_request_{id} (local.get $size){args}))"
+            "(call $host_request_{id} (local.get $size){args})(local.set $size)(local.set $base)"
         ))
     }
 
@@ -198,9 +198,25 @@ impl Frames {
         }
     }
 
-    pub(crate) fn finish(mut self, needs_host: bool) -> (Code, Report) {
+    pub(crate) fn finish(mut self, needs_host: bool, js_strings: bool) -> (Code, Report) {
         if needs_host {
-            self.functions.push_str(include_str!("host_frames.wat"));
+            let bounds = include_str!("host_frames.wat");
+            if crate::wasm_compact::request_gc_enabled() {
+                self.functions.push_str(bounds.replace(
+                    "(i64.shl (i64.extend_i32_u (memory.size))(i64.const 16))",
+                    "(i64.extend_i32_u (call $arena_capacity))",
+                ));
+                // Keep the address bound on the logical frame even when its
+                // physical allocation is smaller.
+                self.functions.push_str("(func $check_host_extent (param $size i32)
+                    (if (i32.gt_u (local.get $size)(i32.sub (i32.const 67108864)(global.get $heap)))
+                      (then unreachable)))");
+            } else {
+                self.functions.push_str(bounds);
+            }
+            if !js_strings || !crate::wasm_compact::request_gc_enabled() {
+                self.functions.push_str("(func $host_text_omitted (param i32)(result i32)(i32.const 0))");
+            }
             self.functions.push_str(string_size_check());
         }
         (self.functions, self.report)
@@ -221,9 +237,20 @@ fn shape(call: &Invocation) -> Result<Vec<Atom>, String> {
 
 #[chiburu_wasm_templates::lower]
 fn encode(shape: &[Atom]) -> Result<Code, String> {
-    let mut code = Code::from(
-        "(local.set $base (call $alloc (local.get $size)))(local.set $p (local.get $base))",
-    );
+    // Compact only after every argument passed its canonical WIT check.
+    // Both inline and shared writers pass the packed size to the import.
+    let mut code = Code::new();
+    if crate::wasm_compact::request_gc_enabled() && shape.iter().any(|kind| matches!(kind, Atom::Bytes(_))) {
+        code.push_str("(call $check_host_extent (local.get $size))");
+        for (i, kind) in shape.iter().enumerate() {
+            if let Atom::Bytes(text) = kind {
+                let omitted = if *text { "$host_text_omitted" } else { "$host_bytes_omitted" };
+                write!(code, "(local.set $size (i32.sub (local.get $size)
+                    (call {omitted} (local.get $a{i}))))").unwrap();
+            }
+        }
+    }
+    code.push_str("(local.set $base (call $alloc (local.get $size)))(local.set $p (local.get $base))");
     for (i, kind) in shape.iter().enumerate() {
         match kind {
             Atom::Integer(bytes) => {

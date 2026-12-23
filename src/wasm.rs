@@ -4124,7 +4124,8 @@ fn lower_with_facts<'a>(
             .replace(";; MATERIALIZE_SMALL_SPAN", "(drop (call $resident (local.get $bytes)))");
         e.host_functions.push_str(include_str!("lazy_input.wat"));
     } else if !e.imports.is_empty() {
-        e.host_functions.push_str("(func $put_host_bytes (param $p i32)(param $s i32)(result i32)
+        e.host_functions.push_str("(func $host_bytes_omitted (param i32)(result i32)(i32.const 0))
+          (func $put_host_bytes (param $p i32)(param $s i32)(result i32)
           (call $put_string (local.get $p)(local.get $s)))");
     }
     let js_byte_substitution = e.js_strings && e.needs_js_byte_substitution;
@@ -4157,7 +4158,7 @@ fn lower_with_facts<'a>(
     }
     let host_functions = std::mem::take(&mut e.host_functions);
     let (host_frame_functions, host_frames) =
-        std::mem::take(&mut e.host_frames).finish(!e.imports.is_empty());
+        std::mem::take(&mut e.host_frames).finish(!e.imports.is_empty(), e.js_strings);
     let (wit_output_functions, wit_outputs) = std::mem::take(&mut e.wit_outputs).finish(e.js_strings);
     let arrays = if e.needs_arrays {
         format!("{}{}", include_str!("array_runtime.wat"), include_str!("array_literal.wat"))
@@ -4165,6 +4166,22 @@ fn lower_with_facts<'a>(
         Code::new()
     };
     let scalar_runtime = include_str!("scalar_runtime.wat");
+    // GC arrays have byte capacities independent of linear-memory pages.
+    // These private operations are consumed by request_gc during sealing.
+    let (scalar_runtime, capacity) = if crate::wasm_compact::request_gc_enabled() {
+        js_imports.push_str(r#"
+(import "chiburu:arena/v1" "capacity" (func $arena_capacity (result i32)))
+(import "chiburu:arena/v1" "grow" (func $arena_grow (param i32)))
+"#);
+        let (before, rest) = scalar_runtime.split_once(";; BEGIN_LINEAR_GROW").unwrap();
+        let (_, after) = rest.split_once(";; END_LINEAR_GROW").unwrap();
+        (format!("{before}
+          (if (i32.gt_u (local.get $next)(call $arena_capacity))
+            (then (call $arena_grow (local.get $next))))
+          {after}"), "(call $arena_capacity)")
+    } else {
+        (scalar_runtime, "(i32.shl (memory.size)(i32.const 16))")
+    };
     let scalar_runtime = match e.constants.get(&Value::int(-1)) {
         // Integers are immutable. Reuse the existing literal for missing offsets.
         Some(address) => Cow::Owned(scalar_runtime.replace(" ;; INTEGER_MINUS_ONE", &format!(
@@ -4321,7 +4338,7 @@ fn lower_with_facts<'a>(
   (if (global.get $used)(then (return (i32.const 1)(i32.const 0)(i32.const 0))))
   (global.set $used (i32.const 1))
   (if (i32.gt_u (local.get $n)(i32.const 1048576))(then (return (i32.const 1)(i32.const 0)(i32.const 0))))
-  (if (i32.or (i32.gt_u (local.get $p)(i32.shl (memory.size)(i32.const 16)))(i32.gt_u (local.get $n)(i32.sub (i32.shl (memory.size)(i32.const 16))(local.get $p))))(then unreachable))
+  (if (i32.or (i32.gt_u (local.get $p){capacity})(i32.gt_u (local.get $n)(i32.sub {capacity}(local.get $p))))(then unreachable))
   (if (i32.lt_u (local.get $p)(i32.const {start}))(then (return (i32.const 1)(i32.const 0)(i32.const 0))))
   (if (i32.eqz (call $validate (local.get $p)(local.get $n)))(then (return (i32.const 1)(i32.const 0)(i32.const 0))))
   {saved_array_initializers}

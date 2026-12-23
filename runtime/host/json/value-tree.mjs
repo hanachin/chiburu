@@ -81,11 +81,12 @@ export function encodeTree(value, storage) {
   return buffer.subarray(0, offset);
 }
 
-// Restore inline bytes for custom JSON providers. The codec owns this
-// copy, and the guest has reserved exactly the width of each string.
+// Custom providers receive the public tree, with every string inline.
+// Linear frames already have room. For packed frames collect the insertions
+// while validating the tree and allocate the expanded result just once.
 export function inlineTree(bytes, storage) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  let p = 0;
+  let p = 0, size = bytes.length, insertions;
   while (p < bytes.length) {
     const tag = bytes[p++];
     if (tag === 3) p += 8;
@@ -96,10 +97,28 @@ export function inlineTree(bytes, storage) {
         const entry = storage.lookup(n - 0x80000000, 4 + p);
         n = entry.bytes;
         view.setUint32(p, n, true);
-        bytes.set(utf8.encode(entry.text), p + 4);
+        if (storage.packed) {
+          if ((size += n) > maxBytes) throw Error('JSON value exceeds the wire limit');
+          (insertions ??= []).push({at: p + 4, ...entry});
+          n = 0;
+        } else {
+          bytes.set(utf8.encode(entry.text), p + 4);
+        }
       }
       p += 4 + n;
     } else if (tag > 2) throw Error('JSON value tag');
     if (p > bytes.length) throw Error('JSON value is truncated');
   }
+  if (!insertions) return bytes;
+  const result = new Uint8Array(size);
+  let from = 0, added = 0;
+  for (const {at, text, bytes: n} of insertions) {
+    result.set(bytes.subarray(from, at), from + added);
+    const {read, written} = utf8.encodeInto(text, result.subarray(at + added, at + added + n));
+    if (read !== text.length || written !== n) throw Error('JSON string width');
+    added += n;
+    from = at;
+  }
+  result.set(bytes.subarray(from), from + added);
+  return result;
 }

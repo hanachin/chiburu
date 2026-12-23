@@ -40,27 +40,19 @@
  (local.set $text (call $js_decode_ref (local.get $p)(local.get $n)))
  (if (i32.eqz (call $bi_test (local.get $text)))(then (return (i32.const 0))))
  (call $js_spill (local.get $text)(local.get $n)))
-(func $js_reserve (param $p i32)(param $n i32)
- (i32.store (local.get $p)(i32.or (local.get $n)(i32.const 0x80000000)))
- ;; Only pay for a range notification when it avoids at least 64 word transfers.
- (if (i32.ge_u (local.get $n)(i32.const 256))(then
-  (call $reserve_text (i32.add (local.get $p)(i32.const 4))(local.get $n)))))
+(func $host_text_omitted (param $s i32)(result i32)
+ (select (i32.load offset=4 (local.get $s))(i32.const 0)(call $js_id (local.get $s))))
 (func $js_send (param $p i32)(param $s i32)(param $n i32)
  (call $field_copy (local.get $p)(i32.and (local.get $s)(i32.const 0x3fffffff)))
- (call $js_reserve (local.get $p)(local.get $n)))
+ (i32.store (local.get $p)(i32.or (local.get $n)(i32.const 0x80000000))))
+;; Long byte-backed JSON leaves are decoded only after the tree fits.
 (func $js_send_json (param $p i32)(param $s i32)(param $n i32)(result i32)
  (local $text externref)
  (if (call $js_id (local.get $s))
   (then (call $js_send (local.get $p)(local.get $s)(local.get $n)))
   (else
-   ;; Send short byte-backed keys with the frame instead of reentering
-   ;; JS to decode, attach, then retrieve each individual string.
-   (if (i32.le_u (local.get $n)(i32.const 16))(then
-    (if (i32.eqz (call $host_text_valid (local.get $s)))(then (return (i32.const 0))))
-    (drop (call $put_string (local.get $p)(local.get $s)))
-    (return (i32.const 1))))
    (local.set $text (call $js_decode_ref (call $js_operand (local.get $s))(local.get $n)))
    (if (i32.eqz (call $bi_test (local.get $text)))(then (return (i32.const 0))))
    (call $field_put (local.get $p)(local.get $text)(local.get $n)(i32.const -1))
-   (call $js_reserve (local.get $p)(local.get $n))))
+   (i32.store (local.get $p)(i32.or (local.get $n)(i32.const 0x80000000)))))
  (i32.const 1))

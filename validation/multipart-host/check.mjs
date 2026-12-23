@@ -109,7 +109,8 @@ if (process.argv[2]) {
   const wasm = await WebAssembly.compile(await readFile(resolve(directory, "app.wasm")), stringOptions);
   let calls = 0, fills = 0, borrows = 0, written = 0;
   const textWrites = [];
-  const stop = observeInstances({imports(imports) {
+  let exports;
+  const stop = observeInstances({instance(instance) { exports = instance.exports; }, imports(imports) {
     const frame = imports["chiburu:frame/v1"];
     for (const [op, width] of [["getInt32", 4], ["getUint8", 1]]) {
       const read = frame[op];
@@ -120,7 +121,13 @@ if (process.argv[2]) {
     bridge.write = (value, ...args) => { textWrites.push(value); return write(value, ...args); };
     const fill = bridge["materialize-body"], borrow = bridge["borrow-body"];
     bridge["materialize-body"] = (...args) => { fills++; return fill(...args); };
-    bridge["borrow-body"] = (...args) => { borrows++; return borrow(...args); };
+    bridge["borrow-body"] = (target, start, n, state) => {
+      borrows++;
+      // Large form arguments leave just a marker and the following fields.
+      const extent = exports.alloc_input(0, state) - target;
+      if (n >= 1024) assert.ok(extent >= 4 && extent < 1024);
+      return borrow(target, start, n, state);
+    };
   }});
   const app = await instantiate(wasm, {asyncHost: true, services: {multipart: {async parse(...args) {
     calls++;

@@ -839,11 +839,13 @@ fn finish_module(module: Module<'_>, static_aot: bool, mut report: Report) -> Re
         accept(&mut module, &mut report, "predicates", candidate, detail)?;
     }
     let before_sealing = module.size();
-    let roles = release_globals::seal_plan(&mut module)?;
+
     // Returning-operation modules still use the VM's linear-memory ABI.
     let request_gc = static_aot && request_gc_enabled();
+    let heap = if request_gc { release_globals::heap_start(&module)? } else { None };
+    let roles = release_globals::seal_plan(&mut module)?;
     let (wasm, libraries) = if request_gc {
-        let lowered = request_gc::lower(&module)?;
+        let lowered = request_gc::lower(&module, heap)?;
         (lowered.wasm, Some(lowered.library_modules))
     } else {
         (module.encode(), None)

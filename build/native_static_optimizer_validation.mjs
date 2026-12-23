@@ -44,7 +44,7 @@ export function validateOptimizerInterfaces(before, after, removedExports = [], 
     assert.deepEqual(imports.filter(i => i.module === frame).map(i => i.name),
       ["getInt32", "getUint8", "setInt32", "setUint8"]);
     for (const item of imports) {
-      assert.ok((item.kind === "function" && !["chiburu:text/v2","chiburu:field/v1"].includes(item.module)) ||
+      assert.ok((item.kind === "function" && !["chiburu:text/v2","chiburu:field/v1", "chiburu:arena/v1"].includes(item.module)) ||
         (item.kind === "global" && item.module === "wasm:js/string-constants"));
     }
     return compareImports(WebAssembly.Module.imports(before), imports.filter(i => i.module !== frame));

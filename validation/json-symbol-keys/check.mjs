@@ -62,57 +62,66 @@ const payload = JSON.stringify([leaf, "", null, 42, false, true]);
 assert.deepEqual(JSON.parse(decoder.decode((await request("/strings", '["\ud800"]')).body)), ["\ufffd"]);
 await assert.rejects(app.call({...fields, PATH_INFO: "/strings", QUERY_STRING: "[]", "\ud800": ""}), /WIT string/);
 
-const writes = [], sizes = [], treeCopies = [];
+// Array header, two references (one empty), null, integer and two booleans.
+const packedTreeSize = 5 + 2 * 5 + 1 + 9 + 2;
+const writes = [], sizes = [], treeCopies = [], treeSizes = [];
 let heap;
 const useReferences = !process.argv.includes("--byte-strings");
-const restore = observeInstances({instance: value => { heap = value.exports; }, imports: imports => {
-  if (gc) {
-    const bridge = imports["chiburu:bridge/v1"];
-    const {write, reserve} = bridge;
-    bridge.write = (text, p, n, state) => { writes.push(n); return write(text, p, n, state); };
-    bridge.reserve = (p, n, state) => { sizes.push(n); return reserve(p, n, state); };
-    return;
-  }
-  // Count copies only while the built-in serializer reads the guest tree.
-  // The public Rack result still owns its bytes.
-  const json = imports["chiburu:json-values/json@0.1.0"];
-  const generate = json["generate-value"];
-  json["generate-value"] = (ptr, length) => {
-    const slice = Uint8Array.prototype.slice;
-    let copied = 0;
-    Uint8Array.prototype.slice = function (...args) {
-      const result = slice.apply(this, args);
-      if (this.buffer === heap.memory.buffer) copied += result.byteLength;
-      return result;
-    };
-    try {
-      return generate(ptr, length);
-    } finally {
-      Uint8Array.prototype.slice = slice;
-      treeCopies.push(copied);
+const restore = observeInstances({
+  frames: gc && {"generate-value": (_, n) => treeSizes.push(n)},
+  instance: value => { heap = value.exports; },
+  imports: imports => {
+    if (gc) {
+      const bridge = imports["chiburu:bridge/v1"];
+      const {write} = bridge;
+      bridge.write = (text, p, n, state) => { writes.push(n); return write(text, p, n, state); };
+      return;
     }
-  };
-  const text = imports?.["chiburu:text/v2"];
-  if (text) {
-    const size = text.size;
-    if (size) text.size = id => {
-      const n = size(id);
-      sizes.push(n);
-      return n;
+    // Count copies only while the built-in serializer reads the guest tree.
+    // The public Rack result still owns its bytes.
+    const json = imports["chiburu:json-values/json@0.1.0"];
+    const generate = json["generate-value"];
+    json["generate-value"] = (ptr, length) => {
+      const slice = Uint8Array.prototype.slice;
+      let copied = 0;
+      Uint8Array.prototype.slice = function (...args) {
+        const result = slice.apply(this, args);
+        if (this.buffer === heap.memory.buffer) copied += result.byteLength;
+        return result;
+      };
+      try {
+        return generate(ptr, length);
+      } finally {
+        Uint8Array.prototype.slice = slice;
+        treeCopies.push(copied);
+      }
     };
-    const write = text.write;
-    text.write = (id, ptr, width) => {
-      writes.push(width);
-      return write(id, ptr, width);
-    };
-  }
-}});
+    const text = imports?.["chiburu:text/v2"];
+    if (text) {
+      const size = text.size;
+      if (size) text.size = id => {
+        const n = size(id);
+        sizes.push(n);
+        return n;
+      };
+      const write = text.write;
+      text.write = (id, ptr, width) => {
+        writes.push(width);
+        return write(id, ptr, width);
+      };
+    }
+  },
+});
 try {
   // A shared instance is already linked for the original module.
   const observed = gc ? await instantiate(wasm) : app;
   const reply = await observed.call({...fields, PATH_INFO: "/strings", QUERY_STRING: Buffer.from(payload)});
   assert.equal(decoder.decode(reply.body), payload);
-  assert.equal(sizes.includes(Buffer.byteLength(leaf)), useReferences, "JSON string reference");
+  if (gc) {
+    assert.deepEqual(treeSizes, [4 + packedTreeSize]); // Outer list<u8> length
+  } else {
+    assert.equal(sizes.includes(Buffer.byteLength(leaf)), useReferences, "JSON string reference");
+  }
   assert.ok(!writes.includes(Buffer.byteLength(leaf)), "JSON leaf materialized in Wasm");
   writes.length = 0;
   const response = await observed.fetch(new Request("https://example.org/strings"),
@@ -138,7 +147,8 @@ assert.deepEqual(JSON.parse(decoder.decode(many.body)), siblings);
 
 // An override sees the public list<u8>, never a binding-local string ID.
 const json = createJSONService();
-const canonical = json["parse-value"](payload).ok;
+const nestedPayload = JSON.stringify([{["長いキー".repeat(20)]: [leaf, true, "", -42]}, {"a": "猫"}, null]);
+const canonical = json["parse-value"](nestedPayload).ok;
 let generated = 0;
 const custom = await instantiate(module, {services: {json: {
   ...json,
@@ -148,9 +158,9 @@ const custom = await instantiate(module, {services: {json: {
     return json["generate-value"](bytes);
   },
 }}});
-const reply = await custom.call({...fields, PATH_INFO: "/strings", QUERY_STRING: payload});
+const reply = await custom.call({...fields, PATH_INFO: "/strings", QUERY_STRING: nestedPayload});
 assert.equal(generated, 1);
-assert.equal(decoder.decode(reply.body), payload);
+assert.equal(decoder.decode(reply.body), nestedPayload);
 
 // A service may opt into references and still suspend or grow memory.
 // Sharing the compiled module with the default service grants no borrow.
@@ -172,7 +182,7 @@ assert.equal(decoder.decode(reply.body), payload);
   try {
     const result = await api.call({...fields, PATH_INFO: "/strings", QUERY_STRING: payload});
     assert.equal(decoder.decode(result.body), payload);
-    assert.equal(retained.byteLength, canonical.byteLength);
+    assert.equal(retained.byteLength, gc ? packedTreeSize : json["parse-value"](payload).ok.byteLength);
   } finally {
     restore();
   }

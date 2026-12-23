@@ -6,12 +6,14 @@
  (if (i32.gt_u (local.tee $next
   (i32.add (local.tee $p (global.get $heap))(i32.and (i32.add (local.get $n)(i32.const 7))(i32.const -8))))
   (i32.const 67108864))(then unreachable))
+ ;; BEGIN_LINEAR_GROW
  ;; Rounding down detects the common case without computing the growth amount.
  ;; An allocation ending on the page boundary can also enter the slow path.
  (if (i32.ge_u (i32.shr_u (local.get $next)(i32.const 16))(memory.size))(then
   (if (local.tee $pages
    (i32.sub (i32.shr_u (i32.add (local.get $next)(i32.const 65535))(i32.const 16))(memory.size)))
    (then (if (i32.eq (memory.grow (local.get $pages))(i32.const -1))(then unreachable))))))
+ ;; END_LINEAR_GROW
  (global.set $heap (local.get $next))
  (local.get $p))
 (func $truth (param $v i32)(result i32)

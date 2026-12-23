@@ -221,7 +221,7 @@ sequenceDiagram
     R->>R: Check form type and input position
     R->>A: Mark the argument span with borrow-body
     R->>A: Call the WIT parse operation
-    A->>A: Fill the argument frame from the saved body
+    A->>A: Copy the saved body span into the parser argument
     alt URL-encoded
         A->>P: query.parse
         P-->>A: Byte pairs and any decoding error
@@ -243,7 +243,7 @@ sequenceDiagram
     R->>R: Cache the pairs and expand names in POST
 ```
 
-WIT defines the types of arguments and results exchanged between Wasm and JS. A frame holds the bytes used to pass these values. Before the [service call](../build/request_services.mjs), the [internal adapter operation](../build/request_text.mjs) `borrow-body` records which part of the saved body goes where in the argument frame. The parser receives ordinary arguments.
+WIT defines the types of arguments and results exchanged between Wasm and JS. A frame holds the bytes used to pass these values. Before the [service call](../build/request_services.mjs), the [internal adapter operation](../build/request_text.mjs) `borrow-body` associates a span of the saved body with its four-byte length word in the argument frame. JS copies that span into an ordinary byte array for the parser.
 
 | Boundary | Data passed | Receiver's work |
 |---|---|---|
@@ -276,6 +276,8 @@ With [WasmGC instance sharing](development.md#wasmgc-instance-sharing), the [hos
 - a packed byte array for Ruby object data and I/O frames,
 - [typed reference fields](strings.md#storing-text-in-wasmgc) when JS strings are enabled, and
 - runtime values including the heap cursor, a pending stream flag, the start and length of any deferred input, and a flag that limits Rack entry to one call per state.
+
+The [initial byte capacity](../src/wasm_compact/request_gc.rs) depends on the app. The compiler uses the heap start, including initial data and zero-filled scratch space, leaves room for input and rounds up to a 4 KiB boundary. When an allocation exceeds capacity, the allocator uses the requested end and the current capacity to choose a new size in 16 KiB increments. A large allocation such as a request body can fit in one growth step. The byte array and text index grow together within the same RubyState, preserving existing offsets. The byte array is capped at 64 MiB.
 
 For each Rack call, `app.mjs` passes a fresh state to `wit_call(p, n, state, host)`. The `host` argument is an `externref` containing only the external services the app uses. The articles API receives D1. The Sinatra blog receives D1 and Cloudflare Access. Apps without external services receive `null`. RubyState has no field for this binding. When JSPI suspends a call waiting for D1, the suspended stack retains the pair so calls can resume in any order.
 

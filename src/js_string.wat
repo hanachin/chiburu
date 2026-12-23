@@ -57,8 +57,7 @@
  (local $id i32)
  (if (local.tee $id (call $js_id (local.get $s)))(then
   ;; JS_SEND
-  ;; Reserve canonical width so size bounds and failure order remain unchanged.
-  (return (i32.add (i32.add (local.get $p)(i32.const 4))(i32.load offset=4 (local.get $s))))))
+  ))
  (call $put_string (local.get $p)(local.get $s)))
 (func $js_operand (param $s i32)(result i32)
  ;; Test the backing span, since a new Ruby header can still borrow a
