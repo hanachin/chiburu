@@ -12,28 +12,31 @@ function readFrame(wasm, state, p, n) {
 
 // Byte transfer and response assembly are scoped to one Ruby state.
 // This closure must never capture the caller's external capabilities.
-function transfer(wasm, state, libraries, asyncHost) {
-  const io = {put, take, putRack, libraries, asyncHost, text: textHost?.bindText(wasm, state)};
+function transfer(wasm, state, libraries, asyncHost, rows) {
+  const io = {put, take, putRack, libraries, asyncHost, rows, text: textHost?.bindText(wasm, state)};
   function write(bytes, p) {
     wasm.write_frame(new DataView(bytes.buffer, bytes.byteOffset, bytes.length), p, bytes.length, state);
   }
-  function put(input, storage) {
+  function allocate(n) {
+    if (!wasm.alloc_request) return wasm.alloc_input(n, state);
+    // Only the built-in implementation supplies the corresponding proof.
+    const query = libraries?.query && libraries.query === defaults.query;
+    return wasm.alloc_request(n, (query ? 1 : 0) | (rows ? 2 : 0), state);
+  }
+  function put(input, storage, initial = false) {
     if (input.length > limit) throw Error("WIT output limit");
-    const p = wasm.alloc_input(input.length, state);
+    const p = initial ? allocate(input.length) : wasm.alloc_input(input.length, state);
     write(input, p);
     storage?.attach(p, input.length);
     return [p, input.length];
   }
-  function putBody(body, p, owned) {
-    if (body.length >= 64 && wasm.defer_body) {
-      // Only a private snapshot can survive suspension. A caller of call
-      // or fetch with an explicit body still owns its mutable buffer.
-      io.body = owned ? body : new Uint8Array(body);
-      io.start = p;
-      wasm.defer_body(p, body.length, io.body[body.length - 1], state);
-    } else if (body.length) {
-      write(body, p);
-    }
+  // The validated WIT prefix has an empty trailing list for a snapshot.
+  // Its logical size was charged before this private representation is used.
+  function inlineBody(body, owned) {
+    if (body.length < 64 || !wasm.defer_body) return body.length;
+    io.body = owned ? body : new Uint8Array(body);
+    io.start = wasm.defer_body(body.length, io.body[body.length - 1], state);
+    return 0;
   }
   function putRack({fields, body}, http) {
     const input = io.text?.fields();
@@ -45,21 +48,21 @@ function transfer(wasm, state, libraries, asyncHost) {
       if (http) throw bodyTooLarge;
       throw Error("WIT frame limit");
     }
-    new DataView(prefix.buffer, prefix.byteOffset).setUint32(prefix.length - 4, body.length, true);
-    const length = prefix.length + body.length;
-    const base = wasm.alloc_input(length, state);
+    const inline = inlineBody(body, http?.owned);
+    new DataView(prefix.buffer, prefix.byteOffset).setUint32(prefix.length - 4, inline, true);
+    const length = prefix.length + inline;
+    const base = allocate(length);
     write(prefix, base);
     input?.attach(base, prefix.length);
     if (http?.stream && wasm.defer_stream) {
       wasm.defer_stream(state);
       io.receive = async () => {
         const bytes = await rackRequestBody(http.stream, Math.min(http.limit, remaining));
-        const p = wasm.alloc_input(bytes.length, state);
-        putBody(bytes, p, true);
-        return [p, bytes.length];
+        if (!inlineBody(bytes, true)) return [0, 0];
+        return put(bytes);
       };
-    } else {
-      putBody(body, base + prefix.length, http?.owned);
+    } else if (inline) {
+      write(body, base + prefix.length);
     }
     return [base, length];
   }
@@ -86,14 +89,14 @@ export function link(module, operations) {
   const wasm = new WebAssembly.Instance(module, imports).exports;
   const enter = suspending ? WebAssembly.promising(wasm.wit_call) : wasm.wit_call;
   const resume = !suspending && wasm.defer_stream && canDeferBody ? WebAssembly.promising(wasm.wit_call) : enter;
-  async function run(bytes, services, libraries, asyncHost, rackInput, http) {
+  async function run(bytes, services, libraries, asyncHost, rackInput, http, rows) {
     if (asyncHost && !canDeferBody) throw Error("JSPI unavailable");
     const state = wasm.new_ruby_state();
-    const io = transfer(wasm, state, libraries, asyncHost);
+    const io = transfer(wasm, state, libraries, asyncHost, rows);
     const {put, take, text} = io;
     if (!rackInput && (!(bytes instanceof Uint8Array) || bytes.length > limit)) throw Error("WIT input limit");
     if (http) text?.enableResponse();
-    const [base, length] = rackInput ? io.putRack(rackInput, http) : put(bytes);
+    const [base, length] = rackInput ? io.putRack(rackInput, http) : put(bytes, undefined, true);
     let result;
     if (host || strings || io.receive) transfers.set(state, io);
     try {

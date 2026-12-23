@@ -2016,6 +2016,20 @@ pub(crate) fn send(
         }
         return Ok(None);
     };
+    if let ("equal?", [other], Value::Nil) = (name, args, block) {
+        if let Some((_, right)) = identity(m, other) {
+            // Compare the actual promoted Hash objects. Two handles can
+            // alias even when the expressions that produced them differ.
+            verify(m, &class, name, implicit)?;
+            let same = if hash == right {
+                Value::Bool(true)
+            } else {
+                m.expressions.borrow_mut().intern(
+                    Expr::SamePointer { left: hash, right }, Types::BOOL)
+            };
+            return returning(m, same, destination);
+        }
+    }
     if name == "fetch" {
         return fetch(m, &class, hash, args, block, implicit, destination);
     }

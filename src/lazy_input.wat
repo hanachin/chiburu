@@ -1,19 +1,29 @@
-;; The request allocator reserves the full frame. A pending interval belongs
-;; to one RubyState and is immutable, including through a String view. The
-;; final byte is already resident, so suffix tests need no bulk transfer.
+;; A span above the 64 MiB arena names bytes in this request's private
+;; snapshot. It can be sliced and passed back to JS, never dereferenced.
+;; All outstanding headers retain the same offsets after materialization.
+(global $input_window i32 (i32.const 134217728))
 (global $input_start (mut i32) (i32.const 0))
-(global $input_pending (mut i32) (i32.const 0))
-(func $defer_body (export "defer_body") (param $p i32)(param $n i32)(param $tail i32)
- (global.set $input_start (local.get $p))
- (global.set $input_pending (i32.sub (local.get $n)(i32.const 1)))
- (i32.store8 (i32.add (local.get $p)(global.get $input_pending))(local.get $tail)))
-(func $input_missing (param $p i32)(result i32)
- (i32.lt_u (i32.sub (local.get $p)(global.get $input_start))(global.get $input_pending)))
+(global $input_length (mut i32) (i32.const 0))
+(func $defer_body (export "defer_body") (param $n i32)(param $tail i32)(result i32)
+ (if (i32.or (global.get $input_length)
+      (i32.gt_u (i32.sub (local.get $n)(i32.const 1))(i32.const 1048575)))(then unreachable))
+ (global.set $input_length (local.get $n))
+ (i32.store8 offset=12 (global.get $request_body_header)(local.get $tail))
+ (global.get $input_window))
 (func $resident (param $p i32)(result i32)
- (if (call $input_missing (local.get $p))(then
-  (call $materialize_body (global.get $input_start)(global.get $input_pending))
-  (global.set $input_pending (i32.const 0))))
- (local.get $p))
+ (local $off i32)(local $last i32)
+ (if (i32.lt_u (local.get $p)(global.get $input_window))(then (return (local.get $p))))
+ (local.set $off (i32.sub (local.get $p)(global.get $input_window)))
+ (if (i32.gt_u (local.get $off)(global.get $input_length))(then unreachable))
+ (if (i32.eqz (global.get $input_start))(then
+  ;; Single-byte suffix tests and empty end slices need no bulk transfer.
+  (local.set $last (i32.sub (global.get $input_length)(i32.const 1)))
+  (if (i32.ge_u (local.get $off)(local.get $last))(then
+   (return (i32.add (i32.add (global.get $request_body_header)(i32.const 12))
+                    (i32.sub (local.get $off)(local.get $last))))))
+  (global.set $input_start (call $alloc (global.get $input_length)))
+  (call $materialize_body (global.get $input_start)(global.get $input_length))))
+ (i32.add (global.get $input_start)(local.get $off)))
 ;; Only operations that propagate a span may use string_span. Ordinary
 ;; consumers of a pointer must see resident bytes.
 (func $string_data (param $s i32)(result i32)
@@ -26,10 +36,9 @@
 ;; and writing passes cannot change this field's representation.
 (func $host_bytes_omitted (param $v i32)(result i32)
  (local $offset i32)(local $length i32)(local $n i32)
- (if (i32.eqz (global.get $input_start))(then (return (i32.const 0))))
  (if (call $js_id (local.get $v))(then (return (i32.const 0))))
- (local.set $offset (i32.sub (call $string_span (local.get $v))(global.get $input_start)))
- (local.set $length (i32.load offset=4 (global.get $request_body_header)))
+ (local.set $offset (i32.sub (call $string_span (local.get $v))(global.get $input_window)))
+ (local.set $length (global.get $input_length))
  (if (i32.ge_u (local.get $offset)(local.get $length))(then (return (i32.const 0))))
  (local.set $n (i32.load offset=4 (local.get $v)))
  (select (local.get $n)(i32.const 0)(i32.le_u (local.get $n)(i32.sub (local.get $length)(local.get $offset)))))

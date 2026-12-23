@@ -18,7 +18,7 @@ export function stringRuntime(exports, readFrame, transfers) {
   }
   function materialize(start, size, state) {
     const input = transfers.get(state);
-    if (start !== input?.start || size !== input.body.length - 1) throw Error("invalid body transfer");
+    if (!input?.body || size !== input.body.length || start < 0 || start + size > 67108864) throw Error("invalid body transfer");
     exports().write_frame(new DataView(input.body.buffer, input.body.byteOffset, size), start, size, state);
   }
   function borrow(target, start, size, state) {

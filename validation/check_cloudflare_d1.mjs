@@ -1,9 +1,30 @@
+import {encode} from "../compiler/ruby/host/codec.mjs";
+import {bindText} from "../build/request_text.mjs";
+import {writeRows} from "../build/request_rows.mjs";
 import {stringOptions} from "./compile_options.mjs";
 import {strict as assert} from "node:assert";
 import {readFile} from "node:fs/promises";
 import {DatabaseSync} from "node:sqlite";
 import {join} from "node:path";
 import {pathToFileURL} from "node:url";
+
+// The compact frame must fail at precisely the public WIT byte limit.
+// Include a repeated key held by reference and a change of layout.
+const contract = JSON.parse(await readFile(new URL("../src/contracts/cloudflare_d1.json", import.meta.url)));
+const result = contract.operations.find(op => op.name === "execute").result.args[0];
+const name = "長い列名".repeat(6);
+const blob = n => ({name, kind: 3, integer: 0n, text: "", bytes: new Uint8Array(n)});
+const data = n => ({rows: [
+  {columns: [blob(13)]}, {columns: [blob(n)]}, {columns: []}, {columns: []},
+], changes: 0n, "last-row-id": 0n});
+const max = 1048576 - encode(result, data(0)).length;
+for (const fields of [() => undefined, () => bindText({}, {}).fields()]) {
+  const pack = (n, writer) => encode(result, data(n), fields(), undefined, undefined, writer);
+  assert.ok(pack(max, writeRows).length < pack(max).length);
+  for (const writer of [undefined, writeRows]) {
+    assert.throws(() => pack(max + 1, writer), /WIT frame limit/);
+  }
+}
 
 const release = process.argv[2];
 const {instantiate} = await import(pathToFileURL(join(release, "app.mjs")));
@@ -111,7 +132,25 @@ try {
   const withNull = await instantiate(wasm, {databases: {DB: nullable.binding}});
   assert.deepEqual(await call(withNull, "/models", "2"), [200, "|selected"]);
   assert.deepEqual(await call(withNull, "/models", "1"), [200, "selected|second"]);
-  console.log(JSON.stringify({passed: 18, imports, sqlite_calls: left.calls, isolation: true}));
+  const custom = rows => instantiate(wasm, {asyncHost: true, services: {d1: {
+    execute: async () => ({ok: {rows, changes: 0n, "last-row-id": 0n}}),
+  }}});
+  const cell = (name, text) => ({name, text, kind: 2, integer: 0n, bytes: new Uint8Array()});
+  const titles = [cell("title", "old"), cell("title", "new")];
+  const replacement = await custom([{columns: titles}, {columns: []}, {columns: titles}]);
+  assert.deepEqual(await call(replacement, "/list"), [200, "new||new"]);
+  const bad = await custom([{columns: titles}, {columns: [
+    {...cell("unused", "x"), integer: 1n << 61n}, cell("title", "bad"),
+  ]}]);
+  assert.deepEqual(await call(bad, "/error"), [502, "database error"]);
+  const alternate = await instantiate(wasm, {databases: {DB: {prepare() {
+    return {async run() {return {success: true, results: [
+      {title: "a", spare: null}, {title: "b", spare: null}, {spare: [1, 2], title: "c"},
+      {spare: [0], title: "d"}, {spare: 1}, {title: null}, {title: "e"},
+    ]}; }};
+  }}}});
+  assert.deepEqual(await call(alternate, "/list"), [200, "a|b|c|d|||e"]);
+  console.log(JSON.stringify({passed: 21, imports, sqlite_calls: left.calls, isolation: true}));
 } finally {
   left.close();
   right.close();

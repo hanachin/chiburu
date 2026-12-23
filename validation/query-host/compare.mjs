@@ -7,7 +7,7 @@ function add(input, encoding = 0, bytes = 4194304, params = 4096) {
   cases.push([Buffer.from(input).toString("hex"), encoding, bytes, params]);
 }
 for (const input of [
-  "", "title=first&title=後の題名", "items[][name]=Ruby&items[][name]=Rack", "a&a=",
+  "", "q=", "q=first&q=last", "q=%ZZ", "title=first&title=後の題名", "items[][name]=Ruby&items[][name]=Rack", "a&a=",
   "   a=+%E6%97%A5=%2b&  b=x+z&&", "& &", "&a&&b&", "=x&=", "a=1&b=%ZZ&c=3",
   "%F=1", "%FF=1&a=%00", "a=%FF", "a=%25ZZ", "a=%ZZ=3", "a=b=c",
 ]) {

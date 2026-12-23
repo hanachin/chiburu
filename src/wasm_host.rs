@@ -31,6 +31,27 @@ fn wire_literal<'a>(arena: &'a Expressions, mut value: &'a Value) -> Option<(&'a
     None
 }
 
+// Only a packaged, pure implementation can promise a constant reply for
+// a subset of its inputs. The Query contract checks emptiness before the
+// limits and encoding. A replacement provider may observe even empty calls.
+#[chiburu_wasm_templates::lower]
+fn empty_reply(call: &Invocation) -> Option<Code> {
+    if call.expected_wire.is_some() || call.expected_list_length.is_some()
+        || call.expected_span.is_some() || call.error_start.is_some()
+        || !matches!(call.args.first()?.kind, Scalar::Bytes { utf8: false }) {
+        return None;
+    }
+    match (call.owner.as_str(), call.name.as_str(), call.outputs.as_slice()) {
+        ("Host::Query", "parse", [pairs, invalid]) if call.args.len() == 4
+            && matches!(pairs.kind, Scalar::List(_)) && matches!(invalid.kind, Scalar::Option(_)) => {
+            let event = call.event;
+            Some(format!("(global.set $h{event}_0 (call $array_new (i32.const 0)))
+                (global.set $h{event}_1 (i32.const 0))"))
+        }
+        _ => None,
+    }
+}
+
 struct RegexpRequest {
     frame: RegexpFrame,
     size: usize,
@@ -326,6 +347,23 @@ impl Emitter<'_> {
                 write!(code, "(if (i32.gt_u (local.get $size)(i32.const 1048576))(then {range}))").unwrap();
             }
         }
+        // Evaluate and validate all operands before eliminating the transfer.
+        // Allocation identity belongs to this execution, even for a known reply.
+        if !edge_results && crate::wasm_compact::request_gc_enabled() {
+            if let Some(reply) = empty_reply(call) {
+                let literal = wire_literal(&self.expressions(), &call.args[0].value)
+                    .map(|(value, _)| matches!(value, Value::Bytes(bytes) if bytes.is_empty()));
+                if literal != Some(false) {
+                    self.host_contract = true;
+                    let enabled = if literal == Some(true) {
+                        "(global.get $host_contract)"
+                    } else {
+                        "(i32.and (global.get $host_contract)(i32.eqz (i32.load offset=4 (local.get $a0))))"
+                    };
+                    write!(code, "(if (i32.and {enabled}(i32.const 1))(then {reply}(return (i32.const 0))))").unwrap();
+                }
+            }
+        }
         if !crate::timestamp_lower::empty_request(call) {
             code.push_str(&self.host_frames.request(call, locals)?);
         }
@@ -385,6 +423,7 @@ impl Emitter<'_> {
         self.regexp_inventory.record(c, &self.app.plan.expressions.borrow());
         if c.owner == "Cloudflare::D1" {
             self.needs_runtime_hashes = true;
+            self.host_contract |= crate::wasm_compact::request_gc_enabled();
         }
         if c.outputs.iter().any(|slot| matches!(slot.kind, Scalar::JsonValue(_) | Scalar::JsonSymbolized))
             || (c.owner == "Host::JSON" && c.name == "generate-value")
@@ -682,6 +721,7 @@ fn decoder(
     cache: &mut HashMap<(Scalar, Vec<u32>), u32>,
     functions: &mut Code,
 ) -> Result<String, String> {
+    let packed_rows = crate::wasm_compact::request_gc_enabled();
     let next = cache.len() as u32;
     match cache.entry((kind.clone(), keys.to_vec())) {
         std::collections::hash_map::Entry::Occupied(entry) => {
@@ -750,10 +790,21 @@ fn decoder(
         }
         Scalar::List(element) => {
             let read = decoder(element, keys, cache, functions)?;
+            // A schema belongs only to this list. A custom provider, a raw
+            // caller or a single row always uses the public record layout.
+            let (locals, setup, argument) = if packed_rows && **element == Scalar::D1Row {
+                (Code::from("(local $cache i32)"),
+                 Code::from("(if (i32.and (i32.ne (i32.and (global.get $host_contract)(i32.const 2))(i32.const 0))
+                                         (i32.gt_u (local.get $n)(i32.const 1)))(then
+                      (local.set $cache (call $alloc (i32.const 4)))
+                      (i32.store (local.get $cache)(i32.const 0))))"),
+                 Code::from("(local.get $cache)"))
+            } else { (Code::new(), Code::new(), Code::new()) };
             format!(
-                "(local $n i32)(local $p i32)(local $i i32)(local $value i32)
+                "(local $n i32)(local $p i32)(local $i i32)(local $value i32){locals}
                 {}
                 (if (i32.gt_u (local.get $n)(i32.const 4096))(then {bad}))
+                {setup}
                 (local.set $p (call $array_new (local.get $n)))
                 (block $done (loop $next
                   (br_if $done (i32.eq (local.get $i)(local.get $n)))
@@ -764,7 +815,7 @@ fn decoder(
                 (i32.store offset=4 (local.get $p)(local.get $n))
                 (local.get $p)",
                 read_reply("$word", "", &["$n"], bad),
-                read_reply(&read, "", &["$value"], bad)
+                read_reply(&read, argument, &["$value"], bad)
             )
         }
         Scalar::Record(fields) => {
@@ -830,26 +881,81 @@ fn decoder(
                  Code::from("(drop (call $runtime_hash_put (local.get $hash)(local.get $key)(local.get $value)(i32.const 1)))"))
             } else {
                 let width = keys.len() * 4;
-                let mut store = format!("(block $stored");
+                // Store the selected slot, including a miss, in place of the
+                // unobservable key. Only a changed layout needs key comparisons.
+                let mut select = Code::from("(block $slot (result i32)");
                 for (i, key) in keys.iter().enumerate() {
                     let offset = i * 4;
-                    store.push_str(&format!("(if (call $eq (local.get $key)(i32.const {key}))(then
-                        (i32.store offset={offset} (local.get $hash)(local.get $value))(br $stored)))"));
+                    write!(select, "(if (call $eq (local.get $key)(i32.const {key}))
+                        (then (br $slot (i32.const {offset}))))").unwrap();
                 }
-                store.push_str(")");
+                select.push_str("(i32.const -1))");
+                let lookup = if packed_rows {
+                    format!("(if (i32.eqz (local.get $repeat))(then
+                        (local.set $key {select})
+                        (if (local.get $cache)(then
+                            (i32.store offset=4 (local.get $fields)(local.get $key))))))")
+                } else {
+                    format!("(local.set $key {select})")
+                };
+                let store = format!("{lookup}
+                    (if (i32.ne (local.get $key)(i32.const -1))(then
+                        (i32.store (i32.add (local.get $hash)(local.get $key))(local.get $value))))");
                 (format!("(local.set $hash (call $alloc (i32.const {width})))
                     (memory.fill (local.get $hash)(i32.const 0)(i32.const {width}))"), store)
             };
-            format!("(local $count i32)(local $index i32)(local $hash i32)(local $key i32)
+            let inline = format!("{key}{tag}{integer}{text}{bytes}
+                (local.set $tag (i32.load8_u (local.get $tag)))");
+            let (locals, schema, column) = if packed_rows {
+                // Each run starts with a count and interleaved (name, tag,
+                // payload) columns. A repeat has only the active payloads.
+                // A fresh Hash retains its own frozen keys. Projected reads
+                // cannot observe the key object and need no copy.
+                let reuse_key = if keys.is_empty() {
+                    Code::from("(local.set $key (call $copy (local.get $key)))")
+                } else { Code::new() };
+                let save_key = if keys.is_empty() {
+                    Code::from("(i32.store offset=4 (local.get $fields)(local.get $key))")
+                } else { Code::new() };
+                let schema = format!("(if (local.get $cache)(then
+                    (if (local.tee $repeat (i32.eq (local.get $count)(i32.const -1)))
+                     (then
+                      (local.set $fields (i32.load (local.get $cache)))
+                      (if (i32.eqz (local.get $fields))(then {bad}))
+                      (local.set $count (i32.load (local.get $fields))))
+                     (else
+                      (if (i32.gt_u (local.get $count)(i32.const 4096))(then {bad}))
+                      (local.set $fields (call $alloc (i32.add (i32.const 4)(i32.shl (local.get $count)(i32.const 3)))))
+                      (i32.store (local.get $cache)(local.get $fields))
+                      (i32.store (local.get $fields)(local.get $count))))))");
+                let column = format!("(if (local.get $cache)(then
+                    (if (local.get $repeat)
+                     (then
+                       (local.set $key (i32.load offset=4 (local.get $fields)))
+                       {reuse_key}
+                       (local.set $tag (i32.load offset=8 (local.get $fields))))
+                     (else {key}{tag}
+                       (local.set $tag (i32.load8_u (local.get $tag)))
+                       {save_key}
+                       (i32.store offset=8 (local.get $fields)(local.get $tag))))
+                    (if (i32.eq (local.get $tag)(i32.const 1))(then {integer}))
+                    (if (i32.eq (local.get $tag)(i32.const 2))(then {text}))
+                    (if (i32.eq (local.get $tag)(i32.const 3))(then {bytes})))
+                   (else {inline}))");
+                (Code::from("(local $fields i32)(local $repeat i32)"), schema, column)
+            } else { (Code::new(), Code::new(), inline) };
+            let advance = if packed_rows {
+                Code::from("(local.set $fields (i32.add (local.get $fields)(i32.const 8)))")
+            } else { Code::new() };
+            format!("{locals}(local $count i32)(local $index i32)(local $hash i32)(local $key i32)
                 (local $tag i32)(local $integer i32)(local $number i64)(local $text i32)
                 (local $blob i32)(local $blob_len i32)(local $value i32)
-                {count}
+                {count}{schema}
                 (if (i32.gt_u (local.get $count)(i32.const 4096))(then {bad}))
                 {init}
                 (block $done (loop $columns
                   (br_if $done (i32.eq (local.get $index)(local.get $count)))
-                  {key}{tag}{integer}{text}{bytes}
-                  (local.set $tag (i32.load8_u (local.get $tag)))
+                  {column}
                   (local.set $value (block $cell (result i32)
                     (if (i32.eqz (local.get $tag))(then (br $cell (i32.const 0))))
                     (if (i32.eq (local.get $tag)(i32.const 1))(then
@@ -864,13 +970,16 @@ fn decoder(
                     (if (i32.le_u (local.get $tag)(i32.const 5))(then
                       (br $cell (call $bool (i32.eq (local.get $tag)(i32.const 5))))))
                     {bad}))
-                  {store}
+                  {store}{advance}
                   (local.set $index (i32.add (local.get $index)(i32.const 1)))
                   (br $columns)))
                 (local.get $hash)")
         }
     };
-    writeln!(functions, "(func {name} (param $cursor i32)(param $end i32)(result i32 i32 i32)
+    let parameter = if packed_rows && *kind == Scalar::D1Row {
+        Code::from("(param $cache i32)")
+    } else { Code::new() };
+    writeln!(functions, "(func {name} (param $cursor i32)(param $end i32){parameter}(result i32 i32 i32)
         {body}(local.get $cursor)(i32.const 1))").unwrap();
     Ok(name)
 }

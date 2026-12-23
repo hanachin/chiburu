@@ -167,6 +167,7 @@ pub(crate) struct Emitter<'a> {
     needs_array_transforms: bool,
     needs_array_equality: bool,
     pub(crate) needs_uri_decoder: bool,
+    pub(crate) host_contract: bool,
     pub(crate) needs_runtime_hashes: bool,
     pub(crate) needs_json_values: bool,
     pub(crate) needs_symbolized_json: bool,
@@ -322,6 +323,7 @@ impl<'a> Emitter<'a> {
             needs_array_transforms: false,
             needs_array_equality: false,
             needs_uri_decoder: false,
+            host_contract: false,
             needs_runtime_hashes: false,
             needs_json_values: false,
             needs_symbolized_json: false,
@@ -3952,7 +3954,10 @@ fn lower_with_facts<'a>(
     let env_fields_bytes = e.input_fields.len() * 4;
     let text_cache_bytes = 8 * e.text_loops.len();
     let env_values_bytes = (env_fields_bytes + text_cache_bytes).next_multiple_of(8);
-    let request_body_bytes = if e.needs_request_body { 16 } else { 0 };
+    let fetch_input = e.needs_request_body && crate::wasm_compact::request_gc_enabled();
+    let lazy_input = fetch_input && e.js_strings;
+    // Reserve a single suffix byte after the header for a nonresident body.
+    let request_body_bytes = if lazy_input { 24 } else if e.needs_request_body { 16 } else { 0 };
     let string_view_tail = needs_views.then_some(lookup_scratch + table_bytes + env_values_bytes + request_body_bytes + reply_scratch + case_bytes);
     // String payloads in this prefix are immutable compiler data. Finalize
     // the bound before laying out lazy frames and writable view slots.
@@ -4110,18 +4115,38 @@ fn lower_with_facts<'a>(
     if !e.imports.is_empty() {
         e.host_functions.push_str(&crate::js_string::reader(e.js_strings));
     }
-    let fetch_input = e.needs_request_body && crate::wasm_compact::request_gc_enabled();
+    // Raw WIT callers do not supply implementation proofs. The linked
+    // adapter sets them once, on the first allocation of this RubyState.
+    if e.host_contract {
+        e.host_functions.push_str(r#"
+(global $host_contract (mut i32) (i32.const 0))
+(func $alloc_request (export "alloc_request") (param $n i32)(param $flags i32)(result i32)
+ (if (global.get $used)(then unreachable))
+ (global.set $host_contract (local.get $flags))
+ (call $alloc (local.get $n)))"#);
+    }
+    if e.needs_request_body {
+        let virtual_span = if lazy_input {
+            "(if (global.get $input_length)(then
+               (if (local.get $n)(then unreachable))
+               (local.set $n (global.get $input_length))
+               (local.set $p (global.get $input_window))))"
+        } else { Code::new() };
+        e.host_functions.push_str(&format!("(func $set_body_span (param $p i32)(param $n i32)
+            {virtual_span}
+            (i32.store offset=4 (global.get $request_body_header)(local.get $n))
+            (i32.store offset=8 (global.get $request_body_header)(local.get $p)))"));
+    }
     if fetch_input {
         e.host_functions.push_str(include_str!("fetch_input.wat"));
     } else if e.needs_request_body {
         e.host_functions.push_str("(func $input_body (result i32) (global.get $request_body_header))");
     }
-    let lazy_input = fetch_input && e.js_strings;
     if lazy_input {
         e.host_functions = e.host_functions
             .replace("(func $string_data ", "(func $string_span ")
             .replace("(; BORROW_SPAN ;) (call $string_data ", "(call $string_span ")
-            .replace(";; MATERIALIZE_SMALL_SPAN", "(drop (call $resident (local.get $bytes)))");
+            .replace(";; MATERIALIZE_SMALL_SPAN", "(local.set $bytes (call $resident (local.get $bytes)))");
         e.host_functions.push_str(include_str!("lazy_input.wat"));
     } else if !e.imports.is_empty() {
         e.host_functions.push_str("(func $host_bytes_omitted (param i32)(result i32)(i32.const 0))
@@ -4216,8 +4241,7 @@ fn lower_with_facts<'a>(
             r#"
  (if (i32.gt_u (local.get $limit)(global.get $heap))(then (return (i32.const 0))))
  (i32.store (global.get $request_body_header) (i32.const 3))
- (i32.store offset=4 (global.get $request_body_header) (i32.sub (local.get $limit)(local.get $value)))
- (i32.store offset=8 (global.get $request_body_header) (local.get $value))"#,
+ (call $set_body_span (local.get $value)(i32.sub (local.get $limit)(local.get $value)))"#,
         ))
     } else {
         scalar_runtime
@@ -4251,8 +4275,8 @@ fn lower_with_facts<'a>(
             .replace(";; BORROW_CHARACTER_SLICE", "(return (call $string_from_span
                 (i32.add (call $string_span (local.get $s))(local.get $start))
                 (local.get $size)(i32.load16_u (local.get $s))))")
-            .replace(";; MATERIALIZE_VIEW_COPY", "(drop (call $resident (local.get $p)))")
-            .replace(";; MATERIALIZE_SEARCH", "(drop (call $resident (i32.add (local.get $ap)(local.get $i))))"))
+            .replace(";; MATERIALIZE_VIEW_COPY", "(local.set $p (call $resident (local.get $p)))")
+            .replace(";; MATERIALIZE_SEARCH", "(local.set $ap (i32.sub (call $resident (i32.add (local.get $ap)(local.get $i)))(local.get $i)))"))
     } else {
         runtime
     };

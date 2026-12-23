@@ -764,10 +764,10 @@ pub(super) fn lower(m: &Module<'_>, heap: Option<u32>) -> Result<Lowered> {
     }
     for (name, kind, index) in &m.export_items {
         match (*kind, name.as_str()) {
-            (0, "alloc_input") if lower.effects.direct[*index].host => {
+            (0, "alloc_input" | "alloc_request") if lower.effects.direct[*index].host => {
                 return Err("Ruby state allocation must not depend on host bindings".into());
             }
-            (0, "alloc_input" | "wit_call" | "defer_body" | "defer_stream") => {
+            (0, "alloc_input" | "alloc_request" | "wit_call" | "defer_body" | "defer_stream") => {
                 lower.exports.export(name, ExportKind::Func, lower.mapped[*index]);
             }
             (2, "memory") => (),

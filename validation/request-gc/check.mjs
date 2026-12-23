@@ -53,10 +53,14 @@ function recordFrame(name) {
     frames.set(state, observed);
   };
 }
-let offers = 0, lastOffer, rejectOffer = false;
+let offers = 0, lastOffer, rejectOffer = false, parses = 0, lastParseState;
 const stop = observeInstances({
   frames: direct && {
-    "parse-value": recordFrame("parse-value"),
+    parse() { parses++; },
+    "parse-value"(p, n, state) {
+      lastParseState = state;
+      recordFrame("parse-value")(p, n, state);
+    },
     execute: recordFrame("execute"),
     "generate-value": recordFrame("generate-value"),
   },
@@ -107,6 +111,17 @@ try {
     assert.equal(request.bodyUsed, false);
     assert.equal(request.body.locked, false);
   }
+  // A virtual body still consumes the full logical WIT budget, even on a
+  // route that never reads the input. The envelope has two list lengths.
+  const env = {
+    REQUEST_METHOD: "POST", SCRIPT_NAME: "", PATH_INFO: "/api/articles",
+    SERVER_NAME: "blog.example", SERVER_PORT: "443", HTTP_HOST: "blog.example", CONTENT_TYPE: "text/plain",
+  };
+  const overhead = 8 + Object.entries(env).reduce((sum, [key, value]) =>
+    sum + 8 + Buffer.byteLength(key) + Buffer.byteLength(value), 0);
+  const max = 1048576 - overhead;
+  assert.equal((await shared.call(env, {body: new Uint8Array(max)})).status, 415);
+  await assert.rejects(shared.call(env, {body: new Uint8Array(max + 1)}), /WIT frame limit/);
   // All 24 fetches use the same app with different D1 bindings. Hold
   // every call at its suspension point before letting any finish.
   const requests = [];
@@ -140,6 +155,17 @@ try {
     requests.push({row, gate, result, i, state: [...active].at(-1)});
   }
   assert.equal(count, 1);
+  assert.equal(parses, 0, "a known empty query must not cross into JS");
+  let customCalls = 0;
+  const custom = await instantiate(module, {services: {query: {parse(input) {
+    customCalls++;
+    assert.equal(input.length, 0);
+    return {ok: {pairs: [], invalid: null}};
+  }}}});
+  assert.equal((await custom.call(env)).status, 415);
+  assert.equal((await shared.call(env)).status, 415);
+  assert.equal(customCalls, 1);
+  if (direct) assert.equal(parses, 1);
   assert.equal(active.size, requests.length);
   // Exercise unaligned word and tail transfers using the actual exported
   // GC ABI while all service calls are suspended.
@@ -259,14 +285,19 @@ try {
       assert.deepEqual(args, [row.slug, row.title, row.body]);
       return {async run() { return {success: true, results: [], meta: {changes: 1, last_row_id: 1}}; }};
     }}; }};
-    for (const n of [255, 256, 257, 32768, 32769]) {
+    const positions = new Set();
+    for (const deferBody of [false, true]) for (const n of [64, 65, 255, 256, 257, 32768, 32769]) {
       const body = Buffer.concat([json, Buffer.alloc(n - json.length, 32)]);
       const response = await shared.fetch(new Request(url, {method: "POST", body}), {
-        fields, bindings: {databases: {DB}}, deferBody: true, bodyLimit: 32768,
+        fields, bindings: {databases: {DB}}, deferBody, bodyLimit: 32768,
       });
       assert.equal(response.status, n > 32768 ? 413 : 201);
-      if (response.ok) assert.deepEqual(await response.json(), row);
+      if (response.ok) {
+        assert.deepEqual(await response.json(), row);
+        if (direct) positions.add(wasm.alloc_input(0, lastParseState));
+      }
     }
+    if (direct) assert.equal(positions.size, 1, "unread JSON whitespace occupied the RubyState arena");
   }
 
   // Reenter the same module before the outer service returns. A large
@@ -280,8 +311,20 @@ try {
     const app = await instantiate(module, {databases: {DB}});
     const response = await app.fetch(new Request(url), {fields});
     assert.equal(response.status, 200);
-    assert.deepEqual(JSON.parse(decoder.decode(await response.arrayBuffer())), rows);
+    const actual = JSON.parse(decoder.decode(await response.arrayBuffer()));
+    assert.deepEqual(actual, rows);
+    assert.deepEqual(actual.map(Object.keys), rows.map(Object.keys));
   };
+  // Only consecutive rows with identical names, order and types share a
+  // column layout. Every returned object must retain its own values.
+  const key = "繰り返す長いキー".repeat(4);
+  await run(0, [
+    {slug: "a", title: "one"}, {slug: "b", title: "two"},
+    {title: "three", slug: "c"}, {title: "four", slug: "d"},
+    {title: null}, {title: null}, {}, {},
+    {[key]: 1, test: false}, {[key]: 2, test: false},
+    {[key]: "abc", test: true}, {[key]: "🍓", test: true},
+  ]);
   if (direct) {
     // Even a trap after accepting a string must detach the HTTP response.
     rejectOffer = true;

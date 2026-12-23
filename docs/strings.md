@@ -149,25 +149,25 @@ For a fixed set of permitted Rack input keys, the [compiler assigns a slot to ea
 
 ### Rack input bodies
 
-For WasmGC `call` and `fetch`, the [adapter](../build/request_gc.mjs) transfers Rack fields and body separately. JS can skip building a combined buffer. With JS strings enabled and a body of at least 64 bytes, Wasm reserves space for the body and initially receives only the final byte so Rack can check for a trailing NUL.
+For WasmGC `call` and `fetch`, the [adapter](../build/request_gc.mjs) transfers Rack fields and body separately. JS can skip building a combined buffer. With JS strings enabled and a body of at least 64 bytes, JS retains a private snapshot. Wasm records its length and the last byte so Rack can check for a trailing NUL. The snapshot uses a range of logical offsets above the 64 MiB arena. These offsets cannot address arena storage directly.
 
-A Ruby string returned by `rack.input.read` can refer to a range of the body. When Wasm needs the contents, the [input runtime](../src/lazy_input.wat) transfers the remaining bytes once. When a host service such as a form parser needs that range, the adapter can copy it from the [JS snapshot](../build/request_text.mjs) into the service argument. Wasm allocates only the length word for that field in the argument frame. Mutations to a service argument cannot affect what Ruby reads after `rewind`.
+A Ruby string returned by `rack.input.read` can refer to a range of the body. On the first byte access beyond the cached suffix, the [input runtime](../src/lazy_input.wat) allocates space in RubyState and transfers the whole body once. All existing views resolve their offsets against that allocation. When a host service such as a form parser needs that range, the adapter can copy it from the [JS snapshot](../build/request_text.mjs) into the service argument. Wasm allocates only the length word for that field in the argument frame. Mutations to a service argument cannot affect what Ruby reads after `rewind`.
 
 The [form example](architecture.md#rack-form-parsing) has a 65-byte body. In this example JS reads the full HTTP body first and defers transfer into the byte array in `RubyState`. [On-demand input](app.md#reading-http-bodies) can also defer reading the stream itself.
 
 ```mermaid
 flowchart TD
-    JS["JS retains 65 bytes"] -->|defer_body| Slot["Allocate in Wasm<br/>Write only the final y"]
+    JS["JS retains 65 bytes"] -->|defer_body| Slot["Record length and final y<br/>No body allocation"]
     Slot --> Read["rack.input.read<br/>Advance the cursor<br/>Return a string view"]
-    Read --> Tail["Check for a trailing NUL<br/>64 bytes still pending"]
+    Read --> Tail["Check for a trailing NUL<br/>Use the cached byte"]
     Tail -->|borrow-body| Frame["JS uses saved bytes<br/>for query.parse"]
     Frame --> Pairs["Rack uses the parsed pairs"]
     Pairs -->|Use fields only| Done["No further input transfer"]
-    Pairs -->|Return raw bytes| Fill["materialize-body<br/>Transfer 64 bytes"]
+    Pairs -->|Return raw bytes| Fill["materialize-body<br/>Allocate and copy 65 bytes"]
     Fill --> Reuse["Reuse those bytes"]
 ```
 
-The [input object](../compiler/ruby/host/application.rb) tracks its position independently of which bytes are resident in Wasm. `rewind` only resets the cursor to zero. Storing the string in `env["rack.request.form_vars"]` also leaves the remaining bytes pending. Copying a short slice inline or comparing pending bytes in Wasm can trigger the transfer earlier.
+The [input object](../compiler/ruby/host/application.rb) tracks its position independently of which bytes are resident in Wasm. `rewind` only resets the cursor to zero. Storing the string in `env["rack.request.form_vars"]` also preserves the snapshot without allocating body storage. Copying a short slice inline or comparing pending bytes in Wasm can trigger the transfer earlier.
 
 Bodies under 64 bytes transfer in full when read. The `handle` and `callBytes` entry points always transfer complete WIT frames up front. The entire body counts toward the frame limit on every path.
 

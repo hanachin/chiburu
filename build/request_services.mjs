@@ -13,13 +13,14 @@ export function bindServices(imports, operations, jspi, transfers) {
       return handler;
     }
     if (record) {
+      const rows = op.interface === "d1" && name === "execute";
       const tree = op.interface === "json" && name === "generate-value";
       // Only external calls receive the fourth argument. The compiler
       // assigns each interface to exactly one set of providers.
       function dispatch(p, n, state, services) {
         const io = transfers.get(state);
         const handler = resolve(services === undefined ? io.libraries : services);
-        return invoke(io, handler, params, result, tree, p, n);
+        return invoke(io, handler, params, result, tree, p, n, rows && io.rows);
       }
       if (jspi) suspending = true;
       (imports[namespace] ??= Object.create(null))[name] =
@@ -37,7 +38,7 @@ export function bindServices(imports, operations, jspi, transfers) {
   return suspending;
 }
 
-function invoke({put, take, text, asyncHost}, handler, params, result, tree, p, n) {
+function invoke({put, take, text, asyncHost}, handler, params, result, tree, p, n, rows) {
   const accepts = text && n < 0;
   if (accepts) n = ~n;
   const storage = text?.fields(p, n);
@@ -56,7 +57,7 @@ function invoke({put, take, text, asyncHost}, handler, params, result, tree, p, 
     }
     if (!Object.hasOwn(value, "ok")) throw Error("WIT result tag");
     const target = accepts ? storage : undefined;
-    return [0, ...put(codec.encode(result.args[0], value.ok, target), target)];
+    return [0, ...put(codec.encode(result.args[0], value.ok, target, undefined, undefined, rows), target)];
   }
   try {
     // Only the packaged JSON encoder can borrow the complete frame.

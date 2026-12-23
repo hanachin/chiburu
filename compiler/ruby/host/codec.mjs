@@ -1,6 +1,6 @@
 const encoder=new TextEncoder(), decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true});
 const LIMIT=1048576, ITEMS=4096;
-export function encode(type,value,storage,rackFields,rackNames){
+export function encode(type,value,storage,rackFields,rackNames,recordList){
   // The wire size is bounded even when the payload lives in text storage.
   // Reserve in one frame, so a length or a handle costs just one word.
   let frame=new Uint8Array(128), view=new DataView(frame.buffer);
@@ -86,7 +86,17 @@ export function encode(type,value,storage,rackFields,rackNames){
           }
           writeBytes(v);
         }else{
-          if(!Array.isArray(v)||v.length>ITEMS)throw Error('WIT list');number(4,'setUint32',v.length);for(const x of v)child(t.args[0],x);
+          if(!Array.isArray(v)||v.length>ITEMS)throw Error('WIT list');
+          number(4,'setUint32',v.length);
+          if(recordList && depth===1 && v.length>1){
+            // A private writer may omit fields but must charge their complete
+            // wire widths, including UTF-8 bytes held by reference.
+            recordList(t.args[0],v,child,n=>{
+              referencedBytes+=n;
+              if(size+referencedBytes>LIMIT)throw Error('WIT frame limit');
+              return size+referencedBytes;
+            });
+          }else for(const x of v)child(t.args[0],x);
         }break;
       case 'record':{
         if(!v||typeof v!=='object'||Array.isArray(v))throw Error('WIT record');

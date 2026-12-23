@@ -340,6 +340,7 @@ const multipartHost = interfaces.has("multipart");
 const cloudflareAccess = interfaces.has("access");
 const cloudflareD1 = operations.some(op => op.interface === "d1" && op.name === "execute");
 if (cloudflareD1) {
+  if (requestGC) source += 'const {writeRows}=' + isolate(fs.readFileSync(new URL("./request_rows.mjs", import.meta.url), "utf8"), "writeRows") + ';\n';
   source += `const cloudflare=${isolate(fs.readFileSync(path.join(runtimeRoot, "cloudflare/d1.mjs"), "utf8"), "createCloudflareD1Service")};\n`;
 }
 if (cloudflareAccess) {
@@ -552,7 +553,8 @@ export async function instantiate(input, options={}) {
     : regexpRuntime === "deferred" ? "await loadRegexp()" : null;
   const regexpBinding = regexpProvider ? ",regexp:" + regexpProvider : "";
   const d1Service = cloudflareD1 ? `
-    services.d1={...cloudflare.createCloudflareD1Service(bindings.databases??{}),...services.d1};` : "";
+    const database=cloudflare.createCloudflareD1Service(bindings.databases??{});
+    services.d1={...database,...services.d1};` : "";
   const accessService = cloudflareAccess ? `
     services.access={...access.createAccessService(bindings.accessIdentity),...services.access};` : "";
   const d1Async = cloudflareD1 ? "!options.services?.d1?.execute||" : "";
@@ -578,7 +580,7 @@ export async function instantiate(input, options={}) {
   ${requestGC ? `const run=requestGC.link(module,${hasHost ? "operations" : "[]"});` : ""}
   ${entryLoader}${operationLoader}return rackApplication(async (bytes,rackInput,http,bindings=options)=>{
     ${selectEntry}${requestGC ? `${requestSetup}
-    return run(bytes,${operations.length ? "services" : "null"},${providers(libraries)},${asyncHost},rackInput,http);` : hasHost ? `${serviceSetup}
+    return run(bytes,${operations.length ? "services" : "null"},${providers(libraries)},${asyncHost},rackInput,http${cloudflareD1 ? ",services.d1.execute===database.execute ? writeRows : undefined" : ""});` : hasHost ? `${serviceSetup}
     const binding=binder.bind(hostContract,module,services,
       {asyncHost:${asyncHost}});
     const instance=new WebAssembly.Instance(module,binding.imports);

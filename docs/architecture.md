@@ -131,7 +131,7 @@ sequenceDiagram
     opt deferBody enabled and the route needs the body
         R->>A: fetch-body with RubyState
         A->>A: Read up to the limit and cancel on overflow
-        A-->>R: Body offset and length in the same state
+        A-->>R: Set the body span for this RubyState
     end
     opt Parse JSON
         R->>A: Frame offset, length and RubyState
@@ -172,6 +172,8 @@ When a delegated operation declares a record for `E` in WIT `result<T, E>`, the 
 **At build time**, the [compiler](../src/rack_query.rs) checks the implementations of `each_query_pair` and `unescape`, the separator and the limits. It emits a call to the [JS decoder](../compiler/ruby/host/query-service.mjs) when the caller uses the standard `&` separator and decoder and ignores the return value of the iterator. The compiler applies [ordinary loop analysis](../src/host_each.rs) to the caller's Ruby block and compiles it to Wasm.
 
 **At request time**, consider the first call to `request.GET` with `tags%5B%5D=Ruby&tags%5B%5D=A+B`. Wasm calls [`query.parse`](../compiler/ruby/host/query.wit) once for the entire query. Both keys returned by JS are `tags[]`. Rack running in Wasm interprets `[]` as an array append.
+
+With WasmGC, the [emitter](../src/wasm_host.rs) can evaluate the empty-input case after checking the arguments. The [adapter](../build/request_gc.mjs) records which packaged implementations this RubyState uses. For the standard parser, Wasm creates a fresh empty pair list and a nil error locally. Rack still updates its request cache. A replacement parser receives even an empty query and can return a different result or raise an error.
 
 ```mermaid
 sequenceDiagram
@@ -216,7 +218,7 @@ sequenceDiagram
     participant A as Adapter (JS)
     participant P as Parser (JS)
     A->>R: new_ruby_state and input allocation
-    A->>R: Fields and body length, then defer_body with the last byte
+    A->>R: Record length and last byte with defer_body, then send fields
     A->>R: Run the app through wit_call
     R->>R: Check form type and input position
     R->>A: Mark the argument span with borrow-body
@@ -275,7 +277,7 @@ With [WasmGC instance sharing](development.md#wasmgc-instance-sharing), the [hos
 
 - a packed byte array for Ruby object data and I/O frames,
 - [typed reference fields](strings.md#storing-text-in-wasmgc) when JS strings are enabled, and
-- runtime values including the heap cursor, a pending stream flag, the start and length of any deferred input, and a flag that limits Rack entry to one call per state.
+- runtime values including the heap cursor, packaged service flags, a pending stream flag, the start and length of any deferred input, and a flag that limits Rack entry to one call per state.
 
 The [initial byte capacity](../src/wasm_compact/request_gc.rs) depends on the app. The compiler uses the heap start, including initial data and zero-filled scratch space, leaves room for input and rounds up to a 4 KiB boundary. When an allocation exceeds capacity, the allocator uses the requested end and the current capacity to choose a new size in 16 KiB increments. A large allocation such as a request body can fit in one growth step. The byte array and text index grow together within the same RubyState, preserving existing offsets. The byte array is capped at 64 MiB.
 
@@ -297,6 +299,8 @@ The [JS adapter](../build/request_gc.mjs) uses the active RubyState reference to
 The WasmGC emitter registers only the function signatures used after adding these parameters. Multi-value blocks use the same type index space. Reads and writes in the packed array share checked accessors using the offset recorded on each instruction. For frequent operations such as reading a string header’s length, the emitter assigns a short function index to an accessor with that offset fixed.
 
 The app receives input through `call(env)` and returns a Rack response. When the app uses D1, JavaScript makes the database call and passes the result back to Wasm.
+
+For multiple rows from the packaged D1 service, the [writer](../build/request_rows.mjs) sends column names and kinds on the first row of each consecutive run. Subsequent rows with the same names, order and kinds carry a repeat marker and the active values. The [Wasm decoder](../src/wasm_host.rs) reuses the column mapping within that result. It gives each row its own Hash or its own set of projected fields. The 1 MiB limit includes omitted fields and referenced strings at their full WIT widths. Custom services and raw Wasm callers use the public record layout.
 
 With linear memory, the Worker reuses the compiled Wasm module. The [host binding](../compiler/ruby/host/binding.mjs) resolves import names and WIT argument order once per module. Each request binds its own services and gets a fresh Wasm instance and [text reference table](strings.md).
 

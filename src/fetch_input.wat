@@ -7,11 +7,10 @@
  (local $p i32)(local $n i32)
  (if (global.get $stream_pending)(then
   (global.set $stream_pending (i32.const 0))
-  ;; JSPI resumes with a span allocated from this same state's bump pointer.
+  ;; A private snapshot returns an empty inline span. Validate inline bytes first.
   (call $fetch_body)
   (local.set $n)(local.set $p)
   (if (i32.or (i32.gt_u (local.get $p)(global.get $heap))
               (i32.gt_u (local.get $n)(i32.sub (global.get $heap)(local.get $p))))(then unreachable))
-  (i32.store offset=4 (global.get $request_body_header)(local.get $n))
-  (i32.store offset=8 (global.get $request_body_header)(local.get $p))))
+  (call $set_body_span (local.get $p)(local.get $n))))
  (global.get $request_body_header))
