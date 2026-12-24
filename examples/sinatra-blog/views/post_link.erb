@@ -1,1 +1,7 @@
-<li><a href="/articles/<%= escape_html(post["slug"]) %>"><%= escape_html(post["title"]) %></a></li>
+<% path = article_path(post["slug"]) %>
+<% title = escape_html(post["title"]) %>
+<% if path %>
+<li><a href="<%= escape_html(path) %>"><%= title %></a></li>
+<% else %>
+<li><%= title %></li>
+<% end %>

@@ -46,5 +46,20 @@ for (const [slug, status, fragment] of [
   assert.equal(response.status, status);
   assert.ok(new TextDecoder().decode(response.body).includes(fragment), slug);
 }
+// Imported rows may bypass the POST form. HTML escaping alone cannot stop
+// '?' from turning part of a slug into a query or '#' into a fragment.
+const invalid = ["p1?draft", "p1#part", "p1/other", "p1%2Fother", "..", "p1\n", 'p1" x="y', "a".repeat(81)];
+for (const slug of invalid) {
+  db.prepare("INSERT INTO posts(slug, title, body) VALUES(?, ?, ?)").run(slug, "<title> &amp;", "body");
+}
+const boundary = "a".repeat(80);
+db.prepare("INSERT INTO posts(slug, title, body) VALUES(?, ?, ?)").run(boundary, "valid", "body");
+const app = await instantiate(wasm, {databases: {DB}});
+const response = await app.call({REQUEST_METHOD: "GET", PATH_INFO: "/"});
+assert.equal(response.status, 200);
+const html = new TextDecoder().decode(response.body);
+assert.equal(html.split("<li>&lt;title&gt; &amp;amp;</li>").length - 1, invalid.length);
+assert.deepEqual([...html.matchAll(/<li><a href="([^"]+)">/g)].map(match => match[1]),
+  ["/articles/" + boundary, ...titles.map(([path]) => path)]);
 db.close();
-console.log(`${inserts.length + 2} D1-backed ERB responses matched`);
+console.log(`${inserts.length + 3} D1-backed ERB responses matched`);

@@ -9,17 +9,10 @@ class Blog < Sinatra::Base
   disable :logging, :sessions, :protection, :static, :dump_errors, :show_exceptions
   set :mustermann_opts, {uri_decode: false}
 
-  include BlogPostLinks
+  include BlogHelpers
 
   before "/admin/*" do
     halt 403, {"content-type" => "text/plain"}, ["Access required"] unless env["cloudflare.identity"]
-  end
-
-  def escape_html(value)
-    return "" unless value.is_a?(String)
-
-    # The HTML response and the stored post fields use UTF-8.
-    Rack::Utils.escape_html(value.b.force_encoding(Encoding::UTF_8))
   end
 
   get "/" do
@@ -57,7 +50,7 @@ class Blog < Sinatra::Base
   end
 
   def article(env, slug)
-    return missing unless slug.valid_encoding?
+    return missing unless valid_slug?(slug)
     sql = "SELECT title, body FROM posts WHERE slug = ?"
     post = env["cloudflare.env"].DB.prepare(sql).bind(slug).first
     post ? html(erb(:post, locals: {title: post["title"], post: post})) : missing
@@ -88,8 +81,8 @@ class Blog < Sinatra::Base
 
   def publish(env)
     slug, title, body = params["slug"], params["title"], params["body"]
-    unless valid_field?(slug, 80) && /\A[a-z0-9]+(?:-[a-z0-9]+)*\z/.match?(slug) &&
-        valid_field?(title, 200) && valid_field?(body, 8000)
+    path = article_path(slug)
+    unless path && valid_field?(title, 200) && valid_field?(body, 8000)
       return [422, {"content-type" => "text/plain"}, ["Invalid slug, title or body"]]
     end
     sql = "INSERT INTO posts (slug, title, body) VALUES (?, ?, ?) ON CONFLICT(slug) DO NOTHING"
@@ -97,7 +90,7 @@ class Blog < Sinatra::Base
     if inserted.changes == 0
       [409, {"content-type" => "text/plain"}, ["Slug already exists"]]
     else
-      [303, {"location" => "/articles/#{slug}"}, []]
+      [303, {"location" => path}, []]
     end
   end
 end

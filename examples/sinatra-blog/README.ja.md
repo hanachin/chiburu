@@ -54,7 +54,9 @@ Mustermannがルートやフィルターの登録時に作った構文木を使�
 
 `app.rb` から `erb :post, locals: {title: post["title"], post: post}` と呼ぶと、`views/post.erb` の出力が `views/layout.erb` の `<%= yield %>` に入ります。記事・メールアドレスなどの値をHTMLに埋め込む箇所では `<%= escape_html(value) %>` を使います。
 
-公開ブログの `escape_html` は `Rack::Utils.escape_html` を呼びます。ASCIIの置換条件を満たすテキストは、Rackの `.b.gsub!` をJS文字列のまま処理できます。ERBが組み立てた本文にJS文字列がある場合、`app.fetch` は文字列と残りのバイト列を元の順序で組み合わせてHTTP応答を返します。[文字列とHTTP応答](../../docs/strings.ja.md#string-の操作と入出力)
+ブログとプレビューは[共通のヘルパー](html_helpers.rb)から `Rack::Utils.escape_html` を呼びます。記事は元の文字列のまま保存し、HTML のテキストや引用符で囲んだ属性値に埋め込むときに一度だけエスケープします。描画済みの部分テンプレートやレイアウトの `yield` には再度適用しません。
+
+HTML のエスケープだけでは、URL の `?` や `#` はそのまま残ります。記事のスラッグは英小文字と数字のまとまりをハイフンでつないだ80バイト以内の文字列に限定します。投稿後の転送先と[一覧のリンク](views/post_link.erb)は同じ `article_path` で組み立てます。規則に合わないスラッグは投稿時に422、詳細ページで404になります。既存データに含まれている場合、一覧にはリンクを付けずに題名を表示します。
 
 [app.rb](app.rb) で `tilt/erb` を読み込み、ビューのディレクトリを設定します。ページを追加するときは ERB ファイルを作り、解析時に名前と `locals` のキーが分かる形で `erb` を呼びます。ビューの編集後は再ビルドしてください。
 
@@ -64,7 +66,7 @@ Mustermannがルートやフィルターの登録時に作った構文木を使�
 
 ### Wasmでビューを試す
 
-リポジトリのルートで実行します。`preview.rb` はメモリ上の見本記事で同じビューを表示します。
+リポジトリのルートで実行します。`preview.rb` はメモリ上の見本記事で同じビューを表示します。`HTTP_X_PREVIEW_TEXT` で見本の文字列を指定できます。ヘッダーのバイト列が正しい UTF-8 でない場合は、描画前に422を返します。
 
 ```sh
 APP="$PWD/examples/sinatra-blog/preview.rb" BUILD_DIR="$PWD/examples/sinatra-blog/build/preview" \

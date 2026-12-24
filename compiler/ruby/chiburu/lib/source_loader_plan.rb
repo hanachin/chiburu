@@ -13,6 +13,12 @@ module ChiburuPrototype
   class SourceLoaderPlan
     VERSION = 'source-loader-callsite-v1'
     CALLS = %i[require require_relative load autoload].freeze
+    # These standard library wrappers rescue LoadError and provide their own
+    # Ruby methods. Only skip their optional accelerators at those call sites.
+    PORTABLE_FALLBACKS = {
+      'erb/escape' => 'erb/util.rb',
+      'cgi/escape.so' => 'cgi/escape.rb'
+    }.freeze
     STANDARD_FEATURES = {
       'json' => 'chiburu/json.rb',
       'chiburu/cloudflare' => 'chiburu/cloudflare.rb',
@@ -238,6 +244,11 @@ module ChiburuPrototype
       found = candidates.find { |candidate| File.file?(candidate) }
       if found
         path = File.realpath(found)
+        wrapper = PORTABLE_FALLBACKS[feature]
+        if kind == 'require' && wrapper && caller_path.end_with?("/#{wrapper}") &&
+            standard_library_source_path?(caller_path) && native_path?(path) && standard_library_native_path?(path)
+          return [nil, 'ruby_fallback']
+        end
         # The init-only StringScanner adapter shadows just the platform's
         # standard native feature. A project or gem strscan.rb must remain a
         # normal guest source unit, and a project extension must remain an

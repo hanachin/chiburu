@@ -335,6 +335,10 @@ fn output(
             Scalar::JsonValue(0)
         } else if let Some(layout) = schema.get("row_map") {
             let map = crate::row_map::RowMap::parse(layout)?;
+            // The Wasm decoder fills each Hash directly, bypassing Ruby []=.
+            for encoding in map.string_encodings() {
+                crate::heap_strings::store_unfrozen(m, crate::heap_strings::Slot::Hash, Some(encoding));
+            }
             Scalar::List(Box::new(Scalar::StringMap(Box::new(map))))
         } else {
             wire(schema, 0).ok_or("Host output schema not lowered")?

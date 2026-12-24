@@ -193,6 +193,19 @@ try {
   });
   const fallback = await harness.first("SELECT title, body FROM posts WHERE slug = ?", "query-body");
   assert.deepEqual({...fallback}, {title: "=&", body: "Ruby+D1"});
+
+  // Older data may not satisfy the editor's slug rules. A query or fragment
+  // must never turn a different row into a link to the existing new-post.
+  for (const slug of ["new-post?draft", "new-post#part"]) {
+    await post(new URLSearchParams({slug, title: "draft", body: "text"}).toString(), 422);
+    await harness.first("INSERT INTO posts (slug, title, body) VALUES (?, ?, ?) RETURNING id",
+      slug, 'draft <"title"> &amp;', "imported");
+  }
+  const imported = await request("/?q=imported", 200);
+  assert.equal(imported.text.split("<li>draft &lt;&quot;title&quot;&gt; &amp;amp;</li>").length - 1, 2);
+  assert.doesNotMatch(imported.text, /href="\/articles\//);
+  await request("/articles/new-post%3Fdraft", 404);
+  await request("/articles/new-post%23part", 404);
   if (harness.failD1) {
     harness.failD1();
     await request("/", 500);

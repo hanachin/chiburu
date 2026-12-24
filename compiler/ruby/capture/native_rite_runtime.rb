@@ -690,6 +690,7 @@ module ::NativeRiteRuntime
 
   def feature(path,name,relative=false)
     destination = FEATURES.fetch(path)[name]
+    raise LoadError, "optional extension unavailable: #{name}" if destination == 'ruby_fallback'
     return destination if destination&.end_with?('.so', '.bundle')
     return destination if ROOTS.key?(destination)
     base = relative ? File.expand_path(name, File.dirname(path)) : name
@@ -946,8 +947,7 @@ module ::NativeRiteRuntime
     $LOADED_FEATURES.delete(wrapper) if wrapper && !@loaded.key?(wrapper)
   end
 
-  # Rack copies ERB's native method with define_method, then exports it
-  # with module_function. Keep the portable body on both copies.
+  # Preserve generated bodies such as attribute readers across method copies.
   def copy_generated(owner,original,target,name)
     source = @generated.dig(token(owner),original)
     return unless source
@@ -1049,13 +1049,6 @@ module ::NativeRiteRuntime
           next if AUTOLOAD.bind_call(::OpenSSL,name,false)
           value = CONST_GET.bind_call(::OpenSSL,name,false)
           token(value) if Module === value
-        end
-      end
-      if dest.end_with?('/erb/escape.so','/erb/escape.bundle')
-        # ERB skips its portable definition when the accelerator loads.
-        # Supply only the request body, never call it in the Box.
-        [::ERB::Escape, ::ERB::Escape.singleton_class].each do |owner|
-          (@generated[token(owner)] ||= {})[:html_escape] = 'def html_escape(s); CGI.escapeHTML(s.to_s); end'
         end
       end
       @extensions << {irep: id, pc: pc, feature: extension_name(dest), path: dest, loaded: loaded}

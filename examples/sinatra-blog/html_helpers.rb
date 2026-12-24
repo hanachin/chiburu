@@ -1,13 +1,30 @@
 # frozen_string_literal: true
 
-module BlogPostLinks
+require "rack/utils"
+
+module BlogHelpers
+  def escape_html(value)
+    return "" unless value.is_a?(String)
+
+    Rack::Utils.escape_html(value)
+  end
+
+  def valid_slug?(slug)
+    # The entire path segment must be ASCII, even for imported data.
+    slug.is_a?(String) && slug.bytesize <= 80 && /\A[a-z0-9]+(?:-[a-z0-9]+)*\z/.match?(slug.b)
+  end
+
+  def article_path(slug)
+    "/articles/#{slug}" if valid_slug?(slug)
+  end
+
   def latest_post_links(posts)
     posts.map { |post| yield(post) }.join
   end
 end
 
 module BlogHTML
-  include BlogPostLinks
+  include BlogHelpers
 
   def page(name, locals:)
     body = erb(name, locals: locals)
@@ -21,12 +38,5 @@ module BlogHTML
 
   def template(name)
     Tilt::ERBTemplate.new(File.join(__dir__, "views", "#{name}.erb"))
-  end
-
-  ESCAPES = {"&" => "&amp;", "<" => "&lt;", ">" => "&gt;", '"' => "&quot;", "'" => "&#39;"}.freeze
-
-  def escape_html(value)
-    return "" unless value.is_a?(String)
-    value.b.gsub(/[&<>"']/, ESCAPES).force_encoding(Encoding::UTF_8)
   end
 end

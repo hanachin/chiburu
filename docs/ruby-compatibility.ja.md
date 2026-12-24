@@ -63,6 +63,12 @@ Chiburu は Ractor をサポートしないため、`shareable_constant_value` �
 
 [互換性テスト](../validation/js-strings/check.mjs)では、同じ入力を JS 文字列とバイト列の両方で渡し、結果を照合します。
 
+### HTML のエスケープ
+
+Ruby 4 の標準ライブラリの `erb/util.rb` と `cgi/escape.rb` は、オプションの C 拡張がない環境でも動く Ruby 実装を同梱しています。Chiburu はこの2か所の読み込みで `LoadError` を発生させ、ライブラリ自身の Ruby 実装をコンパイルします。アプリが直接行う `require` や、同名のプロジェクト内のファイルにはこの選択を適用しません。
+
+`rake check:erb_views` は `ERB::Util.html_escape`、`ERB::Util.h`、`CGI.escapeHTML`、`Rack::Utils.escape_html` の出力を CRuby と照合します。ERB の `<%= ... %>` は自動的にエスケープしません。[ブログの例](../examples/sinatra-blog/README.ja.md#erbビュー)では HTML に値を埋め込む処理と、URL のパスに使える値の検査を分けています。
+
 ## Rack のフォーム
 
 Rack 3.2 の標準設定では、URL エンコード形式は[バイト列を扱うデコーダー](../compiler/ruby/host/query-service.mjs)、multipart のテキスト項目は[ホストの FormData](../compiler/ruby/host/multipart-service.mjs) で読み取ります。項目の順序と重複を保ち、入れ子の展開とクエリとの結合は Rack が行います。multipart のファイル項目と不正な UTF-8 はエラーになります。

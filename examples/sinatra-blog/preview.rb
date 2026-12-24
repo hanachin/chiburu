@@ -10,7 +10,9 @@ class BlogPreview
 
   def call(env)
     path = env["PATH_INFO"]
-    text = env["HTTP_X_PREVIEW_TEXT"] || "沖縄 & Ruby"
+    # Rack headers can be binary. Validate a UTF-8 copy before rendering.
+    text = (env["HTTP_X_PREVIEW_TEXT"] || "沖縄 & Ruby").dup.force_encoding(Encoding::UTF_8)
+    return [422, {"content-type" => "text/plain"}, ["Invalid preview text"]] unless text.valid_encoding?
     post = {"title" => text, "slug" => "one", "body" => text}
     html = case path
            when "/"

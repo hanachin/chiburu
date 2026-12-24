@@ -104,8 +104,10 @@ function databaseAdapter(firstTitle) {
   };
 }
 
+let passed = 0;
 async function call(app, path, query = "", body = "") {
   const response = await app.call({PATH_INFO: path, QUERY_STRING: query}, {body});
+  passed++;
   return [response.status, new TextDecoder().decode(response.body)];
 }
 
@@ -140,6 +142,7 @@ try {
     "prepare", "bind", "run", "prepare", "bind", "first",
     "prepare", "run", "prepare",
   ]);
+  assert.deepEqual(await call(app, "/encodings"), [200, "UTF-8:ASCII-8BIT:true"]);
   assert.deepEqual(await call(app, "/copy", "1"), [200, "1:沖縄:true:kept"]);
   assert.deepEqual(await call(app, "/copy", "2"), [200, "2:second:true:kept"]);
   assert.deepEqual(await call(app, "/copy", "999"), [404, "missing"]);
@@ -169,7 +172,7 @@ try {
     ]}; }};
   }}}});
   assert.deepEqual(await call(alternate, "/list"), [200, "a|b|c|d|||e"]);
-  console.log(JSON.stringify({passed: 21, imports, sqlite_calls: left.calls, isolation: true}));
+  console.log(JSON.stringify({passed, imports, sqlite_calls: left.calls, isolation: true}));
 } finally {
   left.close();
   right.close();

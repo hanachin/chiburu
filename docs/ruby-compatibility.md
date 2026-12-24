@@ -63,6 +63,12 @@ Trimming recognizes ASCII space and the characters from `\t` through `\r` at bot
 
 The [compatibility checks](../validation/js-strings/check.mjs) pass the same inputs as JS strings and as byte sequences and compare the results.
 
+### HTML escaping
+
+Ruby 4 ships Ruby implementations in `erb/util.rb` and `cgi/escape.rb` for environments without their optional C extensions. Chiburu raises `LoadError` at these two standard library import sites so it can compile the libraries' own Ruby implementations. Direct application requires and project files with the same feature names keep their usual resolution.
+
+`rake check:erb_views` compares the output of `ERB::Util.html_escape`, `ERB::Util.h`, `CGI.escapeHTML` and `Rack::Utils.escape_html` with CRuby. ERB's `<%= ... %>` does not escape automatically. The [blog example](../examples/sinatra-blog/README.md#erb-views) validates URL path segments separately from escaping values for HTML.
+
 ## Rack forms
 
 With the default Rack 3.2 parser, URL-encoded forms use a [byte decoder](../compiler/ruby/host/query-service.mjs) and multipart text fields use [host FormData](../compiler/ruby/host/multipart-service.mjs). Both preserve order and duplicate keys. Rack expands nested names and merges query parameters. Multipart files and invalid UTF-8 in multipart bodies produce errors.

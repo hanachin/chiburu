@@ -62,6 +62,8 @@ expect(client.get("/admin/missing", trusted), 404)
 expect(client.get("/admin/"), 403, "Access required")
 expect(client.get("/administrator/missing"), 404)
 expect(client.get("/admin/posts/new", trusted), 200, "editor@example.com")
+editor = {"chiburu.access_identity" => {"email" => %q{a<"'&>b@example.com}}}
+expect(client.get("/admin/posts/new", editor), 200, "<p>a&lt;&quot;&#39;&amp;&gt;b@example.com</p>")
 expect(client.post("/admin/posts", trusted.merge(form).merge(input: "slug=bad%2Furl&title=T&body=B")), 422)
 expect(client.post("/admin/posts", trusted.merge(form).merge(input: "slug=bad&title=%FF&body=B")), 422)
 expect(client.post("/admin/posts", trusted.merge(form).merge(input: "slug=bad&title=&body=B")), 422)
@@ -85,6 +87,17 @@ expect(client.post("/admin/posts", trusted.merge(form).merge(input: escaped_post
 escaped = client.get("/articles/escaped")
 expect(escaped, 200, "<title>&lt;沖縄 &amp; &quot;Ruby&quot;&gt;</title>")
 expect(escaped, 200, "<p>&lt;script&gt;alert(1)&lt;/script&gt;</p>")
+import = database.prepare("INSERT INTO posts (slug, title, body) VALUES (?, ?, ?) ON CONFLICT(slug) DO NOTHING")
+%w[hello?draft hello#part].each do |slug|
+  input = Rack::Utils.build_query(slug: slug, title: "draft", body: "text")
+  expect(client.post("/admin/posts", trusted.merge(form).merge(input: input)), 422)
+  import.bind(slug, 'draft <"title"> &amp;', "imported").run
+end
+imported = client.get("/?q=imported")
+expect(imported, 200)
+raise "invalid imported link" unless imported.body.scan("<li>draft &lt;&quot;title&quot;&gt; &amp;amp;</li>").length == 2
+expect(client.get("/articles/hello%3Fdraft"), 404)
+expect(client.get("/articles/hello%23part"), 404)
 raise escaped["content-type"].inspect unless escaped.media_type == "text/html"
 expect(client.get("/articles/%68ello"), 200, "A+B")
 expect(client.get("/articles/hello/extra"), 404)

@@ -54,7 +54,9 @@ Chiburu uses the syntax trees Mustermann builds when Sinatra registers routes an
 
 Calling `erb :post, locals: {title: post["title"], post: post}` in `app.rb` renders `views/post.erb` into `<%= yield %>` in `views/layout.erb`. Use `<%= escape_html(value) %>` when inserting values such as article text or email addresses into HTML.
 
-The blog calls `Rack::Utils.escape_html`. For text that meets its ASCII replacement conditions, Rack's `.b.gsub!` can operate on a JavaScript string. When the rendered body contains JS strings, `app.fetch` assembles those strings and the remaining bytes in order to build the HTTP response. See [String operations and I/O](../../docs/strings.md#string-operations-and-io).
+The blog and preview call `Rack::Utils.escape_html` through [the same helper](html_helpers.rb). Store the original text and escape it once when inserting it into HTML text or a quoted attribute. Leave the HTML produced by partials and the layout's `yield` intact.
+
+HTML escaping preserves URL delimiters such as `?` and `#`. A slug can contain up to 80 bytes of lowercase ASCII letters and digits, with single hyphens between groups. Both the post-publication redirect and [the index link](views/post_link.erb) use `article_path`. Invalid slugs return 422 on submission and 404 on the detail route. The index shows the escaped title of an invalid imported row without a link.
 
 [app.rb](app.rb) loads `tilt/erb` and sets the views directory. To add a page, create its ERB file and call `erb` with a known name and local keys. Rebuild after editing a view.
 
@@ -64,7 +66,7 @@ During analysis, Sinatra finds each file and Tilt generates a method for the sco
 
 ### Preview views in Wasm
 
-Run from the repository root. `preview.rb` renders the same views with in-memory sample posts.
+Run from the repository root. `preview.rb` renders the same views with in-memory sample posts. Set `HTTP_X_PREVIEW_TEXT` to supply sample text. The preview returns 422 before rendering if the header bytes are invalid UTF-8.
 
 ```sh
 APP="$PWD/examples/sinatra-blog/preview.rb" BUILD_DIR="$PWD/examples/sinatra-blog/build/preview" \

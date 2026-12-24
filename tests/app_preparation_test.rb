@@ -95,4 +95,24 @@ class AppPreparationTest < Minitest::Test
     assert_equal [entry, helper].sort, plan.fetch('files').map { |item| item.fetch('path') }.sort
     assert_equal helper, plan.fetch('callsites').first.fetch('resolved_path')
   end
+
+  def test_optional_escape_accelerators_are_local_to_their_standard_library_wrappers
+    entry = write('app.rb', "require 'erb'\nrequire 'erb/escape'\nrequire 'cgi/escape.so'\n")
+    calls = ChiburuPrototype::SourceLoaderPlan.new(entry).build.fetch('callsites')
+    %w[erb/escape cgi/escape.so].each do |feature|
+      sites = calls.select { |site| site['feature'] == feature }
+      direct = sites.find { |site| site['source_path'] == entry }
+      refute_equal 'ruby_fallback', direct.fetch('resolution')
+      next unless direct['resolution'] == 'native'
+
+      wrapper = sites.find { |site| site['source_path'] != entry }
+      assert_equal 'ruby_fallback', wrapper.fetch('resolution')
+    end
+
+    # A project can supply its own implementation under the same feature.
+    local = write('erb/escape.rb', "module ERB::Escape; end\n")
+    plan = ChiburuPrototype::SourceLoaderPlan.new(entry, load_path: [@app]).build
+    shadowed = plan.fetch('callsites').select { |site| site['feature'] == 'erb/escape' }
+    assert_equal [local], shadowed.map { |site| site['resolved_path'] }.uniq
+  end
 end

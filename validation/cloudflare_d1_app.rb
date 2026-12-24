@@ -25,6 +25,12 @@ class CloudflareD1App
     when "/planned"
       db.prepare(SELECT_NOTE).bind(value)
       [204, {}, []]
+    when "/encodings"
+      row = db.prepare("SELECT '沖縄' AS content, X'FF' AS raw").first
+      return [404, {}, []] unless row
+      text, raw = row["content"], row["raw"]
+      return [422, {}, []] unless text.is_a?(String) && raw.is_a?(String)
+      [200, {}, [text.encoding.name, ":", raw.encoding.name, ":", raw.valid_encoding?.to_s]]
     when "/first"
       row = db.prepare(SELECT_NOTE).bind(value).first
       if row.nil?

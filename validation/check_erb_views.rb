@@ -4,7 +4,6 @@ require 'erb'
 require 'tmpdir'
 require 'fileutils'
 require_relative 'rack_release'
-require_relative '../examples/sinatra-blog/html_helpers'
 
 module ErbViewsChecks
   extend self
@@ -13,7 +12,18 @@ module ErbViewsChecks
   GEMFILE = File.join(BLOG, 'Gemfile')
 
   class Renderer
-    include BlogHTML
+    # Do not share the application's escaping or link builder with the oracle.
+    include ERB::Util
+    alias escape_html html_escape
+
+    def article_path(slug)
+      raise "unexpected preview slug" unless slug == 'one'
+      '/articles/one'
+    end
+
+    def latest_post_links(posts, &block)
+      posts.map(&block).join
+    end
 
     def initialize(views)
       @views = views
@@ -29,7 +39,8 @@ module ErbViewsChecks
 
   def cases(views)
     renderer = Renderer.new(views)
-    ['沖縄<&>"\'', ''].product(%w[/ /empty /articles/one /admin/posts/new /missing]).map do |text, path|
+    inputs = ['沖縄<&>"\'', '', '🙂 &amp; &#39; <b>text</b>', %q['"&<>] * 50]
+    rows = inputs.product(%w[/ /empty /articles/one /admin/posts/new /missing]).map do |text, path|
       post = {'title' => text, 'slug' => 'one', 'body' => text}
       name, locals = case path
                      when '/', '/empty' then [:index, {title: 'Chiburu Blog', posts: path == '/' ? [post] : []}]
@@ -41,6 +52,34 @@ module ErbViewsChecks
       html = renderer.erb(:layout, locals: locals) { body }.force_encoding(Encoding::UTF_8)
       {path: path, text: text, status: path == '/missing' ? 404 : 200, html: html}
     end
+    rows << rows.first.merge(text: inputs.first.bytes)
+    rows << {path: '/', text: [0xff], status: 422, type: 'text/plain', html: 'Invalid preview text'}
+  end
+
+  # Exercise both module_function and Rack's define_method(UnboundMethod).
+  # The reference runs outside capture, with CRuby's own extensions loaded.
+  def escape_checks(dir, env)
+    source = File.join(dir, 'escape.rb')
+    File.write(source, <<~'RUBY')
+      require 'erb'
+      require 'rack/utils'
+
+      class Escape
+        def call(env)
+          value = env["HTTP_X_PREVIEW_TEXT"]
+          html = %(<span title="#{ERB::Util.html_escape(value)}">#{Rack::Utils.escape_html(value)}</span>)
+          [200, {"content-type"=>"text/html"}, [html, CGI.escapeHTML(value), ERB::Util.h(value)]]
+        end
+      end
+      Chiburu.run(Escape.new)
+    RUBY
+    release = RackRelease.build(source, File.join(dir, 'escaping'), environment: env)
+    rows = ['', '沖縄🙂', %q{"'&<>}, %q{" title="more"><b>}, '&amp; &#39;', (0..127).map(&:chr).join].map do |text|
+      escaped = ERB::Util.html_escape(text)
+      html = %(<span title="#{escaped}">#{escaped}</span>) + CGI.escapeHTML(text) + ERB::Util.h(text)
+      {path: '/', text: text, status: 200, html: html}
+    end
+    check_html(release, rows)
   end
 
   # The template generator runs during capture. A separate method definition
@@ -269,6 +308,7 @@ module ErbViewsChecks
       source = File.join(site, 'preview.rb')
       views = File.join(site, 'views')
       env = {'CHIBURU_BUILD_OPTIONS' => JSON.generate(capture: {gemfile: GEMFILE}), 'WASM_OPT' => ''}
+      escape_checks(dir, env)
       [false, true].each do |edit|
         File.open(File.join(views, 'layout.erb'), 'a') { |file| file.puts '編集後' } if edit
         release = RackRelease.build(source, File.join(dir, 'build'), environment: env)
