@@ -61,6 +61,8 @@ Keep the shared `app` free of caller data. Pass the current `env.DB` and any `ac
 
 Each call to `app.fetch` creates a fresh [RubyState](architecture.md#ruby-execution-state-and-host-bindings). While one request waits for D1, another can run on the same instance. When D1 returns, the suspended call resumes with its original RubyState and database binding.
 
+The [service declaration](../runtime/host/services.json) maps D1 rows to Hashes. The `kind` tag selects `nil`, an integer, text, bytes or a boolean. D1 uses the [shared rules for external services](architecture.md#linking-external-services) to reuse column layouts and store Hash fields.
+
 D1 strings can stay in JavaScript for the request when Wasm requests references. Other typed responses use UTF-8. BLOBs are passed as bytes. See [Host strings](development.md#host-strings).
 
 ## Supported values and behavior

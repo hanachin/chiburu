@@ -1,0 +1,12 @@
+{
+  "host_services": [
+    {
+      "wit": "validation/host-services/kv.wit",
+      "class": "Settings",
+      "adapter": "validation/host-services/kv.mjs",
+      "factory": "createKV",
+      "binding": "settings",
+      "async": true
+    }
+  ]
+}

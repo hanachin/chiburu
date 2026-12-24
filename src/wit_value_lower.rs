@@ -172,7 +172,7 @@ impl Encoders {
                 format!("(if (i32.lt_u (local.get $limit)(i32.const {n}))(then {fail}))
                     (if (local.get $p)(then {stores}))(i32.const {n})(i32.const {n})")
             }
-            Scalar::D1Row => return Err("D1 rows are Host outputs".into()),
+            Scalar::StringMap(_) => return Err("String-keyed maps are Host outputs".into()),
         };
         let id = self.names.len();
         self.names.insert(key, id);

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {createHash} from "node:crypto";
 import {fileURLToPath, pathToFileURL} from "node:url";
+import {externalOperations, linkExternal, mappedList} from "./external_services.mjs";
 import formatter from "../toolchain/js-formatter/format.cjs";
 import {validateOptimizerInterfaces} from "./native_static_optimizer_validation.mjs";
 
@@ -114,14 +115,13 @@ if (compiledRegexps) {
     if (hash(fromHost(file)) !== digest) throw Error("compiled Regexp engine source mismatch: " + file);
   }
 }
+const services = externalOperations(compiled);
 const catalog = [];
 const contracts = ["generated/binding.mjs", "generated/regexp-bulk-binding.mjs",
   "generated/uri-binding.mjs", "generated/timestamp-binding.mjs"];
 if (!operationBoundary || dynamic) {
   for (const file of contracts) catalog.push(...(await loadHost(file)).contract.operations);
-  const cloudflareContract = fileURLToPath(new URL("../src/contracts/cloudflare_d1.json", import.meta.url));
-  catalog.push(...readJson(cloudflareContract).operations);
-  catalog.push(...readJson(fileURLToPath(new URL("../src/contracts/cloudflare_access.json", import.meta.url))).operations);
+  catalog.push(...services);
   catalog.push(...readJson(fileURLToPath(new URL("../src/contracts/json_values.json", import.meta.url))).operations);
   catalog.push(...readJson(fileURLToPath(new URL("../src/contracts/rack_multipart.json", import.meta.url))).operations);
   catalog.push(...readJson(fileURLToPath(new URL("../src/contracts/rack_query.json", import.meta.url))).operations);
@@ -137,9 +137,17 @@ function operationsFor(wasmModule, image = false) {
     ({memory:"memory",base:"global",alloc:"function","call-string-method":"function"})[imp.name] === imp.kind)).map(imp => {
     const op = catalog.find(row => imp.kind === "function" && row.module === imp.module && row.name === imp.name);
     if (!op) throw Error(`unrecognized Host operation ${imp.module}.${imp.name}`);
+    const result = {kind: op.result.kind, args: op.result.args?.[1]?.kind === "record"
+      ? op.result.args : op.result.args?.slice(0, 1)};
+    const rowFlag = requestGC && mappedList(result)?.row_map.flag;
+    // The writer owns the physical layout. Leave only a marker on the exact
+    // list, so a sibling list in the same reply always uses the WIT codec.
+    if (mappedList(result)) {
+      result.args = structuredClone(result.args);
+      mappedList(result).row_map = !!rowFlag;
+    }
     return {module: op.module, name: op.name, interface: op.interface, params: op.params,
-      result: {kind: op.result.kind, args: op.result.args?.[1]?.kind === "record"
-        ? op.result.args : op.result.args?.slice(0, 1)}};
+      ...(rowFlag ? {rowFlag} : {}), result};
   });
 }
 
@@ -256,7 +264,8 @@ if (fs.existsSync(schemaBuilder)) {
   if (Buffer.byteLength(candidate) < Buffer.byteLength(wireSchemas)) wireSchemas = candidate;
 }
 let source = `const codec=${codec};\n${wireSchemas}`;
-if (uses("json") || uses("access")) {
+const adapters = linkExternal(services, operations, requestGC, isolate);
+if (uses("json") || adapters.needsValues) {
   const values = isolate(fs.readFileSync(path.join(runtimeRoot, "json/value-tree.mjs"), "utf8"), "encodeTree,numeric,maxItems,maxDepth,inlineTree");
   source += `const values=${values};\n`;
 }
@@ -337,17 +346,7 @@ const loadRegexp=()=>defaultRegexp??=import("./regexp.mjs")
 }
 const interfaces = new Set(operations.map(op => op.interface));
 const multipartHost = interfaces.has("multipart");
-const cloudflareAccess = interfaces.has("access");
-const cloudflareD1 = operations.some(op => op.interface === "d1" && op.name === "execute");
-if (cloudflareD1) {
-  if (requestGC) source += 'const {writeRows}=' + isolate(fs.readFileSync(new URL("./request_rows.mjs", import.meta.url), "utf8"), "writeRows") + ';\n';
-  source += `const cloudflare=${isolate(fs.readFileSync(path.join(runtimeRoot, "cloudflare/d1.mjs"), "utf8"), "createCloudflareD1Service")};\n`;
-}
-if (cloudflareAccess) {
-  const service = isolate(fs.readFileSync(path.join(runtimeRoot, "cloudflare/access.mjs"), "utf8"), "createAccessService",
-    "const {encodeTree}=values;");
-  source += `const access=${service};\n`;
-}
+source += adapters.source;
 if (interfaces.has("json")) {
   const needsTokens = operations.some(op => op.interface === "json" &&
     !["parse-value", "parse-symbolized-value", "generate-value"].includes(op.name));
@@ -552,16 +551,10 @@ export async function instantiate(input, options={}) {
   const regexpProvider = regexpRuntime === "precompiled" ? "defaults.regexp"
     : regexpRuntime === "deferred" ? "await loadRegexp()" : null;
   const regexpBinding = regexpProvider ? ",regexp:" + regexpProvider : "";
-  const d1Service = cloudflareD1 ? `
-    const database=cloudflare.createCloudflareD1Service(bindings.databases??{});
-    services.d1={...database,...services.d1};` : "";
-  const accessService = cloudflareAccess ? `
-    services.access={...access.createAccessService(bindings.accessIdentity),...services.access};` : "";
-  const d1Async = cloudflareD1 ? "!options.services?.d1?.execute||" : "";
   const multipartAsync = multipartHost ? "!options.services?.multipart?.parse||" : "";
   // The Rack entry has already compiled the module. Only linking is
   // synchronous. JSPI may still suspend the call on an async service.
-  const asyncHost = returningString || vmTimeFormat ? "true" : multipartAsync + d1Async +
+  const asyncHost = returningString || vmTimeFormat ? "true" : multipartAsync + adapters.asyncTest +
     (returningURI ? "!options.services?.uri||options.asyncHost" : "options.asyncHost");
   // Read only the interfaces imported by this module. In particular, a
   // library-only app must never even evaluate a database binding getter.
@@ -569,10 +562,10 @@ export async function instantiate(input, options={}) {
     const key = JSON.stringify(name);
     return key + ":" + (name === "regexp" && regexpProvider ? regexpProvider : `pick(${key})`);
   }).join(",") + "}" : "null";
-  const serviceSetup = `const services={...defaults,...options.services${regexpBinding}};${uriServices}${stringService}${timeService}${d1Service}${accessService}`;
+  const serviceSetup = `const services={...defaults,...options.services${regexpBinding}};${uriServices}${stringService}${timeService}${adapters.setup}`;
   const requestSetup = !requestGC || !operations.length ? "" : `
     const pick=name=>options.services && Object.hasOwn(options.services,name)?options.services[name]:defaults[name];
-    const services=${providers(external)};${d1Service}${accessService}`;
+    const services=${providers(external)};${adapters.setup}`;
   source += `export async function instantiate(input, options={}) {
   const module=input instanceof WebAssembly.Module?input:await WebAssembly.compile(input${stringBuiltins ? ',{builtins:["js-string"],importedStringConstants:"wasm:js/string-constants"}' : ""});
   ${stringBuiltins ? `if(${requestGC ? "!requestGC.linked.has(module)&&" : hasHost ? "!hostContract.links.has(module)&&" : ""}WebAssembly.Module.imports(module).some(i=>i.module==="wasm:js-string"||i.module==="wasm:js/string-constants"))
@@ -580,7 +573,7 @@ export async function instantiate(input, options={}) {
   ${requestGC ? `const run=requestGC.link(module,${hasHost ? "operations" : "[]"});` : ""}
   ${entryLoader}${operationLoader}return rackApplication(async (bytes,rackInput,http,bindings=options)=>{
     ${selectEntry}${requestGC ? `${requestSetup}
-    return run(bytes,${operations.length ? "services" : "null"},${providers(libraries)},${asyncHost},rackInput,http${cloudflareD1 ? ",services.d1.execute===database.execute ? writeRows : undefined" : ""});` : hasHost ? `${serviceSetup}
+    return run(bytes,${operations.length ? "services" : "null"},${providers(libraries)},${asyncHost},rackInput,http${adapters.rows});` : hasHost ? `${serviceSetup}
     const binding=binder.bind(hostContract,module,services,
       {asyncHost:${asyncHost}});
     const instance=new WebAssembly.Instance(module,binding.imports);
@@ -681,7 +674,7 @@ const report = {
     external_operations: operations.filter(op => external.has(op.interface)).map(operationName),
     library_operations: operations.filter(op => libraries.has(op.interface)).map(operationName),
   } : {}),
-  requires_jspi: vmCalls || multipartHost || cloudflareD1, regexp_runtime: regexpRuntime,
+  requires_jspi: vmCalls || multipartHost || Boolean(adapters.asyncTest), regexp_runtime: regexpRuntime,
   js_formatter: jsFormatter,
   host_operations: operations.map(operationName),
 };

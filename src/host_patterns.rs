@@ -74,7 +74,7 @@ mod tests {
                 WireArgument { kind: Scalar::Integer { bytes: 8, signed: true, min: i64::MIN, max: i64::MAX }, value: Value::int(0) }],
             outputs: vec![], error_start: None, error: Value::Nil, result: Value::Nil, destination: 0,
             expected_wire: None, expected_list_length: None, expected_span: None,
-            chunked_uri: false, substitution: None, continue_with: None }
+            codec: Default::default(), chunked_uri: false, substitution: None, continue_with: None }
     }
     #[test]
     fn records_every_emitted_helper_even_with_duplicate_event_ids() {

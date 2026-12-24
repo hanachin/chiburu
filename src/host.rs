@@ -21,8 +21,7 @@ pub enum Scalar {
     Option(Box<Scalar>),
     Record(Vec<(String, Scalar)>),
     Tuple(Vec<Scalar>),
-    // The D1 row wire record is decoded directly into the runtime String-key Hash.
-    D1Row,
+    StringMap(Box<crate::row_map::RowMap>),
     // A bounded tree of request-local Ruby values, with depth relative to the root.
     JsonValue(u8),
     JsonSymbolized,
@@ -35,7 +34,16 @@ pub enum Scalar {
     Utf8Bytes,
 }
 
-pub(crate) const D1_COLUMN_TYPES: Types = Types(Types::OPTIONAL_BYTES.0 | Types::INT.0 | Types::BOOL.0);
+impl Scalar {
+    pub(crate) fn map_list(&self) -> Option<&crate::row_map::RowMap> {
+        if let Self::List(item) = self {
+            if let Self::StringMap(layout) = item.as_ref() {
+                return Some(layout);
+            }
+        }
+        None
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WireArgument {
@@ -61,8 +69,19 @@ pub(crate) enum ContinueWith {
     },
     ArgumentError { valid: Value, message: Value },
 }
+// Only the bundled contracts can opt into a specialized wire representation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ReplyCodec {
+    #[default]
+    Wit,
+    OptionalObject,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Invocation {
+    #[serde(default)]
+    pub(crate) codec: ReplyCodec,
     pub event: u32,
     pub module: String,
     pub name: String,
@@ -210,7 +229,7 @@ pub(crate) fn value_type(kind: &Scalar) -> Types {
         Scalar::Bytes { .. } | Scalar::Utf8Bytes => Types::BYTES,
         Scalar::List(_) | Scalar::Tuple(_) => Types::ARRAY,
         Scalar::Option(value) => value_type(value).union(Types::NIL),
-        Scalar::Record(_) | Scalar::D1Row => Types::HASH,
+        Scalar::Record(_) | Scalar::StringMap(_) => Types::HASH,
         Scalar::JsonValue(_) | Scalar::JsonSymbolized => crate::json_host::VALUES,
         Scalar::JsonFixed(_) => Types::NIL,
     }
@@ -305,16 +324,18 @@ fn output(
     out: &mut Vec<Slot>,
     owner: &str,
     operation: &str,
+    codec: ReplyCodec,
     field: &str,
 ) -> Result<Value, Failure> {
     if schema["kind"] != "record" {
-        let access_identity = owner == "Cloudflare::Access" && operation == "get-identity";
+        let optional_object = codec == ReplyCodec::OptionalObject;
         let mut kind = if owner == "Host::JSON" && operation == "parse-symbolized-value" {
             Scalar::JsonSymbolized
-        } else if access_identity || owner == "Host::JSON" && operation == "parse-value" {
+        } else if optional_object || owner == "Host::JSON" && operation == "parse-value" {
             Scalar::JsonValue(0)
-        } else if owner == "Cloudflare::D1" && operation == "execute" && field == "rows" {
-            Scalar::List(Box::new(Scalar::D1Row))
+        } else if let Some(layout) = schema.get("row_map") {
+            let map = crate::row_map::RowMap::parse(layout)?;
+            Scalar::List(Box::new(Scalar::StringMap(Box::new(map))))
         } else {
             wire(schema, 0).ok_or("Host output schema not lowered")?
         };
@@ -324,7 +345,7 @@ fn output(
                 *max = crate::stdio_host::MAX_WRITE_BYTES;
             }
         }
-        let types = if access_identity { Types::HASH.union(Types::NIL) } else { value_type(&kind) };
+        let types = if optional_object { Types::HASH.union(Types::NIL) } else { value_type(&kind) };
         let value = m.expressions.borrow_mut().fresh(
             Expr::HostSlot {
                 event,
@@ -351,7 +372,7 @@ fn output(
             for (key, schema) in schema["fields"].as_object().ok_or("Host record schema")? {
                 pairs.push((
                     Value::text(key),
-                    output(m, schema, event, out, owner, operation, key)?,
+                    output(m, schema, event, out, owner, operation, codec, key)?,
                 ))
             }
             let (v, state) = m.state.allocate("Hash", "Hash", Default::default(), vec![]);
@@ -441,9 +462,24 @@ fn operations() -> &'static [J] {
         include_str!("contracts/host.json"),
         include_str!("contracts/json_values.json"),
         include_str!("contracts/uri.json"),
-        include_str!("contracts/cloudflare_d1.json"),
-        include_str!("contracts/cloudflare_access.json"),
+        include_str!("contracts/external_services.json"),
     ]))
+}
+
+// Supplied by the build driver, never by the Rack request or saved Ruby objects.
+fn application_operations() -> Result<&'static [J], String> {
+    static OPS: std::sync::OnceLock<Result<Vec<J>, String>> = std::sync::OnceLock::new();
+    OPS.get_or_init(|| {
+        let Some(path) = std::env::var_os("CHIBURU_EXTERNAL_OPERATIONS") else {
+            return Ok(Vec::new());
+        };
+        let bytes = std::fs::read(path).map_err(|e| format!("reading Host operations: {e}"))?;
+        let rows: Vec<J> = serde_json::from_slice(&bytes).map_err(|e| format!("Host operations: {e}"))?;
+        if rows.iter().any(|op| op.get("codec").is_some()) {
+            return Err("expected public WIT operations".into());
+        }
+        Ok(rows)
+    }).as_ref().map(Vec::as_slice).map_err(Clone::clone)
 }
 
 fn rack_operations() -> &'static [J] {
@@ -523,7 +559,7 @@ pub fn prepare(
     if matches!(owner.as_ref(), "Host::Timestamp" | "Host::DateFormat") {
         return crate::timestamp_host::prepare(m, receiver, owner, name, args, implicit, block, destination);
     }
-    let Some(op) = operations().iter().find(|op| {
+    let Some(op) = operations().iter().chain(application_operations()?).find(|op| {
         op["class"] == owner.as_ref() && op["ruby_name"].as_str() == name.strip_prefix("__wit_")
     }) else {
         return Err(format!("unknown typed Host primitive: {owner}#{name}").into());
@@ -565,6 +601,8 @@ pub(crate) fn invocation(
     m.expressions.borrow_mut().nodes.push(Expr::Clock { event });
     let mut outputs = vec![];
     let operation = op["name"].as_str().ok_or("Host operation")?.to_owned();
+    let codec = op.get("codec").map(|value| serde_json::from_value(value.clone()))
+        .transpose().map_err(|e| format!("Host reply codec: {e}"))?.unwrap_or_default();
     let result = output(
         m,
         &op["result"]["args"][0],
@@ -572,12 +610,13 @@ pub(crate) fn invocation(
         &mut outputs,
         owner,
         &operation,
+        codec,
         "",
     )?;
     let failure = &op["result"]["args"][1];
     let (error_start, error) = if failure["kind"] == "record" {
         let start = outputs.len();
-        let error = output(m, failure, event, &mut outputs, owner, &operation, "")?;
+        let error = output(m, failure, event, &mut outputs, owner, &operation, ReplyCodec::Wit, "")?;
         if start == 0 || start == outputs.len() {
             return Err("typed Host result needs nonempty arms".into());
         }
@@ -607,6 +646,7 @@ pub(crate) fn invocation(
         (result, None)
     };
     Ok(Invocation {
+        codec,
         event,
         module: op["module"].as_str().ok_or("Host module")?.into(),
         name: operation,

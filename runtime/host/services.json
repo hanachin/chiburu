@@ -1,0 +1,28 @@
+[
+  {
+    "wit": "cloudflare/d1.wit",
+    "class": "Cloudflare::D1",
+    "adapter": "cloudflare/d1.mjs",
+    "factory": "createCloudflareD1Service",
+    "binding": "databases",
+    "async": true,
+    "row_maps": {
+      "execute": {
+        "field": "rows",
+        "key": "name",
+        "tag": "kind",
+        "variants": [null, "integer", "text", "bytes", false, true]
+      }
+    }
+  },
+  {
+    "wit": "cloudflare/access.wit",
+    "class": "Cloudflare::Access",
+    "adapter": "cloudflare/access.mjs",
+    "factory": "createAccessService",
+    "binding": "accessIdentity",
+    "async": false,
+    "codec": "optional-object",
+    "module": "chiburu:cloudflare-access/access@0.1.0"
+  }
+]

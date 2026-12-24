@@ -5,7 +5,7 @@
     "host/generated/boundary-ir.json": "d827c70a53198cbfa1f40e952760368259b50a86eae45c8260fa79ecf3c7a7aa",
     "host/regexp.rb": "767671e7f6e22e5b98198f724c09781193beb3a5d435de7c50be63c72a72b155",
     "host/generated/regexp.rb": "f55394937d5215193bf2aacb8e5331a7bd9032a283daa8bef6761fc2da3cf920",
-    "host/codec.mjs": "6d6589cb665a1ab766f21c929a936098837305ffa7a31f945f211285892c64a2",
+    "host/codec.mjs": "d7a35677339ccc0fadbc24864bff51e88dd808e13bf1f1adc5504224cf27f16c",
     "host/binding.mjs": "4b29386a84dbb593dc7ca98fce43715fc616ee36428f28f3beb02a01bf05e0d8",
     "host/regexp-service.mjs": "4163fc94d47aa9f7ec1f6cf8e44702a8fb48e5e1010157bc8c0f19558bd87bae",
     "host/regexp-algorithms.mjs": "6cc8d5a93fc9310f21e2a49d6bfe57d8e5d2758ee5daa9ad5574127eb767129a",

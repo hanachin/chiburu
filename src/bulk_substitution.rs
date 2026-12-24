@@ -114,7 +114,7 @@ pub(crate) fn prepare(
         outputs: vec![Slot { kind: aggregate, value: result.clone() }],
         error_start: None,
         error, result, destination, expected_wire: None, expected_list_length: None,
-        expected_span: None, chunked_uri: false, substitution: None, continue_with: None,
+        expected_span: None, codec: Default::default(), chunked_uri: false, substitution: None, continue_with: None,
     })
 }
 

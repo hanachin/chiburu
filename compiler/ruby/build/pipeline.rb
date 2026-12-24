@@ -25,7 +25,7 @@ module ChiburuBuild
       raise ArgumentError, "application entry missing: #{@entry}" unless File.file?(@entry)
       @directory = File.expand_path(environment.fetch('BUILD_DIR', 'build/output'), @root)
       @options = JSON.parse(environment.fetch('CHIBURU_BUILD_OPTIONS', '{}'))
-      raise ArgumentError, 'build options must be an object' unless @options.instance_of?(Hash) && (@options.keys-%w[capture flags optional_request_fields request_field_names required_request_fields request_fields_utf8]).empty?
+      raise ArgumentError, 'build options must be an object' unless @options.instance_of?(Hash) && (@options.keys-%w[capture flags host_services optional_request_fields request_field_names required_request_fields request_fields_utf8]).empty?
       @optional_fields = @options.fetch('optional_request_fields', {})
       unless @optional_fields.is_a?(Hash) && @optional_fields.all? { |key, text| key.match?(/\A[A-Z][A-Z0-9_]*\z/) && key != 'CHIBURU_URL_SCHEME' && text.is_a?(String) }
         raise ArgumentError, 'optional_request_fields must map CGI field names to strings'

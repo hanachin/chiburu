@@ -8,6 +8,7 @@ require 'json'
 require 'open3'
 require 'rbconfig'
 require 'tmpdir'
+require_relative 'external_services'
 
 module ChiburuBuild
   module NativeStaticPipeline
@@ -305,6 +306,8 @@ module ChiburuBuild
 
       desc 'Select a Rust compiler backend for the initialized program'
       task 'static:compile' => [prepared, baseline, compiler] do
+        specs = JSON.parse(ENV.fetch('CHIBURU_BUILD_OPTIONS', '{}')).fetch('host_services', [])
+        services = ExternalServices.application(specs)
         settings = COMPILER_SETTINGS.to_h { |key| [key, ENV[key]] }
         unless vm_experiments
           settings['CHIBURU_RETURNING_STRING'] = nil
@@ -334,6 +337,8 @@ module ChiburuBuild
         partitions = ENV.fetch('CHIBURU_GRAPH_PARTITIONS', '1')
         raise 'CHIBURU_GRAPH_PARTITIONS must be 0 or 1' unless %w[0 1].include?(partitions)
         identity['graph_partitions'] = partitions
+        encoded_services = JSON.generate(services) unless services.empty?
+        identity['external_operations_sha256'] = Digest::SHA256.hexdigest(encoded_services) if encoded_services
         stamp = File.join(compiled, 'identity.json')
         fingerprint = lambda do |paths|
           paths.uniq.sort.to_h { |path| [path, File.file?(path) ? digest(path) : nil] }
@@ -341,7 +346,9 @@ module ChiburuBuild
         previous = File.file?(stamp) ? read_json(stamp) : {}
         identity['staged_files'] = fingerprint.call(previous.fetch('staged_files', {}).keys)
         files = %w[application.wasm manifest.json]
-        if !ENV['CHIBURU_NATIVE_ANALYSIS_PROFILE'] && previous == identity && files.all? { |name| File.file?(File.join(compiled, name)) }
+        saved = File.join(compiled, 'external-operations.json')
+        catalog_matches = encoded_services ? File.file?(saved) && File.read(saved) == encoded_services : !File.exist?(saved)
+        if !ENV['CHIBURU_NATIVE_ANALYSIS_PROFILE'] && previous == identity && catalog_matches && files.all? { |name| File.file?(File.join(compiled, name)) }
           cached = read_json(manifest)
           if (!direct_release || artifacts_valid.call(cached)) && cached['wasm_sha256'] == digest(File.join(compiled, 'application.wasm')) &&
              ((cached['execution_backend'] == 'static-aot' && cached['schema'] != 'returning-operation-aot-v1') ||
@@ -352,7 +359,10 @@ module ChiburuBuild
         end
         Dir.mktmpdir('.compile-', static) do |temp|
           output = File.join(temp, 'compiled')
-          command = [settings, compiler, '--auto', direct_release ? '--static-release' : '--release-global-markers']
+          catalog = File.join(temp, 'external-operations.json') if encoded_services
+          File.write(catalog, encoded_services) if catalog
+          command = [settings.merge('CHIBURU_EXTERNAL_OPERATIONS' => catalog), compiler, '--auto',
+                     direct_release ? '--static-release' : '--release-global-markers']
           command << '--no-graph-partitions' if partitions == '0'
           log = File.join(static, 'compile.log')
           begin
@@ -374,6 +384,7 @@ module ChiburuBuild
             digest(prepared) == identity.fetch('prepared') && digest(compiler) == identity.fetch('compiler') &&
             digest(baseline) == identity.fetch('baseline') &&
             proof['wasm_sha256'] == digest(File.join(output, 'application.wasm'))
+          File.rename(catalog, File.join(output, 'external-operations.json')) if catalog
           File.write(File.join(output, 'identity.json'), JSON.generate(identity))
           publish(output, compiled)
         end

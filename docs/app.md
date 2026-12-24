@@ -83,6 +83,43 @@ By default, `app.fetch` reads the body before entering Rack. Set `bodyLimit` in 
 - **Measure first.** With `{bodyLimit: 32768, measuredLength: true}`, the adapter sets `CONTENT_LENGTH` to the bytes received. The [blog](../examples/sinatra-blog/worker-runtime.mjs) uses this for forms after checking Access and Origin.
 - **Read on demand.** With WasmGC and JSPI, `{bodyLimit: 32768, deferBody: true}` delays the read until Ruby needs the body. The adapter reads the whole stream once and reuses the bytes on `rewind`. This option is incompatible with `body` and `measuredLength`. Routes that ignore the body skip the size check. Without WasmGC or JSPI the adapter reads eagerly. Use the default mode when the limit must be enforced before any side effects.
 
+## Connect an application-defined external service
+
+For static AOT, register the Ruby class, WIT contract, JavaScript adapter and per-request binding in `CHIBURU_BUILD_OPTIONS.host_services`. The [Workers KV example](../validation/host-services/) exposes a text lookup as `Settings.get(key)`.
+
+```sh
+APP=validation/host-services/app.rb BUILD_DIR=build/settings \
+  CHIBURU_BUILD_OPTIONS="$(cat validation/host-services/options.json)" rake static:release
+```
+
+In the [build options](../validation/host-services/options.json), `wit` and `adapter` take absolute paths or paths relative to the build working directory. Bind a KV namespace to `SETTINGS` in the Worker and pass it to `app.fetch(request, {bindings: {settings: env.SETTINGS}})`.
+
+- The [WIT](../validation/host-services/kv.wit) world `host` imports one interface. Each operation uses types supported by static AOT and returns `result<T, string>`. Here `T` is `option<string>`.
+- In a class method of the [registered Ruby class](../validation/host-services/settings.rb), call `__wit_get(key)` with an implicit receiver. Replace hyphens in the WIT operation name with underscores.
+- The [self-contained JavaScript adapter](../validation/host-services/kv.mjs) exports a synchronous factory named `createKV`. It receives the value selected by `binding` and returns an object keyed by operation name. If an operation returns a Promise, set `async` to `true` and use a JSPI runtime.
+- `{ok: null}` becomes Ruby `nil` and `{ok: ""}` stays an empty string. A service error such as `{err: "…"}` or a rejected Promise raises `RuntimeError`. Ruby code chooses which errors to rescue and which HTTP response to return.
+
+Bindings stay with the RubyState of the current call. To [use a KV result in a D1 query](../validation/host-services/composed.rb), pass both `settings` and `databases` in the same `bindings` object. Register only trusted adapters because their code runs with the Worker's privileges.
+
+### Receive rows as Ruby Hashes
+
+The [directory example](../validation/host-services/directory.json) maps the `results` field returned by the [WIT operation](../validation/host-services/directory.wit) `search` to an array of Hashes. [Ruby](../validation/host-services/directory.rb) reads `people[0]["name"]`. The JS adapter still returns all fields of the public WIT record.
+
+```json
+{
+  "row_maps": {
+    "search": {"field": "results", "key": "label", "tag": "format",
+               "variants": ["content", "enabled", null, "count"]},
+    "messages": {"key": "language"}
+  }
+}
+```
+
+- Select one list per operation. Omit `field` for a direct list result. Each row is a record containing a single list of entries.
+- Each entry starts with the `string` named by `key`. For a single value after the key, only the key name is needed, as in `messages`. Values can be `string`, `list<u8>`, `s64` or `bool`.
+- For alternatives, put a `u8` after the key and name it in `tag`. Its value indexes `variants`. Here a `format` of 0 selects `content` and 2 gives Ruby `nil`. The constants `true` and `false` are also supported.
+- The last entry for a key wins. Each row has its own Hash. Set `share_layout` to `false` to disable sharing column information during transfer while retaining the mapping.
+
 ## Troubleshoot a build
 
 - If a gem cannot be loaded, check that you ran `bundle install` for the relevant Gemfile.

@@ -421,9 +421,9 @@ impl Emitter<'_> {
         parameter: Option<u32>,
     ) -> Result<Code, String> {
         self.regexp_inventory.record(c, &self.app.plan.expressions.borrow());
-        if c.owner == "Cloudflare::D1" {
+        if let Some(map) = c.outputs.iter().find_map(|slot| slot.kind.map_list()) {
             self.needs_runtime_hashes = true;
-            self.host_contract |= crate::wasm_compact::request_gc_enabled();
+            self.host_contract |= map.flag != 0 && crate::wasm_compact::request_gc_enabled();
         }
         if c.outputs.iter().any(|slot| matches!(slot.kind, Scalar::JsonValue(_) | Scalar::JsonSymbolized))
             || (c.owner == "Host::JSON" && c.name == "generate-value")
@@ -630,9 +630,9 @@ impl Emitter<'_> {
                     "(call $reencode (call $string (local.get $q)(local.get $n))(i32.const 4))".into()
                 }
                 Scalar::JsonFixed(_) => return Err("JSON prefix is a Host input".into()),
-                Scalar::List(_) | Scalar::Option(_) | Scalar::Record(_) | Scalar::Tuple(_) | Scalar::D1Row | Scalar::JsonValue(_) | Scalar::JsonSymbolized => {
+                Scalar::List(_) | Scalar::Option(_) | Scalar::Record(_) | Scalar::Tuple(_) | Scalar::StringMap(_) | Scalar::JsonValue(_) | Scalar::JsonSymbolized => {
                     self.needs_arrays = true;
-                    if c.owner == "Cloudflare::Access" && c.name == "get-identity" {
+                    if c.codec == crate::host::ReplyCodec::OptionalObject {
                         code.push_str(&format!("(if (i32.lt_u (local.get $len)(i32.const 5))(then {invalid}))
                             (local.set $n (i32.load8_u offset=4 (local.get $out)))
                             (if (i32.and (i32.ne (local.get $n)(i32.const 0))(i32.ne (local.get $n)(i32.const 7)))(then {invalid}))"));
@@ -712,6 +712,89 @@ impl Emitter<'_> {
     }
 }
 
+// The public WIT record contains every payload. A shared layout transports
+// only the active one. Both paths use the same conversion to a Ruby value.
+struct EntryCode {
+    locals: Code,
+    public: Code,
+    packed: Code,
+    select: Code,
+}
+
+#[chiburu_wasm_templates::lower]
+fn entry_code(map: &crate::row_map::RowMap, bad: &Code) -> EntryCode {
+    use crate::row_map::{Kind, Variant};
+    let mut locals = Code::new();
+    let mut public = Code::new();
+    let mut packed = Code::new();
+    let mut select = Code::new();
+    let mut fields = Vec::new();
+    for (i, payload) in map.payloads.iter().enumerate() {
+        let slot = format!("$field{i}");
+        write!(locals, "(local {slot} i32)").unwrap();
+        let (read, arm) = match payload.kind {
+            Kind::S64 => {
+                let number = format!("$number{i}");
+                write!(locals, "(local {number} i64)").unwrap();
+                (read_reply("$take", "(i32.const 8)", &[&slot], bad),
+                 format!("(local.set {number} (i64.load (local.get {slot})))
+                      (if (i64.gt_u (i64.add (local.get {number})(i64.const 1152921504606846976))
+                          (i64.const 2305843009213693951))(then {bad}))
+                      (br $cell (call $integer (local.get {number})))"))
+            }
+            Kind::String => (read_reply("$read_host_text", "", &[&slot], bad),
+                             format!("(br $cell (local.get {slot}))")),
+            Kind::Bytes => {
+                let len = format!("$len{i}");
+                write!(locals, "(local {len} i32)").unwrap();
+                (read_reply("$read_bytes", "", &[&slot, &len], bad),
+                 format!("(br $cell (call $reencode (call $string (local.get {slot})(local.get {len}))(i32.const 4)))"))
+            }
+            Kind::Bool => {
+                let mut read = read_reply("$take", "(i32.const 1)", &[&slot], bad);
+                write!(read, "(local.set {slot} (i32.load8_u (local.get {slot})))
+                    (if (i32.gt_u (local.get {slot})(i32.const 1))(then {bad}))").unwrap();
+                (read, format!("(br $cell (call $bool (local.get {slot})))"))
+            }
+        };
+        public.push_str(&read);
+        fields.push((read, arm));
+    }
+    for (index, variant) in map.variants.iter().enumerate() {
+        // All smaller tags have branched away. A final false/true pair
+        // needs one bounds check and a single comparison.
+        if map.variants[index..] == [Variant::Bool(false), Variant::Bool(true)] {
+            let last = index + 1;
+            write!(select, "(if (i32.le_u (local.get $tag)(i32.const {last}))(then
+                      (br $cell (call $bool (i32.eq (local.get $tag)(i32.const {last}))))))").unwrap();
+            break;
+        }
+        let arm = match *variant {
+            Variant::Nil => Code::from("(br $cell (i32.const 0))"),
+            Variant::Bool(value) => {
+                let bit = u32::from(value);
+                format!("(br $cell (call $bool (i32.const {bit})))")
+            }
+            Variant::Field(i) => {
+                let (read, arm) = &fields[i];
+                if map.tag.is_none() {
+                    packed.push_str(read);
+                    select.push_str(arm);
+                    break;
+                }
+                write!(packed, "(if (i32.eq (local.get $tag)(i32.const {index}))(then {read}))").unwrap();
+                arm.clone()
+            }
+        };
+        if index == 0 {
+            write!(select, "(if (i32.eqz (local.get $tag))(then {arm}))").unwrap();
+        } else {
+            write!(select, "(if (i32.eq (local.get $tag)(i32.const {index}))(then {arm}))").unwrap();
+        }
+    }
+    EntryCode { locals, public, packed, select }
+}
+
 /// Read one typed value and return it with the next cursor and success flag.
 /// An absent option can be a successful nil result.
 #[chiburu_wasm_templates::lower]
@@ -721,7 +804,12 @@ fn decoder(
     cache: &mut HashMap<(Scalar, Vec<u32>), u32>,
     functions: &mut Code,
 ) -> Result<String, String> {
-    let packed_rows = crate::wasm_compact::request_gc_enabled();
+    let layout = match kind {
+        Scalar::StringMap(map) => Some(map.as_ref()),
+        _ => kind.map_list(),
+    };
+    let flag = layout.map_or(0, |map| map.flag);
+    let packed_rows = flag != 0 && crate::wasm_compact::request_gc_enabled();
     let next = cache.len() as u32;
     match cache.entry((kind.clone(), keys.to_vec())) {
         std::collections::hash_map::Entry::Occupied(entry) => {
@@ -792,9 +880,9 @@ fn decoder(
             let read = decoder(element, keys, cache, functions)?;
             // A schema belongs only to this list. A custom provider, a raw
             // caller or a single row always uses the public record layout.
-            let (locals, setup, argument) = if packed_rows && **element == Scalar::D1Row {
+            let (locals, setup, argument) = if packed_rows {
                 (Code::from("(local $cache i32)"),
-                 Code::from("(if (i32.and (i32.ne (i32.and (global.get $host_contract)(i32.const 2))(i32.const 0))
+                 format!("(if (i32.and (i32.ne (i32.and (global.get $host_contract)(i32.const {flag}))(i32.const 0))
                                          (i32.gt_u (local.get $n)(i32.const 1)))(then
                       (local.set $cache (call $alloc (i32.const 4)))
                       (i32.store (local.get $cache)(i32.const 0))))"),
@@ -865,14 +953,15 @@ fn decoder(
                 (local.get $value)")
         }
         Scalar::JsonFixed(_) => return Err("JSON prefix is a Host input".into()),
-        Scalar::D1Row => {
+        Scalar::StringMap(map) => {
             let name = decoder(&Scalar::Bytes { utf8: true }, &[], cache, functions)?;
             let count = read_reply("$word", "", &["$count"], bad);
             let key = read_reply(&name, "", &["$key"], bad);
-            let tag = read_reply("$take", "(i32.const 1)", &["$tag"], bad);
-            let integer = read_reply("$take", "(i32.const 8)", &["$integer"], bad);
-            let text = read_reply("$read_host_text", "", &["$text"], bad);
-            let bytes = read_reply("$read_bytes", "", &["$blob", "$blob_len"], bad);
+            let (tag, load_tag) = if map.tag.is_some() {
+                (read_reply("$take", "(i32.const 1)", &["$tag"], bad),
+                 Code::from("(local.set $tag (i32.load8_u (local.get $tag)))"))
+            } else { (Code::new(), Code::new()) };
+            let EntryCode { locals: slots, public, packed, select: dispatch } = entry_code(map, bad);
             // Decode and validate every column in wire order. The consumer
             // plan alone determines storage. Repeated keys overwrite the same
             // slot, missing keys retain nil, and the value keeps its identity.
@@ -904,8 +993,7 @@ fn decoder(
                 (format!("(local.set $hash (call $alloc (i32.const {width})))
                     (memory.fill (local.get $hash)(i32.const 0)(i32.const {width}))"), store)
             };
-            let inline = format!("{key}{tag}{integer}{text}{bytes}
-                (local.set $tag (i32.load8_u (local.get $tag)))");
+            let inline = format!("{key}{tag}{public}{load_tag}");
             let (locals, schema, column) = if packed_rows {
                 // Each run starts with a count and interleaved (name, tag,
                 // payload) columns. A repeat has only the active payloads.
@@ -934,13 +1022,10 @@ fn decoder(
                        (local.set $key (i32.load offset=4 (local.get $fields)))
                        {reuse_key}
                        (local.set $tag (i32.load offset=8 (local.get $fields))))
-                     (else {key}{tag}
-                       (local.set $tag (i32.load8_u (local.get $tag)))
+                     (else {key}{tag}{load_tag}
                        {save_key}
                        (i32.store offset=8 (local.get $fields)(local.get $tag))))
-                    (if (i32.eq (local.get $tag)(i32.const 1))(then {integer}))
-                    (if (i32.eq (local.get $tag)(i32.const 2))(then {text}))
-                    (if (i32.eq (local.get $tag)(i32.const 3))(then {bytes})))
+                    {packed})
                    (else {inline}))");
                 (Code::from("(local $fields i32)(local $repeat i32)"), schema, column)
             } else { (Code::new(), Code::new(), inline) };
@@ -948,35 +1033,21 @@ fn decoder(
                 Code::from("(local.set $fields (i32.add (local.get $fields)(i32.const 8)))")
             } else { Code::new() };
             format!("{locals}(local $count i32)(local $index i32)(local $hash i32)(local $key i32)
-                (local $tag i32)(local $integer i32)(local $number i64)(local $text i32)
-                (local $blob i32)(local $blob_len i32)(local $value i32)
+                (local $tag i32){slots}(local $value i32)
                 {count}{schema}
                 (if (i32.gt_u (local.get $count)(i32.const 4096))(then {bad}))
                 {init}
                 (block $done (loop $columns
                   (br_if $done (i32.eq (local.get $index)(local.get $count)))
                   {column}
-                  (local.set $value (block $cell (result i32)
-                    (if (i32.eqz (local.get $tag))(then (br $cell (i32.const 0))))
-                    (if (i32.eq (local.get $tag)(i32.const 1))(then
-                      (local.set $number (i64.load (local.get $integer)))
-                      (if (i64.gt_u (i64.add (local.get $number)(i64.const 1152921504606846976))
-                          (i64.const 2305843009213693951))(then {bad}))
-                      (br $cell (call $integer (local.get $number)))))
-                    (if (i32.eq (local.get $tag)(i32.const 2))(then
-                      (br $cell (local.get $text))))
-                    (if (i32.eq (local.get $tag)(i32.const 3))(then
-                      (br $cell (call $reencode (call $string (local.get $blob)(local.get $blob_len))(i32.const 4)))))
-                    (if (i32.le_u (local.get $tag)(i32.const 5))(then
-                      (br $cell (call $bool (i32.eq (local.get $tag)(i32.const 5))))))
-                    {bad}))
+                  (local.set $value (block $cell (result i32){dispatch}{bad}))
                   {store}{advance}
                   (local.set $index (i32.add (local.get $index)(i32.const 1)))
                   (br $columns)))
                 (local.get $hash)")
         }
     };
-    let parameter = if packed_rows && *kind == Scalar::D1Row {
+    let parameter = if packed_rows && matches!(kind, Scalar::StringMap(_)) {
         Code::from("(param $cache i32)")
     } else { Code::new() };
     writeln!(functions, "(func {name} (param $cursor i32)(param $end i32){parameter}(result i32 i32 i32)

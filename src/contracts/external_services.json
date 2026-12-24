@@ -1,0 +1,167 @@
+{
+  "operations": [
+    {
+      "params": {
+        "database": {
+          "kind": "string"
+        },
+        "sql": {
+          "kind": "string"
+        },
+        "params": {
+          "kind": "list",
+          "args": [
+            {
+              "kind": "record",
+              "fields": {
+                "kind": {
+                  "kind": "u8"
+                },
+                "text": {
+                  "kind": "string"
+                },
+                "bytes": {
+                  "kind": "list",
+                  "args": [
+                    {
+                      "kind": "u8"
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "action": {
+          "kind": "string"
+        }
+      },
+      "result": {
+        "kind": "result",
+        "args": [
+          {
+            "kind": "record",
+            "fields": {
+              "rows": {
+                "kind": "list",
+                "args": [
+                  {
+                    "kind": "record",
+                    "fields": {
+                      "columns": {
+                        "kind": "list",
+                        "args": [
+                          {
+                            "kind": "record",
+                            "fields": {
+                              "name": {
+                                "kind": "string"
+                              },
+                              "kind": {
+                                "kind": "u8",
+                                "max": 5
+                              },
+                              "integer": {
+                                "kind": "s64"
+                              },
+                              "text": {
+                                "kind": "string"
+                              },
+                              "bytes": {
+                                "kind": "list",
+                                "args": [
+                                  {
+                                    "kind": "u8"
+                                  }
+                                ]
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "row_map": {
+                  "entries": "columns",
+                  "key": "name",
+                  "tag": "kind",
+                  "payloads": [
+                    {
+                      "name": "integer",
+                      "kind": "s64"
+                    },
+                    {
+                      "name": "text",
+                      "kind": "string"
+                    },
+                    {
+                      "name": "bytes",
+                      "kind": "bytes"
+                    }
+                  ],
+                  "variants": [
+                    null,
+                    0,
+                    1,
+                    2,
+                    false,
+                    true
+                  ],
+                  "flag": 2
+                }
+              },
+              "changes": {
+                "kind": "s64"
+              },
+              "last-row-id": {
+                "kind": "s64"
+              }
+            }
+          },
+          {
+            "kind": "string"
+          }
+        ]
+      },
+      "interface": "d1",
+      "name": "execute",
+      "class": "Cloudflare::D1",
+      "ruby_name": "execute",
+      "module": "chiburu:cloudflare/d1@0.1.0+typed-buffer-core-v2+017d5b3fe48a874ff135eef6",
+      "adapter": "cloudflare/d1.mjs",
+      "factory": "createCloudflareD1Service",
+      "binding": "databases",
+      "async": true
+    },
+    {
+      "params": {},
+      "result": {
+        "kind": "result",
+        "args": [
+          {
+            "kind": "list",
+            "args": [
+              {
+                "kind": "u8"
+              }
+            ]
+          },
+          {
+            "kind": "string"
+          }
+        ]
+      },
+      "interface": "access",
+      "name": "get-identity",
+      "class": "Cloudflare::Access",
+      "ruby_name": "get_identity",
+      "module": "chiburu:cloudflare-access/access@0.1.0",
+      "adapter": "cloudflare/access.mjs",
+      "factory": "createAccessService",
+      "binding": "accessIdentity",
+      "async": false,
+      "codec": "optional-object"
+    }
+  ]
+}

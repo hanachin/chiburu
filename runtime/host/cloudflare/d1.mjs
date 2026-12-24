@@ -1,4 +1,4 @@
-export function createCloudflareD1Service(databases) {
+export function createCloudflareD1Service(databases = {}) {
   const empty = new Uint8Array();
 
   function parameter(value) {

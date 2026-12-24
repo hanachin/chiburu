@@ -8,7 +8,7 @@ use crate::wasm_compact::request_gc_enabled;
 pub(crate) fn contains_text(kind: &Scalar) -> bool {
     match kind {
         Scalar::Utf8Bytes => request_gc_enabled(),
-        Scalar::Bytes { utf8: true } | Scalar::D1Row | Scalar::JsonValue(_) | Scalar::JsonSymbolized => true,
+        Scalar::Bytes { utf8: true } | Scalar::StringMap(_) | Scalar::JsonValue(_) | Scalar::JsonSymbolized => true,
         Scalar::List(item) | Scalar::Option(item) => contains_text(item),
         Scalar::Record(fields) => fields.iter().any(|(_, field)| contains_text(field)),
         Scalar::Tuple(fields) => fields.iter().any(contains_text),

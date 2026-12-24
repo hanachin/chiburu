@@ -12,16 +12,17 @@ function readFrame(wasm, state, p, n) {
 
 // Byte transfer and response assembly are scoped to one Ruby state.
 // This closure must never capture the caller's external capabilities.
-function transfer(wasm, state, libraries, asyncHost, rows) {
-  const io = {put, take, putRack, libraries, asyncHost, rows, text: textHost?.bindText(wasm, state)};
+function transfer(wasm, state, libraries, asyncHost, rowFlags) {
+  const io = {put, take, putRack, libraries, asyncHost, rowFlags, text: textHost?.bindText(wasm, state)};
   function write(bytes, p) {
     wasm.write_frame(new DataView(bytes.buffer, bytes.byteOffset, bytes.length), p, bytes.length, state);
   }
   function allocate(n) {
     if (!wasm.alloc_request) return wasm.alloc_input(n, state);
-    // Only the built-in implementation supplies the corresponding proof.
+    // Bit zero proves the default query handler. Other bits select the
+    // row format independently for each packaged operation on this call.
     const query = libraries?.query && libraries.query === defaults.query;
-    return wasm.alloc_request(n, (query ? 1 : 0) | (rows ? 2 : 0), state);
+    return wasm.alloc_request(n, (query ? 1 : 0) | rowFlags, state);
   }
   function put(input, storage, initial = false) {
     if (input.length > limit) throw Error("WIT output limit");
@@ -89,10 +90,10 @@ export function link(module, operations) {
   const wasm = new WebAssembly.Instance(module, imports).exports;
   const enter = suspending ? WebAssembly.promising(wasm.wit_call) : wasm.wit_call;
   const resume = !suspending && wasm.defer_stream && canDeferBody ? WebAssembly.promising(wasm.wit_call) : enter;
-  async function run(bytes, services, libraries, asyncHost, rackInput, http, rows) {
+  async function run(bytes, services, libraries, asyncHost, rackInput, http, rowFlags) {
     if (asyncHost && !canDeferBody) throw Error("JSPI unavailable");
     const state = wasm.new_ruby_state();
-    const io = transfer(wasm, state, libraries, asyncHost, rows);
+    const io = transfer(wasm, state, libraries, asyncHost, rowFlags);
     const {put, take, text} = io;
     if (!rackInput && (!(bytes instanceof Uint8Array) || bytes.length > limit)) throw Error("WIT input limit");
     if (http) text?.enableResponse();

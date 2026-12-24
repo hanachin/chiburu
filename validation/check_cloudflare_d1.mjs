@@ -1,6 +1,7 @@
 import {encode} from "../compiler/ruby/host/codec.mjs";
 import {bindText} from "../build/request_text.mjs";
-import {writeRows} from "../build/request_rows.mjs";
+import {rowPlan} from "../build/external_services.mjs";
+import {rowWriter} from "../build/request_rows.mjs";
 import {stringOptions} from "./compile_options.mjs";
 import {strict as assert} from "node:assert";
 import {readFile} from "node:fs/promises";
@@ -8,10 +9,26 @@ import {DatabaseSync} from "node:sqlite";
 import {join} from "node:path";
 import {pathToFileURL} from "node:url";
 
-// The compact frame must fail at precisely the public WIT byte limit.
-// Include a repeated key held by reference and a change of layout.
-const contract = JSON.parse(await readFile(new URL("../src/contracts/cloudflare_d1.json", import.meta.url)));
-const result = contract.operations.find(op => op.name === "execute").result.args[0];
+const contract = JSON.parse(await readFile(new URL("../src/contracts/external_services.json", import.meta.url)));
+const operation = contract.operations.find(op => op.interface === "d1" && op.name === "execute");
+const result = operation.result.args[0];
+const writeRows = rowWriter(rowPlan(result.fields.rows.row_map, true));
+
+// Check the actual frame. Every list starts with a fresh layout. A tag
+// change must resend the key even when its name and position are unchanged.
+const list = result.fields.rows;
+const row = (text, kind = 2) => ({columns: [{name: "v", kind, integer: 0n, text, bytes: new Uint8Array()}]});
+const transfer = rows => encode(list, rows, undefined, undefined, undefined, writeRows);
+assert.deepEqual(transfer([row("A")]), encode(list, [row("A")]));
+const rows = [row("A"), row("B"), row("unused", 0)];
+assert.deepEqual(transfer(rows), Uint8Array.of(
+  3, 0, 0, 0,                                      // row count
+  1, 0, 0, 0, 1, 0, 0, 0, 118, 2, 1, 0, 0, 0, 65, // "v", text, "A"
+  255, 255, 255, 255, 1, 0, 0, 0, 66,             // same layout, "B"
+  1, 0, 0, 0, 1, 0, 0, 0, 118, 0,                 // "v", nil, no payload
+));
+
+// Charge the full public WIT width, including a repeated key held by reference.
 const name = "長い列名".repeat(6);
 const blob = n => ({name, kind: 3, integer: 0n, text: "", bytes: new Uint8Array(n)});
 const data = n => ({rows: [
@@ -35,7 +52,7 @@ const internal = new Set(["chiburu:text/v2", "chiburu:frame/v1", "chiburu:bridge
 const services = imports.filter(item => !internal.has(item.module));
 const shared = WebAssembly.Module.exports(wasm).some(e => e.name === "new_ruby_state");
 assert.deepEqual(services.map(item => item.name), ["execute"]);
-assert.match(services[0].module, /^chiburu:cloudflare\/d1@/);
+assert.equal(services[0].module, operation.module);
 if (shared) {
   const bridge = imports.filter(i => i.module === "chiburu:bridge/v1");
   assert.ok(bridge.some(i => i.name === "fetch-body"));
@@ -132,9 +149,11 @@ try {
   const withNull = await instantiate(wasm, {databases: {DB: nullable.binding}});
   assert.deepEqual(await call(withNull, "/models", "2"), [200, "|selected"]);
   assert.deepEqual(await call(withNull, "/models", "1"), [200, "selected|second"]);
-  const custom = rows => instantiate(wasm, {asyncHost: true, services: {d1: {
-    execute: async () => ({ok: {rows, changes: 0n, "last-row-id": 0n}}),
-  }}});
+  const custom = rows => instantiate(wasm, {
+    asyncHost: true,
+    get databases() { throw Error("overridden D1 must not access default databases"); },
+    services: {d1: {execute: async () => ({ok: {rows, changes: 0n, "last-row-id": 0n}})}},
+  });
   const cell = (name, text) => ({name, text, kind: 2, integer: 0n, bytes: new Uint8Array()});
   const titles = [cell("title", "old"), cell("title", "new")];
   const replacement = await custom([{columns: titles}, {columns: []}, {columns: titles}]);

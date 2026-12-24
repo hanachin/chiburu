@@ -83,6 +83,43 @@ Ruby の実行状態はリクエストごとに作ります。リクエストを
 - **先に長さを確定する**　`{bodyLimit: 32768, measuredLength: true}` は受信バイト数を `CONTENT_LENGTH` に設定します。[ブログ](../examples/sinatra-blog/worker-runtime.mjs)は Access と Origin の検査後にこの方法でフォームを渡します。
 - **必要になってから読む**　WasmGC と JSPI を使う場合、`{bodyLimit: 32768, deferBody: true}` で Ruby が本文を必要とするまで読み込みを遅らせられます。最初に全体を読み、その後の `rewind` では保存したバイト列を使います。`body` や `measuredLength` と併用できません。本文を使わない経路ではサイズも検査しません。WasmGC または JSPI が使えない場合は先に本文を読みます。上限超過を必ず副作用より先に検出したい場合は既定の読み方を使ってください。
 
+## アプリ独自の外部サービスを接続する
+
+static AOT では `CHIBURU_BUILD_OPTIONS` の `host_services` に、Ruby のクラス、WIT の型定義、JS の実装、リクエストごとに渡す接続先を登録できます。[Workers KV の読み出し例](../validation/host-services/)では、Ruby から `Settings.get(key)` を呼びます。
+
+```sh
+APP=validation/host-services/app.rb BUILD_DIR=build/settings \
+  CHIBURU_BUILD_OPTIONS="$(cat validation/host-services/options.json)" rake static:release
+```
+
+[設定ファイル](../validation/host-services/options.json)の `wit` と `adapter` は、ビルドを実行するディレクトリからの相対パスか絶対パスです。Worker で `SETTINGS` に KV 名前空間を割り当て、`app.fetch(request, {bindings: {settings: env.SETTINGS}})` として渡します。
+
+- [WIT](../validation/host-services/kv.wit) の `world host` はインターフェースを一つインポートします。各操作は静的 AOT で扱える型を使い、`result<T, string>` を返します。ここでは `T` が `option<string>` です。
+- [Ruby](../validation/host-services/settings.rb) では登録したクラスのクラスメソッド内から、レシーバーを省いて `__wit_get(key)` を呼びます。操作名に含まれるハイフンはアンダースコアに置き換えます。
+- [自己完結した JS ファイル](../validation/host-services/kv.mjs)で、同期関数 `createKV` を名前付きでエクスポートします。関数は設定の `binding` が指す値を受け取り、操作名をキーとするオブジェクトを返します。操作が Promise を返す場合は `async` を `true` にし、JSPI を利用します。
+- `{ok: null}` は Ruby の `nil`、`{ok: ""}` は空文字列になります。`{err: "…"}` や接続先の Promise の拒否は `RuntimeError` になります。どの例外を捕捉し、どの HTTP 応答にするかは Ruby 側で決めます。
+
+接続先の値はその呼び出しの RubyState と一緒に保持されます。[KV の結果を D1 に渡す例](../validation/host-services/composed.rb)では、同じ `bindings` に `settings` と `databases` を渡します。JS アダプターは Worker の権限で実行するため、信頼できるコードだけを登録してください。
+
+### 行を Ruby の Hash として受け取る
+
+[名簿の例](../validation/host-services/directory.json)では、[WIT](../validation/host-services/directory.wit) の `search` が返す `results` を Hash の配列に変換します。[Ruby 側](../validation/host-services/directory.rb)からは `people[0]["name"]` で読めます。JS アダプターは公開 WIT の全フィールドを返します。
+
+```json
+{
+  "row_maps": {
+    "search": {"field": "results", "key": "label", "tag": "format",
+               "variants": ["content", "enabled", null, "count"]},
+    "messages": {"key": "language"}
+  }
+}
+```
+
+- 操作ごとに一つのリストを指定できます。成功値がリストなら `field` を省きます。各行は、要素のリストだけを持つレコードです。
+- 要素の先頭は `key` で指定した `string` です。次が値一つなら `messages` のようにキー名だけを指定します。値の型は `string`、`list<u8>`、`s64`、`bool` に対応します。
+- 値を切り替える場合はキーの次に `u8` を置き、名前を `tag` に指定します。`variants` の添字がタグです。上の例で `format` が 0 なら `content`、2 なら Ruby の `nil` になります。定数の `true`、`false` も指定できます。
+- 同じキーは後の値が優先されます。各行は独立した Hash です。`share_layout: false` を指定すると、行の変換を保ったまま転送時の列情報の共有を止められます。
+
 ## ビルドが止まったら
 
 - Gem が読み込めない場合は、対象の Gemfile で `bundle install` を実行したか確認します。

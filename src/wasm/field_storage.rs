@@ -7,7 +7,7 @@
 //! component or leave every use in its original representation.
 use super::*;
 use crate::{
-    host::{Invocation, Scalar}, machine::Completion,
+    host::Invocation, machine::Completion,
     plan::{Effect, HashInitializer, Plan as Graph},
     runtime_hashes::{Action, Allocation, MergeInput},
     wit_values::{ResponseBody, ResponseHeaders},
@@ -200,7 +200,7 @@ impl Uses {
         for arg in &call.args { self.escape(&arg.value); }
         if let Some(span) = &call.expected_span { self.escape(span); }
         for (index, slot) in call.outputs.iter().enumerate() {
-            if matches!(&slot.kind, Scalar::List(item) if **item == Scalar::D1Row) {
+            if slot.kind.map_list().is_some() {
                 if let Some(list) = id(&slot.value) {
                     if matches!(arena.nodes.get(list.0 as usize),
                         Some(Expr::HostSlot { event, slot: at, kind })

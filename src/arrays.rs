@@ -1692,14 +1692,11 @@ pub(crate) fn iteration_formal(
 ) -> (ExprId, Value) {
     let arena = m.expressions.borrow();
     let (pair, private_pair) = (arena.element_pair(array), arena.private_pairs(array));
-    let d1_rows = matches!(arena.wire_shape(array), Some(crate::host::Scalar::List(rows))
-        if **rows == crate::host::Scalar::D1Row);
+    let values = arena.wire_shape(array).and_then(|kind| kind.map_list()).map(|map| map.value_types());
     drop(arena);
-    if d1_rows {
-        let argument = m.expressions.borrow_mut().fresh(
-            Expr::HeapParameter { values: crate::host::D1_COLUMN_TYPES }, Types::HASH,
-        );
-        let Value::Dynamic { id, .. } = argument else { unreachable!("D1 row formal") };
+    if let Some(values) = values {
+        let argument = m.expressions.borrow_mut().fresh(Expr::HeapParameter { values }, Types::HASH);
+        let Value::Dynamic { id, .. } = argument else { unreachable!("map element formal") };
         (id, argument)
     } else {
         formal_with_pair(m, element, encoding, valid, pair, private_pair)

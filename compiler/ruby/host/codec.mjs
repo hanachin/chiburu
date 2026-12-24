@@ -37,7 +37,7 @@ export function encode(type,value,storage,rackFields,rackNames,recordList){
     switch(t.kind){
       case 'bool':if(v!==true&&v!==false)throw Error('WIT bool');number(1,'setUint8',v?1:0);break;
       case 'u8':case 'u32':case 's32':{
-        const [lo,hi]=t.kind==='s32'?[-2147483648,2147483647]:[0,t.kind==='u8'?255:4294967295];
+        const [lo,hi]=t.kind==='s32'?[-2147483648,2147483647]:[0,t.kind==='u8'?(t.max??255):4294967295];
         if(!Number.isInteger(v)||v<lo||v>hi)throw Error('WIT integer range');
         number(t.kind==='u8'?1:4,t.kind==='u8'?'setUint8':t.kind==='u32'?'setUint32':'setInt32',v);break;
       }
@@ -88,14 +88,14 @@ export function encode(type,value,storage,rackFields,rackNames,recordList){
         }else{
           if(!Array.isArray(v)||v.length>ITEMS)throw Error('WIT list');
           number(4,'setUint32',v.length);
-          if(recordList && depth===1 && v.length>1){
+          if(recordList && t.row_map && v.length>1){
             // A private writer may omit fields but must charge their complete
             // wire widths, including UTF-8 bytes held by reference.
             recordList(t.args[0],v,child,n=>{
               referencedBytes+=n;
               if(size+referencedBytes>LIMIT)throw Error('WIT frame limit');
               return size+referencedBytes;
-            });
+            },encode);
           }else for(const x of v)child(t.args[0],x);
         }break;
       case 'record':{

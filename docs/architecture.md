@@ -298,9 +298,31 @@ The [JS adapter](../build/request_gc.mjs) uses the active RubyState reference to
 
 The WasmGC emitter registers only the function signatures used after adding these parameters. Multi-value blocks use the same type index space. Reads and writes in the packed array share checked accessors using the offset recorded on each instruction. For frequent operations such as reading a string header’s length, the emitter assigns a short function index to an accessor with that offset fixed.
 
+### Linking external services
+
+The [bundled service declarations](../runtime/host/services.json) and [application declarations](app.md#connect-an-application-defined-external-service) associate each WIT interface with a Ruby class, a JS factory, a binding key and a suspension policy. The [contract reader](../build/external_services.rb) derives the argument order, result types and import names. The [analyzer](../src/host.rs) records each external call as a separate event, including repeated reads with identical arguments. Application declarations can specify `row_maps`. Only bundled declarations may set `codec`.
+
+The [packager](../build/external_services.mjs) selects adapters from the final Wasm imports. An unused interface adds no adapter or JSPI requirement. A complete override in `options.services` skips the default factory and binding lookup. An asynchronous override requires `asyncHost: true`. The compiler passes external services explicitly even if the default implementation is synchronous.
+
 The app receives input through `call(env)` and returns a Rack response. When the app uses D1, JavaScript makes the database call and passes the result back to Wasm.
 
-For multiple rows from the packaged D1 service, the [writer](../build/request_rows.mjs) sends column names and kinds on the first row of each consecutive run. Subsequent rows with the same names, order and kinds carry a repeat marker and the active values. The [Wasm decoder](../src/wasm_host.rs) reuses the column mapping within that result. It gives each row its own Hash or its own set of projected fields. The 1 MiB limit includes omitted fields and referenced strings at their full WIT widths. Custom services and raw Wasm callers use the public record layout.
+D1 and the [directory example](../validation/host-services/directory.json) use the same `row_maps` contract. The [build step](../build/row_map.rb) checks the key and value selectors against the field order and types in WIT. The [analyzer](../src/row_map.rs) propagates the selected value types plus `nil` for missing keys. The [storage planner](../src/wasm/field_storage.rs) keeps just the demanded values when only literal key reads can observe a row. Mutation or dynamic lookup requires a separate Hash for each row.
+
+#### Sharing column layouts across rows
+
+With WasmGC, the JS adapter and Wasm select a transfer format per operation on each request. For a multi-row list the [JS writer](../build/request_rows.mjs) builds a frame directly from the adapter's records. Each column carries only the value selected by its tag. The first row and each change of layout include the column count and the key and tag for each column. When keys, order and tags match the preceding row, the writer puts `0xffffffff` in place of the count and omits the keys and tags.
+
+For example, two D1 rows have the following logical layout.
+
+```text
+2
+  2           "id" 1 7   "title" 2 "Hello"
+  0xffffffff         8             "World"
+```
+
+The [Wasm decoder](../src/wasm_host.rs) reuses the mapping from columns to storage only within this list. Each row has independent values. The 1 MiB limit includes omitted fields and referenced strings at their full WIT widths.
+
+Linear memory, single rows, `share_layout: false`, overrides in `options.services`, operations without a free flag bit and ordinary direct Wasm calls use the public layout. Both formats yield the same Ruby Hash contents.
 
 With linear memory, the Worker reuses the compiled Wasm module. The [host binding](../compiler/ruby/host/binding.mjs) resolves import names and WIT argument order once per module. Each request binds its own services and gets a fresh Wasm instance and [text reference table](strings.md).
 

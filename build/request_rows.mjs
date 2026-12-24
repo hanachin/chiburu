@@ -1,39 +1,43 @@
-// Private frame for the packaged D1 service. The service has already
-// validated every cell and filled the unused alternatives with defaults.
-// Encode a name and kind once per column of each run of like-shaped rows.
-// The codec still checks active values, text references and both budgets.
-export function writeRows(type, rows, emit, charge) {
-  const fields = type.fields.columns.args[0].fields;
+// The public WIT record is the budget even when adjacent rows share a
+// header. Only bundled adapters guarantee zero-width variable payloads
+// in inactive fields. Validate and charge application payloads as written.
+export function rowWriter({entries, key, tag, arms, skipped, names}) {
   const word = {kind: "u32"};
-  let previous, headerBytes;
-  for (const {columns} of rows) {
-    if (columns.length > 4096) throw Error("WIT list");
-    const repeat = previous?.length === columns.length && columns.every(
-      ({name, kind}, i) => previous[i].name === name && previous[i].kind === kind);
-    emit(word, repeat ? 0xffffffff : columns.length);
-    if (repeat) charge(headerBytes);
-    else headerBytes = 0;
-    for (const cell of columns) {
-      const tag = cell.kind;
-      if (!repeat) {
-        const start = charge(0);
-        emit(fields.name, cell.name);
-        emit(fields.kind, tag);
-        headerBytes += charge(0) - start;
-      }
-      // The public column includes s64, string and list<u8> on every arm.
-      if (tag === 1) {
-        emit(fields.integer, cell.integer);
-        charge(8);
-      } else if (tag === 2 || tag === 3) {
-        charge(8);
-        if (tag === 2) emit(fields.text, cell.text);
-        else emit(fields.bytes, cell.bytes);
-        charge(4);
-      } else if (tag === 0 || tag === 4 || tag === 5) {
-        charge(16);
-      } else throw Error("D1 result kind");
-    }
-    previous = columns;
+  function record(fields, value) {
+    if (!value || typeof value !== "object" || Array.isArray(value) ||
+        Object.keys(value).length !== Object.keys(fields).length ||
+        !Object.keys(fields).every(name => Object.hasOwn(value, name))) throw Error("WIT record");
   }
+  return function writeRows(type, rows, emit, charge, encode) {
+    const fields = type.fields[entries].args[0].fields;
+    let previous, headerBytes;
+    for (const row of rows) {
+      if (names) record(type.fields, row);
+      const cells = row[entries];
+      if (!Array.isArray(cells) || cells.length > 4096) throw Error("WIT list");
+      const repeat = previous?.length === cells.length && cells.every((cell, i) =>
+        cell[key] === previous[i][key] && (!tag || cell[tag] === previous[i][tag]));
+      emit(word, repeat ? 0xffffffff : cells.length);
+      if (repeat) charge(headerBytes);
+      else headerBytes = 0;
+      for (const cell of cells) {
+        if (names) record(fields, cell);
+        const index = tag ? cell[tag] : 0;
+        if (!repeat) {
+          const start = charge(0);
+          emit(fields[key], cell[key]);
+          if (tag) emit(fields[tag], index);
+          headerBytes += charge(0) - start;
+        }
+        if (!Number.isInteger(index) || index < 0 || index >= arms.length) throw Error("WIT row tag");
+        const active = arms[index];
+        if (active !== null) emit(fields[active], cell[active]);
+        if (skipped) charge(skipped[index]);
+        else for (const name of names) {
+          if (name !== active) charge(encode(fields[name], cell[name]).length);
+        }
+      }
+      previous = cells;
+    }
+  };
 }

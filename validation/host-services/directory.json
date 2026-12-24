@@ -1,0 +1,21 @@
+{
+  "host_services": [
+    {
+      "wit": "validation/host-services/directory.wit",
+      "class": "Directory",
+      "adapter": "validation/host-services/directory.mjs",
+      "factory": "createDirectory",
+      "binding": "directory",
+      "async": true,
+      "row_maps": {
+        "search": {
+          "field": "results",
+          "key": "label",
+          "tag": "format",
+          "variants": ["content", "enabled", null, "count"]
+        },
+        "messages": {"key": "language"}
+      }
+    }
+  ]
+}

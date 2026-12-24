@@ -302,7 +302,7 @@ mod tests {
             event: 0, module: "fixture".into(), name: "write".into(), owner: "Host::Stdio".into(),
             args: vec![], outputs: vec![], error_start: None, error: Value::Nil, result: Value::Nil, destination: 0,
             expected_wire: None, expected_list_length: None, expected_span: None,
-            chunked_uri: false, substitution: None, continue_with: None,
+            codec: Default::default(), chunked_uri: false, substitution: None, continue_with: None,
         });
         plan.expressions.borrow_mut().fresh(
             Expr::HashReadSlot { event: 0, types: Types::OPTIONAL_BYTES, encoding: None, environment_string: false, owned_string: false }, Types::OPTIONAL_BYTES,

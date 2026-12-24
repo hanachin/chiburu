@@ -398,9 +398,9 @@ mod tests {
         use crate::host::Scalar;
         let mut arena = Expressions::default();
         for (kind, expected_nil, expected_truth) in [
-            (Scalar::D1Row, true, true),
+            (Scalar::Record(vec![]), true, true),
             (Scalar::Bool, true, false),
-            (Scalar::Option(Box::new(Scalar::D1Row)), false, false),
+            (Scalar::Option(Box::new(Scalar::Record(vec![]))), false, false),
         ] {
             let list = arena.fresh(Expr::WireField {
                 value: Value::Nil, index: 0, kind: Scalar::List(Box::new(kind)),

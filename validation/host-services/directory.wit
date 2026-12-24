@@ -1,0 +1,16 @@
+package example:directory@0.1.0;
+
+interface directory {
+  record attribute { label: string, format: u8, enabled: bool, content: string, count: s64 }
+  record person { attributes: list<attribute> }
+  record page { results: list<person>, cursors: list<string> }
+  record translation { language: string, value: string }
+  record message { labels: list<translation> }
+
+  search: func(query: string) -> result<page, string>;
+  messages: func(query: string) -> result<list<message>, string>;
+}
+
+world host {
+  import directory;
+}

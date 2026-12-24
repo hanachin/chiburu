@@ -6,6 +6,11 @@ require_relative 'rack_release'
 require_relative 'native_release'
 
 namespace :check do
+  desc 'Check application-defined Host services, binding isolation and composition with D1'
+  task host_services: :compiler do
+    sh RbConfig.ruby, File.join(__dir__, 'host-services/check.rb')
+  end
+
   desc 'Build and verify the Cloudflare D1 and Access Rack samples'
   task cloudflare: :compiler do
     node = ENV.fetch('NODE', 'node')

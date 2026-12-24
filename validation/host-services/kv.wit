@@ -1,0 +1,9 @@
+package example:settings@0.1.0;
+
+interface kv {
+  get: func(key: string) -> result<option<string>, string>;
+}
+
+world host {
+  import kv;
+}

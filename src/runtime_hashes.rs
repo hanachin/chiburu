@@ -154,8 +154,8 @@ pub(crate) fn value_domain(arena: &Expressions, hash: &Value) -> Types {
     if *types == Types::QUERY_PARAMS {
         return PARAMS_VALUE;
     }
-    if matches!(arena.wire_shape(hash), Some(crate::host::Scalar::D1Row)) {
-        return crate::host::D1_COLUMN_TYPES;
+    if let Some(crate::host::Scalar::StringMap(map)) = arena.wire_shape(hash) {
+        return map.value_types();
     }
     match &arena.nodes[id.0 as usize] {
         Expr::HeapParameter { values }
@@ -1266,7 +1266,7 @@ pub(crate) fn collection_origin(m: &Machine, value: &Value) -> bool {
         return arena.heap_regions(value).is_some();
     }
     let wire = arena.wire_shape(value);
-    matches!(wire, Some(crate::host::Scalar::D1Row | crate::host::Scalar::JsonValue(_) | crate::host::Scalar::JsonSymbolized))
+    matches!(wire, Some(crate::host::Scalar::StringMap(_) | crate::host::Scalar::JsonValue(_) | crate::host::Scalar::JsonSymbolized))
         || (matches!(wire, Some(crate::host::Scalar::List(_))) && arena.heap_regions(value).is_some())
         || arena.hash_pair_field(value, 1) || matches!(
         arena.nodes[id.0 as usize],
