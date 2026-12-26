@@ -137,6 +137,9 @@ pub(crate) struct Scheduling {
     pub(crate) wave_outputs: usize,
     pub(crate) same_site: usize,
     pub(crate) distinct_activations: usize,
+    pub(crate) parameterized: usize,
+    pub(crate) parameters: usize,
+    pub(crate) forwarded_frames: usize,
     pub(crate) shared_activations: usize,
     pub(crate) shared_call_sites: usize,
     // Failed comparisons, not unique inputs. An input can try several groups.
@@ -233,7 +236,7 @@ impl Profile {
         *self.join_decisions.entry(outcome).or_default() += 1;
         if matches!(outcome, "joined_effects" | "joined_values" | "conditional_array_replacement"
             | "joined_dispatch_effects" | "joined_dispatch_values"
-            | "joined_return_state" | "joined_pending_decision" | "joined_values_after_writes" | "joined_caller_state" | "joined_caller_values")
+            | "joined_return_state" | "joined_pending_decision" | "joined_parameterized_decision" | "joined_values_after_writes" | "joined_caller_state" | "joined_caller_values")
         {
             *self.shared_continuations.entry((site.0, site.1, outcome)).or_default() += 1;
         }

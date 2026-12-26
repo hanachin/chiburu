@@ -635,7 +635,26 @@ The first path can pause before creating either arm of the test. The scheduler g
 
 The instruction identifies candidates. The analyzer first compares stacks of equal depth with matching frames and result destinations. If the predicate, return points, live values, reachable objects and exception state agree, it expands the branch once. `record_miss` stays on its original path. If later code can observe its writes, the stores are distinct.
 
+When the predicate or a local differs, the analyzer checks whether the differences can become [continuation arguments](../src/symbolic/scheduler/decisions/parameters.rs).
+
+```ruby
+if cached
+  n = 1
+  answer = decide(left, fallback: 30)
+else
+  n = 2
+  answer = decide(right, fallback: 40)
+end
+render(answer, n)
+```
+
+Suppose `decide` simply tests its first argument and returns a value. The two paths can pass `(left, 30, 1)` and `(right, 40, 2)` respectively and share one analysis from the test onward. When a predicate and an argument hold the same value on each incoming path, they use one slot. Each edge binds the values before entering the branch. This avoids repeating a lookup on a mutable object after the join.
+
+The return points, reachable state and exception handling must still agree after extracting the arguments. The remaining instructions must return normally to the same code without observing any difference in call sites. A wrapper that just returns the result can drop out of the comparison if no surviving reference can reach its frame. Paths that fail these checks proceed independently.
+
 In the `CHIBURU_NATIVE_ANALYSIS_PROFILE` report, `passes[].scheduler` records the largest ready queue in a group (`peak_ready_per_group`), splits queued behind siblings (`sibling_batches`) and group releases with several arrivals (`reductions`). Compare `inputs` and `outputs` at those releases to see how many paths continue separately.
+
+`parameterized` counts successful joins through argument extraction, `parameters` counts the slots bound and `forwarded_frames` counts forwarding frames removed. A join can need zero slots when aligning stack depths is enough.
 
 For decisions collected before a split, compare `wave_inputs` with the number of representatives in `wave_outputs`. `shared_activations` counts inputs shared across distinct invocations and `shared_call_sites` counts those shared across different instruction positions in the stack. The `different_test`, `different_control`, `different_registers` and `different_state` counters classify failed comparisons. Of the predicate mismatches, `different_test_definition` counts comparisons of dynamic tests whose expression definitions, including their operands, differ. Identical definitions can still refer to independent inputs. One input can be compared with several representatives.
 

@@ -12,6 +12,7 @@ module StaticSourceAnalysisChecks
     check_inline_returns
     check_return_consumers
     check_pending_decisions
+    check_continuation_parameters
     check_string_identity
     check_uri
     check_uri_delegation
@@ -381,6 +382,60 @@ module StaticSourceAnalysisChecks
         [200, {}, [@label, answer]]
       rescue ArgumentError
         [400, {}, [@label]]
+      end
+    RUBY
+  end
+
+  def check_continuation_parameters
+    cases = %w[yes no].product(%w[a other], %w[b other]).map do |query, first, second|
+      { 'QUERY_STRING' => query, 'HTTP_X_A' => first, 'HTTP_X_B' => second }
+    end
+    # The test, the fallback and the caller local vary independently. A
+    # conditional on the first path's guard would give the wrong response.
+    StaticRackChecks.compare('continuation-arguments', cases, oracle: :cruby, release_adapter: true,
+                             join: 'joined_parameterized_decision', body: <<~'RUBY') do |manifest|
+      def decide(test, fallback:)
+        return 'accept' if test
+        fallback
+      end
+      def call(env)
+        left = env['HTTP_X_A'] == 'a'
+        right = env['HTTP_X_B'] == 'b'
+        if env['QUERY_STRING'] == 'yes'
+          n = 1
+          amount = decide(left, fallback: 30)
+        else
+          n = 2
+          amount = decide(right, fallback: 40)
+        end
+        [200, {}, [amount.to_s, n.to_s]]
+      end
+    RUBY
+      work = manifest.fetch('native_admission').fetch('work')
+      raise "independent tests expanded twice: #{work}" if work.fetch('branch_forks') > 2
+    end
+
+    StaticRackChecks.compare('continuation-depth', cases.reverse, oracle: :cruby, release_adapter: true,
+                             join: 'joined_parameterized_decision', body: <<~'RUBY')
+      def decide(test, fallback:)
+        return 'accept' if test
+        fallback
+      end
+      def outer(test, fallback:)
+        inner(test, fallback: fallback)
+      end
+      def inner(test, fallback:)
+        decide(test, fallback: fallback)
+      end
+      def call(env)
+        left = env['HTTP_X_A'] == 'a'
+        right = env['HTTP_X_B'] == 'b'
+        amount = if env['QUERY_STRING'] == 'yes'
+          outer(left, fallback: 30)
+        else
+          decide(right, fallback: 40)
+        end
+        [200, {}, [amount.to_s]]
       end
     RUBY
   end

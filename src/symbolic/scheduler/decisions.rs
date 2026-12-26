@@ -1,6 +1,7 @@
 //! Partition actual incoming continuations before allocating the two exits of a test.
 //! A source location indexes candidates only. The proof compares the rest of the
 //! call stack, the live registers and reachable state, including exception roots.
+mod parameters;
 use super::{Boundary, Job, Site};
 use crate::{
     analysis_profile::Profile, handler_flow, ids::NodeId, join_diagnostics::Status,
@@ -25,6 +26,8 @@ pub(super) struct Pending {
     pub test: Test,
     pub cuts: Vec<Boundary>,
     pub edges: Vec<NodeId>,
+    // Predecessors that already supply arguments on their incoming edge.
+    pub bound: usize,
 }
 
 #[derive(Default)]
@@ -52,7 +55,8 @@ impl Wave {
             if candidate.test.site != test.site { continue; }
             // Most arrivals at an outer site belong to another call tree.
             // Reject them before copying either state for the full proof.
-            if !same_frames(&candidate.job.1, &job.1) { continue; }
+            if !same_frames(&candidate.job.1, &job.1)
+                && !parameters::can_align(&candidate.job.1, &job.1) { continue; }
             let mut scan = Scan::default();
             if candidate.add(job, test, &[], entry, plan, &mut scan, profile) {
                 candidate.ticket = ticket;
@@ -84,7 +88,7 @@ impl Wave {
             { selected = item; }
         }
         let key = selected.test.site;
-        if self.collecting.len() == 1 && first.edges.is_empty() { return self.collecting.pop(); }
+        if self.collecting.len() == 1 && first.edges.is_empty() && first.bound == 0 { return self.collecting.pop(); }
         let entry = entry.expect("only source queues collect decisions");
         let mut n = 0;
         let mut scan = Scan::default();
@@ -97,8 +101,8 @@ impl Wave {
         while i < self.collecting.len() {
             if self.collecting[i].test.site != key { i += 1; continue; }
             let input = self.collecting.remove(i);
-            n += 1 + input.edges.len();
-            same_site += input.edges.len() + usize::from(!groups.is_empty());
+            n += 1 + input.edges.len() + input.bound;
+            same_site += input.edges.len() + input.bound + usize::from(!groups.is_empty());
             let mut other_call = false;
             let shared = groups.iter_mut().any(|g| {
                 let different = !Rc::ptr_eq(&g.job.1.stack.last().unwrap().identity,
@@ -108,6 +112,7 @@ impl Wave {
                 // Any handler waiting for an incoming path must also wait
                 // for the shared continuation.
                 g.ticket = g.ticket.max(input.ticket);
+                g.bound += input.bound;
                 cross += usize::from(different);
                 moved += usize::from(g.job.1.stack.iter().zip(&input.job.1.stack)
                     .any(|(a, b)| a.pc != b.pc));
@@ -149,7 +154,7 @@ impl Wave {
 }
 
 impl Pending {
-    fn add(&mut self, job: &Job, b: &Test, edges: &[NodeId], entry: &State, _plan: &mut Plan,
+    fn add(&mut self, job: &Job, b: &Test, edges: &[NodeId], entry: &State, plan: &mut Plan,
            scan: &mut Scan, profile: &mut Option<Profile>) -> bool {
         let a = &self.test;
         if (a.nil, a.yes, a.no, a.region_stop) != (b.nil, b.yes, b.no, b.region_stop) {
@@ -164,6 +169,10 @@ impl Pending {
                 self.edges.extend_from_slice(edges);
                 return true;
             }
+        }
+        if let Some(result) = parameters::join(self, &job.1, b, entry, scan) {
+            result.publish(self, job.0, edges, plan, profile);
+            return true;
         }
         if let Some(p) = profile {
             if !same {
@@ -464,7 +473,7 @@ mod tests {
         m.enter(activation(2, vec![flag.clone()])).unwrap();
         m.stack[1].registers[3] = Value::int(slot.0 as i64); // dead
         Pending {
-            ticket: slot.0 as u64, job: (slot, m), cuts: Vec::new(), edges: Vec::new(),
+            ticket: slot.0 as u64, job: (slot, m), cuts: Vec::new(), edges: Vec::new(), bound: 0,
             test: Test { site: (2, 0), value: flag.clone(), test: flag.clone(), nil: false,
                 yes: 2, no: 1, region_stop: None },
         }
@@ -516,6 +525,34 @@ mod tests {
             assert_eq!(pending.job.0, NodeId(i));
         }
         assert_eq!(plan.nodes.len(), 2);
+    }
+
+    #[test]
+    fn different_inputs_bind_distinct_edge_values_and_keep_the_original_guard_correlated() {
+        use crate::runtime_hashes::Action;
+        let root = caller();
+        root.native_admission.borrow_mut().extended_continuation_joins = Some(Default::default());
+        let mut wave = Wave::default();
+        let mut plan = Plan::default();
+        let mut inputs = Vec::new();
+        for (pc, value) in [(0, 11), (2, 17)] {
+            let flag = root.expressions.borrow_mut().fresh(
+                Expr::Parameter { encoding: None, valid: false, pair: None, private_pair: false }, Types::BOOL,
+            );
+            wave.push(input(&root, plan.push(Node::Response), pc, Value::int(value), &flag));
+            inputs.push((Value::int(value), flag));
+        }
+        let joined = wave.next(&mut plan, Some(&root.state), &mut None).unwrap();
+        assert!(wave.next(&mut plan, Some(&root.state), &mut None).is_none());
+        let frame = joined.job.1.stack.last().unwrap();
+        assert_eq!(frame.args[0], joined.test.value);
+        assert_eq!(frame.registers[1], joined.test.value);
+        for (i, (number, flag)) in inputs.into_iter().enumerate() {
+            let Node::IteratorHash { action, next } = &plan.nodes[i] else { panic!("missing arguments") };
+            assert_eq!(*next, joined.job.0);
+            let Action::HandlerValues { values, .. } = action.as_ref() else { panic!("missing edge assignment") };
+            assert_eq!(values, &[number, flag]);
+        }
     }
 
     #[test]

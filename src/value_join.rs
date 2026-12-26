@@ -342,13 +342,34 @@ pub(crate) struct References {
     pub extended: bool,
 }
 
-pub(crate) fn merge(machines: &[&Machine], edges: &[&Machine], first_expression: usize, allow_mixed: bool) -> Option<(Machine, Vec<Action>, References)> {
-    let mut merged = (*machines.first()?).clone();
-    if machines.len() < 2 {
+/// A pending split can carry inputs in several frames. Use the same slot
+/// builder and edge representation as a join at one local instruction.
+/// The caller has proved equality of the projected stores.
+pub(crate) fn merge_arguments(
+    machines: [&Machine; 2], edges: [&Machine; 2], rows: [&[Value]; 2],
+) -> Option<(Machine, Vec<Action>, Vec<Value>)> {
+    if rows[0].len() != rows[1].len() ||
+        !rows[0].iter().zip(rows[1]).all(|(l,r)| compatible_value(l,r,true,false)) {
         return None;
     }
-    let incoming = machines.iter().map(|m| m.stack.last().map(|frame| &frame.registers))
+    let first_expression = machines[0].expressions.borrow().nodes.len();
+    let mut bound = rows[0].to_vec();
+    let (machine, assignments, _) = merge_columns(&machines, &edges, &rows, first_expression, false, Some(&mut bound))?;
+    Some((machine, assignments, bound))
+}
+
+pub(crate) fn merge(machines: &[&Machine], edges: &[&Machine], first_expression: usize, allow_mixed: bool) -> Option<(Machine, Vec<Action>, References)> {
+    let incoming = machines.iter().map(|m| m.stack.last().map(|frame| frame.registers.as_slice()))
         .collect::<Option<Vec<_>>>()?;
+    merge_columns(machines, edges, &incoming, first_expression, allow_mixed, None)
+}
+
+fn merge_columns(machines: &[&Machine], edges: &[&Machine], incoming: &[&[Value]],
+                 first_expression: usize, allow_mixed: bool, arguments: Option<&mut [Value]>)
+    -> Option<(Machine, Vec<Action>, References)>
+{
+    let mut merged = (*machines.first()?).clone();
+    if machines.len() < 2 { return None; }
     let mut slots: Vec<Slot> = Vec::new();
     let mut add_slot = |values: Vec<Value>| -> Option<Option<usize>> {
         let first = values.first()?;
@@ -449,9 +470,9 @@ pub(crate) fn merge(machines: &[&Machine], edges: &[&Machine], first_expression:
         }
         values.push(value);
     }
-    let frame = merged.stack.last_mut()?;
+    let output = arguments.unwrap_or(&mut merged.stack.last_mut()?.registers);
     for (index, field) in registers {
-        frame.registers[index] = values[field].clone();
+        output[index] = values[field].clone();
     }
     for (id, name, field) in ivars {
         merged.state = merged.state.update(&Value::Local(id), |object| {

@@ -181,7 +181,7 @@ impl Scheduler {
             p.scheduling.parked += 1;
             p.scheduling.crossed_boundaries += cuts.len();
         }
-        level.decisions.push(Pending { ticket: self.issued, job, test, cuts, edges: Vec::new() });
+        level.decisions.push(Pending { ticket: self.issued, job, test, cuts, edges: Vec::new(), bound: 0 });
         self.issued += 1;
         None
     }
