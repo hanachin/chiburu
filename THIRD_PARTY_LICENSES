@@ -3,7 +3,7 @@ THIRD-PARTY LICENSES
 This file records licenses for third-party software used by or distributed with Chiburu.
 
 ===============================================================================
-mruby 4.1.0, sources derived from mruby 4.0.0 and mruby-regexp 4.1.0-rc2 reference tests
+mruby 4.1.1, sources derived from mruby 4.0.0 and mruby-regexp 4.1.0-rc2 reference tests
 https://github.com/mruby/mruby
 ===============================================================================
 

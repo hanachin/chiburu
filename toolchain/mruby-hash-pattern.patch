@@ -1,0 +1,100 @@
+Backport https://github.com/mruby/mruby/commit/0e6bac0e5a7eeb3acda7c189da1dde871e1d1109
+mruby-compiler: fix the operand order of a hash-value pattern
+
+--- a/mrbgems/mruby-compiler/src/codegen.c
++++ b/mrbgems/mruby-compiler/src/codegen.c
+@@ -3189,6 +3189,7 @@ codegen_pattern(mrc_codegen_scope *s, mrc_node *pattern, int target, uint32_t *f
+             genop_3(s, OP_SEND, val_reg, new_sym(s, MRC_OPSYM_2(aref)), 1);
+
+             if (assoc->value) {
++              push(); /* keep the value below cursp() for the sub-pattern */
+               codegen_pattern(s, (mrc_node *)assoc->value, val_reg, fail_pos, -1);
+             }
+             else {
+--- a/mrbgems/mruby-regexp/test/regexp.rb
++++ b/mrbgems/mruby-regexp/test/regexp.rb
+@@ -152,6 +152,25 @@ def initialize(first, second)
+   assert_equal "has digits", result
+ end
+
++assert("Regexp#=== - value pattern in a hash value") do
++  # a pattern in value position is the receiver of #===, and the hash value its
++  # argument; the operands used to come out the other way around, which a
++  # regexp cannot survive
++  case {a: "value"}
++  in {a: /\Avalue\z/}
++    assert_true true
++  else
++    flunk "the regexp did not match the hash value"
++  end
++
++  case {a: "other"}
++  in {a: /\Avalue\z/}
++    flunk "the regexp matched a value it does not describe"
++  else
++    assert_true true
++  end
++end
++
+ assert("Regexp - match operand rejects other types") do
+   assert_raise(TypeError) { /a/.match(1) }
+   assert_raise(TypeError) { /a/.match?(1) }
+--- a/test/t/syntax.rb
++++ b/test/t/syntax.rb
+@@ -1343,6 +1343,56 @@ def ==(_)
+   end
+ end
+
++assert('pattern matching - value patterns as a hash value') do
++  # a value pattern is the receiver of `===`, the hash value its argument
++  case {a: 1}
++  in {a: Integer}
++    assert_true true
++  else
++    flunk "Integer did not match the value 1"
++  end
++
++  case {a: "s"}
++  in {a: Integer}
++    flunk "Integer matched the value \"s\""
++  else
++    assert_true true
++  end
++
++  # a range is asymmetric the same way
++  case {a: 1}
++  in {a: 0..2}
++    assert_true true
++  else
++    flunk "0..2 did not match the value 1"
++  end
++
++  # binding after a class pattern
++  case {a: 1, b: {c: 2}}
++  in {a: Integer => x, b: {c: Integer => y}}
++    assert_equal 1, x
++    assert_equal 2, y
++  else
++    flunk "nested class patterns did not match"
++  end
++
++  # the same pattern nested inside an array pattern
++  case [{a: 1}]
++  in [{a: Integer}]
++    assert_true true
++  else
++    flunk "class pattern in a nested hash did not match"
++  end
++
++  # the value keeps its register for the patterns that follow
++  case {a: 1, b: 2}
++  in {a: Integer, b: Integer => y}
++    assert_equal 2, y
++  else
++    flunk "two class patterns in one hash did not match"
++  end
++end
++
+ assert('pattern matching - guard clauses') do
+   # if guard
+   result = case 10

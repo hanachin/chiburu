@@ -20,11 +20,12 @@
           isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
           # The release archive includes Prism. GitHub's tag archive omits it.
           mruby = pkgs.mruby.overrideAttrs (final: old: {
-            version = "4.1.0";
+            version = "4.1.1";
             src = pkgs.fetchurl {
               url = "https://github.com/mruby/mruby/releases/download/${final.version}/mruby-${final.version}.tar.gz";
-              hash = "sha256-0/Lk4osUQvDK/foa35q9wIhhH6p9WDP6tmwwb8C43hU=";
+              hash = "sha256-bNpeRlNWhEP5IAag5G/r10YJi9eJ66wf6vokmLlT8pk=";
             };
+            patches = (old.patches or [ ]) ++ [ ./toolchain/mruby-hash-pattern.patch ];
             doCheck = !isDarwin;
             meta = old.meta // { broken = false; };
           });

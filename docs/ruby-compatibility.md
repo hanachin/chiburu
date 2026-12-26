@@ -2,7 +2,7 @@
 
 # Ruby compatibility
 
-Chiburu supports basic features of mruby 4.1.0, including Array, Hash, String, blocks, and exceptions. Build your application to check the behavior of the gems and standard libraries it uses.
+Chiburu supports basic features of mruby 4.1.1, including Array, Hash, String, blocks, and exceptions. Build your application to check the behavior of the gems and standard libraries it uses.
 
 During initialization, `eval`, `Binding#eval`, `class_eval`, and `module_eval` can define methods and constants. Request handlers can call the saved methods, procs, and lambdas in Wasm. Static AOT can also compile a known string of instance method definitions passed to `class_eval` or `module_eval`. Wasm cannot compile request input as Ruby or run a loaded C extension directly. See [the example and limits of generating methods](mruby.md#generate-methods-during-initialization).
 
@@ -12,7 +12,7 @@ Request-time GC controls, C APIs, and backticks for external commands have limit
 
 ## mruby 4.1 and the Chiburu runtime
 
-The [build](mruby.md) uses the Prism version of `mrbc` from mruby 4.1.0. Initialization runs in CRuby’s `Ruby::Box`. Chiburu analyzes request handlers and compiles them to Wasm. A program can pass the parser and still fail to build if its runtime values or call targets cannot be resolved.
+The [build](mruby.md) uses the Prism version of `mrbc` from mruby 4.1.1. Initialization runs in CRuby’s `Ruby::Box`. Chiburu analyzes request handlers and compiles them to Wasm. A program can pass the parser and still fail to build if its runtime values or call targets cannot be resolved.
 
 | Area | Behavior covered |
 |---|---|
@@ -34,7 +34,7 @@ Regular expressions use Chiburu’s `Regexp` and `MatchData` with CRuby as the r
 
 The development interpreter and the Edge runtime expose different APIs. Requests have no bindings to the build machine’s environment, processes or signals through `mruby-env`, `mruby-process` or `mruby-signal`. The runtime also excludes `IO.pipe`, `Task::Queue` and the optional `mruby-string-bitops` extension. The guest’s `RUBY_VERSION` describes the CRuby compatibility target. Use the toolchain to identify the compiler version.
 
-Run `nix develop .#validation -c rake check:native_rite check:mruby41` to exercise initialization and request handling. The request tests compare Rack responses from generated Wasm with mruby 4.1.0 and CRuby. CRuby supplies the expected regexp results.
+Run `nix develop .#validation -c rake check:native_rite check:mruby41` to exercise initialization and request handling. The request tests compare Rack responses from generated Wasm with mruby 4.1.1 and CRuby. CRuby supplies the expected regexp results.
 
 ## Object lifetime and GC
 
@@ -94,7 +94,7 @@ Chiburu rejects file parts and invalid UTF-8 with `Rack::Multipart::Error`. For 
 
 ## Historical results for mruby 4.0.0
 
-The following totals cover the 4.0.0 suite only. They exclude features added in 4.1.0.
+The following totals cover the 4.0.0 suite only. They exclude features added in 4.1.
 
 As of November 26, 2026, static AOT matched mruby's expected results in 1,118 of 1,133 cases selected from mruby 4.0.0 core and 25 extensions. Two Range cases were checked separately against CRuby 4.0.0. **These results do not cover `ruby/spec`.**
 

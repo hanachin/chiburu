@@ -2,7 +2,7 @@
 
 # Ruby の対応範囲
 
-Chiburu では、Array、Hash、String、ブロック、例外など、mruby 4.1.0 の基本機能を使えます。Gem や標準ライブラリを使う場合は、アプリをビルドして必要な動作を確認してください。
+Chiburu では、Array、Hash、String、ブロック、例外など、mruby 4.1.1 の基本機能を使えます。Gem や標準ライブラリを使う場合は、アプリをビルドして必要な動作を確認してください。
 
 初期化時には `eval`、`Binding#eval`、`class_eval`、`module_eval` でメソッドや定数を定義できます。リクエスト中の Wasm では、ビルド時に保存したメソッド、`Proc`、ラムダを呼び出せます。static AOT では、`class_eval` と `module_eval` に渡す文字列が解析時に確定し、インスタンスメソッドの定義だけを含む場合もコンパイルできます。リクエスト入力を Ruby としてコンパイルしたり、読み込んだ C 拡張をそのまま実行したりすることはできません。[初期化時にメソッドを生成する例と制約](mruby.ja.md#初期化時にメソッドを生成する)
 
@@ -12,7 +12,7 @@ Chiburu では、Array、Hash、String、ブロック、例外など、mruby 4.1
 
 ## mruby 4.1 と Chiburu の対応範囲
 
-[ビルド](mruby.ja.md) で使うのは mruby 4.1.0 の Prism 版 `mrbc` です。初期化は CRuby の `Ruby::Box` 内で行い、リクエスト中に使う機能は Chiburu が解析して Wasm に変換します。コンパイラが構文を受理しても、実行時の値や呼び出し先を解析できないプログラムはビルドできません。
+[ビルド](mruby.ja.md) で使うのは mruby 4.1.1 の Prism 版 `mrbc` です。初期化は CRuby の `Ruby::Box` 内で行い、リクエスト中に使う機能は Chiburu が解析して Wasm に変換します。コンパイラが構文を受理しても、実行時の値や呼び出し先を解析できないプログラムはビルドできません。
 
 | 項目 | 確認できる動作 |
 |---|---|
@@ -34,7 +34,7 @@ Chiburu は Ractor をサポートしないため、`shareable_constant_value` �
 
 開発用 mruby で利用できる拡張と Edge で利用できる API は異なります。`mruby-env`、`mruby-process`、`mruby-signal` をビルドマシンの環境変数、プロセス、シグナルに接続するリクエスト用 API はありません。`IO.pipe`、`Task::Queue`、任意拡張の `mruby-string-bitops` も対象外です。ゲストの `RUBY_VERSION` は CRuby 互換の値で、`mrbc` の版を示すものではありません。
 
-`nix develop .#validation -c rake check:native_rite check:mruby41` で初期化とリクエスト時の動作を確認できます。リクエストのテストでは生成した Wasm の Rack 応答を mruby 4.1.0 と CRuby で照合し、正規表現の期待値には CRuby を使います。
+`nix develop .#validation -c rake check:native_rite check:mruby41` で初期化とリクエスト時の動作を確認できます。リクエストのテストでは生成した Wasm の Rack 応答を mruby 4.1.1 と CRuby で照合し、正規表現の期待値には CRuby を使います。
 
 ## オブジェクトの寿命と GC
 
@@ -94,7 +94,7 @@ Rack の初期化時にサイズや項目数の上限を変更する場合は、
 
 ## mruby 4.0.0 での互換性試験の記録
 
-以下は 4.0.0 の試験に限った集計です。4.1.0 の追加機能は含まれません。
+以下は 4.0.0 の試験に限った集計です。4.1 の追加機能は含まれません。
 
 2026年11月26日時点の静的AOTの結果です。mruby 4.0.0の標準コアと25拡張から抽出した1,133件のうち、生成したWasmがmrubyの期待値を満たしたのは1,118件です。Rangeの2件はCRuby 4.0.0で別途確認しました。**CRuby互換性の指標に使う `ruby/spec` は未測定です。**
 
