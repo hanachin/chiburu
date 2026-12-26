@@ -1580,8 +1580,9 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
     // environment as an entry-level wrapper. Forward missing inputs to
     // the parent signature just like the other projected readers below.
     let delegated = eligible && call.args.is_empty() && !writes_receiver
-        && receiver.is_some_and(|o| o.ivars.values().any(|v| v == &Value::Environment)
-            && o.ivars.values().all(|v| matches!(v, Value::Environment | Value::Nil)))
+        // Unrelated cached fields need not cross the boundary. The same
+        // demand and exit checks apply if a callee actually touches one.
+        && receiver.is_some_and(|o| o.ivars.values().any(|v| v == &Value::Environment))
         && (record.instructions.iter().filter(|i| i.op == Opcode::SendSelfZero).nth(1).is_some()
             && record.instructions.iter().any(|i| crate::flow::conditional(&i.op))
             // A composed reader like parse(authority)[0] can fan out in
@@ -1861,9 +1862,9 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
             }
             if candidate.expressions.borrow().shared_string_retags {
                 let admission = m.native_admission.borrow();
-                if let Some(plan) = admission.input_sets.get(&call.rid) {
-                    for (input, (kind, _)) in out.inputs.iter().zip(&mut out.arguments) {
-                        if let Input::Header(key, _) = input { plan.apply_header(key, kind); }
+                for (input, (kind, _)) in out.inputs.iter().zip(&mut out.arguments) {
+                    if let Input::Header(key, _) = input {
+                        input_sets::apply_header(&admission.input_sets, call.rid, key, kind);
                     }
                 }
             }

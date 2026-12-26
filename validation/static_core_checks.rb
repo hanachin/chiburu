@@ -1155,7 +1155,10 @@ module StaticCoreChecks
         [200, {}, [score(env['PATH_INFO'].bytesize)]]
       end
     APP
-    shared.call('callback', <<~'APP')
+    # A pure map can be reduced to an expression before graph analysis.
+    # Keep its result check and exercise the nested join with an observable
+    # append, which must run exactly once for each element.
+    StaticRackChecks.compare('continuation-map', cases, oracle: :cruby, body: <<~'APP')
       def call(env)
         n = env['PATH_INFO'].bytesize
         text = env['PATH_INFO'].split('b').map do |piece|
@@ -1164,6 +1167,20 @@ module StaticCoreChecks
           val = piece.bytesize > 1 ? a : b
           len = val.length
           (len + n).to_s + '/' + (n + 1).to_s
+        end
+        [200, {}, [text.join(',')]]
+      end
+    APP
+    shared.call('callback', <<~'APP')
+      def call(env)
+        n = env['PATH_INFO'].bytesize
+        text = []
+        env['PATH_INFO'].split('b').each do |piece|
+          a = [n]
+          b = [n, n]
+          val = piece.bytesize > 1 ? a : b
+          len = val.length
+          text << (len + n).to_s + '/' + (n + 1).to_s
         end
         [200, {}, [text.join(',')]]
       end

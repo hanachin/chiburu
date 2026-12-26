@@ -40,6 +40,9 @@ pub(crate) fn proven(
             | Expr::Apply { op: PureOp::JoinEncodingError, .. } => {}
             Expr::DiagnosticText { value, byte_escapes: false, .. } =>
                 pending.push((value, use_assumptions)),
+            // A captured copy can retain the proof at its creation site.
+            // The mutable-content check above still guards escaped aliases.
+            Expr::Snapshot { ascii: true, .. } => {}
             // Path facts about a live heap read cannot refine its old snapshot.
             Expr::Snapshot { value, .. } => pending.push((value, false)),
             Expr::Copy { value }

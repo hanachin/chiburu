@@ -1118,13 +1118,22 @@ impl Machine {
                             }
                         }
                         let owner = self.world.owner(&receiver, &self.state)?;
-                        let target = self.world.lookup(&owner, name, implicit, false, false, None)?;
+                        // Kernel conversions use the operand, never the
+                        // projected self. Source overrides still take priority
+                        // and a borrowed operand cannot cross this boundary.
+                        let conversion = !forward && implicit && block == Value::Nil && keywords.is_empty()
+                            && crate::conversions::kernel_conversion(name);
+                        let target = self.world.lookup(&owner, name, implicit, conversion, false, None)?;
                         if let Some((rid, closure, entry)) = target {
                             if closure.is_null() && self.world.snapshot["core_methods"][&entry].as_u64() != Some(rid) {
                                 return Ok(Step::Call(Call {
                                     rid, receiver, args, closure: Value::Nil, block, entry: Some(entry), keywords, destination,
                                 }));
                             }
+                        } else if conversion {
+                            if let Some(step) = crate::conversions::send(
+                                self, &owner, name, &args, &keywords, implicit, destination,
+                            )? { return Ok(step); }
                         }
                     }
                     return Err("native binding receiver escapes its projection".into());

@@ -158,12 +158,21 @@ pub(crate) struct Plan {
 
 pub(crate) type Table = BTreeMap<u64, Rc<Plan>>;
 
-impl Plan {
-    pub(crate) fn apply_header(&self, key: &str, kind: &mut Kind) {
-        if !self.runtime_headers.contains(key) { return; }
-        if let Kind::ProjectedBytes { types, .. } | Kind::BytesWithRuntimeEncoding { types, .. } = *kind {
-            *kind = Kind::BytesWithRuntimeEncoding { types, valid: false, non_binary: false };
-        }
+pub(crate) fn runtime_header(table: &Table, record: u64, key: &str) -> bool {
+    table.get(&record).is_some_and(|plan| plan.runtime_headers.contains(key))
+}
+
+pub(crate) fn same_graphs(left: &Table, right: &Table, record: u64) -> bool {
+    left.get(&record).map_or(&[][..], |p| &p.graphs) == right.get(&record).map_or(&[][..], |p| &p.graphs)
+}
+
+pub(super) fn apply_header(table: &Table, record: u64, key: &Rc<str>, kind: &mut Kind) {
+    if let Kind::ProjectedBytes { types, .. } | Kind::BytesWithRuntimeEncoding { types, .. } = *kind {
+        let widened = Kind::BytesWithRuntimeEncoding { types, valid: false, non_binary: false };
+        if *kind == widened { return; }
+        let runtime = runtime_header(table, record, key);
+        crate::load_hints::inputs::header_plan(record, key, runtime);
+        if runtime { *kind = widened; }
     }
 }
 
@@ -255,6 +264,35 @@ mod tests {
         let mut result = [*v.last().unwrap(); FINITE_LIMIT];
         result[..v.len()].copy_from_slice(v);
         Leaf::Cell(result)
+    }
+
+    #[test]
+    fn only_header_decisions_that_can_change_a_callee_are_dependencies() {
+        use crate::{expr::Encoding, load_hints::inputs, native_admission::Pass};
+        let record = 7;
+        let records = BTreeSet::from([record]);
+        let key: Rc<str> = "HTTP_X_TEST".into();
+        let recorded = Pass::default();
+        let mut widened = recorded.clone();
+        widened.input_sets.insert(record, Rc::new(Plan {
+            runtime_headers: BTreeSet::from([key.clone()]), ..Default::default()
+        }));
+        let fixed = Kind::ProjectedBytes { types: Types::BYTES, encoding: Encoding::Utf8, valid: true };
+        let runtime = Kind::BytesWithRuntimeEncoding { types: Types::BYTES, valid: false, non_binary: false };
+        let capture = |pass: &Pass, mut kind| {
+            inputs::start(record, 0);
+            apply_header(&pass.input_sets, record, &key, &mut kind);
+            (kind, inputs::finish())
+        };
+        let (actual, absent) = capture(&recorded, fixed.clone());
+        assert_eq!(actual, fixed);
+        assert!(!widened.satisfies_capture_reads(&recorded, &records, &absent));
+        let (actual, present) = capture(&widened, fixed);
+        assert_eq!(actual, runtime);
+        assert!(!recorded.satisfies_capture_reads(&widened, &records, &present));
+        let (_, independent) = capture(&recorded, runtime);
+        assert!(widened.satisfies_capture_reads(&recorded, &records, &independent));
+        assert!(!widened.satisfies_reads(&recorded, &records));
     }
 
     #[test]

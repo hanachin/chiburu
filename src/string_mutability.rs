@@ -157,10 +157,11 @@ pub(crate) fn freeze(m: &mut Machine, receiver: &Value) -> (Value, Option<Action
             } else {
                 // A parameter-dependent expression may allocate again on its
                 // next use. Keep the exact pointer frozen by this evaluation.
+                let ascii = crate::branch_facts::ascii_content(m, receiver);
                 let mut arena = m.expressions.borrow_mut();
                 let event = arena.nodes.len() as u32;
                 let captured = arena.fresh(
-                    Expr::Snapshot { event, value: receiver.clone(), frozen: !dynamic },
+                    Expr::Snapshot { event, value: receiver.clone(), frozen: !dynamic, ascii },
                     Types::BYTES,
                 );
                 drop(arena);

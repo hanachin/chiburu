@@ -1145,7 +1145,7 @@ mod tests {
             optional_integer,
         );
         let Value::Dynamic { id, .. } = arena.fresh(
-            Expr::Snapshot { event: 7, value: index, frozen: false }, optional_integer,
+            Expr::Snapshot { event: 7, value: index, frozen: false, ascii: false }, optional_integer,
         ) else { unreachable!() };
         assert_eq!(arena.integer_interval(&Value::Dynamic { id, types: optional_integer }, 64), None);
         assert_eq!(arena.integer_interval(&Value::Dynamic { id, types: Types::INT }, 64), Some((0, MEMORY_LIMIT)));

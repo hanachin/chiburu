@@ -636,6 +636,8 @@ pub enum Expr {
         value: Value,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         frozen: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ascii: bool,
     },
     CollectionSlot {
         event: u32,

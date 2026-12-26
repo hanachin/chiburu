@@ -174,7 +174,7 @@ pub(crate) fn snapshot_decimal(
         let mut arena = m.expressions.borrow_mut();
         let copy = arena.fresh_copy(source.clone());
         let event = arena.nodes.len() as u32;
-        let value = arena.fresh(Expr::Snapshot { event, value: copy.clone(), frozen: false }, Types::BYTES);
+        let value = arena.fresh(Expr::Snapshot { event, value: copy.clone(), frozen: false, ascii: false }, Types::BYTES);
         let result = arena.apply(PureOp::IntegerParse, vec![value], Types::INT);
         (result, crate::runtime_hashes::Action::Snapshot { event, value: copy })
     };

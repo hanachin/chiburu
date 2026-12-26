@@ -51,6 +51,9 @@ enum Kind {
     // No assumption about the effects or protection of the intervening
     // instructions. Only compare actual exits with the continuation proof.
     Graph,
+    // The caller may need exact return and encoding information. Share
+    // identical live exits without widening the callee's return contract.
+    Returning,
 }
 
 pub(crate) struct Boundary {
@@ -138,7 +141,7 @@ impl Boundary {
             if frame.frame == Value::Local(id) { needed.set_bit(result as u64, true); }
         }
         crate::frame_liveness::clear_dead(&mut frame.registers, &needed);
-        if self.kind == Kind::Graph {
+        if matches!(self.kind, Kind::Graph | Kind::Returning) {
             // A handled marker can affect an unwind only inside the
             // corresponding protected interval. Keep it across any path
             // back to that interval, including jumps through ensure.
@@ -181,10 +184,20 @@ impl Boundary {
         crate::arrays::forget_refinements(&self.state, &mut m.state);
         let restored = m.state.captures.len() > self.state.captures.len()
             || m.state.aliases.keys().any(|k| matches!(k, Value::Saved(_)) && !self.state.aliases.contains_key(k));
-        // A nested body also validates its recorded materializations at
-        // return. Preserve its object table and require exact agreement.
-        if restored && arm.region_materializations.is_none() {
+        if restored {
             if let Some(state) = self.discard_restored_caches(&m, &self.state, &arena, uses, scan) {
+                // A nested body must still verify the initial contents of a
+                // materialization before retiring its entry in the exit proof.
+                if let Some(now) = &mut m.region_materializations {
+                    let known = self.materializations.as_ref()?;
+                    let retired = now.iter().filter(|(id, _)| !known.contains_key(id)
+                        && !state.aliases.contains_key(&Value::Saved(**id)))
+                        .map(|(id, item)| (*id, item.clone())).collect::<crate::return_region::Materializations>();
+                    if !retired.is_empty() {
+                        crate::return_region::discard_materializations(&self.state, &mut m.state, &retired)?;
+                        for id in retired.keys() { now.remove(id); }
+                    }
+                }
                 m.state = state;
             }
         }
@@ -324,14 +337,20 @@ impl Boundary {
     fn capture(
         m: &Machine, plan: &Plan, floor: usize, target: usize, kind: Kind, extended: bool,
     ) -> Option<Self> {
-        let frame = m.stack.last()?;
+        Self::capture_at(m, plan, floor, m.stack.len(), target, kind, extended)
+    }
+
+    fn capture_at(
+        m: &Machine, plan: &Plan, floor: usize, depth: usize, target: usize, kind: Kind, extended: bool,
+    ) -> Option<Self> {
+        let frame = m.stack.get(depth.checked_sub(1)?)?;
         m.register_liveness(frame)?;
         let extended_joins = m.native_admission.borrow().extended_continuation_joins.clone();
         Some(Self {
             floor,
             handlers: Default::default(),
             site: (frame.record.id, frame.pc),
-            depth: m.stack.len(),
+            depth,
             frame: frame.identity.clone(),
             target,
             kind,
@@ -349,6 +368,55 @@ impl Boundary {
             trial_inputs: None,
         })
     }
+
+    /// A branch with separate returns may have no common successor in
+    /// this method. The suspended send in the caller supplies one. Use
+    /// the state before the split, never the first returning sibling.
+    pub(crate) fn returning(
+        m: &Machine, plan: &Plan, floor: usize, base: usize, cuts: &[Self], entry_queue: bool,
+    ) -> Option<Self> {
+        use Opcode::*;
+        if !Self::can_rejoin(m) { return None; }
+        for depth in (base.max(1)..m.stack.len()).rev() {
+            let caller = &m.stack[depth - 1];
+            let call = caller.record.instructions.get(caller.pc)?;
+            let target = caller.pc + 1;
+            let next = caller.record.instructions.get(target)?;
+            if !matches!(call.op, Send | SendZero | SendSelf | SendSelfZero | SendBlock | SendSelfBlock | Super | BlockCall)
+                || !caller.flow.valid || !caller.flow.context_known
+            { return None; }
+            if cuts.iter().rev().any(|cut| cut.depth == depth && cut.target == target
+                && std::rc::Rc::ptr_eq(&caller.identity, &cut.frame))
+            { return None; }
+            if matches!(next.op, Return | ReturnNil | ReturnTrue | ReturnFalse | ReturnSelf) {
+                continue;
+            }
+            // Only wait at a decision using the result. Suspending before
+            // an unrelated operation can break a larger transfer proof.
+            let callee = &m.stack[depth];
+            if !crate::flow::conditional(&next.op)
+                || callee.destination != next.args.first().map(|r| *r as usize)
+            { return None; }
+            // A separate body's signature can depend on refinements from
+            // inside the guard (e.g. the encoding of an optional string).
+            // Keep those paths precise if the caller reuses the input.
+            if !entry_queue {
+                let live = m.register_liveness(caller)?;
+                let needed = live.at_join.get(target)?;
+                let mut inputs = std::iter::once(&callee.receiver).chain(&callee.args)
+                    .chain(callee.keywords.iter().map(|(_, v)| v));
+                if inputs.any(|v| matches!(v, Value::Dynamic { .. })
+                    && caller.registers.iter().enumerate().any(|(i, r)| {
+                        Some(i) != callee.destination && needed.bit(i as u64) && m.resolve(r) == m.resolve(v)
+                    }))
+                { return None; }
+            }
+            return Self::capture_at(m, plan, floor, depth, target, Kind::Returning, true);
+        }
+        None
+    }
+
+    pub(crate) fn local_join(&self) -> bool { self.kind == Kind::Branch }
 
     /// Run the existing join proofs at a later point of the same activation.
     /// Only the diagnostic experiment asks for this additional queue boundary.
@@ -535,7 +603,16 @@ impl Boundary {
         // A condition known separately on each edge can have distinct
         // successors without ever forking a single machine.
         let target = if paths.iter().any(|(_, m)| m.stack.last().unwrap().pc != frame.pc) {
-            crate::block_flow::meeting(&frame.flow, origin, false)?
+            // For a short circuit, some edges already took the branch
+            // while others still have to test it. Even if the opposite
+            // edge returns early, they can meet at this successor.
+            let mut pcs = paths.iter().map(|(_, m)| m.stack.last().unwrap().pc);
+            let tested = pcs.clone().find(|&pc| pc != origin)?;
+            if pcs.clone().any(|pc| pc == origin) && pcs.all(|pc| pc == origin || pc == tested) {
+                tested
+            } else {
+                crate::block_flow::meeting(&frame.flow, origin, false)?
+            }
         } else {
             crate::continuation_demand::next(paths)?
         };
@@ -544,7 +621,7 @@ impl Boundary {
         if target == origin || self.meetings.contains(&target) { return None; }
         self.meetings.push(origin);
         self.target = target;
-        self.kind = Kind::Graph;
+        if self.kind != Kind::Returning { self.kind = Kind::Graph; }
         self.extended = true;
         self.compact_exhausted = false;
         Some(self)
@@ -587,7 +664,7 @@ impl Boundary {
         if self.arrivals.is_empty() {
             return;
         }
-        if self.kind == Kind::Graph {
+        if matches!(self.kind, Kind::Graph | Kind::Returning) {
             self.share_continuation(plan, work, profile);
             work.extend(self.arrivals.drain(..).rev());
             return;
@@ -722,6 +799,10 @@ impl Boundary {
             m.state.escaped_bytes = self.state.escaped_bytes.clone();
             if let Some(group) = groups.iter_mut().find(|group| {
                 let first = &group[0].1;
+                if self.kind == Kind::Returning {
+                    return m.active_enumerators == first.active_enumerators
+                        && m.same_forward_continuation(first) && m.state == first.state;
+                }
                 m.active_enumerators == first.active_enumerators && m.same_value_continuation(first)
                     && crate::value_join::same_shape(first, &m, false)
                     && (!matches!(projection, Projection::Continuation(..)) || self.can_carry_changes(first, &m))
@@ -758,7 +839,7 @@ impl Boundary {
                 && machines[1..].iter().all(|m| first.same_forward_continuation(m) && first.state == m.state);
             let (mut joined, actions) = if same {
                 (first.clone(), None)
-            } else if self.extended_joins.is_some() {
+            } else if self.extended_joins.is_some() && self.kind != Kind::Returning {
                 if matches!(projection, Projection::Continuation(..)) && machines.iter().any(|m| {
                     let arena = m.expressions.borrow();
                     m.stack.last().unwrap().registers.iter().any(|v| !self.prior(v)
@@ -790,6 +871,7 @@ impl Boundary {
             }
             joined.flush().expect("shared caller frame");
             let reason = match (projection, same) {
+                (Projection::Continuation(..), true) if self.kind == Kind::Returning => "joined_return_state",
                 (Projection::Continuation(..), true) if self.kind == Kind::Graph => "joined_control_flow_state",
                 (Projection::Continuation(..), false) if self.kind == Kind::Graph => "joined_control_flow_values",
                 (Projection::Continuation(..), true) => "joined_continuation_state",
@@ -1327,6 +1409,30 @@ mod tests {
     }
 
     #[test]
+    fn nested_exits_retire_only_unobservable_restored_values() {
+        let mut entry = saved_caller();
+        entry.array_callback_depth = 1;
+        entry.region_materializations = Some(Default::default());
+        let boundary = Boundary::dispatch(&entry, &Plan::default(), 0, None).unwrap();
+        let mut arm = entry.clone();
+        arm.stack[0].pc = 1;
+        let visible = arm.materialize(&Value::Saved(1)).unwrap();
+        arm.stack[0].registers[1] = visible.clone();
+        arm.materialize(&Value::Saved(2)).unwrap();
+        let list = arm.materialize(&Value::Saved(65)).unwrap();
+        arm.state = arm.state.replace_data(&list, vec![Value::int(5)]).unwrap();
+        let mut uses = JoinUses::new(&[], &entry);
+        let exit = boundary.continuation_exit(&arm, &mut Default::default(), &mut uses,
+            &arm.array_facts, &arm.iterator_hash_reads).unwrap();
+        let kept = exit.region_materializations.unwrap();
+        assert_eq!(exit.state.aliases.get(&Value::Saved(1)), Some(&visible));
+        assert!(kept.contains_key(&1));
+        assert!(!exit.state.aliases.contains_key(&Value::Saved(2)));
+        assert!(!kept.contains_key(&2));
+        assert!(kept.contains_key(&65));
+    }
+
+    #[test]
     fn changed_promoted_aliased_and_opaque_materializations_survive() {
         let entry = saved_caller();
         let boundary = Boundary::dispatch(&entry, &Plan::default(), 0, None).unwrap();
@@ -1620,7 +1726,7 @@ mod tests {
         let mut cut = Boundary::capture(&entry, &plan, 0, 1, Kind::Graph, true).unwrap();
         let mut arena = entry.expressions.borrow_mut();
         let input = arena.fresh(Expr::Field(b"input".to_vec()), Types::BYTES);
-        let snapshot = arena.fresh(Expr::Snapshot { event: 1, value: input, frozen: false }, Types::BYTES);
+        let snapshot = arena.fresh(Expr::Snapshot { event: 1, value: input, frozen: false, ascii: false }, Types::BYTES);
         let empty = arena.intern(Expr::Apply {
             op: expr::PureOp::ToString, args: vec![Value::Nil],
         }, Types::BYTES);
@@ -1741,6 +1847,32 @@ mod tests {
         assert!(later.resume(&mut plan, &mut work, &mut None).is_none());
         assert_eq!(work.len(), 1);
         assert_eq!(work[0].1.stack[0].pc, 2);
+    }
+
+    #[test]
+    fn short_circuit_joins_the_known_edge_even_when_the_other_edge_returns() {
+        use serde_json::json;
+        let (entry, _) = dispatch_caller_with_tail(vec![
+            json!({"pc": 1, "op": "JMPIF", "args": [1, 1]}),
+            json!({"pc": 2, "op": "RETNIL"}),
+            json!({"pc": 3, "op": "LOADTRUE", "args": [2]}),
+            json!({"pc": 4, "op": "RETURN", "args": [2]}),
+        ]);
+        let mut plan = Plan::default();
+        let mut cut = Boundary::dispatch(&entry, &plan, 0, None).unwrap();
+        let input = entry.expressions.borrow_mut().fresh(Expr::Field(b"flag".to_vec()), Types::OPTIONAL_BYTES);
+        for flag in [input, Value::Bool(true)] {
+            let mut arm = entry.clone();
+            arm.stack[0].pc = 1;
+            arm.stack[0].registers[1] = flag;
+            cut.suspend(plan.push(Node::Response), arm);
+        }
+        let mut work = Vec::new();
+        let later = cut.resume(&mut plan, &mut work, &mut None).unwrap();
+        assert_eq!(later.target, 3);
+        assert_eq!(work.len(), 2);
+        assert!(work.iter().any(|(_, arm)| later.arrived(arm)));
+        assert!(work.iter().any(|(_, arm)| arm.stack[0].pc == 1));
     }
 
     #[test]

@@ -82,7 +82,7 @@ pub(crate) fn share(plan: &mut Plan) -> Result<(), String> {
 
         let mut arena = plan.expressions.borrow_mut();
         let guard = arena.nodes.len() as u32;
-        let saved = arena.fresh(Expr::Snapshot { event: guard, value: test.clone(), frozen: false }, Types::BOOL);
+        let saved = arena.fresh(Expr::Snapshot { event: guard, value: test.clone(), frozen: false, ascii: false }, Types::BOOL);
         let inputs = a.entries.into_iter().zip(b.entries)
             .map(|(x, y)| MergeInput::StoredEntries(entries(&mut arena, &saved, x, y))).collect();
         // Each path formerly defined its own fresh event. Both read the

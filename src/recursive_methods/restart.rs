@@ -797,12 +797,43 @@ impl Publications {
 struct Session {
     published: Publications,
     groups: Cache,
+    previous_pass: Vec<Group>,
     enabled: bool,
     image: Option<crate::world::World>,
     definitions: Option<Definitions>,
     decisions: BTreeMap<&'static str, usize>,
     saved: u64,
     restored: BTreeMap<u64, u64>,
+}
+
+impl Session {
+    // The cheap restart cache expects the same arena prefix and function
+    // numbers. Keep relocation evidence for costly solves and their callees
+    // when discovery changes call order without changing the source image.
+    fn retain_pass(&mut self, world: &crate::world::World) {
+        self.previous_pass.clear();
+        let current = std::mem::take(&mut self.groups.current);
+        if !self.enabled || !self.image.as_ref().is_some_and(|old|
+            Rc::ptr_eq(&old.snapshot, &world.snapshot) && old.records.ptr_eq(&world.records))
+        { return; }
+        let links = Rc::new(Links::default());
+        let mut needed = BTreeSet::new();
+        // An external dependency must have been published before its caller.
+        for mut group in current.into_iter().rev() {
+            if group.visits < MIN_VISITS && !group.functions.iter().any(|f|
+                f.body.as_ref().is_some_and(|body| needed.contains(&Rc::as_ptr(body))))
+            { continue; }
+            if group.seal().is_err() { continue; }
+            let inputs = group.input.extension.as_ref().unwrap();
+            needed.extend(inputs.external.values().map(Published::as_ptr));
+            group.input.world = world.snapshot.clone();
+            group.input.source = world.records.clone();
+            group.links = Some(links.clone());
+            group.records.clear();
+            self.previous_pass.push(group);
+        }
+        self.previous_pass.reverse();
+    }
 }
 
 thread_local! {
@@ -823,9 +854,9 @@ pub(crate) fn begin_pass(enabled: bool, world: &crate::world::World) {
                 }
             });
         }
+        s.retain_pass(world);
         s.image = s.enabled.then(|| world.clone());
         crate::pure_summaries::capture::enable(s.enabled);
-        s.groups.current.clear();
         s.published.0.clear();
     });
 }
@@ -896,8 +927,7 @@ impl Extension {
     pub(super) fn restore(&mut self, m: &Machine, first: usize) -> bool {
         SESSION.with_borrow_mut(|s| {
             let rid = m.recursive_methods.borrow().functions[first].rid;
-            for index in 0..s.groups.previous.len() {
-                let group = &s.groups.previous[index];
+            for group in s.groups.previous.iter().chain(&s.previous_pass) {
                 let cached = &group.functions[0];
                 if cached.rid != rid { continue; }
                 // Discard other specializations before replaying source lookups.

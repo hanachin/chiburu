@@ -461,7 +461,8 @@ pub(crate) fn analyze_work(
 ) -> R<()> {
     let budget = initial.node_budget;
     let native = initial.native_frame.is_some() && initial.array_callback_depth == 1;
-    let mut native_entry = native && region.is_none() && plan.root == Some(root);
+    let native_queue = native && region.is_none() && plan.root == Some(root);
+    let mut native_entry = native_queue;
     let learning = initial.native_frame.as_ref().filter(|_| native_entry)
         .and_then(|frame| frame.environment_learning.clone());
     let meter = initial.request_work.clone().filter(|_| native || initial.at_entry());
@@ -788,6 +789,7 @@ pub(crate) fn analyze_work(
     let _shape_scope = shapes.as_ref().map(crate::observed_shapes::Method::scope);
     let mut measured_cuts = Vec::new();
     let mut entering_loop = initial.source_loop.is_some();
+    let base_depth = initial.stack.len();
     let mut work = vec![(root, initial)];
     let placeholder = || Node::Response;
     let mut handlers = crate::handler_flow::Queue::default();
@@ -1274,9 +1276,19 @@ pub(crate) fn analyze_work(
                     }
                     let transfer_stop = protect(&m, plan, work.len(), transfer_stop, &mut effect_boundaries);
                     if effect_boundaries.len() < EFFECT_DEPTH_LIMIT {
-                        if let Some(boundary) = crate::effect_join::Boundary::new(
+                        let local = crate::effect_join::Boundary::new(
                             &m, plan, work.len(), transfer_stop,
-                        ) {
+                        );
+                        if (entry_queue || native_queue) && local.as_ref().is_none_or(|b| !b.local_join())
+                            && effect_boundaries.len() + usize::from(local.is_some()) < EFFECT_DEPTH_LIMIT
+                        {
+                            if let Some(boundary) = crate::effect_join::Boundary::returning(
+                                &m, plan, work.len(), base_depth, &effect_boundaries, entry_queue,
+                            ) {
+                                effect_boundaries.push(boundary);
+                            }
+                        }
+                        if let Some(boundary) = local {
                             if let Some(profile) = profile {
                                 profile.join(site, "forward_continuation_cut", 0);
                             }

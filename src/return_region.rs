@@ -211,6 +211,14 @@ pub(crate) fn native_event(function: usize, slot: NodeId) -> Result<u32, &'stati
     Ok((1 << 31) | ((function as u32) << NATIVE_EVENT_NODE_BITS) | slot.0)
 }
 
+// A region result names a graph node local to its native function. Entry
+// graph results have no function owner and cannot be imported by a solve.
+pub(crate) fn native_event_parts(event: u32) -> Option<(usize, NodeId)> {
+    if event & (1 << 31) == 0 { return None; }
+    let owner = (event & !(1 << 31)) >> NATIVE_EVENT_NODE_BITS;
+    Some((owner as usize, NodeId(event & ((1 << NATIVE_EVENT_NODE_BITS) - 1))))
+}
+
 pub(crate) enum Target<'a> {
     Call(&'a Call),
     JoinReturns(&'a Call),

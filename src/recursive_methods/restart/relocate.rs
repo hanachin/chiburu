@@ -321,7 +321,11 @@ impl Slots {
             HashSearch { hash, query, .. } => { self.value(hash)?; self.value(query)?; }
             HashPairs { hash, .. } | HashValues { hash, .. } | HashFromPairs { pairs: hash }
             | SharedArrayContents { array: hash, .. } => self.value(hash)?,
-            RegionValue { event, .. } | HashShiftSlot { event, .. } | NativeValue { event, .. } | HostSlot { event, .. } | HandlerValue { event, .. } | CollectionSlot { event, .. }
+            RegionValue { event, .. } => {
+                let (owner, node) = crate::return_region::native_event_parts(*event)?;
+                *event = crate::return_region::native_event(self.callee(owner)?, node).ok()?;
+            }
+            HashShiftSlot { event, .. } | NativeValue { event, .. } | HostSlot { event, .. } | HandlerValue { event, .. } | CollectionSlot { event, .. }
             | HashReadSlot { event, .. } | Clock { event } => self.event(event)?,
             AddressText(_) => return None,
         }
@@ -683,6 +687,22 @@ mod tests {
         let original = root.clone();
         slots.expression(&mut root).unwrap();
         assert_eq!(root, original);
+    }
+
+    #[test]
+    fn region_results_follow_the_function_but_keep_the_local_node() {
+        use crate::{ids::NodeId, return_region::native_event};
+        let slots = Slots { links: None, imports: BTreeMap::new(), external: BTreeMap::new(),
+            from: ExprId(4), to: ExprId(11), end: 12, first: 33, target: 31, count: 2 };
+        let region = |event| Expr::RegionValue {
+            event, alphabet: None, field: Some(2), modes: Default::default(), integer_bounds: None,
+        };
+        let result = |owner| region(native_event(owner, NodeId(24)).unwrap());
+        let mut value = result(34);
+        slots.expression(&mut value).unwrap();
+        assert_eq!(value, result(32));
+        assert!(slots.expression(&mut result(32)).is_none());
+        assert!(slots.expression(&mut region(7)).is_none());
     }
 
     #[test]

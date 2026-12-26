@@ -80,10 +80,12 @@ pub(crate) fn capture_split(m: &Machine, value: &Value) -> Result<Option<(Value,
 }
 
 pub(crate) fn snapshot(m: &Machine, value: Value) -> Result<(Value, Action), Failure> {
+    let types = expr::types(&value).ok_or("ordered result needs a represented type")?;
+    let ascii = types.contains(Types::BYTES) && types.subset(Types::OPTIONAL_BYTES)
+        && crate::branch_facts::ascii_content(m, &value);
     let mut arena = m.expressions.borrow_mut();
     let event = arena.nodes.len() as u32;
-    let types = expr::types(&value).ok_or("ordered result needs a represented type")?;
-    let captured = arena.fresh(Expr::Snapshot { event, value: value.clone(), frozen: false }, types);
+    let captured = arena.fresh(Expr::Snapshot { event, value: value.clone(), frozen: false, ascii }, types);
     if let Some(shape) = crate::arrays::objects::live::shape(&arena, &value) {
         crate::arrays::objects::live::bind(&mut arena, &captured, shape);
     }
@@ -215,8 +217,15 @@ mod tests {
         assert!(!crate::branch_facts::ascii_content(&after_write, &subject));
         m.state.assume(saved.clone(), true);
         assert!(crate::branch_facts::ascii_content(&m, &subject));
+        let (alias, _) = snapshot(&m, subject.clone()).unwrap();
+        let copy = m.expressions.borrow_mut().fresh_copy(subject.clone());
+        let (copy, _) = snapshot(&m, copy).unwrap();
         crate::string_replace::invalidate(&mut m);
         assert!(!crate::branch_facts::ascii_content(&m, &subject));
+        assert!(!crate::branch_facts::ascii_content(&m, &alias));
+        assert!(crate::branch_facts::ascii_content(&m, &copy));
+        m.expressions.borrow_mut().note_string_escape(&copy);
+        assert!(!crate::branch_facts::ascii_content(&m, &copy));
         assert_eq!(m.state.assumptions.get(&saved), Some(&Value::Bool(true)));
     }
 
@@ -233,7 +242,7 @@ mod tests {
         assert!(reads_mutable_text(&arena, &size));
         let sum = arena.apply(PureOp::Add, vec![Value::int(1), size.clone()], Types::INT);
         assert!(text_dependency(&arena, &sum, true));
-        let saved = arena.fresh(Expr::Snapshot { event: 2, value: size, frozen: false }, Types::INT);
+        let saved = arena.fresh(Expr::Snapshot { event: 2, value: size, frozen: false, ascii: false }, Types::INT);
         let sum = arena.apply(PureOp::Add, vec![Value::int(1), saved], Types::INT);
         assert!(!text_dependency(&arena, &sum, true));
     }
@@ -259,7 +268,7 @@ mod tests {
         );
         let live = arena.apply(PureOp::Not, vec![lookup], Types::BOOL);
         assert!(reads_current_heap(&arena, &live));
-        let snapshot = arena.fresh(Expr::Snapshot { event: 0, value: live, frozen: false }, Types::BOOL);
+        let snapshot = arena.fresh(Expr::Snapshot { event: 0, value: live, frozen: false, ascii: false }, Types::BOOL);
         let saved = arena.apply(PureOp::Not, vec![snapshot], Types::BOOL);
         assert!(!reads_current_heap(&arena, &saved));
     }

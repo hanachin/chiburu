@@ -61,6 +61,7 @@ pub(crate) struct Inputs {
     pub(crate) pending: BTreeMap<usize, u64>,
     pub(crate) records: BTreeSet<u64>,
     pub(crate) environments: BTreeSet<u64>,
+    pub(crate) header_plans: BTreeSet<(u64, Rc<str>, bool)>,
     pub(crate) forwarding: BTreeSet<(u64, u64)>,
     pub(crate) objects: BTreeSet<u64>,
     sites: BTreeSet<(u64, u64)>,
@@ -188,6 +189,9 @@ pub(crate) fn objects(ids: &BTreeSet<u64>) {
 }
 pub(crate) fn body(id: u64) { note(|inputs| { inputs.records.insert(id); }); }
 pub(crate) fn environment(id: u64) { note(|inputs| { inputs.environments.insert(id); }); }
+pub(crate) fn header_plan(id: u64, key: &Rc<str>, runtime: bool) {
+    note(|inputs| { inputs.header_plans.insert((id, key.clone(), runtime)); });
+}
 pub(crate) fn forward_environment(owner: u64, callee: u64) {
     note(|inputs| { inputs.forwarding.insert((owner, callee)); });
 }
@@ -357,6 +361,7 @@ impl Inputs {
         outer.inline_policy |= self.inline_policy;
         outer.records.extend(&self.records);
         outer.environments.extend(&self.environments);
+        outer.header_plans.extend(self.header_plans.iter().cloned());
         outer.forwarding.extend(&self.forwarding);
         outer.objects.extend(&self.objects);
         outer.classes.extend(self.classes.iter().cloned());
@@ -380,6 +385,9 @@ impl Inputs {
         self.heap_writes = self.heap_writes.iter().map(|s| s.relink(links)).collect::<Result<_, _>>()?;
         self.records = self.records.iter().map(|&id| links.current(id)).collect::<Result<_, _>>()?;
         self.environments = self.environments.iter().map(|&rid| links.current(rid)).collect::<Result<_, _>>()?;
+        self.header_plans = self.header_plans.iter().map(|(rid, key, runtime)| {
+            Ok((links.current(*rid)?, key.clone(), *runtime))
+        }).collect::<Result<_, &'static str>>()?;
         self.forwarding = self.forwarding.iter().map(|&(a,b)| {
             Ok((links.current(a)?, links.current(b)?))
         }).collect::<Result<_, &'static str>>()?;

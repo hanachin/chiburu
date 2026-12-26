@@ -169,7 +169,11 @@ impl Pass {
         }
         // The activation already carries its bound inputs. Only a lookup
         // during this solve depends on the environment discovery table.
-        self.satisfies_record_reads(recorded, records, &inputs.environments)
+        // A header policy only matters at a call that could have widened
+        // a header. The group's own signature is checked at its boundary.
+        inputs.header_plans.iter().all(|(rid, key, runtime)| {
+            crate::recursive_methods::input_sets::runtime_header(&self.input_sets, *rid, key) == *runtime
+        }) && self.satisfies_record_reads(recorded, records, &inputs.environments, true)
     }
 
     pub(crate) fn satisfies_reads(&self, recorded: &Self, records: &BTreeSet<u64>) -> bool {
@@ -187,10 +191,10 @@ impl Pass {
             && recorded.environment_callers.iter().all(|(callee, callers)| {
                 self.environment_callers.get(callee).is_some_and(|actual| callers.is_subset(actual))
             })
-            && self.satisfies_record_reads(recorded, records, records)
+            && self.satisfies_record_reads(recorded, records, records, false)
     }
 
-    fn satisfies_record_reads(&self, recorded: &Self, records: &BTreeSet<u64>, environments: &BTreeSet<u64>) -> bool {
+    fn satisfies_record_reads(&self, recorded: &Self, records: &BTreeSet<u64>, environments: &BTreeSet<u64>, headers_checked: bool) -> bool {
         self.hash_copy_domains == recorded.hash_copy_domains
             && self.shared_saved_arrays_disabled == recorded.shared_saved_arrays_disabled
             && self.recursive_byte_sharing_disabled == recorded.recursive_byte_sharing_disabled
@@ -201,7 +205,8 @@ impl Pass {
                     && self.fields.same_record(&recorded.fields, id)
                     && self.recursive_saved_exclusions.get(&id) == recorded.recursive_saved_exclusions.get(&id)
                     && self.declined_wide_environment.contains(&id) == recorded.declined_wide_environment.contains(&id)
-                    && self.input_sets.get(&id) == recorded.input_sets.get(&id)
+                    && (self.input_sets.get(&id) == recorded.input_sets.get(&id)
+                        || headers_checked && crate::recursive_methods::input_sets::same_graphs(&self.input_sets, &recorded.input_sets, id))
                     && self.partitions.get(&id) == recorded.partitions.get(&id)
                     && self.early_exception_arguments.get(&id) == recorded.early_exception_arguments.get(&id)
                     && self.field_domains.get(&id) == recorded.field_domains.get(&id)

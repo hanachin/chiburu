@@ -1483,13 +1483,17 @@ pub fn send(
             verify(m, "Integer", "==", false)?;
             (PureOp::Equal, Types::BOOL)
         }
-        "!=" if rt == Types::BYTES
+        // A reader can return either a number or its textual representation.
+        // Use the tagged equality operation only after checking both != and
+        // the == it dispatches to on every possible receiver.
+        "!=" if rt.contains(Types::BYTES) && rt.subset(Types::BYTES.union(Types::INT))
             && args.first().is_some_and(|v| {
-                expr::types(v).is_some_and(|ty| ty.subset(Types::OPTIONAL_BYTES))
+                expr::types(v).is_some_and(|ty| ty.subset(Types::OPTIONAL_BYTES.union(Types::INT)))
             }) =>
         {
             arity(args, 1)?;
             verify(m, "String", "==", false)?;
+            if rt.contains(Types::INT) { verify(m, "Integer", "==", false)?; }
             let mut arena = m.expressions.borrow_mut();
             let equal = arena.apply(PureOp::Equal, values, Types::BOOL);
             return Ok(Some(arena.apply(PureOp::Not, vec![equal], Types::BOOL)));

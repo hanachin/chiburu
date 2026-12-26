@@ -300,6 +300,10 @@ pub(crate) fn projected_field_write<'a>(
     None
 }
 
+pub(crate) fn owned_copy(arena: &expr::Expressions, value: &Value) -> bool {
+    owned_string(arena, value, 0, &[], 0)
+}
+
 fn owned_string(
     arena: &expr::Expressions, value: &Value, first: usize, arguments: &[Value], depth: usize,
 ) -> bool {

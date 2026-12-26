@@ -16,11 +16,15 @@ fn error(class: &str, message: &str) -> Failure {
     Failure::Ruby(Value::error_with_message(class, Value::text(message)))
 }
 
+pub(crate) fn kernel_conversion(selector: &str) -> bool {
+    matches!(selector, "Array" | "Hash" | "String" | "Integer" | "Float")
+}
+
 pub(crate) fn send(
     m: &mut Machine, owner: &str, selector: &str, args: &[Value],
     kw: &[(Value, Value)], implicit: bool, destination: usize,
 ) -> R<Option<Step>> {
-    if !matches!(selector, "Array" | "Hash" | "String" | "Integer" | "Float")
+    if !kernel_conversion(selector)
         || !m.world.ancestor_chain(owner)?.iter().any(|owner| owner == "Kernel")
     {
         return Ok(None);

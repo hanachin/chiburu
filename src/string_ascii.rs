@@ -319,7 +319,21 @@ fn delete(
         return Ok(Some(step));
     }
     let table = Value::Bytes(table.into());
-    if mutable {
+    // A private String keeps its Ruby identity through the alias table.
+    // With no selected character the translation is byte-for-byte identical,
+    // so only a live return value needs to distinguish nil from self.
+    let discard_result = mutable && m.stack.last().is_some_and(|frame| {
+        frame.flow.valid && destination >= frame.record.nlocals
+            && frame.record.instructions.get(frame.pc).is_some_and(|row|
+                row.op == crate::opcode::Opcode::Send && row.args.first() == Some(&(destination as i64))
+                && row.args.get(1).and_then(|i| frame.record.symbols.get(*i as usize)).is_some_and(|n| n == name))
+            && m.register_liveness(frame).is_some_and(|live| live.before.get(frame.pc + 1)
+                .is_some_and(|set| !set.bit(destination as u64)))
+    }) && !crate::string_mutability::shared(m, receiver)
+        && !m.state.world_ivars.contains_key(receiver)
+        && crate::string_mutability::observe_frozen(m, receiver) == Value::Bool(false)
+        && crate::string_replace::owned_copy(&m.expressions.borrow(), receiver);
+    if mutable && !discard_result {
         let test = m.expressions.borrow_mut().intern(
             Expr::TableMatched {
                 value: receiver.clone(),
