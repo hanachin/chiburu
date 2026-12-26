@@ -345,6 +345,11 @@ pub(crate) struct Insertions {
 }
 
 impl Insertions {
+    pub(crate) fn rebind(&mut self, target: impl Fn(usize) -> Option<usize>) -> Option<()> {
+        self.calls = self.calls.iter().copied().map(target).collect::<Option<_>>()?;
+        Some(())
+    }
+
     pub(crate) fn from_body(plan: &crate::plan::Plan, first_expression: usize) -> Option<Self> {
         use crate::plan::{EachNode, Node};
         let mut result = Self::default();

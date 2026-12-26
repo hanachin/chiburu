@@ -32,7 +32,9 @@ impl Staging {
         Ok(())
     }
 
-    fn request(&mut self, query: Json) -> Result<Rc<Json>, Failure> {
+    fn request(&mut self, query: &Json) -> Result<Rc<Json>, Failure> {
+        if crate::load_hints::pending() { return Err("capture interrupted".into()); }
+        crate::load_hints::inputs::opaque();
         let key = query.to_string();
         if let Some(answer) = self.answers.get(&key) {
             return Ok(answer.clone());
@@ -44,6 +46,9 @@ impl Staging {
         let answer: Rc<Json> = Rc::new(
             serde_json::from_str(&line).map_err(|e| format!("invalid partial evaluation response: {e}"))?,
         );
+        if let (Some(load), Some(request)) = (answer.get("load_request"), crate::world::LOAD_REQUEST.get()) {
+            request(load);
+        }
         for table in answer["tables"].as_array().into_iter().flatten() {
             let id = table.as_u64().ok_or("invalid staged table")?;
             if self.observed_tables.contains(&id) {
@@ -182,6 +187,151 @@ fn references_file(m: &Machine, id: u64) -> bool {
     false
 }
 
+// A factory can run on a request object (including a dup) that never
+// existed at capture time. Ask the Box which fields it needs, then satisfy
+// just those reads through normal projection and dependency tracking.
+// Indices are relative to the query, never request heap IDs.
+pub(crate) const PRIVATE_TABLE: &str = "$staged_table";
+
+fn staged_request(m: &mut Machine, receiver: &Value, mut query: Json) -> Result<Rc<Json>, Failure> {
+    let mut objects = vec![receiver.clone()];
+    match receiver {
+        Value::Saved(id) => query["receiver"] = json!({"ref": id}),
+        Value::Local(id) => {
+            query["objects"] = json!([{
+                "class": query["owner"], "fields": {}, "frozen": m.state.frozen.contains(id)
+            }]);
+        }
+        _ => return Err("invalid generator receiver".into()),
+    }
+    loop {
+        let response = m.generated_code.borrow_mut().staging.request(&query)?;
+        let Some(read) = response["need_field"].as_array() else {
+            for index in response["local_tables"].as_array().into_iter().flatten() {
+                let table = objects.get(index.as_u64().ok_or("invalid table index")? as usize)
+                    .ok_or("unknown staged table")?;
+                // All aliases keep pointing at the same table. Its contents
+                // are now private to generation, just like saved memo tables.
+                let object = m.state.heap.get(&table.local()?).ok_or("missing staged table")?;
+                if object.kind != "Hash" {
+                    return Err("invalid staged table".into());
+                }
+                if !object.site.contains_key(PRIVATE_TABLE) {
+                    m.state = m.state.update(table, |object| {
+                        object.site.insert(PRIVATE_TABLE.into(), Value::Bool(true));
+                    })?;
+                }
+            }
+            return Ok(response);
+        };
+        let index = read.first().and_then(Json::as_u64).ok_or("invalid field index")? as usize;
+        let key = read.get(1).and_then(Json::as_str).ok_or("invalid field name")?;
+        if query.get("objects").is_none() || query["objects"][index]["fields"].get(key).is_some() {
+            return Err("invalid repeated generator read".into());
+        }
+        let obj = objects.get(index).ok_or("unknown generator receiver")?;
+        let value = m.resolve(&m.read_ivar(obj, key)?);
+        let field = if let Value::Local(id) = value {
+            let slot = if let Some(slot) = objects.iter().position(|v| v == &value) {
+                slot
+            } else {
+                let object = m.state.heap.get(&id).ok_or("unknown generator object")?;
+                let node = match object.kind.as_str() {
+                    "Instance" => json!({
+                        "class":object.class, "fields":{}, "frozen":m.state.frozen.contains(&id)
+                    }),
+                    "Hash" if object.class == "Hash" && object.pairs.is_empty()
+                        && object.default == Value::Nil && !m.state.frozen.contains(&id)
+                        && !m.state.runtime_hashes.contains_key(&id)
+                        && object.site.keys().all(|k| k == PRIVATE_TABLE) => json!({"table":true}),
+                    _ => return Err(format!("generator needs request-dependent object {key}").into()),
+                };
+                query["objects"].as_array_mut().ok_or("missing generator objects")?.push(node);
+                objects.push(value);
+                objects.len() - 1
+            };
+            json!({"local":slot})
+        } else if let Value::Saved(id) = value {
+            if m.state.world_ivars.contains_key(&value) {
+                return Err(format!("generator needs modified field {key}").into());
+            }
+            json!({"ref":id})
+        } else {
+            literal(m, &value).ok_or_else(|| format!("generator needs request-dependent field {key}"))?
+        };
+        query["objects"][index]["fields"][key] = field;
+    }
+}
+
+fn enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("CHIBURU_STAGE_CALLS").is_some())
+}
+
+// A file-reading factory may get its directory from a chain of ordinary
+// Ruby settings. Only the build host resolves filesystem predicates,
+// recording both present and absent paths as build dependencies.
+pub(crate) fn path_operation(
+    m: &mut Machine, name: &str, args: &[Value], implicit: bool, destination: usize,
+) -> Result<Option<Step>, Failure> {
+    use crate::expr::Encoding;
+    if !enabled() || !matches!((name, args),
+        ("dirname" | "exist?" | "file?" | "directory?", [_])
+        | ("expand_path", [_] | [_, _]) | ("join", [_, ..]))
+    {
+        return Ok(None);
+    }
+    let mut paths = Vec::with_capacity(args.len());
+    for arg in args {
+        let value = m.resolve(arg);
+        let bytes = if let Value::Saved(id) = &value {
+            let obj = &m.world.objects[id];
+            if obj["kind"] != "String" || !obj["singleton_class"].is_null()
+                || obj.get("class").is_some_and(|class| class != "String")
+            {
+                return Ok(None);
+            }
+            let (bytes, mode) = crate::saved::string_content(obj)?;
+            if mode != Encoding::Utf8 { return Ok(None); }
+            bytes
+        } else {
+            let arena = m.expressions.borrow();
+            if arena.encoding(&value) != Some(Encoding::Utf8) { return Ok(None); }
+            let Some(bytes) = arena.literal_bytes(&value) else { return Ok(None) };
+            bytes
+        };
+        let Ok(path) = String::from_utf8(bytes) else { return Ok(None) };
+        if path.contains('\0') { return Ok(None); }
+        paths.push(path);
+    }
+    let predicate = matches!(name, "exist?" | "file?" | "directory?");
+    if predicate && !paths[0].starts_with('/') {
+        return Ok(None);
+    }
+    if name == "expand_path" && (paths[0].starts_with('~') || !paths.last().unwrap().starts_with('/')) {
+        return Ok(None);
+    }
+    // File.join belongs to the pinned Ruby core extension family. Use
+    // the same admission check as the ordinary Ruby implementation.
+    if name == "join" {
+        if crate::reflection::core_extension_body(m, "SingletonClass:File", name, implicit)?.is_none() {
+            return Ok(None);
+        }
+    } else {
+        crate::dynamic::verify(m, "SingletonClass:File", name, implicit)?;
+    }
+    let query = json!({"path_operation":name, "arguments":paths});
+    let response = m.generated_code.borrow_mut().staging.request(&query)?;
+    if predicate {
+        let result = response["value"].as_bool().ok_or("file predicate outside application")?;
+        return crate::arrays::returning(m, Value::Bool(result), destination);
+    }
+    // Reuse the answer, but return a fresh mutable String each time.
+    let path = response["path"].as_str().ok_or("missing staged path")?;
+    let result = m.expressions.borrow_mut().fresh_copy(Value::text(path));
+    crate::arrays::returning(m, result, destination)
+}
+
 pub(crate) fn try_stage(
     m: &mut Machine,
     receiver: &Value,
@@ -189,9 +339,7 @@ pub(crate) fn try_stage(
     args: &[Value],
     dest: usize,
 ) -> Result<Option<Step>, Failure> {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ENABLED.get_or_init(|| std::env::var_os("CHIBURU_STAGE_CALLS").is_some())
-        || !matches!(receiver, Value::Local(_) | Value::Saved(_))
+    if !enabled() || !matches!(receiver, Value::Local(_) | Value::Saved(_))
     {
         return Ok(None);
     }
@@ -218,7 +366,7 @@ pub(crate) fn try_stage(
     };
     let query = json!({"owner":owner, "rid":rid, "factory":name, "arguments":inputs,
                        "consumer":site.name, "keys":keys, "block": site.block != Value::Nil});
-    let response = m.generated_code.borrow_mut().staging.request(query)?;
+    let response = staged_request(m, receiver, query)?;
     if let Some(error) = response["error"].as_str() {
         return Err(format!("partial evaluation: {error}").into());
     }

@@ -3,6 +3,7 @@ use crate::{expr::{Encoding, Types}, machine::{Machine, ReturnTo}, value::Value}
 use std::{collections::{BTreeMap, BTreeSet}, rc::Rc};
 
 pub(crate) fn targets(machine: &Machine) -> BTreeSet<Rc<str>> {
+    crate::load_hints::inputs::throw_targets();
     let mut targets = machine.native_frame.as_ref().map(|frame| frame.throw_targets.clone()).unwrap_or_default();
     targets.extend(machine.stack.iter().filter_map(|frame| match &frame.return_to {
         ReturnTo::Catch(Value::Symbol(tag)) => Some(tag.clone()),
@@ -12,6 +13,7 @@ pub(crate) fn targets(machine: &Machine) -> BTreeSet<Rc<str>> {
 }
 
 pub(crate) fn has_target(machine: &Machine, tag: &str) -> bool {
+    crate::load_hints::inputs::throw_targets();
     machine.stack.iter().rev().any(|frame| matches!(
         &frame.return_to, ReturnTo::Catch(Value::Symbol(name)) if name.as_ref() == tag
     )) || machine.native_frame.as_ref().is_some_and(|frame| frame.throw_targets.contains(tag))

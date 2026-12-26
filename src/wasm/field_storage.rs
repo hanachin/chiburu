@@ -118,8 +118,19 @@ impl Storage {
             }
         }
         if uses.roots.is_empty() { return Self::default(); }
-        for expr in &arena.nodes {
+        for (index, expr) in arena.nodes.iter().enumerate() {
             match expr {
+                // A single-row read (including first) preserves the same
+                // connection as a block parameter. Testing the resulting
+                // pointer for nil/truth does not inspect the Hash layout.
+                Expr::Apply { op: PureOp::ArrayAt, args }
+                    if arena.wire_shape(&args[0]).and_then(|s| s.map_list()).is_some() =>
+                {
+                    uses.element(&args[0], ExprId(index as u32));
+                    uses.escape(&args[1]);
+                }
+                Expr::Apply { op: PureOp::IsNil | PureOp::Truth | PureOp::Not, args }
+                    if matches!(arena.wire_shape(&args[0]), Some(crate::host::Scalar::StringMap(_))) => {}
                 Expr::HashLookup { hash, key, contains } => uses.read(arena, hash, key, *contains),
                 Expr::Iterate { mode: Iteration::Map, array, parameter, body, guard, .. } => {
                     uses.element(array, *parameter);

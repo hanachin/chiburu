@@ -34,6 +34,7 @@ mod hash_delegate_prefix;
 mod runtime_classes;
 pub mod state;
 pub mod value;
+pub mod load_hints;
 pub mod world;
 
 pub mod admission;

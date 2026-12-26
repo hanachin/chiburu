@@ -31,12 +31,28 @@ pub(crate) fn send(
         verify(m, owner, name, implicit)?;
         return returning(m, receiver.clone(), destination);
     }
-    if name == "deconstruct_keys" && (kind == Some("Hash") || expr::types(receiver) == Some(Types::HASH)) {
+    if matches!(name, "deconstruct_keys" | "__pat_values")
+        && m.world.ancestor_chain(owner)?.iter().any(|scope| scope == "Hash")
+    {
         arity(args, keywords, 1)?;
         verify(m, owner, name, implicit)?;
-        return returning(m, receiver.clone(), destination);
+        if name == "deconstruct_keys" {
+            return returning(m, receiver.clone(), destination);
+        }
+        // Pass the deconstructed hash as an argument so core linking keeps
+        // the virtual key? and [] calls, even for a runtime Hash subclass.
+        let entry = "SingletonClass:Hash#__pattern_values";
+        let rid = m.world.snapshot["core_methods"][entry].as_u64()
+            .ok_or("missing Hash pattern helper")?;
+        if let Some(contracts) = &mut m.contracts {
+            contracts.source_variant(&m.world, rid, entry)?;
+        }
+        return Ok(Some(Step::Call(Call {
+            rid, receiver: Value::Class("Hash".into()), args: vec![receiver.clone(), args[0].clone()],
+            closure: Value::Nil, block: Value::Nil, entry: Some(entry.into()), keywords: vec![], destination,
+        })));
     }
-    if kind != Some("Hash") || !matches!(name, "__pat_values" | "__except") {
+    if kind != Some("Hash") || name != "__except" {
         return Ok(None);
     }
     arity(args, keywords, 1)?;
@@ -49,20 +65,6 @@ pub(crate) fn send(
         return Err(crate::conversions::type_error(m, &keys, "Array")?);
     }
     let keys = m.state.object(&keys)?.data.clone();
-    if name == "__pat_values" {
-        let mut values = Vec::with_capacity(keys.len());
-        for key in &keys {
-            let key = m.materialize(key)?;
-            let Some(index) = crate::hash_keys::find(m, receiver, &key)? else {
-                return returning(m, Value::Bool(false), destination);
-            };
-            values.push(m.state.object(receiver)?.pairs[index].1.clone());
-        }
-        let (value, state) = m.state.allocate("Array", "Array", Default::default(), values);
-        m.state = state;
-        return returning(m, value, destination);
-    }
-
     let original = m.state.object(receiver)?.clone();
     let (value, state) = m.state.allocate("Hash", "Hash", Default::default(), vec![]);
     m.state = state;

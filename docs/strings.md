@@ -136,6 +136,8 @@ In `"\xe3\x81"` a three-byte character ends early. `chars` returns one byte at a
 
 Public WIT `string` values require valid UTF-8. A `list<u8>` can carry arbitrary bytes. The matching `app.wasm` and `app.mjs` exchange references through `chiburu:text/v2` with linear memory and through GC fields at frame offsets with WasmGC. Deploy the two files together.
 
+In WasmGC builds for JS, the generated JS holds constant Regexp patterns of at least 128 bytes that round-trip through UTF-8. Each call writes the constant’s index into the frame. The adapter checks the expanded length against the frame limit and gives the service a private copy. Mutating that copy cannot affect another request. Dynamic patterns and non-UTF-8 bytes use the ordinary byte-list path.
+
 | Boundary | Behavior |
 | --- | --- |
 | Rack input | Well-formed JS text values can travel by reference. The [fixed field index](../src/js_request_fields.wat) stores their byte counts during validation. HTTP bodies and values supplied as bytes retain their original bytes. |

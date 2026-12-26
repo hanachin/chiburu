@@ -1,0 +1,2 @@
+CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT NOT NULL, data BLOB, note TEXT) STRICT;
+CREATE TABLE flexible (title TEXT NOT NULL);

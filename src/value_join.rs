@@ -29,6 +29,7 @@ pub(crate) fn stored_string(arena: &expr::Expressions, value: &Value) -> bool {
         Some(Expr::HashReadSlot { .. } | Expr::Snapshot { .. } | Expr::HandlerValue { .. }
             | Expr::NativeValue { field: 0, .. } | Expr::Parameter { .. } | Expr::HostSlot { .. }
             | Expr::RegionValue { field: None, .. } | Expr::Field(_) | Expr::Body
+            | Expr::Apply { op: PureOp::RequestRead { presence: false, .. }, .. }
             | Expr::Encoded { request_input: true, .. }) => true,
         // $to_s returns singleton strings for nil, true and false.
         // Formatting an Integer allocates a new String.

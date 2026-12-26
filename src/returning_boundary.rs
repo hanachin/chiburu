@@ -83,9 +83,15 @@ pub fn select_boundary(
     snapshot: J, baseline: J, prepared_sha256: &str, require_binary: bool, release_global_markers: bool,
     policy: VmPolicy,
 ) -> Result<Output, BoundaryFailure> {
-    let reference = World::new(baseline.clone())?;
-    let (mut world, mut contracts, receiver, binary) =
-        crate::application::admit_entry(snapshot, baseline).map_err(|e| format!("{e:?}"))?;
+    let entry = crate::application::prepare_entry(snapshot, baseline, None).map_err(|e| format!("{e:?}"))?;
+    select_admitted(entry, prepared_sha256, require_binary, release_global_markers, policy)
+}
+
+pub fn select_admitted(
+    entry: crate::application::Admitted, prepared_sha256: &str, require_binary: bool,
+    release_global_markers: bool, policy: VmPolicy,
+) -> Result<Output, BoundaryFailure> {
+    let crate::application::Admitted { mut world, reference, mut contracts, receiver, rack_binary: binary } = entry;
     if ["request_field_names", "required_request_fields", "request_fields_utf8"].iter().any(|key| world.snapshot.get(key).is_some()) {
         return Err("the request field contract requires the static AOT request entry".into());
     }
@@ -339,7 +345,14 @@ fn admit_open_dispatch(
     let missing: Vec<_> = original_core.keys().filter(|key| {
         !core.contains_key(*key) && !(profile.contains_key(*key) && world.snapshot["methods"][*key].is_u64())
     }).collect();
-    let added: Vec<_> = core.keys().filter(|key| !original_core.contains_key(*key)).collect();
+    // File.join and the pattern helper postdate the baseline. Permit only
+    // the complete source families and verify each pinned body below.
+    let file_join = ["SingletonClass:File#join", "SingletonClass:File#__join_paths", "SingletonClass:File#__join_path_end"];
+    let joins = file_join.iter().all(|key| core.contains_key(*key));
+    let added: Vec<_> = core.keys().filter(|key| {
+        !original_core.contains_key(*key) && key.as_str() != "SingletonClass:Hash#__pattern_values"
+            && !(joins && file_join.contains(&key.as_str()))
+    }).collect();
     if !missing.is_empty() || !added.is_empty() {
         return Err(format!("returning core method set changed (missing {missing:?}, added {added:?})"));
     }
@@ -353,7 +366,17 @@ fn admit_open_dispatch(
         let (owner, _) = key.split_once('#').ok_or("core method key")?;
         owners.insert(owner.into());
         let current = id.as_u64().ok_or("core method ID")?;
-        let original = original_core.get(key).and_then(J::as_u64).ok_or("reference core method name")?;
+        if !original_core.contains_key(key) {
+            let expected = sources.snapshot["core_methods"][key].as_u64().ok_or("missing pinned core addition")?;
+            if visibility(world, key) != "public" || world.snapshot["methods"].get(key).is_some() {
+                return Err(format!("returning core addition rebound: {key}"));
+            }
+            source_contracts.body(world, current, expected)
+                .map_err(|e| format!("returning core addition changed: {key}: {e}"))?;
+            facts.push(json!({"extension": "returning core body variant", "method": key}));
+            continue;
+        }
+        let original = original_core[key].as_u64().ok_or("reference core method name")?;
         if let Err(error) = contracts.body(world, current, original) {
             // Source builds can use the original, unlinked helper bodies.
             // Compare the complete pinned child/fixed-call graph in either case.
@@ -378,16 +401,21 @@ fn admit_open_dispatch(
     owners.extend(owners.iter().filter(|name| !name.starts_with("SingletonClass:"))
         .map(|name| format!("SingletonClass:{name}")).collect::<Vec<_>>());
     for owner in owners.iter().filter(|name| world.classes.contains_key(*name)) {
-        // The baseline has no singleton for Encoding until the profile
-        // defines Encoding.name_list. Check its exact parent and mixins.
-        if owner == "SingletonClass:Encoding" && !baseline.classes.contains_key(owner) {
+        // The baseline predates Encoding.name_list and Hash.__pattern_values.
+        // Check both directions of the attachment, parent and mixins.
+        let attachment = match owner.as_str() {
+            "SingletonClass:Encoding" => Some("Encoding"),
+            "SingletonClass:Hash" if core.contains_key("SingletonClass:Hash#__pattern_values") => Some("Hash"),
+            _ => None,
+        };
+        if let Some(attached) = attachment.filter(|_| !baseline.classes.contains_key(owner)) {
             let class = &world.classes[owner];
-            if class["singleton_of"] != "Encoding" || world.classes["Encoding"]["singleton_class"] != *owner
+            if class["singleton_of"] != attached || world.classes[attached]["singleton_class"] != *owner
                 || relation(world, &class["super"])? != "SingletonClass:Object"
                 || ["includes", "prepends", "undefined_methods", "removed_native_methods"].iter()
                     .any(|key| !class[*key].is_null())
             {
-                return Err("returning encoding profile ancestry changed".into());
+                return Err(format!("returning singleton ancestry changed: {owner}"));
             }
         } else {
             same_ancestry(world, baseline, owner)?;

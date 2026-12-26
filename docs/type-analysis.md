@@ -18,11 +18,13 @@ Ruby code can redefine core methods during initialization. In [src/admission.rs]
 | --- | --- |
 | Ruby initialization | [compiler/ruby/build/pipeline.rb](../compiler/ruby/build/pipeline.rb) and the `native_rite.rb` and `native_rite_runtime.rb` files in [compiler/ruby/capture/](../compiler/ruby/capture/) translate instructions from `mrbc` into Ruby and initialize the app inside CRuby's `Ruby::Box`. |
 | Input preparation | [compiler/ruby/capture/preparation.rb](../compiler/ruby/capture/preparation.rb) and related files combine the core and app records. The `snapshot` in `prepared.json` contains initialized objects, classes, methods, closures, bytecode records called IREPs, and request input constraints. |
-| Analysis entry | [build/native_static_pipeline.rb](../build/native_static_pipeline.rb) passes the input and `compiler/ruby/build/native-core-baseline.json` to [src/main.rs](../src/main.rs). Starting at `analyze_with_log` in [src/application.rs](../src/application.rs), the compiler checks core definitions and the entry point, then proceeds through `analyze_passes` and `analyze_entry`. |
+| Analysis entry | [build/native_static_pipeline.rb](../build/native_static_pipeline.rb) passes the input and `compiler/ruby/build/native-core-baseline.json` to [src/main.rs](../src/main.rs). In [src/application.rs](../src/application.rs), `prepare_entry` checks core definitions and the entry point. Then `analyze_admitted` runs `analyze_passes` and `analyze_entry`. |
 | Symbolic execution | [src/machine.rs](../src/machine.rs) steps through instructions. In [src/symbolic.rs](../src/symbolic.rs), `analyze_work` processes paths and builds the control flow and functions in the `Plan` defined in [src/plan.rs](../src/plan.rs). |
 | Code generation | Starting at `lower` in [src/wasm.rs](../src/wasm.rs), the compiler organizes the remaining control flow and lowers the required expressions to Wasm. See [Wasm generation and deployment size](architecture.md#wasm-generation-and-deployment-size) for function sharing and size comparisons. |
 
 Ruby runs top-level gem and application code during [initialization](mruby.md). Rust's `Machine` starts from that state and examines instructions reachable from request handling at build time. No request samples enter type inference.
+
+The compiler releases the input bytes after parsing the JSON. If `--auto` switches from static analysis to the [returning VM boundary](../src/returning_boundary.rs), both paths start from the same validated image. The regexp caches used by static analysis stay local to that attempt.
 
 ### Ruby analysis and Rack I/O
 
@@ -81,6 +83,8 @@ rescue ArgumentError
 end
 ```
 
+The [iterator analysis](../src/arrays.rs) first checks whether a block can be expressed as a value. In this check it keeps branches separate and combines their results with `select`. For example, `words.reverse_each { |word| return word if allowed(word) }` can select the matching string even if `allowed` branches. This keeps temporary stores used for sharing control flow out of the block’s effects.
+
 When an expression cannot describe all the exits of an Array `map`, `collect` or `each` block, the analyzer can build an [ordered loop](../src/host_each.rs). The first analysis identifies writes to objects that already exist at the call site. [Loop state](../src/host_each/carry.rs) gives captured locals and instance variables slots for scalar values. Writes to an object captured at initialization belong to the current request. Aliases of an initially empty Array or Hash can share a single runtime collection.
 
 Suppose `writer.saved = s` in a block creates `@saved` for the first time. The loop carries the value and the presence of the field separately. Both an empty input and an assignment of `nil` leave a read of `@saved` returning `nil`. Only the assignment makes `instance_variable_defined?` return `true`. Every alias of the receiver uses the same slots.
@@ -99,6 +103,8 @@ A `native` function in [src/recursive_methods.rs](../src/recursive_methods.rs) i
 2. **Decide whether calls can share a function.** The `compatible` check and the comparison of argument `kinds` cover the IREP and entry position, receiver state, argument kinds and arity, environment, exception context, and nonlocal exits. Even for arguments of the same class, a saved object's ID can affect the result.
 3. **Stabilize recursive results.** When recursion widens the possible normal returns or exceptions, the analyzer revisits the body. The fixed point is reached when both stop growing. [src/native_admission.rs](../src/native_admission.rs) checks dependencies including callees. Incomplete discovery results stay out of the emitted program.
 
+Suppose `reader.choose(env)` reads `env["PATH_INFO"]` and `settings[:enabled]`. If `settings` returns `@settings`, a small plain Hash with Symbol keys, the analyzer records the path `["@settings", ":enabled"]`. Nested lookups can lead to another Hash or a Ruby object. Paths that reach the same object share a node, including back edges in cyclic structures. Reading an unexamined key requests a new path. A confirmed miss supplies `nil`. Adding the key or changing its value supplies a new input at the next call. Unread values do not become function arguments. This projection requires a verified built-in `Hash#[]`. Writes and enumeration use the caller’s view of the Hash.
+
 The analyzer retries locally when it can supply missing information there. When changes to function boundaries or shared representations invalidate the assumptions of a pass, `analyze_passes` starts again from the entry point. [src/recursive_methods/restart.rs](../src/recursive_methods/restart.rs) checks dependencies to determine which groups of functions remain reusable. [src/pure_summaries.rs](../src/pure_summaries.rs) reuses results of calls proven free of side effects.
 
 ### Which callers need another analysis?
@@ -109,9 +115,29 @@ The [worklist](../src/recursive_methods/dependencies.rs) records the readers of 
 
 The observed result includes returns, exceptions, nonlocal exits, environment keys, cell requirements and forwarded writes. For string encodings and frozen status in the shared heap, the analyzer records each query, its answer and its readers. A change to heap facts triggers one check per distinct query. A changed answer wakes its readers even when the writer returns the same result. The analyzer also checks shared assumptions such as expression metadata and function identities. Bodies remain private until convergence and validation of their callees.
 
+A [load during analysis](../src/load_hints/inputs.rs) can change definition numbers and call order. The analyzer [rebinds references](../src/recursive_methods/restart/relocate.rs) to verified definitions, shared input expressions and previously restored callees. An unverified dependency causes the group to be analyzed again.
+
+If two specializations inline the same method, both depend on its definition. The innermost group records each distinct read and passes the set to its caller when it finishes. Even a discarded result can influence a decision in the caller, so its reads still propagate. Each enclosing group determines independently whether a callee lies outside its boundary.
+
+During a load, groups share comparison data for definitions and saved objects within one image and one mapping of definition numbers. Each group still checks its own dependencies, including inlined calls, child bytecode and failed constant or method lookups.
+
+When [restoring a body](../src/plan.rs), adjacent exits that share an environment table or heap under the same renaming can share its translated form. If a branch updated an object, the analyzer checks its contents again even when its local ID is unchanged. Expression checkpoints share immutable descriptions of array and hash element types. Updating an expression's types replaces its description and leaves earlier checkpoints intact.
+
+The analyzer checks [specialization decisions](../src/recursive_methods/restart/projections.rs) for the argument and field combinations the group actually queried. It adds newly recorded refusals once, after validation. If the per-method limit can affect a decision, it checks the entire history for that method.
+
+The call signature includes the keys passed from the request environment (`env`). If analysis of the body also queried the required keys, the analyzer checks those answers too. When a body only writes string facts, it can replay the writes on a destination that still contains all the original facts, preserving additional encodings and aliases.
+
+A leaf can be reused under a different `catch` if it never queried a target or issued a `throw`. If the caller has modified additional objects since initialization, the analyzer checks that the leaf did not read them, including reads folded into constants.
+
+A caller can register a function before the worklist reaches it. A nested group that observed the initial result can rejoin the enclosing solve if exactly one unvisited sibling has the same input contract. An intermediate result cannot substitute for that initial state. The analyzer checks the complete call graph again before keeping a group across a load and before code generation.
+
+The verbose build log separates reuse of decoded bytecode (`capture_records`), results of pure calls (`capture_source_proofs`) and complete groups (`capture_bodies`). In `capture_bodies`, `decisions.restored` counts successful group restorations. The counts for changed numbering (`relocated`) and references to earlier restored bodies (`rebound_callees`) can overlap. The `staged_siblings` counter records restorations that leave an unvisited callee on the enclosing worklist. The `visits_saved_by_record` map attributes the skipped analysis work to each group’s root method. These counts measure compiler work. Wasm execution is measured separately.
+
 A caller may need an additional field after analyzing several children. A [local retry](../src/recursive_methods/retry.rs) can retain multiple completed groups in the same pass. For a call across groups, the referenced function must still occupy the same slot with the same incarnation. A dependency on a provisional parent prevents replay. Retention requires at least 1,024 instruction visits and an expression range of at most 32,768 entries per group.
 
 On reaching the call again, the analyzer checks argument types, field layout, exception context, dispatch, admission decisions for the methods consulted, and heap and expression facts. For older strings, it checks escape status only where the child inspected it. A match restores the heap facts established by the child and builds the call with the current arguments and write destinations. A mismatch triggers ordinary analysis.
+
+Restoring a group skips the [iterations of a self-recursive call](../src/recursive_methods/transitions.rs) that would otherwise prepare later passes. The analyzer keeps input and output pairs for the exact published body, indexed by its position in the group. It binds each pair to the new definition and rechecks the input summary and dependencies at the point of use. Each solve still starts with an unknown result. A replacement body occupying the same slot cannot inherit those pairs.
 
 ### Evaluating the known part of a call
 
@@ -528,6 +554,9 @@ For Rack middleware and Sinatra filters, the analyzer inspects the Ruby method b
 | [Conditional `items[i] = []`](../src/block_reuse/conditional_array.rs) | The local array index is known, intervening calls have no effects, and temporary registers are dead at the join | Share the continuation by selecting the original reference or a fresh empty array |
 | [A method creating and editing a string](../src/recursive_methods.rs) | Every exit leaves the input string unchanged and each return gives a private string or `nil` | Share one conversion function across callers |
 | [A method returning an array](../src/recursive_methods.rs) | All paths returning an array have the same known storage layout | Read the elements of a `split` result directly. For a shared mutable array, follow its header to the current elements |
+| [`consume(*fields(text), suffix)`](../src/machine.rs) | The caller needs the individual elements to build its arguments | Keep the producer inline when sharing its result would hide those elements. An immediate send with a standalone splat can use the shared array directly |
+| [A request reader calling `parse(input)`](../src/recursive_methods.rs) | The receiver holds only the request environment and `nil`. Analysis checks which fields the calls use and which effects can cross the function boundary | Share the composition across callers and pass the current inputs on each call |
+| [A handler accessing a Hash subclass through another object](../src/instance_projection.rs) | Sharing the handler would force a local Hash subclass without its own runtime representation into a general table | Keep the call inline so later lookups and iteration can use the known entries |
 | [A block accumulating repeated keys in a Hash](../src/host_each.rs) | The Hash starts empty. Every write stores a string, `nil` or a fresh array of those values. Every append preserves that element type. | A non-array read from the same Hash can supply a scalar when the next occurrence creates an array. The [heap shape](../src/heap_regions.rs) also lets a later `join` consume the array. |
 
 In [methods that check several arguments](../src/call_prefix/guards.rs), some branches are decidable before the string contents are known. For example, a [regular expression search](../compiler/ruby/chiburu/lib/core/parity/regexp.rb) starting at position 0 is in bounds even for an empty string, and `string[0, 0].bytesize` is 0. The analyzer replaces each string argument with a distinct unknown string and follows the path using its usual instruction semantics.
@@ -611,11 +640,15 @@ A join can preserve a type without preserving a value. For example, if each path
 
 [src/handler_flow.rs](../src/handler_flow.rs) suspends paths arriving at an exception handler while it looks for compatible paths to merge. Repeated merge attempts reuse a projection that drops dead registers and unreachable objects. The original state remains available for resumption. Two paths reaching the same handler can reference different objects, so each suspended path owns its projection and discards it when a merge changes its state.
 
+The routes to a handler may have observed different array elements or Hash entries. The analyzer keeps only facts justified on every incoming path. It still checks the store, live registers and exception context before sharing the handler.
+
 ## Measuring analysis work
 
 Set `CHIBURU_NATIVE_ANALYSIS_PROFILE` to a file path to keep the `passes` array even on failure. The `retry_change` field identifies the sharing or projection policy changed for the next attempt. Visits include work spent analyzing rejected callbacks. If a later attempt runs out of budget, the diagnostic preserves the first admission refusal.
 
 A smaller partition can take more work to discover. The [work ledger](../src/convergence.rs) in `native_admission.work` counts every entry pass, including retries and optional replays even when the compiler discards the result. `work_attempts` gives the breakdown by pass. `analysis_instruction_visits` covers only the selected pass.
+
+Each source load starts a new ledger. The manifest contains `native_admission.work` for the last linked image, while `native_body_reuse.restart_hits` counts hits in the selected pass. To compare all completed passes across loads, sum `instruction_visits` in the verbose log's `pass_end` events. To include attempts interrupted by a source load, sum `instruction_visits` in `pass_profile` events with `phase` set to `admission`. Completed passes appear in both event streams, so adding the totals would count them twice. Use `capture_bodies` to see which groups were reused across loads.
 
 In the selected pass, `native_body_reuse.dependency_edges` counts registrations of provisional reads, including replacements. `changed_summaries` counts invalidated observations. Set `CHIBURU_STATIC_NATIVE_REUSE=0` to run full rounds and disable native replay across retries and passes.
 

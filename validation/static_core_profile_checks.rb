@@ -105,6 +105,48 @@ module StaticCoreProfileChecks
     RUBY
   end
 
+  def self.check_composed_request_reads
+    cases = [['/plain', '', nil], ['/present', '', 'other'], ['/error', '', 'raise']]
+    StaticRackChecks.compare('composed-request-reads', cases, oracle: :cruby, body: <<~'RUBY')
+      class Reader
+        def initialize(env); @env = env; end
+        def input; @env['HTTP_X_SHIFT']; end
+        def parse(text)
+          raise ArgumentError if text == 'raise'
+          text ? [text, 'set'] : []
+        end
+        def result; parse(input)[0]; end
+      end
+
+      def call(env)
+        reader = Reader.new(env)
+        begin
+          before = reader.result.to_s
+        rescue ArgumentError
+          before = 'rescued'
+        ensure
+          env['HTTP_X_SHIFT'] = 'changed'
+        end
+        [200, {}, [before, '/', reader.result.to_s]]
+      end
+    RUBY
+  end
+
+  def self.check_splat_continuation
+    StaticRackChecks.compare('splat-with-trailing-argument', [['', ''], ['/x', 'v']], oracle: :cruby, body: <<~'RUBY')
+      def fields(text)
+        return [text, 'empty'] if text.empty?
+        [text, 'full']
+      end
+      def format_fields(first, second, last)
+        [200, {}, [first, '/', second, '/', last]]
+      end
+      def call(env)
+        format_fields(*fields(env['QUERY_STRING'].to_s), 'end')
+      end
+    RUBY
+  end
+
   def self.check_captured_reader
     StaticRackChecks.compare('captured-reader', [['/one', ''], ['/沖縄', '']], oracle: :cruby, body: <<~'RUBY')
       setting = 'first'
@@ -688,6 +730,28 @@ module StaticCoreProfileChecks
       end
     APP
 
+    StaticRackChecks.compare('reverse-joined-predicate', [['a,b,c', ''], ['a,z', ''], ['x', ''], ['', '']],
+                             oracle: :cruby, body: <<~'APP') do |manifest|
+      class Reader
+        ALLOWED = %w[a b].freeze
+        def allowed(word)
+          word if ALLOWED.include?(word)
+        end
+        def choose(env)
+          env['PATH_INFO'].to_s.split(',').reverse_each do |word|
+            return word if allowed(word)
+          end
+          'none'
+        end
+      end
+      def call(env)
+        [200, {}, [Reader.new.choose(env)]]
+      end
+    APP
+      stats = manifest.fetch('native_admission').fetch('extended_continuation_join')
+      raise 'iterator forced replay' if stats.fetch('replayed_separate_paths')
+    end
+
     StaticRackChecks.compare('reverse-protocol', cases, oracle: :cruby, body: <<~'APP')
       def choose(words)
         words.reverse_each { |word| return word if word == 'b' }
@@ -750,6 +814,8 @@ module StaticCoreProfileChecks
     check_source_return_continuation
     check_guarded_store
     check_forwarded_environment_reads
+    check_composed_request_reads
+    check_splat_continuation
     check_saved_hash_index
     check_optional_call_prefix
     check_forwarded_reader

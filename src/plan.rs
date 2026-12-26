@@ -589,72 +589,82 @@ fn state_uses_loop(state: &State, labels: &BTreeMap<LoopId, LoopId>) -> bool {
 }
 
 fn rename_state(state: &mut State, labels: &BTreeMap<LoopId, LoopId>) {
-    let rename = |mut value: Value| {
-        rename_value(&mut value, labels);
-        value
-    };
-    state.env = state
-        .env
-        .iter()
-        .map(|(k, v)| (rename(k.clone()), rename(v.clone())))
-        .collect();
-    state.capture_cells = state
-        .capture_cells
-        .iter()
-        .map(|(k, v)| (*k, rename(v.clone())))
-        .collect();
-    state.runtime_arrays = state.runtime_arrays.iter().map(|(id, value)| (*id, rename(value.clone()))).collect();
-    state.runtime_hashes = state.runtime_hashes.iter().map(|(id, value)| (*id, rename(value.clone()))).collect();
-    state.world_ivars = state
-        .world_ivars
-        .iter()
-        .map(|(key, ivars)| {
-            (
-                rename(key.clone()),
-                ivars
-                    .iter()
-                    .map(|(k, v)| (k.clone(), rename(v.clone())))
-                    .collect(),
-            )
-        })
-        .collect();
-    state.env_presence = state
-        .env_presence
-        .iter()
-        .map(|(k, v)| (rename(k.clone()), rename(v.clone())))
-        .collect();
-    state.aliases = state
-        .aliases
-        .iter()
-        .map(|(k, v)| (rename(k.clone()), rename(v.clone())))
-        .collect();
-    state.assumptions = state
-        .assumptions
-        .iter()
-        .map(|(k, v)| (rename(k.clone()), rename(v.clone())))
-        .collect();
-    state.code = state.code.iter().map(|step| {
-        let value = rename(step.value().clone());
-        if &value == step.value() { step.clone() } else { value.into() }
-    }).collect();
-    state.frozen_bytes = state.frozen_bytes.iter().cloned().map(rename).collect();
-    state.frozen_arrays = state.frozen_arrays.iter().cloned().map(rename).collect();
-    state.escaped_bytes = state.escaped_bytes.iter().cloned().map(rename).collect();
-    state.forbidden_saved_reads.rename(rename);
-    for (_, object) in state.heap.iter_mut() {
-        let object = std::rc::Rc::make_mut(object);
-        for v in object
-            .ivars
-            .values_mut()
-            .chain(object.data.iter_mut())
-            .chain(object.site.values_mut())
-        {
-            rename_value(v, labels);
+    state_mapper(|v| rename_value(v, labels))(state);
+}
+
+// A single renaming applies to all exits of a plan. Keep one pair of
+// states so that branches sharing a persistent table also share its image.
+// An equal but distinct input is still visited, including all nested values.
+pub(crate) fn state_mapper(map: impl Fn(&mut Value)) -> impl FnMut(&mut State) {
+    let mut last: Option<Box<(State, State)>> = None;
+    move |state| {
+        let before = state.clone();
+        let rename = |mut value: Value| {
+            map(&mut value);
+            value
+        };
+        macro_rules! remap {
+            ($field:ident, $item:expr) => {
+                if !before.$field.is_empty() {
+                    if let Some((_, prior)) = last.as_deref().filter(|(old, _)| old.$field.ptr_eq(&before.$field)) {
+                        state.$field = prior.$field.clone();
+                    } else {
+                        let next = before.$field.iter().map($item).collect();
+                        if before.$field != next { state.$field = next; }
+                    }
+                }
+            };
         }
-        for (k, v) in &mut object.pairs {
-            rename_value(k, labels);
-            rename_value(v, labels);
+        let pair = |(k, v): (&Value, &Value)| (rename(k.clone()), rename(v.clone()));
+        remap!(env, pair);
+        remap!(env_presence, pair);
+        remap!(aliases, pair);
+        remap!(assumptions, pair);
+        remap!(exception_pointers, pair);
+        remap!(exception_causes, pair);
+        let local = |(id, v): (&u64, &Value)| (*id, rename(v.clone()));
+        remap!(capture_cells, local);
+        remap!(runtime_arrays, local);
+        remap!(runtime_hashes, local);
+        remap!(world_ivars, |(key, ivars)| (
+            rename(key.clone()),
+            ivars.iter().map(|(k, v)| (k.clone(), rename(v.clone()))).collect(),
+        ));
+        remap!(frozen_bytes, |v| rename(v.clone()));
+        remap!(frozen_arrays, |v| rename(v.clone()));
+        remap!(escaped_bytes, |v| rename(v.clone()));
+        state.forbidden_saved_reads.rename(rename);
+        if !state.code.is_empty() {
+            state.code = state.code.iter().map(|step| {
+                let value = rename(step.value().clone());
+                if &value == step.value() { step.clone() } else { value.into() }
+            }).collect();
         }
-        rename_value(&mut object.default, labels);
+
+        if let Some((_, prior)) = last.as_deref().filter(|(old, _)| old.heap.ptr_eq(&before.heap)) {
+            state.heap = prior.heap.clone();
+        } else {
+            for (&id, object) in &before.heap {
+                let next = if let Some((_, prior)) = last.as_deref().filter(|(old, _)| {
+                    old.heap.get(&id).is_some_and(|v| Rc::ptr_eq(v, object))
+                }) {
+                    prior.heap[&id].clone()
+                } else {
+                    let mut next = (**object).clone();
+                    for v in next.ivars.values_mut().chain(&mut next.data).chain(next.site.values_mut()) {
+                        map(v);
+                    }
+                    for (k, v) in &mut next.pairs {
+                        map(k);
+                        map(v);
+                    }
+                    map(&mut next.default);
+                    if next == **object { continue; }
+                    Rc::new(next)
+                };
+                if !Rc::ptr_eq(object, &next) { state.heap.insert(id, next); }
+            }
+        }
+        last = Some(Box::new((before, state.clone())));
     }
 }

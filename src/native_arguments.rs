@@ -9,7 +9,7 @@ use crate::{
 };
 use std::rc::Rc;
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Shape {
     // A non-nil tail of the sole exception parameter. The pointer already
     // carries this chain. Only its caller knows the concrete field types.

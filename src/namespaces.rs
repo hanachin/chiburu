@@ -252,7 +252,7 @@ pub(crate) fn class_text<'a>(world: &'a crate::world::World, mut class: &'a str,
 }
 
 pub(crate) fn local(m: &mut Machine, scope: &str, name: &str, qualified: bool) -> R<Option<Value>> {
-    let Some(raw) = m.world.constant(scope, name, qualified)? else { return Ok(None) };
+    let Some(raw) = m.world.read_constant(scope, name, qualified)? else { return Ok(None) };
     if raw["request_constant"] == true {
         return m.state.world_ivars.get(&Value::Class(scope.into())).and_then(|row| row.get(&slot(name)))
             .cloned().map(Some).ok_or_else(|| "request constant value missing".into());

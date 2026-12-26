@@ -151,7 +151,8 @@ pub(crate) fn restore_projection(
     };
     for field in &parts[1..] {
         let Value::Symbol(name) = field else { return Err("invalid projected result path".into()) };
-        current = state.object(current)?.ivars.get(name.as_ref()).ok_or("missing projected result field")?;
+        current = crate::projection_reads::field_value(state.object(current)?, name)
+            .ok_or("missing projected result field")?;
     }
     Ok(current.clone())
 }

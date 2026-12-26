@@ -55,10 +55,14 @@ pub(crate) fn alphabet(arena: &Expressions, value: &Value, depth: usize) -> Opti
         return None;
     };
     match arena.nodes.get(id.0 as usize)? {
-        Expr::MatchCapture { alphabet, .. } | Expr::TranslateAscii { alphabet, .. } => {
+        Expr::MatchCapture { alphabet, .. } | Expr::TranslateAscii { alphabet, .. }
+        | Expr::RegionValue { alphabet, .. } => {
             alphabet.as_deref().cloned()
         }
-        Expr::Copy { value } | Expr::KnownBytes { value, .. } => alphabet(arena, value, depth + 1),
+        Expr::Copy { value } | Expr::KnownBytes { value, .. } | Expr::Snapshot { value, .. } =>
+            alphabet(arena, value, depth + 1),
+        Expr::Select { yes, no, .. } if *no == Value::Nil && expr::types(value) == Some(Types::BYTES) => alphabet(arena, yes, depth + 1),
+        Expr::Select { yes, no, .. } if *yes == Value::Nil && expr::types(value) == Some(Types::BYTES) => alphabet(arena, no, depth + 1),
         Expr::Encoded { value, encoding, .. } => {
             let alphabet = alphabet(arena, value, depth + 1)?;
             (*encoding == Encoding::Utf8

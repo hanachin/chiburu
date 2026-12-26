@@ -68,6 +68,9 @@ pub(crate) struct Projection {
     pub(crate) class: String,
     pub(crate) graph: crate::projection_reads::Graph,
     pub(crate) object_inputs: bool,
+    // The sole Ruby argument is the same request environment that the
+    // isolated body reconstructs from the learned key demands.
+    pub(crate) environment_argument: bool,
     pub(crate) field: Option<String>,
 }
 
@@ -97,7 +100,7 @@ impl Projection {
             &machine.state, &call.receiver, pass.fields.paths(call.rid),
             |value| crate::recursive_methods::projected_field(machine, value),
         )?;
-        Some((Self { class: receiver.class.clone(), graph, field: Some(binding.field.clone()), object_inputs: false }, binding, arguments))
+        Some((Self { class: receiver.class.clone(), graph, field: Some(binding.field.clone()), object_inputs: false, environment_argument: false }, binding, arguments))
     }
 
     pub(crate) fn array_result_mode() -> &'static str {
@@ -166,7 +169,8 @@ impl Projection {
                 Some((kind, actual))
             },
         )?;
-        Some((Self { class: receiver.class.clone(), graph, field: None, object_inputs }, arguments))
+        Some((Self { class: receiver.class.clone(), graph, field: None, object_inputs,
+            environment_argument: call.args == [Value::Environment] }, arguments))
     }
 
     pub(crate) fn observe(
@@ -235,6 +239,21 @@ pub(crate) fn prepare_fields(
     'path: for path in paths {
         let path = path.as_ref();
         let (field, parents) = path.split_last().ok_or("empty source field path")?;
+        if path.iter().any(|part| part.starts_with(':')) {
+            // Selected Hash edges are read-only. Retain the complete
+            // caller state for writes through any of their aliases.
+            if domains.contains_key(path) {
+                return Err("write through a projected Hash needs the caller".into());
+            }
+            let mut owner = receiver;
+            for part in path {
+                machine.check_projected_field(owner, part, false)?;
+                let Ok(object) = machine.state.object(owner) else { break };
+                let Some(next) = crate::projection_reads::field_value(object, part) else { break };
+                owner = next;
+            }
+            continue;
+        }
         let mut owner = receiver;
         for name in parents {
             machine.check_projected_field(owner, name, false)?;
@@ -261,9 +280,20 @@ pub(crate) fn prepare_fields(
         let Some(written) = domains.get(path) else {
             if let Some(value @ Value::Local(_)) = binding {
                 if machine.state.object(&value).is_ok_and(|object| matches!(object.kind.as_str(), "Array" | "Hash")) {
+                    if crate::projection_reads::request_symbol_hash(&machine.state, &value) {
+                        continue;
+                    }
                     let subclass = machine.state.object(&value).is_ok_and(|object| object.kind == "Hash"
                         && object.class != "Hash" && crate::runtime_hashes::native_receiver(machine, &value).is_none());
                     let (_, pending) = if subclass {
+                        // A nested Hash can outlive the projected method, for
+                        // example when a handler edits a reply returned by
+                        // its caller. Promoting it here erases exact keys and
+                        // values from every later lookup and enumeration.
+                        // Keep the call inline until storage is already shared.
+                        if !parents.is_empty() {
+                            return Err("nested Hash receiver needs the caller's exact entries".into());
+                        }
                         crate::fresh_result::share_hash_receiver(machine, &value)?
                             .ok_or("source Hash receiver needs shared storage")?
                     } else {
@@ -421,5 +451,33 @@ impl Bindings {
 impl Binding {
     pub(crate) fn store(&self, state: &State, result: Value) -> Result<State, String> {
         state.write(&self.receiver, &self.field, result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::World;
+
+    #[test]
+    fn nested_hash_subclass_keeps_its_local_entries_until_shared() {
+        let snapshot = serde_json::json!({
+            "classes": {"Object": {"id": 1}}, "methods": {}, "objects": [], "ireps": []
+        });
+        let mut m = Machine::new(World::new(snapshot).unwrap()).unwrap();
+        let (map, state) = m.state.allocate("Labels", "Hash", Default::default(), vec![]);
+        let (item, state) = state.allocate("Item", "Instance", Default::default(), vec![]);
+        let (owner, state) = state.allocate("Owner", "Instance", Default::default(), vec![]);
+        m.state = state.write(&item, "@labels", map.clone()).unwrap()
+            .write(&owner, "@item", item.clone()).unwrap();
+        let nested = vec!["@item".to_string(), "@labels".to_string()];
+        let prepare = |m: &mut Machine, target: &Value, path: &[String]| {
+            prepare_fields(m, target, [path], &mut vec![], &Default::default())
+        };
+        assert!(prepare(&mut m, &owner, &nested).is_err());
+        assert!(m.state.object(&map).is_ok());
+        assert_eq!(prepare(&mut m, &item, &nested[1..]).unwrap().len(), 1);
+        assert!(m.state.runtime_hashes.contains_key(&map.local().unwrap()));
+        assert!(prepare(&mut m, &owner, &nested).unwrap().is_empty());
     }
 }

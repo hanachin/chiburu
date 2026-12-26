@@ -48,6 +48,11 @@ pub(crate) struct Writes {
 }
 
 impl Writes {
+    pub(crate) fn rebind(&mut self, target: impl Fn(usize) -> Option<usize>) -> Option<()> {
+        for (id, _) in &mut self.calls { *id = target(*id)?; }
+        Some(())
+    }
+
     fn write(&mut self, target: &Value, bindings: &Bindings<'_>) -> Option<()> {
         match bindings.origin(target) {
             Origin::Argument(slot) => { self.arguments.insert(slot); }

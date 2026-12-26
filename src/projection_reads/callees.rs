@@ -226,6 +226,7 @@ impl Inputs {
             }
         }
         if let Some(key) = self.environment {
+            crate::load_hints::inputs::environment(rid);
             if let Entry::Vacant(entry) = pass.environment.entry(rid) {
                 entry.insert(crate::request_environment::Keys::from([(key, (false, None))]));
                 pass.revision += 1;

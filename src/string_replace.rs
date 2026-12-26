@@ -425,7 +425,9 @@ pub(crate) fn invalidate(m: &mut Machine) {
     };
     // Earlier scalar results occupy their own slots. A fresh predicate or a
     // lookup using a mutable String as key must be checked against new bytes.
-    m.state.assumptions.retain(|test, _| !crate::request_environment::is_text_fact(test) && !sensitive(test));
+    m.state.assumptions.retain(|test, _| !crate::request_environment::is_text_fact(test)
+        && !matches!(test, Value::Record(name, _) if name.as_ref() == "observed-ascii")
+        && !sensitive(test));
     m.state.aliases.retain(|test, _| !sensitive(test));
     m.iterator_hash_reads.forget_string_reads();
 }

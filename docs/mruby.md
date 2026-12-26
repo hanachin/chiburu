@@ -135,6 +135,14 @@ This form takes a single UTF-8 string containing only instance method definition
 
 The generated Ruby runs class definitions, inheritance and method calls on CRuby. Chiburu associates constant reads and object changes with the original instructions. It saves classes, methods, closures and object references in the IR. Sinatra route declarations run at this stage.
 
+During initialization, [source mapping](../compiler/ruby/capture/native_source.rb) uses the line table from `mrbc -g` to translate generated Ruby frames when code calls `caller` or `caller_locations`. This lets an inheritance hook discover the file that defines a subclass, even across source files. The mapping also covers files linked by a later autoload. For transpiled methods and blocks, `Method#source_location`, `UnboundMethod#source_location` and `Proc#source_location` report where the referenced body was defined. A `Method` obtained before a redefinition keeps its original location. Native frames and code created by `eval` can differ from a direct CRuby backtrace.
+
+When the arguments are known UTF-8 strings, the build can evaluate `File.dirname`, `File.join` and `File.expand_path` without reading the filesystem. Expansion requires an absolute path or absolute base directory and cannot depend on the build user's home directory. The resulting path can guide a template lookup at build time.
+
+At request time, `File.join` can combine dynamic strings, including a flat array of path components. For example, Sinatra builds an absolute redirect from a request host and an article path. Wasm joins the bytes, preserves the separators Ruby would keep and checks for NUL bytes and incompatible encodings in argument order.
+
+For a known absolute UTF-8 path under the entry file’s directory, Chiburu can also evaluate `File.exist?`, `File.file?` and `File.directory?` at build time. The path must be normalized and cannot traverse a symlink below that directory. Chiburu checks these answers again before reusing a build. The deployed Worker uses the answers from the build and has no access to the build filesystem.
+
 C extensions loaded during initialization stay on the build machine. For example, a build-time call to `OpenSSL::Digest::SHA256.hexdigest` can leave a string in the saved state. If request handling calls the same method, Rust selects a compatible Wasm implementation. Support for native state and methods depends on the extension. Only build trusted code because `Ruby::Box` allows filesystem and network access.
 
 Rust takes the initialized state and instructions in `prepared.json`. It uses values already known at build time, such as the route table, while retaining the operations needed for runtime inputs such as URLs and request bodies. On the static AOT path, Workers handle requests with the generated Wasm.

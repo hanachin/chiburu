@@ -128,6 +128,7 @@ pub(crate) struct Emitter<'a> {
     constants: HashMap<Value, u32>,
     frozen_literals: FrozenLiterals,
     request_index: Option<request_index::Index>,
+    computed_fields: bool,
     input_fields: HashMap<(std::rc::Rc<Vec<u8>>, Encoding), usize>,
     frame_files: Option<crate::frame_files::Files>,
     live: BTreeSet<u32>,
@@ -284,6 +285,8 @@ impl<'a> Emitter<'a> {
             constants: HashMap::new(),
             frozen_literals: FrozenLiterals::default(),
             request_index: request_index::Index::new(&arena),
+            computed_fields: arena.nodes.iter().any(|node| matches!(node,
+                Expr::Apply { op: PureOp::RequestRead { .. }, .. })),
             input_fields: HashMap::new(),
             frame_files: crate::frame_files::enabled().then(Default::default),
             live: BTreeSet::new(),
@@ -398,9 +401,23 @@ impl<'a> Emitter<'a> {
         self.value(table)
     }
 
-    pub(crate) fn projected_keys(&mut self, list: &Value) -> R<Vec<u32>> {
-        let Some(keys) = self.storage.fields(list) else { return Ok(Vec::new()); };
-        keys.to_vec().into_iter().map(|bytes| self.constant(&Value::Bytes(bytes.into()))).collect()
+    pub(crate) fn projected_keys(&mut self, slot: &crate::host::Slot) -> R<Vec<u32>> {
+        let keys = self.storage.fields(&slot.value).unwrap_or_default().to_vec();
+        let mut addresses = Vec::new();
+        if let Some(map) = slot.kind.map_list() {
+            // Require the whole-program proof that no alias can mutate
+            // these rows. The build driver retries with ordinary Hashes.
+            if !map.columns.is_empty() && keys.is_empty() {
+                return Err("row contract requires read-only projection".into());
+            }
+            for column in &map.columns {
+                addresses.push(self.constant(&Value::text(&column.key))?);
+            }
+        }
+        for key in keys {
+            addresses.push(self.constant(&Value::Bytes(key.into()))?);
+        }
+        Ok(addresses)
     }
 
     fn constant(&mut self, v: &Value) -> R<u32> {
@@ -585,6 +602,9 @@ impl<'a> Emitter<'a> {
                 let Some(slot) = layout.slot(&key) else { return Ok(Some("(i32.const 0)".into())) };
                 let offset = layout.offset(slot, self.js_target);
                 format!("(call $lookup (i32.add (global.get $table)(i32.const {offset}))(i32.const {}))", encoding as u32)
+            } else if self.computed_fields {
+                let name = self.value(&Value::Bytes(key.clone()))?;
+                format!("(call $read_field {name}(i32.const {}))", encoding as u32)
             } else {
                 // Keep just the low bits for the largest possible mask
                 // (two slots per field, at most 4096 fields).
@@ -1984,10 +2004,18 @@ impl<'a> Emitter<'a> {
                     PureOp::Equal => format!("(call $bool {})", self.text_equal(&args[0], &args[1], a, &b)),
                     PureOp::Truth => format!("(call $bool (call $truth {a}))"),
                     PureOp::Not => format!("(call $bool (i32.eqz (call $truth {a})))"),
+                    PureOp::RequestRead { encoding, presence } => {
+                        if presence {
+                            format!("(call $bool (i32.ne (call $read_field {a}(i32.const -1))(i32.const 0)))")
+                        } else {
+                            format!("(call $read_field {a}(i32.const {}))", encoding as u32)
+                        }
+                    }
                     PureOp::IsNil => format!("(call $bool (i32.eqz {a}))"),
                     PureOp::ToString => format!("(call $to_s {a})"),
                     PureOp::SymbolText => format!("(call $symbol_text {a})"),
                     PureOp::Concat => format!("(call $concat {a} {b})"),
+                    PureOp::PathJoin => format!("(call $path_join {a} {b})"),
                     PureOp::Add | PureOp::Subtract | PureOp::Multiply | PureOp::GuardedMultiply => format!(
                         "(call $integer ({} (i64.load offset=8 {a})(i64.load offset=8 {b})))",
                         match op {
@@ -3891,13 +3919,17 @@ fn lower_with_facts<'a>(
     let successor_table = e.needs_string_successor.then(crate::string_transforms::successor_table);
     let case_bytes: usize = case_tables.iter().flatten().copied().chain(successor_table.as_deref())
         .map(|bytes| bytes.len().next_multiple_of(8)).sum();
+    if e.computed_fields {
+        e.needs_runtime_hashes = true;
+        e.host_functions.push_str(include_str!("request_reads.wat"));
+    }
     let needs_views = e.needs_split_views || e.needs_runtime_hashes || e.needs_table_substitution || e.needs_byte_substitution
         || e.needs_request_body
         || has_constructor
         || e.host_functions.has_constructor();
     // Check each constrained field on its bounded wire span before any app or
     // host call. Absent entries never visit this code; empty values still do.
-    let js_request_fields = e.js_target && (e.js_strings || !e.input_fields.is_empty());
+    let js_request_fields = e.js_target && (e.js_strings || !e.input_fields.is_empty() || e.computed_fields);
     e.js_strings = js_request_fields;
     let mut request_field_checks = Code::new();
     let request_index = e.request_index.clone();

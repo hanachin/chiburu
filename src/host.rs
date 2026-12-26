@@ -326,6 +326,7 @@ fn output(
     operation: &str,
     codec: ReplyCodec,
     field: &str,
+    args: &[WireArgument],
 ) -> Result<Value, Failure> {
     if schema["kind"] != "record" {
         let optional_object = codec == ReplyCodec::OptionalObject;
@@ -334,7 +335,8 @@ fn output(
         } else if optional_object || owner == "Host::JSON" && operation == "parse-value" {
             Scalar::JsonValue(0)
         } else if let Some(layout) = schema.get("row_map") {
-            let map = crate::row_map::RowMap::parse(layout)?;
+            let mut map = crate::row_map::RowMap::parse(layout)?;
+            map.specialize(owner, operation, field, args)?;
             // The Wasm decoder fills each Hash directly, bypassing Ruby []=.
             for encoding in map.string_encodings() {
                 crate::heap_strings::store_unfrozen(m, crate::heap_strings::Slot::Hash, Some(encoding));
@@ -376,7 +378,7 @@ fn output(
             for (key, schema) in schema["fields"].as_object().ok_or("Host record schema")? {
                 pairs.push((
                     Value::text(key),
-                    output(m, schema, event, out, owner, operation, codec, key)?,
+                    output(m, schema, event, out, owner, operation, codec, key, args)?,
                 ))
             }
             let (v, state) = m.state.allocate("Hash", "Hash", Default::default(), vec![]);
@@ -616,11 +618,12 @@ pub(crate) fn invocation(
         &operation,
         codec,
         "",
+        &input,
     )?;
     let failure = &op["result"]["args"][1];
     let (error_start, error) = if failure["kind"] == "record" {
         let start = outputs.len();
-        let error = output(m, failure, event, &mut outputs, owner, &operation, ReplyCodec::Wit, "")?;
+        let error = output(m, failure, event, &mut outputs, owner, &operation, ReplyCodec::Wit, "", &[])?;
         if start == 0 || start == outputs.len() {
             return Err("typed Host result needs nonempty arms".into());
         }

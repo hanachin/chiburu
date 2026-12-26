@@ -11,13 +11,15 @@ cargo build --locked --bin chiburu-analysis
 export CHIBURU_ANALYSIS="${CHIBURU_ANALYSIS:-$PWD/target/debug/chiburu-analysis}"
 unset PREPARED
 
-if APP="$here/fixed_dispatch.rb" BUILD_DIR="$root/fixed" ruby -rrake -e 'Rake.application.run' -- static:release; then
+# Exercise both policy refusals even when static analysis can finish
+# these programs before they would reach the VM boundary.
+if CHIBURU_NATIVE_ANALYSIS_TOTAL_BUDGET=1 APP="$here/fixed_dispatch.rb" BUILD_DIR="$root/fixed" ruby -rrake -e 'Rake.application.run' -- static:release; then
   echo "expected the normal release to refuse the fixed selector" >&2
   exit 1
 fi
 rg -F "VM operations require a request-dependent method selector" "$root/fixed/static/compile.log"
 
-if APP="$here/../returning-arrays/core_scope.rb" BUILD_DIR="$root/array_only" ruby -rrake -e 'Rake.application.run' -- static:release; then
+if CHIBURU_NATIVE_ANALYSIS_TOTAL_BUDGET=1 APP="$here/../returning-arrays/core_scope.rb" BUILD_DIR="$root/array_only" ruby -rrake -e 'Rake.application.run' -- static:release; then
   echo "expected the normal release to refuse the array-only VM" >&2
   exit 1
 fi

@@ -288,7 +288,8 @@ pub(crate) fn merge(handler: usize, arrivals: &[&Machine]) -> Option<(Machine, V
     let expressions = &arrivals.first()?.expressions;
     if arrivals.len() < 2 { return None; }
     let start = expressions.borrow().nodes.len();
-    let result = merge_inner(handler, arrivals, start as u32);
+    let result = merge_inner(handler, arrivals, start as u32)
+        .filter(|_| concrete::private_activations(arrivals));
     if result.is_none() && expressions.borrow().nodes.len() > start {
         expressions.borrow_mut().truncate(start);
     }
@@ -337,7 +338,7 @@ fn merge_inner(handler: usize, arrivals: &[&Machine], event: u32) -> Option<(Mac
     }
     let mut shared = machines.remove(0);
     for other in machines {
-        if !shared.same_handler_continuation(&other) || shared.state != other.state
+        if !shared.join_handler_facts(&other) || shared.state != other.state
             || shared.stack.last()?.registers != other.stack.last()?.registers
         {
             return None;

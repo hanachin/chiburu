@@ -1,4 +1,4 @@
-import {readFile} from "node:fs/promises";
+import {schema} from "./blog_schema.mjs";
 import {createRequire} from "node:module";
 import {createInterface} from "node:readline";
 
@@ -17,7 +17,6 @@ const mf = new Miniflare(convertV4MiniflareOptions({
 
 try {
   const db = await mf.getD1Database("DB");
-  const schema = await readFile(new URL("migrations/0001_create_posts.sql", blog), "utf8");
   await db.exec(schema.trim().replaceAll("\n", " "));
   for await (const line of createInterface({input: process.stdin})) {
     const {database, sql, params, action} = JSON.parse(line);

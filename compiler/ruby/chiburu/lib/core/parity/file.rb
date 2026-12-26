@@ -1,6 +1,56 @@
 # Pure path calculations needed by portable libraries. File.open is a narrow
 # initialization-only host bridge; other filesystem access remains unavailable.
 class File
+  def self.join(*parts)
+    __join_paths(parts, [])
+  end
+
+  def self.__join_paths(parts, parents)
+    return ''.b if parts.empty?
+
+    path = nil
+    parts.each do |part|
+      if part.__core_type(Array)
+        depth = 0
+        while depth < parents.length
+          raise ArgumentError, 'recursive array' if parents[depth].equal?(part)
+          depth += 1
+        end
+        part = __join_paths(part, parents + [part])
+      elsif !part.__core_type(String)
+        part = part.__send__(:to_path) if part.respond_to?(:to_path, true)
+        unless part.__core_type(String)
+          raise TypeError, 'no implicit conversion into String' unless part.respond_to?(:to_str, true)
+          part = part.__send__(:to_str)
+          raise TypeError, 'no implicit conversion into String' unless part.__core_type(String)
+        end
+      end
+      raise ArgumentError, 'string contains null byte' if part.include?("\0")
+
+      if path.nil?
+        path = part.dup
+      else
+        # A leading separator replaces the previous run of separators.
+        # Otherwise preserve that run or insert one when it is missing.
+        if part.getbyte(0) == 47
+          path = path.byteslice(0, __join_path_end(path))
+        elsif path.getbyte(-1) != 47
+          path = path + File::SEPARATOR
+        end
+        path = path + part
+      end
+    end
+    path
+  end
+
+  def self.__join_path_end(path)
+    length = path.bytesize
+    while length > 0 && path.getbyte(length - 1) == 47
+      length -= 1
+    end
+    length
+  end
+
   def self.basename(path,*suffix_arguments)
     raise ArgumentError, 'wrong number of arguments' if suffix_arguments.length>1
     suffix_given=suffix_arguments.length==1

@@ -8,13 +8,16 @@ use crate::{
 };
 use std::{cell::RefCell, collections::{BTreeMap, BTreeSet, HashMap}, rc::Rc};
 
+pub(crate) mod capture;
+use capture::Source;
+
 const LIMIT: usize = 24;
 const PROBE_LIMIT: u64 = 2048;
 const PROBE_ATTEMPTS: usize = 128;
 const PROBE_KEYS: usize = 2048;
 const COLLECTION_LIMIT: usize = 2048;
 
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Argument {
     ReceiverIndependent,
     Scalar(Value),
@@ -32,7 +35,7 @@ pub(crate) struct Summaries {
     independent_enabled: Option<bool>,
     independent_stats: Stats,
     independent_rejections: BTreeMap<&'static str, usize>,
-    results: HashMap<(u64, Argument, Vec<Argument>), Option<Value>>,
+    results: HashMap<capture::NarrowKey, Option<(Value, Option<Rc<Source>>)>>,
     saved: HashMap<u64, Option<Vec<u64>>>,
     pub(crate) predicates: HashMap<(u64, String), Option<Rc<crate::read_predicates::Predicate>>>,
     pub(crate) predicate_hits: usize,
@@ -68,6 +71,7 @@ fn stable(m: &Machine, id: u64) -> bool {
     let mut cache = m.pure_summaries.borrow_mut();
     let nodes = cache.saved.entry(id).or_insert_with(|| crate::saved_argument::qualify(&m.world.objects, id));
     nodes.as_ref().is_some_and(|nodes| nodes.iter().all(|id| {
+        crate::load_hints::inputs::object(*id);
         let value = Value::Saved(*id);
         !m.state.aliases.contains_key(&value) && !m.state.world_ivars.contains_key(&value)
             && !m.state.forbidden_saved_reads.contains(&value)
@@ -114,18 +118,24 @@ fn narrow_result(m: &mut Machine, call: &Call, visits: &mut u64) -> Option<Value
     {
         let mut cache = m.pure_summaries.borrow_mut();
         if let Some(result) = cache.results.get(&key).cloned() {
-            cache.hits += u64::from(result.is_some());
-            return result;
+            let (value, source) = result?;
+            Source::forward(source.as_ref());
+            cache.hits += 1;
+            return Some(value);
         }
         if cache.results.len() >= 512 {
             return None;
         }
     }
-    let result = prove(m, call, visits);
-    m.pure_summaries
-        .borrow_mut()
-        .results
-        .insert(key, result.clone());
+    let (result, source) = match capture::narrow(&m.world, &key) {
+        Some((result, source)) => (Some(result), Some(source)),
+        None => Source::record(&m.world, call.rid, visits, |work| prove(m, call, work), Option::is_some),
+    };
+    if let (Some(value), Some(source)) = (&result, &source) {
+        Source::forward(Some(source));
+        capture::save_narrow(&key, value, source);
+    }
+    m.pure_summaries.borrow_mut().results.insert(key, result.clone().map(|value| (value, source)));
     result
 }
 
@@ -216,6 +226,7 @@ struct Stats {
 
 #[derive(Clone, Debug)]
 struct Proof {
+    source: Option<Rc<Source>>,
     value: Value,
     reads: Rc<Dependencies>,
     source_ireps: BTreeSet<u64>,
@@ -356,9 +367,15 @@ fn independent_result(m: &mut Machine, call: &Call, visits: &mut u64) -> Result<
             // against the caller below. The per-pass attempt order is unchanged.
             let reusable = stable_dispatch(m);
             let published = reusable.then(|| m.pure_summaries.borrow().published.clone());
-            let prior = published.as_ref().and_then(|proofs| proofs.borrow().get(&key).cloned());
+            let prior = published.as_ref().and_then(|proofs| {
+                proofs.borrow().get(&key).cloned().or_else(|| capture::independent(&m.world, &key))
+            });
             let reused = prior.is_some();
-            let result = prior.map_or_else(|| probe(m, call, &key, visits), Ok);
+            let result = prior.map_or_else(|| {
+                let (result, source) = Source::record(&m.world, call.rid, visits,
+                    |work| probe(m, call, &key, work), Result::is_ok);
+                result.map(|proof| Proof { source, ..proof })
+            }, Ok);
             let mut cache = m.pure_summaries.borrow_mut();
             cache.independent_stats.probe_instruction_visits += *visits - before;
             match result {
@@ -367,10 +384,12 @@ fn independent_result(m: &mut Machine, call: &Call, visits: &mut u64) -> Result<
                     if reused {
                         cache.independent_stats.reused_probes += 1;
                         cache.independent_stats.reused_probe_visits += proof.visits;
-                    } else {
-                        if let Some(published) = published {
-                            let mut proofs = published.borrow_mut();
-                            if proofs.len() < PROBE_KEYS { proofs.insert(key.clone(), proof.clone()); }
+                    }
+                    if let Some(published) = published {
+                        let mut proofs = published.borrow_mut();
+                        if proofs.len() < PROBE_KEYS {
+                            capture::save_independent(&key, &proof);
+                            proofs.entry(key.clone()).or_insert_with(|| proof.clone());
                         }
                     }
                     cache.independent.insert(key, Candidate::Proved(proof.clone()));
@@ -385,6 +404,7 @@ fn independent_result(m: &mut Machine, call: &Call, visits: &mut u64) -> Result<
             }
         }
     };
+    Source::forward(proof.source.as_ref());
     if !proof.reads.permits(m) {
         m.pure_summaries.borrow_mut().independent_stats.context_misses += 1;
         return Err("source summary: saved dependency changed");
@@ -480,7 +500,7 @@ fn probe(entry: &Machine, call: &Call, signature: &Signature, visits: &mut u64) 
         return Err("observable state or effects");
     }
     let reads = Dependencies::finish(&mut m, reads).ok_or("missing projection capture")?;
-    Ok(Proof { value, reads: Rc::new(reads), source_ireps, facts: m.world.facts, visits: m.counts.instructions })
+    Ok(Proof { source: None, value, reads: Rc::new(reads), source_ireps, facts: m.world.facts, visits: m.counts.instructions })
 }
 
 type ProbeReads = im_rc::HashSet<Value>;

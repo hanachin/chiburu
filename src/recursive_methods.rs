@@ -21,7 +21,7 @@ mod dependencies;
 pub(crate) mod input_sets;
 pub(crate) use callback_inputs::entry_key;
 pub(crate) mod partitions;
-mod restart;
+pub(crate) mod restart;
 mod transitions;
 mod retry;
 
@@ -634,7 +634,7 @@ impl BodyConditions {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct RejectedProjection {
+pub(crate) struct RejectedProjection {
     record: u64,
     entry: Option<String>,
     projection: Option<Projection>,
@@ -1318,6 +1318,8 @@ pub(crate) fn projected_field(m: &Machine, input: &Value) -> Option<(Kind, Value
     Some((kind, value))
 }
 
+const SOURCE_SIGNATURE_LIMIT: usize = 128;
+
 fn formal(m: &Machine, kind: &Kind) -> (ExprId, Value) {
     let mut arena = m.expressions.borrow_mut();
     let (encoding, valid) = match kind {
@@ -1438,6 +1440,18 @@ fn value_producer(m: &Machine, call: &Call) -> Option<Target> {
     if !m.value_producers || !matches!(call.receiver, Value::Saved(_) | Value::Class(_)) {
         return None;
     }
+    // The splat consumes the individual objects, including their aliases.
+    // A runtime collection signature would erase the element layout and
+    // force the entire entry to retry without collection producers.
+    if m.stack.last().is_some_and(|frame| {
+        frame.record.instructions.get(frame.pc + 1).is_some_and(|next| {
+            next.op == crate::opcode::Opcode::ArrayConcat
+                && next.args.first().is_some_and(|&base| base + 1 == call.destination as i64
+                    && !frame.packs_shared_array(frame.pc + 1, base as usize))
+        })
+    }) {
+        return None;
+    }
     let record = m.records.get(&call.rid)?;
     let flow = m.flow_for(record);
     let shape = flow.producer_shape.get_or_init(|| producer_shape(record)).as_ref()?;
@@ -1545,6 +1559,7 @@ fn active_exception_argument(m: &Machine, args: &[Value], active: &Value) -> Opt
 /// Build an isolated boundary by retrying only when a source operation
 /// requests an additional header or a shared mutable binding.
 fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation>, Failure> {
+    if request_environment::has_overlay(m) { return Ok(None); }
     use crate::opcode::Opcode;
     let Some(record) = m.records.get(&call.rid) else { return Ok(None) };
     let active = crate::control_context::active(&m.stack);
@@ -1561,11 +1576,33 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
     // select between several other readers, on different branches.
     // Analyze such choices once, even for a short forwarding method, and
     // discover the actual fields from the sends made on each path.
-    let delegated = eligible && m.native_frame.is_none() && call.args.is_empty() && !writes_receiver
+    // A reader built inside another request method can have the same
+    // environment as an entry-level wrapper. Forward missing inputs to
+    // the parent signature just like the other projected readers below.
+    let delegated = eligible && call.args.is_empty() && !writes_receiver
         && receiver.is_some_and(|o| o.ivars.values().any(|v| v == &Value::Environment)
             && o.ivars.values().all(|v| matches!(v, Value::Environment | Value::Nil)))
-        && record.instructions.iter().filter(|i| i.op == Opcode::SendSelfZero).nth(1).is_some()
-        && record.instructions.iter().any(|i| crate::flow::conditional(&i.op));
+        && (record.instructions.iter().filter(|i| i.op == Opcode::SendSelfZero).nth(1).is_some()
+            && record.instructions.iter().any(|i| crate::flow::conditional(&i.op))
+            // A composed reader like parse(authority)[0] can fan out in
+            // either callee before reducing the result to a single field.
+            // The ordinary isolated-body proof still checks every effect.
+            || record.instructions.windows(2).any(|pair| {
+                pair[0].op == Opcode::SendSelfZero && pair[1].op == Opcode::SendSelf
+                    && matches!(pair[1].args.as_ref(), [base, _, 1]
+                        if pair[0].args.first().is_some_and(|slot| *slot == base + 1))
+            }));
+    // A request reader may take the environment as its sole argument
+    // instead of retaining it in an instance variable. Preserve the
+    // implicit argument in the projection signature, without passing
+    // a heap object or any fields the body does not read.
+    let reader = eligible && receiver.is_some() && !writes_receiver
+        && call.args == [Value::Environment] && record.instructions.len() > 8
+        && !record.instructions.iter().any(|ins| ins.op == Opcode::GetIvar)
+        && record.instructions.iter().any(|ins| matches!(ins.op, Opcode::GetIndex | Opcode::GetIndexZero)
+            || ins.op == Opcode::Send && matches!(ins.args.as_ref(), [_, method, 1]
+                if record.symbols.get(*method as usize).is_some_and(|s| s == "[]")));
+    let delegated = delegated || reader;
     let projected = eligible && (delegated || inputs.is_some() || receiver.is_some_and(|object| {
         Projection::array_result(m, call, record, object)
             || record.instructions.iter()
@@ -1588,6 +1625,7 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
     // binding. Inline short protected methods with the caller's actual
     // bindings, retaining normal Ruby rescue and ensure handling.
     if projected && inputs.is_none() && !writes_receiver && !delegated && record.instructions.len() > 8 {
+        crate::load_hints::inputs::inline_policy();
         if let Some(reads) = &m.native_dependencies {
             reads.borrow_mut().projected_inline = true;
         }
@@ -1647,6 +1685,7 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
         let owner = m.recursive_methods.borrow().functions[frame.function].rid;
         m.native_admission.borrow_mut().forward_environment(owner, call.rid);
     }
+    crate::load_hints::inputs::environment(call.rid);
     let (mut keys, mut field_domains) = {
         let admission = m.native_admission.borrow();
         (admission.environment.get(&call.rid).cloned().unwrap_or_default(),
@@ -1782,6 +1821,7 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
             // nil and request-environment bindings on small receivers. These
             // values require no Wasm argument. The compact pass uses the
             // learned read set, including ordinary discovery of omitted fields.
+            crate::load_hints::inputs::inline_policy();
             if admission.used_discovery_inlining && !admission.compact_request_methods {
                 if let Ok(object) = candidate.state.object(&call.receiver) {
                     if object.ivars.len() <= 4 {
@@ -1965,7 +2005,9 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
         if let Some(invocation) = invoke_with(m, call, target)? {
             let mut pass = m.native_admission.borrow_mut();
             pass.value_producers_used = true;
-            if pass.producer_site_hints.is_some() && pass.dirty && !pass.compact_request_methods && m.native_frame.is_none() {
+            let observe_producer = pass.producer_site_hints.is_some() && pass.dirty && m.native_frame.is_none();
+            if observe_producer { crate::load_hints::inputs::inline_policy(); }
+            if observe_producer && !pass.compact_request_methods {
                 if let (Some(frame), Some(Value::Dynamic { id, types })) = (m.stack.last(), &invocation.result) {
                     if types.contains(Types::NIL) && types.contains(crate::heap_regions::COLLECTIONS) {
                         m.last_collection_producer = Some((*id, (frame.record.id, frame.pc, call.rid)));
@@ -2105,7 +2147,8 @@ fn invoke_with_encoding(
     let string_producer = matches!(target, Target::StringProducer(..)) || assignment.is_some();
     let value_producer = matches!(target, Target::ValueProducer(..));
     let throw_targets = crate::native_transfers::targets(m);
-    let source_arity = if projected_environment { call.args.len() } else { 0 };
+    let implicit_environment = matches!(&target, Target::ProjectedEnvironment(p, ..) if p.environment_argument);
+    let source_arity = if projected_environment && !implicit_environment { call.args.len() } else { 0 };
     let mut environment_inputs = Vec::new();
     let mut environment_seeds = Vec::new();
     let mut field_arguments = Vec::new();
@@ -2142,7 +2185,7 @@ fn invoke_with_encoding(
     let mut exception_pointers = Vec::new();
     let mut caller_cause = None;
     let mut store_shape = None;
-    for (index, value) in call.args.iter().filter(|_| !environment || projected_environment).enumerate() {
+    for (index, value) in call.args.iter().filter(|_| !environment || projected_environment && !implicit_environment).enumerate() {
         let tuple = projected_environment.then(|| exception_array(m, &call.args, index)).flatten().cloned();
         if let Some(error) = tuple.as_ref().or_else(|| crate::native_arguments::exception(value).then_some(value)) {
             let keep_codes = sharing == ExceptionSharing::KnownCases && tuple.is_some();
@@ -2343,6 +2386,7 @@ fn invoke_with_encoding(
                 && f.projection.as_ref().zip(projection.as_ref()).is_some_and(|(formal, actual)|
                     formal.class == actual.class && formal.field == actual.field
                     && formal.object_inputs == actual.object_inputs
+                    && formal.environment_argument == actual.environment_argument
                     && formal.graph.accepts_cells(&actual.graph, m, &args[field_inputs.clone()], |slot, domain| {
                         f.parameters.get(field_inputs.start + slot).is_some_and(|&id| f.cell_demands.permits(id, domain))
                     })))
@@ -2434,7 +2478,6 @@ fn invoke_with_encoding(
         // independent methods from being emitted. Event IDs impose the
         // application-wide representation limit. Every build still charges
         // the common analysis work budget.
-        const SOURCE_SIGNATURE_LIMIT: usize = 128;
         let signature_limit = {
             let registry = m.recursive_methods.borrow();
             registry.functions.len() >= crate::return_region::NATIVE_EVENT_FUNCTIONS
@@ -2460,7 +2503,9 @@ fn invoke_with_encoding(
                 excluded_objects: excluded_objects.clone(),
             };
             let registry = m.recursive_methods.borrow();
-            if signature_limit || registry.rejected_projections.contains(&signature)
+            if signature_limit { return Ok(None); }
+            crate::load_hints::inputs::projection(&signature);
+            if registry.rejected_projections.contains(&signature)
                 || registry.rejected_projections.iter().filter(|rejected| rejected.record == call.rid)
                     .nth(SOURCE_SIGNATURE_LIMIT - 1).is_some()
             {
@@ -3109,18 +3154,26 @@ fn build(caller: &mut Machine, first: usize) -> Result<(), Failure> {
     if cache.as_ref().is_some_and(|cache| {
         cache.borrow().entry.as_ref().is_some_and(|entry| entry.restore(caller))
     }) {
+        crate::load_hints::inputs::opaque();
         caller.expressions.borrow_mut().scope = outer_scope;
         return Ok(());
+    }
+    let mut extension = restart::Extension::begin(caller, first);
+    if let Some(item) = &mut extension {
+        if item.restore(caller, first) {
+            caller.expressions.borrow_mut().scope = outer_scope;
+            return Ok(());
+        }
     }
     let entry = cache.as_ref().and_then(|_| RestartEntry::begin(caller));
     let local = reuse.then(|| retry::Capture::start(caller, first)).flatten();
     let previous_reads = caller.restart_reads.clone();
     let previous_admission_reads = caller.restart_admission_reads.clone();
     let previous_array_domain_read = caller.restart_array_domain_read.clone();
-    if entry.is_some() || checkpoint.is_some() || local.is_some() {
+    if entry.is_some() || checkpoint.is_some() || local.is_some() || extension.is_some() {
         caller.restart_reads = Some(Rc::new(RefCell::new(BTreeMap::new())));
     }
-    if checkpoint.is_some() || local.is_some() {
+    if checkpoint.is_some() || local.is_some() || extension.is_some() {
         caller.restart_admission_reads = Some(Rc::new(RefCell::new(BTreeSet::from([record]))));
         caller.restart_array_domain_read = Some(Rc::new(std::cell::Cell::new(false)));
     }
@@ -3129,14 +3182,21 @@ fn build(caller: &mut Machine, first: usize) -> Result<(), Failure> {
     caller.recursive_methods.borrow_mut().solving = was_solving;
     let charged = caller.recursive_methods.borrow().visits.saturating_sub(visits);
     let array_domain = caller.restart_array_domain_read.as_ref().is_some_and(|read| read.get());
-    if let Some(capture) = local {
+    let forward = extension.is_some() || local.is_some();
+    let source = if local.is_some() && extension.is_some() { crate::load_hints::inputs::current() } else { None };
+    if let Some(extension) = extension {
+        extension.end(caller, charged, result.is_ok());
+    }
+    if forward {
         if let Some(outer) = &previous_reads {
             outer.borrow_mut().extend(&*caller.restart_reads.as_ref().unwrap().borrow());
         }
         if let Some(outer) = &previous_admission_reads {
             outer.borrow_mut().extend(&*caller.restart_admission_reads.as_ref().unwrap().borrow());
         }
-        capture.finish(caller, charged, result.is_ok());
+    }
+    if let Some(capture) = local {
+        capture.finish(caller, charged, result.is_ok(), source);
     }
     if let Some((cache, input)) = groups.zip(checkpoint).filter(|_| result.is_ok()) {
         let decision = cache.borrow_mut().groups.store(caller, input, charged, restart::Reads::recorded(caller));
@@ -3491,7 +3551,11 @@ fn analyze_body(
         }
     }
     let mut args = if f.environment {
-        if f.projection.is_some() { f.arguments[..f.source_arity].to_vec() } else { vec![Value::Environment] }
+        if f.projection.as_ref().is_none_or(|p| p.environment_argument) {
+            vec![Value::Environment]
+        } else {
+            f.arguments[..f.source_arity].to_vec()
+        }
     } else {
         f.arguments[..projection_offset].to_vec()
     };
@@ -3500,7 +3564,7 @@ fn analyze_body(
     let environment_learning = f.environment
         .then(|| Rc::new(RefCell::new(request_environment::DemandBatch::new(id))));
     let mut exception_arrays = vec![];
-    for (argument, kind) in args.iter_mut().zip(&f.kinds) {
+    for (argument, kind) in args.iter_mut().zip(&f.kinds).take(if f.environment { f.source_arity } else { usize::MAX }) {
         if let Kind::InstanceArgument(index) = kind {
             *argument = projection_formal.as_ref().ok_or("missing object argument graph")?.reference(*index);
         } else if matches!(kind, Kind::ExceptionArray(_)) {
@@ -4262,7 +4326,7 @@ mod tests {
             &[vec!["@child".into(), "@absent".into()]], |_| None).unwrap();
         let (receiver, formal) = graph.bind(&mut m.state, 1, 0, &args);
         let nested = m.state.object(&receiver).unwrap().ivars["@child"].clone();
-        let projection = Projection { class: "Node".into(), graph, object_inputs: false, field: Some("@out".into()) };
+        let projection = Projection { class: "Node".into(), graph, object_inputs: false, environment_argument: false, field: Some("@out".into()) };
         m.native_frame = Some(Frame {
             function: 0, cell_demands: Default::default(), receiver: None, arguments: args,
             distinct_exception_roots: false, trace: Value::Nil, first_local: 0, first_expression: 0,
@@ -4349,7 +4413,7 @@ mod tests {
         let (graph, _) = crate::projection_reads::Graph::capture(
             &machine.state, &receiver, [], |_| None,
         ).unwrap();
-        let projection = Projection { class: "App".into(), graph, object_inputs: false, field: None };
+        let projection = Projection { class: "App".into(), graph, object_inputs: false, environment_argument: false, field: None };
         let shape = |class: &str| Shape::Concrete {
             class: class.into(), encoding: None, frozen: false, message: true, trace: true, cause: None,
         };

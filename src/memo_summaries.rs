@@ -209,7 +209,10 @@ pub(crate) fn result(m: &mut Machine, call: &Call, visits: &mut u64) -> Option<O
             { return None; }
             let hits = cache.calls.hits();
             let mut probe = m.summary_probe(PROBE_LIMIT);
-            let summary = Summary::prove(&mut probe, call, &key, &mut cache.calls).map(Rc::new);
+            let (summary, source) = record_inputs(&mut probe, call.rid, |probe| {
+                Summary::prove(probe, call, &key, &mut cache.calls)
+            });
+            let summary = summary.map(|summary| Rc::new(Summary { source, ..summary }));
             *visits += probe.counts.instructions;
             cache.work += probe.counts.instructions;
             if summary.is_some() && cache.calls.hits() > hits { cache.shared_entries.insert(key.rid); }
@@ -221,6 +224,7 @@ pub(crate) fn result(m: &mut Machine, call: &Call, visits: &mut u64) -> Option<O
         cache.misses += 1;
         return None;
     }
+    if hit { crate::load_hints::inputs::inherit(summary.source.as_deref()); }
     cache.control.branches += summary.control.branches;
     cache.control.joins += summary.control.joins;
     cache.resumes += usize::from(matches!(summary.exit, Exit::Resume { .. }));
@@ -232,8 +236,21 @@ pub(crate) fn result(m: &mut Machine, call: &Call, visits: &mut u64) -> Option<O
     Some(summary.apply(m, &actuals))
 }
 
+// A memo may have been filled before its first use in a native group.
+// A hit must carry the same source reads as running the probe in place.
+fn record_inputs<T>(probe: &mut Machine, rid: u64, run: impl FnOnce(&mut Machine) -> T)
+    -> (T, Option<Box<crate::load_hints::inputs::Inputs>>)
+{
+    use crate::load_hints::inputs;
+    if !crate::load_hints::tracking(&probe.world) { return (run(probe), None); }
+    inputs::start(rid, usize::MAX);
+    let result = run(probe);
+    (result, Some(Box::new(inputs::finish())))
+}
+
 #[derive(Debug)]
 struct Summary {
+    source: Option<Box<crate::load_hints::inputs::Inputs>>,
     reads: Dependencies,
     residual: bool,
     control: Control,
@@ -340,7 +357,7 @@ impl Summary {
         if &m.state != initial { return None; }
         let reads = Dependencies::finish(m, reads)?;
         graph.verify_writes(&reads)?;
-        Some(Self { reads, residual, control, exit, graph })
+        Some(Self { source: None, reads, residual, control, exit, graph })
     }
 
     fn apply(&self, m: &mut Machine, actuals: &[Value]) -> Outcome {

@@ -149,7 +149,7 @@ pub(crate) fn class_union_test(
     else {
         return Ok(None);
     };
-    if types.0.count_ones() < 2 {
+    if types.0.count_ones() < 2 && *types != Types::BOOL {
         return Ok(None);
     }
     for (domain, _, owner) in m.world.runtime_classes.clone().iter() {
@@ -579,7 +579,7 @@ pub fn send(
         };
         return Ok(Some(value));
     }
-    if let ("==" | "eql?", [other]) = (name, args) {
+    if let ("==" | "eql?" | "!=", [other]) = (name, args) {
         // Native String equality requires a String. Integer equality can also
         // accept numeric classes, while Integer#eql? distinguishes representations.
         if let Some(ty @ (Types::BYTES | Types::INT)) = expr::types(receiver) {
@@ -593,9 +593,13 @@ pub fn send(
                 }
                 _ => expr::types(other).is_some_and(|types| types.0 != 0 && !types.contains(ty)),
             };
-            if disjoint {
-                verify(m, if ty == Types::BYTES { "String" } else { "Integer" }, name, implicit)?;
-                return Ok(Some(Value::Bool(false)));
+            if disjoint && (name != "!=" || matches!(expr::types(other), Some(Types::INT | Types::BYTES))) {
+                let owner = if ty == Types::BYTES { "String" } else { "Integer" };
+                verify(m, owner, name, implicit)?;
+                if name == "!=" {
+                    verify(m, owner, "==", false)?;
+                }
+                return Ok(Some(Value::Bool(name == "!=")));
             }
         }
     }
@@ -963,6 +967,11 @@ pub fn send(
                 receiver.clone()
             }));
         }
+        if name == "clear" {
+            arity(args, 0)?;
+            crate::request_environment::clear(m);
+            return Ok(Some(receiver.clone()));
+        }
         if !matches!(
             name,
             "[]" | "key?" | "has_key?" | "include?" | "member?" | "[]=" | "store" | "delete"
@@ -977,11 +986,44 @@ pub fn send(
                 1
             },
         )?;
-        let key = m
-            .expressions
-            .borrow()
-            .literal_bytes(&args[0])
-            .ok_or("environment key needs a source-known String")?;
+        let literal = m.expressions.borrow().literal_bytes(&args[0]);
+        if !native_environment && (literal.is_none() || crate::request_environment::has_overlay(m)) {
+            let query = literal.as_ref().map(|b| Value::Bytes(Rc::new(b.clone()))).unwrap_or_else(|| args[0].clone());
+            if expr::types(&query) != Some(Types::BYTES) {
+                return Err("computed environment key needs a String".into());
+            }
+            let binding = crate::request_environment::overlay_key(m, &query, write && literal.is_none())?;
+            if literal.is_none() || binding.is_some() {
+                let key = binding.as_ref().unwrap_or(&query);
+                let value = if let Some(assigned) = args.get(1) {
+                    assigned.clone()
+                } else if let Some(previous) = m.state.env.get(key) {
+                    if crate::request_environment::shared(previous).is_some()
+                        || crate::request_environment::exception_slot(previous).is_some()
+                    {
+                        return Err("computed environment access needs a source binding".into());
+                    }
+                    if membership { crate::request_environment::presence(m, key, previous) }
+                    else { m.resolve(previous) }
+                } else {
+                    crate::request_environment::computed_read(m, key, membership)?
+                };
+                if write {
+                    if binding.is_none() && m.expressions.borrow().mutable_string_content(key) {
+                        return Err("computed environment write needs a stable key".into());
+                    }
+                    if !crate::request_environment::has_overlay(m) {
+                        m.state.env.insert(Value::Environment, Value::Bool(false));
+                    }
+                    let assigned = args.get(1).cloned().unwrap_or(Value::Nil);
+                    m.state.bind_env(key.clone(), assigned, name != "delete");
+                }
+                return Ok(Some(value));
+            }
+        }
+        let Some(key) = literal else {
+            return Err("computed environment access needs a source continuation".into());
+        };
         let key_value = Value::Bytes(Rc::new(key.clone()));
         if native_environment {
             if name == "[]" {
@@ -1017,13 +1059,22 @@ pub fn send(
             m.state.bind_env(key_value, args[1].clone(), true);
             return Ok(Some(args[1].clone()));
         }
-        if crate::request_resources::is_default(&key)
+        if crate::request_resources::is_default(&key) && !crate::request_environment::cleared(m)
             && !m.state.env.contains_key(&key_value)
         {
             return Err("Rack IO resource not lowered".into());
         }
         // Only explicit bindings and writes enter State. The arena already
         // interns the request field and its encoding, independent of this read.
+        if membership && !m.state.env.contains_key(&key_value) && !key.starts_with(b"rack.")
+            && !crate::request_environment::cleared(m)
+        {
+            let mut arena = m.expressions.borrow_mut();
+            if arena.request_field_names.is_none() && !arena.required_request_fields.contains(&key) {
+                return Ok(Some(arena.apply(PureOp::RequestRead { encoding: expr::Encoding::Utf8, presence: true },
+                    vec![key_value], Types::BOOL)));
+            }
+        }
         let value = crate::request_environment::value(m, &key);
         let present = crate::request_environment::presence(m, &key_value, &value);
         if name == "delete" {
@@ -1289,6 +1340,25 @@ pub fn send(
         }
         let op = if name == "nil?" { PureOp::IsNil } else { PureOp::Not };
         return Ok(Some(m.expressions.borrow_mut().apply(op, vec![receiver.clone()], Types::BOOL)));
+    }
+    // A String literal pattern can see either a String or a collection.
+    // The scalar equality helper checks the tag before reading String data.
+    if let ("===", Types::BYTES, [right @ Value::Dynamic { types, .. }]) = (name, rt, args) {
+        let collections = Types::ARRAY.union(Types::HASH).union(Types::QUERY_PARAMS).union(Types::INDIFFERENT_HASH);
+        if types.contains(collections) && types.subset(Types::OPTIONAL_BYTES.union(collections)) {
+            for (domain, _, class) in m.world.runtime_classes.clone().iter() {
+                if types.contains(domain) && collections.contains(domain)
+                    && crate::reflection::presence(&m.world, class, "to_str")?.0
+                {
+                    return Ok(None);
+                }
+            }
+            verify(m, "String", "===", implicit)?;
+            verify(m, "String", "==", false)?;
+            return Ok(Some(m.expressions.borrow_mut().apply(
+                PureOp::Equal, vec![receiver.clone(), right.clone()], Types::BOOL,
+            )));
+        }
     }
     if rt.contains(Types::ARRAY.union(Types::HASH))
         || args

@@ -1756,6 +1756,40 @@ module StaticCoreChecks
     end
   end
 
+  def self.check_rescue_after_block
+    cases = [['one', ''], ['two', '']]
+    StaticRackChecks.compare('rescue-after-block', cases, oracle: :cruby, body: <<~'APP') do |manifest|
+      def call(env)
+        path = env['PATH_INFO']
+        1.times { |i| i + 1 }
+        if path == 'one'
+          raise ArgumentError, 'first'
+        else
+          raise ArgumentError, 'second'
+        end
+      rescue ArgumentError => error
+        [200, {}, [error.message, path]]
+      end
+    APP
+      raise 'missing shared rescue entry after block' unless manifest.fetch('merged_handler_arrivals').positive?
+    end
+
+    StaticRackChecks.compare('rescue-with-distinct-traces', cases, oracle: :cruby, body: <<~'APP') do |manifest|
+      def call(env)
+        path = env['PATH_INFO']
+        if path == 'one'
+          raise ArgumentError, 'first', ['a', 'b']
+        else
+          raise ArgumentError, 'second', ['c', 'd']
+        end
+      rescue ArgumentError => error
+        [200, {}, [error.message, error.backtrace.first, error.backtrace.last]]
+      end
+    APP
+      raise 'expanded a virtual backtrace on incoming paths' if manifest.fetch('merged_handler_arrivals').positive?
+    end
+  end
+
   def self.check_effect_exceptions
     # A failed import unwinds from its own instruction. The handler sees
     # exactly the writes that preceded that call, including joined writes.
@@ -4873,6 +4907,159 @@ module StaticCoreChecks
     end
   end
 
+  def self.check_request_readers
+    cases = %w[first second].product(%w[plain raw])
+    StaticRackChecks.compare('request-reader-options', cases, oracle: :cruby, body: <<~'APP') do |manifest|
+      class Reader
+        attr_reader :settings
+        def initialize(settings)
+          @settings = settings
+        end
+        def choose(env)
+          query = env['QUERY_STRING']
+          return 'off' unless settings[:enabled]
+          return env['PATH_INFO'] if query == 'raw'
+          settings[:label]
+        end
+      end
+      def call(env)
+        opts = {enabled: true, label: env['QUERY_STRING'].to_s}
+        reader = Reader.new(opts)
+        first = reader.choose(env)
+        opts[:enabled] = false
+        second = reader.choose(env)
+        opts[:enabled] = true
+        env['QUERY_STRING'] = 'raw'
+        [200, {}, [first, second, reader.choose(env)]]
+      end
+    APP
+      bodies = manifest.fetch('native_recursive_functions').select { |f| f['entry'].to_s.end_with?('Reader#choose') }
+      raise 'request reader was always inlined' if bodies.empty?
+    end
+
+    StaticRackChecks.compare('request-reader-selected-keys', cases, oracle: :cruby, body: <<~'APP') do |manifest|
+      class Reader
+        attr_reader :options
+        def initialize(options)
+          @options = options
+        end
+        def enabled?
+          options[:enabled]
+        end
+        def choose(env)
+          query = env['QUERY_STRING']
+          return 'disabled' unless enabled?
+          return options[:label] if query == 'raw'
+          options[:missing] || 'empty'
+        end
+      end
+      def call(env)
+        path = env['PATH_INFO']
+        opts = {enabled: true, label: path, extra: path + 'a'}
+        reader = Reader.new(opts)
+        first = reader.choose(env)
+        other = opts
+        other[:extra] = false
+        second = reader.choose(env)
+        other[:missing] = 'added'
+        other[:label] = 'changed'
+        third = reader.choose(env)
+        other[:enabled] = false
+        [200, {}, [first, '/', second, '/', third, '/', reader.choose(env)]]
+      end
+    APP
+      bodies = manifest.fetch('native_recursive_functions').select { |f| f['entry'].to_s.end_with?('Reader#choose') }
+      raise 'projected reader missing' if bodies.empty?
+      reads = manifest.fetch('native_admission').fetch('fields').fetch('reads')
+      paths = reads.fetch(bodies.first.fetch('record').to_s)
+      %w[enabled label missing].each do |key|
+        raise "missing key dependency #{key}" unless paths.include?(['@options', ":#{key}"])
+      end
+      raise 'unobserved key became a dependency' if paths.flatten.include?(':extra')
+    end
+
+    StaticRackChecks.compare('request-reader-nested-symbols', cases, oracle: :cruby, body: <<~'APP') do |manifest|
+      class Item
+        attr_accessor :name
+        def initialize(name)
+          @name = name
+        end
+      end
+      class Reader
+        attr_reader :settings
+        def initialize(settings)
+          @settings = settings
+        end
+        def pick(env)
+          key = env['QUERY_STRING']
+          return 'disabled' unless settings[:child][:parent][:enabled]
+          return settings[:child][:item].name if key == 'raw'
+          settings[:alias][:label]
+        end
+      end
+      def call(env)
+        item = Item.new(env['PATH_INFO'])
+        child = {item: item, label: 'first'}
+        settings = {child: child, alias: child, enabled: true, unused: [item]}
+        child[:parent] = settings
+        reader = Reader.new(settings)
+        before = reader.pick(env)
+        item.name = 'updated'
+        settings[:child][:label] = 'second'
+        after = reader.pick(env)
+        child[:parent][:enabled] = false
+        [200, {}, [before, '/', after, '/', reader.pick(env)]]
+      end
+    APP
+      bodies = manifest.fetch('native_recursive_functions').select { |f| f['entry'].to_s.end_with?('Reader#pick') }
+      raise 'nested reader was always inlined' if bodies.empty?
+      paths = manifest.dig('native_admission', 'fields', 'reads', bodies.first.fetch('record').to_s)
+      raise 'lost object field below Hash' unless paths.any? { |path| path.last(2) == %w[:item @name] }
+      raise 'lost aliased key' unless paths.any? { |path| path.last == ':label' }
+      raise 'cycle duplicated root' unless paths.include?(%w[@settings :enabled])
+    end
+
+    StaticRackChecks.compare('request-reader-key-presence', cases, oracle: :cruby, body: <<~'APP')
+      class Reader
+        def initialize(settings)
+          @settings = settings
+        end
+        def pick(env)
+          query = env['QUERY_STRING']
+          return @settings[:label] if query == 'raw'
+          @settings.key?(:missing) ? 'present' : 'absent'
+        end
+      end
+      def call(env)
+        settings = {label: env['PATH_INFO']}
+        reader = Reader.new(settings)
+        before = reader.pick(env)
+        settings[:missing] = nil
+        [200, {}, [before, '/', reader.pick(env)]]
+      end
+    APP
+
+    StaticRackChecks.compare('request-reader-write-through-alias', cases, oracle: :cruby, body: <<~'APP')
+      class Reader
+        attr_reader :settings
+        def initialize(settings)
+          @settings = settings
+          @alias = settings
+        end
+        def choose(env)
+          value = env['QUERY_STRING']
+          settings[:label] = value if value == 'raw'
+          @alias[:label]
+        end
+      end
+      def call(env)
+        options = {label: env['PATH_INFO']}
+        result = Reader.new(options).choose(env)
+        [200, {}, [result, '/', options[:label]]]
+      end
+    APP
+  end
+
   def self.check_object_inputs
     depth = 5
     cases = %w[first second].product(%w[plain raw stop2 quick1])
@@ -5023,6 +5210,47 @@ module StaticCoreChecks
       raise 'small repeated methods should stay inline' if functions.any? { |f| f['entry'].to_s.end_with?('Printer#print') }
       raise 'borrowed inputs cannot absorb a write' if functions.any? { |f| f['entry'].to_s.end_with?('Printer#update') }
     end
+
+    # Enough repeated decisions to exercise a caller-relative result across a method boundary.
+    guards = (0...16).map { |i| "return box.settings[:child][:item] if query == 'pick#{i}'" }.join("\n")
+    StaticRackChecks.compare('object-key-result', cases, oracle: :cruby, body: <<~RUBY) do |manifest|
+      class Box
+        attr_reader :settings
+        def initialize(item)
+          @settings = {child: {item: item}}
+        end
+      end
+      class Reader
+        def select_item(box, query)
+          #{guards}
+          box.settings[:child][:item]
+        end
+      end
+      class Item
+        attr_accessor :value
+      end
+      def call(env)
+        item = Item.new
+        item.value = env['PATH_INFO']
+        key = env['QUERY_STRING'].to_s
+        reader = Reader.new
+        box = Box.new(item)
+        before = reader.select_item(box, key).value
+        reader.select_item(box, key).value = key
+        changed = reader.select_item(box, key).value
+        other = Item.new
+        other.value = 'different'
+        box.settings[:child][:item] = other
+        reader.select_item(box, key).value = 'updated'
+        saved = reader.select_item(box, key).value
+        box.settings[:child][:item] = item
+        reader.select_item(box, key).value = 'again'
+        [200, {}, [before, '/', changed, '/', item.value, '/', other.value, '/', saved]]
+      end
+    RUBY
+      bodies = manifest.fetch('native_recursive_functions').select { |f| f['entry'].to_s.end_with?('Reader#select_item') }
+      raise 'aliased result was always inlined' unless bodies.any? { |f| f['exact_result'] == 'projected_object' }
+    end
   end
 
   def self.check_object_input_fallback
@@ -5100,6 +5328,7 @@ module StaticCoreChecks
     check_intervals
     check_interval_exits
     check_context_errors
+    check_request_readers
     check_object_inputs
     check_object_input_fallback
     check_exception_cause
@@ -5129,6 +5358,7 @@ module StaticCoreChecks
     check_effect_continuations
     check_effect_projection
     check_effect_checked_arithmetic
+    check_rescue_after_block
     check_effect_exceptions
     check_effect_local_aliases
     check_residual_boundary

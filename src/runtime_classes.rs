@@ -5,7 +5,7 @@
 use crate::{expr::{self, Types}, flow::Record, value::Value, world::World};
 use std::rc::Rc;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RuntimeClasses {
     delegated: Option<Rc<str>>,
     nested: Option<Rc<str>>,

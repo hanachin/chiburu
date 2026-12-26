@@ -462,6 +462,8 @@ pub(crate) fn analyze_work(
     let budget = initial.node_budget;
     let native = initial.native_frame.is_some() && initial.array_callback_depth == 1;
     let mut native_entry = native && region.is_none() && plan.root == Some(root);
+    let learning = initial.native_frame.as_ref().filter(|_| native_entry)
+        .and_then(|frame| frame.environment_learning.clone());
     let meter = initial.request_work.clone().filter(|_| native || initial.at_entry());
     let entry_queue = region.is_none() && initial.at_entry()
         && plan.root == Some(root);
@@ -904,6 +906,7 @@ pub(crate) fn analyze_work(
                     break;
                 }
             }
+            if crate::load_hints::pending() { return Err("capture interrupted".into()); }
             let visits = plan.instruction_visits + if m.at_entry() {
                 m.recursive_methods.borrow().visits
             } else { 0 };
@@ -915,6 +918,12 @@ pub(crate) fn analyze_work(
                     &m, plan.instruction_visits, native, plan.nodes.len(), forks.total,
                     entry_queue.then_some(work.as_slice()),
                 )?;
+            }
+            // A new binding makes the current body provisional. Collect nearby
+            // demands, but never spend the rest of the proof budget exploring
+            // paths that will be discarded even on success.
+            if forks.total >= 128 && learning.as_ref().is_some_and(|batch| !batch.borrow().keys.is_empty()) {
+                return Err("request input discovery needs another pass".into());
             }
             if visits >= budget {
                 return Err(Failure::Budget(format!(

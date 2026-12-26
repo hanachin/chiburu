@@ -129,7 +129,7 @@ mod tests {
             let ignored = arena.intern(Expr::Field(b"QUERY_STRING".to_vec()), Types::BYTES);
             let returned = arena.intern(Expr::Field(b"PATH_INFO".to_vec()), Types::BYTES);
             let observed = arena.fresh(Expr::RegionValue {
-                event: 1, field: None, modes: Default::default(), integer_bounds: None,
+                event: 1, field: None, modes: Default::default(), alphabet: None, integer_bounds: None,
             }, Types::BYTES);
             (ignored, returned, observed)
         };

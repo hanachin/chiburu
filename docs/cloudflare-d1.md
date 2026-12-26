@@ -65,6 +65,20 @@ The [service declaration](../runtime/host/services.json) maps D1 rows to Hashes.
 
 D1 strings can stay in JavaScript for the request when Wasm requests references. Other typed responses use UTF-8. BLOBs are passed as bytes. See [Host strings](development.md#host-strings).
 
+## Use SELECT result types during analysis
+
+Set `d1_migrations` in `CHIBURU_BUILD_OPTIONS` to map each binding to a migration directory. Relative paths start at the repository root.
+
+```json
+{"d1_migrations":{"DB":"examples/sinatra-blog/migrations"}}
+```
+
+The [build helper](../build/d1_columns.mjs) applies the trusted application’s `*.sql` files in filename order to a separate in-memory SQLite database for each binding. It prepares SQL literals to inspect column origins and nullability without connecting to remote D1.
+
+For example, given `SELECT slug, title FROM posts` on a [STRICT table](https://www.sqlite.org/stricttables.html) with `title TEXT NOT NULL`, the analyzer knows that `post["title"]` is a UTF-8 String. BLOB yields an ASCII-8BIT String, and INTEGER and INT yield an Integer. Nullable columns also allow `nil`. A missing row still makes `first` return `nil`.
+
+This applies to direct column selections from one table, including aliases and bound parameters. Dynamic SQL, computed columns, joins and non-strict tables use general rows. If a selected row escapes or is mutated and the compiler cannot prove read-only use, it rebuilds the application with general rows for all queries. Wasm rejects a reply with the wrong column count, order, names, types or nullability before Ruby can observe it. Apply the same migrations to the deployment database.
+
 ## Supported values and behavior
 
 - Arguments include `nil`, strings, JavaScript-safe integers, finite floating-point numbers, booleans, and `Cloudflare::D1::Blob`. Static AOT restricts which argument types and counts the generated Wasm can use.

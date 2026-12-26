@@ -99,6 +99,12 @@ pub(crate) struct Cache {
 }
 
 impl Cache {
+    pub(crate) fn relink(&mut self, unchanged: impl Fn(&u64, &Rc<Record>) -> bool) -> usize {
+        self.programs.retain(|id, program| unchanged(id, &program.source));
+        self.intervals.clear();
+        self.programs.len()
+    }
+
     pub(crate) fn interval_report(&self) -> serde_json::Value {
         let uses: usize = self.intervals.values().map(|counts| counts.0).sum();
         let instructions: usize = self.intervals.values().map(|counts| counts.1).sum();

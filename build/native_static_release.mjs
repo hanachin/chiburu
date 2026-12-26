@@ -277,13 +277,16 @@ const trimming = imports.some(i => i.name === "trim-ref")
 const substitution = imports.some(i => i.name === "substitute-ascii")
   ? `const {substituteAscii}=${isolate(fromHost("text-substitution.mjs"), "substituteAscii")};`
   : "const substituteAscii=undefined;";
+const hostLiterals = proof.host_frames?.byte_literals ?? [];
 if (requestGC) {
+  const literals = hostLiterals.length ? "hostLiterals.map(s=>new TextEncoder().encode(s))" : "undefined";
+  if (hostLiterals.length) source += `const hostLiterals=${JSON.stringify(hostLiterals)};\n`;
   const adapter = fs.readFileSync(new URL("./request_gc.mjs", import.meta.url), "utf8");
   const textHost = usesText ? isolate(fs.readFileSync(new URL("./request_text.mjs", import.meta.url), "utf8"),
     "stringRuntime,bindText", codecBindings + substitution + trimming) : "undefined";
   const host = operations.length ? isolate(fs.readFileSync(new URL("./request_services.mjs", import.meta.url), "utf8"),
     "bindServices") : "undefined";
-  source += `const requestGC=${isolate(adapter, "link,linked", `const textHost=${textHost},host=${host};`)};\n`;
+  source += `const requestGC=${isolate(adapter, "link,linked", `const textHost=${textHost},host=${host},byteLiterals=${literals};`)};\n`;
 } else if (hasHost) {
   const storage = usesText
     ? isolate(fromHost("text-storage.mjs"), "textStorage", codecBindings + substitution + trimming) + ".textStorage" : "undefined";
@@ -316,7 +319,11 @@ if (!timeReference && uses("regexp")) {
   if (definitions !== null) {
     const binding = isolate(fromHost("regexp-precompiled-service.mjs"), "createPrecompiledRegexpService");
     source += `const regexp=${binding};\n`;
-    defaults.push(`regexp:regexp.createPrecompiledRegexpService(${JSON.stringify(definitions)})`);
+    const rows = definitions.map(row => {
+      const slot = hostLiterals.indexOf(row[0]);
+      return slot < 0 ? JSON.stringify(row) : `[hostLiterals[${slot}],${JSON.stringify(row.slice(1)).slice(1)}`;
+    });
+    defaults.push(`regexp:regexp.createPrecompiledRegexpService([${rows.join(",")}])`);
     regexpRuntime = "precompiled";
   } else {
     const vendor = file => fromHost("node_modules/" + file).replace(/\n\/\/# sourceMappingURL=[^\n]*\s*$/, "\n");

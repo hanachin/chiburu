@@ -3,12 +3,14 @@
 //! domains on every exit, including the paths that run an ensure and raise.
 use crate::arrays::objects::live;
 use crate::instance_projection::{slot, slot_presence, slot_value};
-use super::{Action, Expr, Machine, Node, R, State, Types, Value, expr};
+use super::{Action, Completion, Expr, Machine, Node, R, State, Types, Value, expr};
 use crate::{plan::Plan, runtime_hashes::{Allocation, collection_slot}};
+use crate::ids::ExprId;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
 enum Location {
+    Buffer(ExprId),
     Local(u64, usize),
     Ivar(u64, String),
     Saved(u64, String),
@@ -17,6 +19,10 @@ enum Location {
 impl Location {
     fn read(&self, state: &State) -> R<Value> {
         let value = match self {
+            Self::Buffer(id) => {
+                let key = Value::Dynamic { id: *id, types: Types::BYTES };
+                return Ok(state.resolve_alias(&key).clone());
+            }
             Self::Local(id, index) => state.heap.get(id).and_then(|o| o.data.get(*index)),
             Self::Saved(id, name) => state.world_ivars.get(&Value::Saved(*id)).and_then(|fields| fields.get(name)),
             Self::Ivar(id, name) => state.heap.get(id).and_then(|o| o.ivars.get(name)),
@@ -26,6 +32,9 @@ impl Location {
 
     fn write(&self, state: &mut State, value: Value) -> R<()> {
         match self {
+            Self::Buffer(id) => {
+                *state = state.put_alias(Value::Dynamic { id: *id, types: Types::BYTES }, value)?;
+            }
             Self::Local(id, index) => state.write_frame_slot(&Value::Local(*id), *index, value)?,
             Self::Saved(id, name) => {
                 state.world_ivars.entry(Value::Saved(*id)).or_default().insert(name.clone(), value);
@@ -59,10 +68,33 @@ pub(crate) struct Changes {
 }
 
 impl Changes {
-    pub(crate) fn observe(&mut self, m: &Machine, entry: &State, plan: &Plan) {
+    pub(crate) fn observe(&mut self, m: &Machine, entry: &State, plan: &Plan, each: Option<ExprId>) {
         self.visits = Some(plan.instruction_visits);
         for node in &plan.nodes {
             let Node::Exit(exit) = node else { continue };
+            // A destructive String operation changes the version named by
+            // all aliases, even when no captured local was reassigned.
+            if let Some(scope) = each {
+                let arena = m.expressions.borrow();
+                for (key, value) in exit.state.aliases.iter() {
+                    let Value::Dynamic { id, types: Types::BYTES } = key else { continue };
+                    if *id < scope && !entry.aliases.contains_key(key) && key != value
+                        && expr::types(value) == Some(Types::BYTES)
+                        && super::private_string(&arena, key, 0, &[], 0)
+                        && !crate::string_mutability::shared(m, key)
+                        && !crate::string_mutability::freeze_snapshot(&arena, key, value)
+                    {
+                        let field = self.slots.entry(Location::Buffer(*id)).or_insert_with(|| Field {
+                            initial: key.clone(),
+                            presence: None,
+                            domain: Domain { types: Types::BYTES, encoding: arena.encoding(key), shape: None },
+                        });
+                        if field.domain.encoding != arena.encoding(exit.state.resolve_alias(key)) {
+                            field.domain.encoding = None;
+                        }
+                    }
+                }
+            }
             for (id, before) in &entry.heap {
                 let Some(after) = exit.state.heap.get(id) else { continue };
                 if std::rc::Rc::ptr_eq(before, after) || before == after { continue; }
@@ -70,7 +102,7 @@ impl Changes {
                     "Frame" => {
                         for (index, (old, new)) in before.data.iter().zip(&after.data).enumerate() {
                             if old != new && matches!(crate::capture::slot(entry, *id, 0, index), Ok(Some((_, None)))) {
-                                self.record(m, Location::Local(*id, index), Some(old), new);
+                                self.record(m, &exit.state, Location::Local(*id, index), Some(old), new);
                             }
                         }
                     }
@@ -78,7 +110,7 @@ impl Changes {
                         for (name, new) in &after.ivars {
                             let old = before.ivars.get(name);
                             if old != Some(new) {
-                                self.record(m, Location::Ivar(*id, name.clone()), old, new);
+                                self.record(m, &exit.state, Location::Ivar(*id, name.clone()), old, new);
                             }
                         }
                     }
@@ -114,16 +146,25 @@ impl Changes {
                             },
                         },
                     };
-                    self.record(m, Location::Saved(*id, name.clone()), initial.as_ref(), new);
+                    self.record(m, &exit.state, Location::Saved(*id, name.clone()), initial.as_ref(), new);
                 }
             }
         }
     }
 
-    fn record(&mut self, m: &Machine, location: Location, old: Option<&Value>, new: &Value) {
+    fn record(&mut self, m: &Machine, exit: &State, location: Location, old: Option<&Value>, new: &Value) {
         let presence = old.map_or(Value::Bool(false), slot_presence);
         let initial = old.map_or(Value::Nil, |v| m.resolve(slot_value(v)));
-        if initial == *new && presence == Value::Bool(true) { return; }
+        if presence == Value::Bool(true) {
+            if initial == *new { return; }
+            // Restoring the same buffer after a nested call can write a newer
+            // version of the String back to the field. Only its contents vary.
+            if expr::types(&initial) == Some(Types::BYTES)
+                && old.is_some_and(|old| exit.resolve_alias(old) == exit.resolve_alias(new))
+            {
+                return;
+            }
+        }
         let new = slot_value(new);
         if let (Some(a), Some(b)) = (expr::types(&initial), expr::types(new)) {
             let domain = a.union(b);
@@ -172,7 +213,7 @@ impl Changes {
     }
 }
 
-fn operand(m: &Machine, event: u32, field: usize, domain: Domain) -> R<Value> {
+fn operand(m: &Machine, event: u32, field: usize, domain: Domain, shared_heap_read: bool) -> R<Value> {
     let Domain { types, encoding, shape } = domain;
     if types.contains(Types::INSTANCE) && (!types.subset(Types::INSTANCE.union(Types::NIL)) || shape.is_none()) {
         return Err("iterator needs a stable instance layout".into());
@@ -180,7 +221,7 @@ fn operand(m: &Machine, event: u32, field: usize, domain: Domain) -> R<Value> {
     let mut arena = m.expressions.borrow_mut();
     let value = arena.fresh(Expr::HandlerValue {
         event, field: field.try_into().map_err(|_| "too many iterator state slots")?,
-        joined_string: false, shared_heap_read: true, encoding, modes: None, element: None,
+        joined_string: false, shared_heap_read, encoding, modes: None, element: None,
     }, types);
     if let Some(shape) = shape { live::bind(&mut arena, &value, shape); }
     if types == Types::INT {
@@ -197,18 +238,23 @@ const PRESENCE: Domain = Domain { types: Types::BOOL, encoding: None, shape: Non
 impl Field {
     // Keep the two projections independent. Unobserved presence can be
     // removed by dead-value elimination, including its initialization.
-    fn bind(&self, m: &Machine, event: u32, values: &mut Vec<Value>, source: Option<u32>) -> R<Value> {
+    fn bind(&self, m: &Machine, location: &Location, event: u32, values: &mut Vec<Value>, source: Option<u32>) -> R<Value> {
+        let private = matches!(location, Location::Buffer(_));
         let mut project = |domain: Domain, initial: &Value| -> R<Value> {
             let index = values.len();
-            let value = operand(m, event, index, domain)?;
+            let value = operand(m, event, index, domain, !private)?;
             values.push(match source {
-                Some(from) => operand(m, from, index, domain)?,
+                Some(from) => operand(m, from, index, domain, !private)?,
                 None => initial.clone(),
             });
             Ok(value)
         };
         let value = project(self.domain, &self.initial)?;
-        if let Some(presence) = &self.presence {
+        if private {
+            // Give the current contents a private identity for the next
+            // symbolic append. All caller aliases still use the same slot.
+            Ok(m.expressions.borrow_mut().fresh_copy(value))
+        } else if let Some(presence) = &self.presence {
             Ok(slot(value, project(PRESENCE, presence)?).expect("symbolic field presence"))
         } else {
             Ok(value)
@@ -233,10 +279,12 @@ impl Carry {
         // of the actual loop operand so that this alone needs no retry.
         let shared_retags = m.expressions.borrow().shared_string_retags;
         for (location, field) in &mut self.slots {
-            if shared_retags { field.domain.encoding = None; }
+            if !matches!(location, Location::Buffer(_)) {
+                if shared_retags { field.domain.encoding = None; }
+                crate::runtime_hashes::mark_escape(m, &field.initial);
+            }
             // A zero-trip loop retains the original reference and presence.
-            crate::runtime_hashes::mark_escape(m, &field.initial);
-            let input = field.bind(m, self.event, &mut values, None)?;
+            let input = field.bind(m, location, self.event, &mut values, None)?;
             location.write(&mut m.state, input)?;
         }
         self.before.push(Action::HandlerValues { event: self.event, values });
@@ -254,7 +302,7 @@ impl Carry {
     pub fn widen(&mut self, m: &mut Machine, entry: &State, plan: &Plan) -> R<bool> {
         let initialized = self.has_fields();
         let mut next = Changes::default();
-        next.observe(m, entry, plan);
+        next.observe(m, entry, plan, None);
         let mut changed = false;
         for (location, observed) in next.slots {
             if let Some(field) = self.slots.get_mut(&location) {
@@ -269,6 +317,19 @@ impl Carry {
             } else {
                 self.slots.insert(location, observed);
                 changed = true;
+            }
+        }
+        // The probe may have seen only the first iteration. A fixed
+        // encoding must also hold after every path through the loop body.
+        for (location, field) in &mut self.slots {
+            if !matches!(location, Location::Buffer(_)) || field.domain.encoding.is_none() { continue; }
+            for node in &plan.nodes {
+                let Node::Exit(exit) = node else { continue };
+                if m.expressions.borrow().encoding(&location.read(&exit.state)?) != field.domain.encoding {
+                    field.domain.encoding = None;
+                    changed = true;
+                    break;
+                }
             }
         }
         if changed {
@@ -292,12 +353,12 @@ impl Carry {
         let event = child.expressions.borrow().nodes.len() as u32;
         let mut values = Vec::new();
         for (location, field) in &self.slots {
-            let input = field.bind(child, event, &mut values, Some(self.event))?;
+            let input = field.bind(child, location, event, &mut values, Some(self.event))?;
             location.write(&mut child.state, input)?;
         }
         if store_argument {
             let encoding = child.expressions.borrow().encoding(argument);
-            let input = operand(child, event, values.len(), Domain { types: Types::BYTES, encoding, shape: None })?;
+            let input = operand(child, event, values.len(), Domain { types: Types::BYTES, encoding, shape: None }, true)?;
             values.push(std::mem::replace(argument, input));
             crate::runtime_hashes::mark_escape(child, argument);
         }
@@ -320,11 +381,37 @@ impl Carry {
         Ok(())
     }
 
+    // A break or nonlocal return may return the buffer itself. Refer to
+    // the caller's slot after the transfer so later writes stay visible.
+    pub fn returned_buffer(&self, m: &Machine, exit: &crate::plan::Exit) -> R<Option<Value>> {
+        let Completion::Control(Value::Transfer { value, .. }) = &exit.completion else { return Ok(None) };
+        for location in self.slots.keys() {
+            if matches!(location, Location::Buffer(_)) && &location.read(&exit.state)? == exit.state.resolve_alias(value) {
+                return Ok(Some(location.read(&m.state)?));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn leave(&self, m: &mut Machine, entry: &State, state: &mut State, first: usize) -> R<Option<Action>> {
         let mut values = Vec::new();
         for (location, Field { domain, presence, .. }) in &self.slots {
             let field = location.read(state)?;
             let value = slot_value(&field).clone();
+            if matches!(location, Location::Buffer(_)) {
+                if state.escaped_bytes.iter().chain(&state.frozen_bytes)
+                    .any(|other| state.resolve_alias(other) == &value)
+                {
+                    return Err("iterator exposes a private String version".into());
+                }
+                // Two independent slots cannot preserve a newly acquired
+                // alias across subsequent mutations.
+                for other in self.slots.keys() {
+                    if other != location && state.resolve_alias(slot_value(&other.read(state)?)) == &value {
+                        return Err("iterator creates an alias to a carried String".into());
+                    }
+                }
+            }
             if !expr::types(&value).is_some_and(|ty| ty.subset(domain.types))
                 || domain.encoding.is_some_and(|enc| m.expressions.borrow().encoding(&value) != Some(enc))
                 || (value != Value::Nil && live::shape(&m.expressions.borrow(), &value) != domain.shape)
@@ -341,19 +428,36 @@ impl Carry {
             } else if slot_presence(&field) != Value::Bool(true) {
                 return Err("iterator lost a required field".into());
             }
-            location.write(state, location.read(entry)?)?;
+            if !matches!(location, Location::Buffer(_)) { location.write(state, location.read(entry)?)?; }
         }
         // Ruby reads follow aliases. Saving and restoring a reference can
         // replace a stale handle with the caller's current handle.
+        let restored = |state: &State, old: &Value, new: &Value| {
+            old != new && (m.resolve(old) == *new || (expr::types(old) == Some(Types::BYTES)
+                && state.resolve_alias(old) == state.resolve_alias(new)))
+        };
         for (id, before) in &entry.heap {
             if before.kind != "Instance" { continue; }
             for (name, old) in &before.ivars {
                 if let Some(new) = state.heap.get(id).and_then(|o| o.ivars.get(name)) {
-                    if old != new && m.resolve(old) == *new {
+                    if restored(state, old, new) {
                         *state = state.write(&Value::Local(*id), name, old.clone())?;
                     }
                 }
             }
+        }
+        if !entry.world_ivars.ptr_eq(&state.world_ivars) {
+            for (owner, fields) in &entry.world_ivars {
+                for (name, old) in fields {
+                    let Some(new) = state.world_ivars.get(owner).and_then(|o| o.get(name)) else { continue };
+                    if restored(state, old, new) {
+                        state.world_ivars.get_mut(owner).unwrap().insert(name.clone(), old.clone());
+                    }
+                }
+            }
+        }
+        for location in self.slots.keys() {
+            if matches!(location, Location::Buffer(_)) { location.write(state, location.read(entry)?)?; }
         }
         Ok((!values.is_empty()).then_some(Action::HandlerValues { event: self.event, values }))
     }

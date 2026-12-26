@@ -8,6 +8,23 @@ use crate::{
     value::Value,
 };
 
+// A computed key in a closed request can select among several stored
+// strings. Test the selected pointer only when no arm constructs a string.
+fn stored_alternative(arena: &Expressions, value: &Value) -> bool {
+    if crate::value_join::stored_string(arena, value) { return true; }
+    if !matches!(value, Value::Dynamic { .. }) { return false; }
+    let mut pending = vec![value];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(v) = pending.pop() {
+        if *v == Value::Nil || crate::value_join::stored_string(arena, v) { continue; }
+        let Value::Dynamic { id, .. } = v else { return false };
+        if !seen.insert(*id) { continue; }
+        let Expr::Select { yes, no, .. } = &arena.nodes[id.0 as usize] else { return false };
+        pending.extend([yes, no]);
+    }
+    true
+}
+
 pub(crate) fn send(
     m: &mut Machine,
     receiver: &Value,
@@ -36,8 +53,8 @@ pub(crate) fn send(
             let stored_key = |v: &Value| matches!(v, Value::Dynamic { id, .. }
                 if matches!(&arena.nodes[id.0 as usize], Expr::Apply { op: PureOp::ArrayAt, args }
                     if arena.hash_api_pair(&args[0]).is_some() && matches!(args[1].small(), Ok(0 | -2))));
-            (receiver != other && crate::value_join::stored_string(&arena, receiver)
-                && crate::value_join::stored_string(&arena, other))
+            (receiver != other && stored_alternative(&arena, receiver)
+                && stored_alternative(&arena, other))
                 || (stored_key(receiver) && allocation(&arena, other).is_some())
                 || (stored_key(other) && allocation(&arena, receiver).is_some())
         };

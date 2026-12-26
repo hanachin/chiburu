@@ -4,6 +4,101 @@ require_relative 'static_rack_checks'
 require 'tmpdir'
 
 module StaticStringChecks
+  def self.check_path_join
+    prefixes = ['', '/', '///', 'relative', '/blog', '/blog///', '/沖縄/']
+    suffixes = ['alpha', '', "a\0b", "\xff".b, 'https://example.com']
+    StaticRackChecks.compare('file-join-prefix', prefixes.product(suffixes), oracle: :cruby, body: <<~'APP')
+      def call(env)
+        mount = env['PATH_INFO'].to_s.dup
+        mount.force_encoding(Encoding::UTF_8)
+        path = "/posts/#{env['QUERY_STRING'].b}"
+        scheme = /\A[a-z][a-z0-9+.\-]*:/i
+        return [400, {}, ['unexpected match']] if path =~ scheme || scheme.match?(path)
+
+        parts = [String.new, mount, path]
+        [200, {}, [File.join(parts)]]
+      rescue Encoding::CompatibilityError
+        [422, {}, ['incompatible encodings']]
+      rescue ArgumentError
+        [422, {}, ['invalid path']]
+      end
+    APP
+
+    parts = ['', '/', '///', 'a', '/a', 'b///', '//b', '/沖縄/', "a\0b"]
+    StaticRackChecks.compare('file-join-dynamic', parts.product(parts), oracle: :cruby, body: <<~'APP')
+      def call(env)
+        left = env['PATH_INFO'].to_s
+        right = env['QUERY_STRING'].to_s
+        parts = [left, right]
+        path = File.join(parts)
+        path << '!'
+        [200, {}, [path, '|', File.join(left, right), '|', parts.first, '|', parts.last]]
+      rescue ArgumentError => error
+        [422, {}, [error.message]]
+      end
+    APP
+
+    # A NUL in the current part wins over an encoding error. A NUL
+    # in a later part cannot mask an earlier encoding error.
+    mixed = ['/a', '/沖縄'].product(['b', "\xff".b, "\xff\0".b])
+    StaticRackChecks.compare('file-join-errors', mixed, oracle: :cruby, body: <<~'APP')
+      def call(env)
+        left = env['PATH_INFO'].to_s.dup
+        left.force_encoding(Encoding::UTF_8)
+        right = env['QUERY_STRING'].b
+        [200, {}, [File.join(left, right, "tail\0")]]
+      rescue Encoding::CompatibilityError
+        [422, {}, ['incompatible encodings']]
+      rescue ArgumentError
+        [422, {}, ['invalid path']]
+      end
+    APP
+
+    StaticRackChecks.compare('file-join-separators', [['/', '']], oracle: :cruby, body: <<~'APP')
+      def call(env)
+        part = 'a//'
+        [200, {}, [File.join, '|', File.join(part, 'b'), '|', File.join(part, '//b'),
+                   '|', File.join('root', ['x', 'y'], ''), '|', part]]
+      end
+    APP
+
+    StaticRackChecks.compare('file-join-inputs', %w[/cycle /path /empty /nil /reuse].product(['']), oracle: :cruby, body: <<~'APP')
+      class PathPart
+        def to_path
+          'item'
+        end
+      end
+
+      def call(env)
+        part = case env['PATH_INFO']
+               when '/cycle'
+                 array = []
+                 array << array
+               when '/path' then PathPart.new
+               when '/empty' then []
+               when '/reuse'
+                 item = ['a']
+                 [item, item]
+               end
+        [200, {}, [File.join('root', part)]]
+      rescue ArgumentError
+        [400, {}, ['recursive path']]
+      rescue TypeError
+        [400, {}, ['invalid part']]
+      end
+    APP
+  end
+
+  def self.check_mixed_inequality
+    StaticRackChecks.compare('string-integer-inequality', [['/', ''], ['/', '443']], oracle: :cruby, body: <<~'APP')
+      def call(env)
+        port = env['QUERY_STRING']
+        byte = port.getbyte(-1)
+        [200, {}, [(port != 443).to_s, (443 != port).to_s, (byte != 51).to_s, (nil != byte).to_s]]
+      end
+    APP
+  end
+
   def self.check_frozen_header_aliases
     cases = %w[/append /replace /frozen].product(['', 'x', '沖縄', '0123456789'])
     StaticRackChecks.compare('frozen-header-aliases', cases, oracle: :cruby, body: <<~'APP')
@@ -109,7 +204,96 @@ module StaticStringChecks
     APP
   end
 
+  def self.check_each_string
+    rows = ['', 'a', 'a,bc,,def', '沖縄,xy', 'stop', 'a,stop,b', (['ab'] * 100).join(',')].product([''])
+    StaticRackChecks.compare('each-string-alias', rows, oracle: :cruby, excludes: %w[concat_encoding], body: <<~'APP')
+      def call(env)
+        output = +'['
+        other = output
+        env['PATH_INFO'].to_s.dup.force_encoding(Encoding::UTF_8).split(',').each do |item|
+          output << '('
+          break if item == 'stop'
+          other << item << ')'
+        end
+        other << ']'
+        [200, {}, [output, ':', output.equal?(other).to_s, ':', output.encoding.name]]
+      end
+    APP
+
+    StaticRackChecks.compare('each-string-exit', rows, oracle: :cruby, body: <<~'APP')
+      def call(env)
+        output = +'['
+        saved = env['PATH_INFO'].to_s.dup.force_encoding(Encoding::UTF_8).split(',').each do |item|
+          output << item
+          break output if item == 'stop'
+        end
+        return [204, {}, []] unless saved.is_a?(String)
+
+        output << ']'
+        [200, {}, [output, ':', saved, ':', saved.equal?(output).to_s]]
+      end
+    APP
+
+    StaticRackChecks.compare('each-string-return', rows, oracle: :cruby, body: <<~'APP')
+      def write(items)
+        items.each do |item|
+          @output << item
+          return @output if item == 'stop'
+        end
+        @output
+      end
+
+      def call(env)
+        @output = +'['
+        saved = write(env['PATH_INFO'].to_s.dup.force_encoding(Encoding::UTF_8).split(','))
+        @output << ']'
+        [200, {}, [@output, ':', saved, ':', saved.equal?(@output).to_s]]
+      end
+    APP
+
+    encodings = ['', 'x', '沖縄', 'x,沖縄', '沖縄,x', '沖縄,text', 'text,沖縄'].product([''])
+    StaticRackChecks.compare('each-string-encoding', encodings, oracle: :cruby, body: <<~'APP')
+      def call(env)
+        text = +'['
+        output = text
+        env['PATH_INFO'].to_s.b.split(',').each do |item|
+          if item == 'text'
+            output << 'あ'
+          else
+            output << item
+          end
+        end
+        [200, {}, [text.encoding.name, ':', text.b]]
+      rescue Encoding::CompatibilityError
+        [422, {}, [text.encoding.name, ':', text.b]]
+      end
+    APP
+
+    StaticRackChecks.compare('each-string-restore', rows, oracle: :cruby, body: <<~'APP')
+      def nested(item)
+        previous = @output
+        @output = +'<'
+        @output << item << '>'
+      ensure
+        @output = previous
+      end
+
+      def call(env)
+        @output = +'['
+        env['PATH_INFO'].to_s.dup.force_encoding(Encoding::UTF_8).split(',').each do |item|
+          @output << '('
+          @output << nested(item)
+          @output << ')'
+        end
+        [200, {}, [@output << ']']]
+      end
+    APP
+  end
+
   def self.run
+    check_each_string
+    check_path_join
+    check_mixed_inequality
     check_constrained_split
     check_captureless_prefix
     check_terminal_capture

@@ -230,6 +230,7 @@ impl Machine {
             }
             let Some(index) = cache.saved_hashes.entry(id)
                 .or_insert_with(|| HashIndex::from_snapshot(&self.world, hash)) else { return Ok(None) };
+            for &id in &index.string_keys { crate::load_hints::inputs::object(id); }
             if index.string_keys.iter().any(|&id| {
                 let key = Value::Saved(id);
                 self.state.forbidden_saved_reads.contains(&key)

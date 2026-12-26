@@ -1,5 +1,6 @@
 //! Interned, source-derived expressions. No request samples enter this arena.
 mod residual;
+pub(crate) mod relocate;
 pub(crate) use residual::Scalar;
 use crate::{ids::ExprId, value::Value};
 use hashbrown::HashTable;
@@ -64,6 +65,8 @@ pub enum HashLookupKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PureOp {
+    /// A read of the immutable request input. Ruby updates shadow it in State.
+    RequestRead { encoding: Encoding, presence: bool },
     Equal,
     CharacterLength,
     Not,
@@ -87,6 +90,7 @@ pub enum PureOp {
     ToString,
     SymbolText,
     Concat,
+    PathJoin,
     ByteSize,
     CountByte(u8),
     Empty,
@@ -664,6 +668,8 @@ pub enum Expr {
     RegionValue {
         event: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        alphabet: Option<Rc<crate::constant_names::Alphabet>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         field: Option<usize>,
         #[serde(default)]
         modes: crate::heap_strings::Modes,
@@ -990,6 +996,8 @@ pub struct Expressions {
     pub(crate) shared_string_writes: bool,
     #[serde(skip)]
     pub(crate) shared_string_retags: bool,
+    #[serde(skip)]
+    pub(crate) row_encodings: bool,
     pub(crate) shared_collection_freeze: bool,
     #[serde(skip)]
     escaped_strings: std::collections::BTreeSet<ExprId>,
@@ -1000,7 +1008,12 @@ pub struct Expressions {
     #[serde(skip)]
     pub(crate) saved_strings: std::collections::BTreeSet<ExprId>,
     #[serde(skip)]
-    heap_regions: BTreeMap<ExprId, crate::heap_regions::Regions>,
+    // Domain trees are immutable. Consecutive checkpoints typically
+    // refer to the same trees for almost the entire caller prefix.
+    heap_regions: BTreeMap<ExprId, Rc<crate::heap_regions::Regions>>,
+    // Block formals and ordered reads inherit immutable wire shapes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) row_shapes: BTreeMap<ExprId, crate::host::Scalar>,
     #[serde(skip)]
     pub(crate) array_copy_sources: BTreeMap<ExprId, ExprId>,
     #[serde(skip)]
@@ -1033,13 +1046,15 @@ impl Eq for ExpressionIndex {}
 // New IDs have disjoint storage and are kept alive with the retained plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PrefixFacts {
+    row_shapes: Vec<(ExprId, crate::host::Scalar)>,
+    return_choices: Vec<ExprId>,
     strings: Vec<(ExprId, crate::heap_strings::Slot)>,
     escaped: Vec<ExprId>,
     frozen: Vec<ExprId>,
     saved: Vec<ExprId>,
     backtraces: Vec<ExprId>,
     source_frames: Vec<ExprId>,
-    regions: Vec<(ExprId, crate::heap_regions::Regions)>,
+    regions: Vec<(ExprId, Rc<crate::heap_regions::Regions>)>,
     array_copy_sources: Vec<(ExprId, ExprId)>,
     array_child_hash_origins: Vec<(ExprId, Rc<std::collections::BTreeSet<crate::hash_iteration_effects::Root>>)>,
     hash_copy_sites: Vec<(ExprId, crate::runtime_hashes::CopySite)>,
@@ -1051,6 +1066,7 @@ pub(crate) struct PrefixFacts {
 pub(crate) struct ArenaCheckpoint {
     pub(crate) len: usize,
     facts: PrefixFacts,
+    runtime_branch_seen: bool,
     interned: Vec<bool>,
 }
 
@@ -1076,6 +1092,7 @@ impl Expressions {
         ArenaCheckpoint {
             len,
             facts: self.prefix_facts(ExprId(len as u32)),
+            runtime_branch_seen: self.runtime_branch_seen,
             interned: self.index.interned.clone(),
         }
     }
@@ -1089,6 +1106,7 @@ impl Expressions {
             && self.binding_error_shapes == old.binding_error_shapes
             && self.shared_string_writes == old.shared_string_writes
             && self.shared_string_retags == old.shared_string_retags
+            && self.row_encodings == old.row_encodings
             && self.shared_collection_freeze == old.shared_collection_freeze
     }
 
@@ -1107,6 +1125,11 @@ impl Expressions {
         self.nodes.extend_from_slice(&old.nodes[start..end.len]);
         self.scopes.extend(old.scopes.range(ExprId(start as u32)..ExprId(end.len as u32))
             .map(|(&node, &scope)| (node, scope)));
+        self.restore_index_and_facts(start, end);
+    }
+
+    fn restore_index_and_facts(&mut self, start: usize, end: &ArenaCheckpoint) {
+        self.runtime_branch_seen |= end.runtime_branch_seen;
         for offset in start..end.interned.len() {
             if end.interned[offset] {
                 let id = ExprId(offset as u32);
@@ -1116,6 +1139,8 @@ impl Expressions {
         }
         self.index.interned.clone_from(&end.interned);
         let facts = &end.facts;
+        self.row_shapes = facts.row_shapes.iter().cloned().collect();
+        self.return_choices = facts.return_choices.iter().copied().collect();
         self.heap_strings = facts.strings.iter().copied().collect();
         self.escaped_strings = facts.escaped.iter().copied().collect();
         self.frozen_strings = facts.frozen.iter().copied().collect();
@@ -1134,12 +1159,15 @@ impl Expressions {
         self.nodes.truncate(len);
         self.nodes.shrink_to_fit();
         self.scopes.split_off(&ExprId(len as u32));
+        self.row_shapes.split_off(&ExprId(len as u32));
         *self = Self {
             nodes: std::mem::take(&mut self.nodes),
             scopes: std::mem::take(&mut self.scopes),
+            row_shapes: std::mem::take(&mut self.row_shapes),
             binding_error_shapes: std::mem::take(&mut self.binding_error_shapes),
             shared_string_writes: self.shared_string_writes,
             shared_string_retags: self.shared_string_retags,
+            row_encodings: self.row_encodings,
             shared_collection_freeze: self.shared_collection_freeze,
             ..Self::default()
         };
@@ -1147,6 +1175,8 @@ impl Expressions {
 
     pub(crate) fn prefix_facts(&self, end: ExprId) -> PrefixFacts {
         PrefixFacts {
+            row_shapes: self.row_shapes.range(..end).map(|(&id, shape)| (id, shape.clone())).collect(),
+            return_choices: self.return_choices.range(..end).copied().collect(),
             strings: self.heap_strings.range(..end).map(|(&id, &slot)| (id, slot)).collect(),
             escaped: self.escaped_strings.range(..end).copied().collect(),
             frozen: self.frozen_strings.range(..end).copied().collect(),
@@ -1193,6 +1223,7 @@ impl Expressions {
             self.saved_strings.remove(&id);
             self.escaped_strings.remove(&id);
             self.heap_regions.remove(&id);
+            self.row_shapes.remove(&id);
             self.array_copy_sources.remove(&id);
             self.array_child_hash_origins.remove(&id);
             self.hash_copy_sites.remove(&id);
@@ -1206,11 +1237,11 @@ impl Expressions {
     }
     pub(crate) fn heap_regions(&self, value: &Value) -> Option<&crate::heap_regions::Regions> {
         let Value::Dynamic { id, .. } = value else { return None };
-        self.heap_regions.get(id)
+        self.heap_regions.get(id).map(Rc::as_ref)
     }
     pub(crate) fn set_heap_regions(&mut self, value: &Value, domains: crate::heap_regions::Regions) {
         if let Value::Dynamic { id, .. } = value {
-            self.heap_regions.insert(*id, domains);
+            self.heap_regions.insert(*id, Rc::new(domains));
         }
     }
     pub(crate) fn inherit_heap_regions(&mut self, source: &Value, result: &Value) {
@@ -1513,7 +1544,7 @@ impl Expressions {
         let expr = Expr::Apply { op, args };
         if matches!(
             op,
-            PureOp::Concat
+            PureOp::Concat | PureOp::PathJoin
                 | PureOp::Pad { .. }
                 | PureOp::ToString
                 | PureOp::Slice
@@ -1743,6 +1774,7 @@ impl Expressions {
             }
             match &self.nodes[id.0 as usize] {
                 Expr::Field(_) | Expr::Encoded { request_input: true, .. } | Expr::Body
+                | Expr::Apply { op: PureOp::RequestRead { presence: false, .. }, .. }
                 | Expr::HashLookup { contains: false, .. }
                 | Expr::HashReadSlot { .. } | Expr::EachValue { shared: true, .. }
                 | Expr::NativeValue { .. } | Expr::NativeErrorField { .. }
@@ -1865,6 +1897,14 @@ impl Expressions {
     }
 
     pub fn encoding(&self, value: &Value) -> Option<Encoding> {
+        if let (true, Value::Dynamic { id, .. }) = (self.row_encodings, value) {
+            if let Some(kind) = self.row_shapes.get(id) {
+                return crate::host::string_encoding(kind);
+            }
+            if let Expr::HashLookup { hash, key, contains: false } = &self.nodes[id.0 as usize] {
+                if let Some((_, Some(mode))) = self.row_column(hash, key) { return Some(mode); }
+            }
+        }
         if self.shared_string_retags && self.may_alias_retagged_string(value) {
             return None;
         }
@@ -1903,6 +1943,7 @@ impl Expressions {
                 } => Some(Encoding::Binary),
                 Expr::Parameter { encoding, .. } => *encoding,
                 Expr::ResponseField { encoding, .. } => *encoding,
+                Expr::HashLookup { hash, key, contains: false } => self.row_column(hash, key)?.1,
                 Expr::HashReadSlot { encoding, .. } => *encoding,
                 Expr::EachValue { encoding, .. } => *encoding,
                 Expr::Iterate { mode: Iteration::ReverseReturn, body, .. } => self.encoding(body),
@@ -1932,6 +1973,7 @@ impl Expressions {
                     })
                     .or_else(|| self.element(&args[0]).and_then(|(_, encoding)| encoding)),
                 Expr::Field(_) | Expr::Body => Some(Encoding::Utf8),
+                Expr::Apply { op: PureOp::RequestRead { encoding, presence: false }, .. } => Some(*encoding),
                 Expr::Copy { value } | Expr::StringRange { value, .. } => self.encoding(value),
                 Expr::Fold { initial, body, .. } => join_element_types(
                     (types(initial)?, self.encoding(initial)), (types(body)?, self.encoding(body)),
@@ -1975,7 +2017,7 @@ impl Expressions {
                     Some(Encoding::Ascii)
                 }
                 Expr::Apply {
-                    op: PureOp::Concat,
+                    op: PureOp::Concat | PureOp::PathJoin,
                     args,
                 } => {
                     let a = self.encoding(&args[0]);
@@ -2026,7 +2068,7 @@ impl Expressions {
     /// The encoding of a String conditional on its containing a non-ASCII byte.
     pub fn non_ascii_encoding(&self, value: &Value) -> Option<Encoding> {
         if self.shared_string_retags && self.may_alias_retagged_string(value) {
-            return None;
+            return self.encoding(value);
         }
         if let Some(source) = self.snapshot_source(value) {
             return self.non_ascii_encoding(source);
@@ -2039,7 +2081,7 @@ impl Expressions {
         };
         match &self.nodes[id.0 as usize] {
             Expr::Apply {
-                op: PureOp::Concat,
+                op: PureOp::Concat | PureOp::PathJoin,
                 args,
             } => {
                 let a = &args[0];
@@ -2126,6 +2168,12 @@ impl Expressions {
             _ => false,
         }
     }
+    pub(crate) fn row_column(&self, hash: &Value, key: &Value) -> Option<(Types, Option<Encoding>)> {
+        let crate::host::Scalar::StringMap(map) = self.wire_shape(hash)? else { return None };
+        if map.columns.is_empty() { return None; }
+        map.column(&self.literal_bytes(key)?)
+    }
+
     pub fn wire_shape(&self, value: &Value) -> Option<&crate::host::Scalar> {
         if let Some(source) = self.snapshot_source(value) {
             return self.wire_shape(source);
@@ -2134,6 +2182,7 @@ impl Expressions {
             return None;
         };
         match self.nodes.get(id.0 as usize)? {
+            Expr::HeapParameter { .. } => self.row_shapes.get(id),
             Expr::ArrayCopy { value } | Expr::ReadBacktrace { value } => self.wire_shape(value),
             Expr::ArrayConcat { left, right } => {
                 let shape = self.wire_shape(left)?;
@@ -2419,7 +2468,8 @@ impl Expressions {
             return false;
         };
         match &self.nodes[id.0 as usize] {
-            Expr::HashLookup {
+            Expr::Field(_) | Expr::Apply { op: PureOp::RequestRead { presence: false, .. }, .. }
+            | Expr::HashLookup {
                 contains: false, ..
             }
             | Expr::LoadField { .. }
@@ -2524,6 +2574,10 @@ impl Expressions {
             Value::Dynamic { id, .. } => match self.nodes.get(id.0 as usize)? {
                 Expr::Copy { value } | Expr::Snapshot { value, frozen: true, .. } => self.literal_content(value),
                 Expr::KnownBytes { bytes, encoding, .. } => Some((bytes.as_ref().clone(), *encoding)),
+                // nil and booleans return frozen US-ASCII strings. Keep the
+                // object itself for identity and mutation checks.
+                Expr::Apply { op: PureOp::ToString, .. } =>
+                    self.literal_bytes(value).map(|bytes| (bytes, Encoding::Ascii)),
                 Expr::ResponseField { literal: Some(bytes), encoding: Some(encoding), .. } =>
                     Some((bytes.as_ref().clone(), *encoding)),
                 Expr::ClassName { display, .. } => Some((
@@ -2559,6 +2613,16 @@ impl Expressions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn immutable_string_conversions_fold_content_and_keep_their_identity() {
+        let mut arena = Expressions::default();
+        for (operand, expected) in [(Value::Nil, ""), (Value::Bool(true), "true"), (Value::Bool(false), "false")] {
+            let string = arena.intern(Expr::Apply { op: PureOp::ToString, args: vec![operand] }, Types::BYTES);
+            assert_eq!(arena.literal_content(&string), Some((expected.as_bytes().to_vec(), Encoding::Ascii)));
+            assert_eq!(arena.apply(PureOp::Empty, vec![string], Types::BOOL), Value::Bool(expected.is_empty()));
+        }
+    }
 
     #[test]
     fn host_text_requires_valid_bytes_even_after_retagging() {
@@ -2684,6 +2748,20 @@ mod tests {
         assert!(!arena.mutable_string_content(&local));
         assert_ne!(arena.intern(field, Types::BYTES), local);
         assert_eq!(arena.retry_facts(ExprId(1), ExprId(2)), facts);
+    }
+
+    #[test]
+    fn checkpoints_share_immutable_domains_and_detect_replacement() {
+        use crate::heap_regions::Regions;
+        let mut arena = Expressions::default();
+        let value = arena.fresh(Expr::SharedEmptyArray, Types::ARRAY);
+        arena.set_heap_regions(&value, Regions::writable_array(Types::INT));
+        let first = arena.checkpoint();
+        let second = arena.checkpoint();
+        assert!(Rc::ptr_eq(&first.facts.regions[0].1, &second.facts.regions[0].1));
+        arena.set_heap_regions(&value, Regions::writable_array(Types::BYTES));
+        assert!(!arena.matches_checkpoint(&arena, &first));
+        assert_eq!(*first.facts.regions[0].1, Regions::writable_array(Types::INT));
     }
 
     #[test]

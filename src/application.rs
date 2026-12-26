@@ -231,10 +231,39 @@ pub fn analyze_with_partitions(
     snapshot: J, baseline: J, reporter: Option<crate::analysis_log::Reporter>,
     skip_graph_partitions: bool,
 ) -> Result<Application, Failure> {
+    let entry = prepare_entry(snapshot, baseline, reporter)?;
+    analyze_admitted(&entry, reporter, skip_graph_partitions)
+}
+
+/// A single input image can serve static analysis and, on refusal, the
+/// returning boundary. The latter needs the original baseline even if
+/// admission selected a compatible header adapter.
+pub struct Admitted {
+    pub(crate) world: World,
+    pub(crate) reference: World,
+    pub(crate) contracts: Contracts,
+    pub(crate) receiver: Value,
+    pub(crate) rack_binary: bool,
+}
+
+pub fn prepare_entry(snapshot: J, baseline: J, reporter: Option<crate::analysis_log::Reporter>)
+    -> Result<Admitted, Failure>
+{
+    crate::analysis_log::phase(reporter, "admission", || admit_entry(snapshot, baseline))
+}
+
+pub fn analyze_admitted(
+    entry: &Admitted, reporter: Option<crate::analysis_log::Reporter>, skip_graph_partitions: bool,
+) -> Result<Application, Failure> {
     let _texts = crate::value::TextScope::new();
-    let (world, contracts, receiver, rack_binary) = crate::analysis_log::phase(reporter, "admission", || {
-        admit_entry(snapshot, baseline)
-    })?;
+    // Fork the mutable regexp tables before analyzing any request paths.
+    // Clones within this attempt intentionally share their definitions.
+    let mut world = entry.world.clone();
+    world.cursor_patterns = Default::default();
+    world.literal_regexp = Default::default();
+    let contracts = entry.contracts.clone();
+    let receiver = &entry.receiver;
+    let rack_binary = entry.rack_binary;
     let limit = match std::env::var("CHIBURU_HASH_MERGE_BUDGET") {
         Ok(value) => value.parse::<usize>().map_err(|_| "invalid Hash merge budget")?,
         Err(std::env::VarError::NotPresent) => 256,
@@ -245,7 +274,7 @@ pub fn analyze_with_partitions(
     policy.skip_graph_partitions = skip_graph_partitions;
     let profiles = crate::analysis_profile::Run::configured(&world, reporter.is_some());
     crate::analysis_log::phase(reporter, "analysis", || {
-        let analyze = |initial_string_retags| with_representation_retry(|extended| {
+        let analyze = |initial_string_retags, row_encodings| with_representation_retry(|extended| {
             with_reference_join_retry(
                 |trial| {
                     let (result, attempts, replayed) = with_representation_retry(|counter| {
@@ -253,7 +282,7 @@ pub fn analyze_with_partitions(
                             analyze_passes(
                                 &world, contracts.clone(), receiver.clone(), rack_binary, reporter, policy, &total_work, &profiles,
                                 trial.clone(), extended.clone(), counter.clone().map(|count| (limit, count)), callback_hints,
-                                initial_string_retags,
+                                initial_string_retags, row_encodings,
                             )
                         })
                     });
@@ -276,17 +305,27 @@ pub fn analyze_with_partitions(
                 },
             )
         });
-        let first = analyze(true);
+        // Check the lifetime assumption on the complete graph, after
+        // specialization. A retag before a Host reply cannot affect it.
+        let projected = std::env::var_os("CHIBURU_ROW_CONTRACTS").is_some();
+        let mut first = analyze(true, projected);
+        if projected && first.0.as_ref().is_ok_and(|(app, _, _)| !crate::row_map::stable_encodings(&app.plan)) {
+            if let Some(error) = total_work.exhausted() { return Err(error); }
+            if let Some(reporter) = reporter {
+                reporter.event("row_encoding_retry", serde_json::json!({}));
+            }
+            *world.literal_regexp.borrow_mut() = Default::default();
+            first = analyze(true, false);
+        }
         let (result, extended_joins, extended_replayed) = if let (Err(Failure::Refusal(reason)), ..) = &first {
-            // A runtime header can make an earlier static encoding proof
-            // unavailable. Retry on demand with fresh state and the same
+            // Retry the other header policy with fresh state and the same
             // cumulative visit budget.
             if let Some(error) = total_work.exhausted() { return Err(error); }
             if let Some(reporter) = reporter {
                 reporter.event("string_encoding_admission_retry", serde_json::json!({ "reason": reason }));
             }
             *world.literal_regexp.borrow_mut() = Default::default();
-            analyze(false)
+            analyze(false, false)
         } else {
             first
         };
@@ -325,6 +364,7 @@ struct BoundaryHints {
     callback_inputs: Rc<Cell<usize>>,
     producer_sites: Rc<Cell<usize>>,
     resumed: Cell<usize>,
+    load_hints: Cell<bool>,
 }
 
 /// Validate the entire graph before accepting speculative boundaries. A retry owns
@@ -343,7 +383,7 @@ fn with_callback_recursion_hints(
     let hints = Rc::new(BoundaryHints::default());
     let first = validate(Some(hints.clone()));
     let candidates = hints.callbacks.get();
-    let replayed = first.is_err() && (candidates > 0 || hints.resumed.get() > 0
+    let replayed = first.is_err() && (hints.load_hints.get() || crate::recursive_methods::restart::restored() || candidates > 0 || hints.resumed.get() > 0
         || hints.callback_inputs.get() > 0 || hints.producer_sites.get() > 0);
     let mut app = if replayed { validate(None)? } else { first? };
     if let Some(report) = &mut app.plan.native_admission {
@@ -479,9 +519,10 @@ mod reference_join_tests {
     }
 }
 
-pub(crate) fn admit_entry(snapshot: J, baseline: J) -> Result<(World, Contracts, Value, bool), Failure> {
+fn admit_entry(snapshot: J, baseline: J) -> Result<Admitted, Failure> {
     let mut world = World::new(snapshot)?;
-    let mut baseline = World::new(baseline)?;
+    let reference = World::new(baseline)?;
+    let mut baseline = reference.clone();
     // The historical snapshot pins the LF-joining adapter. Current captures
     // replace only its header iteration block. Admit both exact source bodies.
     let header_block = |world: &World| {
@@ -517,7 +558,7 @@ pub(crate) fn admit_entry(snapshot: J, baseline: J) -> Result<(World, Contracts,
     let receiver = world.decode(&wrapper["ivars"]["@app"])?;
     let (receiver, rack_binary) = crate::boundary::unwrap(&mut world, &mut contracts, receiver)?;
 
-    Ok((world, contracts, receiver, rack_binary))
+    Ok(Admitted { world, reference, contracts, receiver, rack_binary })
 }
 
 /// A plain assignment over the send result leaves only possible callback
@@ -723,10 +764,11 @@ fn analyze_passes(
     extended_continuation_joins: Option<Rc<Cell<usize>>>,
     hash_merge_budget: Option<(usize, Rc<Cell<usize>>)>,
     callback_hints: Option<Rc<BoundaryHints>>,
-    initial_string_retags: bool,
+    initial_string_retags: bool, row_encodings: bool,
 ) -> Result<Application, Failure> {
+    if crate::load_hints::pending() { return Err("capture interrupted".into()); }
     contracts.cache_analysis(world);
-    let prepared_source = Machine::new(world.clone())?;
+    let prepared_source = crate::machine::capture::prepare(world.clone(), reporter)?;
     if std::env::var("CHIBURU_STATIC_MEMO_SUMMARIES").as_deref() != Ok("0") {
         prepared_source.pure_summaries.borrow_mut().memos = Some(Default::default());
     }
@@ -759,6 +801,26 @@ fn analyze_passes(
         && std::env::var_os("CHIBURU_STATIC_METHOD_RESUME")
             .or_else(|| std::env::var_os("CHIBURU_TRIAL_METHOD_RESUME"))
             .is_none_or(|setting| setting == "1");
+    // An unsuccessful trial gets the normal clean retry without any hints.
+    if callback_hints.is_none() { crate::load_hints::reset(); }
+    if let Some(hints) = &callback_hints {
+        if crate::load_hints::restore(&mut admission.borrow_mut(), &mut native_methods, &mut nested_shared_arrays) {
+            hints.load_hints.set(true);
+            if !native_methods.is_empty() {
+                native_methods.extend(callback_recursion_hints(world));
+            }
+            if let Some(reporter) = reporter {
+                let pass = admission.borrow();
+                reporter.event("capture_resume", serde_json::json!({
+                    "boundaries": native_methods.len(), "arrays": pass.shared_saved_arrays.len(),
+                    "fields": pass.fields.report(), "environment": pass.environment.len(), "error_shapes": pass.binding_error_shapes.len(),
+                }));
+            }
+        }
+    }
+    if callback_hints.is_some() && crate::world::LOAD_REQUEST.get().is_some() {
+        crate::load_hints::observe(&admission);
+    }
     let mut retried_with_completed_bodies = false;
     let mut completed_visits = 0;
     let facts = |methods: &std::collections::BTreeSet<u64>, app: Option<&Application>| {
@@ -790,15 +852,19 @@ fn analyze_passes(
         let pass_profile = profiles.for_pass(pass, "admission");
         reuse.borrow_mut().advance_pass(&pass_profile);
         admission.borrow_mut().begin();
+        if crate::world::LOAD_REQUEST.get().is_some() {
+            crate::recursive_methods::restart::begin_pass(callback_hints.is_some(), &prepared_source.world);
+        }
         let mut log = reporter.map(|reporter| reporter.begin_pass(pass, completed_visits, facts(&native_methods, None)));
         let heap_strings = std::rc::Rc::new(std::cell::RefCell::new(crate::heap_strings::Facts::default()));
         let resume = (resume_enabled && !nested_shared_arrays)
             .then(crate::method_resume::Discovery::default);
         total_work.begin("admission");
         let mut result = analyze_entry(
-            pass_policy, total_work, pass_profile, &prepared_source, contracts.clone(), receiver.clone(), rack_binary, nested_shared_arrays, shared_string_writes, shared_string_retags, shared_collection_freeze,
+            pass_policy, total_work, pass_profile, &prepared_source, contracts.clone(), receiver.clone(), rack_binary, nested_shared_arrays, shared_string_writes, shared_string_retags, row_encodings, shared_collection_freeze,
             std::rc::Rc::new(native_methods.clone()), admission.clone(), heap_strings.clone(), reuse.clone(), value_producers, environment_projections, resume.clone(), &mut log,
         );
+        if crate::load_hints::pending() { return Err("capture interrupted".into()); }
         // A mixed-domain suffix only suggests source boundaries and field inputs.
         // Its graph and native proofs must be discarded even on success.
         let new_boundary = matches!(&result, Err(Failure::NeedNativeBoundary(rid))
@@ -946,6 +1012,7 @@ fn analyze_passes(
                 crate::recursive_methods::remember_exception_arguments(&mut state.early_exception_arguments, observed);
             }
             drop(state);
+            crate::load_hints::remember(&admission.borrow(), &native_methods, nested_shared_arrays);
             let next = rounds.next(pass as usize, false, || (
                 AdmissionState(admission.borrow().clone()), native_methods.clone(),
                 [nested_shared_arrays, shared_string_writes, shared_string_retags, shared_collection_freeze,
@@ -999,7 +1066,7 @@ fn analyze_passes(
                     let candidate = crate::analysis_log::phase(reporter, phase, || analyze_entry(
                         replay_policy, total_work, profiles.for_pass(pass, phase),
                         &prepared_source, contracts.clone(), receiver.clone(), rack_binary, nested_shared_arrays,
-                        shared_string_writes, shared_string_retags, shared_collection_freeze,
+                        shared_string_writes, shared_string_retags, row_encodings, shared_collection_freeze,
                         Rc::new(native_methods.clone()), replay.clone(), narrowed.clone(), reuse.clone(),
                         value_producers, environment_projections, None, &mut None,
                     ));
@@ -1036,7 +1103,7 @@ fn analyze_entry(
     rack_binary: bool,
     nested_shared_arrays: bool,
     shared_string_writes: bool,
-    shared_string_retags: bool,
+    shared_string_retags: bool, row_encodings: bool,
     shared_collection_freeze: bool,
     native_methods: std::rc::Rc<std::collections::BTreeSet<u64>>,
     admission: std::rc::Rc<std::cell::RefCell<crate::native_admission::Pass>>,
@@ -1053,6 +1120,7 @@ fn analyze_entry(
     m.method_resume = method_resume;
     m.expressions.borrow_mut().shared_string_writes = shared_string_writes;
     m.expressions.borrow_mut().shared_string_retags = shared_string_retags;
+    m.expressions.borrow_mut().row_encodings = row_encodings;
     m.expressions.borrow_mut().shared_collection_freeze = shared_collection_freeze;
     m.discovered_native_methods = native_methods;
     m.expressions.borrow_mut().binding_error_shapes = admission.borrow().binding_error_shapes.clone();

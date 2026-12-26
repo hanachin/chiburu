@@ -25,6 +25,12 @@ pub(crate) struct CopySite {
     kind: u16,
 }
 
+impl CopySite {
+    pub(crate) fn relink(self, links: &crate::load_hints::links::Links) -> Result<Self, &'static str> {
+        Ok(Self { record: links.current(self.record)?, ..self })
+    }
+}
+
 fn copy_domain_failure(m: &Machine, hash: &Value, incoming: Types, reason: &str) -> Failure {
     let Value::Dynamic { id, .. } = hash else { return reason.into() };
     let arena = m.expressions.borrow();
@@ -286,7 +292,8 @@ fn read_type(
     verify_key(m, key)?;
     Ok(if name == "[]" {
         verify(m, class, "default", false)?;
-        value_domain(&m.expressions.borrow(), hash)
+        let arena = m.expressions.borrow();
+        arena.row_column(hash, key).map(|c| c.0).unwrap_or_else(|| value_domain(&arena, hash))
     } else {
         Types::BOOL
     })
@@ -1922,7 +1929,11 @@ fn load_entry(
     }
     let mut arena = m.expressions.borrow_mut();
     let event = arena.nodes.len() as u32;
-    let result = arena.fresh(Expr::HashReadSlot { event, types, encoding: None, environment_string: false, owned_string: false }, types);
+    let encoding = if contains { None } else { arena.row_column(&hash, key).and_then(|c| c.1) };
+    let result = arena.fresh(Expr::HashReadSlot { event, types, encoding, environment_string: false, owned_string: false }, types);
+    if let Some(mode) = encoding {
+        arena.row_shapes.insert(crate::ids::ExprId(event), crate::host::Scalar::Bytes { utf8: mode == expr::Encoding::Utf8 });
+    }
     if !contains {
         let slot = heap_strings::hash_slot(&arena, &hash);
         heap_strings::annotate(&mut arena, &result, slot);

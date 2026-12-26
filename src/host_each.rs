@@ -638,8 +638,11 @@ fn analyze_loop_with_storage(
     } else {
         None
     };
+    // The child runs with an empty stack. Keep the lexical return target
+    // alive even for a private Array whose block now needs ordered effects.
     let return_home = match block {
-        Value::Block { frame, strict: false, .. } if hash_input || shared_array_input || input_type == Types::INSTANCE => {
+        Value::Block { frame, strict: false, .. }
+            if hash_input || shared_array_input || input_type == Types::INSTANCE || method == "Array#each" => {
             m.state.object(&Value::Local(*frame))?.ivars.get("return_home")
                 .filter(|home| m.stack.iter().any(|frame| &frame.frame == *home))
                 .cloned()
@@ -989,6 +992,8 @@ fn analyze_loop_with_storage(
                     .unwrap_or_default();
                 let public = discard_materializations(&entry, &mut exit.state, &saved)
                     .ok_or("effectful iterator changes a saved object")?;
+                let returned_buffer = carry.returned_buffer(m, &exit)?;
+                transfer = carry.leave(m, &entry, &mut exit.state, first_expression)?;
                 let arena = m.expressions.borrow();
                 if !excludes_materialized_strings(&arena, item_value, first_expression, &public)
                     || matches!(&exit.completion, Completion::Raise(Value::Error { message, identity, .. })
@@ -1063,7 +1068,6 @@ fn analyze_loop_with_storage(
                     || !matches!(value, Value::Dynamic { id, .. } if arena.frozen_strings.contains(id)
                         && matches!(arena.nodes[id.0 as usize], Expr::Encoded { value: Value::Bytes(_), .. })));
                 drop(arena);
-                transfer = carry.leave(m, &entry, &mut exit.state, first_expression)?;
                 crate::capture::discard_restored(&m.world, &entry, &mut exit.state)?;
                 let cursor = if let Some(position) = &input_position {
                     let object = exit.state.object(&result)?;
@@ -1174,8 +1178,8 @@ fn analyze_loop_with_storage(
                     Completion::Raise(error) => Completion::Raise(crate::recursive_methods::export_error(m, &error)?),
                     other => other,
                 };
-                match completion {
-                    Completion::Return(value) if map_in_place => {
+                match (completion, returned_buffer) {
+                    (Completion::Return(value), _) if map_in_place => {
                         let types = expr::types(&value).ok_or("shared Array map! needs represented items")?;
                         let arena = m.expressions.borrow();
                         if !types.subset(input_type)
@@ -1188,15 +1192,15 @@ fn analyze_loop_with_storage(
                         heap_strings::store_with(m, &exit.state, Slot::Array, &value);
                         EachNode::Advance { append: Some(value), cursor }
                     }
-                    Completion::Return(_) => EachNode::Advance { append, cursor },
-                    Completion::Raise(Value::Error {
+                    (Completion::Return(_), _) => EachNode::Advance { append, cursor },
+                    (Completion::Raise(Value::Error {
                         class,
                         message,
                         identity,
                         backtrace,
                         cause,
                         cause_explicit,
-                    }) if append.is_none() && (*cause == Value::Nil
+                    }), _) if append.is_none() && (*cause == Value::Nil
                         || *cause == crate::control_context::active(&m.stack)) => {
                         let mut exports = Vec::new();
                         let identity = match identity.as_ref() {
@@ -1331,7 +1335,14 @@ fn analyze_loop_with_storage(
                         }
                         stop
                     }
-                    Completion::Control(Value::Transfer { kind, target, value })
+                    (Completion::Control(Value::Transfer { kind, target, .. }), Some(buffer))
+                        if kind.as_ref() == "nonlocal_return" && return_home.as_ref() == Some(target.as_ref()) =>
+                    {
+                        let index = exits.len();
+                        exits.push(EachExit::Return { home: *target, value: buffer });
+                        EachNode::Stop { index, value: None, append, cursor }
+                    }
+                    (Completion::Control(Value::Transfer { kind, target, value }), None)
                         if kind.as_ref() == "nonlocal_return" && return_home.as_ref() == Some(target.as_ref()) =>
                     {
                         // The element was supplied by the caller before this callback
@@ -1362,18 +1373,19 @@ fn analyze_loop_with_storage(
                         exits.push(EachExit::Return { home: *target, value: saved });
                         EachNode::Stop { index, value: Some(*value), append, cursor }
                     }
-                    Completion::Control(Value::Transfer { kind, target, value })
+                    (Completion::Control(Value::Transfer { kind, target, value }), buffer)
                         if kind.as_ref() == "break" && target.as_ref() == block
                             && (method == "String#split" || hash_input || shared_array_input || input_lines
                                 || m.stack.last().is_some_and(|caller|
                                     crate::proc_support::break_target(&caller.frame, block, &target))) =>
                     {
-                        let (saved, runtime) = match *value {
-                            value @ (Value::Nil | Value::Bool(_) | Value::Integer(_) | Value::Bytes(_)) =>
+                        let (saved, runtime) = match (buffer, *value) {
+                            (Some(buffer), _) => (buffer, None),
+                            (_, value @ (Value::Nil | Value::Bool(_) | Value::Integer(_) | Value::Bytes(_))) =>
                                 (value, None),
-                            value @ Value::Dynamic { id, .. } if (id.0 as usize) < first_expression =>
+                            (_, value @ Value::Dynamic { id, .. }) if (id.0 as usize) < first_expression =>
                                 (value, None),
-                            value if excludes_materialized_strings(
+                            (_, value) if excludes_materialized_strings(
                                 &m.expressions.borrow(), &value, first_expression, &public
                             ) => {
                                 let mut arena = m.expressions.borrow_mut();

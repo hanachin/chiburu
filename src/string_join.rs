@@ -69,6 +69,77 @@ fn concatenate(arena: &mut Expressions, mut pieces: Vec<Value>) -> Value {
     pieces.pop().expect("a nonempty join has a result")
 }
 
+/// A flat list of exact Strings has no coercion callbacks. Inserting
+/// or trimming ASCII slashes cannot hide or create a NUL.
+pub(crate) fn path(
+    m: &mut Machine, args: &[Value], implicit: bool, destination: usize,
+) -> Result<Option<Step>, Failure> {
+    let inputs = if let [array @ Value::Local(_)] = args {
+        let Ok(object) = m.state.object(array) else { return Ok(None) };
+        if object.kind != "Array" || object.class != "Array" { return Ok(None); }
+        object.data.clone()
+    } else {
+        args.to_vec()
+    };
+    if !(2..=32).contains(&inputs.len()) { return Ok(None); }
+    let mut pieces = Vec::with_capacity(inputs.len());
+    for input in &inputs {
+        let value = m.resolve(input);
+        if crate::expr::types(&value) != Some(Types::BYTES) { return Ok(None); }
+        pieces.push(value);
+    }
+    {
+        let arena = m.expressions.borrow();
+        if pieces.iter().all(|piece| arena.literal_bytes(piece).is_some()) { return Ok(None); }
+    }
+    if crate::reflection::core_extension_body(m, "SingletonClass:File", "join", implicit)?.is_none() {
+        return Ok(None);
+    }
+    let mut path = pieces[0].clone();
+    let mut checked = false;
+    for (index, part) in pieces.iter().enumerate().skip(1) {
+        // An incompatible pair raises before any later path component
+        // is examined. Check NULs up to this pair before that exception.
+        let guard = !crate::branch_facts::compatible_strings(m, &path, part);
+        if guard {
+            if !checked { check_path_bytes(m, &path)?; }
+            check_path_bytes(m, part)?;
+            check_concat(m, &path, part)?;
+        }
+        checked = guard;
+        let mut arena = m.expressions.borrow_mut();
+        let args = vec![path, part.clone()];
+        path = if index + 1 == pieces.len() {
+            arena.apply(PureOp::PathJoin, args, Types::BYTES)
+        } else {
+            // Prefixes are private. Keep their IDs stable when a guard
+            // refines this call. Only the final String has Ruby identity.
+            arena.intern(Expr::Apply { op: PureOp::PathJoin, args }, Types::BYTES)
+        };
+    }
+    if checked { return crate::arrays::returning(m, path, destination); }
+    let (test, error) = path_guard(m, &path);
+    Ok(Some(Step::Checked {
+        success_alias: None, test, result: path, failure: Completion::Raise(error), destination,
+    }))
+}
+
+fn path_guard(m: &Machine, path: &Value) -> (Value, Value) {
+    let mut arena = m.expressions.borrow_mut();
+    let invalid = arena.apply(PureOp::Include, vec![path.clone(), Value::text("\0")], Types::BOOL);
+    let test = arena.apply(PureOp::Not, vec![invalid], Types::BOOL);
+    (test, Value::error_with_message("ArgumentError", Value::text("string contains null byte")))
+}
+
+fn check_path_bytes(m: &Machine, path: &Value) -> Result<(), Failure> {
+    let (test, error) = path_guard(m, path);
+    match crate::branch_facts::known(m, &test) {
+        Some(true) => Ok(()),
+        Some(false) => Err(Failure::Ruby(error)),
+        None => Err(Failure::Refine(test)),
+    }
+}
+
 pub(crate) fn checked(
     m: &mut Machine,
     values: Vec<Value>,

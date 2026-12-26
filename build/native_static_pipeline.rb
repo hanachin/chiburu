@@ -87,20 +87,29 @@ module ChiburuBuild
 
     class EntryVmRequired < CommandFailed; end
 
+    class LoadRequested < CommandFailed; end
+
     def self.digest(path)
       Digest::SHA256.file(path).hexdigest
     end
 
-    def self.run(command, log, root:, environment: {}, &stage)
+    def self.run(command, log, root:, environment: {}, on_load: nil, &stage)
       if command.first.is_a?(Hash)
         environment = environment.merge(command.first)
         command = command.drop(1)
       end
+      request = nil
       status = File.open(log, 'w') do |file|
         Open3.popen2e(environment, *command, chdir: root) do |input, output, wait|
           input.close unless stage
           output.each_line do |line|
-            if stage && line.start_with?('[chiburu.stage] ')
+            if stage && line.start_with?('[chiburu.load] ')
+              request = JSON.parse(line.delete_prefix('[chiburu.load] '))
+              raise "unexpected load request" unless on_load
+              input.puts(on_load.call(request))
+              input.flush
+              next
+            elsif stage && line.start_with?('[chiburu.stage] ')
               query = JSON.parse(line.delete_prefix('[chiburu.stage] '))
               response = stage.call(query)
               input.puts JSON.generate(response)
@@ -113,6 +122,7 @@ module ChiburuBuild
           wait.value
         end
       end
+      raise LoadRequested.new(log, status) if status.exitstatus == 4 && request
       raise CommandFailed.new(log, status) unless status.success?
     end
 
@@ -128,6 +138,23 @@ module ChiburuBuild
       ensure
         FileUtils.rm_rf(previous) if File.directory?(destination)
       end
+    end
+
+    # Migrations belong to the trusted application source tree. Each binding
+    # gets its own in-memory SQLite database, without a connection to D1.
+    def self.row_contracts(bindings, prepared, root)
+      return if bindings.nil?
+      raise ArgumentError, 'd1_migrations must map binding names to directories' unless bindings.is_a?(Hash)
+      files = bindings.transform_values do |path|
+        raise ArgumentError, 'invalid D1 migration directory' unless path.is_a?(String) && !path.empty?
+        paths = Dir.glob('*.sql', base: File.expand_path(path, root)).sort
+        raise ArgumentError, "no D1 migrations in #{path}" if paths.empty?
+        paths.map { |name| File.expand_path(File.join(path, name), root) }
+      end
+      command = [ENV.fetch('NODE', 'node'), File.join(ROOT, 'build/d1_columns.mjs'), prepared]
+      output, error, status = Open3.capture3(*command, stdin_data: JSON.generate(files), chdir: root)
+      raise "D1 column analysis failed: #{error}" unless status.success?
+      output unless output == '[]'
     end
 
     def self.tool_identity(command, root)
@@ -306,7 +333,9 @@ module ChiburuBuild
 
       desc 'Select a Rust compiler backend for the initialized program'
       task 'static:compile' => [prepared, baseline, compiler] do
-        specs = JSON.parse(ENV.fetch('CHIBURU_BUILD_OPTIONS', '{}')).fetch('host_services', [])
+        options = JSON.parse(ENV.fetch('CHIBURU_BUILD_OPTIONS', '{}'))
+        contracts = row_contracts(options['d1_migrations'], prepared, ROOT)
+        specs = options.fetch('host_services', [])
         services = ExternalServices.application(specs)
         settings = COMPILER_SETTINGS.to_h { |key| [key, ENV[key]] }
         unless vm_experiments
@@ -325,10 +354,11 @@ module ChiburuBuild
         settings['CHIBURU_GENERATED_RUBY'] = RbConfig.ruby
         settings['CHIBURU_GENERATED_SOURCE'] = generated
         settings['CHIBURU_STAGE_CALLS'] = upstream && '1'
+        settings['CHIBURU_RESUME_CAPTURE'] = upstream && '1'
         direct_release = optimizer_identity(root).nil?
         identity = {'prepared' => digest(prepared), 'baseline' => digest(baseline), 'compiler' => digest(compiler),
                     'settings' => settings, 'release_global_markers' => true, 'direct_release' => direct_release}
-        helpers = %w[generated_source staged_call staged_runtime native_rite native_rite_runtime].map do |name|
+        helpers = %w[generated_source staged_call staged_runtime native_rite native_rite_runtime native_source load_dependencies].map do |name|
           File.join(ROOT, "compiler/ruby/capture/#{name}.rb")
         end
         identity['generated_source'] = [*helpers, *%w[rite_lite opcodes defined_constant_lowering].map { |name|
@@ -338,6 +368,7 @@ module ChiburuBuild
         raise 'CHIBURU_GRAPH_PARTITIONS must be 0 or 1' unless %w[0 1].include?(partitions)
         identity['graph_partitions'] = partitions
         encoded_services = JSON.generate(services) unless services.empty?
+        identity['row_contracts_sha256'] = Digest::SHA256.hexdigest(contracts) if contracts
         identity['external_operations_sha256'] = Digest::SHA256.hexdigest(encoded_services) if encoded_services
         stamp = File.join(compiled, 'identity.json')
         fingerprint = lambda do |paths|
@@ -345,6 +376,13 @@ module ChiburuBuild
         end
         previous = File.file?(stamp) ? read_json(stamp) : {}
         identity['staged_files'] = fingerprint.call(previous.fetch('staged_files', {}).keys)
+        # Cache the observed predicate, not file contents. In particular,
+        # an absent path and an empty directory have different semantics.
+        if upstream
+          identity['file_predicates'] = previous.fetch('file_predicates', []).map do |op, path, _|
+            [op, path, upstream.file_predicate(op, path)]
+          end
+        end
         files = %w[application.wasm manifest.json]
         saved = File.join(compiled, 'external-operations.json')
         catalog_matches = encoded_services ? File.file?(saved) && File.read(saved) == encoded_services : !File.exist?(saved)
@@ -361,19 +399,65 @@ module ChiburuBuild
           output = File.join(temp, 'compiled')
           catalog = File.join(temp, 'external-operations.json') if encoded_services
           File.write(catalog, encoded_services) if catalog
-          command = [settings.merge('CHIBURU_EXTERNAL_OPERATIONS' => catalog), compiler, '--auto',
+          rows = File.join(temp, 'row-contracts.json') if contracts
+          File.write(rows, contracts) if rows
+          command = [settings.merge('CHIBURU_EXTERNAL_OPERATIONS' => catalog, 'CHIBURU_ROW_CONTRACTS' => rows), compiler, '--auto',
                      direct_release ? '--static-release' : '--release-global-markers']
           command << '--no-graph-partitions' if partitions == '0'
           log = File.join(static, 'compile.log')
+          # A template edit invalidates generated bodies but leaves the linked
+          # image intact. Its discovery inputs still use the same record IDs.
+          saved_hints = File.join(compiled, 'load-hints.json')
+          hints = File.join(temp, 'load-hints.json')
+          if upstream && previous.except('staged_files') == identity.except('staged_files') && File.file?(saved_hints)
+            FileUtils.cp(saved_hints, hints)
+          end
+          command.first['CHIBURU_LOAD_HINTS'] = hints if upstream
+          requested = {}
+          dependencies = []
+          predicates = []
+          on_load = lambda do |message|
+            request = message.fetch('load')
+            raise "autoload did not resolve #{request.inspect}" if requested[request]
+            requested[request] = true
+            discovery = upstream.resume_capture(request, message.fetch('discovery'))
+            File.write(hints, JSON.generate(discovery))
+            identity['prepared'] = digest(prepared)
+            updated = row_contracts(options['d1_migrations'], prepared, ROOT)
+            # Row contracts are process-wide. Never replay a body compiled
+            # against different host column types.
+            next 'resume' if updated == contracts
+            contracts = updated
+            if contracts
+              rows ||= File.join(temp, 'row-contracts.json')
+              File.write(rows, contracts)
+              command.first['CHIBURU_ROW_CONTRACTS'] = rows
+              identity['row_contracts_sha256'] = Digest::SHA256.hexdigest(contracts)
+            else
+              command.first['CHIBURU_ROW_CONTRACTS'] = nil
+              identity.delete('row_contracts_sha256')
+            end
+            'restart'
+          end
           begin
-            dependencies = []
-            run(command + [prepared, baseline, output], log, root: root) do |query|
+            run(command + [prepared, baseline, output], log, root: root, on_load: on_load) do |query|
               result = upstream.stage_call(query)
+              if query.key?('path_operation') && result.key?('value')
+                predicates << [query.fetch('path_operation'), query.fetch('arguments').first, result.fetch('value')]
+              end
               dependencies.concat(result.fetch('files', [])) if result
               result
             end
             identity['staged_files'] = fingerprint.call(dependencies)
+            identity['file_predicates'] = predicates.uniq if upstream
+          rescue LoadRequested
+            retry
           rescue CommandFailed => error
+            if command.first['CHIBURU_ROW_CONTRACTS'] && File.read(log).include?('row contract requires read-only projection')
+              command.first['CHIBURU_ROW_CONTRACTS'] = nil
+              warn 'Using general Host rows because projection could not prove read-only access'
+              retry
+            end
             # Exit 3 from --auto signals that a split would have unverified effects.
             raise EntryVmRequired.new(log, error.status) if error.status.exitstatus == 3
             raise
@@ -384,7 +468,9 @@ module ChiburuBuild
             digest(prepared) == identity.fetch('prepared') && digest(compiler) == identity.fetch('compiler') &&
             digest(baseline) == identity.fetch('baseline') &&
             proof['wasm_sha256'] == digest(File.join(output, 'application.wasm'))
+          File.rename(hints, File.join(output, 'load-hints.json')) if File.file?(hints)
           File.rename(catalog, File.join(output, 'external-operations.json')) if catalog
+          File.rename(rows, File.join(output, 'row-contracts.json')) if command.first['CHIBURU_ROW_CONTRACTS']
           File.write(File.join(output, 'identity.json'), JSON.generate(identity))
           publish(output, compiled)
         end

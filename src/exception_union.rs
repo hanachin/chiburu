@@ -256,7 +256,7 @@ fn shared_message(m: &Machine, fields: &[Value]) -> Option<Value> {
     Some(arena.intern(Expr::NativeErrorField { pointer, field: 2, encoding: None, frozen }, Types::BYTES))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ArgumentCase {
     code: u32,
     class: Rc<str>,

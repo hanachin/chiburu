@@ -76,6 +76,48 @@ module StaticMruby41Checks
         [200, {}, [text]]
       end
     APP
+    StaticRackChecks.compare('hash-value-patterns', cases, oracle: [:mruby, :cruby], body: <<~'APP')
+      def call(env)
+        fields = {name: env['PATH_INFO'].to_s, value: env['QUERY_STRING'].to_s}
+        case fields
+        in {name: Integer}
+          [500, {}, ['wrong type']]
+        in {name: String => name, value: String => value}
+          [200, {}, [name, value]]
+        else
+          [500, {}, ['missed strings']]
+        end
+      end
+    APP
+    StaticRackChecks.compare('hash-pattern-dispatch', cases, oracle: :cruby, body: <<~'APP')
+      class Fields < Hash
+        def key?(key)
+          super(key.to_s)
+        end
+
+        def [](key)
+          super(key.to_s)
+        end
+      end
+
+      def call(env)
+        fields = Fields.new
+        fields['name'] = env['PATH_INFO'].to_s
+        fields['value'] = env['QUERY_STRING'].to_s
+        fields['extra'] = 1
+        ordinary = {'name' => 'string key'}
+        return [500, {}, ['converted ordinary key']] if ordinary in {name:}
+        text = case fields
+               in {name:, absent:}
+                 'missing key matched'
+               in {name:, value:} if !value.empty?
+                 name + value
+               else
+                 'empty'
+               end
+        [200, {}, [text]]
+      end
+    APP
     StaticRackChecks.compare('protected-dispatch', cases, oracle: [:mruby, :cruby], body: <<~'APP')
       class Reader
         def read(other)

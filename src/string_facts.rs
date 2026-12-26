@@ -213,7 +213,7 @@ impl Expressions {
                         yes_facts.union(no_facts)
                     }
                 }
-                Expr::Apply { op: PureOp::Concat, args } =>
+                Expr::Apply { op: PureOp::Concat | PureOp::PathJoin, args } =>
                     input(&args[0])?.concat(input(&args[1])?),
                 Expr::Field(_) if self.request_fields_utf8 =>
                     Facts::new(Some(Encoding::Utf8), UTF8),

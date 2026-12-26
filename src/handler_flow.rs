@@ -45,6 +45,15 @@ struct Arrival {
 }
 
 impl Arrival {
+    // Neither the exception payload nor removing dead temporaries can
+    // change these parts of the state. Reject incompatible predecessors
+    // before projecting the heap or partitioning exception payloads.
+    fn compatible(&self, other: &Self) -> bool {
+        let (left, right) = (&self.machine.state, &other.machine.state);
+        self.point.same(&other.point) && left.code == right.code
+            && left.env == right.env && left.env_presence == right.env_presence
+    }
+
     // Partitioning can leave this arrival queued for many more join attempts.
     // Its roots and heap stay fixed until removal. Keep the original for
     // resumption and discard the projection when the arrival leaves the queue.
@@ -131,7 +140,7 @@ impl Queue {
         let mut first = self.0.swap_remove(index);
         let mut predecessors = vec![first.slot];
         self.0.retain(|arrival| {
-            if !arrival.point.same(&first.point) {
+            if !arrival.compatible(&first) {
                 return true;
             }
             let Some(shared) = share(&first, arrival) else {
@@ -162,7 +171,7 @@ impl Queue {
         }
         let mut indices = vec![first];
         indices.extend(self.0.iter().enumerate().filter_map(|(index, arrival)| {
-            (index != first && arrival.point.same(&anchor.point)
+            (index != first && arrival.compatible(anchor)
                 && crate::exception_phi::candidate(&arrival.machine)).then_some(index)
         }));
         if indices.len() < 2 {
@@ -197,7 +206,7 @@ impl Queue {
         let class = exception_phi::class(&anchor.machine)?;
         let mut indices = vec![first];
         indices.extend(self.0.iter().enumerate().filter_map(|(index, arrival)| {
-            (index != first && arrival.point.same(&anchor.point)
+            (index != first && arrival.compatible(anchor)
                 && exception_phi::class(&arrival.machine).as_ref() == Some(&class)).then_some(index)
         }));
         if indices.len() < 2 || indices.iter().all(|&index| {
@@ -348,7 +357,7 @@ pub(crate) fn continuation_roots(machine: &Machine) -> Vec<Value> {
 
 fn share(first: &Arrival, other: &Arrival) -> Option<Machine> {
     let (left, right) = (&first.machine, &other.machine);
-    if !left.same_value_continuation(right) {
+    if !left.same_control(right) {
         return None;
     }
     let mut shared = left.clone();
@@ -363,7 +372,7 @@ fn share(first: &Arrival, other: &Arrival) -> Option<Machine> {
         shared = first.projected(&mut scan)?.clone();
         candidate = other.projected(&mut scan)?.clone();
     }
-    if !shared.same_handler_continuation(&candidate) {
+    if !shared.join_handler_facts(&candidate) {
         return None;
     }
     common_predicates(&mut shared.state, &right.state);
@@ -442,6 +451,44 @@ mod tests {
         assert!(queue.0[0].machine.state.object(&temporary).is_ok());
         assert!(queue.0[1].join_input(&mut scan).state.object(&temporary).is_ok());
         assert!(std::ptr::eq(first, queue.0[0].join_input(&mut Default::default())));
+    }
+
+    #[test]
+    fn handler_detachment_rejects_a_surviving_reference_to_a_block_parent() {
+        let (mut m, _) = at_protected_method();
+        let reference = m.stack[0].frame.clone();
+        assert_eq!(exception_phi::private_activation(&m), Some(true));
+        m.state.bind_env(Value::text("owner"), reference, true);
+        assert_eq!(exception_phi::private_activation(&m), Some(false));
+    }
+
+    #[test]
+    fn handler_sharing_retains_only_common_collection_observations() {
+        use crate::hash_read_facts::Key;
+        let (mut left, _) = at_protected_method();
+        left.stack[0].pc = 2;
+        left.stack[0].handled.insert(0);
+        let hash = Value::Saved(7);
+        let array = Value::Saved(8);
+        let key = Key::new(&left.expressions.borrow(), &Value::text("k"));
+        left.iterator_hash_reads.observe(hash.clone(), key.clone(), true, Value::Bool(true));
+        let mut right = left.clone();
+        right.array_facts.lasts.insert(array.clone(), Value::int(5));
+        let mut queue = Queue::default();
+        queue.suspend(NodeId(0), 0, 0, left.clone());
+        queue.suspend(NodeId(1), 0, 0, right.clone());
+        let joined = share(&queue.0[1], &queue.0[0]).unwrap();
+        assert!(joined.array_facts.lasts.is_empty());
+        assert_eq!(joined.iterator_hash_reads.get(&hash, &key, true), Some(&Value::Bool(true)));
+
+        left.iterator_hash_reads.clear();
+        queue.suspend(NodeId(2), 0, 0, left);
+        let joined = share(&queue.0[1], &queue.0[2]).unwrap();
+        assert!(joined.iterator_hash_reads.get(&hash, &key, true).is_none());
+
+        right.state.env.insert(Value::text("k"), Value::text("changed"));
+        queue.suspend(NodeId(3), 0, 0, right);
+        assert!(share(&queue.0[2], &queue.0[3]).is_none());
     }
 
     #[test]

@@ -21,11 +21,46 @@ pub struct Instance {
 }
 /// Branches copy trie nodes frequently. Share the Values stored in those
 /// nodes so each copy holds pointers instead of copying two full enums.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Eq, Serialize, Deserialize, Default)]
 #[serde(transparent)]
-pub struct SharedValues(im_rc::HashMap<Rc<Value>, Rc<Value>>);
+pub struct SharedValues(
+    im_rc::HashMap<Rc<Value>, Rc<Value>>,
+    #[serde(skip, default = "all_buckets")] u64,
+);
+
+// The filter is not part of the state. Deserialized maps can always fall
+// back to exact lookup, as can buckets left set by remove or retain.
+fn all_buckets() -> u64 { u64::MAX }
+
+impl PartialEq for SharedValues {
+    fn eq(&self, other: &Self) -> bool { self.0 == other.0 }
+}
 
 impl SharedValues {
+    // Register resolution runs before each instruction. Rule out missing
+    // keys without hashing a whole composite value. Collisions only cost
+    // a lookup; the map is still authoritative for every match.
+    fn bucket(key: &Value) -> u64 {
+        let bit = match key {
+            Value::Saved(id) => id % 16,
+            Value::Local(id) => 16 + id % 16,
+            Value::Dynamic { id, .. } => 32 + u64::from(id.0 % 24),
+            Value::Sequence(_) => 56,
+            Value::Record(..) => 57,
+            Value::Block { .. } => 58,
+            Value::Bytes(_) => 59,
+            Value::Nil => 60,
+            Value::Integer(_) => 61,
+            Value::Symbol(_) => 62,
+            _ => 63,
+        };
+        1 << bit
+    }
+
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+
     pub fn insert(&mut self, key: Value, value: Value) -> Option<Value> {
         thread_local! {
             static TRUE: Rc<Value> = Rc::new(Value::Bool(true));
@@ -38,15 +73,17 @@ impl SharedValues {
             Value::Bool(false) => FALSE.with(Clone::clone),
             value => Rc::new(value),
         };
+        self.1 |= Self::bucket(&key);
         self.0.insert(Rc::new(key), value).map(Rc::unwrap_or_clone)
     }
 
     pub fn get(&self, key: &Value) -> Option<&Value> {
+        if self.1 & Self::bucket(key) == 0 { return None; }
         self.0.get(key).map(Rc::as_ref)
     }
 
     pub fn contains_key(&self, key: &Value) -> bool {
-        self.0.contains_key(key)
+        self.get(key).is_some()
     }
 
     pub fn values(&self) -> impl Iterator<Item = &Value> {
@@ -63,6 +100,7 @@ impl SharedValues {
 
     pub fn clear(&mut self) {
         self.0.clear();
+        self.1 = 0;
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&Value, &Value)> {
@@ -167,6 +205,9 @@ impl State {
             return Err("runtime Hash cannot be read as a static object".into());
         }
         let object = self.heap.get(&id).ok_or("unknown request object")?;
+        if object.site.contains_key(crate::staged_call::PRIVATE_TABLE) {
+            return Err("request observes a partially evaluated table".into());
+        }
         if object.site.contains_key(crate::hash_keys::PROBE_INTERRUPTED) {
             return Err("operation needs an interrupted Hash index".into());
         }
@@ -183,10 +224,13 @@ impl State {
         if self.runtime_hashes.contains_key(&id) {
             return Err("runtime Hash cannot be updated as a static object".into());
         }
+        let previous = self.heap.get(&id).ok_or("unknown request object")?;
+        if previous.site.contains_key(crate::staged_call::PRIVATE_TABLE) {
+            return Err("request modifies a partially evaluated table".into());
+        }
         let mut out = self.clone();
         let object = Rc::make_mut(out.heap.get_mut(&id).ok_or("unknown request object")?);
         f(object);
-        let previous = &self.heap[&id];
         if previous.hash_index.as_ref().zip(object.hash_index.as_ref()).is_some_and(|(a, b)| Rc::ptr_eq(a, b))
             && (previous.pairs.len() != object.pairs.len()
                 || previous.pairs.iter().zip(&object.pairs).any(|(left, right)| left.0 != right.0))
@@ -275,6 +319,24 @@ impl State {
         out.frozen.insert(v.local()?);
         Ok(out)
     }
+    pub(crate) fn resolve_alias<'a>(&'a self, original: &'a Value) -> &'a Value {
+        let mut value = original;
+        if let Some(alias) = self.aliases.get(original) {
+            value = alias;
+            // A single replacement cannot walk a cycle. Allocate the seen
+            // set only when a second alias edge is present.
+            if let Some(mut next) = self.aliases.get(value) {
+                let mut seen = std::collections::HashSet::from([original]);
+                while seen.insert(value) {
+                    value = next;
+                    let Some(alias) = self.aliases.get(value) else { break };
+                    next = alias;
+                }
+            }
+        }
+        value
+    }
+
     pub fn put_alias(&self, key: Value, value: Value) -> Result<Self, String> {
         if self.escaped_bytes.contains(&key) {
             return Err("mutation of escaped String".into());
@@ -390,6 +452,28 @@ impl State {
 #[cfg(test)]
 mod register_spill_tests {
     use super::*;
+
+    #[test]
+    fn shared_value_filter_never_substitutes_for_equality() {
+        let mut map = SharedValues::default();
+        let key = Value::Sequence(Rc::new(vec![Value::Saved(17)]));
+        map.insert(key.clone(), Value::Saved(1));
+        map.insert(Value::Saved(1), Value::Nil);
+        assert_eq!(map.get(&Value::Saved(17)), None);
+        let mut fork = map.clone();
+        fork.insert(Value::Saved(17), Value::Bool(true));
+        fork.remove(&Value::Saved(1));
+        assert_eq!(fork.get(&Value::Saved(17)), Some(&Value::Bool(true)));
+        assert_eq!(map.get(&Value::Saved(1)), Some(&Value::Nil));
+        assert_eq!(fork.get(&key), Some(&Value::Saved(1)));
+        fork.retain(|_, _| false);
+        assert_eq!(fork, SharedValues::default());
+        fork.insert(Value::Nil, Value::Bool(true));
+        let json = serde_json::to_value(&fork).unwrap();
+        let restored: SharedValues = serde_json::from_value(json).unwrap();
+        assert_eq!(restored, fork);
+        assert_eq!(restored.get(&Value::Nil), Some(&Value::Bool(true)));
+    }
 
     #[test]
     fn captured_slot_detaches_only_on_change() {

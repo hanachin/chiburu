@@ -56,14 +56,6 @@ pub(crate) fn send(
         let target = singleton(m, receiver)?;
         return define_method(m, &target, args, block, destination);
     }
-    if name == "instance_eval" && *block != Value::Nil && matches!(receiver, Value::Class(_) | Value::Local(_)) {
-        verify(m, owner, name, implicit)?;
-        if !args.is_empty() {
-            return Err(error("ArgumentError"));
-        }
-        let scope = singleton(m, receiver)?;
-        return execute_block(receiver.clone(), scope, block, vec![receiver.clone()], None, destination).map(Some);
-    }
     let Value::Class(target) = receiver else { return Ok(None) };
     match name {
         "dup" | "clone" => {
@@ -331,6 +323,7 @@ pub(crate) fn execution_send(
 ) -> R<Option<Step>> {
     let scope = match (name, receiver) {
         ("instance_exec", _) => None,
+        ("instance_eval", Value::Class(_) | Value::Local(_)) if *block != Value::Nil => None,
         ("class_exec" | "module_exec", Value::Class(target)) => Some(target.to_string()),
         _ => return Ok(None),
     };
@@ -341,8 +334,16 @@ pub(crate) fn execution_send(
     let Value::Block { rid, .. } = block else {
         return Err("execution scope needs a lexical Ruby block".into());
     };
+    // Both forms rebind self. Only a block that actually uses its
+    // definition target needs a singleton class (and dispatch invalidation).
+    let args = if name == "instance_eval" {
+        if !args.is_empty() || !keywords.is_empty() { return Err(error("ArgumentError")); }
+        vec![receiver.clone()]
+    } else {
+        args.to_vec()
+    };
     let call = Call {
-        rid: *rid, receiver: receiver.clone(), args: args.to_vec(), closure: block.clone(),
+        rid: *rid, receiver: receiver.clone(), args, closure: block.clone(),
         block: Value::Nil, entry: None, keywords: keywords.to_vec(), destination,
     };
     if let Some(scope) = scope { return Ok(Some(Step::DefinitionScope(call, scope, None))); }

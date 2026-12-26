@@ -28,11 +28,13 @@ enum Atom {
     Integer(u8),
     Bool,
     Bytes(bool),
+    Literal(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct RegexpFrame {
     pub(crate) metadata: bool,
+    pub(crate) source_bytes: Option<usize>,
     pub(crate) dynamic_string: Option<(usize, bool)>,
 }
 
@@ -54,6 +56,8 @@ pub struct Report {
     pub request_functions: usize,
     pub aggregate_request_sites: usize,
     pub literal_string_copies_omitted: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub byte_literals: Vec<String>,
     pub shared_reply_sites: usize,
     pub reply_functions: usize,
 }
@@ -138,6 +142,17 @@ impl Frames {
         ))
     }
 
+    // The JS adapter owns this immutable pool. No request data or Ruby
+    // identity enters it. A packed byte-list marker selects a fresh copy.
+    pub(crate) fn byte_literal(&mut self, source: &str) -> usize {
+        let pool = &mut self.report.byte_literals;
+        if let Some(i) = pool.iter().position(|s| s == source) {
+            return i;
+        }
+        pool.push(source.to_owned());
+        pool.len() - 1
+    }
+
     pub(crate) fn aggregate_request(&mut self) {
         self.report.request_sites += 1;
         self.report.aggregate_request_sites += 1;
@@ -150,7 +165,8 @@ impl Frames {
             return Ok(Code::new());
         }
         self.report.request_functions += 1;
-        let layout = [Atom::Bytes(false), Atom::Integer(8), Atom::Bytes(false), Atom::Integer(8)];
+        let source = frame.source_bytes.map_or(Atom::Bytes(false), Atom::Literal);
+        let layout = [source, Atom::Integer(8), Atom::Bytes(false), Atom::Integer(8)];
         let mut body = Code::new();
         if let Some((index, utf8)) = frame.dynamic_string {
             write!(
@@ -240,10 +256,12 @@ fn encode(shape: &[Atom]) -> Result<Code, String> {
     // Compact only after every argument passed its canonical WIT check.
     // Both inline and shared writers pass the packed size to the import.
     let mut code = Code::new();
-    if crate::wasm_compact::request_gc_enabled() && shape.iter().any(|kind| matches!(kind, Atom::Bytes(_))) {
+    if crate::wasm_compact::request_gc_enabled() && shape.iter().any(|kind| matches!(kind, Atom::Bytes(_) | Atom::Literal(_))) {
         code.push_str("(call $check_host_extent (local.get $size))");
         for (i, kind) in shape.iter().enumerate() {
-            if let Atom::Bytes(text) = kind {
+            if let Atom::Literal(n) = kind {
+                write!(code, "(local.set $size (i32.sub (local.get $size)(i32.const {n})))").unwrap();
+            } else if let Atom::Bytes(text) = kind {
                 let omitted = if *text { "$host_text_omitted" } else { "$host_bytes_omitted" };
                 write!(code, "(local.set $size (i32.sub (local.get $size)
                     (call {omitted} (local.get $a{i}))))").unwrap();
@@ -273,6 +291,10 @@ fn encode(shape: &[Atom]) -> Result<Code, String> {
                  (local.set $p (i32.add (local.get $p)(i32.const 1)))"
             )
             .unwrap(),
+            Atom::Literal(_) => write!(
+                code, "(i32.store (local.get $p)(i32.or (i32.const 0xc0000000)(local.get $a{i})))
+                       (local.set $p (i32.add (local.get $p)(i32.const 4)))"
+            ).unwrap(),
             Atom::Bytes(utf8) => {
                 let put = if *utf8 { "$put_host_text" } else { "$put_host_bytes" };
                 write!(code, "(local.set $p (call {put} (local.get $p)(local.get $a{i})))").unwrap();

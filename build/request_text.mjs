@@ -59,7 +59,7 @@ export function stringRuntime(exports, readFrame, transfers) {
 }
 
 // WIT frame layout and HTTP response ownership belong to the invocation.
-export function bindText(wasm, state) {
+export function bindText(wasm, state, literals) {
   const {keep, measured, offer, enableResponse, responseBody} =
     textCodec((text, bytes, characters) => ({text, bytes, characters}));
   // Like a text reference, a borrowed body span belongs to the exact
@@ -89,6 +89,14 @@ export function bindText(wasm, state) {
         return {text: wasm.get_text(base + offset, state), bytes};
       },
       body(bytes, offset) {
+        // The high bit already selected a packed byte list. The next
+        // bit selects a module constant instead of a request body span.
+        if (bytes >= 0x40000000) {
+          const literal = literals?.[bytes - 0x40000000];
+          if (!literal) throw Error("WIT byte literal");
+          charge(offset, literal.length);
+          return literal.slice();
+        }
         charge(offset, bytes);
         const source = sources?.get(base + offset);
         if (source?.length !== bytes) throw Error("WIT body span");

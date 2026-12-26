@@ -6,6 +6,8 @@ Chiburu supports basic features of mruby 4.1.1, including Array, Hash, String, b
 
 During initialization, `eval`, `Binding#eval`, `class_eval`, and `module_eval` can define methods and constants. Request handlers can call the saved methods, procs, and lambdas in Wasm. Static AOT can also compile a known string of instance method definitions passed to `class_eval` or `module_eval`. Wasm cannot compile request input as Ruby or run a loaded C extension directly. See [the example and limits of generating methods](mruby.md#generate-methods-during-initialization).
 
+In a method defined during initialization, `defined?(foo)` can find a private method on `self`. The explicit form `defined?(self.foo)` returns `nil` for that private method. Neither form calls `foo`. A missing method with a dynamic response hook can still prevent compilation.
+
 Known file inputs and local keys can also drive [partial evaluation of generators](mruby.md#partial-evaluation-of-generators). The generated method receives the actual request values in Wasm.
 
 Request-time GC controls, C APIs, and backticks for external commands have limitations.
@@ -17,11 +19,13 @@ The [build](mruby.md) uses the Prism version of `mrbc` from mruby 4.1.1. Initial
 | Area | Behavior covered |
 |---|---|
 | Syntax | Interpolation such as `"#$global #@ivar #@@cvar"`, string patterns and array rest patterns, numbered parameters and `break` with a value |
+| Hash patterns | In a request handler, `in {title:, body:}` calls `key?` and `[]` on the hash returned by `deconstruct_keys`. The pattern supplies symbol keys. The hash implementation determines whether these also match string keys. |
 | Dispatch | Protected calls check the caller’s `self`. Private `method_missing`, conversions such as `Kernel.Integer` and bare `nil?` in conditions work. |
 | Comparison | Recursive containers continue comparing the remaining elements after revisiting the same pair. Large integers retain their precision during comparison and sorting. |
 | Arrays | With no arguments, `intersection` copies the array including duplicates. With arguments, it returns elements common to every array. Calling `reverse!` on a frozen array raises `FrozenError` at any length. |
 | Records | `Data#with` returns a frozen copy with only the specified members updated. Calling it without arguments returns the original object. |
 | Symbols | `Symbol#[]` and `slice` return slices of the name as strings. The methods `=~`, `match` and `match?` also operate on the name. The expression `nil =~ pattern` returns `nil`. |
+| Paths | `File.join` combines path components and nested arrays using `/` without accessing the filesystem. For example, `File.join(["/blog/", "/posts"])` returns `"/blog/posts"`. A NUL byte or recursive array raises `ArgumentError`. |
 | Strings | UTF-8 rejects overlong forms, surrogates and values above U+10FFFF. `scrub` replaces each malformed subpart. For example, `"\xe3\x81".scrub('?')` returns `"?"` and `"\xc0\xaf".scrub('?')` returns `"??"`. Binary strings retain their bytes. |
 
 `String#succ` and `next` propagate carries across Unicode letters and digits. For example, `"a-z".succ` returns `"b-a"`, `"９".succ` returns `"１０"`, and `"\xff\xff".b.succ.bytes` returns `[1, 0, 0]`. The block form of `scrub` works when analysis can isolate the invalid byte sequences. See the [string architecture](strings.md).
@@ -68,6 +72,10 @@ The [compatibility checks](../validation/js-strings/check.mjs) pass the same inp
 Ruby 4 ships Ruby implementations in `erb/util.rb` and `cgi/escape.rb` for environments without their optional C extensions. Chiburu raises `LoadError` at these two standard library import sites so it can compile the libraries' own Ruby implementations. Direct application requires and project files with the same feature names keep their usual resolution.
 
 `rake check:erb_views` compares the output of `ERB::Util.html_escape`, `ERB::Util.h`, `CGI.escapeHTML` and `Rack::Utils.escape_html` with CRuby. ERB's `<%= ... %>` does not escape automatically. The [blog example](../examples/sinatra-blog/README.md#erb-views) validates URL path segments separately from escaping values for HTML.
+
+## Rack environment
+
+`env[key]` and `env.key?(key)` accept string keys computed at run time. Assignments and deletions are visible through other expressions for the same key within the request. After `env.clear`, reads cannot recover the original input. Enumerating the whole environment with `env.each` is unsupported. The compiler rejects operations when it cannot establish key identity, including writes through a key whose contents may change. See [passing HTTP headers](app.md).
 
 ## Rack forms
 

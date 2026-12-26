@@ -167,7 +167,10 @@ impl Cache {
                 let budget = if blocks.is_some() { 2 * BUDGET } else { BUDGET };
                 if full || m.node_budget.saturating_sub(m.counts.instructions) < budget { return None; }
                 let mut probe = m.summary_probe(budget);
-                let proof = entry.key().prove(&mut probe, blocks);
+                let (mut proof, source) = super::record_inputs(&mut probe, entry.key().rid, |probe| {
+                    entry.key().prove(probe, blocks)
+                });
+                if let Some(proof) = &mut proof { proof.summary.source = source; }
                 self.visits += probe.counts.instructions;
                 m.counts.instructions += probe.counts.instructions;
                 (entry.insert_entry(proof), false)
@@ -176,6 +179,7 @@ impl Cache {
         let proof = entry.get().as_ref()?;
         let summary = &proof.summary;
         entry.key().graph.guard(m, inputs, &summary.reads, proof.field_only)?;
+        if hit { crate::load_hints::inputs::inherit(summary.source.as_deref()); }
         self.graph_hits += usize::from(hit && entry.key().graph.linked);
         self.stores += usize::from(summary.graph.has_writes());
         let Outcome::Return(result) = summary.apply(m, inputs) else { unreachable!() };

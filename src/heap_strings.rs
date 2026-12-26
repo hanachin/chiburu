@@ -17,6 +17,16 @@ pub(crate) enum Slot {
     Return(u64),
 }
 
+impl Slot {
+    pub(crate) fn relink(self, links: &crate::load_hints::links::Links) -> Result<Self, &'static str> {
+        Ok(match self {
+            Self::Argument(rid, index) => Self::Argument(links.current(rid)?, index),
+            Self::Return(rid) => Self::Return(links.current(rid)?),
+            other => other,
+        })
+    }
+}
+
 pub(crate) fn hash_slot(arena: &Expressions, hash: &Value) -> Slot {
     if let Value::Dynamic { id, .. } = hash {
         if matches!(arena.nodes[id.0 as usize], Expr::EachHash { .. }) {
@@ -115,6 +125,7 @@ impl Query {
     }
 
     fn observe(self, machine: &Machine, facts: &Facts) -> Answer {
+        crate::load_hints::inputs::heap_read();
         let answer = self.answer(facts);
         if let Some(reads) = &machine.native_dependencies {
             reads.borrow_mut().note_heap(self, answer);
@@ -124,6 +135,28 @@ impl Query {
 }
 
 impl Facts {
+    // Preserve aliases between inputs, results and collection stores even
+    // when two linked definitions exchange their record numbers.
+    pub(crate) fn relink(&mut self, links: &crate::load_hints::links::Links) -> Result<(), &'static str> {
+        macro_rules! remap {
+            ($($field:ident),*) => {$(
+                self.$field = self.$field.iter().map(|&(slot, v)| Ok((slot.relink(links)?, v)))
+                    .collect::<Result<_, &'static str>>()?;
+            )*};
+        }
+        remap!(required, unchanged_retags);
+        for map in [&mut self.written, &mut self.bounds] {
+            *map = map.iter().map(|(&slot, &v)| Ok((slot.relink(links)?, v)))
+                .collect::<Result<_, &'static str>>()?;
+        }
+        for set in [&mut self.may_be_mutable, &mut self.require_frozen, &mut self.observed] {
+            *set = set.iter().map(|slot| slot.relink(links)).collect::<Result<_, _>>()?;
+        }
+        self.edges = self.edges.iter().map(|&(from, to)| Ok((from.relink(links)?, to.relink(links)?)))
+            .collect::<Result<_, &'static str>>()?;
+        Ok(())
+    }
+
     pub(crate) fn includes(&self, published: &Self) -> bool {
         published.written.iter().all(|(slot, modes)| self.written.get(slot).is_some_and(|now| modes.subset(*now)))
             && published.may_be_mutable.is_subset(&self.may_be_mutable)
@@ -135,22 +168,26 @@ impl Facts {
             && self.bounds == published.bounds
     }
 
-    // No query ran in the skipped transfer. Only the target slots can
-    // have changed. Check their original facts even for idempotent writes,
-    // since a plain before/after diff would lose such writes on replay.
+    // With no queries the transfer only joins facts. If B is the old
+    // input and W the writes, replaying B ∪ W on C gives C ∪ W whenever
+    // B ⊆ C on the targets. Require containment even for idempotent writes:
+    // a before/after diff alone would lose them on a narrower input.
     pub(crate) fn replay_stores(&mut self, before: &Self, after: &Self, writes: &BTreeSet<Slot>) -> bool {
         if self == before {
             *self = after.clone();
             return true;
         }
         if self.bounds != before.bounds || writes.iter().any(|slot| {
-            self.written.get(slot) != before.written.get(slot)
-                || self.may_be_mutable.contains(slot) != before.may_be_mutable.contains(slot)
+            before.written.get(slot).is_some_and(|old| !self.written.get(slot).is_some_and(|now| old.subset(*now)))
+                || before.may_be_mutable.contains(slot) && !self.may_be_mutable.contains(slot)
         }) || before.edges.iter().any(|edge| writes.contains(&edge.1) && !self.edges.contains(edge)) {
             return false;
         }
         for slot in writes {
-            if let Some(modes) = after.written.get(slot) { self.written.insert(*slot, *modes); }
+            if let Some(modes) = after.written.get(slot) {
+                let entry = self.written.entry(*slot).or_default();
+                *entry = entry.union(*modes);
+            }
             if after.may_be_mutable.contains(slot) { self.may_be_mutable.insert(*slot); }
         }
         self.edges.extend(after.edges.iter().filter(|(_, target)| writes.contains(target)).copied());
@@ -326,6 +363,7 @@ fn filtered_origin(arena: &Expressions, value: &Value, depth: u8) -> Option<Slot
 }
 
 fn note_store(m: &Machine, slot: Slot) {
+    crate::load_hints::inputs::heap_write(slot);
     if let Some(reads) = &m.native_dependencies { reads.borrow_mut().note_store(slot); }
 }
 
@@ -556,6 +594,22 @@ mod replay_tests {
     use super::*;
 
     #[test]
+    fn swapping_definition_numbers_preserves_heap_flow() {
+        let image = |a, b| crate::world::World::new(serde_json::json!({
+            "classes": {}, "objects": [], "methods": {"A#a":a, "B#b":b},
+            "ireps":[{"id":1}, {"id":2}]
+        })).unwrap();
+        let links = crate::load_hints::links::Definitions::capture(&image(1, 2)).link(&image(2, 1));
+        let mut facts = Facts::default();
+        facts.written.insert(Slot::Argument(1, 0), Modes::one(Encoding::Utf8));
+        facts.written.insert(Slot::Argument(2, 0), Modes::one(Encoding::Binary));
+        facts.edges.insert((Slot::Argument(1, 0), Slot::Return(2)));
+        facts.relink(&links).unwrap();
+        assert_eq!(facts.domains()[&Slot::Return(1)], Modes::one(Encoding::Utf8));
+        assert_eq!(facts.domains()[&Slot::Argument(1, 0)], Modes::one(Encoding::Binary));
+    }
+
+    #[test]
     fn a_write_only_round_preserves_other_callers_and_their_edges() {
         let target = Slot::Argument(7, 0);
         let unrelated = Slot::Return(12);
@@ -574,6 +628,30 @@ mod replay_tests {
         expected.edges.insert((Slot::Array, target));
         assert!(current.replay_stores(&before, &after, &BTreeSet::from([target])));
         assert_eq!(current, expected);
+    }
+
+    #[test]
+    fn replay_joins_new_writes_with_a_wider_destination() {
+        let target = Slot::Return(7);
+        let mut before = Facts::default();
+        before.written.insert(target, Modes::one(Encoding::Utf8));
+        before.edges.insert((Slot::Hash, target));
+        let mut after = before.clone();
+        *after.written.get_mut(&target).unwrap() = Modes::TEXT;
+        after.edges.insert((Slot::Array, target));
+        let mut current = before.clone();
+        *current.written.get_mut(&target).unwrap() = Modes::one(Encoding::Utf8).union(Modes::one(Encoding::Binary));
+        current.may_be_mutable.insert(target);
+        current.edges.insert((Slot::Params, target));
+        let writes = BTreeSet::from([target]);
+        let mut missing = current.clone();
+        missing.edges.clear();
+        assert!(!missing.replay_stores(&before, &after, &writes));
+        assert!(current.replay_stores(&before, &after, &writes));
+        assert_eq!(current.written[&target], Modes::ALL);
+        assert!(current.may_be_mutable.contains(&target));
+        assert_eq!(current.edges.len(), 3);
+        assert!(current.replay_stores(&before, &after, &writes));
     }
 
     #[test]

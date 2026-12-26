@@ -4,12 +4,13 @@ module ::NativeRiteRuntime
   # Run only the generator. A bind_call on its generated method is the
   # boundary between known computation and execution in the request.
   def stage(query, root, references, &validate)
-    owner = query.fetch('owner')
-    receivers = @objects.filter_map do |obj, id|
-      obj if references.key?(id) && NAME.bind_call(TYPE.bind_call(obj)) == owner
+    locals = {}.compare_by_identity
+    receiver = if (nodes = query['objects'])
+      stage_objects(nodes, locals, references).first
+    else
+      stage_reference(references, query.fetch('receiver'))
     end
-    raise "ambiguous receiver #{owner} #{receivers.size}" unless receivers.size == 1
-    receiver = receivers.first
+    raise 'generator receiver changed' unless NAME.bind_call(TYPE.bind_call(receiver)) == query.fetch('owner')
     selector = query.fetch('factory').to_sym
     method = METHOD.bind_call(receiver, selector)
     definition = @definitions.dig(token(method.owner),selector)
@@ -24,8 +25,8 @@ module ::NativeRiteRuntime
     block = proc { throw :stage_refusal, 'generator invoked a request block' } if query.fetch('block')
     marker = Object.new
     @file_inputs = {}
-    @stage = {receiver: receiver, input: input, marker: marker, block: block,
-              writes: {}, root: root, reads: {}, calls: 0, tables: {}, references: references, validate: validate}
+    @stage = {receiver: receiver, input: input, marker: marker, block: block, unavailable: query.fetch('unavailable', []),
+              locals: locals, local_tables: {}, writes: {}, root: root, reads: {}, calls: 0, tables: {}, references: references, validate: validate}
     product = SEND.bind_call(receiver, selector, *args)
     consumer = product.public_method(query.fetch('consumer'))
     result = consumer.call(receiver, input, &block)
@@ -40,15 +41,54 @@ module ::NativeRiteRuntime
         deletes << [index, Symbol === k ? {sym: k} : k] unless after.key?(k)
       end
     end
-    @stage.slice(:body, :scope, :writes, :reads).merge(files: @file_inputs.keys, deletes: deletes, tables: @stage[:tables].keys)
+    @stage.slice(:body, :scope, :writes, :reads).merge(files: @file_inputs.keys, deletes: deletes, tables: @stage[:tables].keys,
+      local_tables: @stage[:local_tables].keys)
   end
 
   def stage_saved(obj)
     @stage[:references][@objects[obj]]
   end
 
-  def stage_read(key,value)
-    return if @stage[:writes].key?(key)
+  def stage_reference(references, ref)
+    token = references.key(ref) or raise 'unknown saved object'
+    @objects.key(token) or raise 'missing saved object'
+  end
+
+  # Allocate shells without invoking guest constructors. Edges use query
+  # indices so cycles and aliases survive, including a reference to self.
+  def stage_objects(nodes, locals, references)
+    objects = nodes.map do |node|
+      next {} if node['table']
+      name = node.fetch('class')
+      klass = @objects.each_key.find { |obj| Class === obj && NAME.bind_call(obj) == name }
+      raise "unknown staged class #{name}" unless klass
+      ALLOCATE.bind_call(klass)
+    end
+    objects.each_with_index do |obj,index|
+      locals[obj] = index
+      nodes[index].fetch('fields', {}).each do |key,item|
+        value = if Hash === item && item.key?('local')
+          objects.fetch(item['local'])
+        elsif Hash === item && item.key?('ref')
+          stage_reference(references, item)
+        else
+          stage_value(item)
+        end
+        WRITE.bind_call(obj,key,value)
+      end
+      FREEZE.bind_call(obj) if nodes[index]['frozen']
+    end
+    objects
+  end
+
+  def stage_read(obj,key,value)
+    receiver = obj.equal?(@stage[:receiver])
+    return if receiver && @stage[:writes].key?(key)
+    if (index = @stage[:locals][obj])
+      throw :stage_refusal, {need_field: [index, key]} unless IVARS.bind_call(obj).include?(key)
+      return
+    end
+    return unless receiver
     @stage[:reads][key] = case value
     when Symbol then {sym: value}
     when String, Integer, true, false, nil then value
@@ -93,9 +133,11 @@ module ::NativeRiteRuntime
     if obj.equal?(stage[:input]) && key != :keys
       throw :stage_refusal, 'request values needed during partial evaluation'
     end
-    if Hash === obj && (ref = stage_saved(obj)) && key == :[]=
+    if Hash === obj && (index = stage[:locals][obj]) && key == :[]=
+      stage[:local_tables][index] = true
+    elsif Hash === obj && (ref = stage_saved(obj)) && key == :[]=
       stage[:tables][ref.fetch('ref')] = true
-    elsif stage_saved(obj) && (%i[<< []= clear delete replace update store].include?(key) || key.to_s.end_with?('!') && key != :!)
+    elsif (stage_saved(obj) || stage[:locals].key?(obj)) && (%i[<< []= clear delete replace update store].include?(key) || key.to_s.end_with?('!') && key != :!)
       throw :stage_refusal, 'generator mutates initialized state'
     end
     return if key == :super
@@ -103,12 +145,18 @@ module ::NativeRiteRuntime
     # CRuby Method object and never invoke a guest method.
     return if backref_read?(obj,key,args,kw,block)
     method = METHOD.bind_call(obj,key)
+    # Native attr_readers bypass the transpiled GETIV helper.
+    if stage[:locals].key?(obj) && @generated.dig(token(method.owner), method.original_name)
+      throw :stage_refusal, 'unsupported generated writer' if method.original_name.end_with?('=')
+      stage_read(obj, :"@#{method.original_name}", nil)
+      return
+    end
     return if method.source_location&.first == __FILE__
     # Allow pure core operations and the mechanisms used to install, retain
     # and remove a generated method. Never dispatch arbitrary IO or processes.
     return if %i[! != * + +@ - / % << <=> == === =~ > < >= <= [] []= abs autoload? b bind_call
       block_given? call class class_eval module_eval compile const_defined? const_get count current
-      default_external delete downcase dummy? dump dup each empty? encoding equal? eval fetch
+      default_external default_internal delete downcase dummy? dump dup each empty? encoding equal? eval fetch
       force_encoding freeze frozen? has_key? include? inject inspect instance_method join keys
       __dir__ first last length map match? member? method object_id remove_method require require_relative respond_to?
       scan singleton_class size sort sort! split superclass synchronize to_hash to_int to_s to_str

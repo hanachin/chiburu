@@ -8,10 +8,12 @@ pub struct Instruction {
     pub op: Opcode,
     #[serde(default)]
     pub args: std::rc::Rc<[i64]>,
+    // Retained bytecode is shared across captures. Only annotated
+    // instructions pay for the payload, even when a record ID moves.
     #[serde(default)]
-    pub aot_jump_target: Option<serde_json::Value>,
+    pub aot_jump_target: Option<std::rc::Rc<serde_json::Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub core_fixed: Option<FixedCoreCall>,
+    pub core_fixed: Option<std::rc::Rc<FixedCoreCall>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub core_operation: Option<std::rc::Rc<str>>,
 }
@@ -287,4 +289,26 @@ fn jump_target(ins: &Instruction, after: i64) -> Option<u32> {
     let &raw = ins.args.last()?;
     let offset = if raw >= 32768 { raw - 65536 } else { raw };
     u32::try_from(after.checked_add(offset)?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Instruction;
+    use serde_json::json;
+    use std::rc::Rc;
+
+    #[test]
+    fn cloned_instructions_share_annotations_and_preserve_the_wire_format() {
+        let row = json!({
+            "pc": 0, "op": "SEND", "args": [1, 0, 0], "aot_jump_target": 0,
+            "core_fixed": {"id": 42, "owner": "String", "name": "length"}
+        });
+        let original: Instruction = serde_json::from_value(row.clone()).unwrap();
+        let copy = original.clone();
+        assert_eq!(serde_json::to_value(&copy).unwrap(), row);
+        assert!(Rc::ptr_eq(&original.core_fixed.unwrap(), &copy.core_fixed.unwrap()));
+        assert!(Rc::ptr_eq(&original.aot_jump_target.unwrap(), &copy.aot_jump_target.unwrap()));
+        let plain: Instruction = serde_json::from_value(json!({"pc":0,"op":"RETURN"})).unwrap();
+        assert!(plain.aot_jump_target.is_none() && plain.core_fixed.is_none());
+    }
 }

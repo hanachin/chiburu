@@ -1,6 +1,5 @@
 //! Source-only qualification of a saved Instance and its frozen descendants.
 //! Request-local overlays are checked separately on every summary lookup.
-use indexmap::IndexMap;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -27,7 +26,7 @@ fn empty(value: Option<&Value>) -> bool {
     }
 }
 
-pub(crate) fn qualify(objects: &IndexMap<u64, Value>, root: u64) -> Option<Vec<u64>> {
+pub(crate) fn qualify(objects: &crate::load_hints::inputs::Table<u64>, root: u64) -> Option<Vec<u64>> {
     let mut seen = BTreeSet::new();
     let mut pending = vec![root];
     while let Some(id) = pending.pop() {

@@ -5,7 +5,15 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::Value as Json;
-use std::{collections::BTreeMap, sync::OnceLock};
+use std::{collections::{BTreeMap, BTreeSet, HashMap}, rc::Rc, sync::OnceLock};
+
+/// Only immutable evidence is shared. Each caller still records its own
+/// dependencies and checks the live receiver and request state.
+#[derive(Debug, Default)]
+pub(crate) struct Cache {
+    selectors: HashMap<(u64, &'static str), Rc<[String]>>,
+    pub(crate) uri_tables: HashMap<u64, Rc<BTreeSet<u64>>>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,7 +36,7 @@ struct Literal {
 impl Definition {
     // Recurse over the trusted tree. A missing or extra child, a cycle in
     // the program or an unregistered literal cannot extend the traversal.
-    fn matches(&self, world: &mut World, owner: &str, rid: u64) -> bool {
+    fn matches(&self, world: &mut World, owner: &str, rid: u64, selectors: &mut Vec<String>) -> bool {
         let Some(record) = world.records.get(&rid).cloned() else { return false };
         let Some(children) = record["children"].as_array() else { return false };
         if children.len() != self.children.len() { return false; }
@@ -49,9 +57,10 @@ impl Definition {
             {
                 return false;
             }
+            selectors.push(selector.to_owned());
         }
         children.iter().zip(&self.children).all(|(child, expected)| {
-            child.as_u64().is_some_and(|id| expected.matches(world, owner, id))
+            child.as_u64().is_some_and(|id| expected.matches(world, owner, id, selectors))
         })
     }
 }
@@ -62,7 +71,20 @@ pub(crate) fn matches(m: &mut Machine, owner: &str, rid: u64, definition: &str) 
     static METHODS: OnceLock<BTreeMap<String, Definition>> = OnceLock::new();
     let methods = METHODS.get_or_init(|| serde_json::from_str(
         include_str!("contracts/delegated_methods.json")).expect("delegated Ruby method definitions"));
-    methods.get(definition).is_some_and(|body| body.matches(&mut m.world, owner, rid))
+    let Some((name, body)) = methods.get_key_value(definition) else { return false };
+    let key = (rid, name.as_str());
+    let cached = m.world.delegation_cache().and_then(|cache| cache.selectors.get(&key).cloned());
+    if let Some(selectors) = cached {
+        // An inherited definition may run with a different lookup owner.
+        return selectors.iter().all(|selector|
+            matches!(m.world.lookup(owner, selector, true, true, false, None), Ok(None)));
+    }
+    let mut selectors = Vec::new();
+    if !body.matches(&mut m.world, owner, rid, &mut selectors) { return false; }
+    if let Some(mut cache) = m.world.delegation_cache() {
+        cache.selectors.insert(key, selectors.into());
+    }
+    true
 }
 
 /// Dependencies reached by the replaced Ruby body still use Ruby dispatch.
@@ -146,7 +168,7 @@ mod tests {
             "classes":{"Receiver":{"id":1}}, "methods":{}, "objects":[], "ireps":[root, record],
             "source_query_sites":fixture["sites"], "source_record_paths":fixture["paths"]
         });
-        let matches = |program| reference.matches(&mut World::new(program).unwrap(), "Receiver", 1);
+        let matches = |program| reference.matches(&mut World::new(program).unwrap(), "Receiver", 1, &mut Vec::new());
         assert!(matches(program.clone()));
         for (pointer, value) in [
             ("/ireps/0/children", json!([])),
@@ -216,5 +238,43 @@ mod tests {
                 if message.contains("unknown typed Host primitive")));
         }
         assert_eq!(m.expressions.borrow().nodes.len(), before);
+    }
+
+    #[test]
+    fn a_shared_definition_still_checks_each_literal_receiver() {
+        let entry = "SingletonClass:URI#decode_www_form_component";
+        let token = "0123456789abcdef";
+        let selector = format!("__chiburu_regexp_literal_{token}__");
+        let mut m = Machine::new(World::new(json!({
+            "objects":[], "ireps":[], "classes":{"Parent":{"id":1}, "Child":{"id":2,"super":1}},
+            "methods":{format!("Child#{selector}"):7}
+        })).unwrap()).unwrap();
+        let reference: Json = serde_json::from_str(include_str!("contracts/delegated_methods.json")).unwrap();
+        let mut record = reference[entry]["body"].clone();
+        record["children"] = json!([]);
+        record["id"] = json!(7);
+        let index = record["symbols"].as_array().unwrap().iter()
+            .position(|name| name == "__verified_regexp_literal__").unwrap();
+        let pc = record["instructions"].as_array().unwrap().iter()
+            .find(|ins| ins["op"] == "SSEND" && ins["args"][1] == index).unwrap()["pc"].as_u64().unwrap();
+        record["symbols"][index] = json!(selector);
+        let bytes = crate::value::hex(b"__verified_source_token__");
+        let literal = record["pool"].as_array_mut().unwrap().iter_mut()
+            .find(|row| row["bytes"] == bytes).unwrap();
+        literal["bytes"] = json!(crate::value::hex(token.as_bytes()));
+        m.world.records.insert(7, Rc::new(record));
+        let snapshot = Rc::make_mut(&mut m.world.snapshot);
+        snapshot["source_record_paths"] = json!({"7":"example.rb"});
+        snapshot["source_query_sites"] = json!([{
+            "irep":7, "synthetic_name":selector, "token":token, "source_path":"example.rb",
+            "pc":pc, "kind":"regexp_literal", "options":0
+        }]);
+        m.world.cache_analysis();
+        assert!(matches(&mut m, "Parent", 7, entry));
+        assert!(m.world.delegation_cache().unwrap().selectors.contains_key(&(7, entry)));
+        assert!(!matches(&mut m, "Child", 7, entry));
+        assert!(matches(&mut m, "Parent", 7, entry));
+        Rc::make_mut(&mut m.world.snapshot)["source_query_sites"][0]["token"] = json!("wrong");
+        assert!(!matches(&mut m, "Parent", 7, entry));
     }
 }

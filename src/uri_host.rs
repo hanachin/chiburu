@@ -9,7 +9,7 @@ use crate::{
 };
 use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
-use std::{collections::{BTreeMap, HashSet}, sync::OnceLock};
+use std::{collections::{BTreeMap, BTreeSet, HashSet}, sync::OnceLock};
 
 const OWNER: &str = "SingletonClass:URI";
 pub(crate) const MODULE: &str = "chiburu:uri/uri@0.1.0+typed-buffer-core-v2+f694f40473b7471557036fbc";
@@ -63,6 +63,52 @@ pub(crate) fn form_decoder(m: &mut Machine) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::rc::Rc;
+
+    #[test]
+    fn table_proof_tracks_all_inputs_and_rechecks_request_writes() {
+        let hex = b"0123456789ABCDEFabcdef";
+        let mut objects = Vec::new();
+        let mut entries = Vec::new();
+        let mut add = |name: &[u8], byte: u8| {
+            let key = objects.len() as u64 + 1;
+            objects.push(json!({"id":key,"kind":"String","bytes":crate::value::hex(name),"frozen":true}));
+            objects.push(json!({"id":key+1,"kind":"String","bytes":format!("{byte:02x}"),"string_mode":"binary"}));
+            entries.push(json!([{"ref":key}, {"ref":key+1}]));
+        };
+        add(b"+", b' ');
+        for &a in hex {
+            for &b in hex {
+                let byte = u8::from_str_radix(&format!("{}{}", a as char, b as char), 16).unwrap();
+                add(&[b'%', a, b], byte);
+            }
+        }
+        objects.push(json!({"id":0, "kind":"Hash", "entries":entries, "frozen":true}));
+        let mut m = Machine::new(crate::world::World::new(json!({
+            "objects":objects, "classes":{}, "methods":{}, "ireps":[]
+        })).unwrap()).unwrap();
+        m.world.cache_analysis();
+        let table = Value::Saved(0);
+        assert!(table_matches(&m, &table));
+        assert!(m.world.delegation_cache().unwrap().uri_tables.contains_key(&0));
+        crate::load_hints::inputs::start(1, 0);
+        let hit = table_matches(&m, &table);
+        let inputs = crate::load_hints::inputs::finish();
+        assert!(hit);
+        assert_eq!(inputs.objects, (0..=970).collect());
+        let mut sibling = m.clone();
+        sibling.state.aliases.insert(Value::Saved(2), Value::text("changed"));
+        assert!(!table_matches(&sibling, &table));
+        assert!(table_matches(&m, &table));
+        Rc::make_mut(&mut m.shared_saved_arrays).insert(0, Value::Nil);
+        assert!(!table_matches(&m, &table));
+        sibling.state.aliases.clear();
+        Rc::make_mut(&mut sibling.world.objects)[&2]["bytes"] = json!("21");
+        assert!(!table_matches(&sibling, &table));
+    }
+
     #[test]
     fn uri_host_pins_match_the_runtime_sources() {
         super::source_contract().unwrap();
@@ -73,6 +119,20 @@ fn table_matches(m: &Machine, value: &Value) -> bool {
     let Value::Saved(id) = value else {
         return false;
     };
+    let cached = m.world.delegation_cache().and_then(|cache| cache.uri_tables.get(id).cloned());
+    if let Some(ids) = cached {
+        crate::load_hints::inputs::objects(&ids);
+        // A Saved value can only change through an alias or promotion to
+        // a shared array. Check the request's changes, not all 970 strings.
+        let unchanged = |id: &u64| {
+            let saved = Value::Saved(*id);
+            !ids.contains(id) || m.resolve(&saved) == saved || m.saved_unchanged(*id)
+        };
+        return m.state.aliases.keys().all(|key| match key {
+            Value::Saved(id) => unchanged(id),
+            _ => true,
+        }) && m.shared_saved_arrays.keys().all(unchanged);
+    }
     let Some(table) = m.world.objects.get(id) else {
         return false;
     };
@@ -93,7 +153,8 @@ fn table_matches(m: &Machine, value: &Value) -> bool {
     else {
         return false;
     };
-    let bytes = |raw: &Json, must_be_frozen: bool| {
+    let mut ids = BTreeSet::from([*id]);
+    let mut bytes = |raw: &Json, must_be_frozen: bool| {
         let (id, text) = m.world.saved_reference(raw).ok()?;
         if text["kind"] != "String"
             || !(text["class"].is_null() || text["class"] == "String")
@@ -110,6 +171,7 @@ fn table_matches(m: &Machine, value: &Value) -> bool {
         if resolved != Value::Saved(id) && !m.saved_unchanged(id) {
             return None;
         }
+        ids.insert(id);
         Some(data)
     };
     let mut seen = HashSet::new();
@@ -131,6 +193,9 @@ fn table_matches(m: &Machine, value: &Value) -> bool {
         if value.len() != 1 || expected != value.first().copied() || !seen.insert(key) {
             return false;
         }
+    }
+    if let Some(mut cache) = m.world.delegation_cache() {
+        cache.uri_tables.insert(*id, ids.into());
     }
     true
 }

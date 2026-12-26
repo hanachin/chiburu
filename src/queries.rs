@@ -33,19 +33,20 @@ pub fn send(
     let a = m.stack.last().ok_or("query frame")?;
     let ins = &a.record.instructions[a.pc];
     let rid = a.record.id;
+    crate::load_hints::inputs::site(rid, ins.pc as u64);
     let record = m.world.records.get(&rid).ok_or("query record missing")?;
     let generated = &record["generated_sites"];
-    let sites = if generated.is_array() { generated } else { &m.world.snapshot["source_query_sites"] };
-    let rows = sites
-        .as_array()
-        .ok_or("query metadata")?
-        .iter()
-        .filter(|r| (generated.is_array() || r["irep"].as_u64() == Some(rid)) && r["pc"].as_u64() == Some(ins.pc as u64))
-        .collect::<Vec<_>>();
-    if rows.len() != 1 {
-        return Err("source query requires one structural site".into());
-    }
-    let row = rows[0];
+    let row = if let Some(sites) = generated.as_array() {
+        let mut rows = sites.iter().filter(|r| r["pc"].as_u64() == Some(ins.pc as u64));
+        let site = rows.next().ok_or("source query requires one structural site")?;
+        if rows.next().is_some() { return Err("source query requires one structural site".into()); }
+        site
+    } else {
+        m.world.source_query_site(rid, ins.pc as u64).map_err(|reason| match reason {
+            "missing_table" => "query metadata",
+            _ => "source query requires one structural site",
+        })?
+    };
     let selector = row[field].as_str().ok_or("query selector")?.to_owned();
     let selector = selector.as_str();
     let path = row["source_path"].as_str().ok_or("query source")?;
@@ -58,17 +59,21 @@ pub fn send(
     let method = kind == "defined_method_call";
     let mut expected = vec![selector.as_bytes(), token.as_bytes()];
     let implicit = method && row["receiver_kind"] == "implicit";
+    let explicit_self = method && row["receiver_kind"] == "self";
     if method {
-        expected.push(if implicit { b"implicit" } else { b"local" });
+        expected.push(if implicit { b"implicit" } else if explicit_self { b"self" } else { b"local" });
     }
-    let op_ok = if method && !implicit {
+    let op_ok = if method && !implicit && !explicit_self {
         matches!(ins.op, Opcode::SendBlock | Opcode::SendSelfBlock)
             && row["receiver_kind"] == "local"
     } else {
         matches!(ins.op, Opcode::Send | Opcode::SendSelf) && *block == Value::Nil
     };
     let arena = m.expressions.borrow();
-    let arguments_ok = args.len() == expected.len()
+    // The lowering passes self once more as an operand. Its presence
+    // changes visibility, but must never redirect the query to a different object.
+    let arguments_ok = args.len() == expected.len() + usize::from(explicit_self)
+        && (!explicit_self || args.last() == Some(receiver))
         && args
             .iter()
             .zip(&expected)
@@ -80,7 +85,7 @@ pub fn send(
         || name != format!("{prefix}{token}__")
         || if generated.is_array() { record["generated_path"] != path } else { m.world.snapshot["source_record_paths"][rid.to_string()] != path }
         || !op_ok
-        || ins.args.get(2).copied() != Some(expected.len() as i64)
+        || ins.args.get(2).copied() != Some(args.len() as i64)
         || ins
             .args
             .get(1)
@@ -91,6 +96,11 @@ pub fn send(
         || !arguments_ok
     {
         return Err("source query structural site mismatch".into());
+    }
+    if explicit_self {
+        let value = defined_method(m, receiver, selector)?;
+        crate::arrays::returning(m, value, destination)?;
+        return Ok(Some(Step::Continue));
     }
     if implicit {
         // A bare call can see non-public methods on self. No receiver
@@ -183,17 +193,7 @@ pub fn send(
         }) {
             true
         } else {
-            if m.world
-                .classes
-                .values()
-                .any(|c| c["constants"].get(selector).is_some())
-                || m.world.snapshot["scalar_constants"].get(selector).is_some()
-                || m.world.snapshot["constant_autoloads"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|r| r["name"] == selector)
-            {
+            if m.world.has_constant_named(selector) {
                 return Err("constant query inherited/autoload visibility".into());
             }
             false
@@ -316,14 +316,13 @@ pub(crate) fn check_regexp_site(
 ) -> Result<(), Failure> {
     let ins = &record.instructions[pc];
     let rid = record.id;
-    let mut sites = m.world.snapshot["source_query_sites"]
-        .as_array()
-        .ok_or("regexp literal metadata")?
-        .iter()
-        .filter(|r| r["irep"].as_u64() == Some(rid) && r["pc"].as_u64() == Some(ins.pc as u64));
-    let site = sites.next().ok_or("missing regexp literal site")?;
-    if sites.next().is_some()
-        || token.len() != 16
+    crate::load_hints::inputs::site(rid, ins.pc as u64);
+    let site = m.world.source_query_site(rid, ins.pc as u64).map_err(|reason| match reason {
+        "missing_table" => "regexp literal metadata",
+        "missing_site" => "missing regexp literal site",
+        _ => "regexp literal structural site mismatch",
+    })?;
+    if token.len() != 16
         || !token
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))

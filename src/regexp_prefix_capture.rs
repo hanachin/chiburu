@@ -25,11 +25,16 @@ pub(crate) fn affixes(
     let capture = body.windows(3).position(|bytes| bytes == b"(?<")?;
     let (prefix, run) = body.split_at(capture);
     let language = if text { Language::TextRun } else { Language::Dfa };
-    let (suffix, mask, allow_empty, _) = capture_run(run, language)?;
-    if suffix.is_empty() {
-        return None;
-    }
+    let (suffix, mask, allow_empty, lazy) = capture_run(run, language)?;
     let prefix = crate::regexp_finite::literal_affix(prefix, false)?;
+    // With no suffix, a greedy run that accepts LF consumes the final
+    // LF itself. A lazy run could stop before it, subject to its minimum.
+    let newline = if suffix.is_empty() {
+        if !many_choices(&prefix) || lazy && newline && contains(&mask, b'\n') { return None; }
+        newline && !contains(&mask, b'\n')
+    } else {
+        newline
+    };
     let suffix = crate::regexp_finite::literal_affix(suffix, true)?;
     let mut table = mask.to_vec();
     table.extend([0; 4]); // Offset of the serialized suffix.
@@ -38,6 +43,11 @@ pub(crate) fn affixes(
     table[32..36].copy_from_slice(&offset);
     write_affix(&mut table, &suffix);
     Some((table, newline, allow_empty))
+}
+
+// Keep single literals and small alternatives on the ordered matcher.
+pub(crate) fn many_choices(parts: &[Vec<Vec<u8>>]) -> bool {
+    parts.iter().fold(1usize, |n, part| n.saturating_mul(part.len())) > 32
 }
 
 fn write_affix(table: &mut Vec<u8>, parts: &[Vec<Vec<u8>>]) {
@@ -81,7 +91,7 @@ impl Capture {
     }
 }
 
-fn anchored_body(pattern: &[u8], flags: i64) -> Option<(&[u8], bool)> {
+pub(crate) fn anchored_body(pattern: &[u8], flags: i64) -> Option<(&[u8], bool)> {
     if !matches!(flags, 0 | 32) || !pattern.is_ascii() || pattern.len() > 1024 {
         return None;
     }
@@ -156,6 +166,19 @@ mod tests {
         assert!(table.len() < 512);
         assert!(newline);
         assert!(!allow_empty);
+    }
+
+    #[test]
+    fn terminal_affix_preserves_final_newline_capture() {
+        let prefix = "(?:a|%61)".repeat(16);
+        for (tail, newline) in [(r"[^/]+", false), (r".*?", true)] {
+            let source = format!(r"\A(?-mix:/{prefix}/(?<key>{tail}))\Z");
+            let (bytes, soft, _) = affixes(source.as_bytes(), 0, true).unwrap();
+            assert_eq!(soft, newline);
+            assert!(bytes.len() < 512);
+        }
+        let lazy = format!(r"\A{prefix}(?<key>[^/]+?)\Z");
+        assert!(affixes(lazy.as_bytes(), 0, true).is_none());
     }
 
     #[test]

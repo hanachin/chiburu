@@ -25,6 +25,10 @@ module ChiburuPrototype
           read.close
           begin
             Process.setrlimit(:CPU, 5, 5)
+            # Encoding defaults are process-wide, even across Ruby::Box.
+            # Isolate the text input policy in the generator's child process.
+            Encoding.default_external = Encoding::UTF_8 unless Encoding.default_external == Encoding::UTF_8
+            Encoding.default_internal = nil if Encoding.default_internal
             runtime = @box.eval('NativeRiteRuntime')
             @box.eval('NativeRiteGuard.enable')
             result = catch(:stage_refusal) do
@@ -77,7 +81,7 @@ module ChiburuPrototype
         sites = lowering.manifest.to_h { |row| [row.fetch('synthetic_name'),row] }
         Dir.mktmpdir('chiburu-stage') do |dir|
           input = File.join(dir,'method.rb')
-          File.write(input,lowering.source)
+          File.binwrite(input,lowering.source)
           log,status = Open3.capture2e(ENV.fetch('MRBC'),'-o',input+'.mrb',input)
           raise Unsupported, log unless status.success?
           unit = RiteLite.new(File.binread(input+'.mrb')).records

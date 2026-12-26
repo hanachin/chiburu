@@ -108,6 +108,7 @@ pub(crate) fn read_environment(
     let Some(bytes) = m.expressions.borrow().literal_bytes(&key) else { return Ok(None); };
     let record = m.records[&reader].clone();
     if m.ivar_binding(receiver, &record.symbols[index]).ok() != Some(Value::Environment)
+        || crate::request_environment::has_overlay(m)
         || crate::request_resources::is_default(&bytes) || crate::dynamic::verify(m, "Hash", "[]", false).is_err()
     {
         return Ok(None);

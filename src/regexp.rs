@@ -41,12 +41,15 @@ fn fixed_binary(source: &[u8], flags: i64, subject: &Value) -> Option<Expr> {
     if source == br"^\w+/\w+" && matches!(flags, 0 | 32) {
         return Some(Expr::WordSlashSpans { value: subject.clone() });
     }
+    if let Some(expression) = affix_spans(source, flags, subject, false) {
+        return Some(expression);
+    }
     if let Some((table, newline, allow_empty)) = crate::regexp_prefix_capture::compile(source, flags) {
         return Some(Expr::PrefixCaptureSpans {
             value: subject.clone(), table: Value::Bytes(table.into()), newline, allow_empty,
         });
     }
-    if let Some(expression) = affix_spans(source, flags, subject, false) {
+    if let Some(expression) = choice_spans(source, flags, subject) {
         return Some(expression);
     }
     // The caller proved a binary subject. NOENCODING selects that same
@@ -95,8 +98,22 @@ fn affix_spans(source: &[u8], flags: i64, subject: &Value, text: bool) -> Option
 
 // Search spans are byte offsets, including for valid UTF-8. Full-subject
 // anchors, ASCII delimiters and LF can only select character boundaries.
+fn choice_spans(source: &[u8], flags: i64, subject: &Value) -> Option<Expr> {
+    let (body, newline) = crate::regexp_prefix_capture::anchored_body(source, flags)?;
+    let parts = crate::regexp_finite::literal_affix(body, false)?;
+    if !crate::regexp_prefix_capture::many_choices(&parts) { return None; }
+    let table = crate::regexp_finite_trie::sequence(parts.iter().map(Vec::as_slice))?;
+    Some(Expr::FiniteMatch {
+        value: subject.clone(), table: Value::Bytes(table.into()),
+        start: 1, end: if newline { 2 } else { 1 }, spans: true,
+    })
+}
+
 fn captureless_text(source: &[u8], flags: i64, subject: &Value) -> Option<Expr> {
     if flags != 0 { return None; }
+    if let Some(expression) = choice_spans(source, flags, subject) {
+        return Some(expression);
+    }
     if let Some(expression) = dotstar_spans(source, flags, subject) {
         return Some(expression);
     }
@@ -131,15 +148,15 @@ fn captureless_text(source: &[u8], flags: i64, subject: &Value) -> Option<Expr> 
 }
 
 fn text_spans(m: &mut Machine, source: &[u8], flags: i64, subject: &Value, args: &[Value]) -> Option<Value> {
-    let expression = if let Some(capture) = crate::regexp_prefix_capture::text(source, flags) {
+    let expression = if let Some(expression) = affix_spans(source, flags, subject, true) {
+        expression
+    } else if let Some(capture) = crate::regexp_prefix_capture::text(source, flags) {
         let literal = m.expressions.borrow().literal_bytes(subject);
         if let Some(bytes) = literal {
             return Some(crate::regexp_constant::ruby_spans(m, capture.spans(&bytes)));
         }
         let (table, newline, allow_empty) = capture.table();
         Expr::PrefixCaptureSpans { value: subject.clone(), table: Value::Bytes(table.into()), newline, allow_empty }
-    } else if let Some(expression) = affix_spans(source, flags, subject, true) {
-        expression
     } else {
         let expression = captureless_text(source, flags, subject)?;
         let constant = crate::regexp_constant::evaluate(&m.expressions.borrow(), args, false);

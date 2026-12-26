@@ -146,6 +146,40 @@
  (local.set $data (call $owned_string_data (local.get $p)))
  (memory.copy (local.get $data)(call $string_data (local.get $a))(local.get $na))
  (memory.copy (i32.add (local.get $data)(local.get $na))(call $string_data (local.get $b))(local.get $nb))(local.get $p))
+;; Join two compatible strings. A leading slash on the right replaces
+;; every trailing slash on the left, including when the left is all slashes.
+(func $path_join (param $a i32)(param $b i32)(result i32)
+ (local $left i32)(local $right i32)(local $n i32)(local $m i32)
+ (local $sep i32)(local $size i32)(local $p i32)(local $data i32)(local $tag i32)
+ (local.set $left (call $string_data (local.get $a)))
+ (local.set $right (call $string_data (local.get $b)))
+ (local.set $n (i32.load offset=4 (local.get $a)))
+ (local.set $m (i32.load offset=4 (local.get $b)))
+ (block $ready
+  (if (local.get $m) (then
+   (if (i32.eq (i32.load8_u (local.get $right))(i32.const 47)) (then
+    (loop $trim
+     (br_if $ready (i32.eqz (local.get $n)))
+     (br_if $ready (i32.ne (i32.load8_u (i32.add (local.get $left)(i32.sub (local.get $n)(i32.const 1))))(i32.const 47)))
+     (local.set $n (i32.sub (local.get $n)(i32.const 1)))
+     (br $trim))))))
+  (if (local.get $n) (then
+   (br_if $ready (i32.eq (i32.load8_u (i32.add (local.get $left)(i32.sub (local.get $n)(i32.const 1))))(i32.const 47)))))
+  (local.set $sep (i32.const 1)))
+ (local.set $size (i32.add (i32.add (local.get $n)(local.get $sep))(local.get $m)))
+ (local.set $p (call $alloc_string (i32.add (local.get $size)(i32.const 8))))
+ (local.set $tag (i32.load16_u (local.get $a)))
+ (if (i32.ne (local.get $tag)(i32.load16_u (local.get $b))) (then
+  (if (i32.eqz (call $ascii (local.get $b))) (then (local.set $tag (i32.load16_u (local.get $b)))))))
+ (i32.store (local.get $p)(i32.or (local.get $tag)
+  (i32.and (i32.const 0x10000)(i32.and (i32.load (local.get $a))(i32.load (local.get $b))))))
+ (i32.store offset=4 (local.get $p)(local.get $size))
+ (local.set $data (call $owned_string_data (local.get $p)))
+ (memory.copy (local.get $data)(local.get $left)(local.get $n))
+ (local.set $data (i32.add (local.get $data)(local.get $n)))
+ (if (local.get $sep) (then (i32.store8 (local.get $data)(i32.const 47))))
+ (memory.copy (i32.add (local.get $data)(local.get $sep))(local.get $right)(local.get $m))
+ (local.get $p))
 (func $to_s (param $v i32)(result i32)(local $tag i32)
  (if (i32.eqz (local.get $v))(then (return (i32.const 40))))
  (local.set $tag (i32.load8_u (local.get $v)))
@@ -303,10 +337,14 @@
  (local.set $slot (i32.and (local.get $slot)(global.get $request_mask)))
  (loop $probe
   (local.set $record (i32.load (i32.add (global.get $request_slots)(i32.shl (local.get $slot)(i32.const 2)))))
-  (if (i32.eqz (local.get $record))(then (return (i32.const 0))))
+  (if (i32.eqz (local.get $record))(then
+   ;; DEFERRED_HEADER
+   (return (i32.const 0))))
   (if (i32.eq (i32.load (local.get $record))(local.get $len))(then
    (if (call $equal_bytes (i32.add (local.get $record)(i32.const 4))(local.get $name)(local.get $len))(then
     (local.set $record (i32.add (i32.add (local.get $record)(i32.const 4))(local.get $len)))
+    ;; Negative encoding requests membership only.
+    (if (i32.lt_s (local.get $encoding)(i32.const 0))(then (return (i32.const 1))))
     ;; JS_REQUEST_VALUE
     (return (call $string_from_span (i32.add (local.get $record)(i32.const 4))
       (i32.load (local.get $record))(i32.or (i32.const 3)(i32.shl (local.get $encoding)(i32.const 8)))))))))

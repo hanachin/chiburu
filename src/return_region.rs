@@ -43,6 +43,7 @@ pub(crate) struct Region<'a> {
 
 struct Output {
     types: Types,
+    alphabet: Option<std::rc::Rc<crate::constant_names::Alphabet>>,
     modes: Modes,
     bounds: Option<(i64, i64)>,
     exact: Option<Value>,
@@ -58,7 +59,7 @@ struct ExitValue {
 
 impl Default for Output {
     fn default() -> Self {
-        Self { types: Types(0), modes: Modes::default(), bounds: None, exact: None, decimal: false, ordinary: Types(0), collection: None }
+        Self { types: Types(0), alphabet: None, modes: Modes::default(), bounds: None, exact: None, decimal: false, ordinary: Types(0), collection: None }
     }
 }
 
@@ -108,24 +109,24 @@ impl Output {
             let field = field.expect("decimal ivar uses two packed slots");
             let ordinary = arena.fresh(Expr::RegionValue {
                 event, field: Some(field), modes: self.modes,
-                integer_bounds: None,
+                alphabet: None, integer_bounds: None,
             }, Types(self.ordinary.0 & !Types::INT.0).union(Types::NIL));
             let decimal = arena.fresh(Expr::RegionValue {
                 event, field: Some(field + 1), modes: Modes::default(),
-                integer_bounds: None,
+                alphabet: None, integer_bounds: None,
             }, Types::OPTIONAL_BYTES);
             return crate::ivar_decimal::cell(ordinary, decimal);
         }
         if self.decimal {
             let wire = if self.types.contains(Types::NIL) { Types::OPTIONAL_BYTES } else { Types::BYTES };
             let source = arena.fresh(Expr::RegionValue {
-                event, field, modes: Modes::default(), integer_bounds: None,
+                event, field, modes: Modes::default(), alphabet: None, integer_bounds: None,
             }, wire);
             return crate::ivar_decimal::restore(arena, source, self.types);
         }
         let value = arena.fresh(Expr::RegionValue {
             event, field, modes: self.modes,
-            integer_bounds: self.bounds,
+            alphabet: self.alphabet.clone(), integer_bounds: self.bounds,
         }, self.types);
         if let Some(regions) = &self.collection {
             arena.set_heap_regions(&value, regions.clone());
@@ -135,7 +136,8 @@ impl Output {
 }
 
 pub(crate) fn candidate<'a>(m: &Machine, call: &'a Call) -> Option<Target<'a>> {
-    if m.array_callback_depth != 0
+    let in_reader = native_body(m);
+    if (m.array_callback_depth != 0 && !in_reader)
         || call.closure != Value::Nil
         || !call.keywords.is_empty()
         || crate::activation_cycles::reenters(
@@ -156,7 +158,7 @@ pub(crate) fn candidate<'a>(m: &Machine, call: &'a Call) -> Option<Target<'a>> {
     if call.block != Value::Nil || record.symbols.iter().any(|name| {
         matches!(name.as_str(), "block_given?" | "throw" | "$!")
     }) {
-        return Some(Target::Call(call));
+        return (!in_reader).then_some(Target::Call(call));
     }
     // Explicit Ruby returns need no shared bytecode successor. Try the
     // isolated continuation after ordinary dispatch and source checks.
@@ -181,7 +183,7 @@ pub(crate) fn candidate<'a>(m: &Machine, call: &'a Call) -> Option<Target<'a>> {
     // mutations and path-dependent reference identities.
     let short_reader = record.instructions.len() <= 32 && record.symbols.iter().all(|name|
         matches!(name.as_str(), "[]" | "key?" | "has_key?" | "include?" | "empty?" | "nil?" | "length" | "size"));
-    (m.native_frame.is_none() && supported_arguments && has_dynamic
+    ((m.native_frame.is_none() || in_reader) && supported_arguments && has_dynamic
         && (!borrows_collection || short_reader)
         && record.instructions.iter().any(|ins| crate::flow::conditional(&ins.op))
         && record.instructions.iter().filter(|ins| returning(&ins.op)).take(2).count() == 2)
@@ -814,7 +816,20 @@ impl Region<'_> {
             };
             let require_static_mode = (binding || self.joining_returns)
                 && self.caller.native_admission.borrow().extended_continuation_joins.is_none();
-            self.outputs[index].record(types, modes, bounds, split, require_static_mode)?;
+            // A nil exit does not invalidate the alphabet on the non-nil arm.
+            // An unknown or different String exit must invalidate the proof.
+            let output = &mut self.outputs[index];
+            if types.contains(Types::BYTES) {
+                let arena = machine.expressions.borrow();
+                let alphabet = if arena.mutable_string_content(&value) { None }
+                    else { crate::constant_names::alphabet(&arena, &value, 0) };
+                if !output.types.contains(Types::BYTES) {
+                    output.alphabet = alphabet.map(Into::into);
+                } else if output.alphabet.as_deref() != alphabet.as_ref() {
+                    output.alphabet = None;
+                }
+            }
+            output.record(types, modes, bounds, split, require_static_mode)?;
         }
         Ok(ExitValue { value, cell })
     }

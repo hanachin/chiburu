@@ -25,7 +25,7 @@ module ChiburuBuild
       raise ArgumentError, "application entry missing: #{@entry}" unless File.file?(@entry)
       @directory = File.expand_path(environment.fetch('BUILD_DIR', 'build/output'), @root)
       @options = JSON.parse(environment.fetch('CHIBURU_BUILD_OPTIONS', '{}'))
-      raise ArgumentError, 'build options must be an object' unless @options.instance_of?(Hash) && (@options.keys-%w[capture flags host_services optional_request_fields request_field_names required_request_fields request_fields_utf8]).empty?
+      raise ArgumentError, 'build options must be an object' unless @options.instance_of?(Hash) && (@options.keys-%w[capture flags host_services d1_migrations optional_request_fields request_field_names required_request_fields request_fields_utf8]).empty?
       @optional_fields = @options.fetch('optional_request_fields', {})
       unless @optional_fields.is_a?(Hash) && @optional_fields.all? { |key, text| key.match?(/\A[A-Z][A-Z0-9_]*\z/) && key != 'CHIBURU_URL_SCHEME' && text.is_a?(String) }
         raise ArgumentError, 'optional_request_fields must map CGI field names to strings'
@@ -196,7 +196,11 @@ module ChiburuBuild
       file paths.fetch('capture') => common+[@application.manifest,capture_config,node,paths.fetch('core'),@app_inventory,@capture_inventory]+capture_sources+app_dependencies do
         stage('capture') { capture }
       end
-      field_config = stamp('request-fields', [@optional_fields, @request_field_names, @required_request_fields, @request_fields_utf8])
+      # Standalone preparation and VM consumers still need inert RITE roots.
+      # Static builds can link computed autoload targets on first use.
+      @defer_import = @settings['CHIBURU_VM_EXPERIMENTS'] != '1' &&
+        Rake.application.top_level_tasks.all? { |task| task == 'default' || task.start_with?('static:') }
+      field_config = stamp('request-fields', [@optional_fields, @request_field_names, @required_request_fields, @request_fields_utf8, @defer_import])
       file paths.fetch('prepared') => common+[field_config,core_config,paths.fetch('core'),paths.fetch('capture'),@capture_inventory]+capture_sources+app_dependencies do
         stage('prepare_ir') { prepare }
       end
@@ -249,27 +253,112 @@ module ChiburuBuild
     ensure
       previous.nil? ? ENV.delete('CHIBURU_RBS_FILES') : ENV['CHIBURU_RBS_FILES']=previous
     end
-    def capture_application
+    def capture_application(replay_loads: [])
       with_reference do
         options = @capture_options.transform_keys(&:to_sym)
-        ChiburuWIT.capture_rack(entry, output: :draft, source_units: @source_units, prepared_sources: @application.prepared_sources, **options)
+        ChiburuWIT.capture_rack(entry, output: :draft, replay_loads: replay_loads, source_units: @source_units, prepared_sources: @application.prepared_sources, **options)
       end
     end
     def capture
-      @captured = capture_application
+      publish_capture(capture_application)
+    end
+    def publish_capture(image)
+      @captured = image
+      @stage_service = @registrations = nil
       # Refresh the dynamic file list before publishing its dependent output.
       json_write(@app_inventory, app_dependencies(plan:@captured.fetch('plan')),only_if_changed:true)
       json_write(paths.fetch('capture'),{'snapshot'=>@captured.fetch('program').snapshot,
         'rite'=>Base64.strict_encode64(@captured.fetch('rite')),'plan'=>@captured.fetch('plan'),'unit_cache'=>@source_units.summary})
     end
+    # A cached snapshot has no live CRuby objects. Restore the same load
+    # sequence once before resuming it or evaluating a source generator.
+    def live_capture
+      @live_capture ||= if @captured && @captured['session']
+        @captured
+      else
+        loads = JSON.parse(File.read(paths.fetch('capture'))).fetch('plan').fetch('demand_loads', [])
+        capture_application(replay_loads: loads)
+      end
+    end
+
+    def registrations
+      @registrations ||= begin
+        snapshot = @prepared ? @prepared.snapshot : JSON.parse(File.read(paths.fetch('prepared'))).fetch('snapshot')
+        snapshot.fetch('source_loader').fetch('autoloads')
+      end
+    end
+
+    def load_registration(request)
+      row = registrations.find do |registration|
+        registration['resolution'] == 'ruby' && registration['path'] &&
+          registration.slice('owner', 'name', 'feature') == request.except('require')
+      end
+      raise "no pending Ruby autoload for #{request.inspect}" unless row
+      warn "Loading #{row['owner']}::#{row['name']} from #{row['feature']}"
+      row.merge(request.slice('require'))
+    end
+
+    def resume_capture(request, discovery)
+      row = load_registration(request)
+      image = live_capture
+      query, @suspended_generator = @suspended_generator, nil
+      @live_capture = with_reference do
+        image.fetch('session').resume(row) do
+          next unless query
+          following = @stage_service.evaluate(query)&.fetch('load_request', nil)
+          load_registration(following) if following
+        end
+      end
+      publish_capture(@live_capture)
+      prepare
+      return unless discovery
+      require_relative '../capture/load_dependencies'
+      ChiburuPrototype::RubyIR::LoadDependencies.new(image, @live_capture).transfer(discovery)
+    end
+
+    # File predicates can affect code generation even when the path is
+    # missing. Keep the check inside the application, including ancestors
+    # of a missing file. Never resolve paths relative to the build cwd.
+    def file_predicate(operation, path)
+      base = File.dirname(entry)
+      return unless path.start_with?(base + '/') && path == File.expand_path(path)
+      current = path
+      until current == base
+        return if File.symlink?(current)
+        current = File.dirname(current)
+      end
+      case operation
+      when 'exist?' then File.exist?(path)
+      when 'file?' then File.file?(path)
+      when 'directory?' then File.directory?(path)
+      end
+    end
+
     def stage_call(query)
+      if (operation = query['path_operation'])
+        paths = query.fetch('arguments')
+        path = case operation
+        when 'exist?', 'file?', 'directory?'
+          return {'value'=>file_predicate(operation, paths.fetch(0))}
+        when 'dirname' then File.dirname(*paths)
+        when 'join' then File.join(*paths)
+        when 'expand_path'
+          raise ArgumentError, 'environment-dependent path' if paths.first.start_with?('~') || !paths.last.start_with?('/')
+          File.expand_path(*paths)
+        else raise ArgumentError, 'unknown path operation'
+        end
+        return {'path'=>path}
+      end
       @stage_service ||= begin
         require_relative '../capture/staged_call'
-        # A rebuild triggered only by a data file may have skipped capture.
-        image = @captured && @captured['box'] ? @captured : capture_application
+        image = live_capture
         ChiburuPrototype::RubyIR::StagedCall.new(image.fetch('box'), image.fetch('references'), File.dirname(entry))
       end
-      @stage_service.evaluate(query)
+      unavailable = registrations.filter_map { |row| row['feature'] unless row['resolution'] == 'ruby' && row['path'] }
+      query = query.merge('unavailable'=>unavailable)
+      result = @stage_service.evaluate(query)
+      @suspended_generator = query if result&.dig('load_request', 'require')
+      result
     end
     def captured
       @captured ||= begin
@@ -300,6 +389,7 @@ module ChiburuBuild
           require File.join(root,'capture/autoload_import')
           importer = ChiburuPrototype::RubyIR::AutoloadImport.new
           options = {normalize_heredocs: true, include_dependencies: false}
+          options[:paths] = [] if @defer_import
           if draft
             manifest = importer.import_into(current, **options)
           else

@@ -109,6 +109,20 @@ impl Domain {
         crate::recursive_methods::Kind::Heap(Types::HASH, Some(self.types))
     }
 
+    pub(crate) fn error_candidates(self, shapes: &[crate::native_arguments::Shape]) -> Vec<crate::native_arguments::Shape> {
+        shapes.iter().enumerate().filter_map(|(index, shape)| {
+            (self.errors & (1 << index) != 0).then(|| shape.clone())
+        }).collect()
+    }
+
+    pub(crate) fn for_errors(errors: u64) -> Option<Self> {
+        (errors != 0).then_some(Self {
+            types: Types::NIL, encoding: None, collections: Domains::default(), errors, integers: None,
+        })
+    }
+
+    pub(crate) fn exception_tags(self) -> u64 { self.errors }
+
     pub(crate) fn exception_shapes(self) -> u32 {
         self.errors.count_ones()
     }
@@ -539,6 +553,7 @@ pub(crate) fn read_field(
 fn read_error_cell(
     arena: &mut crate::expr::Expressions, pointer: Value, domain: Domain, event: u32, tag: Option<u32>,
 ) -> (Value, Action) {
+    crate::load_hints::inputs::binding_tags(domain.errors);
     let mut field = |field, types: Types, encoding| arena.fresh(
         Expr::HandlerValue { event, field, encoding, modes: None,
             element: None, shared_heap_read: false, joined_string: types.contains(Types::BYTES) }, types,
@@ -594,8 +609,12 @@ fn cell_tag(machine: &Machine, shape: crate::native_arguments::Shape) -> Result<
     }
     let mut arena = machine.expressions.borrow_mut();
     if let Some(index) = arena.binding_error_shapes.iter().position(|known| *known == shape) {
+        crate::load_hints::inputs::binding_tags(1 << index);
         return Ok(index as u32 + 1);
     }
+    // Adding a shape changes admission and prevents retention. Even
+    // reaching the tag limit depends on the full table.
+    crate::load_hints::inputs::binding_tags(u64::MAX);
     if arena.binding_error_shapes.len() >= 63 {
         return Err("shared exception domain exceeds the shape limit".into());
     }
@@ -911,6 +930,111 @@ fn seed_optional_literals(machine: &mut Machine) -> Result<(), Failure> {
     Ok(())
 }
 
+// Only String keys are admitted from the wire. The environment itself
+// marks a local overlay. Its Boolean records whether clear hid all inputs.
+// Keeping this in State makes forks, joins and restarts see the same change.
+pub(crate) fn has_overlay(machine: &Machine) -> bool {
+    machine.state.env.contains_key(&Value::Environment)
+}
+
+pub(crate) fn cleared(machine: &Machine) -> bool {
+    machine.state.env.get(&Value::Environment) == Some(&Value::Bool(true))
+}
+
+pub(crate) fn clear(machine: &mut Machine) {
+    machine.state.env.clear();
+    machine.state.env_presence.clear();
+    machine.state.env.insert(Value::Environment, Value::Bool(true));
+}
+
+// At a write, split only if the new key might alias an existing binding.
+// Distinct stored keys are therefore disjoint on every subsequent path.
+pub(crate) fn overlay_key(machine: &Machine, key: &Value, writing: bool) -> Result<Option<Value>, Failure> {
+    let prefix = key_prefix(machine, key);
+    let mut fields = machine.state.env.keys().filter(|field|
+        matches!(field, Value::Dynamic { .. }) || writing && matches!(field, Value::Bytes(b) if b.starts_with(&prefix)))
+        .collect::<Vec<_>>();
+    fields.sort_by_key(|field| match field {
+        Value::Bytes(bytes) => (0, Some(bytes.clone())),
+        Value::Dynamic { id, .. } => (id.0 + 1, None),
+        _ => unreachable!(),
+    });
+    for field in fields {
+        if field == key { return Ok(Some(field.clone())); }
+        let test = machine.expressions.borrow_mut().apply(crate::expr::PureOp::Equal,
+            vec![key.clone(), field.clone()], Types::BOOL);
+        match machine.resolve(&test).truth_known() {
+            Some(true) => return Ok(Some(field.clone())),
+            Some(false) => (),
+            None => return Err(Failure::Refine(test)),
+        }
+    }
+    Ok(None)
+}
+
+fn key_prefix(machine: &Machine, key: &Value) -> Vec<u8> {
+    let arena = machine.expressions.borrow();
+    let mut current = key;
+    while !arena.mutable_string_content(current) {
+        let Value::Dynamic { id, .. } = current else { break };
+        match &arena.nodes[id.0 as usize] {
+            Expr::Apply { op: crate::expr::PureOp::Concat, args } => current = &args[0],
+            Expr::Copy { value } | Expr::Encoded { value, .. } | Expr::Snapshot { value, .. } => current = value,
+            _ => break,
+        }
+    }
+    arena.literal_bytes(current).unwrap_or_default()
+}
+
+/// A computed String may alias a prior Ruby assignment or deletion. Resolve
+/// these in the same order as literal reads, before consulting the wire.
+pub(crate) fn computed_read(machine: &Machine, key: &Value, membership: bool) -> Result<Value, Failure> {
+    use crate::expr::PureOp;
+    if crate::expr::types(key) != Some(Types::BYTES) {
+        return Err("computed environment key needs a String".into());
+    }
+    let encoding = if machine.rack_binary { Encoding::Binary } else { Encoding::Utf8 };
+    let closed = machine.expressions.borrow().request_field_names.clone();
+    let prefix = key_prefix(machine, key);
+    let mut names = closed.clone().unwrap_or_default();
+    for field in machine.state.env.keys() {
+        if let Value::Bytes(bytes) = field {
+            names.insert(bytes.as_ref().clone());
+        }
+    }
+    let mut result = if closed.is_some() || cleared(machine) {
+        if membership { Value::Bool(false) } else { Value::Nil }
+    } else {
+        machine.expressions.borrow_mut().apply(
+            PureOp::RequestRead { encoding, presence: membership }, vec![key.clone()],
+            if membership { Types::BOOL } else { Types::OPTIONAL_BYTES },
+        )
+    };
+    for bytes in names {
+        if !bytes.starts_with(&prefix) { continue; }
+        let field = Value::Bytes(Rc::new(bytes.clone()));
+        let test = machine.expressions.borrow_mut().apply(PureOp::Equal, vec![key.clone(), field.clone()], Types::BOOL);
+        let test = machine.resolve(&test);
+        if test == Value::Bool(false) { continue; }
+        let current = value(machine, &bytes);
+        if shared(&current).is_some() || exception_slot(&current).is_some() {
+            return Err("computed environment access needs a source binding".into());
+        }
+        let entry = if membership {
+            presence(machine, &field, &current)
+        } else {
+            machine.resolve(&current)
+        };
+        if test == Value::Bool(true) { return Ok(entry); }
+        // Keep heterogeneous values (IO, Array, flags) on their own paths.
+        if !membership && !crate::expr::types(&entry).is_some_and(|t| t.subset(Types::OPTIONAL_BYTES)) {
+            return Err(Failure::Refine(test));
+        }
+        result = machine.expressions.borrow_mut().select(test, entry, result)?;
+    }
+    Ok(machine.resolve(&result))
+}
+
 pub(crate) fn value(machine: &Machine, key: &[u8]) -> Value {
     let key_value = Value::Bytes(Rc::new(key.to_vec()));
     // Writes and deletions shadow the original input, even if its String
@@ -918,7 +1042,7 @@ pub(crate) fn value(machine: &Machine, key: &[u8]) -> Value {
     if let Some(value) = machine.state.env.get(&key_value) {
         return value.clone();
     }
-    if key.starts_with(b"rack.") {
+    if key.starts_with(b"rack.") || cleared(machine) {
         return Value::Nil;
     }
     let mut arena = machine.expressions.borrow_mut();

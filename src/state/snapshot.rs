@@ -74,7 +74,9 @@ impl Exclusions {
     }
 
     pub(crate) fn rename(&mut self, rename: impl FnMut(Value) -> Value) {
-        self.objects = self.objects.iter().cloned().map(rename).collect();
+        if self.objects.is_empty() { return; }
+        let next = self.objects.iter().cloned().map(rename).collect();
+        if self.objects != next { self.objects = next; }
     }
 }
 

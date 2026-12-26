@@ -89,6 +89,7 @@ fn candidate(m: &Machine, call: &Call, record: &Record) -> Option<(BTreeSet<Path
             && !pass.fields.writable(call.rid).any(|write| write == path))
         .collect();
     if writes.is_empty() { return None; }
+    crate::load_hints::inputs::environment(call.rid);
     let known = pass.environment.get(&call.rid);
     let keys: Keys = call.args.iter().filter_map(|arg| match arg {
         Value::Saved(id) => saved_key(m, call, *id),

@@ -1,6 +1,23 @@
 # Derived from mruby 4.0.0 mrblib/hash.rb and mruby-hash-ext/mrblib/hash.rb.
 # MIT license: references/mruby-LICENSE.
 class Hash
+  # Hash patterns check every required key before fetching any values.
+  # A subclass can implement its own key conversion in key? and [].
+  def self.__pattern_values(hash, keys)
+    i = 0
+    while i < keys.length
+      return false unless hash.key?(keys[i])
+      i += 1
+    end
+    values = []
+    i = 0
+    while i < keys.length
+      values << hash[keys[i]]
+      i += 1
+    end
+    values
+  end
+
   # mruby's Enumerable implementation, installed here until mixin lookup is shared.
   def all?(&block)
     if block

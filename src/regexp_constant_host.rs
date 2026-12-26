@@ -42,7 +42,9 @@ pub(crate) struct Cache {
     metadata: HashMap<(Vec<u8>, i64), Option<Metadata>>,
 }
 
-#[derive(Clone, Debug, serde::Deserialize)]
+pub(crate) type Definitions = HashMap<(Vec<u8>, i64), Metadata>;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub(crate) struct Metadata {
     pub(crate) options: i64,
     pub(crate) encoding: String,
@@ -86,15 +88,29 @@ impl Cache {
         }
         let key = (pattern, flags);
         if let Some(answer) = self.metadata.get(&key) {
+            crate::load_hints::inputs::regexp(&key, answer.as_ref());
             return answer.clone();
         }
         let query = serde_json::json!({"pattern": crate::value::hex(&key.0), "flags": flags});
-        let answer = run(self.node()?, &query, metadata_script())
+        let answer = self.node().and_then(|node| run(node, &query, metadata_script()))
             .and_then(|bytes| serde_json::from_slice::<Metadata>(&bytes).ok())
             .filter(|meta| meta.names.len() <= 4096 && meta.captures.len() <= 4096
                 && meta.captures.values().all(|indices| indices.len() <= 4096));
+        crate::load_hints::inputs::regexp(&key, answer.as_ref());
         self.metadata.insert(key, answer.clone());
         answer
+    }
+
+    // A skipped literal must still contribute its precompiled definition
+    // to the host bundle. A failed replay must install no partial entries.
+    pub(crate) fn restore(&mut self, required: &Definitions) -> bool {
+        if required.iter().any(|(key, meta)| self.metadata.get(key).is_some_and(|old| old.as_ref() != Some(meta))) {
+            return false;
+        }
+        for (key, meta) in required {
+            self.metadata.entry(key.clone()).or_insert_with(|| Some(meta.clone()));
+        }
+        true
     }
 
     pub(crate) fn definitions(&self) -> Option<serde_json::Value> {
@@ -242,4 +258,26 @@ console.log(JSON.stringify({options, encoding, fixed, names,
 "#);
         script
     })
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+
+    #[test]
+    fn reinstall_only_compatible_literal_definitions() {
+        let mut cache = Cache::default();
+        let meta = Metadata {
+            options: 0, encoding: "UTF-8".into(), fixed: false,
+            names: vec![], captures: Default::default(), definition: serde_json::json!({"source":"abc"}),
+        };
+        let first = (b"abc".to_vec(), 0);
+        let mut needed = Definitions::from([(first.clone(), meta.clone())]);
+        assert!(cache.restore(&needed));
+        assert_eq!(cache.metadata(first.0.clone(), 0), Some(meta.clone()));
+        needed.get_mut(&first).unwrap().fixed = true;
+        needed.insert((b"other".to_vec(), 0), meta);
+        assert!(!cache.restore(&needed));
+        assert_eq!(cache.metadata.len(), 1);
+    }
 }

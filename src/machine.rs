@@ -10,6 +10,8 @@ use indexmap::{IndexMap, IndexSet};
 use serde::Deserialize;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
+pub(crate) mod capture;
+
 type FlowCache = Rc<RefCell<HashMap<u64, (Rc<Record>, Rc<Flow>)>>>;
 type CachedLiveness = (Rc<Record>, Option<Rc<crate::frame_liveness::Liveness>>);
 type LivenessCache = Rc<RefCell<HashMap<u64, CachedLiveness>>>;
@@ -221,6 +223,22 @@ mod visit_count_tests {
 }
 
 impl Activation {
+    fn packed_send(send: &crate::flow::Instruction) -> bool {
+        matches!(send.op, Send | SendSelf) && send.args.get(2) == Some(&15)
+            && send.core_fixed.is_none() && send.core_operation.is_none()
+    }
+
+    // Only a standalone splat immediately consumed by a send can pass
+    // the collection through unchanged. Prefixes and suffixes need its items.
+    pub(crate) fn packs_shared_array(&self, pc: usize, destination: usize) -> bool {
+        destination >= self.record.nlocals
+            && self.registers.get(destination) == Some(&Value::Nil)
+            && self.flow.protection.get(pc) == self.flow.protection.get(pc + 1)
+            && self.record.instructions.get(pc + 1).is_some_and(|send| {
+                Self::packed_send(send) && send.args.first().is_some_and(|slot| *slot + 1 == destination as i64)
+            })
+    }
+
     pub(crate) fn closure_literal(&self, child: usize, strict: bool) -> Result<Value, Failure> {
         let rid = *self.record.children.get(child).ok_or("closure body outside record")?;
         Ok(Value::Block {
@@ -353,9 +371,7 @@ impl Machine {
     }
 
     pub(crate) fn same_handler_continuation(&self, other: &Self) -> bool {
-        self.state.next_id == other.state.next_id
-            && self.region_materializations == other.region_materializations
-            && self.same_continuation(other)
+        self.state.next_id == other.state.next_id && self.same_value_continuation(other)
     }
 
     pub(crate) fn same_forward_continuation(&self, other: &Self) -> bool {
@@ -365,12 +381,30 @@ impl Machine {
     }
 
     pub(crate) fn same_value_continuation(&self, other: &Self) -> bool {
-        self.region_materializations == other.region_materializations
-            && self.same_continuation(other)
+        self.same_control(other)
+            && self.iterator_hash_reads == other.iterator_hash_reads
+            && self.array_facts == other.array_facts
     }
 
-    fn same_continuation(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.world.snapshot, &other.world.snapshot)
+    // A rescue entry may have seen different reads before unwinding.
+    // Keep observations proved on every edge. The heap and control state
+    // are checked independently, including the active exception contexts.
+    pub(crate) fn join_handler_facts(&mut self, other: &Self) -> bool {
+        if self.state.next_id != other.state.next_id || !self.same_control(other) {
+            return false;
+        }
+        if self.iterator_hash_reads != other.iterator_hash_reads {
+            self.iterator_hash_reads.intersect(&other.iterator_hash_reads);
+        }
+        if self.array_facts != other.array_facts {
+            self.array_facts.intersect(&other.array_facts);
+        }
+        true
+    }
+
+    pub(crate) fn same_control(&self, other: &Self) -> bool {
+        self.region_materializations == other.region_materializations
+            && Rc::ptr_eq(&self.world.snapshot, &other.world.snapshot)
             && Rc::ptr_eq(&self.world.classes, &other.world.classes)
             && Rc::ptr_eq(&self.world.names, &other.world.names)
             && self.world.request_dispatch_changed == other.world.request_dispatch_changed
@@ -405,8 +439,6 @@ impl Machine {
             && self.iterator_return == other.iterator_return
             && self.iterator_hash_source == other.iterator_hash_source
             && self.iterator_blocks == other.iterator_blocks
-            && self.iterator_hash_reads == other.iterator_hash_reads
-            && self.array_facts == other.array_facts
             && self.nested_shared_arrays == other.nested_shared_arrays
             && self.stack.len() == other.stack.len()
             && self.stack.iter().zip(&other.stack).enumerate().all(|(index, (left, right))| {
@@ -424,17 +456,20 @@ impl Machine {
         self.nested_shared_arrays || self.method_resume.as_ref().is_some_and(|resume| resume.active())
     }
 
+    fn decode_record(id: u64, raw: &serde_json::Value) -> Result<(Rc<Record>, Option<crate::ivar_getter::Reader>), String> {
+        let record = Record::deserialize(raw).map_err(|e| format!("record {id}: {e}"))?;
+        crate::core_calls::validate(&record)?;
+        let reader = crate::ivar_getter::candidate(&record, raw);
+        Ok((Rc::new(record), reader))
+    }
+
     pub fn new(mut world: World) -> Result<Self, String> {
         let mut records = im_rc::HashMap::new();
         let mut ivar_readers = im_rc::HashMap::new();
         for (id, r) in &world.records {
-            let record =
-                Record::deserialize(r.as_ref()).map_err(|e| format!("record {id}: {e}"))?;
-            crate::core_calls::validate(&record)?;
-            if let Some(symbol) = crate::ivar_getter::candidate(&record, r) {
-                ivar_readers.insert(*id, symbol);
-            }
-            records.insert(*id, Rc::new(record));
+            let (record, reader) = Self::decode_record(*id, r)?;
+            if let Some(reader) = reader { ivar_readers.insert(*id, reader); }
+            records.insert(*id, record);
         }
         world.runtime_classes = crate::runtime_classes::RuntimeClasses::discover(&world, &records);
         Ok(Self::with_records(world, records, ivar_readers))
@@ -587,6 +622,7 @@ impl Machine {
         self.restart_reuse = None;
     }
     pub(crate) fn profile_shortcut(&self, rid: u64, kind: &'static str) {
+        crate::load_hints::call(self, rid);
         if let Some(methods) = &self.profile_run.methods {
             if let Some(record) = self.records.get(&rid) { methods.borrow_mut().shortcut(record, kind); }
         }
@@ -632,6 +668,7 @@ impl Machine {
 
     fn enter_at(&mut self, c: Call, return_to: ReturnTo, arm: Option<crate::guarded_store::Selection>,
         reason: Option<&'static str>, residual: Option<(usize, Vec<Value>)>) -> Result<(), Failure> {
+        crate::load_hints::call(self, c.rid);
         let r = self.records.get(&c.rid).ok_or("missing method body")?.clone();
         let flow = self.flow_for(&r);
         if !flow.valid {
@@ -1044,7 +1081,31 @@ impl Machine {
                     && matches!((name, args.as_slice()),
                         ("class" | "nil?" | "!", [])
                         | ("is_a?" | "kind_of?" | "instance_of?", [Value::Class(_)]));
-                let verified = shape_query || implicit && (name == "raise" || name == "fail"
+                // Selected Hash inputs contain only the requested keys.
+                // Intercept verified lookups before normal Hash dispatch
+                // can observe a partial set of entries.
+                let partial = projected.contains(&receiver) && self.state.object(&receiver)
+                    .is_ok_and(|o| o.kind == crate::projection_reads::SYMBOL_INPUT);
+                let symbol_read = shared_projection && name == "[]" && block == Value::Nil
+                    && keywords.is_empty() && matches!(args.as_slice(), [Value::Symbol(_)])
+                    && (partial || crate::projection_reads::symbol_hash(&self.state, &receiver))
+                    && self.world.lookup("Hash", "[]", implicit, true, false, None)?.is_none()
+                    && self.world.lookup("Hash", "default", false, true, false, None)?.is_none()
+                    && crate::dynamic::verify(self, "Hash", "[]", implicit).is_ok()
+                    && crate::dynamic::verify(self, "Hash", "default", false).is_ok();
+                if partial && !shape_query {
+                    if !symbol_read { return Err("projected Hash requires a checked Symbol read".into()); }
+                    let Value::Symbol(key) = &args[0] else { unreachable!() };
+                    crate::dynamic::verify(self, "Symbol", "hash", false)?;
+                    crate::dynamic::verify(self, "Symbol", "eql?", false)?;
+                    let field = format!(":{key}");
+                    self.check_projected_field(&receiver, &field, false)?;
+                    let value = self.state.object(&receiver)?.ivars.get(&field)
+                        .ok_or("missing projected Hash input")?.clone();
+                    return crate::arrays::returning(self, self.resolve(&value), destination)?
+                        .ok_or_else(|| "missing projected Hash result".into());
+                }
+                let verified = symbol_read || shape_query || implicit && (name == "raise" || name == "fail"
                     || local_transfer || name.starts_with("__chiburu_regexp_literal_"));
                 if forward || !verified {
                     // A known source body can keep using the same projected
@@ -1312,6 +1373,16 @@ impl Machine {
         if keywords.is_empty() && block == Value::Nil && found.as_ref().is_none_or(|(rid, closure, key)| {
             closure.is_null() && self.world.snapshot["core_methods"][key].as_u64() == Some(*rid)
         }) {
+            if class == "SingletonClass:File" && matches!(&receiver, Value::Class(c) if c.as_ref() == "File") {
+                if name == "join" {
+                    if let Some(step) = crate::string_join::path(self, &args, implicit, destination)? {
+                        return Ok(step);
+                    }
+                }
+                if let Some(step) = crate::staged_call::path_operation(self, name, &args, implicit, destination)? {
+                    return Ok(step);
+                }
+            }
             if let Some(step) = crate::constant_float::send(self, &receiver, name, &args, implicit, destination)? {
                 return Ok(step);
             }
@@ -2398,7 +2469,7 @@ impl Machine {
             }
         }
         if name == "!=" && args.len() == 1 && keywords.is_empty() && block == Value::Nil
-            && (matches!(receiver, Value::Saved(_))
+            && (matches!(receiver, Value::Nil | Value::Saved(_))
                 || self.state.object(&receiver).is_ok_and(|object| object.kind == "Instance"))
         {
             crate::dynamic::verify(self, &class, name, implicit)?;
@@ -2792,21 +2863,10 @@ impl Machine {
     fn resolve_change(
         state: &State, saved_arrays: &std::collections::BTreeMap<u64, Value>, original: &Value,
     ) -> Option<Value> {
-        let mut value = original;
-        if let Some(alias) = state.aliases.get(original) {
-            value = alias;
-            // A single replacement cannot walk a cycle. Allocate the seen
-            // set only when a second alias edge is present.
-            if let Some(mut next) = state.aliases.get(value) {
-                let mut seen = std::collections::HashSet::from([original]);
-                while seen.insert(value) {
-                    value = next;
-                    let Some(alias) = state.aliases.get(value) else { break };
-                    next = alias;
-                }
-            }
-        }
+        let value = state.resolve_alias(original);
         if let Value::Saved(id) = value {
+            // A relink may also promote a formerly unshared array.
+            crate::load_hints::inputs::object(*id);
             if let Some(array) = saved_arrays.get(id) {
                 return Some(array.clone());
             }
@@ -3038,19 +3098,9 @@ impl Machine {
         &mut self, instruction: &crate::flow::Instruction, destination: usize,
     ) -> Result<Option<Step>, Failure> {
         let frame = self.stack.last().ok_or("packed call needs an activation")?;
-        let packed_send = |send: &crate::flow::Instruction| {
-            matches!(send.op, Send | SendSelf) && send.args.get(2) == Some(&15)
-                && send.core_fixed.is_none() && send.core_operation.is_none()
-        };
         if instruction.op == ArrayConcat {
             let next = frame.pc + 1;
-            if destination < frame.record.nlocals
-                || frame.registers.get(destination) != Some(&Value::Nil)
-                || frame.flow.protection.get(frame.pc) != frame.flow.protection.get(next)
-                || !frame.record.instructions.get(next).is_some_and(|send| {
-                    packed_send(send) && send.args.first().is_some_and(|slot| *slot + 1 == destination as i64)
-                })
-            {
+            if !frame.packs_shared_array(frame.pc, destination) {
                 return Ok(None);
             }
             let tail = frame.registers.get(destination + 1).ok_or("missing Array splat operand")?;
@@ -3060,7 +3110,7 @@ impl Machine {
             return self.resume_value(array, destination, next).map(Some);
         }
         let slot = destination + 1;
-        if !packed_send(instruction) || slot < frame.record.nlocals
+        if !Activation::packed_send(instruction) || slot < frame.record.nlocals
             || !frame.pc.checked_sub(1).and_then(|prior| frame.record.instructions.get(prior))
                 .is_some_and(|prior| prior.op == ArrayConcat && prior.args.first() == Some(&(slot as i64)))
         {
@@ -4187,7 +4237,7 @@ impl Machine {
                     self.flush()?;
                     return crate::namespaces::load(self, rid, &name, qualified.as_deref(), dest);
                 }
-                match self.world.resolve_constant(rid, &name, qualified.as_deref()) {
+                match self.world.read_initialized_constant(rid, &name, qualified.as_deref()) {
                     Ok(value) => Some(value),
                     Err(reason) if qualified.is_none() && crate::namespaces::singleton_constant_owner(self).is_some()
                         && reason == format!("missing constant may invoke const_missing: {name}") => {
@@ -4527,7 +4577,6 @@ impl Machine {
                         }
                         if found.is_none() && name == "initialize"
                             && self.state.object(&receiver).is_ok_and(|o| o.kind == "Instance")
-                            && rest.iter().any(|name| name == "Object" || name == "BasicObject")
                             && rest.iter().all(|name| {
                                 let class = &self.world.classes[name];
                                 (matches!(name.as_str(), "Object" | "Kernel" | "BasicObject")
@@ -4536,9 +4585,14 @@ impl Machine {
                                 && self.world.snapshot["core_methods"].get(format!("{name}#initialize")).is_none()
                             })
                         {
-                            crate::dynamic::verify(self, &rest[0], &name, true)?;
-                            if !args.is_empty() { return Err(crate::exceptions::wrong_arguments(args.len(), 0)); }
-                            return self.resume_value(Value::Nil, dest, next);
+                            // The remaining chain can start with included modules.
+                            // No Ruby body or native initializer was found above;
+                            // verify the default constructor on the root class.
+                            if let Some(root) = rest.iter().find(|owner| matches!(owner.as_str(), "Object" | "BasicObject")) {
+                                crate::dynamic::verify(self, root, &name, true)?;
+                                if !args.is_empty() { return Err(crate::exceptions::wrong_arguments(args.len(), 0)); }
+                                return self.resume_value(Value::Nil, dest, next);
+                            }
                         }
                         let (rid, closure, entry) = if let Some((rid, saved, entry)) = found {
                             let closure = self.saved_closure(&saved, rid, &receiver, true)?;

@@ -12,7 +12,7 @@ pub(crate) type Path = Vec<String>;
 pub(crate) type ArgumentReads = BTreeMap<usize, BTreeSet<Path>>;
 const LIMIT: usize = 128;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Contracts {
     reads: BTreeMap<u64, BTreeSet<Path>>,
     arguments: BTreeMap<u64, ArgumentReads>,
@@ -20,6 +20,13 @@ pub(crate) struct Contracts {
 }
 
 impl Contracts {
+    pub(crate) fn rekey(&mut self, ids: &BTreeMap<u64, u64>) {
+        use crate::load_hints::links::rekey;
+        rekey(&mut self.reads, ids);
+        rekey(&mut self.arguments, ids);
+        rekey(&mut self.writes, ids);
+    }
+
     pub(crate) fn same_record(&self, other: &Self, record: u64) -> bool {
         self.reads.get(&record) == other.reads.get(&record)
             && self.arguments.get(&record) == other.arguments.get(&record)
@@ -104,11 +111,18 @@ enum Field {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum HashFields {
+    Complete(Vec<(Value, Field)>),
+    Selected,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Object {
     argument: Option<usize>,
     class: String,
     path: Path,
     frozen: bool,
+    entries: Option<HashFields>,
     fields: BTreeMap<String, Option<Field>>,
 }
 
@@ -152,7 +166,7 @@ impl Graph {
         state: &State, receiver: &Value, paths: impl IntoIterator<Item = &'a Path>,
         describe: impl Fn(&Value) -> Option<(Kind, Value)>,
     ) -> Option<(Self, Vec<Value>)> {
-        Self::capture_inputs(state, receiver, paths, &[], None, false, describe)
+        Self::capture_impl(state, receiver, paths, &[], None, false, false, describe)
     }
 
     pub(crate) fn argument_root(&self, index: usize) -> Option<usize> {
@@ -163,6 +177,14 @@ impl Graph {
         state: &State, receiver: &Value, paths: impl IntoIterator<Item = &'a Path>,
         args: &[Value], reads: Option<&'a ArgumentReads>,
         lift_scalars: bool, describe: impl Fn(&Value) -> Option<(Kind, Value)>,
+    ) -> Option<(Self, Vec<Value>)> {
+        Self::capture_impl(state, receiver, paths, args, reads, lift_scalars, true, describe)
+    }
+
+    fn capture_impl<'a>(
+        state: &State, receiver: &Value, paths: impl IntoIterator<Item = &'a Path>,
+        args: &[Value], reads: Option<&'a ArgumentReads>, lift_scalars: bool,
+        select_keys: bool, describe: impl Fn(&Value) -> Option<(Kind, Value)>,
     ) -> Option<(Self, Vec<Value>)> {
         let mut objects = Vec::new();
         let mut parameters = Vec::new();
@@ -190,11 +212,60 @@ impl Graph {
             reads.and_then(|r| r.get(&position)).into_iter().flatten()
                 .map(move |path| (index, &args[position], path))
         });
+        let hash_input = |value| if select_keys {
+            request_symbol_hash(state, value)
+        } else { symbol_hash(state, value) };
         for (mut index, root, path) in paths.into_iter().map(|path| (0, receiver, path)).chain(selected) {
             let mut target = root.clone();
             for field in path {
                 let object = state.object(&target).ok()?;
-                let (represented, child) = match object.ivars.get(field) {
+                // A method may receive several shapes. A key path is
+                // applicable only to a Hash, and an ivar path to an object.
+                let key = matches!(objects[index].entries, Some(HashFields::Selected));
+                if key != field.starts_with(':') { break; }
+                let input = if key {
+                    // Do not mistake a key omitted by an outer projection for
+                    // a miss. Inline so the outer reader learns it first.
+                    if object.kind == SYMBOL_INPUT { Some(object.ivars.get(field)?) }
+                    else { Some(field_value(object, field).unwrap_or(&Value::Nil)) }
+                } else {
+                    object.ivars.get(field)
+                };
+                let (represented, child) = match input {
+                    Some(value @ Value::Local(id)) if hash_input(value) => {
+                        let next = if let Some(index) = indices.get(id) {
+                            *index
+                        } else {
+                            if objects.len() >= LIMIT { return None; }
+                            let mut path = objects[index].path.clone();
+                            path.push(field.clone());
+                            let entries = if select_keys {
+                                HashFields::Selected
+                            } else {
+                                let mut entries = Vec::new();
+                                for (key, item) in &state.object(value).ok()?.pairs {
+                                    let input = match item {
+                                        Value::Dynamic { .. } => {
+                                            let (kind, actual) = describe(item)?;
+                                            Field::Parameter(parameter(kind, actual))
+                                        }
+                                        _ => Field::Scalar(item.clone()),
+                                    };
+                                    entries.push((key.clone(), input));
+                                }
+                                HashFields::Complete(entries)
+                            };
+                            let next = objects.len();
+                            indices.insert(*id, next);
+                            objects.push(Object {
+                                argument: objects[index].argument, class: "Hash".into(), path,
+                                frozen: state.frozen.contains(id), fields: BTreeMap::new(),
+                                entries: Some(entries),
+                            });
+                            next
+                        };
+                        (Some(Field::Instance(next)), select_keys.then(|| (next, value.clone())))
+                    }
                     Some(value @ Value::Local(_))
                         if state.object(value).is_ok_and(|child| child.kind == "Instance") =>
                     {
@@ -203,6 +274,7 @@ impl Graph {
                         let next = register(state, value, objects[index].argument, &path, &mut objects, &mut indices)?;
                         (Some(Field::Instance(next)), Some((next, value.clone())))
                     }
+                    Some(value @ Value::Saved(_)) if key => (Some(Field::Scalar(value.clone())), None),
                     Some(value @ (Value::Environment | Value::Nil | Value::Symbol(_) | Value::Class(_))) =>
                         (Some(Field::Scalar(value.clone())), None),
                     Some(value @ (Value::Bool(_) | Value::Integer(_))) if !lift_scalars =>
@@ -253,7 +325,7 @@ impl Graph {
             return false;
         }
         for (formal, object) in self.objects.iter().zip(&actual.objects) {
-            if formal.argument != object.argument || formal.class != object.class || formal.path != object.path || formal.frozen != object.frozen
+            if formal.entries != object.entries || formal.argument != object.argument || formal.class != object.class || formal.path != object.path || formal.frozen != object.frozen
                 || formal.fields.len() != object.fields.len()
             {
                 return false;
@@ -294,7 +366,12 @@ impl Graph {
         &self, state: &mut State, record: u64, function: usize, arguments: &[Value],
     ) -> (Value, Formal) {
         let refs = self.objects.iter().map(|object| {
-            let (reference, next) = state.allocate(&object.class, "Instance", IndexMap::new(), vec![]);
+            let kind = match object.entries {
+                Some(HashFields::Complete(_)) => "Hash",
+                Some(HashFields::Selected) => SYMBOL_INPUT,
+                None => "Instance",
+            };
+            let (reference, next) = state.allocate(&object.class, kind, IndexMap::new(), vec![]);
             *state = next;
             reference
         }).collect::<Vec<_>>();
@@ -312,6 +389,16 @@ impl Graph {
         let objects = self.objects.iter().zip(&refs).map(|(object, reference)| {
             let id = reference.local().expect("formal Instance");
             let entry = Rc::make_mut(state.heap.get_mut(&id).expect("formal allocation"));
+            if let Some(HashFields::Complete(entries)) = &object.entries {
+                // Canonicalize the read-only view. Symbol keys have the same
+                // lookup semantics in indexed and small inline tables.
+                entry.hash_indexed = true;
+                entry.pairs.extend(entries.iter().map(|(key, input)| (key.clone(), match input {
+                    Field::Scalar(value) => value.clone(),
+                    Field::Parameter(slot) => arguments[*slot].clone(),
+                    _ => unreachable!("symbol Hash field"),
+                })));
+            }
             entry.ivars.extend(object.fields.iter().filter_map(|(field, value)| {
                 Some((field.clone(), match value.as_ref()? {
                     Field::Scalar(value) => value.clone(),
@@ -337,6 +424,40 @@ pub(crate) fn instance(state: &State, value: &Value) -> bool {
     matches!(value, Value::Local(_)) && state.object(value).is_ok_and(|object| object.kind == "Instance")
 }
 
+// A partial view cannot be enumerated or sent to regular Hash intrinsics.
+// Its synthetic :key slots are disjoint from @ivar paths and are guarded by
+// Formal::check, including known misses (represented by an explicit nil).
+pub(crate) const SYMBOL_INPUT: &str = "ProjectedSymbolHash";
+
+// A colon names a Symbol lookup, distinct from any Ruby instance
+// variable. Follow the same edge when restoring an aliased native result.
+pub(crate) fn field_value<'a>(object: &'a Instance, field: &str) -> Option<&'a Value> {
+    if object.kind == "Hash" {
+        let name = field.strip_prefix(':')?;
+        object.pairs.iter().find_map(|(key, v)|
+            matches!(key, Value::Symbol(s) if s.as_ref() == name).then_some(v))
+    } else {
+        object.ivars.get(field)
+    }
+}
+
+pub(crate) fn request_symbol_hash(state: &State, reference: &Value) -> bool {
+    let Ok(object) = state.object(reference) else { return false };
+    object.kind == SYMBOL_INPUT || object.kind == "Hash" && object.class == "Hash"
+        && object.ivars.is_empty() && object.site.is_empty() && object.data.is_empty()
+        && object.default == Value::Nil && object.hash_index.is_none()
+        && !object.pairs.is_empty() && object.pairs.len() <= crate::hash_keys::INLINE_CAPACITY
+        && object.pairs.iter().all(|(key, _)| matches!(key, Value::Symbol(_)))
+}
+
+// Complete projections must be able to represent every value in order.
+pub(crate) fn symbol_hash(state: &State, reference: &Value) -> bool {
+    request_symbol_hash(state, reference) && state.object(reference).is_ok_and(|object|
+        object.kind == "Hash" && object.pairs.iter().all(|(_, value)|
+            matches!(value, Value::Nil | Value::Bool(_) | Value::Integer(_) | Value::Symbol(_) |
+                Value::Class(_) | Value::Saved(_) | Value::Dynamic { types: crate::expr::Types::BYTES, .. })))
+}
+
 fn register(
     state: &State, reference: &Value, argument: Option<usize>, path: &[String], objects: &mut Vec<Object>,
     indices: &mut HashMap<u64, usize>,
@@ -356,7 +477,7 @@ fn register(
     let index = objects.len();
     objects.push(Object {
         argument, class: object.class.clone(), path: path.to_vec(), frozen: state.frozen.contains(&id),
-        fields: BTreeMap::new(),
+        fields: BTreeMap::new(), entries: None,
     });
     indices.insert(id, index);
     Some(index)
@@ -428,6 +549,9 @@ impl Formal {
         for (index, formal) in self.objects.iter().enumerate() {
             let reference = Value::Local(formal.id);
             let actual = state.object(&reference)?;
+            if formal.object.kind == "Hash" && state.runtime_hashes.contains_key(&formal.id) {
+                return Err("native body promotes a read-only projected Hash".into());
+            }
             if state.frozen.contains(&formal.id) != formal.frozen {
                 return Err("native binding changes a projected receiver input".into());
             }
@@ -510,6 +634,83 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projected_symbol_hash_preserves_order_and_aliases_and_rejects_mutation() {
+        use crate::{expr::Types, ids::ExprId};
+        let (map, state) = State::default().allocate("Hash", "Hash", IndexMap::new(), vec![]);
+        let arg = Value::Dynamic { id: ExprId(5), types: Types::BYTES };
+        let state = state.update(&map, |object| {
+            object.hash_indexed = true;
+            object.pairs = vec![
+                (Value::Symbol("enabled".into()), Value::Bool(true)),
+                (Value::Symbol("label".into()), arg.clone()),
+            ];
+        }).unwrap();
+        let (receiver, state) = state.allocate("Reader", "Instance", IndexMap::from([
+            ("@a".into(), map.clone()), ("@b".into(), map.clone()),
+        ]), vec![]);
+        let paths = [vec!["@a".to_string()], vec!["@b".to_string()]];
+        let capture = |state| Graph::capture(state, &receiver, &paths, |v| Some((
+            Kind::Bytes { types: Types::BYTES, encoding: crate::expr::Encoding::Utf8 }, v.clone(),
+        ))).unwrap();
+        let (graph, inputs) = capture(&state);
+        assert_eq!(inputs, vec![arg]);
+        let mut child = State::default();
+        let (owner, proof) = graph.bind(&mut child, 1, 1, &[Value::text("inside")]);
+        let fields = &child.object(&owner).unwrap().ivars;
+        assert_eq!(fields["@a"], fields["@b"]);
+        let bound = &fields["@a"];
+        assert_eq!(child.object(bound).unwrap().pairs[1].1, Value::text("inside"));
+        assert!(proof.verify(&child, None, false).is_ok());
+        let edited = child.update(bound, |object| object.pairs[0].1 = Value::Bool(false)).unwrap();
+        assert!(proof.verify(&edited, None, false).is_err());
+        let reversed = state.update(&map, |object| object.pairs.reverse()).unwrap();
+        assert_ne!(capture(&reversed).0, graph);
+        let nested = state.update(&map, |object| object.pairs[0].1 = receiver.clone()).unwrap();
+        assert!(!symbol_hash(&nested, &map));
+    }
+
+    #[test]
+    fn selected_hash_inputs_share_aliases_and_require_lookups_even_on_misses() {
+        let (map, state) = State::default().allocate("Hash", "Hash", IndexMap::new(), vec![]);
+        let extra = Value::Dynamic { id: crate::ids::ExprId(11), types: crate::expr::Types::BYTES };
+        let state = state.update(&map, |object| {
+            object.pairs = vec![
+                (Value::Symbol("visible".into()), Value::Bool(true)),
+                (Value::Symbol("extra".into()), extra),
+            ];
+        }).unwrap();
+        let (receiver, state) = state.allocate("Reader", "Instance", IndexMap::from([
+            ("@a".into(), map.clone()), ("@b".into(), map.clone()),
+        ]), vec![]);
+        let paths = [
+            vec!["@a".to_string()], vec!["@b".to_string()],
+            vec!["@a".to_string(), ":visible".to_string()],
+            vec!["@b".to_string(), ":missing".to_string()],
+        ];
+        // No description exists for the unrelated dynamic String.
+        let capture = |state| Graph::capture_inputs(state, &receiver, &paths, &[], None, false, |_| None).unwrap();
+        let (graph, inputs) = capture(&state);
+        assert!(inputs.is_empty());
+        let mut child = State::default();
+        let (owner, proof) = graph.bind(&mut child, 5, 0, &[]);
+        let fields = &child.object(&owner).unwrap().ivars;
+        assert_eq!(fields["@a"], fields["@b"]);
+        let view = &fields["@a"];
+        proof.check(view, ":missing", false).unwrap();
+        assert_eq!(child.object(view).unwrap().ivars[":missing"], Value::Nil);
+        let Err(Failure::NeedProjection(demand)) = proof.check(view, ":extra", false) else { panic!() };
+        assert_eq!(demand.path, ["@a", ":extra"]);
+        let changed = state.update(&map, |object| object.pairs[1].1 = Value::Bool(false)).unwrap();
+        assert_eq!(graph, capture(&changed).0);
+        let changed = state.update(&map, |object| object.pairs[0].1 = Value::Bool(false)).unwrap();
+        assert_ne!(graph, capture(&changed).0);
+        let changed = state.update(&map, |object| {
+            object.pairs.push((Value::Symbol("missing".into()), Value::int(10)));
+        }).unwrap();
+        assert_ne!(graph, capture(&changed).0);
+    }
 
     #[test]
     fn borrowed_cells_check_both_the_incoming_value_and_the_allowed_writes() {

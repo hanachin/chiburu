@@ -17,7 +17,7 @@ pub(crate) fn class(m: &Machine) -> Option<Rc<str>> {
 pub(crate) fn merge(handler: usize, arrivals: &[&Machine]) -> Option<(Machine, Vec<Action>)> {
     let expressions = &arrivals.first()?.expressions;
     let length = expressions.borrow().nodes.len();
-    let result = try_merge(handler, arrivals);
+    let result = try_merge(handler, arrivals).filter(|_| private_activations(arrivals));
     if result.is_none() && expressions.borrow().nodes.len() > length {
         expressions.borrow_mut().truncate(length);
     }
@@ -25,8 +25,7 @@ pub(crate) fn merge(handler: usize, arrivals: &[&Machine]) -> Option<(Machine, V
 }
 
 pub(crate) fn detachable(m: &Machine) -> bool {
-    m.stack.last().is_some_and(|frame| frame.record.children.is_empty()
-        && frame.closure == Value::Nil && frame.block == Value::Nil)
+    m.stack.last().is_some_and(|frame| frame.closure == Value::Nil && frame.block == Value::Nil)
 }
 
 pub(crate) fn detach(handler: usize, arrivals: &[&Machine]) -> Option<(Vec<Machine>, (u32, u32))> {
@@ -50,7 +49,39 @@ pub(crate) fn detach(handler: usize, arrivals: &[&Machine]) -> Option<(Vec<Machi
         crate::handler_flow::trim_dead(&mut next)?;
         machines.push(next);
     }
+    // Allocation cursors may differ after removing private frames and
+    // exception objects. Keep all surviving identities and compare the
+    // full states with a cursor above every predecessor's allocations.
+    let cursor = machines.iter().map(|m| m.state.next_id).max()?;
+    for machine in &mut machines {
+        machine.state.next_id = cursor;
+    }
     Some((machines, interval?))
+}
+
+// Most arrival groups split before a join is possible. Scan the original
+// inputs for escaping frames only once a candidate has passed every other
+// check, before committing any of its actions to the plan.
+pub(crate) fn private_activations(arrivals: &[&Machine]) -> bool {
+    arrivals.iter().all(|m| m.stack.last().is_some_and(|frame|
+        frame.record.children.is_empty() || private_activation(m) == Some(true)))
+}
+
+// A method with a block literal need not have a live escaping block at
+// its rescue entry. Check the projected continuation, ignoring only the
+// two self-links installed when the method frame was allocated.
+pub(crate) fn private_activation(machine: &Machine) -> Option<bool> {
+    let frame = &machine.stack.last()?.frame;
+    let mut probe = machine.clone();
+    crate::handler_flow::trim_dead(&mut probe)?;
+    probe.state = probe.state.update(frame, |object| {
+        for key in ["return_home", "backref_owner"] {
+            if object.ivars.get(key) == Some(frame) {
+                object.ivars.shift_remove(key);
+            }
+        }
+    }).ok()?;
+    Some(unobserved(&probe, &HashSet::from([frame.clone()])))
 }
 
 fn try_merge(handler: usize, arrivals: &[&Machine]) -> Option<(Machine, Vec<Action>)> {
@@ -75,6 +106,14 @@ fn try_merge(handler: usize, arrivals: &[&Machine]) -> Option<(Machine, Vec<Acti
             _ => true,
         }
     });
+    // Joining two virtual backtraces can turn every stack frame into
+    // runtime array stores on each predecessor. Leave multi-frame traces
+    // virtual if the merge would have to expand them.
+    if !common_trace && rows.iter().zip(&machines).any(|(row, m)|
+        m.state.object(row.1).is_ok_and(|trace| trace.kind == "Array" && trace.data.len() > 1))
+    {
+        return None;
+    }
     let common_identity = rows.iter().all(|row| row.2 == rows[0].2);
     let shared_identity = !common_identity
         && rows.iter().all(|row| crate::exceptions::native_parts(row.2).is_some());
@@ -155,7 +194,7 @@ fn try_merge(handler: usize, arrivals: &[&Machine]) -> Option<(Machine, Vec<Acti
     }
     let mut merged = machines.remove(0);
     for next in &machines {
-        if !merged.same_handler_continuation(next)
+        if !merged.join_handler_facts(next)
             || merged.state != next.state
             || merged.stack.last()?.registers != next.stack.last()?.registers
         {

@@ -61,14 +61,14 @@ struct RegexpRequest {
 
 // One String may need evaluation or validation at runtime. All other fields
 // are already in range, so the shared frame preserves effect and check order.
-fn regexp_request(arena: &Expressions, call: &Invocation) -> Option<RegexpRequest> {
+fn regexp_request(arena: &Expressions, call: &Invocation, packed: bool) -> Option<RegexpRequest> {
     let metadata = match (call.name.as_str(), call.args.len()) {
         ("metadata", 2) => true,
         ("test" | "search", 4) => false,
         _ => return None,
     };
     let mut request = RegexpRequest {
-        frame: RegexpFrame { metadata, dynamic_string: None },
+        frame: RegexpFrame { metadata, dynamic_string: None, source_bytes: None },
         size: 0,
         operands: Vec::with_capacity(call.args.len()),
         literal_copies: 0,
@@ -81,6 +81,14 @@ fn regexp_request(arena: &Expressions, call: &Invocation) -> Option<RegexpReques
                         return None;
                     }
                     request.size = request.size.checked_add(bytes.len())?.checked_add(4)?;
+                    // Preserve the canonical size and all range checks. Only
+                    // immutable, exactly round-trippable list<u8> literals
+                    // can use the linked adapter's constant pool.
+                    if packed && index == 0 && !utf8 && bytes.len() >= 128
+                        && std::str::from_utf8(bytes).is_ok()
+                    {
+                        request.frame.source_bytes = Some(bytes.len());
+                    }
                     request.operands.push(literal.clone());
                     request.literal_copies += copies;
                 } else {
@@ -158,7 +166,15 @@ impl Emitter<'_> {
     fn regexp_operands(&mut self, request: RegexpRequest) -> Result<Code, String> {
         self.host_frames.omit_literal_copies(request.literal_copies);
         let mut args = format!("(i32.const {})", request.size);
-        for operand in request.operands {
+        for (i, operand) in request.operands.into_iter().enumerate() {
+            if i == 0 && request.frame.source_bytes.is_some() {
+                let Value::Bytes(bytes) = &operand else { unreachable!() };
+                let source = std::str::from_utf8(bytes).expect("checked wire literal");
+                let slot = self.host_frames.byte_literal(source);
+                self.js_strings = true;
+                write!(args, "(i32.const {slot})").unwrap();
+                continue;
+            }
             args.push_str(&self.value(&operand)?);
         }
         Ok(args)
@@ -171,7 +187,7 @@ impl Emitter<'_> {
         if call.owner != "Host::Regexp" || call.expected_span.is_some() {
             return Ok(None);
         }
-        let Some(request) = regexp_request(&self.expressions(), call) else { return Ok(None); };
+        let Some(request) = regexp_request(&self.expressions(), call, self.js_target && crate::wasm_compact::request_gc_enabled()) else { return Ok(None); };
         let (id, define) = self.host_frames.expected_reply(import, request.frame);
         let body = self.host_frames.regexp_request(request.frame, define)?;
         let parameters = request.frame.parameters();
@@ -214,7 +230,7 @@ impl Emitter<'_> {
             "test" if output.kind == Scalar::Bool && call.expected_list_length.is_none() => false,
             _ => return Ok(None),
         };
-        let request = regexp_request(&self.expressions(), call);
+        let request = regexp_request(&self.expressions(), call, self.js_target && crate::wasm_compact::request_gc_enabled());
         let (id, define) = self.host_frames.checked_reply(
             import, &output.kind, request.as_ref().map(|request| request.frame),
         );
@@ -637,7 +653,7 @@ impl Emitter<'_> {
                             (local.set $n (i32.load8_u offset=4 (local.get $out)))
                             (if (i32.and (i32.ne (local.get $n)(i32.const 0))(i32.ne (local.get $n)(i32.const 7)))(then {invalid}))"));
                     }
-                    let keys = self.projected_keys(&slot.value)?;
+                    let keys = self.projected_keys(slot)?;
                     let reader = decoder(&slot.kind, &keys, &mut self.host_decoders, &mut readers)?;
                     code.push_str(&read_reply(&reader, "", &["$value"], invalid));
                     "(local.get $value)".into()
@@ -761,6 +777,9 @@ fn entry_code(map: &crate::row_map::RowMap, bad: &Code) -> EntryCode {
         fields.push((read, arm));
     }
     for (index, variant) in map.variants.iter().enumerate() {
+        // The public WIT frame still consumes every physical field. Only
+        // admitted tags may construct a Ruby value or read a packed payload.
+        if !map.permits(index) { continue; }
         // All smaller tags have branched away. A final false/true pair
         // needs one bounds check and a single comparison.
         if map.variants[index..] == [Variant::Bool(false), Variant::Bool(true)] {
@@ -962,9 +981,15 @@ fn decoder(
                  Code::from("(local.set $tag (i32.load8_u (local.get $tag)))"))
             } else { (Code::new(), Code::new()) };
             let EntryCode { locals: slots, public, packed, select: dispatch } = entry_code(map, bad);
-            // Decode and validate every column in wire order. The consumer
-            // plan alone determines storage. Repeated keys overwrite the same
-            // slot, missing keys retain nil, and the value keeps its identity.
+            // Contract keys precede the storage keys in the decoder cache.
+            // Check each new layout once. A packed repeat reuses both the
+            // validated tag and the selected offset of the preceding layout.
+            let arity = map.columns.len();
+            if keys.len() < arity { return Err("missing Host row keys".into()); }
+            let (expected, keys) = keys.split_at(arity);
+            let check_count = if arity == 0 { Code::new() } else {
+                format!("(if (i32.ne (local.get $count)(i32.const {arity}))(then {bad}))")
+            };
             let (init, store) = if keys.is_empty() {
                 (Code::from("(local.set $hash (call $runtime_hash_new))"),
                  Code::from("(drop (call $runtime_hash_put (local.get $hash)(local.get $key)(local.get $value)(i32.const 1)))"))
@@ -973,10 +998,24 @@ fn decoder(
                 // Store the selected slot, including a miss, in place of the
                 // unobservable key. Only a changed layout needs key comparisons.
                 let mut select = Code::from("(block $slot (result i32)");
-                for (i, key) in keys.iter().enumerate() {
-                    let offset = i * 4;
-                    write!(select, "(if (call $eq (local.get $key)(i32.const {key}))
-                        (then (br $slot (i32.const {offset}))))").unwrap();
+                if expected.is_empty() {
+                    for (i, key) in keys.iter().enumerate() {
+                        let offset = i * 4;
+                        write!(select, "(if (call $eq (local.get $key)(i32.const {key}))
+                            (then (br $slot (i32.const {offset}))))").unwrap();
+                    }
+                } else {
+                    for (i, (key, column)) in expected.iter().zip(&map.columns).enumerate() {
+                        let offset = keys.iter().position(|k| k == key).map_or(-1, |j| (j * 4) as i32);
+                        let tag = column.tag;
+                        let mut valid = format!("(i32.eq (local.get $tag)(i32.const {tag}))");
+                        if column.nullable {
+                            valid = format!("(i32.or {valid}(i32.eqz (local.get $tag)))");
+                        }
+                        write!(select, "(if (i32.eq (local.get $index)(i32.const {i}))(then
+                            (if (i32.eqz (i32.and {valid}(call $eq (local.get $key)(i32.const {key}))))(then {bad}))
+                            (br $slot (i32.const {offset}))))").unwrap();
+                    }
                 }
                 select.push_str("(i32.const -1))");
                 let lookup = if packed_rows {
@@ -1034,7 +1073,7 @@ fn decoder(
             } else { Code::new() };
             format!("{locals}(local $count i32)(local $index i32)(local $hash i32)(local $key i32)
                 (local $tag i32){slots}(local $value i32)
-                {count}{schema}
+                {count}{schema}{check_count}
                 (if (i32.gt_u (local.get $count)(i32.const 4096))(then {bad}))
                 {init}
                 (block $done (loop $columns

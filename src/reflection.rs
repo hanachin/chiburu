@@ -60,6 +60,16 @@ pub(crate) fn core_instance_body(m: &mut crate::machine::Machine, owner: &str, n
 pub(crate) fn core_extension_body(
     m: &mut crate::machine::Machine, owner: &str, name: &str, implicit: bool,
 ) -> Result<Option<(u64, String)>, crate::builtins::Failure> {
+    if owner == "SingletonClass:File" && matches!(name, "join" | "__join_paths" | "__join_path_end") {
+        let entry = format!("{owner}#{name}");
+        let Some(rid) = m.world.snapshot["core_methods"][&entry].as_u64() else {
+            return Ok(None);
+        };
+        if let Some(contracts) = &mut m.contracts {
+            contracts.source_variant(&m.world, rid, &entry)?;
+        }
+        return Ok(Some((rid, entry)));
+    }
     let supported = match owner {
         _ if matches!(name, "__sprintf" | "sprintf" | "format" | "__vm_format_field") => true,
         "String" => matches!(name, "partition" | "rpartition" | "hex" | "oct"
@@ -112,6 +122,10 @@ pub(crate) fn presence_in(world: &World, chain: &[String], name: &str) -> Result
             .iter()
             .any(|k| world.snapshot[k].get(&key).is_some())
             || member(&catalog[ancestor])
+            // A core image rooted at Object has no separate BasicObject
+            // table for these operators. Respect explicit removals above.
+            || (ancestor == "Object" && c["super"].is_null()
+                && matches!(name, "!" | "!=") && member(&catalog["BasicObject"]))
             || member(&c["native_methods"])
             || ancestor == "StringScanner" && crate::string_scanner::native_method(c, name)
         {

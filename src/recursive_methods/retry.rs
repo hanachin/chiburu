@@ -47,6 +47,12 @@ impl Scope {
 // Observe calls even if their results fold away. Enclosing captures must
 // see transitive reads, including dependencies of a replayed group.
 pub(super) fn observe_call(registry: &Registry, callee: usize) {
+    let function = &registry.functions[callee];
+    if function.body.is_none() && crate::load_hints::inputs::active() && restart::initial_result(function) {
+        crate::load_hints::inputs::pending(callee, function.incarnation, function.rid);
+    } else {
+        crate::load_hints::inputs::native(callee, function.body.as_ref());
+    }
     for scope in &registry.retries {
         if let Some((first, reads)) = &scope.recording {
             if callee < *first { reads.borrow_mut().note(&registry.functions[callee]); }
@@ -83,6 +89,7 @@ pub(super) fn rollback(m: &Machine, id: usize, start: usize) -> bool {
 struct Group {
     functions: Vec<Function>,
     dependencies: BTreeMap<usize, u64>,
+    source: Option<crate::load_hints::inputs::Inputs>,
     start: usize,
     escapes: BTreeMap<ExprId, bool>,
     end: usize,
@@ -136,7 +143,7 @@ impl Capture {
         })
     }
 
-    pub(super) fn finish(mut self, m: &Machine, visits: u64, complete: bool) {
+    pub(super) fn finish(mut self, m: &Machine, visits: u64, complete: bool, source: Option<crate::load_hints::inputs::Inputs>) {
         let escapes = m.expressions.borrow_mut().end_escape_reads();
         let mut registry = m.recursive_methods.borrow_mut();
         let index = self.scope;
@@ -166,7 +173,7 @@ impl Capture {
         let mut reads = restart::Reads::recorded(m);
         reads.admission.extend(functions.iter().map(|f| f.rid));
         let group = Group {
-            dependencies, functions: functions.to_vec(), start: self.start, end, escapes,
+            source, dependencies, functions: functions.to_vec(), start: self.start, end, escapes,
             facts: arena.retry_facts(ExprId(self.start as u32), ExprId(end as u32)),
             speculation: self.speculation,
             input: self.input, output: m.heap_strings.borrow().clone(), admission: pass.clone(),
@@ -213,6 +220,7 @@ pub(super) fn restore(m: &Machine, first: usize, formals: usize) -> bool {
         *registry.reuse.retry.misses.entry(reason).or_default() += 1;
         return false;
     }
+    crate::load_hints::inputs::inherit(saved.source.as_ref());
     for &id in saved.dependencies.keys() { observe_call(&registry, id); }
     saved.reads.forward(m);
     if saved.producer_dependent {

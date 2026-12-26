@@ -478,7 +478,7 @@ class NativeRiteTest < Minitest::Test
     linkage = snapshot.fetch('core_intrinsic_linkage')
     assert_equal ChiburuPrototype::CoreIntrinsicLinker.source_digest, linkage.fetch('source_sha256')
     portable = snapshot.merge('core_intrinsic_linkage'=>linkage.except('source_sha256'))
-    assert_equal '12545aa942989eadbb5848711ce7dbff95bb3edb5ad34176a36f63fcaafe1617',
+    assert_equal '9e3cb483454ffedcb9b2e322de5eee7206b6e446405d51ba29b86d65dc90529c',
                  Digest::SHA256.hexdigest(JSON.generate(canonical(portable)))
   end
 

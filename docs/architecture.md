@@ -17,6 +17,7 @@ flowchart TD
     State --> Snapshot["prepared.json"]
     Input["Request constraints"] --> Snapshot
     Snapshot --> Analyze["Symbolically execute call in Rust"]
+    Analyze -->|Load a registered feature| Init
     Init -.->|Fork when needed| Generator["Run the Ruby generator"]
     Analyze -.->|Known arguments and hash keys| Generator
     Files["Application data files"] -.-> Generator
@@ -32,6 +33,26 @@ flowchart TD
 Chiburu compiles Ruby files with `mrbc` and translates the linked bytecode into Ruby for initialization in `Ruby::Box`. The build saves the shared core in `core.json` and the initialized app in `application.json`. Preparing `prepared.json` combines those inputs with request constraints. The build can reuse the core when only application code changes.
 
 The analyzer accounts for inputs that arrive with each request, such as the HTTP method or path. It generates Wasm to handle those inputs.
+
+When analysis reads a constant registered with `autoload`, or a generator calls `require` for that feature, the [build driver](../compiler/ruby/build/pipeline.rb) [resumes initialization in the original Box](../compiler/ruby/capture/project_capture.rb). It compiles any new sources with `mrbc`. When a later build needs a live Box, the driver replays the saved load order. It walks the graph after each load to reproduce object IDs and links the final image once.
+
+Even an interrupted pass can report [the fields and request environment keys a method reads or writes](../src/load_hints.rs). After a load, the [linker](../compiler/ruby/capture/load_dependencies.rb) follows recorded calls back from changed definitions and discards affected requirements. The [linker](../compiler/ruby/capture/native_release.rb) derives stable object IDs from Box identities and assigns separate IDs to objects it creates itself. It checks both array identity and element references.
+
+The analyzer uses the remaining requirements and candidate method boundaries to start checking types and effects from the updated entry point. For exceptions stored in the request environment, the analyzer assigns fresh tags from the recorded class and cause shapes. When only a template changes and the image and compiler settings stay the same, the analyzer starts with the saved candidates.
+
+The analyzer keeps [bytecode analysis](../src/machine/capture.rs) for each method and block. Moving an unchanged record within the RITE file preserves its control flow and basic block operations. Changing a nested block invalidates its ancestors’ register liveness because the block may capture different variables.
+
+[Effect-free call results](../src/pure_summaries/capture.rs) can survive changes in specialization order when the call signature and observed inputs still match. Callers inherit the dependencies even if the call folds to a constant.
+
+Within one build, the analyzer also keeps [completed method bodies](../src/recursive_methods/restart.rs) in memory. Suppose a constant read triggers a load after a recursive method has converged. When the analyzer reaches the same call again, it checks [the definitions and objects the method read](../src/load_hints/inputs.rs) against the updated image. This includes unsuccessful method and constant lookups. It also checks argument representations, heap facts and the assumptions used to specialize the call.
+
+An extra file can move a method within the linked bytecode. The analyzer [matches definitions](../src/load_hints/links.rs) by method entry and child block position, then compares instructions, lexical scope, fixed calls and source sites such as `defined?`. A change in numbering alone leaves the proof intact. [Methods generated during initialization](../compiler/ruby/capture/native_release.rb) share a logical source path for the lifetime of the capture. Recompiling them in a different temporary directory preserves the identity of a query at the same offset. The analyzer still checks the query operands and the lookup result.
+
+An earlier call can also move the specialized functions and their expressions. The analyzer [translates private references](../src/recursive_methods/restart/relocate.rs) relative to the first formal and function. It matches shared expressions such as the request body by operation, operands and storage facts. An earlier callee must already have been verified and installed in this pass. The analyzer [stages the new expressions](../src/expr/relocate.rs) and verifies the call graph before publishing the group.
+
+The analyzer reanalyzes a group if a definition is ambiguous, a caller value has no verified counterpart or the group depends on a generator. Changes to host row contracts restart the analyzer. Method bodies do not persist across builds.
+
+A generator may rescue `LoadError` and try another implementation. The driver checks the instructions and the actual loads up to the failure. If a missing dependency follows only string literals and requests for already loaded features, the driver reruns just the generator to find its next candidate. Writes or exception handlers in the failed file require rechecking the app with any partial effects.
 
 The dotted edges show [partial evaluation of generators](mruby.md#partial-evaluation-of-generators). In the blog, the analyzer discovers which views to compile as it follows the routes. The build records the files read by the generator. Only the generated methods need the article data and layout blocks that arrive at runtime.
 

@@ -6,6 +6,10 @@ use std::{
     rc::Rc,
 };
 
+/// Only the command-line build driver can resume the captured Box. The
+/// library and standalone compilation of a prepared image stay closed.
+pub static LOAD_REQUEST: std::sync::OnceLock<fn(&J)> = std::sync::OnceLock::new();
+
 type LookupFlags = (bool, bool, bool);
 type MethodLookup = Result<Option<(u64, J, String)>, String>;
 type MethodCache = HashMap<String, HashMap<String, HashMap<LookupFlags, MethodLookup>>>;
@@ -16,7 +20,7 @@ type AncestorChain = Rc<[String]>;
 #[derive(Clone, Debug)]
 struct DispatchScope {
     snapshot: Rc<J>,
-    objects: Rc<IndexMap<u64, J>>,
+    objects: Rc<crate::load_hints::inputs::Table<u64>>,
     records: im_rc::HashMap<u64, Rc<J>>,
 }
 
@@ -38,10 +42,12 @@ struct AnalysisCaches {
     delegate_reads: HashMap<u64, (Rc<crate::flow::Record>, Option<Rc<crate::middleware_reads::Summary>>)>,
     call_operands: HashMap<(u64, usize), (Rc<crate::flow::Record>, Option<Rc<crate::call_operands::Setup>>)>,
     methods: MethodCache,
+    delegation: crate::host_delegation::Cache,
     presence: HashMap<String, HashMap<String, (bool, String)>>,
     lexical_constants: ConstantCache<u64>,
     qualified_constants: ConstantCache<String>,
     ancestry: HashMap<String, AncestorChain>,
+    query_sites: Option<HashMap<(u64, u64), Option<usize>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -56,21 +62,21 @@ pub struct World {
     pub(crate) request_lexical: im_rc::HashMap<u64, Vec<String>>,
     pub(crate) request_singletons: im_rc::HashMap<String, crate::value::Value>,
     pub(crate) request_closures: im_rc::HashMap<u64, (crate::value::Value, String)>,
-    pub objects: Rc<IndexMap<u64, J>>,
+    pub objects: Rc<crate::load_hints::inputs::Table<u64>>,
     pub(crate) capture_entries: Rc<HashMap<u64, Rc<str>>>,
     pub(crate) current_fiber: Result<Option<u64>, ()>,
     pub records: im_rc::HashMap<u64, Rc<J>>,
-    pub classes: Rc<IndexMap<String, J>>,
+    pub classes: Rc<crate::load_hints::inputs::Table<String>>,
     pub names: Rc<IndexMap<u64, String>>,
     pub(crate) native_exception_codes: Rc<HashMap<String, u32>>,
-    symbols: Rc<HashMap<u64, Rc<str>>>,
+    pub(crate) symbols: Rc<HashMap<u64, Rc<str>>>,
     lexical_parents: Rc<HashMap<u64, Option<u64>>>,
     pub facts: im_rc::Vector<Rc<J>>,
     pub(crate) cursor_patterns: Rc<RefCell<crate::regexp_cursor_pattern::Cache>>,
     pub(crate) literal_regexp: Rc<RefCell<crate::regexp_constant_host::Cache>>,
     analysis_caches: Option<Rc<RefCell<AnalysisCaches>>>,
     dispatch_scope: Option<DispatchScope>,
-    ancestry_scope: Option<(Rc<IndexMap<String, J>>, Rc<IndexMap<u64, String>>)>,
+    ancestry_scope: Option<(Rc<crate::load_hints::inputs::Table<String>>, Rc<IndexMap<u64, String>>)>,
 }
 impl World {
     pub fn new(snapshot: J) -> Result<Self, String> {
@@ -192,14 +198,14 @@ impl World {
             request_lexical: Default::default(),
             request_singletons: Default::default(),
             request_closures: Default::default(),
-            objects: Rc::new(objects),
+            objects: Rc::new(crate::load_hints::inputs::Table(objects)),
             capture_entries,
             current_fiber,
             records: records
                 .into_iter()
                 .map(|(id, r)| (id, Rc::new(r)))
                 .collect(),
-            classes: Rc::new(classes),
+            classes: Rc::new(crate::load_hints::inputs::Table(classes)),
             names: Rc::new(names),
             native_exception_codes: Rc::new(native_exception_codes),
             symbols: Rc::new(symbols),
@@ -223,10 +229,43 @@ impl World {
         });
         self.ancestry_scope = Some((self.classes.clone(), self.names.clone()));
     }
+    pub(crate) fn delegation_cache(&self) -> Option<std::cell::RefMut<'_, crate::host_delegation::Cache>> {
+        let cache = self.analysis_caches.as_ref().filter(|_| self.dispatch_unchanged())?;
+        Some(std::cell::RefMut::map(cache.borrow_mut(), |cache| &mut cache.delegation))
+    }
+
+    // The same structural site is checked by the live interpreter and
+    // by the relinker. An ambiguous address must never pick a winner.
+    pub(crate) fn source_query_site(&self, id: u64, pc: u64) -> Result<&J, &'static str> {
+        let sites = self.snapshot["source_query_sites"].as_array().ok_or("missing_table")?;
+        let address = |site: &J| Some((site["irep"].as_u64()?, site["pc"].as_u64()?));
+        if let Some(cache) = self.analysis_caches.as_ref().filter(|_| {
+            self.dispatch_scope.as_ref().is_some_and(|scope| Rc::ptr_eq(&scope.snapshot, &self.snapshot))
+        }) {
+            let mut cache = cache.borrow_mut();
+            let index = cache.query_sites.get_or_insert_with(|| {
+                let mut index = HashMap::new();
+                for (i, site) in sites.iter().enumerate() {
+                    if let Some(key) = address(site) {
+                        index.entry(key).and_modify(|row| *row = None).or_insert(Some(i));
+                    }
+                }
+                index
+            });
+            let row = index.get(&(id, pc)).ok_or("missing_site")?.ok_or("ambiguous_site")?;
+            return Ok(&sites[row]);
+        }
+        let mut matches = sites.iter().filter(|site| address(site) == Some((id, pc)));
+        let row = matches.next().ok_or("missing_site")?;
+        if matches.next().is_some() { return Err("ambiguous_site"); }
+        Ok(row)
+    }
+
     pub fn ancestors(&self, owner: &str) -> Result<Vec<String>, String> {
         self.ancestor_chain(owner).map(|chain| chain.to_vec())
     }
     pub(crate) fn ancestor_chain(&self, owner: &str) -> Result<AncestorChain, String> {
+        crate::load_hints::inputs::ancestors(owner);
         let cache = self.analysis_caches.as_ref().filter(|_| self.ancestry_unchanged());
         if let Some(chain) = cache.and_then(|cache| cache.borrow().ancestry.get(owner).cloned()) {
             return Ok(chain);
@@ -238,6 +277,7 @@ impl World {
         Ok(chain)
     }
     pub(crate) fn variable_ancestors(&self, owner: &str) -> Result<Vec<String>, String> {
+        crate::load_hints::inputs::variable_ancestors(owner);
         self.walk(owner, &mut IndexSet::new(), &mut IndexSet::new(), true)
     }
     fn ancestry_unchanged(&self) -> bool {
@@ -266,8 +306,11 @@ impl World {
         let mut records: Vec<_> = self.records.iter().collect();
         records.sort_by_key(|(&id, _)| id);
         let mut hash = HashWriter::default();
-        serde_json::to_writer(&mut hash, &(&self.snapshot, &self.objects, &self.classes, records))
+        // Feed the digest in blocks instead of updating it once per JSON token.
+        let mut writer = io::BufWriter::new(&mut hash);
+        serde_json::to_writer(&mut writer, &(&self.snapshot, &self.objects, &self.classes, records))
             .map_err(|error| error.to_string())?;
+        writer.into_inner().map_err(|error| error.to_string())?;
         Ok(format!("{:x}", hash.0.finalize()))
     }
 
@@ -296,9 +339,7 @@ impl World {
         if !local.insert(owner.into()) {
             return Ok(vec![]);
         }
-        let c = self
-            .classes
-            .get(owner)
+        let c = self.classes.0.get(owner)
             .ok_or(format!("missing class: {owner}"))?;
         active.insert(owner.into());
         let mut result = vec![];
@@ -330,6 +371,7 @@ impl World {
         Ok(result)
     }
     pub(crate) fn method_presence(&self, owner: &str, name: &str) -> Result<(bool, String), String> {
+        crate::load_hints::inputs::presence(owner, name);
         let cache = self.analysis_caches.as_ref().filter(|_| self.request_classes.is_empty() && self.dispatch_unchanged());
         if let Some(result) = cache.and_then(|cache| cache.borrow().presence.get(owner)?.get(name).cloned()) {
             return Ok(result);
@@ -350,6 +392,7 @@ impl World {
         internal: bool,
         chain: Option<&[String]>,
     ) -> MethodLookup {
+        crate::load_hints::inputs::lookup(owner, selector, implicit, optional, internal, chain);
         if let Some(cache) = self.analysis_caches.clone().filter(|_| chain.is_none() && self.dispatch_unchanged()) {
             let flags = (implicit, optional, internal);
             if let Some(found) = cache
@@ -395,7 +438,7 @@ impl World {
         };
         let mut visibility: Option<String> = None;
         for candidate in chain {
-            let c = &self.classes[candidate];
+            let c = &self.classes.0[candidate];
             let key = format!("{candidate}#{selector}");
             if visibility.is_none() {
                 visibility = self.snapshot["method_visibility"][&key]
@@ -611,15 +654,39 @@ impl World {
         }
         Ok(targets)
     }
+    pub(crate) fn read_constant(&mut self, owner: &str, name: &str, qualified: bool) -> Result<Option<J>, String> {
+        let result = self.constant(owner, name, qualified);
+        if result.is_err() {
+            if let Some(request) = LOAD_REQUEST.get() {
+                if let Some(row) = self.snapshot["constant_autoloads"].as_array().into_iter().flatten()
+                    .find(|r| r["owner"] == owner && r["name"] == name && r["resolution"] == "ruby"
+                        && r["feature_state"] != "loaded")
+                {
+                    request(&serde_json::json!({"owner": owner, "name": name, "feature": row["feature"]}));
+                }
+            }
+        }
+        result
+    }
+
+    // A negative defined? can depend on an autoload registration without
+    // triggering it. The answer is independent of unrelated class rows.
+    pub(crate) fn has_constant_named(&self, name: &str) -> bool {
+        crate::load_hints::inputs::constant_name(name);
+        self.classes.0.values().any(|c| c["constants"].get(name).is_some())
+            || self.snapshot["scalar_constants"].get(name).is_some()
+            || self.snapshot["constant_autoloads"].as_array().into_iter().flatten()
+                .any(|row| row["name"] == name)
+    }
+
     pub fn constant(
         &mut self,
         owner: &str,
         name: &str,
         qualified: bool,
     ) -> Result<Option<J>, String> {
-        let c = self
-            .classes
-            .get(owner)
+        crate::load_hints::inputs::constant(owner, name, qualified);
+        let c = self.classes.0.get(owner)
             .ok_or("constant namespace missing")?;
         let mut initialized_autoload = false;
         if let Some(rows) = self.snapshot["constant_autoloads"].as_array() {
@@ -660,6 +727,7 @@ impl World {
     }
 
     pub(crate) fn link_generated(&mut self, body: &crate::flow::Record, row: Rc<J>) {
+        crate::load_hints::inputs::opaque();
         for &child in &body.children {
             Rc::make_mut(&mut self.lexical_parents).insert(child, Some(body.id));
         }
@@ -764,8 +832,9 @@ impl World {
         name: &str,
         qualified: Option<&str>,
     ) -> ConstantLookup {
+        crate::load_hints::inputs::resolve(rid, name, qualified);
         let Some(cache) = self.analysis_caches.clone().filter(|_| self.dispatch_unchanged()) else {
-            return self.resolve_constant_uncached(rid, name, qualified);
+            return self.resolve_constant_uncached(rid, name, qualified, false);
         };
         {
             let cache = cache.borrow();
@@ -777,7 +846,7 @@ impl World {
                 return value.clone();
             }
         }
-        let result = self.resolve_constant_uncached(rid, name, qualified);
+        let result = self.resolve_constant_uncached(rid, name, qualified, false);
         let mut cache = cache.borrow_mut();
         let scope = match qualified {
             Some(owner) => cache
@@ -803,11 +872,24 @@ impl World {
         self.resolve_constant(rid, name, qualified).ok()
     }
 
+    // Optimizer probes are allowed to fail. Only an executed constant read
+    // may request a load, even if a probe cached the miss earlier.
+    pub(crate) fn read_initialized_constant(
+        &mut self, rid: u64, name: &str, qualified: Option<&str>,
+    ) -> ConstantLookup {
+        let result = self.resolve_constant(rid, name, qualified);
+        if result.is_err() && LOAD_REQUEST.get().is_some() {
+            return self.resolve_constant_uncached(rid, name, qualified, true);
+        }
+        result
+    }
+
     fn resolve_constant_uncached(
         &mut self,
         rid: u64,
         name: &str,
         qualified: Option<&str>,
+        demand: bool,
     ) -> ConstantLookup {
         let scopes = if let Some(owner) = qualified {
             let mut scopes = vec![owner.to_owned()];
@@ -822,7 +904,9 @@ impl World {
         let mut seen = HashSet::new();
         for scope in scopes {
             if seen.insert(scope.clone()) {
-                if let Some(value) = self.constant(&scope, name, qualified.is_some())? {
+                let binding = if demand { self.read_constant(&scope, name, qualified.is_some()) }
+                              else { self.constant(&scope, name, qualified.is_some()) };
+                if let Some(value) = binding? {
                     return self.decode(&value);
                 }
             }

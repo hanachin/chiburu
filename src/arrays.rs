@@ -1692,11 +1692,14 @@ pub(crate) fn iteration_formal(
 ) -> (ExprId, Value) {
     let arena = m.expressions.borrow();
     let (pair, private_pair) = (arena.element_pair(array), arena.private_pairs(array));
-    let values = arena.wire_shape(array).and_then(|kind| kind.map_list()).map(|map| map.value_types());
+    let values = arena.wire_shape(array).and_then(|kind| kind.map_list()).map(|map| {
+        (map.value_types(), (!map.columns.is_empty()).then(|| crate::host::Scalar::StringMap(Box::new(map.clone()))))
+    });
     drop(arena);
-    if let Some(values) = values {
+    if let Some((values, shape)) = values {
         let argument = m.expressions.borrow_mut().fresh(Expr::HeapParameter { values }, Types::HASH);
         let Value::Dynamic { id, .. } = argument else { unreachable!("map element formal") };
+        if let Some(shape) = shape { m.expressions.borrow_mut().row_shapes.insert(id, shape); }
         (id, argument)
     } else {
         formal_with_pair(m, element, encoding, valid, pair, private_pair)
@@ -2247,7 +2250,10 @@ fn summarize_entry(
             &mut widened, &mut Default::default(),
         ).inspect_err(|error| {
             if let (Failure::Refusal(_), Some(changes)) = (error, changes) {
-                changes.observe(m, entry, &plan);
+                // Only each discards the callback result. A map can
+                // expose the same buffer through every element of its result.
+                let scope = if matches!(mode, CallbackMode::Total) { parameter } else { None };
+                changes.observe(m, entry, &plan, scope);
             }
         })?;
         if let Some(state) = returned {

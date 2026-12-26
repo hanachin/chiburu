@@ -178,11 +178,34 @@ fn excluded(mut rest: &[u8], flags: i64) -> Option<Mask> {
     rest.is_empty().then_some(bytes)
 }
 
+fn initial_byte<'a>(arena: &'a Expressions, mut value: &'a Value) -> Option<u8> {
+    for _ in 0..128 {
+        if arena.mutable_string_content(value) {
+            return None;
+        }
+        match value {
+            Value::Bytes(bytes) => return bytes.first().copied(),
+            Value::Dynamic { id, .. } => match &arena.nodes[id.0 as usize] {
+                Expr::Copy { value: inner } | Expr::Encoded { value: inner, .. }
+                | Expr::Snapshot { value: inner, .. } => value = inner,
+                Expr::Apply { op: PureOp::Concat, args } => value = args.first()?,
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    None
+}
+
 pub(crate) fn impossible(arena: &Expressions, source: &Value, flags: &Value, subject: &Value) -> bool {
-    let Some(excluded) = arena.literal_bytes(source).zip(flags.small().ok())
-        .and_then(|(source, flags)| excluded(&source, flags)) else {
+    let Some((source, flags)) = arena.literal_bytes(source).zip(flags.small().ok()) else {
         return false;
     };
+    if source.starts_with(br"\A") {
+        return initial_byte(arena, subject)
+            .is_some_and(|byte| crate::regexp_binary_dfa::rejects_initial(&source, flags, byte));
+    }
+    let Some(excluded) = excluded(&source, flags) else { return false };
     possible(arena, subject)
         .is_some_and(|possible| possible.into_iter().zip(excluded).all(|(a, b)| a & !b == 0))
 }

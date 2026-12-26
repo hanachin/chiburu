@@ -13,7 +13,7 @@ function readFrame(wasm, state, p, n) {
 // Byte transfer and response assembly are scoped to one Ruby state.
 // This closure must never capture the caller's external capabilities.
 function transfer(wasm, state, libraries, asyncHost, rowFlags) {
-  const io = {put, take, putRack, libraries, asyncHost, rowFlags, text: textHost?.bindText(wasm, state)};
+  const io = {put, take, putRack, libraries, asyncHost, rowFlags, text: textHost?.bindText(wasm, state, byteLiterals)};
   function write(bytes, p) {
     wasm.write_frame(new DataView(bytes.buffer, bytes.byteOffset, bytes.length), p, bytes.length, state);
   }

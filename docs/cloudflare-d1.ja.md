@@ -65,6 +65,20 @@ D1 の行を Hash に変換する規則は[サービスの宣言](../runtime/hos
 
 D1の文字列は、Wasmが参照付きの応答を要求したときに、リクエスト内のJS文字列として保持します。参照を使わない型付き応答はUTF-8で符号化します。BLOBはバイト列として渡します。[ホスト文字列の扱い](development.ja.md#ホスト文字列)
 
+## SELECT の結果列を型解析に使う
+
+`CHIBURU_BUILD_OPTIONS` の `d1_migrations` に、バインディングごとのマイグレーションディレクトリを指定できます。相対パスの基準はリポジトリのルートです。
+
+```json
+{"d1_migrations":{"DB":"examples/sinatra-blog/migrations"}}
+```
+
+[ビルド処理](../build/d1_columns.mjs)は、信頼できるアプリ内の `*.sql` をファイル名順にメモリ上の SQLite に適用します。リモートの D1 には接続しません。ソースにある SQL リテラルを SQLite で準備し、結果列の由来と NULL 制約を調べます。
+
+たとえば `SELECT slug, title FROM posts` で、`posts` が [STRICT テーブル](https://www.sqlite.org/stricttables.html)で `title` が `TEXT NOT NULL` なら、`post["title"]` は UTF-8 の String です。`BLOB` は ASCII-8BIT の String、`INTEGER` と `INT` は Integer です。NULL を許す列には `nil` も加わります。行を取得できない場合は引き続き `first` が `nil` を返します。
+
+対象は単一テーブルの列を直接選択するクエリです。別名やプレースホルダーも使えます。動的な SQL、式を返す列、結合、通常のテーブルには汎用の行処理を使います。型解析の対象となった行の変更や外部への受け渡しがあり、読み取り専用だと証明できない場合は、全クエリに汎用の行処理を使って再ビルドします。Wasm は実際の応答の列数、順序、列名、型、NULL の可否を確認します。宣言と異なる応答は Ruby へ渡す前に拒否します。配布先にも同じマイグレーションを適用してください。
+
 ## 現時点の範囲
 
 - 引数は `nil`、文字列、JSの精度範囲内の整数、有限浮動小数点数、真偽値、`Cloudflare::D1::Blob`。生成Wasmでの引数の型や個数は静的AOTの制約を受けます。

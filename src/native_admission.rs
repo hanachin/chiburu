@@ -111,6 +111,67 @@ impl Pass {
             && self.admitted == other.admitted
     }
 
+    // Retain only admission answers read by this specialization. The
+    // renamed copy is used for comparison, never to seed a new pass.
+    pub(crate) fn relink_reads(&mut self, records: &BTreeSet<u64>, environments: &BTreeSet<u64>, links: &crate::load_hints::links::Links)
+        -> Result<(), &'static str>
+    {
+        use crate::load_hints::links::rekey;
+        let ids = records.iter().map(|&id| Ok((id, links.current(id)?))).collect::<Result<BTreeMap<_, _>, &'static str>>()?;
+        self.fields.rekey(&ids);
+        let env_ids = environments.iter().map(|&id| Ok((id, links.current(id)?)))
+            .collect::<Result<BTreeMap<_, _>, &'static str>>()?;
+        rekey(&mut self.environment, &env_ids);
+        // Forwarding is replayed from edges actually traversed.
+        self.environment_callers.clear();
+        rekey(&mut self.recursive_saved_exclusions, &ids);
+        rekey(&mut self.input_sets, &ids);
+        rekey(&mut self.partitions, &ids);
+        rekey(&mut self.early_exception_arguments, &ids);
+        rekey(&mut self.field_domains, &ids);
+        for set in [&mut self.selected, &mut self.admitted, &mut self.declined_wide_environment] {
+            *set = set.iter().filter_map(|id| ids.get(id).copied()).collect();
+        }
+        self.inlined_producer_sites = self.inlined_producer_sites.iter().map(|&(owner, pc, target)| {
+            Ok((links.current(owner)?, pc, links.current(target)?))
+        }).collect::<Result<_, &'static str>>()?;
+        self.hash_copy_domains = self.hash_copy_domains.iter().map(|(&site, &types)| {
+            Ok((site.relink(links)?, types))
+        }).collect::<Result<_, &'static str>>()?;
+        Ok(())
+    }
+
+    pub(crate) fn satisfies_capture_reads(
+        &self, recorded: &Self, records: &BTreeSet<u64>, inputs: &crate::load_hints::inputs::Inputs,
+    ) -> bool {
+        // Relinking can renumber an unrelated shared Array. The raw
+        // object rows (and the sharing choice) must match for every read.
+        if inputs.objects.iter().any(|id| self.shared_saved_arrays.contains(id) != recorded.shared_saved_arrays.contains(id)) {
+            return false;
+        }
+        // Only edges used by this transfer matter. Check that installing
+        // them cannot widen a caller, including a caller outside the group.
+        if !inputs.forwarding.is_empty() {
+            let mut probe = self.clone();
+            for &(owner, callee) in &inputs.forwarding { probe.connect_environment(owner, callee); }
+            if probe.revision != self.revision || probe.environment != self.environment { return false; }
+        }
+        // A tag is an index into this pass's exception shape table.
+        // Match every indexed shape that entered the body or a cell
+        // read/write. An opaque forwarding slot pins the whole table.
+        let mut tags = inputs.binding_tags;
+        while tags != 0 {
+            let index = tags.trailing_zeros() as usize;
+            if self.binding_error_shapes.get(index) != recorded.binding_error_shapes.get(index) {
+                return false;
+            }
+            tags &= tags - 1;
+        }
+        // The activation already carries its bound inputs. Only a lookup
+        // during this solve depends on the environment discovery table.
+        self.satisfies_record_reads(recorded, records, &inputs.environments)
+    }
+
     pub(crate) fn satisfies_reads(&self, recorded: &Self, records: &BTreeSet<u64>) -> bool {
         self.binding_error_shapes == recorded.binding_error_shapes
             && self.satisfies_summary_reads(recorded, records)
@@ -121,19 +182,23 @@ impl Pass {
     pub(crate) fn satisfies_summary_reads(&self, recorded: &Self, records: &BTreeSet<u64>) -> bool {
         // Previously installed forwarding edges make the same calls no-ops.
         // A new edge elsewhere does not change a recorded method's input.
-        self.hash_copy_domains == recorded.hash_copy_domains
-            && self.shared_saved_arrays == recorded.shared_saved_arrays
-            && self.shared_saved_arrays_disabled == recorded.shared_saved_arrays_disabled
+        self.shared_saved_arrays == recorded.shared_saved_arrays
             && self.binding_error_shapes.starts_with(&recorded.binding_error_shapes)
-            && self.recursive_byte_sharing_disabled == recorded.recursive_byte_sharing_disabled
-            && self.recursive_saved_sharing_disabled == recorded.recursive_saved_sharing_disabled
             && recorded.environment_callers.iter().all(|(callee, callers)| {
                 self.environment_callers.get(callee).is_some_and(|actual| callers.is_subset(actual))
             })
+            && self.satisfies_record_reads(recorded, records, records)
+    }
+
+    fn satisfies_record_reads(&self, recorded: &Self, records: &BTreeSet<u64>, environments: &BTreeSet<u64>) -> bool {
+        self.hash_copy_domains == recorded.hash_copy_domains
+            && self.shared_saved_arrays_disabled == recorded.shared_saved_arrays_disabled
+            && self.recursive_byte_sharing_disabled == recorded.recursive_byte_sharing_disabled
+            && self.recursive_saved_sharing_disabled == recorded.recursive_saved_sharing_disabled
+            && environments.iter().all(|id| self.environment.get(id) == recorded.environment.get(id))
             && records.iter().all(|&id| {
                 self.inlines_producer_in(id) == recorded.inlines_producer_in(id)
                     && self.fields.same_record(&recorded.fields, id)
-                    && self.environment.get(&id) == recorded.environment.get(&id)
                     && self.recursive_saved_exclusions.get(&id) == recorded.recursive_saved_exclusions.get(&id)
                     && self.declined_wide_environment.contains(&id) == recorded.declined_wide_environment.contains(&id)
                     && self.input_sets.get(&id) == recorded.input_sets.get(&id)
@@ -296,6 +361,11 @@ impl Pass {
     /// A nested native call forwards the same request environment. Remember
     /// the edge even if a later projection demand rolls back this call.
     pub(crate) fn forward_environment(&mut self, owner: u64, callee: u64) {
+        crate::load_hints::inputs::forward_environment(owner, callee);
+        self.connect_environment(owner, callee);
+    }
+
+    fn connect_environment(&mut self, owner: u64, callee: u64) {
         if owner != callee && self.environment_callers.entry(callee).or_default().insert(owner) {
             if let Some(keys) = self.environment.get(&callee).cloned() {
                 self.expand_environment(owner, &keys);
@@ -459,17 +529,41 @@ pub(crate) fn proven(
     first: usize, records: &im_rc::HashMap<u64, Rc<Record>>, functions: &[crate::recursive_methods::Function],
     needs_exit: bool,
 ) -> bool {
-    let mut pending = vec![first];
+    check_calls(vec![first], records, functions, needs_exit.then_some(first), &BTreeSet::new())
+}
+
+// During a nested solve an earlier sibling can be awaiting its first
+// iteration. Check all installed bodies up to that frontier. This is
+// sufficient only to stage the group in the enclosing worklist. Calling
+// it, retaining it across a load and emitting it still require proven().
+pub(crate) fn stage_group(
+    roots: std::ops::Range<usize>, records: &im_rc::HashMap<u64, Rc<Record>>,
+    functions: &[crate::recursive_methods::Function], waiting: &BTreeSet<usize>,
+) -> bool {
+    if waiting.iter().any(|&id| id >= roots.start) { return false; }
+    check_calls(roots.collect(), records, functions, None, waiting)
+}
+
+fn check_calls(
+    mut pending: Vec<usize>, records: &im_rc::HashMap<u64, Rc<Record>>,
+    functions: &[crate::recursive_methods::Function], needs_exit: Option<usize>, waiting: &BTreeSet<usize>,
+) -> bool {
     let mut seen = BTreeSet::new();
     while let Some(id) = pending.pop() {
         if !seen.insert(id) {
             continue;
         }
         let Some(function) = functions.get(id) else { return false };
+        if function.id != id { return false; }
+        if waiting.contains(&id) {
+            if function.body.is_some() || function.proof.is_some() || !records.contains_key(&function.rid) {
+                return false;
+            }
+            continue;
+        }
         let Some(proof) = &function.proof else { return false };
-        if function.id != id
-            || !function.body.as_ref().is_some_and(|body| proof.body.as_ptr() == Rc::as_ptr(body))
-            || (needs_exit && id == first && !proof.exits)
+        if !function.body.as_ref().is_some_and(|body| proof.body.as_ptr() == Rc::as_ptr(body))
+            || (needs_exit == Some(id) && !proof.exits)
             || !records.get(&function.rid).is_some_and(|record| Rc::ptr_eq(record, &proof.record))
         {
             return false;
@@ -506,6 +600,26 @@ mod tests {
         current.binding_error_shapes.swap(0, 1);
         assert!(!current.satisfies_summary_reads(&recorded, &records));
         assert!(!Pass::default().satisfies_summary_reads(&recorded, &records));
+    }
+
+    #[test]
+    fn a_relinked_body_must_preserve_the_exception_tags_it_consulted() {
+        use crate::native_arguments::Shape;
+        let mut recorded = Pass::default();
+        recorded.binding_error_shapes = vec![Shape::CallerCause, Shape::Alternatives(Vec::new())];
+        let mut current = recorded.clone();
+        current.binding_error_shapes.swap(0, 1);
+        let mut reads = crate::load_hints::inputs::Inputs::default();
+        let records = BTreeSet::from([7]);
+        assert!(current.satisfies_capture_reads(&recorded, &records, &reads));
+        reads.binding_tags = 1;
+        assert!(!current.satisfies_capture_reads(&recorded, &records, &reads));
+        assert!(recorded.satisfies_capture_reads(&recorded, &records, &reads));
+        let mut earlier = recorded.clone();
+        earlier.binding_error_shapes.pop();
+        assert!(recorded.satisfies_capture_reads(&earlier, &records, &reads));
+        reads.binding_tags = u64::MAX;
+        assert!(!recorded.satisfies_capture_reads(&earlier, &records, &reads));
     }
 
     #[test]
@@ -570,6 +684,37 @@ mod tests {
         assert!(current.satisfies_reads(&original, &observed));
         current.expand_environment(12, &fields);
         assert!(!current.satisfies_reads(&original, &observed));
+    }
+
+    #[test]
+    fn bound_inputs_do_not_read_the_discovery_table_again() {
+        let before = Pass::default();
+        let mut current = before.clone();
+        current.expand_environment(12, &BTreeMap::from([(Rc::<str>::from("HTTP_HOST"), (false, None))]));
+        let records = BTreeSet::from([12]);
+        let mut reads = crate::load_hints::inputs::Inputs::default();
+        assert!(current.satisfies_capture_reads(&before, &records, &reads));
+        reads.environments.insert(12);
+        assert!(!current.satisfies_capture_reads(&before, &records, &reads));
+        assert!(!current.satisfies_reads(&before, &records));
+    }
+
+    #[test]
+    fn forwarding_can_be_reinstalled_only_when_no_caller_needs_new_keys() {
+        let mut before = Pass::default();
+        let keys = BTreeMap::from([(Rc::<str>::from("HTTP_HOST"), (false, None))]);
+        before.expand_environment(20, &keys);
+        before.forward_environment(12, 20);
+        let mut current = before.clone();
+        current.environment_callers.clear();
+        let mut reads = crate::load_hints::inputs::Inputs::default();
+        reads.forwarding.insert((12, 20));
+        let records = BTreeSet::from([20]);
+        assert!(current.satisfies_capture_reads(&before, &records, &reads));
+        assert!(current.environment_callers.is_empty());
+        current.environment.remove(&12);
+        assert!(!current.satisfies_capture_reads(&before, &records, &reads));
+        assert!(!current.environment.contains_key(&12));
     }
 
     #[test]

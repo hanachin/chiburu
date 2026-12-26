@@ -255,12 +255,16 @@ impl Boundary {
     // their field demands contribute to the next pass's signature.
     fn can_rejoin(m: &Machine) -> bool {
         let admission = m.native_admission.borrow();
-        admission.extended_continuation_joins.is_some()
+        // An expression-only iterator probe combines branch results with
+        // select. It has no slot for incoming edge stores or jumps. Keep
+        // the branch tree until the probe decides if effects are needed.
+        !m.pure_array_callback && admission.extended_continuation_joins.is_some()
             && (!m.at_entry() || m.region_materializations.is_none())
     }
 
     fn can_suspend(m: &Machine) -> bool {
-        m.at_entry() || (m.array_callback_depth == 1 && m.native_frame.is_some() && m.iterator_return.is_none())
+        !m.pure_array_callback && (m.at_entry()
+            || (m.array_callback_depth == 1 && m.native_frame.is_some() && m.iterator_return.is_none()))
     }
 
     pub(crate) fn new(m: &Machine, plan: &Plan, floor: usize, stop: Option<usize>) -> Option<Self> {
@@ -1233,6 +1237,18 @@ mod tests {
             keywords: vec![], entry: None, destination: 0,
         }).unwrap();
         (machine, attempts)
+    }
+
+    #[test]
+    fn pure_iterator_probe_keeps_branch_results_as_expressions() {
+        let (mut m, _) = dispatch_caller();
+        m.array_callback_depth = 1;
+        let plan = Plan::default();
+        assert!(Boundary::can_rejoin(&m));
+        m.pure_array_callback = true;
+        assert!(!Boundary::can_rejoin(&m));
+        assert!(Boundary::dispatch(&m, &plan, 0, None).is_none());
+        assert!(Boundary::for_catch(&m, &plan, 0, None).is_none());
     }
 
     fn saved_caller() -> Machine {

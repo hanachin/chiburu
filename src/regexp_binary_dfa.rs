@@ -95,6 +95,22 @@ fn sequence(source: &mut &[u8], depth: u8, language: Language) -> Option<Vec<Nod
     Some(nodes)
 }
 
+// Only a mandatory first atom of a single, start-anchored sequence can
+// rule out a match without inspecting the rest of the subject.
+pub(crate) fn rejects_initial(source: &[u8], flags: i64, byte: u8) -> bool {
+    if flags & !33 != 0 || !byte.is_ascii() || !source.is_ascii() || source.len() > 512 {
+        return false;
+    }
+    let Some(mut rest) = source.strip_prefix(br"\A") else { return false };
+    let Some(nodes) = sequence(&mut rest, 0, Language::TextRun) else { return false };
+    if !rest.is_empty() {
+        return false;
+    }
+    let Some(Node::Bytes(mask)) = nodes.first() else { return false };
+    !contains(mask, byte) && (flags & 1 == 0
+        || !contains(mask, byte.to_ascii_lowercase()) && !contains(mask, byte.to_ascii_uppercase()))
+}
+
 fn number(source: &mut &[u8]) -> Option<Option<u8>> {
     let mut result = None;
     while let Some((&digit @ b'0'..=b'9', rest)) = source.split_first() {
@@ -333,4 +349,25 @@ fn determinize(graph: &Graph, begin: u8, end: u8, search: bool) -> Option<Dfa> {
         states: states.len() as u8,
         columns: columns.len() as u16,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rejects_initial;
+
+    #[test]
+    fn requires_a_disjoint_mandatory_initial_byte() {
+        let pattern = br"\A[a-z][a-z0-9+.\-]*:";
+        assert!(rejects_initial(pattern, 1, b'/'));
+        assert!(rejects_initial(pattern, 0, b'A'));
+        assert!(!rejects_initial(pattern, 1, b'A'));
+        assert!(!rejects_initial(pattern, 1, 0xc3));
+        assert!(!rejects_initial(br"\A[A-Z]", 1, b'a'));
+        for pattern in [
+            &br"^a"[..], br"\Aa|/", br"\Aa?/", br"\Aa*/", br"\Aa{0,2}/",
+            br"\Aa{1}?/", br"\A(?:a|/)", br"\A(?i:a)", br"\A[^a]",
+        ] {
+            assert!(!rejects_initial(pattern, 0, b'/'), "{pattern:?}");
+        }
+    }
 }

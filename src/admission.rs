@@ -1,6 +1,7 @@
 //! Validate only intrinsic definitions that the analysis actually replaces.
 use crate::world::World;
-use serde_json::{Map, Value as J};
+use serde_json::Value as J;
+use std::borrow::Cow;
 use std::{cell::{OnceCell, RefCell}, collections::{HashMap, HashSet}, rc::Rc};
 /// Validate the actual attached class and singleton superclass in the snapshot.
 pub(crate) fn validate_singleton(world: &World, owner: &str) -> Result<(), String> {
@@ -68,42 +69,33 @@ impl Contracts {
         self.checked.clear();
     }
 
-    fn normalized(record: &J, world: &World) -> Result<J, String> {
-        let mut result = Map::new();
-        for key in [
-            "nlocals",
-            "nregs",
-            "rlen",
-            "clen",
-            "catch_handlers",
-            "pool",
-            "symbols",
-        ] {
-            result.insert(key.into(), record[key].clone());
-        }
-        let mut instructions = vec![];
-        for ins in record["instructions"]
-            .as_array()
-            .ok_or("contract instructions missing")?
-        {
-            let mut ins = ins
-                .as_object()
-                .ok_or("invalid contract instruction")?
-                .clone();
-            if let Some(hint) = ins.remove("core_fixed") {
-                if !hint.is_null() {
-                    let name = hint["name"].as_str().ok_or("invalid fixed binding")?;
-                    if world.snapshot["core_fixed_definitions"][name] != hint {
-                        return Err("contract fixed binding changed".into());
-                    }
+    // Compare the local method body by reference. Only linker-supplied
+    // bindings need normalization; their targets are checked by body_from.
+    fn normalized<'a>(record: &'a J, world: &World) -> Result<([&'a J; 7], Vec<Cow<'a, J>>), String> {
+        let fields = ["nlocals", "nregs", "rlen", "clen", "catch_handlers", "pool", "symbols"]
+            .map(|key| &record[key]);
+        let code = record["instructions"].as_array().ok_or("contract instructions missing")?;
+        let mut instructions = Vec::with_capacity(code.len());
+        for ins in code {
+            let row = ins.as_object().ok_or("invalid contract instruction")?;
+            let Some(hint) = row.get("core_fixed") else {
+                instructions.push(Cow::Borrowed(ins));
+                continue;
+            };
+            if !hint.is_null() {
+                let name = hint["name"].as_str().ok_or("invalid fixed binding")?;
+                if world.snapshot["core_fixed_definitions"][name] != *hint {
+                    return Err("contract fixed binding changed".into());
                 }
             }
-            instructions.push(J::Object(ins));
+            let mut normalized = row.clone();
+            normalized.remove("core_fixed");
+            instructions.push(Cow::Owned(J::Object(normalized)));
         }
-        result.insert("instructions".into(), J::Array(instructions));
-        Ok(J::Object(result))
+        Ok((fields, instructions))
     }
     pub fn body(&mut self, world: &World, current: u64, original: u64) -> Result<(), String> {
+        crate::load_hints::inputs::body(current);
         self.body_from(world, current, original, false)
     }
 
@@ -113,6 +105,7 @@ impl Contracts {
         }
         let original = self.variant_reference()?.snapshot["core_methods"][entry]
             .as_u64().ok_or("core variant is missing from its contract")?;
+        crate::load_hints::inputs::core_contract(entry);
         self.body_from(world, rid, original, true)
     }
 
@@ -127,7 +120,8 @@ impl Contracts {
     }
 
     fn intrinsic_body(&mut self, world: &World, rid: u64, original: u64, entry: &str) -> Result<(), String> {
-        match self.body(world, rid, original) {
+        crate::load_hints::inputs::core_contract(entry);
+        match self.body_from(world, rid, original, false) {
             Err(_) if matches!(entry, "Array#insert" | "Array#values_at" | "Enumerable#to_h" | "Set#divide"
                 | "String#count" | "String#tr" | "String#delete" | "String#delete!"
                 | "String#__core_ruby_string_sets") =>
@@ -280,6 +274,8 @@ impl Contracts {
         implicit: bool,
     ) -> Result<(), String> {
         let token = (owner.to_owned(), selector.to_owned(), implicit);
+        crate::load_hints::inputs::lookup(owner, selector, implicit, true, false, None);
+        crate::load_hints::inputs::ancestors(owner);
         if self.checked.contains(&token) {
             return Ok(());
         }

@@ -29,6 +29,15 @@ impl Access {
 pub(crate) struct Demands(Option<Rc<RefCell<BTreeMap<ExprId, Access>>>>);
 
 impl Demands {
+    pub(super) fn rebind(&mut self, slot: impl Fn(ExprId) -> Option<ExprId>) -> Option<()> {
+        if let Some(previous) = &self.0 {
+            let slots = previous.borrow().iter().map(|(&id, access)| Some((slot(id)?, access.clone())))
+                .collect::<Option<BTreeMap<_, _>>>()?;
+            self.0 = Some(Rc::new(RefCell::new(slots)));
+        }
+        Some(())
+    }
+
     pub(super) fn snapshot(&self) -> Self {
         Self(self.0.as_ref().map(|slots| Rc::new(RefCell::new(slots.borrow().clone()))))
     }

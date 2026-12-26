@@ -16,6 +16,17 @@ namespace :check do
     node = ENV.fetch('NODE', 'node')
 
     Dir.mktmpdir('chiburu-cloudflare-') do |directory|
+      columns = File.join(__dir__, 'd1-columns')
+      sh node, File.join(columns, 'schema.mjs')
+      settings = JSON.generate(d1_migrations: {DB: File.join(columns, 'migrations')})
+      release = RackRelease.build(File.join(columns, 'app.rb'), File.join(directory, 'columns'),
+                                  environment: {'CHIBURU_BUILD_OPTIONS' => settings})
+      sh node, File.join(columns, 'check.mjs'), release
+      %w[mutable retag].each do |name|
+        example = RackRelease.build(File.join(columns, "#{name}.rb"), File.join(directory, name),
+                                    environment: {'CHIBURU_BUILD_OPTIONS' => settings, 'WASM_OPT' => ''})
+        sh node, File.join(columns, 'check.mjs'), example, "--#{name}"
+      end
       %w[d1 access].each do |service|
         source = File.join(__dir__, "cloudflare_#{service}_app.rb")
         release = RackRelease.build(source, File.join(directory, service))

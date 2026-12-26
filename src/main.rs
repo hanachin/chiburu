@@ -1,4 +1,5 @@
 use chiburu_analysis::{
+    load_hints,
     analysis_log::{phase, Reporter},
     builtins::Failure,
     returning_boundary,
@@ -242,7 +243,7 @@ fn run() -> Result<(), String> {
         }
         Ok::<_, String>((input, baseline, input_hash, baseline_hash))
     })?;
-    let parse_program = || {
+    let (snapshot, baseline) = phase(reporter, "program_input", || {
         let input_json = serde_json::from_slice(&input).map_err(|e| e.to_string())?;
         let baseline = serde_json::from_slice(&baseline_bytes).map_err(|e| e.to_string())?;
         let snapshot = if capture {
@@ -251,8 +252,8 @@ fn run() -> Result<(), String> {
             input_json
         };
         Ok::<_, String>((snapshot, baseline))
-    };
-    let (snapshot, baseline) = phase(reporter, "program_input", parse_program)?;
+    })?;
+    drop((input, baseline_bytes));
     let dir = PathBuf::from(output);
     if returning {
         let result = phase(reporter, "returning_boundary", || {
@@ -268,16 +269,23 @@ fn run() -> Result<(), String> {
         .map_err(|error| format!("returning boundary refused: {error}"))?;
         return emit_returning(&dir, reporter, result, None, release);
     }
-    let app = match chiburu_analysis::application::analyze_with_partitions(
-        snapshot, baseline, reporter, skip_graph_partitions,
-    ) {
+    if auto && std::env::var_os("CHIBURU_RESUME_CAPTURE").is_some() {
+        chiburu_analysis::world::LOAD_REQUEST.get_or_init(|| load_hints::suspend);
+    }
+    let entry = chiburu_analysis::application::prepare_entry(snapshot, baseline, reporter);
+    let result = entry.as_ref().map_err(Clone::clone).and_then(|entry| {
+        chiburu_analysis::application::analyze_admitted(entry, reporter, skip_graph_partitions)
+    });
+    // A speculative path may have caught the lookup failure. In no case
+    // publish a plan or select a fallback while initialization is pending.
+    if load_hints::pending() { return Ok(()); }
+    load_hints::finish(reporter);
+    let app = match result {
         Ok(app) => app,
         Err(Failure::Refusal(reason) | Failure::Budget(reason)) if auto => {
-            let (snapshot, baseline) = parse_program()?;
             let result = match phase(reporter, "returning_boundary", || {
-                returning_boundary::select_boundary(
-                    snapshot,
-                    baseline,
+                returning_boundary::select_admitted(
+                    entry.map_err(|e| format!("{e:?}"))?,
                     &input_hash,
                     false,
                     release_global_markers,
@@ -296,7 +304,7 @@ fn run() -> Result<(), String> {
         }
         Err(error) => return Err(format!("analysis refused: {error:?}")),
     };
-    drop((input, baseline_bytes));
+    drop(entry);
     let (out, mut manifest) = phase(reporter, "lowering", || {
         let symbols = chiburu_analysis::wasm::Symbols::default();
         let module = chiburu_analysis::wasm::lower(&app, reporter, &symbols)?;
@@ -446,8 +454,25 @@ fn application_manifest(
     Ok(manifest)
 }
 
+fn compile() -> Result<(), String> {
+    use std::io::{self, Write};
+    loop {
+        run()?;
+        let Some(request) = load_hints::take_request() else { return Ok(()) };
+        println!("[chiburu.load] {request}");
+        io::stdout().flush().map_err(|e| e.to_string())?;
+        let mut response = String::new();
+        io::stdin().read_line(&mut response).map_err(|e| e.to_string())?;
+        match response.trim() {
+            "resume" => (),
+            "restart" => std::process::exit(4),
+            _ => return Err("capture extension failed".into()),
+        }
+    }
+}
+
 fn main() {
-    if let Err(e) = run() {
+    if let Err(e) = compile() {
         eprintln!("{e}");
         std::process::exit(2)
     }

@@ -11,7 +11,7 @@ use num_traits::ToPrimitive;
 use std::rc::Rc;
 
 pub(crate) enum Link {
-    Fixed(FixedCoreCall),
+    Fixed(Rc<FixedCoreCall>),
     Primitive(Rc<str>),
 }
 

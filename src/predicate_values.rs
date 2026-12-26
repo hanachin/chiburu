@@ -9,7 +9,17 @@ use crate::{
 use std::collections::HashSet;
 
 pub(crate) fn capture(m: &mut Machine, value: &Value) -> Result<Option<(Value, Action)>, Failure> {
-    capture_result(m, value, false)
+    let result = capture_result(m, value, false)?;
+    // A snapshot preserves a Boolean even across a later String write.
+    // Keep its relation to the current bytes only until that write.
+    if let (Some((saved, _)), Value::Dynamic { id, types: Types::BOOL }) = (&result, value) {
+        if let Expr::Apply { op: PureOp::AsciiOnly, args } = &m.expressions.borrow().nodes[id.0 as usize] {
+            if let [Value::Dynamic { id, .. }] = args.as_slice() {
+                m.state.assumptions.insert(crate::branch_facts::ascii_observation(*id), saved.clone());
+            }
+        }
+    }
+    Ok(result)
 }
 
 /// Fused stages bypass the usual capture at each Ruby instruction.
@@ -184,6 +194,31 @@ fn reads_current_heap(arena: &Expressions, value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ordered_ascii_observation_only_describes_the_current_content() {
+        let world = crate::world::World::new(serde_json::json!({
+            "classes": {"Object": {"id": 1}}, "methods": {}, "objects": [], "ireps": []
+        })).unwrap();
+        let mut m = Machine::new(world).unwrap();
+        let (subject, test) = {
+            let mut arena = m.expressions.borrow_mut();
+            arena.shared_string_writes = true;
+            let subject = arena.intern(Expr::Field(b"HEADER".to_vec()), Types::BYTES);
+            let test = arena.apply(PureOp::AsciiOnly, vec![subject.clone()], Types::BOOL);
+            (subject, test)
+        };
+        let (saved, _) = capture(&mut m, &test).unwrap().unwrap();
+        let mut after_write = m.clone();
+        crate::string_replace::invalidate(&mut after_write);
+        after_write.state.assume(saved.clone(), true);
+        assert!(!crate::branch_facts::ascii_content(&after_write, &subject));
+        m.state.assume(saved.clone(), true);
+        assert!(crate::branch_facts::ascii_content(&m, &subject));
+        crate::string_replace::invalidate(&mut m);
+        assert!(!crate::branch_facts::ascii_content(&m, &subject));
+        assert_eq!(m.state.assumptions.get(&saved), Some(&Value::Bool(true)));
+    }
 
     #[test]
     fn a_fused_sum_reads_bytes_until_its_operand_has_been_saved() {
