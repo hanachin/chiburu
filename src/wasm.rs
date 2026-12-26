@@ -3930,6 +3930,10 @@ fn lower_with_facts<'a>(
     // Check each constrained field on its bounded wire span before any app or
     // host call. Absent entries never visit this code; empty values still do.
     let js_request_fields = e.js_target && (e.js_strings || !e.input_fields.is_empty() || e.computed_fields);
+    let deferred_headers = js_request_fields && e.request_index.is_none() && crate::wasm_compact::request_gc_enabled();
+    if deferred_headers {
+        e.host_functions.push_str(include_str!("js_request_headers.wat"));
+    }
     e.js_strings = js_request_fields;
     let mut request_field_checks = Code::new();
     let request_index = e.request_index.clone();
@@ -4203,6 +4207,9 @@ fn lower_with_facts<'a>(
 (import "chiburu:bridge/v1" "borrow-body" (func $borrow_body (param i32 i32 i32)))
 "#);
     }
+    if deferred_headers {
+        js_imports.push_str(r#"(import "chiburu:bridge/v1" "request-header" (func $request_header (param externref i32)(result externref)))"#);
+    }
     if fetch_input {
         js_imports.push_str(r#"(import "chiburu:bridge/v1" "fetch-body" (func $fetch_body (result i32 i32)))"#);
     }
@@ -4317,6 +4324,10 @@ fn lower_with_facts<'a>(
     } else { runtime };
     let runtime = if e.js_strings {
         Cow::Owned(crate::js_string::scalar_runtime(&runtime))
+    } else { runtime };
+    let runtime = if deferred_headers {
+        Cow::Owned(runtime.replace(";; DEFERRED_HEADER",
+            "(return (call $deferred_header (local.get $name)(local.get $len)(local.get $encoding)))"))
     } else { runtime };
     let runtime = if js_request_fields {
         let cell = if request_index.is_some() { "(local.get $cell)" } else { "(i32.const 0)" };

@@ -24,6 +24,10 @@ Chiburu.run(App.new)
 
 `env` はリクエストの情報を持つ Hash です。`REQUEST_METHOD` で HTTP メソッド、`PATH_INFO` でパスを読めます。戻り値は `[ステータス, ヘッダー, 本文]` です。ヘッダー名は小文字で書き、同じヘッダーを複数返す場合は値を配列にします。
 
+リクエストヘッダーは CGI 名で読みます。`name` が `"ACCEPT_LANGUAGE"` なら、`env["HTTP_ACCEPT_LANGUAGE"]` と `env["HTTP_" + name]` は同じ項目を指します。クライアントがキーを自由に指定できると、認証情報やアプリが `env` に保存した値を読み出せるので注意してください。
+
+既定の WasmGC と JS String を使う場合、`fetch` は本文を読む前にヘッダーを保存します。入力項目を限定していないときは、Ruby が HTTP ヘッダーの値を必要とした時点で同期的に取得できます。直接の `key?` では存在だけを問い合わせることもできます。`HTTP_HOST` にはリクエスト URL を使います。本文のメタデータ、必須項目、値の検証が必要な項目は最初に渡します。Worker は `fields` で値を上書きでき、`null` を指定するとその項目を渡しません。
+
 ```sh
 APP="$PWD/app.rb" BUILD_DIR="$PWD/build/my-app" rake static:release
 ```
@@ -78,7 +82,7 @@ Ruby の実行状態はリクエストごとに作ります。リクエストを
 
 ### HTTP 本文を読むタイミング
 
-既定では `app.fetch` が本文を読み終えてから Rack を呼びます。`bodyLimit` は本文の上限バイト数です。上限を超えるとストリームをキャンセルし、413 を返します。`onBodyTooLarge` で応答を指定できます。Rack 入力フレーム全体の上限は 1 MiB です。
+既定では `app.fetch` が本文を読み終えてから Rack を呼びます。`bodyLimit` は本文の上限バイト数です。上限を超えるとストリームをキャンセルし、413 を返します。`onBodyTooLarge` で応答を指定できます。Rack 入力フレーム全体の上限は 1 MiB です。遅延転送するヘッダーの値は、最初に読み取る時点でこの上限に算入します。アプリの実行前にヘッダーのサイズを制限する場合は、Worker で `app.fetch` を呼ぶ前に検査します。
 
 - **先に長さを確定する**　`{bodyLimit: 32768, measuredLength: true}` は受信バイト数を `CONTENT_LENGTH` に設定します。[ブログ](../examples/sinatra-blog/worker-runtime.mjs)は Access と Origin の検査後にこの方法でフォームを渡します。
 - **必要になってから読む**　WasmGC と JSPI を使う場合、`{bodyLimit: 32768, deferBody: true}` で Ruby が本文を必要とするまで読み込みを遅らせられます。最初に全体を読み、その後の `rewind` では保存したバイト列を使います。`body` や `measuredLength` と併用できません。本文を使わない経路ではサイズも検査しません。WasmGC または JSPI が使えない場合は先に本文を読みます。上限超過を必ず副作用より先に検出したい場合は既定の読み方を使ってください。

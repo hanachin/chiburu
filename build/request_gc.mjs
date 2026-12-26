@@ -44,10 +44,21 @@ function transfer(wasm, state, libraries, asyncHost, rowFlags) {
     // The last word is the length of the trailing list<u8>. Put its
     // payload directly at the final offset, without staging a second copy.
     const prefix = codec.encode(entry[0], {fields, body: new Uint8Array()}, undefined, input, input && acceptedFields);
-    const remaining = limit - prefix.length - (input?.referenced ?? 0);
+    let remaining = limit - prefix.length - (input?.referenced ?? 0);
     if (body.length > remaining) {
       if (http) throw bodyTooLarge;
       throw Error("WIT frame limit");
+    }
+    remaining -= body.length;
+    if (http?.header) {
+      io.header = (key, probe) => {
+        const value = http.header(key, probe);
+        if (value !== null && !probe) {
+          remaining -= 8 + key.length + input.keep(value).bytes;
+          if (remaining < 0) throw bodyTooLarge;
+        }
+        return value;
+      };
     }
     const inline = inlineBody(body, http?.owned);
     new DataView(prefix.buffer, prefix.byteOffset).setUint32(prefix.length - 4, inline, true);
@@ -59,6 +70,7 @@ function transfer(wasm, state, libraries, asyncHost, rowFlags) {
       wasm.defer_stream(state);
       io.receive = async () => {
         const bytes = await rackRequestBody(http.stream, Math.min(http.limit, remaining));
+        remaining -= bytes.length;
         if (!inlineBody(bytes, true)) return [0, 0];
         return put(bytes);
       };
@@ -84,6 +96,7 @@ export function link(module, operations) {
   const transfers = new WeakMap();
   const strings = textHost?.stringRuntime(() => wasm, readFrame, transfers);
   const bridge = imports["chiburu:bridge/v1"] = strings?.bridge ?? Object.create(null);
+  bridge["request-header"] = (key, probe, state) => transfers.get(state)?.header?.(key, probe) ?? null;
   const receive = state => transfers.get(state).receive();
   bridge["fetch-body"] = canDeferBody ? new WebAssembly.Suspending(receive) : receive;
   const suspending = host?.bindServices(imports, operations, canDeferBody, transfers);

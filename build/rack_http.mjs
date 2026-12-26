@@ -1,5 +1,11 @@
 // Construct the same CGI field names the compiled Rack entry admitted.
-function rackRequestFields(request, accepted, overrides) {
+function requestHeaderName(key) {
+  if (!/^HTTP_[A-Z0-9_]+$/.test(key) ||
+      ["HTTP_HOST", "HTTP_PROXY", "HTTP_CONTENT_TYPE", "HTTP_CONTENT_LENGTH"].includes(key)) return null;
+  return key.slice(5).replaceAll("_", "-");
+}
+
+function rackRequestFields(request, accepted, overrides, http) {
   const fields = Object.create(null);
   function put(name, value) {
     if (value != null && (!accepted || accepted.has(name))) fields[name] = value;
@@ -15,7 +21,23 @@ function rackRequestFields(request, accepted, overrides) {
   put("CHIBURU_URL_SCHEME", url.protocol.slice(0, -1));
   put("CONTENT_TYPE", request.headers.get("content-type"));
   put("CONTENT_LENGTH", request.headers.get("content-length"));
-  for (const [name, value] of request.headers) {
+  if (eagerHeaders) {
+    // Snapshot before a body read or another JSPI suspension. Only the fields
+    // with validation obligations need values in the initial WIT frame.
+    const headers = new Headers(request.headers);
+    const shadowed = new Set(Object.keys(overrides));
+    for (const key of eagerHeaders) {
+      const name = requestHeaderName(key);
+      if (name) put(key, headers.get(name));
+    }
+    http.header = (key, probe) => {
+      if (shadowed.has(key)) return null;
+      const name = requestHeaderName(key);
+      if (!name) return null;
+      if (probe) return headers.has(name) ? "" : null;
+      return headers.get(name);
+    };
+  } else for (const [name, value] of request.headers) {
     if (["host", "proxy", "content-type", "content-length"].includes(name) || !/^[a-z0-9-]+$/i.test(name)) continue;
     put("HTTP_" + name.toUpperCase().replaceAll("-", "_"), value);
   }
@@ -63,8 +85,8 @@ async function rackFetch(callRack, request, {
 } = {}) {
   if (!Number.isSafeInteger(bodyLimit) || bodyLimit < 0 || bodyLimit > 1048576) throw RangeError("bodyLimit");
   if (deferBody && (measuredLength || body !== undefined)) throw Error("cannot defer body");
-  const env = rackRequestFields(request, acceptedFields, fields);
   const http = {};
+  const env = rackRequestFields(request, acceptedFields, fields, http);
   let response;
   try {
     if (body === undefined) {

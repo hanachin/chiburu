@@ -141,7 +141,7 @@ fn effects(m: &Module<'_>, imports: &[(&str, &str)]) -> Result<Effects> {
     for (id, &(module, name)) in imports.iter().enumerate() {
         needs[id] = match (module, name) {
             (BUILTIN, _) | (BRIDGE, "measure" | "trim-ref") => Context::PURE,
-            (STORAGE | FIELD, _) | (BRIDGE, "decode-ref" | "write" | "substitute-ascii" | "offer" | "materialize-body" | "borrow-body" | "fetch-body") => {
+            (STORAGE | FIELD, _) | (BRIDGE, "decode-ref" | "write" | "substitute-ascii" | "offer" | "materialize-body" | "borrow-body" | "fetch-body" | "request-header") => {
                 Context::STATE
             }
             (BRIDGE, _) => return Err(format!("unknown text bridge operation {name}")),

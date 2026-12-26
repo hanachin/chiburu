@@ -608,7 +608,11 @@ const acceptedFields = !proof.request_field_names ? "null"
   : usesText && !entryDispatch && !operationBoundary
     ? `(()=>{const encoder=new TextEncoder();return new Map(${fieldNames}.map(name=>[name,encoder.encode(name)]));})()`
     : `new Set(${fieldNames})`;
-source += `const canDeferBody=${requestGC} && typeof WebAssembly.Suspending==="function" && typeof WebAssembly.promising==="function";
+const eagerHeaders = [...(proof.required_request_fields ?? []), ...Object.keys(proof.optional_request_fields ?? {})]
+  .filter(name => name.startsWith("HTTP_") && name !== "HTTP_HOST");
+const deferHeaders = requestGC && !proof.request_field_names && imports.some(i => i.module === "chiburu:bridge/v1" && i.name === "request-header");
+source += `const eagerHeaders=${deferHeaders ? JSON.stringify(eagerHeaders) : "null"};
+const canDeferBody=${requestGC} && typeof WebAssembly.Suspending==="function" && typeof WebAssembly.promising==="function";
 const acceptedFields=${acceptedFields};
 function rackApplication(run) {
   const callBytes=bytes=>run(bytes);

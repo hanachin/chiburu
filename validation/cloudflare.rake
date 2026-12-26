@@ -193,8 +193,17 @@ namespace :check do
                                        environment: {'CHIBURU_BUILD_OPTIONS' => JSON.generate(capture: {})})
       sh node, File.join(fixture, 'check.mjs'), open_release, '--open'
       sh node, File.join(__dir__, 'check_request_wire.mjs'), File.join(open_release, 'app.wasm')
+      computed = RackRelease.build(File.join(fixture, 'computed.rb'), File.join(dir, 'computed'),
+                                   environment: {'CHIBURU_BUILD_OPTIONS' => JSON.generate(capture: {})})
+      lazy = ENV['CHIBURU_REQUEST_GC'] != '0' && ENV['CHIBURU_JS_STRINGS'] != '0'
+      sh node, File.join(fixture, 'computed.mjs'), computed, *(lazy ? ['--lazy'] : [])
+      closed_names = %w[PATH_INFO QUERY_STRING HTTP_X_FOO HTTP_HOST CHIBURU_URL_SCHEME]
+      closed = RackRelease.build(File.join(fixture, 'computed.rb'), File.join(dir, 'computed-closed'),
+                                 environment: {'CHIBURU_BUILD_OPTIONS' => JSON.generate(request_field_names: closed_names)})
+      sh node, File.join(fixture, 'computed.mjs'), closed, '--closed'
       if ENV['CHIBURU_TEST_WORKERD'] == '1'
         sh node, File.join(fixture, 'workerd.mjs'), release
+        sh node, File.join(fixture, 'workerd.mjs'), computed, '--computed'
         gemfile = File.join(RackRelease::ROOT, 'examples/sinatra-blog/Gemfile')
         options = {capture: {gemfile: gemfile}, request_field_names: %w[REQUEST_METHOD HTTP_IF_NONE_MATCH]}
         conditional = RackRelease.build(File.join(fixture, 'conditional_get.rb'), File.join(dir, 'conditional'),

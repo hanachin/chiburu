@@ -24,6 +24,10 @@ Chiburu.run(App.new)
 
 The `env` hash holds request information. Read the HTTP method from `REQUEST_METHOD` and the path from `PATH_INFO`. Return `[status, headers, body]`. Use lowercase header names and an array for a header with multiple values.
 
+Read headers by CGI name. For example, `env["HTTP_ACCEPT_LANGUAGE"]` and `env["HTTP_" + name]` read the same entry when `name` is `"ACCEPT_LANGUAGE"`. Allowing a client to choose the key freely could expose credentials or application data stored in `env`.
+
+With the default WasmGC and JS String settings, `fetch` snapshots headers before reading the body. With an open input contract, Ruby can request a header synchronously on first use. A direct `key?` check can ask just whether it exists. The URL supplies `HTTP_HOST`. Content metadata, required fields and fields with validation constraints travel in the initial request. The Worker can override a value in `fields` or suppress it with `null`.
+
 ```sh
 APP="$PWD/app.rb" BUILD_DIR="$PWD/build/my-app" rake static:release
 ```
@@ -78,7 +82,7 @@ Each request gets its own Ruby execution state. Use D1 or another persistent ser
 
 ### Reading HTTP bodies
 
-By default, `app.fetch` reads the body before entering Rack. Set `bodyLimit` in bytes. If exceeded, the adapter cancels the stream and returns 413. Supply `onBodyTooLarge` to customize the response. The entire Rack input frame is limited to 1 MiB.
+By default, `app.fetch` reads the body before entering Rack. Set `bodyLimit` in bytes. If exceeded, the adapter cancels the stream and returns 413. Supply `onBodyTooLarge` to customize the response. The entire Rack input frame is limited to 1 MiB. Deferred header values count toward this limit when first read. To enforce a header size policy before any application code runs, check the request in the Worker before calling `app.fetch`.
 
 - **Measure first.** With `{bodyLimit: 32768, measuredLength: true}`, the adapter sets `CONTENT_LENGTH` to the bytes received. The [blog](../examples/sinatra-blog/worker-runtime.mjs) uses this for forms after checking Access and Origin.
 - **Read on demand.** With WasmGC and JSPI, `{bodyLimit: 32768, deferBody: true}` delays the read until Ruby needs the body. The adapter reads the whole stream once and reuses the bytes on `rewind`. This option is incompatible with `body` and `measuredLength`. Routes that ignore the body skip the size check. Without WasmGC or JSPI the adapter reads eagerly. Use the default mode when the limit must be enforced before any side effects.

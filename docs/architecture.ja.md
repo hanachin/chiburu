@@ -149,6 +149,10 @@ sequenceDiagram
     R-->>A: RubyState の参照
     A->>R: wit_call で Rack 入力、状態、ホスト参照を渡す
     R->>R: ルートを選び、入力条件を検査
+    opt 遅延転送の対象ヘッダーを初めて参照
+        R->>A: request-header にキーと照会方法、RubyState を渡す
+        A-->>R: 有無または値を同期的に返す
+    end
     opt deferBody を指定し、本文が必要になった場合
         R->>A: fetch-body に RubyState を渡す
         A->>A: 上限まで読み、超過したらキャンセル

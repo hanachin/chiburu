@@ -149,6 +149,10 @@ sequenceDiagram
     R-->>A: RubyState reference
     A->>R: wit_call with Rack input, state and host binding
     R->>R: Route and validate the request
+    opt First lookup of a deferred header
+        R->>A: request-header with key, lookup mode and RubyState
+        A-->>R: Return presence or value synchronously
+    end
     opt deferBody enabled and the route needs the body
         R->>A: fetch-body with RubyState
         A->>A: Read up to the limit and cancel on overflow
