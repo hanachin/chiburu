@@ -27,8 +27,9 @@ module ChiburuPrototype
         @classes = @data.fetch('classes')
         @objects = @data.fetch('objects')
         @objects.reject! { |obj| obj['id'] == @data.fetch('root_app_id') }
-        @next_object = @objects.map { |obj| obj['id'] }.max
-        @next_class = @classes.values.map { |row| row['id'] }.max
+        @object_base = @objects.map { |obj| obj['id'] }.max
+        @synthetic = 0
+        @class_base = @classes.values.map { |row| row['id'] }.max
         @next_method = @data.fetch('method_definition_tokens').values.max
         @values = {}
         @symbols = @data['symbols'].to_h { |entry| [entry['name'],entry['id']] }
@@ -41,7 +42,7 @@ module ChiburuPrototype
         link_core(records)
       end
 
-      def build(bundle,plan)
+      def build(bundle,plan, generated_path:)
         @data['source_digest'] = Digest::SHA256.hexdigest(bundle.bytes)
         @data['source_loader'] = {
           'version'=>'callsite-loader-v1', 'entry_root'=>bundle.entry_root,
@@ -77,10 +78,14 @@ module ChiburuPrototype
           next unless row['unlinked']
           raise Unsupported, "unlinked Ruby method #{class_name(row)}##{row['unlinked'].first}"
         end
-        generated_methods
+        generated_methods(generated_path)
         struct_accessors
         %w[FrozenError IOError EOFError SystemCallError Errno Errno::EMFILE].each { |key| type(@names.fetch(key)) }
+        if (fiber = @names['Fiber']) && node(fiber)['native_methods']&.include?('current')
+          @classes.fetch(type(fiber))['builtin'] = true
+        end
         @data['root_app_id'] = value(@graph.fetch('root')).fetch('ref')
+        link_native_aliases
         @nodes.each do |idx,row|
           next unless row.key?('module')
           next if row.fetch('definitions',{}).empty? && !@generated.key?(idx) &&
@@ -139,6 +144,29 @@ module ChiburuPrototype
 
       private
 
+      # Bind before installing overrides. A CRuby primitive can have a
+      # Ruby implementation in the linked core (for example Hash#to_h).
+      def link_native_aliases
+        @nodes.each do |idx,row|
+          next unless row['native_aliases']
+          owner = type(idx.to_i)
+          row['native_aliases'].each do |name,binding|
+            key = "#{owner}##{name}"
+            source = type(binding.fetch('owner'))
+            original = binding.fetch('name')
+            base = "#{source}##{original}"
+            if (body = @data['core_methods'][base])
+              @data['methods'][key] = body
+              @data['method_definition_names'][key] = original
+              @data['method_definition_tokens'][key] = @data['method_definition_tokens'].fetch(base)
+            else
+              (@data['method_native_aliases'] ||= {})[key] = {'owner'=>source, 'name'=>original}
+            end
+            @data['method_visibility'][key] = row['visibility'].fetch(name,'public')
+          end
+        end
+      end
+
       def inherited_aliases
         by_id = @classes.to_h { |name,entry| [entry['id'],name] }
         @nodes.each do |idx,row|
@@ -146,20 +174,42 @@ module ChiburuPrototype
           owner = type(idx.to_i)
           row['aliases'].each do |name,original|
             key = "#{owner}##{name}"
+            if (source = row.dig('definitions', name, 'alias_owner'))
+              base = "#{type(source)}##{original}"
+              @data['method_definition_names'][key] = original
+              if @data['methods'][base] == @data['methods'][key]
+                @data['method_definition_tokens'][key] = @data['method_definition_tokens'].fetch(base)
+              end
+              next
+            end
             next if @data['methods'].key?(key) || @data['core_methods'].key?(key)
-            parent = by_id[@classes[owner]['super']]
-            while parent
-              base = "#{parent}##{original}"
+            inherited_owners(owner, by_id) do |ancestor|
+              base = "#{ancestor}##{original}"
               if (id = @data['methods'][base] || @data['core_methods'][base])
                 @data['methods'][key] = id
                 @data['method_definition_names'][key] = original
                 @data['method_definition_tokens'][key] = @data['method_definition_tokens'].fetch(base)
                 @data['method_visibility'][key] = row['visibility'].fetch(name,'public')
+                if (closure = @data.dig('method_closures',base))
+                  @data['method_closures'][key] = closure
+                end
                 break
               end
-              parent = by_id[@classes[parent]['super']]
             end
           end
+        end
+      end
+
+      # The capture already splits Module#ancestors at each superclass.
+      # Its prepend/include lists contain transitive modules in lookup order.
+      def inherited_owners(owner, by_id)
+        current = owner
+        while current
+          entry = @classes.fetch(current)
+          entry.fetch('prepends', []).each { |mod| yield mod }
+          yield current unless current == owner
+          entry.fetch('includes', []).each { |mod| yield mod }
+          current = by_id[entry['super']]
         end
       end
 
@@ -204,7 +254,7 @@ module ChiburuPrototype
 
       # Compile live accessor and string-eval definitions in one mrbc pass.
       # Link the method and closure IREPs without executing the source again.
-      def generated_methods
+      def generated_methods(source_path)
         @generated = {}
         @eval_procs = {}
         rows = @nodes.select { |_,row| !row.fetch('generated',{}).empty? }
@@ -225,7 +275,9 @@ module ChiburuPrototype
         source = declarations.map { |lines| "class Generated\n#{lines.join("\n")}\nend" }.join("\n")
         Dir.mktmpdir('native-methods') do |dir|
           path = File.join(dir,'methods.rb')
-          lowering = DefinedConstantLowering.new(path,source)
+          # Query tokens identify positions in the logical unit. Only
+          # mrbc needs the temporary filename used for this invocation.
+          lowering = DefinedConstantLowering.new(source_path,source)
           sites = lowering.manifest.to_h { |row| [row.fetch('synthetic_name'),row] }
           File.write(path,lowering.source)
           log,status = Open3.capture2e(ENV.fetch('MRBC'),'-o',path+'.mrb',path)
@@ -245,7 +297,7 @@ module ChiburuPrototype
           end
           unit.each do |r|
             r[:id] += offset
-            @data['source_loader']['record_paths'][r[:id]] = path
+            @data['source_loader']['record_paths'][r[:id]] = source_path
             r[:instructions].each do |ins|
               next unless ins[:op].include?('SEND')
               site = sites[r[:symbols][ins[:args][1]]]
@@ -298,7 +350,7 @@ module ChiburuPrototype
         name = class_name(row)
         return name if @classes.key?(name)
         parent = row['superclass'] && type(row['superclass'])
-        entry = {'id'=>(@next_class += 1), 'super'=>parent && @classes.fetch(parent)['id']}
+        entry = {'id'=>@class_base + 1 + id, 'super'=>parent && @classes.fetch(parent)['id']}
         if row['struct_members']
           entry['struct_members'] = row['struct_members']
           entry['struct_keyword_init'] = row['struct_keyword_init']
@@ -326,11 +378,13 @@ module ChiburuPrototype
       end
 
       def class_ref(name)
-        @refs[name] ||= allocate_object('kind'=>'ClassRef','name'=>name,'frozen'=>false)
+        @refs[name] ||= allocate_object({'kind'=>'ClassRef','name'=>name,'frozen'=>false}, @names[name])
       end
 
-      def allocate_object(row)
-        row['id'] = (@next_object += 1)
+      # Tokens are stable across graph walks of the same Box. Keep their
+      # IDs disjoint from linker-created environments, cells and helper objects.
+      def allocate_object(row, token = nil)
+        row['id'] = @object_base + (token ? 2 * token + 1 : 2 * (@synthetic += 1))
         @objects << row
         {'ref'=>row['id']}
       end
@@ -347,10 +401,11 @@ module ChiburuPrototype
         return class_ref(type(id)) if row.key?('module')
         klass = type(row.fetch('class_id'))
         obj = {'frozen'=>row.fetch('frozen')}
+        obj['guest_fiber_current'] = true if row['guest_fiber_current']
         if klass.start_with?('OpenSSL::', 'Digest::')
           obj['opaque_extension_class'] = klass
         end
-        ref = @values[id] = allocate_object(obj)
+        ref = @values[id] = allocate_object(obj, id)
         obj['struct_values'] = value(row['struct_values']) if row['struct_values']
         if row['weak_entries']
           obj['weak_entries'] = row['weak_entries'].map { |key,child| [value(key),value(child)] }
@@ -371,9 +426,11 @@ module ChiburuPrototype
         when 'Proc'
           if row['eval_proc']
             irep = @eval_procs.fetch(id.to_s)
-            record_scope(irep,row.fetch('scope'),'Object')
             row = row.merge('irep'=>irep, 'frames'=>[row.fetch('eval_proc').fetch('frame')])
           end
+          # A saved block can be invoked with a different self and no
+          # enclosing method. Constant lookup still starts at its definition.
+          record_scope(row['irep'],row.fetch('scope'),'Object') if row['irep']
           closure(obj,row)
         else
           method = row['method']

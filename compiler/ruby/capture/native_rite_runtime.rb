@@ -8,10 +8,13 @@ end
 
 module ::NativeRiteRuntime
   extend self
+  BOX = Ruby::Box.current
+  BOX_FEATURES = $LOADED_FEATURES
   attr_accessor :app
 
   @loaded = {}
   @autoloads = {}
+  @staged_requires = {}
   @loader_events = []
   @file_inputs = {}
   @events = []
@@ -23,6 +26,7 @@ module ::NativeRiteRuntime
   @closures = {}.compare_by_identity
   @ruby2 = {}
   @definitions = {}
+  @native_aliases = {}
   @generated = {}
   @eval_sources = {}.compare_by_identity
   @bindings = {}.compare_by_identity
@@ -32,17 +36,20 @@ module ::NativeRiteRuntime
   @eval_methods = {}
   @declared = {}.compare_by_identity
   @unbound = {}.compare_by_identity
-  @signatures = {}
+  @method_bodies = {}
   @constants = {}
   @extensions = []
   @extension_roots = {}
   @extension_methods = {}
   @adapters = {}
   @objects = {}.compare_by_identity
+  @record_fields = {}
   @main = TOPLEVEL_BINDING.receiver
 
   # Save core operations before application classes have a chance to hide
   # reflection methods. Identity slots are shared with the event stream.
+  FREEZE = Object.instance_method(:freeze)
+  ALLOCATE = Class.instance_method(:allocate)
   SEND = BasicObject.instance_method(:__send__)
   PUBLIC_SEND = Kernel.instance_method(:public_send)
   PROTECTED = Module.instance_method(:protected_method_defined?)
@@ -82,8 +89,11 @@ module ::NativeRiteRuntime
   AUTOLOAD = Module.instance_method(:autoload?)
   PARENT = Class.instance_method(:superclass)
   ANCESTORS = Module.instance_method(:ancestors)
+  REPLACE_FIELDS = Array.instance_method(:replace)
   EACH = Array.instance_method(:each)
   PAIRS = Hash.instance_method(:each_pair)
+  FIBER_CLASS = ::Fiber
+  FIBER_CURRENT = FIBER_CLASS.method(:current)
   WEAK_MAP = ObjectSpace::WeakMap
   WEAK_PAIRS = WEAK_MAP.instance_method(:each_pair)
   WEAK_GET = WEAK_MAP.instance_method(:[])
@@ -390,10 +400,11 @@ module ::NativeRiteRuntime
     end
   RUBY
 
-  def class_body(type)
+  def class_body(type, child, scope)
+    @source_owners[child] = [type, nil]
     visibility = @visibility.delete(type)
     exporting = @module_function.delete(type)
-    yield
+    send(:"f#{child}",type,[type,*scope])
   ensure
     @visibility[type] = visibility || :public
     @module_function[type] = exporting
@@ -428,16 +439,26 @@ module ::NativeRiteRuntime
       token(value)
     end
     globals = @globals.transform_values { |value| ref.call(value) }
+    # The request runtime can only reproduce the root fiber's identity.
+    # Recheck the binding and implementation after guest initialization.
+    fiber = if CONST_DEFINED.bind_call(Object, :Fiber, false) && !AUTOLOAD.bind_call(Object, :Fiber, false) &&
+               FIBER_CLASS.equal?(CONST_GET.bind_call(Object, :Fiber, false)) &&
+               (METHOD.bind_call(FIBER_CLASS, :current) rescue nil) == FIBER_CURRENT
+      ref.call(FIBER_CLASS)
+      FIBER_CURRENT.call
+    end
     queue.each do |obj|
       id = token(obj)
       type = TYPE.bind_call(obj)
       node = {frozen: FROZEN.bind_call(obj), class_id: ref.call(type), ivars: {}}
       nodes[id] = node
+      node[:guest_fiber_current] = true if fiber && fiber.equal?(obj)
       IVARS.bind_call(obj).each do |key|
         node[:ivars][key] = ref.call(READ.bind_call(obj,key))
       end
       case obj
       when Module
+        node[:native_methods] = [:current] if fiber && FIBER_CLASS.equal?(obj)
         node[:native_methods] = WEAK_METHODS if WEAK_MAP.equal?(obj)
         node[:name] = NAME.bind_call(obj)
         if @declared[obj] || node[:name] && @extension_roots.key?(node[:name].split('::',2).first)
@@ -516,6 +537,14 @@ module ::NativeRiteRuntime
             slot ||= node[:struct_members].index(original.to_s.delete_suffix('=').to_sym) if writer
             node[:struct_accessors][key] = [slot, writer] if slot
           end
+          if (binding = @native_aliases.dig(id,key)) && binding.first == method && !node.dig(:struct_accessors,key)
+            # A later Ruby definition of the source selector does not
+            # change the implementation retained by alias_method.
+            node[:definitions].delete(key)
+            node[:generated].delete(key)
+            (node[:native_aliases] ||= {})[key] = {owner: ref.call(binding.last), name: original}
+            next
+          end
           node[:aliases][key] = original if original != key
           if body
             context = @eval_contexts[ISEQ.of(method)]
@@ -548,10 +577,13 @@ module ::NativeRiteRuntime
         end
         node[:private_constants] = node[:constants].keys - CONSTANTS.bind_call(obj,false)
         node[:superclass] = ref.call(parent) if parent
-      when RECORD
-        node[:struct_values] = ref.call(RECORD_VALUES.bind_call(obj))
-      when DATA_RECORD
-        node[:struct_values] = ref.call(DATA_VALUES.bind_call(obj))
+      when RECORD, DATA_RECORD
+        # values/deconstruct allocate a new array on each walk. The backing
+        # slots belong to the same record, even when a field has changed.
+        fields = @record_fields[id] ||= []
+        reader = RECORD === obj ? RECORD_VALUES : DATA_VALUES
+        REPLACE_FIELDS.bind_call(fields, reader.bind_call(obj))
+        node[:struct_values] = ref.call(fields)
       when Array
         node[:cell_sources] = eval_cells[obj] if eval_cells.key?(obj)
         node[:elements] = []
@@ -646,7 +678,7 @@ module ::NativeRiteRuntime
 
   def read_iv(id,pc,obj,key)
     value = READ.bind_call(obj,key)
-    stage_read(key,value) if @stage && obj.equal?(@stage[:receiver])
+    stage_read(obj,key,value) if @stage
     record(id,pc,:read,obj,key,value)
   end
 
@@ -656,7 +688,7 @@ module ::NativeRiteRuntime
       if obj.equal?(@stage[:receiver])
         raise 'unsupported staged field' unless String === value || value.nil? || value == true || value == false
         @stage[:writes][key] = value
-      elsif stage_saved(obj)
+      elsif stage_saved(obj) || @stage[:locals].key?(obj)
         raise 'generator modifies initialized state'
       end
     end
@@ -701,7 +733,46 @@ module ::NativeRiteRuntime
     raise LoadError, "unlinked #{name} (#{destination}) from #{path}"
   end
 
+  # Match the captured registration itself. Never turn analyzer input into
+  # an arbitrary const_get, path lookup, or Ruby expression in the Box.
+  def fire_pending(namespace, name, feature_name, target, via_require)
+    entry = @autoloads.find do |(owner, key), (_, registered)|
+      NAME.bind_call(owner) == namespace && key.to_s == name && registered == feature_name
+    end
+    raise LoadError, "stale autoload #{namespace}::#{name}" unless entry && ROOTS.key?(target)
+    (owner, key), (source, _) = entry
+    FEATURES.fetch(source)[feature_name] = target
+    return constant(owner, key, false) unless via_require
+
+    # Explicit require can register several names, or raise LoadError and
+    # leave partial definitions. Do not perform an extra constant lookup.
+    event = {kind: :require, irep: via_require.fetch('irep'), pc: via_require.fetch('pc'),
+             feature: feature_name, path: target}
+    @loader_events << event
+    first_call = @events.size
+    first_load = @loader_events.size
+    already_loaded = @loaded.keys
+    begin
+      load_unit(target)
+      @staged_requires[feature_name] = false
+    rescue LoadError => error
+      event[:failed] = true
+      @staged_requires[feature_name] = error
+      # The last lookup failed before load_unit. Every preceding require
+      # must have been a no-op. The transpiler checks the intervening code.
+      calls = @events.drop(first_call)
+      loads = @loader_events.drop(first_load)
+      return unless calls.size == loads.size + 1
+      return unless calls.all? { |rid,_,op,_,key| rid == ROOTS[target] && op == :send && %i[require require_relative].include?(key) }
+      return unless loads.all? { |item| item[:path] == false || already_loaded.include?(item[:path]) }
+      calls.last[1]
+    end
+  end
+
   def constant(owner,key,inherit=true)
+    if @stage && (request = @autoloads[[owner,key]]) && !CONST_DEFINED.bind_call(owner,key,false)
+      throw :stage_refusal, {load_request: {owner: NAME.bind_call(owner), name: key, feature: request.last}}
+    end
     if (request=@autoloads.delete([owner,key]))
       unless CONST_DEFINED.bind_call(owner,key,false)
         @loader_events << {kind: 'autoload_fire', owner: NAME.bind_call(owner), constant: key, feature: request.last}
@@ -751,10 +822,45 @@ module ::NativeRiteRuntime
   end
 
   def register_method(id,pc,type,key,child,scope,body=nil)
+    # Retain the actual body, including older definitions still referenced
+    # by a Method and closures installed with define_method.
+    method = INSTANCE_METHOD.bind_call(type,key)
+    method = method.super_method while method && !method.owner.equal?(type)
+    @method_bodies[method] = child if method
     @generated[token(type)]&.delete(key)
     methods = (@definitions[token(type)] ||= {})
     methods[key] = {irep: child, scope: scope.map { |m| token(m) }, closure: body && token(body)}
     @events << [id,pc,:define,token(type),key,child]
+  end
+
+  def install_alias(owner,name,original)
+    result = SEND.bind_call(owner,:alias_method,name,original)
+    remember_alias(owner,name,original)
+    result
+  end
+
+  # An alias retains the selected body even if the original is replaced
+  # or removed before the Box publishes its graph.
+  def remember_alias(owner,name,original)
+    return unless Module === owner && (Symbol === name || String === name) &&
+      (Symbol === original || String === original)
+    name, original = name.to_sym, original.to_sym
+    source = INSTANCE_METHOD.bind_call(owner,original)
+    source_id = token(source.owner)
+    definition = @definitions.dig(source_id,original)
+    unless definition
+      if !source.source_location && !@generated.dig(source_id,original)
+        prior = @native_aliases.dig(source_id,original)
+        origin = prior && prior.first == source ? prior.last : source.owner
+        @definitions[token(owner)]&.delete(name)
+        @generated[token(owner)]&.delete(name)
+        (@native_aliases[token(owner)] ||= {})[name] = [INSTANCE_METHOD.bind_call(owner,name), origin]
+      end
+      return
+    end
+    @generated[token(owner)]&.delete(name)
+    (@definitions[token(owner)] ||= {})[name] = definition.merge(
+      alias_owner: definition.fetch(:alias_owner, token(source.owner)))
   end
 
   def apply_visibility(type,key)
@@ -766,14 +872,10 @@ module ::NativeRiteRuntime
   end
 
   def install(id,pc,type,key,child,scope)
+    @source_owners[child] = [type, key]
     rt = self
     SEND.bind_call(type,:define_method,key) do |*args,**kw,&block|
       rt.send(:"f#{child}",self,scope,[],args,kw,block,[type,key])
-    end
-    if PARAMETERS.key?(child)
-      method = INSTANCE_METHOD.bind_call(type,key)
-      method = method.super_method while method && !method.owner.equal?(type)
-      @signatures[method] = child if method
     end
     apply_visibility(type,key)
     type.send(:module_function,key) if @module_function[type]
@@ -860,9 +962,9 @@ module ::NativeRiteRuntime
     else
       dispatch(path,obj,key,args,kw,block,mid,blk,id,pc,matches)
     end
-    if @stage && obj.equal?(@stage[:receiver]) && args.empty? && kw.empty?
+    if @stage && @stage[:locals].empty? && obj.equal?(@stage[:receiver]) && args.empty? && kw.empty?
       field = :"@#{key}"
-      stage_read(field,result) if IVARS.bind_call(obj).include?(field) && READ.bind_call(obj,field).equal?(result)
+      stage_read(obj,field,result) if IVARS.bind_call(obj).include?(field) && READ.bind_call(obj,field).equal?(result)
     end
     case key
     when :new
@@ -887,6 +989,8 @@ module ::NativeRiteRuntime
           @protected_names[name.to_sym] = true if key == :protected
         end
       end
+    when :alias_method
+      remember_alias(obj,*args) if args.length == 2 && Symbol === result
     when :module_function
       args.each do |key_name|
         owner = obj.instance_method(key_name).owner
@@ -937,14 +1041,20 @@ module ::NativeRiteRuntime
   def extension(path)
     feature = {'strscan.so'=>'strscan/strscan.rb', 'openssl.so'=>'digest.rb'}[extension_name(path)]
     wrapper = feature && ROOTS.keys.find { |file| file.end_with?("/#{feature}") }
-    return Kernel.require(path) unless wrapper
-    $LOADED_FEATURES << wrapper unless $LOADED_FEATURES.include?(wrapper)
+    # Standard native components may require their own Ruby wrapper.
+    # It has already run as RITE even after the initial shim is gone.
+    component = NATIVE_WRAPPERS[path]
+    wrapper ||= component if component && @loaded.key?(component)
+    # An autoload can resume from the build process. Require in the
+    # original Box so native constants are installed alongside its classes.
+    return BOX.require(path) unless wrapper
+    BOX_FEATURES << wrapper unless BOX_FEATURES.include?(wrapper)
     load_unit(wrapper) if feature == 'digest.rb'
-    loaded = Kernel.require(path)
+    loaded = BOX.require(path)
     load_unit(wrapper) if feature == 'strscan/strscan.rb'
     loaded
   ensure
-    $LOADED_FEATURES.delete(wrapper) if wrapper && !@loaded.key?(wrapper)
+    BOX_FEATURES.delete(wrapper) if wrapper && !@loaded.key?(wrapper)
   end
 
   # Preserve generated bodies such as attribute readers across method copies.
@@ -1006,6 +1116,18 @@ module ::NativeRiteRuntime
     end
     return match_send(obj,key,args,block,matches) if matches && kw.empty?
     case key
+    when :caller, :caller_locations
+      method = METHOD.bind_call(obj,key)
+      if !method.source_location && (method.owner.equal?(Kernel) || method.owner.equal?(KERNEL_SINGLETON))
+        return source_callers(key, *args, **kw)
+      end
+      SEND.bind_call(obj,key,*args,**kw,&block)
+    when :source_location
+      if args.empty? && kw.empty? && !METHOD.bind_call(obj,key).source_location
+        source = original_definition(obj)
+        return source if source
+      end
+      SEND.bind_call(obj,key,*args,**kw,&block)
     when :__dir__
       if args.empty? && kw.empty? && METHOD.bind_call(obj,key).owner.equal?(Kernel) &&
          !METHOD.bind_call(obj,key).source_location
@@ -1021,12 +1143,26 @@ module ::NativeRiteRuntime
       if args.empty? && kw.empty? && (UnboundMethod === obj || Method === obj) &&
          !METHOD.bind_call(obj,key).source_location
         body = Method === obj ? obj.unbind : obj
-        if (id = @signatures[body])
+        if (id = @method_bodies[body]) && PARAMETERS.key?(id)
           return PARAMETERS.fetch(id).map(&:dup)
         end
       end
       SEND.bind_call(obj,key,*args,**kw,&block)
     when :require, :require_relative
+      if @stage && key == :require
+        if @staged_requires.key?(args.first)
+          failure = @staged_requires.fetch(args.first)
+          raise failure if failure
+          return false
+        end
+        row = @autoloads.find { |(owner,name),(_,file)| file == args.first && !CONST_DEFINED.bind_call(owner,name,false) }
+        if row
+          owner, name = row.first
+          raise LoadError, "feature unavailable: #{args.first}" if @stage[:unavailable].include?(args.first)
+          throw :stage_refusal, {load_request: {owner: NAME.bind_call(owner), name: name, feature: args.first,
+                                                require: {irep: id, pc: pc}}}
+        end
+      end
       dest = feature(path,args.first,key==:require_relative)
       raise LoadError, "not loaded during initialization: #{args.first}" if @stage && dest && !@loaded[dest]
       @loader_events << {kind: key, irep: id, pc: pc, feature: args.first, path: dest}

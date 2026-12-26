@@ -13,6 +13,93 @@ class NativeRiteTest < Minitest::Test
     ChiburuWIT.capture_native_rack(path, **options)
   end
 
+  def test_callers_from_other_files_and_blocks_match_cruby
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir, 'app.rb')
+      base = File.join(dir, 'base.rb')
+      File.write(base, <<~'SOURCE')
+        class Framework
+          def self.to_s
+            raise 'unexpected call from stack formatting'
+          end
+
+          def self.inherited(child)
+            [child].map do |klass|
+              record(klass)
+            end
+          end
+
+          def self.record(klass)
+            location = caller_locations(1, 1).first
+            define_method(:generated) { 1 }
+            initial = new.method(:generated)
+            define_method(:generated) { 2 }
+            rows = caller_locations(0, 5).map do |frame|
+              [frame.path, frame.absolute_path, frame.lineno, frame.label, frame.base_label, frame.to_s, frame.inspect]
+            end
+            Chiburu.run([rows, caller(1, 4), caller(1..3), Kernel.caller(1, 1),
+                         location.is_a?(Thread::Backtrace::Location), caller_locations(100),
+                         method(:inherited).source_location, __FILE__, __dir__,
+                         initial.source_location, new.method(:generated).source_location])
+          end
+        end
+      SOURCE
+      File.write(entry, <<~'SOURCE')
+        require_relative 'base'
+        class App < Framework
+        end
+      SOURCE
+      # Capture the same five guest frames on CRuby. Frames above the
+      # required entry belong to the test process itself.
+      script = <<~'RUBY'
+        class Chiburu
+          def self.run(value)
+            puts JSON.generate(value)
+          end
+        end
+        require ARGV.fetch(0)
+      RUBY
+      out, err, status = Open3.capture3(RbConfig.ruby, '-rjson', '-e', script, entry)
+      assert status.success?, err
+      assert_equal JSON.parse(out), capture(entry).fetch(:app)
+    end
+  end
+
+  def test_source_locations_preserve_invocations_and_hide_the_capture_wrapper
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir, 'app.rb')
+      File.write(entry, <<~'SOURCE')
+        module Outer
+          class Example
+            def again(n)
+              return again(n - 1) if n > 0
+              caller_locations(0).map { |frame| [frame.path, frame.lineno, frame.base_label] }
+            end
+            def caller(*args)
+              :custom
+            end
+            def self.check
+              begin
+                caller_locations(-1)
+              rescue ArgumentError
+                :negative
+              end
+            end
+            callback = proc { 1 }
+            Chiburu.run([new.again(2), new.caller, check, callback.source_location, instance_method(:again).source_location])
+          end
+        end
+      SOURCE
+      frames, custom, negative, callback, method = capture(entry).fetch(:app)
+      assert_equal [[5,'again'], [4,'again'], [4,'again'], [18,'<class:Example>'],
+                    [2,'<module:Outer>'], [1,'<top (required)>']].map { |row| [entry,*row] }, frames
+      assert_equal :custom, custom
+      assert_equal :negative, negative
+      assert_equal [entry, 17], callback
+      assert_equal [entry, 3], method
+    end
+  end
+
   def test_forwarding_follows_the_stored_argument_and_preserves_unknown_inputs
     require_relative '../compiler/ruby/chiburu/lib/typed_call_relations'
     Dir.mktmpdir do |dir|
@@ -295,6 +382,30 @@ class NativeRiteTest < Minitest::Test
     end
   end
 
+  def test_dynamic_native_component_loads_in_the_original_box_after_capture
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir, 'entry.rb')
+      File.write(entry, "require 'digest'\nChiburu.run(Digest)\n")
+      box = capture(entry).fetch(:box)
+      before = $LOADED_FEATURES.dup
+      assert_equal 'Digest::SHA1', box.eval('NativeRiteGuard.enable { Digest::SHA1.name }')
+      assert_equal before, $LOADED_FEATURES
+      assert_equal 1, box.eval('NativeRiteRuntime.result.last[:extensions].count { |e| e[:feature] == "sha1.so" }')
+    end
+  end
+
+  def test_dynamic_native_component_respects_a_shadowing_ruby_source
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir, 'entry.rb')
+      FileUtils.mkdir_p(File.join(dir, 'digest'))
+      File.write(File.join(dir, 'digest/sha1.rb'), "raise 'unlinked file must not run'")
+      File.write(entry, "require 'digest'\nChiburu.run(Digest)\n")
+      box = capture(entry, load_path: [dir]).fetch(:box)
+      error = assert_raises(LoadError) { box.eval('NativeRiteGuard.enable { Digest::SHA1 }') }
+      assert_includes error.message, 'digest/sha1'
+    end
+  end
+
   def test_indirect_kernel_load_cannot_bypass_the_compiler
     Dir.mktmpdir do |dir|
       entry = File.join(dir,'entry.rb')
@@ -419,6 +530,46 @@ class NativeRiteTest < Minitest::Test
     assert_same initial, draft.snapshot
   end
 
+  def test_relink_preserves_box_identity_and_refreshes_struct_fields
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir, 'app.rb')
+      File.write(entry, <<~'GUEST')
+        module Features
+          autoload :Extra, 'extra'
+        end
+        Record = Struct.new(:n)
+        class App
+          ITEM = Record.new(1)
+          def call(env)
+            [200, {}, [ITEM.n.to_s]]
+          end
+        end
+        Chiburu.run App.new
+      GUEST
+      File.write(File.join(dir, 'extra.rb'), <<~'GUEST')
+        module Features
+          class Extra
+            def title; 'extra'; end
+          end
+        end
+        App::ITEM.n = 2
+      GUEST
+      image = ChiburuWIT.capture_rack(entry, load_path: [dir], output: :draft)
+      before = image.fetch('program').snapshot
+      registration = before.dig('source_loader', 'autoloads').find { |row| row['name'] == 'Extra' }
+      after = image.fetch('session').resume(registration).fetch('program').snapshot
+      ids = [before, after].zip([1, 2]).map do |snapshot, expected|
+        objects = snapshot.fetch('objects').to_h { |obj| [obj.fetch('id'), obj] }
+        assert_equal snapshot.fetch('objects').size, objects.size
+        item = snapshot.dig('classes', 'App', 'constants', 'ITEM', 'ref')
+        slots = objects.fetch(item).dig('struct_values', 'ref')
+        assert_equal [expected], objects.fetch(slots).fetch('elements')
+        [item, slots, snapshot.dig('classes', 'App', 'id')]
+      end
+      assert_equal ids.first, ids.last
+    end
+  end
+
   def test_release_links_live_classes_without_replaying_the_application
     require_relative '../compiler/ruby/capture/core_build_artifact'
     artifact = ChiburuPrototype::RubyIR::CoreBuildArtifact
@@ -429,7 +580,20 @@ class NativeRiteTest < Minitest::Test
         module Prefix
           def title; 'prefix/' + super; end
         end
+        module Predicates
+          def enabled?; true; end
+          def state; :before; end
+        end
         class Parent
+          class << self
+            alias create new
+            alias_method :original_create, :create
+            private :original_create
+            def new; create; end
+            alias temporary create
+            def temporary; :replaced; end
+          end
+          include Predicates
           def title; 'title'; end
           prepend Prefix
           class_eval("def dynamic(text)\n  text + '/eval'\nend", 'virtual.rb', 23)
@@ -460,11 +624,17 @@ class NativeRiteTest < Minitest::Test
             undef label
           end
           alias_method :hi, :message
+          alias active? enabled?
+          alias_method :heading, :title
+          alias_method :initial_state, :state
           private :hi
           public :dynamic
           def call(env)
             [200, {}, [hi.to_s]]
           end
+        end
+        module Predicates
+          def state; :after; end
         end
         Chiburu.run(Child.new)
       SOURCE
@@ -500,6 +670,15 @@ class NativeRiteTest < Minitest::Test
       assert_empty Array(snapshot.dig('classes','Child','prepends'))
       visibility = snapshot.fetch('method_visibility')
       %w[Parent#initialize Parent#hidden Child#hi].each { |key| assert_equal 'private', visibility.fetch(key) }
+      constructor = {'owner'=>'Class', 'name'=>'new'}
+      %w[create original_create].each do |name|
+        key = "SingletonClass:Parent##{name}"
+        assert_equal constructor, snapshot.fetch('method_native_aliases').fetch(key)
+        refute snapshot.fetch('methods').key?(key)
+      end
+      assert_equal 'private', visibility.fetch('SingletonClass:Parent#original_create')
+      refute snapshot.fetch('method_native_aliases').key?('SingletonClass:Parent#temporary')
+      assert snapshot.fetch('methods').key?('SingletonClass:Parent#temporary')
       assert_equal 'protected', visibility.fetch('Parent#dynamic')
       assert_equal 'public', visibility.fetch('Child#dynamic')
       assert_equal 'public', visibility.fetch('Parent#message')
@@ -510,6 +689,10 @@ class NativeRiteTest < Minitest::Test
       assert_equal 12, parent.dig('ivars','@setting')
       methods = snapshot.fetch('methods')
       assert_equal methods.fetch('Parent#message'), methods.fetch('Child#hi')
+      assert_equal methods.fetch('Predicates#enabled?'), methods.fetch('Child#active?')
+      assert_equal methods.fetch('Prefix#title'), methods.fetch('Child#heading')
+      assert_equal 'enabled?', snapshot.fetch('method_definition_names').fetch('Child#active?')
+      refute_equal methods.fetch('Predicates#state'), methods.fetch('Child#initial_state')
       assert snapshot.fetch('objects').any? { |obj| obj['class']=='Child' && obj.dig('ivars','@message')==42 }
     end
   end
@@ -606,6 +789,30 @@ class NativeRiteTest < Minitest::Test
         Chiburu.run([App::RESULT, App::OVERRIDE, App::VALUE])
       SOURCE
       assert_equal [[42,42],:custom,2], capture(entry)[:app]
+    end
+  end
+
+  def test_saved_block_keeps_its_lexical_constant_scope
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir,'entry.rb')
+      File.write(entry, <<~'SOURCE')
+        module Routes
+          Text = String
+          class App
+            HANDLER = proc { |value| value in Text }
+            def call(env)
+              HANDLER.call(env['PATH_INFO'])
+            end
+          end
+        end
+        Chiburu.run(Routes::App.new)
+      SOURCE
+      snapshot = ChiburuWIT.capture_rack(entry).fetch('program').snapshot
+      ref = snapshot.fetch('classes').fetch('Routes::App').fetch('constants').fetch('HANDLER')
+      handler = snapshot.fetch('objects').find { |row| row['id'] == ref.fetch('ref') }
+      id = handler.fetch('irep').to_s
+      assert_equal 'Routes::App', snapshot.fetch('irep_owners').fetch(id)
+      assert_equal %w[Routes::App Routes], snapshot.fetch('irep_nesting').fetch(id)
     end
   end
 

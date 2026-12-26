@@ -23,7 +23,7 @@ module ChiburuWIT
       requires << 'rack/builder' if rackup
       requires << File.expand_path(entry)
       File.write(wrapper,requires.map{|path|"require #{path.inspect}"}.join("\n")+"\n")
-      capture_options = {source_units: source_units, prepared_sources: prepared_sources}
+      capture_options = {internal_entry: true, source_units: source_units, prepared_sources: prepared_sources}
       capture = rackup ? RackupCapture.new(entry, **capture_options) : ChiburuPrototype::RubyIR::ProjectCapture.new(**capture_options)
       capture.capture(wrapper,output: output,**options)
     end

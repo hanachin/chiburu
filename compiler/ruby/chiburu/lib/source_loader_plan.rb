@@ -130,8 +130,11 @@ module ChiburuPrototype
       @calls = []
     end
 
-    def build
-      queue = [*@bootstrap_feature_paths.map { |item| item.fetch('path') }, @entry]
+    def build(additional: [])
+      # Keep already planned units, including the temporary Rack entry, when
+      # a computed autoload feature brings in a new transitive dependency.
+      queue = @files.empty? ? [*@bootstrap_feature_paths.map { |item| item.fetch('path') }, @entry] : []
+      queue.concat(additional)
       until queue.empty?
         path = File.realpath(queue.shift)
         next if @files.key?(path)

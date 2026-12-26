@@ -7,17 +7,19 @@ require_relative '../chiburu/lib/source_file_literal_lowering'
 module ChiburuPrototype
   module RubyIR
     class ProjectCapture < ChiburuPrototype::ProjectCapture
-      def initialize(mrbc: ENV['MRBC'], source_units: nil, prepared_sources: {})
+      def initialize(mrbc: ENV['MRBC'], source_units: nil, prepared_sources: {}, internal_entry: false)
         super(mrbc:mrbc)
+        @internal_entry = internal_entry
         @source_units = source_units
         @prepared_sources = prepared_sources
       end
 
       def capture(entry, gemfile: nil, on_phase: nil, bootstrap_features: nil, load_path: nil,
-                    environment: {}, preload_constants: [], output: :project)
+                    environment: {}, preload_constants: [], output: :project, replay_loads: [])
         raise ArgumentError, 'unknown capture output' unless %i[project release draft graph].include?(output)
         environment_values = validate_environment(environment)
-        plan = SourceLoaderPlan.new(entry, gemfile: gemfile, bootstrap_features: bootstrap_features, load_path: load_path, prepared_sources: @prepared_sources).build
+        planner = SourceLoaderPlan.new(entry, gemfile: gemfile, bootstrap_features: bootstrap_features, load_path: load_path, prepared_sources: @prepared_sources)
+        plan = planner.build
         plan['initial_environment'] = {'keys'=>environment_values.keys.sort, 'runtime_injection'=>'not_implemented'}
         on_phase&.call('plan', plan)
         units = []
@@ -30,6 +32,9 @@ module ChiburuPrototype
         stage = 'compile_sources'
         bundle = nil
         Dir.mktmpdir('chiburu-project-rite') do |dir|
+          # One logical unit per capture, even when an additional load
+          # rebuilds the generated definitions in another scratch directory.
+          @generated_path = File.join(dir, 'generated-methods.rb')
           plan.fetch('files').each_with_index do |unit, index|
             next if unit.fetch('source_kind') == 'native'
             compiled = compile_source_unit(unit,index,dir,plan,source_path_map,on_phase)
@@ -42,22 +47,21 @@ module ChiburuPrototype
           stage = 'native_rite'
           require_relative 'native_rite'
           records = RiteLite.new(bundle.bytes).records
-          backend = NativeRite.new(bundle.source_roots, records, plan, environment: environment_values, preload: preload_constants)
+          backend = NativeRite.new(bundle.source_roots, records, plan, environment: environment_values, preload: preload_constants, internal_entry: @internal_entry)
           return backend.capture.merge(rite: bundle.bytes, plan: plan) if output == :graph
           require_relative 'native_release'
           state = backend.capture(release: output)
-          plan['file_inputs'] = state.fetch('graph').fetch('file_inputs')
-          require_relative 'core_capture'
-          core = CoreCapture.current_program(@mrbc)
-          linker = NativeRelease.new(core.snapshot, records, state)
-          draft = linker.build(bundle, plan)
-          program = output == :draft ? draft : draft.publish
-          result = {'program'=>program, 'rite'=>bundle.bytes, 'plan'=>plan}
           if output == :draft
-            result['box'] = backend.box
-            result['references'] = linker.values
+            @planner, @units, @source_path_map = planner, units, source_path_map
+            @backend, @bundle, @records, @plan = backend, bundle, records, plan
+            # Graph walks allocate Box tokens, so repeat them in the original
+            # order. Only the last image needs linking for the generator.
+            unless replay_loads.empty?
+              replay_loads.each { |row| state, = load_feature(row) }
+              return link_capture(state, @backend, @records, @bundle, @plan, :draft)
+            end
           end
-          return result
+          return link_capture(state, backend, records, bundle, plan, output)
         end
       rescue Exception => error
         on_phase&.call('failure', {
@@ -67,7 +71,63 @@ module ChiburuPrototype
         raise
       end
 
+      def resume(row)
+        loop do
+          state, missing_without_effects = load_feature(row)
+          if block_given? && missing_without_effects
+            following = yield
+            if following
+              row = following
+              next
+            end
+          end
+          return link_capture(state, @backend, @records, @bundle, @plan, :draft)
+        end
+      end
+
       private
+
+      def load_feature(row)
+        link_feature(row.fetch('path'))
+        missing_without_effects = @backend.fire(row)
+        (@plan['demand_loads'] ||= []) << row.slice('owner', 'name', 'feature', 'path', 'require')
+        [@backend.snapshot(release: true), missing_without_effects]
+      end
+
+      # RITE IDs are assigned in bundle order. Append new units without
+      # replaying the entry or replacing any existing object in the Box.
+      def link_feature(path)
+        return if @bundle.source_roots.key?(path)
+        @plan.merge!(@planner.build(additional: [path]))
+        Dir.mktmpdir('chiburu-addition') do |dir|
+          @plan.fetch('files').each do |unit|
+            file = unit.fetch('path')
+            next if unit.fetch('source_kind') == 'native' || @bundle.source_roots.key?(file)
+            @units << [file, compile_source_unit(unit, @units.length, dir, @plan, @source_path_map, nil)]
+          end
+        end
+        @bundle = RiteBundle.new(@units, entry_path: @plan.fetch('entry'), source_path_map: @source_path_map)
+        @records = RiteLite.new(@bundle.bytes).records
+        @backend.append(@bundle.source_roots, @records)
+      end
+
+      def link_capture(state, backend, records, bundle, plan, output)
+        plan['file_inputs'] = state.fetch('graph').fetch('file_inputs')
+        require_relative 'core_capture'
+        core = CoreCapture.current_program(@mrbc)
+        linker = NativeRelease.new(core.snapshot, records, state)
+        draft = linker.build(bundle, plan, generated_path: @generated_path)
+        program = output == :draft ? draft : draft.publish
+        result = {'program'=>program, 'rite'=>bundle.bytes, 'plan'=>plan}
+        if output == :draft
+          arrays = {}
+          state.fetch('graph').fetch('nodes').each do |token, node|
+            arrays[token.to_i] = node if node.key?('elements')
+          end
+          result.merge!('box'=>backend.box, 'references'=>linker.values, 'arrays'=>arrays, 'source_count'=>records.length, 'session'=>self)
+        end
+        result
+      end
 
       # Persist the compiler result and its plan deltas together. The synthetic
       # entry lives in a new temporary directory on every capture, so only stable

@@ -4,6 +4,7 @@ require 'tmpdir'
 require 'fileutils'
 require_relative 'initialization_image'
 require_relative '../chiburu/lib/proc_metadata'
+require_relative '../chiburu/lib/source_loader_plan'
 
 module ChiburuPrototype
   module RubyIR
@@ -13,8 +14,9 @@ module ChiburuPrototype
     class NativeRite
       attr_reader :box
 
-      def initialize(roots, records, plan, environment: {}, preload: [])
+      def initialize(roots, records, plan, environment: {}, preload: [], internal_entry: false)
         @roots, @records, @plan = roots, records, plan
+        @internal_entry = internal_entry
         @paths = {}
         @match_scopes = {}
         roots.each { |path, id| index(id, path) }
@@ -64,6 +66,34 @@ module ChiburuPrototype
             @box.eval("NativeRiteGuard.disable; $LOAD_PATH.delete(#{dir.dump})")
           end
         end
+        snapshot(release: release)
+      end
+
+      def append(roots, records)
+        raise Invalid, 'existing RITE roots moved' unless @roots.all? { |path, id| roots[path] == id }
+        added = roots.reject { |path, _| @roots.key?(path) }
+        extension = self.class.new(added, records, @plan)
+        @box.eval(extension.source(append: true))
+        @roots, @records = roots, records
+      end
+
+      def fire(row)
+        runtime = @box.eval('NativeRiteRuntime')
+        guard = @box.eval('NativeRiteGuard')
+        pc = guard.enable { runtime.fire_pending(*row.values_at('owner', 'name', 'feature', 'path', 'require')) }
+        return false unless row['require'] && Integer === pc
+
+        # A missing dependency can be retried inside the suspended generator
+        # only before any guest effects, including rescue and ensure bodies.
+        root = @records.fetch(@roots.fetch(row.fetch('path')))
+        root.fetch(:catch_handlers).empty? && root.fetch(:instructions).all? do |ins|
+          ins[:pc] > pc || ins[:op] == 'STRING' ||
+            (ins[:op] == 'SSEND' && ins[:args].last == 1 &&
+              %w[require require_relative].include?(root[:symbols][ins[:args][1]]))
+        end
+      end
+
+      def snapshot(release:)
         app, loaded, events, objects, graph = @box.eval('NativeRiteRuntime.result')
         # Keep IDs in the same space as the linked bytecode. This snapshot
         # uses the native graph schema, not the request arena's heap ABI.
@@ -85,23 +115,54 @@ module ChiburuPrototype
           graph: graph, program: program }
       end
 
-      def source
+      # Some standard libraries select a native component by name at
+      # initialization (e.g. Digest.const_missing). Only publish installed
+      # siblings that win normal require resolution on the captured path.
+      def native_components(path)
+        root = RbConfig::CONFIG.fetch('rubylibdir') + '/'
+        return {} unless path.start_with?(root) && path.end_with?('.rb')
+        stem = path.delete_prefix(root).delete_suffix('.rb')
+        arch = RbConfig::CONFIG.fetch('archdir')
+        suffix = ".#{RbConfig::CONFIG.fetch('DLEXT')}"
+        Dir.glob("#{stem}/*#{suffix}", base: arch).filter_map do |file|
+          name = file.delete_suffix(suffix)
+          selected, kind = SourceLoaderPlan.resolve_runtime('require', name, @plan.fetch('load_path'))
+          [name, selected] if kind == 'native' && selected == File.realpath(File.join(arch,file))
+        end.to_h
+      end
+
+      def source(append: false)
+        wrappers = {}
         files = @plan.fetch('files').to_h do |unit|
           features = unit.fetch('callsites').filter_map do |site|
             [site['feature'], site['resolved_path'] || site['resolution']] if site['feature']
           end
+          if @roots.key?(unit['path']) && unit.fetch('callsites').any? { |site| site['kind'] == 'require' && !site['literal'] }
+            components = native_components(unit.fetch('path'))
+            components.each_value { |dest| wrappers[dest] = unit['path'] }
+            features = components.merge(features.to_h)
+          end
           [unit['path'], features.to_h]
         end
-        code = +File.read(File.join(__dir__, 'native_rite_runtime.rb'))
-        code << File.read(File.join(__dir__, 'staged_runtime.rb'))
+        code = +''
+        unless append
+          code << File.read(File.join(__dir__, 'native_rite_runtime.rb'))
+          code << File.read(File.join(__dir__, 'native_source.rb'))
+          code << File.read(File.join(__dir__, 'staged_runtime.rb'))
+        end
         code << "\nmodule ::NativeRiteRuntime\n"
-        code << "ROOTS = #{@roots.inspect}\nFEATURES = #{files.inspect}\n"
-        code << "ENVIRONMENT = #{@environment.inspect}\n"
+        define = lambda do |name, value|
+          code << (append ? "#{name}.merge!(#{value.inspect})\n" : "#{name} = #{value.inspect}\n")
+        end
+        define.call('ROOTS', @roots)
+        define.call('NATIVE_WRAPPERS', wrappers)
+        define.call('FEATURES', files.slice(*@roots.keys))
+        define.call('ENVIRONMENT', @environment) unless append
         specs = @paths.keys.to_h do |id|
           first = @records.fetch(id).fetch(:instructions).first
           [id, first[:op] == 'ENTER' ? first[:args].first : 0]
         end
-        code << "SPECS = #{specs.inspect}\n"
+        define.call('SPECS', specs)
         # The forwarding wrappers have a rest parameter, irrespective of the
         # guest signature. Reflect on the original mrbc entry when requested.
         signatures = {}
@@ -115,8 +176,12 @@ module ChiburuPrototype
             signatures[child] = ProcMetadata.parameters(method, true)
           end
         end
-        code << "PARAMETERS = #{signatures.inspect}\n"
+        define.call('PARAMETERS', signatures)
+        @frames = {}
         @paths.each { |id,path| code << function(@records.fetch(id), path) }
+        define.call('SOURCE_PATHS', @roots.invert)
+        define.call('SOURCE_FRAMES', @frames)
+        return code << "end\n" if append
         code << "before = $LOADED_FEATURES.dup\n"
         @plan.fetch('initialization_features').each { |item| code << "load_unit(#{item.fetch('path').dump})\n" }
         code << "load_unit(#{@plan.fetch('entry').dump})\n"
@@ -186,13 +251,34 @@ module ChiburuPrototype
         out << "path=#{path.dump}; r=[s]; owner=scope.first; here=Object.new; strict=home.nil?; home ||= here\n"
         out << "catch(here) do\n"
         out << "last_error=ex=nil; pc=0\nwhile true\nbegin\ncase pc\nwhen 0\n" unless targets.empty?
+        # Map instruction lines relative to the Ruby method definition.
+        # Each linked file has its own root, including later autoloads.
+        points = record.fetch(:debug_source_maps, []).flat_map { |map| map.fetch('points') }
+        changes = []
+        cursor = 0
+        offset = out.count("\n")
         ins.each_with_index do |i,k|
           pc = i[:pc]
           if targets[pc] && k > 0
             out << "pc=#{pc}; next\nwhen #{pc}\n"
+            offset += 2
           end
-          out << "site=#{pc}\n" unless handlers.empty?
-          out << emit(i,ins[k+1]) << "\n"
+          unless handlers.empty?
+            out << "site=#{pc}\n"
+            offset += 1
+          end
+          while cursor < points.length && points[cursor].first <= pc
+            line = points[cursor].last
+            cursor += 1
+          end
+          changes << [offset, line] if line && changes.last&.last != line
+          statement = emit(i,ins[k+1])
+          out << statement << "\n"
+          offset += 1 + statement.count("\n")
+        end
+        unless changes.empty? || (@internal_entry && path == @plan['entry'])
+          parents = @lexical_parents.fetch(id)
+          @frames[id] = [@roots.fetch(path), parents.last, parents.length, changes]
         end
         unless targets.empty?
           out << "else raise 'invalid jump'\nend\nbreak\n"
@@ -288,10 +374,10 @@ module ChiburuPrototype
         when 'TCLASS' then 'owner'
         when 'SCLASS' then "record(#{site},:singleton_class,#{x},nil,#{x}.singleton_class)"
         when 'CLASS','MODULE' then "open_type(#{site},#{x} || owner,#{key},#{op=='CLASS' ? "(#{y} || Object)" : "nil"})"
-        when 'EXEC' then "class_body(#{x}) { f#{@record[:children].fetch(b)}(#{x},[#{x},*scope]) }"
+        when 'EXEC' then "class_body(#{x},#{@record[:children].fetch(b)},scope)"
         when 'TDEF','SDEF'
           "install(#{site},#{op=='SDEF' ? "#{x}.singleton_class" : 'owner'},#{key},#{@record[:children].fetch(c)},scope)"
-        when 'ALIAS' then return "owner.send(:alias_method,#{@record[:symbols].fetch(a).to_sym.inspect},#{key})"
+        when 'ALIAS' then return "install_alias(owner,#{@record[:symbols].fetch(a).to_sym.inspect},#{key})"
         when 'UNDEF' then return "owner.send(:undef_method,#{@record[:symbols].fetch(a).to_sym.inspect})"
         when 'BLOCK','LAMBDA'
           "closure(#{@record[:children].fetch(b)},s,scope,[r,*up],mid,#{op=='BLOCK' ? 'home' : 'nil'},matches)"
