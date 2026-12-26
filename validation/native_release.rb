@@ -16,7 +16,8 @@ module NativeReleaseCheck
       JSON.parse(File.read(File.join(ROOT,'examples',name,'build-options.json')))
     when 'sinatra-blog'
       required = %w[REQUEST_METHOD SCRIPT_NAME PATH_INFO QUERY_STRING SERVER_NAME SERVER_PORT HTTP_HOST]
-      {'capture'=>{'gemfile'=>'examples/sinatra-blog/Gemfile','preload_constants'=>['Rack::Multipart'],
+      {'d1_migrations'=>{'DB'=>'examples/sinatra-blog/migrations'},
+       'capture'=>{'gemfile'=>'examples/sinatra-blog/Gemfile',
                    'environment'=>{'APP_ENV'=>'production','RACK_ENV'=>'production'}},
        'required_request_fields'=>required, 'request_field_names'=>required + %w[CONTENT_TYPE CONTENT_LENGTH CHIBURU_URL_SCHEME],
        'request_fields_utf8'=>true}

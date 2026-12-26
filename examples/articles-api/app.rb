@@ -17,12 +17,9 @@ class ArticleInput
 end
 
 class ArticlesAPI < Sinatra::Base
-  disable :logging, :sessions, :protection, :static, :dump_errors, :show_exceptions
-  set :mustermann_opts, {uri_decode: false}
-
   COLLECTION = "/api/articles"
   DETAIL = "/api/articles/"
-  DETAIL_ROUTE = Mustermann.new(DETAIL + ":slug", uri_decode: false)
+  DETAIL_ROUTE = Mustermann.new(DETAIL + ":slug")
   SLUG = /\A[a-z0-9]+(?:-[a-z0-9]+)*\z/
 
   get COLLECTION do

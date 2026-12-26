@@ -6,6 +6,7 @@ import {Miniflare} from "miniflare";
 const root = new URL("./", import.meta.url);
 const moduleFiles = {
   "worker.mjs": "esm",
+  "same-origin.mjs": "esm",
   "build/static/release/app.mjs": "esm",
   "build/static/release/app.wasm": "wasm",
 };
@@ -13,7 +14,7 @@ const moduleFiles = {
 export async function startArticlesAPI({port = 0, persistencePath, releaseDirectory} = {}) {
   const modules = {};
   for (const [path, type] of Object.entries(moduleFiles)) {
-    const source = releaseDirectory && path !== "worker.mjs"
+    const source = releaseDirectory && path.startsWith("build/")
       ? join(releaseDirectory, basename(path)) : new URL(path, root);
     const data = await readFile(source);
     modules[path] = {type, contents: type === "wasm" ? new Uint8Array(data) : data.toString("utf8")};

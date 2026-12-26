@@ -40,11 +40,19 @@ For a Rack app with a `config.ru`, set `APP` to that file. Install the app's gem
 
 Declare routes and filters with Sinatra’s `get`, `post`, and `before`, as in the [blog example](../examples/sinatra-blog/app.rb). Sinatra runs these declarations at build time. Chiburu uses the registered routes and filters to analyze request handling. Path matching and extraction of named parameters happen on each request.
 
-Both examples disable sessions and load `chiburu/rack` and `chiburu/sinatra` in `config.ru` when building with Chiburu. The [blog](../examples/sinatra-blog/app.rb) loads its template engine and sets the views directory. Chiburu discovers the files and local names while analyzing the handlers.
+The [Articles API](../examples/articles-api/app.rb) and [blog](../examples/sinatra-blog/app.rb) use the production defaults of `Sinatra::Base`. Sessions are off and Rack::Protection is active. Middleware can inspect only the request headers that the Worker passes into the Rack environment. The [API configuration](../examples/articles-api/README.md) omits headers that identify the site making the request.
+
+Sinatra looks for `views` and `public` next to `app.rb`. The blog has no `public` directory, so Sinatra skips static file serving. Chiburu discovers the templates and local names while analyzing the handlers.
 
 - [Articles API config.ru](../examples/articles-api/config.ru)
 - [Sinatra blog config.ru](../examples/sinatra-blog/config.ru)
 - [Use ERB views](../examples/sinatra-blog/README.md#erb-views)
+
+### Lazy loading at build time
+
+When you build a static app from `APP`, reading a constant registered with `autoload` during type analysis runs the corresponding Ruby file in the original initialization `Ruby::Box`. A generator that calls `require` for a registered feature during partial evaluation can also trigger a load. Chiburu records the new definitions and state changes, then restarts analysis from the updated image. In the blog, checking the response body needs `Rack::Files` and compiling an ERB view needs a Tilt template engine.
+
+Every request starts with the effects of these loads, including requests that skip the branch that triggered them. Avoid initializers that depend on the time or order of first access. Request data cannot select files to load. Use an explicit `require` or `capture.preload_constants` to control initialization order.
 
 ## Switch between apps
 
@@ -62,9 +70,8 @@ BUNDLE_GEMFILE="$app_dir/Gemfile" BUNDLE_FROZEN=true bundle install
 
 CHIBURU_URI_HOST=1 APP="$app_dir/config.ru" BUILD_DIR="$app_dir/build" \
   CHIBURU_BUILD_OPTIONS="$(ruby -rjson -e '
-    puts JSON.generate(capture: {
+    puts JSON.generate(d1_migrations: {DB: "examples/sinatra-blog/migrations"}, capture: {
       gemfile: ARGV.fetch(0),
-      preload_constants: ["Rack::Multipart"],
       environment: {"APP_ENV" => "production", "RACK_ENV" => "production"}
     })
   ' "$app_dir/Gemfile")" \
@@ -127,5 +134,5 @@ The [directory example](../validation/host-services/directory.json) maps the `re
 ## Troubleshoot a build
 
 - If a gem cannot be loaded, check that you ran `bundle install` for the relevant Gemfile.
-- If static analysis reports an unloaded constant, check the name and file in the diagnostic. Add constants that can be loaded at build time to `capture.preload_constants`.
-- If Ruby cannot read a header, check that the `request_field_names` allowlist includes its CGI name, such as `HTTP_IF_NONE_MATCH`. The names for Content-Type and Content-Length are `CONTENT_TYPE` and `CONTENT_LENGTH`.
+- If analysis reports an unloaded constant, check the registered file and load path. A standalone `PREPARED` image cannot resume initialization. Build from `APP` to enable lazy loading.
+- If Ruby cannot read a header, check the CGI spelling and any explicit `request_field_names` restriction. The names for Content-Type and Content-Length are `CONTENT_TYPE` and `CONTENT_LENGTH`.

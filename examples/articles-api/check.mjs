@@ -16,6 +16,10 @@ async function check(path, status, expected, options = {}, headers = {}) {
   const label = `${options.method ?? "GET"} ${path}`;
   assert.equal(reply.status, status, label);
   assert.match(reply.headers.get("content-type"), /^application\/json(?:;|$)/i, label);
+  // The body limit is enforced by the Worker before Sinatra can finish.
+  if (status !== 413) assert.equal(reply.headers.get("x-content-type-options"), "nosniff", label);
+  assert.equal(reply.headers.get("x-frame-options"), null, label);
+  assert.equal(reply.headers.get("x-xss-protection"), null, label);
   for (const [name, value] of Object.entries(headers)) assert.equal(reply.headers.get(name), value, label);
   if (options.method === "HEAD") assert.equal(await reply.text(), "", label);
   else assert.deepEqual(await reply.json(), expected, label);
@@ -31,6 +35,31 @@ const detail = `${collection}/${article.slug}`;
 try {
   server = await startArticlesAPI(serverOptions);
   await check(collection, 200, [newer, older]);
+  const {origin, protocol, hostname, host} = new URL(server.url);
+  const foreign = "https://other.example";
+  const forbidden = {error: "forbidden"};
+  await check(collection, 200, [newer, older], {
+    headers: {origin, referer: origin + "/page", "sec-fetch-site": "same-origin"},
+  });
+  await check(collection, 200, [newer, older], {headers: {"sec-fetch-site": "none"}});
+  for (const headers of [
+    {origin: foreign}, {origin: "null"}, {origin: foreign, referer: origin},
+    {referer: foreign + "/page"}, {referer: origin + "@other.example/"},
+    {referer: `${protocol}//user@${host}`}, {referer: `${protocol}//${hostname}`},
+    {referer: `${protocol === "http:" ? "https:" : "http:"}//${host}`},
+    {referer: "https://["}, {origin, referer: foreign},
+    {"sec-fetch-site": "same-site"}, {"sec-fetch-site": "cross-site", "x-requested-with": "XMLHttpRequest"},
+  ]) {
+    await check(collection, 403, forbidden, {headers}, {"cache-control": "no-store"});
+  }
+  await check(collection, 403, null, {method: "HEAD", headers: {origin: foreign}});
+  const rejected = post(article);
+  rejected.headers.origin = foreign;
+  await check(collection, 403, forbidden, rejected);
+  await check(detail, 404, {error: "not_found"});
+  await check(collection, 403, forbidden, {...rejected, body: "x".repeat(32769)});
+  await check("/%61pi/articles", 200, [newer, older]);
+  await check("/api/articl%65s/%69sland-notes", 200, {...newer, body: "A short note from Okinawa."});
   await check(`${collection}/island-notes`, 200, {...newer, body: "A short note from Okinawa."});
   await check(`${collection}/%69sland-notes`, 200, {...newer, body: "A short note from Okinawa."});
   await check(`${collection}/unknown`, 404, {error: "not_found"});
@@ -41,7 +70,9 @@ try {
   await check(`${collection}/%2569sland-notes`, 404, {error: "not_found"});
   await check("/unknown", 404, {error: "not_found"});
 
-  await check(collection, 201, article, post({...article}), {location: detail});
+  const accepted = post(article);
+  accepted.headers.origin = origin;
+  await check(collection, 201, article, accepted, {location: detail});
   await check(detail, 200, article);
   await check(`${collection}/%73pring-notes`, 200, article);
   await check(collection, 200, [summary, newer, older]);

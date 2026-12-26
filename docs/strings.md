@@ -116,6 +116,10 @@ During [type analysis](type-analysis.md), [StringFacts](../src/string_facts.rs) 
 
 For `flag ? "🍓" : "\xFF".b`, the first branch gives UTF-8 with valid non-ASCII text. The second gives ASCII-8BIT with bytes that are invalid as UTF-8. Keeping those **two pairs** at the join proves that `valid_encoding?` always returns true. Only the first branch yields a valid WIT `string`. Tracking the two axes separately would introduce an impossible combination of a UTF-8 tag and invalid UTF-8 bytes, forcing a redundant Ruby check.
 
+The [blog index](../examples/sinatra-blog/views/index.erb) appends a partial template’s result on each iteration. The [analyzer](../src/host_each/carry.rs) tracks aliases of a private output buffer together and carries its updated contents to the next iteration. It retains an encoding when the initial value (zero iterations) and the outputs of every branch agree. The blog uses [D1 result column analysis](cloudflare-d1.md) to carry the UTF-8 encoding of `slug` and `title` from its STRICT table through the block parameter to the partial. Without this information a D1 value can be TEXT or BLOB even with UTF-8 template source. For example, appending `"沖縄".b` to an ASCII-only UTF-8 buffer changes the result to ASCII-8BIT. When the inputs leave this open, the runtime checks compatibility and computes the result encoding.
+
+A D1 reply creates fresh strings, so an earlier `force_encoding` cannot affect their encoding. The [control-flow check](../src/row_map.rs) follows calls and loops to find changes to shared string encodings reachable after a row arrives. If such a change is possible, the compiler repeats the analysis with runtime encoding checks while keeping the Ruby type and nullability of each column.
+
 The compiler computes these facts on demand and shares them within one query. They add no dimensions to the method specialization key. For example, [code generation](../src/wasm.rs) selects how to implement `length`.
 
 - If every character occupies one byte, read the byte count from the header.

@@ -176,6 +176,10 @@ sequenceDiagram
 
 The [articles API](../examples/articles-api/worker.mjs) shares one `app` per isolate and passes D1 on each call. Ruby interprets the path, checks the media type and chooses the response. The [generated JS](../build/rack_http.mjs) maps headers between Fetch and Rack and omits the body for HEAD, 204, 205 and 304. It uses byte ranges from the transferred response frame and inserts any text references at the specified positions.
 
+In the default WasmGC build without `request_field_names`, the adapter keeps a snapshot of the request headers. It sends fields needed for input validation up front and looks up other HTTP headers synchronously on demand. `env.key?(key)` checks presence only. Each RubyState retains the string returned by `env[key]` so a literal lookup of the same key sees the same Ruby object. The Worker can enforce a [source policy](../examples/articles-api/same-origin.mjs) before dispatch.
+
+Header lookup also affects how Rack interprets the request. For example, `Rack::Request#scheme` can use `Forwarded` or `X-Forwarded-Proto` when present. If the application relies on the public scheme or host, the Worker should strip untrusted forwarding headers or replace them with values from a trusted proxy before calling `app.fetch`. A closed `request_field_names` list can also exclude them. Lazy lookup does not authenticate a header.
+
 With WasmGC, `deferBody: true` records a [pending body read](../src/fetch_input.wat) in RubyState. The adapter associates the stream with that same reference. When the compiled code needs the body, JSPI suspends execution for a single read of the full stream. If the body is unused, the stream stays unlocked. See [reading HTTP bodies](app.md#reading-http-bodies) for enforcing size limits before Ruby runs.
 
 Cloudflare can start a new isolate in response to a request. In that case the first response includes module evaluation time. Creating the instance counts toward the [Worker startup time limit](https://developers.cloudflare.com/workers/platform/limits/#worker-startup-time).

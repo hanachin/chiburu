@@ -14,7 +14,7 @@ const bytes = await readFile(join(release, "app.wasm"));
 const info = measureWasm(bytes);
 const manifest = JSON.parse(await readFile(join(release, "release.json")));
 assert.equal(manifest.request_storage, "wasm-gc");
-assert.deepEqual(manifest.external_operations, ["d1.execute"]);
+assert.deepEqual(manifest.external_operations, ["d1.execute", "stdio.write", "timestamp.local-offset", "timestamp.now"]);
 assert.equal(manifest.requires_jspi, true);
 assert.ok(manifest.library_operations.includes("json.generate-value"));
 assert.deepEqual([...manifest.external_operations, ...manifest.library_operations].sort(), [...manifest.host_operations].sort());
@@ -29,14 +29,14 @@ assert.ok(info.exports.every(e => e.kind === "function"));
 const module = await WebAssembly.compile(bytes, stringOptions);
 let count = 0;
 let wasm, bridge, returnedBytes = 0, decodes = 0, writes = 0;
-// Inspect the actual entry ABI. Even though this application uses JSON,
-// regexp and query parsing, D1 is its only external capability.
+// The application reads D1. Sinatra's production diagnostics also use
+// the clock and standard error. Library operations stay outside this ABI.
 const active = new Set();
 const {promising} = WebAssembly;
 WebAssembly.promising = fn => {
   const enter = promising(fn);
   return async (p, n, state, services) => {
-    assert.deepEqual(Object.keys(services), ["d1"]);
+    assert.deepEqual(Object.keys(services).sort(), ["d1", "stdio", "timestamp"]);
     assert.ok(!active.has(state));
     active.add(state);
     try { return await enter(p, n, state, services); }
@@ -54,8 +54,17 @@ function recordFrame(name) {
   };
 }
 let offers = 0, lastOffer, rejectOffer = false, parses = 0, lastParseState;
+// Count physical frame stores. A static Regexp source is supplied by
+// the linked module, even when multiple requests are suspended.
+let regexpBytes = 0;
+function measureRegexp() {
+  const before = returnedBytes;
+  return () => { regexpBytes += returnedBytes - before; };
+}
 const stop = observeInstances({
   frames: direct && {
+    search: measureRegexp,
+    test: measureRegexp,
     parse() { parses++; },
     "parse-value"(p, n, state) {
       lastParseState = state;
@@ -219,6 +228,20 @@ try {
     assert.throws(() => readPacked(0, 8), /WIT body span/);
     assert.throws(() => decode(type, packed, field.fields(base, packed.length)), /WIT body span/);
 
+    // Linked byte lists consume the same logical budget as inline bytes.
+    // A provider may mutate its copy, never the module's constant pool.
+    const bytesType = {kind: "list", args: [{kind: "u8"}]};
+    const literal = Uint8Array.of(0, 0, 0, 192);
+    const source = new TextEncoder().encode("猫");
+    const readLiteral = (length = 4) =>
+      decode(bytesType, literal, bindText(wasm, left, [source]).fields(base, length));
+    readLiteral().fill(0);
+    assert.deepEqual(readLiteral(), new TextEncoder().encode("猫"));
+    assert.throws(() => readLiteral(1048574), /WIT field bounds/);
+    assert.throws(() => decode(bytesType, literal, field.fields(base, 4)), /WIT byte literal/);
+    literal[0] = 1;
+    assert.throws(() => readLiteral(), /WIT byte literal/);
+
     // Growing one packed arena must preserve existing references and leave
     // the other request's index at its original size.
     const far = wasm.alloc_input(400000, left) + 399996;
@@ -273,7 +296,10 @@ try {
     }
     assert.equal(active.size, 0);
     assert.equal(bridge.offer("late", 4, 0, lastOffer), 0);
-    assert.ok(returnedBytes < 24 * 1024, "copied large text spans back from Wasm");
+    assert.ok(returnedBytes - regexpBytes < requests.length * 1024,
+      `copied large text spans back from Wasm (${returnedBytes - regexpBytes} bytes)`);
+    assert.ok(regexpBytes < requests.length * 512,
+      `excessive Regexp request transfers (${regexpBytes} bytes)`);
   }
 
   // JSON whitespace varies the wire length without changing the Ruby

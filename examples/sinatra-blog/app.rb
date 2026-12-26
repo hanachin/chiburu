@@ -1,96 +1,76 @@
 # frozen_string_literal: true
 
 require "sinatra/base"
-require "tilt/erb"
 require_relative "html_helpers"
 
 class Blog < Sinatra::Base
-  set :views, File.expand_path("views", __dir__)
-  disable :logging, :sessions, :protection, :static, :dump_errors, :show_exceptions
-  set :mustermann_opts, {uri_decode: false}
+  helpers BlogHelpers
 
-  include BlogHelpers
+  def plain_error(code, message)
+    headers "content-type" => "text/plain"
+    halt code, message
+  end
+
+  def db
+    env["cloudflare.env"].DB
+  end
+
+  def valid_field?(text, max_bytes)
+    text.bytesize <= max_bytes && text.valid_encoding? && !text.strip.empty?
+  end
 
   before "/admin/*" do
-    halt 403, {"content-type" => "text/plain"}, ["Access required"] unless env["cloudflare.identity"]
+    identity = env["cloudflare.identity"]
+    @email = identity && identity["email"]
+    plain_error 403, "Access required" unless @email.is_a?(String) && @email.valid_encoding?
   end
 
   get "/" do
-    index(env)
+    posts = case params["q"]
+            in nil | ""
+              db.prepare("SELECT slug, title FROM posts ORDER BY id DESC LIMIT 3").all.rows
+            in String => query if query.valid_encoding?
+              sql = "SELECT slug, title FROM posts WHERE instr(title, ?) > 0 OR instr(body, ?) > 0 ORDER BY id DESC LIMIT 3"
+              db.prepare(sql).bind(query, query).all.rows
+            else
+              plain_error 422, "Invalid search query"
+            end
+    erb :index, locals: {title: "Chiburu Blog", posts:}
   end
 
   get "/articles/:slug" do
-    article(env, params["slug"])
+    slug = params["slug"]
+    not_found unless valid_slug?(slug)
+
+    post = db.prepare("SELECT title, body FROM posts WHERE slug = ?").bind(slug).first
+    not_found unless post
+    erb :post, locals: {title: post["title"], post:}
   end
 
   get "/admin/posts/new" do
-    new_post(env)
+    erb :new_post, locals: {title: "New post", email: @email}
   end
 
   post "/admin/posts" do
-    publish(env)
-  end
-
-  not_found { unmatched(env) }
-
-  def html(text, code = 200)
-    [code, {"content-type" => "text/html;charset=utf-8"}, [text]]
-  end
-
-  def index(env)
-    query = params["q"]
-    return [422, {"content-type" => "text/plain"}, ["Invalid search query"]] unless query.nil? || query.is_a?(String) && query.valid_encoding?
-    db = env["cloudflare.env"].DB
-    posts = if query.nil? || query.empty?
-              db.prepare("SELECT slug, title FROM posts ORDER BY id DESC LIMIT 3").all.rows
-            else
-              db.prepare("SELECT slug, title FROM posts WHERE instr(title, ?) > 0 OR instr(body, ?) > 0 ORDER BY id DESC LIMIT 3").bind(query, query).all.rows
-            end
-    html(erb(:index, locals: {title: "Chiburu Blog", posts: posts}))
-  end
-
-  def article(env, slug)
-    return missing unless valid_slug?(slug)
-    sql = "SELECT title, body FROM posts WHERE slug = ?"
-    post = env["cloudflare.env"].DB.prepare(sql).bind(slug).first
-    post ? html(erb(:post, locals: {title: post["title"], post: post})) : missing
-  rescue ArgumentError
-    missing
-  end
-
-  def unmatched(env)
-    method = env["REQUEST_METHOD"]
-    method == "GET" || method == "HEAD" ? missing : [405, {"allow" => "GET, HEAD"}, []]
-  end
-
-  def missing
-    html(erb(:not_found, locals: {title: "Post not found"}), 404)
-  end
-
-  def new_post(env)
-    identity = env["cloudflare.identity"]
-    email = identity["email"]
-    halt 403, {"content-type" => "text/plain"}, ["Access required"] unless email.is_a?(String)
-
-    html(erb(:new_post, locals: {title: "New post", email: email}))
-  end
-
-  def valid_field?(value, max_bytes)
-    value.is_a?(String) && value.valid_encoding? && value.bytesize <= max_bytes && !value.strip.empty?
-  end
-
-  def publish(env)
-    slug, title, body = params["slug"], params["title"], params["body"]
-    path = article_path(slug)
-    unless path && valid_field?(title, 200) && valid_field?(body, 8000)
-      return [422, {"content-type" => "text/plain"}, ["Invalid slug, title or body"]]
+    unless (params in {slug: String => slug, title: String => title, body: String => body}) &&
+           (path = article_path(slug)) &&
+           valid_field?(title, 200) && valid_field?(body, 8000)
+      plain_error 422, "Invalid slug, title or body"
     end
+
     sql = "INSERT INTO posts (slug, title, body) VALUES (?, ?, ?) ON CONFLICT(slug) DO NOTHING"
-    inserted = env["cloudflare.env"].DB.prepare(sql).bind(slug, title, body).run
-    if inserted.changes == 0
-      [409, {"content-type" => "text/plain"}, ["Slug already exists"]]
+    inserted = db.prepare(sql).bind(slug, title, body).run
+    plain_error 409, "Slug already exists" if inserted.changes == 0
+
+    redirect path, 303
+  end
+
+  not_found do
+    if request.get? || request.head?
+      erb :not_found, locals: {title: "Post not found"}
     else
-      [303, {"location" => path}, []]
+      headers "allow" => "GET, HEAD"
+      status 405
     end
   end
 end

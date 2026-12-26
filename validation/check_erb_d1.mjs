@@ -1,3 +1,4 @@
+import {schema} from "./blog_schema.mjs";
 import {stringOptions} from "./compile_options.mjs";
 import assert from "node:assert/strict";
 import {DatabaseSync} from "node:sqlite";
@@ -9,7 +10,16 @@ const dir = process.argv[2];
 const {instantiate} = await import(pathToFileURL(join(dir, "app.mjs")));
 const wasm = await WebAssembly.compile(await readFile(join(dir, "app.wasm")), stringOptions);
 const db = new DatabaseSync(":memory:");
-db.exec("CREATE TABLE posts(id INTEGER PRIMARY KEY, slug TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL)");
+const strict = process.argv.includes("--strict");
+if (strict) {
+  db.exec(schema);
+  db.exec("DELETE FROM posts");
+  const contracts = JSON.parse(await readFile(join(dir, "../compiled/row-contracts.json"), "utf8"));
+  assert.equal(contracts.length, 2);
+  // All partials and the loop carry are UTF-8. No runtime join guard is needed.
+  const proof = JSON.parse(await readFile(join(dir, "../compiled/manifest.json"), "utf8"));
+  assert.ok(!proof.function_locals.retained_functions.includes("concat_encoding"));
+} else db.exec("CREATE TABLE posts(id INTEGER PRIMARY KEY, slug TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL)");
 const DB = {
   prepare(sql) {
     const statement = db.prepare(sql);
@@ -61,5 +71,24 @@ const html = new TextDecoder().decode(response.body);
 assert.equal(html.split("<li>&lt;title&gt; &amp;amp;</li>").length - 1, invalid.length);
 assert.deepEqual([...html.matchAll(/<li><a href="([^"]+)">/g)].map(match => match[1]),
   ["/articles/" + boundary, ...titles.map(([path]) => path)]);
+// SQLite can store a BLOB even in a column declared TEXT. Render the
+// same bytes through both arms of the D1 value type, including a mixed list.
+const bytes = new TextEncoder().encode("沖縄 &");
+const encodings = [[[], 200, "UTF-8"], [["沖縄 &"], 200, "UTF-8"]];
+if (!strict) encodings.push(
+  [[new Uint8Array([65, 38])], 200, "UTF-8"],
+  [[bytes], 200, "ASCII-8BIT"],
+  [[bytes, "沖縄 &"], 422, "incompatible"],
+  [["沖縄 &", bytes], 422, "incompatible"],
+);
+for (const [values, expectedStatus, encoding] of encodings) {
+  db.exec("DELETE FROM posts");
+  for (const title of values) {
+    db.prepare("INSERT INTO posts(slug, title, body) VALUES(?, ?, ?)").run("entry", title, "body");
+  }
+  const result = await app.call({REQUEST_METHOD: "GET", PATH_INFO: "/encoding"});
+  assert.equal(result.status, expectedStatus);
+  assert.equal(new TextDecoder().decode(result.body), encoding);
+}
 db.close();
-console.log(`${inserts.length + 3} D1-backed ERB responses matched`);
+console.log(`${inserts.length + 3 + encodings.length} D1-backed ERB responses matched`);

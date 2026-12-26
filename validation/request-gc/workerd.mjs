@@ -49,6 +49,7 @@ const modules = {
       return Response.json({isolate, instances, states, peak, value: await result.json()});
     }};
   `},
+  "same-origin.mjs": {type: "esm", contents: await readFile(new URL("../../examples/articles-api/same-origin.mjs", import.meta.url), "utf8")},
   "worker.mjs": {type: "esm", contents: await readFile(new URL("../../examples/articles-api/worker.mjs", import.meta.url), "utf8")},
   "build/static/release/app.mjs": {type: "esm", contents: await readFile(join(dir, "app.mjs"), "utf8")},
   "build/static/release/app.wasm": {type: "wasm", contents: new Uint8Array(await readFile(join(dir, "app.wasm")))},

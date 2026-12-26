@@ -1,7 +1,6 @@
 {
   "capture": {
     "gemfile": "examples/articles-api/Gemfile",
-    "preload_constants": ["Rack::Multipart", "Rack::MediaType"],
     "environment": {"APP_ENV": "production", "RACK_ENV": "production"}
   },
   "required_request_fields": [

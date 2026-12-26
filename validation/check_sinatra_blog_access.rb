@@ -56,6 +56,8 @@ end
 trusted = {"chiburu.access_identity" => {"email" => "editor@example.com"}}
 form = {"CONTENT_TYPE" => "application/x-www-form-urlencoded", input: "slug=hello&title=%E6%B2%96%E7%B8%84+%26+Ruby&body=A%2BB"}
 expect(client.get("/admin/posts/new"), 403, "Access required")
+expect(client.get("/%61dmin/posts/new"), 403, "Access required")
+expect(client.post("/admin%2Fposts", form), 403, "Access required")
 expect(client.post("/admin/posts", form.merge("cloudflare.identity" => Object.new)), 403, "Access required")
 expect(client.get("/admin/missing"), 403, "Access required")
 expect(client.get("/admin/missing", trusted), 404)
@@ -67,6 +69,11 @@ expect(client.get("/admin/posts/new", editor), 200, "<p>a&lt;&quot;&#39;&amp;&gt
 expect(client.post("/admin/posts", trusted.merge(form).merge(input: "slug=bad%2Furl&title=T&body=B")), 422)
 expect(client.post("/admin/posts", trusted.merge(form).merge(input: "slug=bad&title=%FF&body=B")), 422)
 expect(client.post("/admin/posts", trusted.merge(form).merge(input: "slug=bad&title=&body=B")), 422)
+expect(client.post("/admin/posts", trusted.merge(form).merge(input: "slug=bad&title=T")), 422)
+expect(client.post("/admin/posts", trusted.merge(form).merge(input: "slug=bad&title[]=T&body=B")), 422)
+expect(client.post("/admin/posts", trusted.merge(form).merge(input: "slug=bad&title=T&body[text]=B")), 422)
+expect(client.post("/admin/posts", trusted.merge(form).merge(input: "slug[]=bad&title=T&body=B")), 422)
+expect(client.post("/admin/posts", trusted.merge(form).merge(input: "slug=bad&title=T&body=+++")), 422)
 expect(client.post("/admin/posts", trusted.merge(form).merge(input: "slug=bad&title=%ZZ&body=B")), 400)
 expect(client.post("/admin/posts", trusted.merge(form).merge(input: "slug=bad&title=T&title[]=U&body=B")), 400)
 database = Cloudflare::D1.new("DB")
@@ -77,10 +84,16 @@ end
 
 created = client.post("/admin/posts", trusted.merge(form))
 expect(created, 303)
-raise created["location"].inspect unless created["location"] == "/articles/hello"
+raise created["location"].inspect unless created["location"] == "http://example.org/articles/hello"
 expect(client.post("/admin/posts", trusted.merge(form)), 409)
 expect(client.get("/"), 200, "沖縄 &amp; Ruby")
-expect(client.get("/articles/hello"), 200, "A+B")
+article = client.get("/articles/hello")
+expect(article, 200, "A+B")
+raise "missing frame protection" unless article["x-frame-options"] == "SAMEORIGIN"
+raise "missing content-type protection" unless article["x-content-type-options"] == "nosniff"
+head = client.head("/articles/hello")
+expect(head, 200)
+raise "HEAD must keep the GET length without the body" unless head.body.empty? && head["content-length"] == article.body.bytesize.to_s
 expect(client.get("/articles/missing"), 404)
 escaped_post = Rack::Utils.build_query(slug: "escaped", title: %q{<沖縄 & "Ruby">}, body: "<script>alert(1)</script>")
 expect(client.post("/admin/posts", trusted.merge(form).merge(input: escaped_post)), 303)
@@ -100,6 +113,8 @@ expect(client.get("/articles/hello%3Fdraft"), 404)
 expect(client.get("/articles/hello%23part"), 404)
 raise escaped["content-type"].inspect unless escaped.media_type == "text/html"
 expect(client.get("/articles/%68ello"), 200, "A+B")
+expect(client.get("/%61rticles/hello"), 200, "A+B")
+expect(client.get("/articles%2Fhello"), 200, "A+B")
 expect(client.get("/articles/hello/extra"), 404)
 expect(client.get("/posts/hello"), 404)
 duplicate = client.post("/admin/posts?title=query", trusted.merge(form).merge(input: "slug=repeat&title=first&title=last&body=from+Rack"))
@@ -113,8 +128,26 @@ expect(client.get("/?q="), 200, "/articles/repeat")
 expect(client.get("/", "QUERY_STRING" => "q=%ZZ"), 400)
 expect(client.get("/", "QUERY_STRING" => "q=%FF"), 422)
 expect(client.get("/", "QUERY_STRING" => "q[]=one"), 422)
+expect(client.get("/", "QUERY_STRING" => "q[text]=one"), 422)
 expect(client.get("/", "QUERY_STRING" => "q=x&q[]=y"), 400)
 fallback = client.post("/admin/posts?body=Ruby%2BD1", trusted.merge(form).merge(input: "slug=query-body&title=%3D%26&tags[][name]=Ruby&tags[][name]=Rack"))
 expect(fallback, 303)
 raise "query fallback or percent decoding" unless lookup.bind("query-body").first.values_at("title", "body") == ["=&", "Ruby+D1"]
+
+limits = {slug: "limits", title: "あ" * 66 + "AB", body: "b" * 8000}
+[[limits.merge(title: "あ" * 67), 422], [limits.merge(body: "b" * 8001), 422], [limits, 303]].each do |fields, status|
+  input = Rack::Utils.build_query(fields)
+  expect(client.post("/admin/posts", trusted.merge(form).merge(input:)), status)
+end
+
+target = "http://example.org:8080"
+posted = client.post("#{target}/admin/posts", trusted.merge(form).merge(input: "slug=port-test&title=T&body=B"))
+expect(posted, 303)
+raise posted["location"].inspect unless posted["location"] == "#{target}/articles/port-test"
+
+# An invalid slug must never reach D1. An invalid database argument on a
+# valid lookup is an application error, even if it raises ArgumentError.
+Cloudflare::D1.define_singleton_method(:execute) { |*| raise ArgumentError, "invalid database argument" }
+expect(client.get("/articles/hello%3Fdraft"), 404)
+expect(client.get("/articles/hello"), 500)
 puts "Sinatra routes and Rack parameter checks passed"

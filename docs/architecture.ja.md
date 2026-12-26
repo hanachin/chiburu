@@ -176,6 +176,10 @@ sequenceDiagram
 
 [記事 API](../examples/articles-api/worker.mjs) は `app` を isolate 内で共有し、呼び出しごとに D1 を渡します。パスの解釈、メディア型の判定、応答の内容は Ruby が決めます。[生成 JS](../build/rack_http.mjs) が Fetch と Rack の間でヘッダーを変換し、HEAD、204、205、304 では応答本文を省きます。HTTP 応答のバイト列は転送済みフレームの範囲をそのまま使い、文字列参照がある場合はその位置に組み込みます。
 
+標準の WasmGC 構成で `request_field_names` を省略すると、生成 JS はリクエスト開始時のヘッダーを保持します。入力契約で検査する項目などは最初に渡し、それ以外の HTTP ヘッダーは Ruby が参照した時点で同期的に取り出します。`env.key?(key)` は有無だけを問い合わせます。`env[key]` で取り出した文字列は RubyState ごとに保持し、同じキーをリテラルで読んでも同じオブジェクトを返します。送信元を制限する場合は、[記事 API の例](../examples/articles-api/same-origin.mjs)のように Worker がアプリを呼ぶ前に判定します。
+
+Ruby に渡すヘッダーによって、Rack がリクエストをどう解釈するかも変わります。例えば `Rack::Request#scheme` は `Forwarded` や `X-Forwarded-Proto` を参照します。公開 URL のスキームやホストを判断に使う場合は、Worker が `app.fetch` を呼ぶ前に、信頼できない転送ヘッダーを取り除くか、信頼するプロキシが設定した値に置き換えます。`request_field_names` で渡す項目を限定して除外する方法もあります。遅延転送自体はヘッダーの出所を検証しません。
+
 標準の WasmGC 構成では、`deferBody: true` を指定すると [本文の取得待ち](../src/fetch_input.wat)を RubyState に記録します。アダプターは同じ参照にストリームを対応させます。コンパイル後の処理が本文を必要とすると JSPI で中断し、一度だけ読み取ります。未使用ならストリームをロックしません。入力のサイズ検査を Ruby の実行前に済ませる方法は[アプリの設定](app.ja.md#http-本文を読むタイミング)を参照してください。
 
 Cloudflare はリクエストを受けてから新しい isolate を起動することもあります。この場合、初回応答にはモジュールの評価時間も含まれます。インスタンスの作成は [Worker の起動時間の上限](https://developers.cloudflare.com/workers/platform/limits/#worker-startup-time)に含まれます。

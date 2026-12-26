@@ -908,8 +908,7 @@ class NativeRiteTest < Minitest::Test
       dir = File.expand_path("../examples/#{name}",__dir__)
       blog = name == 'sinatra-blog'
       result = capture(File.join(dir,'config.ru'), gemfile: File.join(dir,'Gemfile'),
-                       environment: {'RACK_ENV'=>'production','APP_ENV'=>'production'},
-                       preload_constants: blog ? ['Rack::Multipart'] : ['Rack::Multipart','Rack::MediaType'])
+                       environment: {'RACK_ENV'=>'production','APP_ENV'=>'production'})
       %w[rack/builder sinatra/base mustermann/ast/parser].each do |feature|
         assert result[:loaded].any? { |path| path.end_with?("/#{feature}.rb") }, feature
       end
@@ -925,10 +924,17 @@ class NativeRiteTest < Minitest::Test
       end
       box = result.fetch(:box)
       if blog
+        assert_equal File.join(dir, 'app.rb'), box.eval('Blog.app_file')
+        assert_equal dir, box.eval('Blog.root')
+        assert_equal File.join(dir, 'views'), box.eval('Blog.views')
+        assert_equal File.join(dir, 'public'), box.eval('Blog.public_folder')
         assert_empty result[:graph][:file_inputs].select { |path| path.end_with?('.erb') }
+        %w[rack/files tilt/erb].each do |feature|
+          refute result[:loaded].any? { |path| path.end_with?("/#{feature}.rb") }, feature
+        end
         assert_equal 'Cloudflare::Access', box.eval('NativeRiteRuntime.app.class.name')
         response = box.eval(<<~'CODE')
-          Blog.new!.call({"REQUEST_METHOD"=>"GET", "SCRIPT_NAME"=>"", "PATH_INFO"=>"/admin/posts/new",
+          Blog.call({"REQUEST_METHOD"=>"GET", "SCRIPT_NAME"=>"", "PATH_INFO"=>"/admin/posts/new",
                           "SERVER_NAME"=>"localhost", "SERVER_PORT"=>"80", "rack.url_scheme"=>"http",
                           "QUERY_STRING"=>"", "rack.errors"=>$stderr})
         CODE

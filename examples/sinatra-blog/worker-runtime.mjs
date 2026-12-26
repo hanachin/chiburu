@@ -6,6 +6,15 @@ function reject(status, message) {
   return new Response(message, {status, headers: {"cache-control": "no-store"}});
 }
 
+// Sinatra writes exception diagnostics to rack.errors in production.
+export function blogServices(log = console.error) {
+  const decoder = new TextDecoder();
+  return {stdio: {write(bytes) {
+    log(decoder.decode(bytes));
+    return {ok: bytes.length};
+  }}};
+}
+
 export function createWorker(app) {
   return {
     async fetch(request, env, ctx) {

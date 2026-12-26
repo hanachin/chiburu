@@ -40,11 +40,19 @@ Rack の `config.ru` がある場合は、`APP` にそのファイルを指定�
 
 Sinatra のルートやフィルターは、[ブログの例](../examples/sinatra-blog/app.rb)のように `get`、`post`、`before` で宣言します。ビルド時に Sinatra が宣言を実行し、Chiburu が登録済みのルートとフィルターを使ってリクエスト処理を解析します。パスの照合と名前付きパラメーターの取り出しはリクエストごとに行います。
 
-両サンプルともセッションを無効にしています。Chiburu でビルドするときは、`config.ru` で `chiburu/rack` と `chiburu/sinatra` を読み込みます。[ブログ](../examples/sinatra-blog/app.rb)ではエンジンを読み込み、ビューのディレクトリを指定します。使うファイルとローカル変数名は、ハンドラーの解析で確定します。
+[記事 API](../examples/articles-api/app.rb) と[ブログ](../examples/sinatra-blog/app.rb)は `Sinatra::Base` の production 環境の既定設定を使います。セッションは無効で Rack::Protection は有効です。ミドルウェアが検査できるリクエストヘッダーは、Worker が Rack 環境に渡す項目に限られます。[記事 API の設定](../examples/articles-api/README.ja.md)ではリクエスト元を示すヘッダーを省いています。
+
+Sinatra は `app.rb` と同じ階層の `views` と `public` を探します。ブログには `public` ディレクトリがないため、静的ファイル配信は無効になります。Chiburu はハンドラーの解析でテンプレートとローカル変数名を確定します。
 
 - [記事 API の config.ru](../examples/articles-api/config.ru)
 - [Sinatra ブログの config.ru](../examples/sinatra-blog/config.ru)
 - [ERB ビューを使う](../examples/sinatra-blog/README.ja.md#erbビュー)
+
+### ビルド時の遅延ロード
+
+`APP` から静的ビルドするとき、型解析が `autoload` 登録済みの定数を読むと、Chiburu は初期化に使った `Ruby::Box` で対応する Ruby ファイルを実行します。テンプレート生成などの部分評価で同じファイルを `require` した場合も対象です。追加の定義や状態変更を記録してから、更新した初期状態で解析をやり直します。たとえばブログでは、レスポンス本文の型検査で `Rack::Files`、ERB の生成で Tilt のテンプレート実装が必要になります。
+
+読み込みの副作用は、その分岐を通らないリクエストも含め、すべてのリクエストの初期状態に反映されます。初回アクセスの時刻や順序に依存する処理には使えません。リクエストごとにファイル名を決めて読み込むこともできません。初期化の順序を指定したい場合は、明示的な `require` や `capture.preload_constants` が使えます。
 
 ## ビルド対象のアプリを切り替える
 
@@ -62,9 +70,8 @@ BUNDLE_GEMFILE="$app_dir/Gemfile" BUNDLE_FROZEN=true bundle install
 
 CHIBURU_URI_HOST=1 APP="$app_dir/config.ru" BUILD_DIR="$app_dir/build" \
   CHIBURU_BUILD_OPTIONS="$(ruby -rjson -e '
-    puts JSON.generate(capture: {
+    puts JSON.generate(d1_migrations: {DB: "examples/sinatra-blog/migrations"}, capture: {
       gemfile: ARGV.fetch(0),
-      preload_constants: ["Rack::Multipart"],
       environment: {"APP_ENV" => "production", "RACK_ENV" => "production"}
     })
   ' "$app_dir/Gemfile")" \
@@ -127,5 +134,5 @@ APP=validation/host-services/app.rb BUILD_DIR=build/settings \
 ## ビルドが止まったら
 
 - Gem が読み込めない場合は、対象の Gemfile で `bundle install` を実行したか確認します。
-- 静的解析で未読の定数が見つかった場合は、診断に表示された定数名とファイルを確認します。ビルド時に読み込める定数なら、`capture.preload_constants` に指定できます。
-- Ruby 側でヘッダーが読めない場合は、入力を絞る設定 `request_field_names` に `HTTP_IF_NONE_MATCH` のような CGI 名が入っているか確認します。`Content-Type` と `Content-Length` は `CONTENT_TYPE`、`CONTENT_LENGTH` です。
+- 未読の定数が報告されたら、登録先のファイルとロードパスを確認します。`PREPARED` だけを渡す場合は追加ロードできないため、`APP` からビルドしてください。
+- Ruby 側でヘッダーが読めない場合は、CGI 名と、入力を絞る設定 `request_field_names` を指定していればその内容を確認します。`Content-Type` と `Content-Length` は `CONTENT_TYPE`、`CONTENT_LENGTH` です。

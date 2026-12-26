@@ -24,8 +24,14 @@ export function observeInstances({imports, instance, frames}) {
         const pending = handlers.get(operations[name]);
         const invoke = pending ?? operations[name];
         function observed(p, size, ...args) {
-          inspect(p, size < 0 ? ~size : size, ...args);
-          return invoke(p, size, ...args);
+          // A service reads its request before it can suspend. An optional
+          // callback can measure those copies without counting a peer's work.
+          const afterRead = inspect(p, size < 0 ? ~size : size, ...args);
+          try {
+            return invoke(p, size, ...args);
+          } finally {
+            if (typeof afterRead === "function") afterRead();
+          }
         }
         operations[name] = pending ? new Suspending(observed) : observed;
       }

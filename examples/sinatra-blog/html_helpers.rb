@@ -4,22 +4,16 @@ require "rack/utils"
 
 module BlogHelpers
   def escape_html(value)
-    return "" unless value.is_a?(String)
-
     Rack::Utils.escape_html(value)
   end
 
   def valid_slug?(slug)
     # The entire path segment must be ASCII, even for imported data.
-    slug.is_a?(String) && slug.bytesize <= 80 && /\A[a-z0-9]+(?:-[a-z0-9]+)*\z/.match?(slug.b)
+    slug.bytesize <= 80 && /\A[a-z0-9]+(?:-[a-z0-9]+)*\z/.match?(slug.b)
   end
 
   def article_path(slug)
     "/articles/#{slug}" if valid_slug?(slug)
-  end
-
-  def latest_post_links(posts)
-    posts.map { |post| yield(post) }.join
   end
 end
 

@@ -1,3 +1,4 @@
+import {schema} from "./blog_schema.mjs";
 import {stringOptions} from "./compile_options.mjs";
 import {observeInstances} from "./observe_instances.mjs";
 import assert from "node:assert/strict";
@@ -6,7 +7,7 @@ import {readFile, writeFile} from "node:fs/promises";
 import {join, resolve} from "node:path";
 import {DatabaseSync} from "node:sqlite";
 import {pathToFileURL} from "node:url";
-import {createWorker} from "../examples/sinatra-blog/worker-runtime.mjs";
+import {blogServices, createWorker} from "../examples/sinatra-blog/worker-runtime.mjs";
 
 const release = resolve(process.argv[2]);
 const workerd = process.argv[3] === "--workerd";
@@ -15,8 +16,6 @@ let restore;
 const bytes = await readFile(join(release, "app.wasm"));
 let counters, startup, resetShared;
 const requests = [];
-const migrations = new URL("../examples/sinatra-blog/migrations/0001_create_posts.sql", import.meta.url);
-const schema = await readFile(migrations, "utf8");
 const editor = {access: {aud: "blog", async getIdentity() {return {email: "editor@example.com"};}}};
 
 async function createSqliteHarness() {
@@ -55,13 +54,16 @@ async function createSqliteHarness() {
   }};
   const origin = "https://blog.example.com";
   const env = {ACCESS_AUD: "blog", ADMIN_ORIGIN: origin, DB};
-  const worker = createWorker(await instantiate(wasm));
+  const diagnostics = [];
+  const services = blogServices(message => diagnostics.push(message));
+  const worker = createWorker(await instantiate(wasm, {services}));
   return {
     origin,
+    diagnostics,
     failD1() { d1Unavailable = true; },
     async fetchApp(request, fields = {}, accessIdentity) {
       if (!resetShared) counters = undefined;
-      const app = await instantiate(wasm, {databases: {DB}, accessIdentity});
+      const app = await instantiate(wasm, {services, databases: {DB}, accessIdentity});
       return app.fetch(request, {fields});
     },
     fetch: (url, options, authenticated) => worker.fetch(new Request(url, options), env, authenticated ? editor : {}),
@@ -130,6 +132,9 @@ try {
     assert.equal((await harness.fetchApp(new Request(origin + "/administrator/missing"))).status, 404);
   }
   const index = await request("/", 200);
+  assert.equal(index.headers.get("x-frame-options"), "SAMEORIGIN");
+  assert.equal(index.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(index.headers.get("x-xss-protection"), "1; mode=block");
   assert.match(index.text, /href="\/articles\/island-notes"/);
   assert.match(index.text, /Island notes/);
   assert.match(index.text, /Hello, Chiburu!/);
@@ -138,6 +143,11 @@ try {
   assert.match((await request("/articles/missing", 404)).text, /Post not found/);
   assert.equal((await request("/", 200, {method: "HEAD"})).text, "");
   await request("/admin/posts/new", 403);
+  // The worker only vouches for the literal admin prefix. The Ruby
+  // filter must still guard paths normalized by the router.
+  await request("/%61dmin/posts/new", 403);
+  await request("/admin%2Fposts", 403, {method: "POST", ctx: editor, form: "slug=denied&title=T&body=B"});
+  assert.equal((await harness.first("SELECT count(*) AS n FROM posts WHERE slug='denied'")).n, 0);
   assert.match((await request("/admin/posts/new", 200, {ctx: editor})).text, /editor@example\.com/);
   const post = (form, status, options = {}) => request("/admin/posts", status, {method: "POST", ctx: editor, form, ...options});
   const fields = new URLSearchParams({slug: "new-post", title: "沖縄 & <Ruby>", body: "A+B <本文>"}).toString();
@@ -146,10 +156,15 @@ try {
   await post("slug=bad%2Fslug&title=A&body=B", 422);
   await post("slug=bad&title=%FF&body=B", 422);
   await post("slug=bad&title=&body=C", 422);
+  await post("slug=bad&title=T", 422);
+  await post("slug=bad&title[]=T&body=B", 422);
+  await post("slug=bad&title=T&body[text]=B", 422);
+  await post("slug[]=bad&title=T&body=B", 422);
+  await post("slug=bad&title=T&body=+++", 422);
   await post("slug=bad&title=%ZZ&body=C", 400);
   await post("slug=bad&title=A&title[]=B&body=C", 400);
   assert.equal((await harness.first("SELECT count(*) AS n FROM posts")).n, 2);
-  assert.equal((await post(fields, 303)).headers.get("location"), "/articles/new-post");
+  assert.equal((await post(fields, 303)).headers.get("location"), origin + "/articles/new-post");
   await post(fields, 409);
   const stored = await harness.first("SELECT title,body FROM posts WHERE slug=?", "new-post");
   assert.deepEqual({...stored}, {title: "沖縄 & <Ruby>", body: "A+B <本文>"});
@@ -169,13 +184,13 @@ try {
   const encodedMultipart = new Request(origin, {method: "POST", body: multipart});
   assert.equal((await post(await encodedMultipart.arrayBuffer(), 303, {
     contentType: encodedMultipart.headers.get("content-type"),
-  })).headers.get("location"), "/articles/multipart-post");
+  })).headers.get("location"), origin + "/articles/multipart-post");
   assert.deepEqual({...await harness.first("SELECT title,body FROM posts WHERE slug='multipart-post'")},
     {title: "後の題名", body: "本文"});
   await post("x".repeat(32 * 1024 + 1), 413);
   await request("/posts/hello-chiburu", 404);
   await request("/unknown/route", 404);
-  await request("/", 405, {method: "DELETE"});
+  assert.equal((await request("/", 405, {method: "DELETE"})).headers.get("allow"), "GET, HEAD");
   await request("/admin/posts?title=query", 303, {
     method: "POST", ctx: editor, form: "slug=repeat&title=first&title=last&body=from+Rack",
   });
@@ -185,7 +200,7 @@ try {
   assert.doesNotMatch(found.text, /href="\/articles\/repeat"/);
   assert.match((await request("/?q=first&q=last", 200)).text, /href="\/articles\/repeat"/);
   assert.match((await request("/?q=", 200)).text, /href="\/articles\/repeat"/);
-  for (const [query, status] of [["q=%ZZ", 400], ["q=%FF", 422], ["q[]=one", 422], ["q=x&q[]=y", 400]]) {
+  for (const [query, status] of [["q=%ZZ", 400], ["q=%FF", 422], ["q[]=one", 422], ["q[text]=one", 422], ["q=x&q[]=y", 400]]) {
     await request("/?" + query, status);
   }
   await request("/admin/posts?body=Ruby%2BD1", 303, {
@@ -206,9 +221,30 @@ try {
   assert.doesNotMatch(imported.text, /href="\/articles\//);
   await request("/articles/new-post%3Fdraft", 404);
   await request("/articles/new-post%23part", 404);
+  await request("/%61rticles/new-post", 200);
+  await request("/articles%2Fnew-post", 200);
+  assert.equal((await request("/articles/missing", 404, {method: "HEAD"})).text, "");
+  const limits = {slug: "limits", title: "あ".repeat(66) + "AB", body: "b".repeat(8000)};
+  await post(new URLSearchParams({...limits, title: "あ".repeat(67)}).toString(), 422);
+  await post(new URLSearchParams({...limits, body: "b".repeat(8001)}).toString(), 422);
+  await post(new URLSearchParams(limits).toString(), 303);
+  if (harness.fetchApp) {
+    const site = "http://example.org:8080";
+    const body = "slug=port-test&title=T&body=B";
+    const fields = {CONTENT_TYPE: "application/x-www-form-urlencoded", CONTENT_LENGTH: String(body.length)};
+    const post = new Request(site + "/admin/posts", {method: "POST", body});
+    const result = await harness.fetchApp(post, fields, {email: "editor@example.com"});
+    assert.equal(result.status, 303);
+    assert.equal(result.headers.get("location"), site + "/articles/port-test");
+  }
   if (harness.failD1) {
     harness.failD1();
-    await request("/", 500);
+    const before = harness.diagnostics.length;
+    const failure = await request("/", 500);
+    assert.ok(harness.diagnostics.length > before, "Sinatra should log a failed query");
+    assert.doesNotMatch(failure.text, /test database failure|app\.rb:\d+/);
+    await request("/articles/new-post%3Fdraft", 404);
+    await request("/articles/new-post", 500);
   }
   if (reportPath) {
     const report = {wasm_bytes: bytes.length, wasm_sha256: createHash("sha256").update(bytes).digest("hex"), requests};

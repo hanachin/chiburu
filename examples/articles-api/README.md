@@ -55,11 +55,17 @@ POST accepts three strings, `slug`, `title`, and `body`, in any key order. A slu
 
 The Worker creates a shared `app` at startup and supplies D1 per request. Ruby checks the path and media type. The GET handler and the 405 check share a Mustermann route so that both decode the slug exactly once. Sinatra normally looks for form parameters before selecting a route. The `ArticleInput` Rack middleware moves the stream to `env["articles.input"]` so that only the JSON handler reads it.
 
+The API uses Sinatra’s default Rack::Protection middleware. JSON responses from Sinatra include `X-Content-Type-Options: nosniff`.
+
+Browser clients for this API must share its origin. The [Worker](worker.mjs) opts into this example’s [same-origin policy](same-origin.mjs). It checks each source header present before reading the body or accessing D1. A middleware that checks the response may run after a write. Neither Cloudflare nor the generated adapter enables this policy by default. `Origin` must match the request URL’s origin. `Referer` must be an absolute HTTP or HTTPS URL on that origin without credentials. Allowed `Sec-Fetch-Site` values are `same-origin` and `none`. A failed check returns 403, even when the other headers pass.
+
+These headers are outside the [fields passed to Ruby](build-options.json). Calling the generated `app.fetch` directly bypasses the Worker’s checks. Clients such as `curl` can omit them. Source checks cannot authenticate callers or authorize writes.
+
 The creation route checks for `application/json` before reading. The generated adapter [reads on demand](../../docs/app.md#reading-http-bodies) and enforces a 32 KiB limit. Requests rejected by the path or media type check leave the stream untouched. Clients can omit `Content-Type` on GET and HEAD.
 
 `app.rb` uses `require "json"`, parses POST bodies with `JSON.parse`, and checks the resulting hash. It catches `JSON::ParserError` and returns 400. The list uses an array of D1 rows. Create, detail, and error responses use hashes. `JSON.generate` serializes each response.
 
-`config.ru` loads `chiburu/cloudflare` and connects D1 with `use Cloudflare::Rack, d1: ["DB"]`. The implementation loaded by `require "json"` parses and generates JSON in the packaged JavaScript. With the default WasmGC build, only `d1.execute` needs [access to an external service](../../docs/development.md#wasmgc-instance-sharing). Inserts use bound D1 parameters. A unique slug constraint prevents concurrent posts from creating duplicates.
+`config.ru` loads `chiburu/cloudflare` and connects D1 with `use Cloudflare::Rack, d1: ["DB"]`. The implementation loaded by `require "json"` parses and generates JSON in the packaged JavaScript. The [external services](../../docs/development.md#wasmgc-instance-sharing) cover D1 access, the clock and diagnostic output. The Worker sends Sinatra’s error output to `console.error`. Inserts use bound D1 parameters. A unique slug constraint prevents concurrent posts from creating duplicates.
 
 With static AOT, `JSON.parse` returns string keys by default. Pass `symbolize_names: true` to get symbol keys, including in nested hashes. `JSON.generate` writes symbol keys as strings. Supported values include nested hashes and arrays, strings, booleans, `nil`, and signed 61-bit integers. This path does not support floating-point numbers.
 

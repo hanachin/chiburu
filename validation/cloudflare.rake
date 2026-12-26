@@ -154,12 +154,12 @@ namespace :check do
     fixture = File.join(__dir__, 'sinatra-regexp-filter')
     gemfile = File.join(RackRelease::ROOT, 'examples/sinatra-blog/Gemfile')
     required = %w[REQUEST_METHOD SCRIPT_NAME PATH_INFO QUERY_STRING SERVER_NAME SERVER_PORT HTTP_HOST]
-    capture = {gemfile: gemfile, preload_constants: ['Rack::Multipart'],
-               environment: {'APP_ENV' => 'production', 'RACK_ENV' => 'production'}}
+    production = {'APP_ENV' => 'production', 'RACK_ENV' => 'production'}
+    capture = {gemfile: gemfile, environment: production}
     options = JSON.generate(capture: capture, request_fields_utf8: true,
-                            required_request_fields: required, request_field_names: required + %w[CHIBURU_ACCESS_EMAIL])
+                            required_request_fields: required, request_field_names: required + %w[CHIBURU_ACCESS_EMAIL CHIBURU_URL_SCHEME])
     Dir.mktmpdir('chiburu-sinatra-filter-') do |directory|
-      expected, errors, status = Open3.capture3({'BUNDLE_GEMFILE' => gemfile},
+      expected, errors, status = Open3.capture3(production.merge('BUNDLE_GEMFILE' => gemfile),
         'bundle', 'exec', RbConfig.ruby, File.join(fixture, 'expected.rb'))
       raise "#{expected}#{errors}" unless status.success?
 

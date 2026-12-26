@@ -21,10 +21,6 @@ module ErbViewsChecks
       '/articles/one'
     end
 
-    def latest_post_links(posts, &block)
-      posts.map(&block).join
-    end
-
     def initialize(views)
       @views = views
     end
@@ -189,7 +185,11 @@ module ErbViewsChecks
 
       class Site
         def formatter(name)
-          Formatter.new(File.read(File.join(__dir__, name)))
+          path = File.join(__dir__, name)
+          source = File.read(path)
+          return nil if Encoding.default_internal || Encoding.default_external != Encoding::UTF_8
+          return nil if source.encoding != Encoding::UTF_8 || File.binread(path).encoding != Encoding::BINARY
+          Formatter.new(source)
         end
 
         def format_text(fields, &block)
@@ -214,7 +214,10 @@ module ErbViewsChecks
     label = File.join(dir, 'label.txt')
     %w[before after].each do |prefix|
       File.write(label, prefix.dump)
-      release = RackRelease.build(source, build, environment: env)
+      # Exercise a build host that transcodes by default. The generator
+      # reads UTF-8 text and binary bytes under its own encoding settings.
+      build_env = env.merge('RUBYOPT' => [ENV['RUBYOPT'], '-EUTF-8:UTF-8'].compact.join(' '))
+      release = RackRelease.build(source, build, environment: build_env)
       rows = ['沖縄', '', 'Ruby'].map do |text|
         {path: '/', text: text, status: 200, html: "#{prefix}[#{text}]#{prefix}(#{text})"}
       end
@@ -238,9 +241,9 @@ module ErbViewsChecks
 
     invalid = {
       code.sub('writer = formatter', "@flag = fields[:first] || fields[:other]\n    writer = formatter")
-          .sub('Formatter.new(File', "return nil if @flag\n    Formatter.new(File") => 'request-dependent field',
+          .sub('Formatter.new(source)', "return nil if @flag\n    Formatter.new(source)") => 'request-dependent field',
       code.sub('class Site', "class Site\n  def initialize; @memo = {}; end")
-          .sub('Formatter.new(File', '@memo[name] = Formatter.new(File')
+          .sub('Formatter.new(source)', '@memo[name] = Formatter.new(source)')
           .sub('one + two', 'one + two + @memo.size.to_s') => 'partially evaluated table'
     }
     invalid.each do |app, reason|
@@ -315,10 +318,18 @@ module ErbViewsChecks
         check_html(release, cases(views))
       end
 
-      release = RackRelease.build(File.join(site, 'erb_d1_app.rb'), File.join(dir, 'd1'), environment: env)
-      output, status = Open3.capture2e(ENV.fetch('NODE', 'node'), File.join(__dir__, 'check_erb_d1.mjs'), release)
-      raise output unless status.success?
-      puts output
+      [false, true].each do |strict|
+        options = {capture: {gemfile: GEMFILE}}
+        options[:d1_migrations] = {DB: File.join(BLOG, 'migrations')} if strict
+        release = RackRelease.build(File.join(site, 'erb_d1_app.rb'), File.join(dir, 'd1'),
+                                    environment: env.merge('CHIBURU_BUILD_OPTIONS' => JSON.generate(options),
+                                                           'CHIBURU_STATIC_DIAGNOSTICS' => '1'))
+        args = [ENV.fetch('NODE', 'node'), File.join(__dir__, 'check_erb_d1.mjs'), release]
+        args << '--strict' if strict
+        output, status = Open3.capture2e(*args)
+        raise output unless status.success?
+        puts output
+      end
 
       layout_checks(site, File.join(dir, 'order'), env)
       fixture = File.join(__dir__, 'erb-encodings')

@@ -1,5 +1,7 @@
 <h1>Chiburu Blog</h1>
 <ul>
-<%= latest_post_links(posts) { |post| erb :post_link, locals: {post:} } %>
+<% posts.each do |post| %>
+<%= erb :post_link, locals: {post:} %>
+<% end %>
 </ul>
 <a href="/admin/posts/new">New post</a>

@@ -8,6 +8,8 @@ D1に保存した記事を公開し、Cloudflare Accessで認証した編集者�
 
 一覧の検索語と投稿フォームはRackが解析し、アプリはSinatraの `params` から値を取得します。`/?q=沖縄` は題名または本文に「沖縄」を含む最新3件を表示します。`q` が空なら最新3件を表示します。同じ名前の単一値を複数送ると最後の値が使われ、クエリとフォームで同名ならフォームの値が優先されます。壊れたパーセント表記は400、必須項目の空欄や無効なUTF-8は422です。
 
+投稿ルートでは `title: String => title` のように、ハッシュパターンで必須項目の型を確認しながら値を取り出します。題名は200バイト、本文は8,000バイトまでです。どちらも有効なUTF-8で、空白を取り除いても文字が残る必要があります。保存時には前後の空白も保持します。
+
 4つのルートを `app.rb` のSinatraクラスに宣言します。SinatraがHTTPメソッドとパスを照合し、Mustermannが名前付きパラメーターを取り出します。
 
 管理画面の認証は `before "/admin/*"` にまとめています。Sinatraはルートを実行する前にこのフィルターを呼びます。たとえば `/admin/missing` は未認証なら403、認証済みなら404を返します。`/administrator/missing` はフィルターの対象外です。
@@ -18,9 +20,11 @@ D1に保存した記事を公開し、Cloudflare Accessで認証した編集者�
 | `/articles/hello-chiburu` | 記事本文 |
 | `/articles/missing` | HTTP 404 |
 | `GET /admin/posts/new` | 編集者向け投稿フォーム |
-| `POST /admin/posts` | 記事の保存。成功時は303、同じスラッグがある場合は409 |
+| `POST /admin/posts` | 保存後に303で記事へ転送。同じスラッグがある場合は409 |
 
-ブログ全体を静的AOTでビルドできます。配布したWorkerの一覧、検索、投稿をworkerdとローカルD1で検証しています。ビルドでは `capture.preload_constants` に `Rack::Multipart` を指定します。
+投稿後は Sinatra の `redirect path, 303` で記事へ転送します。既定ではリクエストのオリジンと記事のパスから絶対 URL を組み立てるため、`Location` には `https://blog.example.com/articles/hello-chiburu` のような URL が入ります。
+
+ブログ全体を静的AOTでビルドできます。配布したWorkerの一覧、検索、投稿をworkerdとローカルD1で検証しています。
 
 ブログのGemと開発用npmパッケージをインストール後、リポジトリのルートで次を実行すると、CRubyから一時的なローカルD1に接続して投稿、検索、入力エラーを検証できます。
 
@@ -40,11 +44,20 @@ cat examples/sinatra-blog/build/prepare/app-prepare/manifest.json
 
 `stages` には `rack_builder` が記録され、`entry_source` から Rack の入口を確認できます。その後、リクエスト処理の解析中に、必要なビューをコンパイルします。
 
-記事ルートは通常のSinatra DSLで定義します。`params["slug"]` がデコード済みの記事IDです。たとえば `/articles/%68ello` では `hello` が渡ります。固定部分の `/articles/` はURLに記載された文字列をそのまま照合します。
+`config.ru` は `run Blog` でアプリケーションのクラスを登録します。CloudflareのミドルウェアがAccessの認証情報とD1の接続を渡し、初回の呼び出しでSinatraが既定のミドルウェアを組み立てます。HEADでは、その中の `Rack::Head` がGETと同じ本文の長さをヘッダーに残し、本文を空にします。管理画面へのリクエストはWorkerがオリジンとCloudflare Accessの認証情報を確認してから渡します。
+
+Sinatra の production 環境の既定設定で Rack::Protection が動きます。Mustermann はルートの固定部分でもパーセントエンコードされた文字を照合します。`/articles/%68ello` と `/%61rticles/hello` のどちらでも `params["slug"]` は `hello` です。Worker が Access の認証情報を渡すのは管理用のパスを直接指定した場合に限ります。`/%61dmin/posts/new` のように管理ルートに一致しても認証情報がない場合、Ruby のフィルターが拒否します。
+
+Worker が Ruby に渡す Rack の項目はビルド設定で指定したものに限ります。管理用の POST では Worker が `Origin` を検査します。Sinatra の例外出力は `stdio.write` を通して Worker のログに送ります。たとえば D1 の障害時には、バックトレースを含まない 500 応答をクライアントに返します。
 
 ```ruby
 get "/articles/:slug" do
-  article(env, params["slug"])
+  slug = params["slug"]
+  not_found unless valid_slug?(slug)
+
+  post = db.prepare("SELECT title, body FROM posts WHERE slug = ?").bind(slug).first
+  not_found unless post
+  erb :post, locals: {title: post["title"], post:}
 end
 ```
 
@@ -52,13 +65,13 @@ Mustermannがルートやフィルターの登録時に作った構文木を使�
 
 ## ERBビュー
 
-`app.rb` から `erb :post, locals: {title: post["title"], post: post}` と呼ぶと、`views/post.erb` の出力が `views/layout.erb` の `<%= yield %>` に入ります。記事・メールアドレスなどの値をHTMLに埋め込む箇所では `<%= escape_html(value) %>` を使います。
+記事ルートでは `views/post.erb` の出力が `views/layout.erb` の `<%= yield %>` に入ります。一覧では `<% posts.each do |post| %>` で記事を順に取り出し、1件ずつ `views/post_link.erb` を描画します。記事本文やメールアドレスをHTMLに埋め込むときは `<%= escape_html(value) %>` を使います。
 
 ブログとプレビューは[共通のヘルパー](html_helpers.rb)から `Rack::Utils.escape_html` を呼びます。記事は元の文字列のまま保存し、HTML のテキストや引用符で囲んだ属性値に埋め込むときに一度だけエスケープします。描画済みの部分テンプレートやレイアウトの `yield` には再度適用しません。
 
 HTML のエスケープだけでは、URL の `?` や `#` はそのまま残ります。記事のスラッグは英小文字と数字のまとまりをハイフンでつないだ80バイト以内の文字列に限定します。投稿後の転送先と[一覧のリンク](views/post_link.erb)は同じ `article_path` で組み立てます。規則に合わないスラッグは投稿時に422、詳細ページで404になります。既存データに含まれている場合、一覧にはリンクを付けずに題名を表示します。
 
-[app.rb](app.rb) で `tilt/erb` を読み込み、ビューのディレクトリを設定します。ページを追加するときは ERB ファイルを作り、解析時に名前と `locals` のキーが分かる形で `erb` を呼びます。ビューの編集後は再ビルドしてください。
+Sinatra は [app.rb](app.rb) のあるディレクトリをアプリのルートとし、その下の [views](views/) からテンプレートを探します。Tilt のテンプレート実装は[ビルド時の遅延ロード](../../docs/app.ja.md#ビルド時の遅延ロード)で読み込みます。ページを追加するときは ERB ファイルを作り、解析時に名前と `locals` のキーが分かる形で `erb` を呼びます。ビューの編集後は再ビルドしてください。
 
 解析時に Sinatra がファイルを探し、Tilt が呼び出しごとのスコープとローカル変数名に合わせてメソッドを生成します。読み込んだファイルはビルドの依存関係に加わります。Wasm では Sinatra がレイアウトの選択や部分描画を制御し、生成したメソッドにそのリクエストの値とブロックを渡します。リクエストで任意のファイルを指定して読み込むことはできません。[生成と実行の分け方](../../docs/mruby.ja.md#コード生成の部分評価)
 
@@ -94,7 +107,7 @@ Workerは `ctx.access.aud` とオリジンを照合し、`ctx.access.getIdentity
 
 Linux（x86_64・aarch64）と Apple Silicon の macOS では、Flakesを有効にしたNixで、Chiburuのルートから `nix develop` を実行すると、コンパイラとローカル検証に使うツールが揃います。`MRBC`、`WAT2WASM`、`NODE` はNixシェルが設定します。
 
-Nixを使わない場合はCRuby 4.0、Rake、Cargo、mruby 4.1.0の `mrbc`、WABTの `wat2wasm`、Node.js 24.22以降を用意し、`MRBC`、`WAT2WASM`、`NODE` に各実行ファイルの絶対パスを設定します。
+Nixを使わない場合はCRuby 4.0、Rake、Cargo、[ハッシュパターンの修正を適用した mruby 4.1.1](../../docs/mruby.ja.md) の `mrbc`、WABTの `wat2wasm`、Node.js 24.22以降を用意し、`MRBC`、`WAT2WASM`、`NODE` に各実行ファイルの絶対パスを設定します。
 
 リポジトリのルートで次を実行します。Gemはアプリの `vendor/bundle` にインストールします。
 
@@ -124,6 +137,13 @@ rake check:sinatra_blog_workerd
 ## cfでローカルD1を確認する
 
 `pnpm install --frozen-lockfile` で `cf` とViteをインストールします。マイグレーションとSQLの実行はWasmのビルド前でもできます。`--local` はローカルD1を指定します。[cfのローカル開発ガイド](https://developers.cloudflare.com/cf/projects/)
+
+[0002](migrations/0002_strict_posts.sql) は既存の ID と記事を引き継ぎ、`posts` を STRICT テーブルにします。文字列列に BLOB が入っていると移行は失敗します。既存のデータベースでは事前に下の SQL で該当する記事を確認してください。[ビルド時の結果列の型解析](../../docs/cloudflare-d1.ja.md)には同じマイグレーションを使います。
+
+```sql
+SELECT id FROM posts
+WHERE typeof(slug) != 'text' OR typeof(title) != 'text' OR typeof(body) != 'text';
+```
 
 ```sh
 cd examples/sinatra-blog
