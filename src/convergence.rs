@@ -252,7 +252,7 @@ impl Work {
 
     pub(crate) fn observe(
         &mut self, m: &Machine, visits: u64, native: bool, nodes: usize, forks: usize,
-        pending: Option<&[(NodeId, Machine)]>,
+        pending: Option<&dyn Fn() -> Vec<NodeId>>,
     ) -> Result<(), Failure> {
         self.check()?;
         self.dispatch_changed |= m.world.request_dispatch_changed;
@@ -268,7 +268,7 @@ impl Work {
             .filter(|f| f.summary.types != 0 || f.body.is_some())
             .map(|f| (f.rid, f.summary.types, f.summary.encoding, f.body.is_some())));
         if total < self.next && !restart_early {
-            self.initial_alternatives = pending.map(|work| work.iter().map(|(id, _)| *id).collect());
+            self.initial_alternatives = pending.map(|work| work().into_iter().collect());
             self.baseline_facts = self.method_facts.len();
             self.baseline = self.observed.len();
             self.baseline_at = self.next;
@@ -278,7 +278,7 @@ impl Work {
         let discovered = self.observed.len() - self.baseline;
         let mut dequeued = 0;
         if let (Some(before), Some(work)) = (&self.initial_alternatives, pending) {
-            let remaining = work.iter().filter(|(id, _)| before.contains(id)).count();
+            let remaining = work().iter().filter(|id| before.contains(id)).count();
             dequeued = before.len().saturating_sub(remaining);
         }
         let reason = if m.native_admission.borrow().dirty {
@@ -404,15 +404,15 @@ mod tests {
         let mut work = Work::new(10);
         let before = [(NodeId(2), m.clone()), (NodeId(3), m.clone())];
         let after = [(NodeId(2), m.clone()), (NodeId(4), m.clone()), (NodeId(5), m.clone())];
-        work.observe(&m, 5, false, 3, 2, Some(&before)).unwrap();
-        work.observe(&m, 10, false, 6, 5, Some(&after)).unwrap();
+        work.observe(&m, 5, false, 3, 2, Some(&|| before.iter().map(|(id, _)| *id).collect())).unwrap();
+        work.observe(&m, 10, false, 6, 5, Some(&|| after.iter().map(|(id, _)| *id).collect())).unwrap();
         assert_eq!(work.checkpoints[0]["reason"], "drain_entry_queue");
         assert_eq!(work.checkpoints[0]["dequeued_initial_alternatives"], 1);
-        assert!(work.observe(&m, 20, false, 8, 8, Some(&[])).is_err());
+        assert!(work.observe(&m, 20, false, 8, 8, Some(&Vec::new)).is_err());
 
         let mut growing = Work::new(10);
-        growing.observe(&m, 5, false, 3, 2, Some(&before[..1])).unwrap();
-        assert!(growing.observe(&m, 10, false, 6, 5, Some(&after)).is_err());
+        growing.observe(&m, 5, false, 3, 2, Some(&|| before[..1].iter().map(|(id, _)| *id).collect())).unwrap();
+        assert!(growing.observe(&m, 10, false, 6, 5, Some(&|| after.iter().map(|(id, _)| *id).collect())).is_err());
         assert_eq!(growing.checkpoints[0]["reason"], "no_new_source_facts");
     }
 

@@ -57,8 +57,6 @@ enum Kind {
 }
 
 pub(crate) struct Boundary {
-    pub(crate) floor: usize,
-    pub(crate) handlers: crate::handler_flow::Queue,
     site: (u64, usize),
     depth: usize,
     frame: std::rc::Rc<()>,
@@ -75,6 +73,7 @@ pub(crate) struct Boundary {
     inherited_hashes: crate::hash_read_facts::Facts,
     arrivals: Vec<(NodeId, Machine)>,
     compact_exhausted: bool,
+    passive: bool,
     pub(crate) trial_inputs: Option<usize>,
 }
 
@@ -280,10 +279,10 @@ impl Boundary {
             || (m.array_callback_depth == 1 && m.native_frame.is_some() && m.iterator_return.is_none()))
     }
 
-    pub(crate) fn new(m: &Machine, plan: &Plan, floor: usize, stop: Option<usize>) -> Option<Self> {
+    pub(crate) fn new(m: &Machine, plan: &Plan, stop: Option<usize>) -> Option<Self> {
         let frame = m.stack.last()?;
         if !Self::can_suspend(m) {
-            return Self::graph(m, plan, floor, stop, false);
+            return Self::graph(m, plan, stop, false);
         }
         let limit = stop.unwrap_or(frame.record.instructions.len() - 1);
         let mut has_call = false;
@@ -296,16 +295,16 @@ impl Boundary {
             },
         );
         let Some(target) = target else {
-            return Self::graph(m, plan, floor, stop, false);
+            return Self::graph(m, plan, stop, false);
         };
         if !has_call && (stop == Some(target) || m.native_admission.borrow().extended_continuation_joins.is_none()) {
             return None;
         }
-        Self::capture(m, plan, floor, target, Kind::Branch, !has_call)
+        Self::capture(m, plan, target, Kind::Branch, !has_call)
     }
 
     pub(crate) fn graph(
-        m: &Machine, plan: &Plan, floor: usize, stop: Option<usize>, recovery: bool,
+        m: &Machine, plan: &Plan, stop: Option<usize>, recovery: bool,
     ) -> Option<Self> {
         let frame = m.stack.last()?;
         if !Self::can_rejoin(m) {
@@ -331,24 +330,22 @@ impl Boundary {
         if stop.is_some_and(|limit| target >= limit)
             && !m.source_loop.as_ref().is_some_and(|end| end.next(frame) == Some(target) && stop == Some(target))
         { return None; }
-        Self::capture(m, plan, floor, target, Kind::Graph, true)
+        Self::capture(m, plan, target, Kind::Graph, true)
     }
 
     fn capture(
-        m: &Machine, plan: &Plan, floor: usize, target: usize, kind: Kind, extended: bool,
+        m: &Machine, plan: &Plan, target: usize, kind: Kind, extended: bool,
     ) -> Option<Self> {
-        Self::capture_at(m, plan, floor, m.stack.len(), target, kind, extended)
+        Self::capture_at(m, plan, m.stack.len(), target, kind, extended)
     }
 
     fn capture_at(
-        m: &Machine, plan: &Plan, floor: usize, depth: usize, target: usize, kind: Kind, extended: bool,
+        m: &Machine, plan: &Plan, depth: usize, target: usize, kind: Kind, extended: bool,
     ) -> Option<Self> {
         let frame = m.stack.get(depth.checked_sub(1)?)?;
         m.register_liveness(frame)?;
         let extended_joins = m.native_admission.borrow().extended_continuation_joins.clone();
         Some(Self {
-            floor,
-            handlers: Default::default(),
             site: (frame.record.id, frame.pc),
             depth,
             frame: frame.identity.clone(),
@@ -365,6 +362,7 @@ impl Boundary {
             inherited_hashes: m.iterator_hash_reads.clone(),
             arrivals: Vec::new(),
             compact_exhausted: false,
+            passive: false,
             trial_inputs: None,
         })
     }
@@ -373,7 +371,7 @@ impl Boundary {
     /// this method. The suspended send in the caller supplies one. Use
     /// the state before the split, never the first returning sibling.
     pub(crate) fn returning(
-        m: &Machine, plan: &Plan, floor: usize, base: usize, cuts: &[Self], entry_queue: bool,
+        m: &Machine, plan: &Plan, base: usize, cuts: &[Self], entry_queue: bool,
     ) -> Option<Self> {
         use Opcode::*;
         if !Self::can_rejoin(m) { return None; }
@@ -385,24 +383,35 @@ impl Boundary {
             if !matches!(call.op, Send | SendZero | SendSelf | SendSelfZero | SendBlock | SendSelfBlock | Super | BlockCall)
                 || !caller.flow.valid || !caller.flow.context_known
             { return None; }
-            if cuts.iter().rev().any(|cut| cut.depth == depth && cut.target == target
-                && std::rc::Rc::ptr_eq(&caller.identity, &cut.frame))
-            { return None; }
+            if cuts.iter().any(|cut| cut.stop_at(caller, depth) == Some(target)) { return None; }
             if matches!(next.op, Return | ReturnNil | ReturnTrue | ReturnFalse | ReturnSelf) {
                 continue;
             }
-            // Only wait at a decision using the result. Suspending before
-            // an unrelated operation can break a larger transfer proof.
             let callee = &m.stack[depth];
-            if !crate::flow::conditional(&next.op)
-                || callee.destination != next.args.first().map(|r| *r as usize)
-            { return None; }
+            let dest = callee.destination?;
+            if !crate::flow::conditional(&next.op) || next.args.first().copied() != Some(dest as i64) {
+                let split = m.stack.last()?;
+                if !crate::block_flow::separate_returns(&split.record, &split.flow, split.pc) {
+                    return None;
+                }
+            }
+            let live = m.register_liveness(caller)?;
+            let needed = live.at_join.get(target)?;
+            let target = if needed.bit(dest as u64) {
+                // Follow the result to its consumer, including paths where it
+                // lives in a Ruby local across another call. This is a schedule,
+                // never permission to skip or reorder those instructions.
+                crate::block_flow::consumer(&caller.record, &caller.flow, target, dest)?
+            } else {
+                target
+            };
+            if cuts.iter().filter_map(|cut| cut.stop_at(caller, depth)).any(|pc| pc <= target) {
+                return None;
+            }
             // A separate body's signature can depend on refinements from
             // inside the guard (e.g. the encoding of an optional string).
             // Keep those paths precise if the caller reuses the input.
             if !entry_queue {
-                let live = m.register_liveness(caller)?;
-                let needed = live.at_join.get(target)?;
                 let mut inputs = std::iter::once(&callee.receiver).chain(&callee.args)
                     .chain(callee.keywords.iter().map(|(_, v)| v));
                 if inputs.any(|v| matches!(v, Value::Dynamic { .. })
@@ -411,23 +420,34 @@ impl Boundary {
                     }))
                 { return None; }
             }
-            return Self::capture_at(m, plan, floor, depth, target, Kind::Returning, true);
+            let mut cut = Self::capture_at(m, plan, depth, target, Kind::Returning, true)?;
+            // An ordinary value consumer may be part of a fused transfer.
+            // Only collect real stops there. The optimized transfer can pass.
+            cut.passive = needed.bit(dest as u64)
+                && !crate::flow::conditional(&caller.record.instructions[target].op);
+            return Some(cut);
         }
         None
     }
+
+    pub(crate) fn unoccupied(&self) -> bool {
+        self.arrivals.is_empty() && self.trial_inputs.is_none() && !self.retry()
+    }
+
+    pub(crate) fn returns(&self) -> bool { self.kind == Kind::Returning }
 
     pub(crate) fn local_join(&self) -> bool { self.kind == Kind::Branch }
 
     /// Run the existing join proofs at a later point of the same activation.
     /// Only the diagnostic experiment asks for this additional queue boundary.
-    pub(crate) fn trial(m: &Machine, plan: &Plan, floor: usize, stop: Option<usize>, target: usize) -> Option<Self> {
+    pub(crate) fn trial(m: &Machine, plan: &Plan, stop: Option<usize>, target: usize) -> Option<Self> {
         let f = m.stack.last()?;
         if target <= f.pc || target >= f.record.instructions.len() || stop.is_some_and(|s| target >= s)
             || !f.record.catch_handlers.is_empty()
             || f.flow.normal[f.pc..target].iter().enumerate().any(|(i, edges)|
                 edges.iter().any(|next| *next <= f.pc+i))
         { return None; }
-        let mut b = Self::dispatch(m, plan, floor, stop)?;
+        let mut b = Self::dispatch(m, plan, stop)?;
         b.target = target;
         b.trial_inputs = Some(0);
         Some(b)
@@ -435,7 +455,7 @@ impl Boundary {
 
     /// Hold the successful exits of one send at its successor. Unwinding is
     /// still handled by the owner of the rescue or ensure.
-    pub(crate) fn dispatch(m: &Machine, plan: &Plan, floor: usize, stop: Option<usize>) -> Option<Self> {
+    pub(crate) fn dispatch(m: &Machine, plan: &Plan, stop: Option<usize>) -> Option<Self> {
         let frame = m.stack.last()?;
         let instruction = frame.record.instructions.get(frame.pc)?;
         let target = frame.pc + 1;
@@ -453,13 +473,13 @@ impl Boundary {
             return None;
         }
         let kind = if Self::can_suspend(m) { Kind::Dispatch } else { Kind::Graph };
-        Self::capture(m, plan, floor, target, kind, false)
+        Self::capture(m, plan, target, kind, false)
     }
 
     /// Share a source continuation after a call with runtime references
     /// or a callback owned by the current frame.
     pub(crate) fn for_call(
-        m: &Machine, call: &crate::machine::Call, plan: &Plan, floor: usize,
+        m: &Machine, call: &crate::machine::Call, plan: &Plan,
         stop: Option<usize>,
     ) -> Option<Self> {
         if !Self::can_suspend(m) || !call.keywords.is_empty() && !Self::can_rejoin(m) {
@@ -490,7 +510,7 @@ impl Boundary {
         {
             return None;
         }
-        let mut boundary = Self::dispatch(m, plan, floor, stop)?;
+        let mut boundary = Self::dispatch(m, plan, stop)?;
         boundary.extended = true;
         Some(boundary)
     }
@@ -499,6 +519,14 @@ impl Boundary {
     /// set fills, try the existing liveness, store and edge-assignment proofs
     /// before specializing the next conditional. Incompatible paths stay live.
     pub(crate) fn compact(&mut self, policy: BlockVersions, plan: &mut Plan, profile: &mut Option<Profile>) {
+        // Reduce a full run of identical returns before more predecessors
+        // arrive. Returning never widens a value or emits edge assignments.
+        if self.kind == Kind::Returning && self.arrivals.len() == ARRIVAL_LIMIT {
+            let mut run = Vec::new();
+            self.share_continuation(plan, &mut run, profile);
+            self.arrivals.extend(run);
+            return;
+        }
         let (limit, selective) = match policy {
             BlockVersions::Disabled => return,
             BlockVersions::Eager(n) => (n, false),
@@ -536,12 +564,12 @@ impl Boundary {
     pub(crate) fn arrived(&self, m: &Machine) -> bool {
         let limit = if self.kind == Kind::Dispatch && self.extended { DISPATCH_ARRIVAL_LIMIT } else { ARRIVAL_LIMIT };
         self.arrivals.len() < limit
-            && self.stop(m).is_some_and(|target| m.stack.last().unwrap().pc == target)
+            && m.stack.last().is_some_and(|f| f.pc == self.target && self.stop_at(f, m.stack.len()).is_some())
     }
 
-    pub(crate) fn for_catch(m: &Machine, plan: &Plan, floor: usize, stop: Option<usize>) -> Option<Self> {
+    pub(crate) fn for_catch(m: &Machine, plan: &Plan, stop: Option<usize>) -> Option<Self> {
         m.native_admission.borrow().extended_continuation_joins.as_ref()?;
-        let mut boundary = Self::dispatch(m, plan, floor, stop)?;
+        let mut boundary = Self::dispatch(m, plan, stop)?;
         boundary.extended = true;
         Some(boundary)
     }
@@ -554,12 +582,13 @@ impl Boundary {
     pub(crate) fn retry(&self) -> bool { !self.meetings.is_empty() }
 
     pub(crate) fn stop(&self, m: &Machine) -> Option<usize> {
-        (m.stack.len() == self.depth
-            && m.stack.last().is_some_and(|frame| {
-                // An unwind can resume beyond this cut while siblings still
-                // await it. Only a cut ahead can limit a forward transfer.
-                frame.pc <= self.target && std::rc::Rc::ptr_eq(&frame.identity, &self.frame)
-            }))
+        if self.passive { return None; }
+        self.stop_at(m.stack.last()?, m.stack.len())
+    }
+
+    fn stop_at(&self, frame: &crate::machine::Activation, depth: usize) -> Option<usize> {
+        // An unwind can resume beyond this cut while siblings await it.
+        (depth == self.depth && frame.pc <= self.target && std::rc::Rc::ptr_eq(&frame.identity, &self.frame))
             .then_some(self.target)
     }
 
@@ -591,9 +620,15 @@ impl Boundary {
     ) -> Option<Self> {
         let start = work.len();
         let origin = self.target;
+        let inputs = self.arrivals.len();
         self.release(plan, work, profile);
         let paths = &work[start..];
-        if self.extended_joins.is_none() || self.trial_inputs.is_some() || paths.len() < 2 {
+        if let Some(p) = profile.as_mut().filter(|_| inputs > 1) {
+            p.scheduling.reductions += 1;
+            p.scheduling.inputs += inputs;
+            p.scheduling.outputs += paths.len();
+        }
+        if self.passive || self.extended_joins.is_none() || self.trial_inputs.is_some() || paths.len() < 2 {
             return None;
         }
         let first = &paths[0].1;
@@ -1329,8 +1364,8 @@ mod tests {
         assert!(Boundary::can_rejoin(&m));
         m.pure_array_callback = true;
         assert!(!Boundary::can_rejoin(&m));
-        assert!(Boundary::dispatch(&m, &plan, 0, None).is_none());
-        assert!(Boundary::for_catch(&m, &plan, 0, None).is_none());
+        assert!(Boundary::dispatch(&m, &plan, None).is_none());
+        assert!(Boundary::for_catch(&m, &plan, None).is_none());
     }
 
     fn saved_caller() -> Machine {
@@ -1353,7 +1388,7 @@ mod tests {
     fn one_effect_walk_for_all_candidates_and_arms() {
         let entry = saved_caller();
         let mut plan = Plan::default();
-        let boundary = Boundary::dispatch(&entry, &plan, 0, None).unwrap();
+        let boundary = Boundary::dispatch(&entry, &plan, None).unwrap();
         let mut left = entry.clone();
         let values: Vec<_> = (1..=66).map(|id| left.materialize(&Value::Saved(id)).unwrap()).collect();
         let mut right = left.clone();
@@ -1384,7 +1419,7 @@ mod tests {
     #[test]
     fn effect_roots_follow_each_arms_cyclic_instance_graph() {
         let entry = saved_caller();
-        let boundary = Boundary::dispatch(&entry, &Plan::default(), 0, None).unwrap();
+        let boundary = Boundary::dispatch(&entry, &Plan::default(), None).unwrap();
         let mut left = entry.clone();
         let text = left.materialize(&Value::Saved(1)).unwrap();
         let items = left.materialize(&Value::Saved(65)).unwrap();
@@ -1413,7 +1448,7 @@ mod tests {
         let mut entry = saved_caller();
         entry.array_callback_depth = 1;
         entry.region_materializations = Some(Default::default());
-        let boundary = Boundary::dispatch(&entry, &Plan::default(), 0, None).unwrap();
+        let boundary = Boundary::dispatch(&entry, &Plan::default(), None).unwrap();
         let mut arm = entry.clone();
         arm.stack[0].pc = 1;
         let visible = arm.materialize(&Value::Saved(1)).unwrap();
@@ -1435,7 +1470,7 @@ mod tests {
     #[test]
     fn changed_promoted_aliased_and_opaque_materializations_survive() {
         let entry = saved_caller();
-        let boundary = Boundary::dispatch(&entry, &Plan::default(), 0, None).unwrap();
+        let boundary = Boundary::dispatch(&entry, &Plan::default(), None).unwrap();
         let mut arm = entry.clone();
         let text = arm.materialize(&Value::Saved(1)).unwrap();
         arm.state.aliases.insert(Value::Saved(3), text);
@@ -1465,7 +1500,7 @@ mod tests {
         let common = Key::new(&entry.expressions.borrow(), &observed);
         let private = Key::new(&entry.expressions.borrow(), &Value::text("private"));
         let mut plan = Plan::default();
-        let mut boundary = Boundary::dispatch(&entry, &plan, 0, None).unwrap();
+        let mut boundary = Boundary::dispatch(&entry, &plan, None).unwrap();
         let mut edges = Vec::new();
         for (i, mark) in [7, 7, 9].into_iter().enumerate() {
             let mut arm = entry.clone();
@@ -1504,7 +1539,7 @@ mod tests {
             "kind": "String", "class": "String", "bytes": "6162", "frozen": true
         }));
         let mut plan = Plan::default();
-        let mut cut = Boundary::dispatch(&entry, &plan, 0, None).unwrap();
+        let mut cut = Boundary::dispatch(&entry, &plan, None).unwrap();
         let saved = Value::Saved(9);
         let mut edges = Vec::new();
         for i in 0..6 {
@@ -1546,7 +1581,7 @@ mod tests {
         entry.stack[0].receiver = receiver.clone();
         entry.state.frozen.insert(receiver.local().unwrap());
         let mut plan = Plan::default();
-        let mut cut = Boundary::dispatch(&entry, &plan, 0, None).unwrap();
+        let mut cut = Boundary::dispatch(&entry, &plan, None).unwrap();
         for marker in [Value::text("old"), Value::text("other")] {
             let mut arm = entry.clone();
             arm.stack[0].pc = 1;
@@ -1563,7 +1598,7 @@ mod tests {
     fn compacted_edges_keep_the_post_store_and_remain_forward() {
         let (entry, _) = dispatch_caller();
         let mut plan = Plan::default();
-        let mut cut = Boundary::dispatch(&entry, &plan, 0, None).unwrap();
+        let mut cut = Boundary::dispatch(&entry, &plan, None).unwrap();
         let key = Value::text("mark");
         let mut sources = Vec::new();
         for n in 0..ARRIVAL_LIMIT + 4 {
@@ -1600,7 +1635,7 @@ mod tests {
             json!({"pc": 2, "op": "RETNIL"}), json!({"pc": 3, "op": "RETTRUE"}),
         ]);
         let mut plan = Plan::default();
-        let mut cut = Boundary::dispatch(&entry, &plan, 0, None).unwrap();
+        let mut cut = Boundary::dispatch(&entry, &plan, None).unwrap();
         let key = Value::text("mark");
         for truth in [true, false] {
             let mut arm = entry.clone();
@@ -1628,7 +1663,7 @@ mod tests {
             "kind": "Array", "class": "Array", "elements": []
         }));
         let mut plan = Plan::default();
-        let mut boundary = Boundary::dispatch(&entry, &plan, 0, None).unwrap();
+        let mut boundary = Boundary::dispatch(&entry, &plan, None).unwrap();
         let saved = Value::Saved(9);
         let mut paths = Vec::new();
         for index in 0..5 {
@@ -1723,7 +1758,7 @@ mod tests {
             json!({"pc": 2, "op": "RETURN", "args": [1]}),
         ]);
         let mut plan = Plan::default();
-        let mut cut = Boundary::capture(&entry, &plan, 0, 1, Kind::Graph, true).unwrap();
+        let mut cut = Boundary::capture(&entry, &plan, 1, Kind::Graph, true).unwrap();
         let mut arena = entry.expressions.borrow_mut();
         let input = arena.fresh(Expr::Field(b"input".to_vec()), Types::BYTES);
         let snapshot = arena.fresh(Expr::Snapshot { event: 1, value: input, frozen: false, ascii: false }, Types::BYTES);
@@ -1802,7 +1837,7 @@ mod tests {
         frame.flow = Rc::new(crate::flow::Flow::decode(&frame.record));
         for (target, expected) in [(4, 2), (6, 1)] {
             let mut plan = Plan::default();
-            let mut cut = Boundary::capture(&entry, &plan, 0, target, Kind::Graph, true).unwrap();
+            let mut cut = Boundary::capture(&entry, &plan, target, Kind::Graph, true).unwrap();
             for handled in [false, true] {
                 let mut arm = entry.clone();
                 arm.stack[0].pc = target;
@@ -1826,7 +1861,7 @@ mod tests {
         let (right, state) = state.allocate("Box", "Instance", Default::default(), vec![]);
         entry.state = state;
         let mut plan = Plan::default();
-        let mut cut = Boundary::dispatch(&entry, &plan, 0, None).unwrap();
+        let mut cut = Boundary::dispatch(&entry, &plan, None).unwrap();
         for object in [left.clone(), right.clone()] {
             let mut arm = entry.clone();
             arm.stack[0].pc = 1;
@@ -1859,7 +1894,7 @@ mod tests {
             json!({"pc": 4, "op": "RETURN", "args": [2]}),
         ]);
         let mut plan = Plan::default();
-        let mut cut = Boundary::dispatch(&entry, &plan, 0, None).unwrap();
+        let mut cut = Boundary::dispatch(&entry, &plan, None).unwrap();
         let input = entry.expressions.borrow_mut().fresh(Expr::Field(b"flag".to_vec()), Types::OPTIONAL_BYTES);
         for flag in [input, Value::Bool(true)] {
             let mut arm = entry.clone();
@@ -1886,7 +1921,7 @@ mod tests {
             json!({"pc": 5, "op": "RETNIL"}),
         ]);
         let mut plan = Plan::default();
-        let mut cut = Boundary::dispatch(&entry, &plan, 0, None).unwrap();
+        let mut cut = Boundary::dispatch(&entry, &plan, None).unwrap();
         for flag in [false, true] {
             let mut arm = entry.clone();
             arm.stack[0].pc = 1;
@@ -1916,7 +1951,7 @@ mod tests {
         let (mut machine, _) = dispatch_caller_with_tail(vec![
             json!({"pc": 1, "op": "RETNIL"}), json!({"pc": 2, "op": "RETTRUE"}),
         ]);
-        let boundary = Boundary::dispatch(&machine, &Plan::default(), 0, None).unwrap();
+        let boundary = Boundary::dispatch(&machine, &Plan::default(), None).unwrap();
         assert_eq!(boundary.stop(&machine), Some(1));
         machine.stack[0].pc = 2;
         assert_eq!(boundary.stop(&machine), None);
@@ -1935,7 +1970,7 @@ mod tests {
         let key = Key::new(&machine.expressions.borrow(), &literal);
         let hash = machine.expressions.borrow_mut().fresh(
             Expr::CollectionSlot { event: 0, values: None }, Types::HASH);
-        let mut boundary = Boundary::dispatch(&machine, &plan, 0, None).unwrap();
+        let mut boundary = Boundary::dispatch(&machine, &plan, None).unwrap();
         for value in [Value::text("first"), Value::int(2)] {
             let mut arm = machine.clone();
             arm.stack[0].pc = 1;
@@ -1976,7 +2011,7 @@ mod tests {
         machine.iterator_hash_reads.observe(hash.clone(), key.clone(), false, value.clone());
         let mut plan = Plan::default();
         plan.expressions = machine.expressions.clone();
-        let mut boundary = Boundary::dispatch(&machine, &plan, 0, None).unwrap();
+        let mut boundary = Boundary::dispatch(&machine, &plan, None).unwrap();
         let mut present = machine.clone();
         let test = crate::symbolic::condition(&present, &value, false);
         crate::symbolic::refine(&mut present, &value, &test, false, true);
@@ -2019,7 +2054,7 @@ mod tests {
         };
         machine.state.assume(request.clone(), true);
         machine.state.assume(changed.clone(), true);
-        let boundary = Boundary::dispatch(&machine, &Plan::default(), 0, None).unwrap();
+        let boundary = Boundary::dispatch(&machine, &Plan::default(), None).unwrap();
         machine.stack[0].pc = 1;
         let projected = boundary.project(&machine, JoinEffects::Writes, &Default::default(),
             &mut Default::default()).unwrap();
@@ -2042,7 +2077,7 @@ mod tests {
         let test = machine.expressions.borrow_mut().fresh(Expr::Field(b"X".to_vec()), Types::BOOL);
         let mut plan = Plan::default();
         plan.expressions = machine.expressions.clone();
-        let mut boundary = Boundary::dispatch(&machine, &plan, 0, None).unwrap();
+        let mut boundary = Boundary::dispatch(&machine, &plan, None).unwrap();
         for outcome in [Some(true), Some(false), None] {
             let mut arm = machine.clone();
             arm.stack[0].pc = 1;
@@ -2082,7 +2117,7 @@ mod tests {
             next: NodeId(1),
         }));
         let branch = plan.push(Node::Response);
-        let mut boundary = Boundary::dispatch(&machine, &plan, 0, None).unwrap();
+        let mut boundary = Boundary::dispatch(&machine, &plan, None).unwrap();
         let mut arms = Vec::new();
         for read_first in [true, false] {
             let mut arm = machine.clone();
@@ -2133,7 +2168,7 @@ mod tests {
         let (machine, attempts) = dispatch_caller();
         let mut plan = Plan::default();
         plan.expressions = machine.expressions.clone();
-        let mut boundary = Boundary::dispatch(&machine, &plan, 0, None).unwrap();
+        let mut boundary = Boundary::dispatch(&machine, &plan, None).unwrap();
         let mut arrivals = Vec::new();
         for item in [Value::int(7), Value::int(9)] {
             let mut arena = machine.expressions.borrow_mut();

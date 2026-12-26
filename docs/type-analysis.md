@@ -605,6 +605,40 @@ In `factory.build(text).label`, the intermediate object can have a different cla
 
 For `@part = nil` followed by `@part = s if s && s.size > 0`, [src/local_join.rs](../src/local_join.rs) can join paths that differ only in the values of existing fields. A conditional expression selects the original string or `nil`. If the assignment also supplies the result, both uses share that value. Creating a field on just one path prevents this join because `instance_variable_defined?` could distinguish the two paths.
 
+### When to resume a path
+
+The [scheduler](../src/symbolic/scheduler.rs) gives each pending join a queue. In a group of paths returning to the same caller, a split can put its new arms behind siblings that are already waiting. When the queue grows, it drains a subtree first. An inner group releases its results to the enclosing group when its producers finish, including those that raise or return elsewhere. The scheduler changes the order of analysis. Each execution still observes Ruby effects in program order.
+
+```ruby
+accepted = permitted?(input)
+record_attempt
+return unless accepted
+serve
+```
+
+Several branches of `permitted?` might return `true`. If inline analysis cannot join them inside that method, it can collect the returns in the caller. Before delaying a use beyond an immediate test, the [control-flow analysis](../src/block_flow.rs) checks that at least two arms can return normally without a common meeting in the callee. It follows copies of the result to a common first use on normal paths. It stops looking across loops, changes of exception region or paths that bypass that use. A dead result permits a meeting immediately after the call. For an ordinary value use such as addition, the scheduler collects paths that already stop there. It leaves an operation that combines several instructions intact. In separately analyzed functions the analyzer keeps paths separate if the caller reuses a dynamic argument whose type or encoding the guard may have refined.
+
+In this example each path still runs `record_attempt`. If its effects and the other live values are indistinguishable on all successful paths, the analyzer only needs to process `serve` once. A full return buffer can combine equivalent states before later paths arrive. Incompatible states can continue separately. Exceptions follow the original `rescue` and `ensure` paths. A waiting handler tracks the oldest pending sibling that can reach it. Work issued since that sibling must finish before the handler resumes, even if the order of the queue changes.
+
+The [decision queue](../src/symbolic/scheduler/decisions.rs) can also wait before expanding a conditional in a method reached from distinct sends. Consider a test of `ok` inside `decide`.
+
+```ruby
+answer = if cached
+  decide(ok, default: fallback)
+else
+  record_miss
+  decide(ok, default: fallback)
+end
+```
+
+The first path can pause before creating either arm of the test. The scheduler gives a caller that could supply another input a chance to run first. An input can carry inner joins that have received no arrivals. When the queue fills, further paths proceed independently.
+
+The instruction identifies candidates. The analyzer first compares stacks of equal depth with matching frames and result destinations. If the predicate, return points, live values, reachable objects and exception state agree, it expands the branch once. `record_miss` stays on its original path. If later code can observe its writes, the stores are distinct.
+
+In the `CHIBURU_NATIVE_ANALYSIS_PROFILE` report, `passes[].scheduler` records the largest ready queue in a group (`peak_ready_per_group`), splits queued behind siblings (`sibling_batches`) and group releases with several arrivals (`reductions`). Compare `inputs` and `outputs` at those releases to see how many paths continue separately.
+
+For decisions collected before a split, compare `wave_inputs` with the number of representatives in `wave_outputs`. `shared_activations` counts inputs shared across distinct invocations and `shared_call_sites` counts those shared across different instruction positions in the stack. The `different_test`, `different_control`, `different_registers` and `different_state` counters classify failed comparisons. Of the predicate mismatches, `different_test_definition` counts comparisons of dynamic tests whose expression definitions, including their operands, differ. Identical definitions can still refer to independent inputs. One input can be compared with several representatives.
+
 ### Partitioning paths by what the continuation observes
 
 ```ruby
@@ -620,8 +654,6 @@ finish
 [src/effect_join.rs](../src/effect_join.rs) collects paths at the same resume point in one activation. Each path retains its own host calls and writes. The analyzer decides how many versions of the remaining Ruby code it needs. If the next branch already has a known outcome, it first groups paths by destination.
 
 Consider an expensive operation after `return if a && b`. When `a` is false, Ruby skips `b`. The analyzer holds that path at the start of the operation, where it can meet the path that evaluated `b` and found it false. A path that found `b` true still returns to the caller.
-
-In `return unless permitted?(input)`, several branches of `permitted?` might return `true`. When inline analysis forks and finds no common successor for all branches in that method, it can collect normal returns in the caller. It looks past methods that immediately return to find a branch that directly tests the result. In separately analyzed functions it skips this join when the caller reads a dynamic input again, preserving type and encoding information specific to each path. Only paths with identical live values and observable state share the continuation. If nothing later can tell which condition passed, the analyzer can process the next check once. Exceptions still follow the original `rescue` and `ensure` paths.
 
 1. [Backward register liveness](../src/frame_liveness.rs) includes reads by closures and exception handlers. In this example, every path overwrites `@item` before observing its previous value. An ordinary mutable instance can therefore discard the difference. An intervening read or call, a potentially frozen receiver or a shared cell requires keeping the original binding.
 2. The analyzer intersects observations of arrays and hashes and follows the [references needed at resumption](../src/handler_flow.rs) through the [object graph](../src/state.rs). It preserves identities present on entry, callers, aliases, pending exceptions and transfer targets. A restored closure frame or snapshot string can be omitted when its initial state is intact and no reference survives. The string check covers bytes, encoding, frozen status, mutation and retention by callees.

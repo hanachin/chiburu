@@ -125,7 +125,33 @@ impl JoinIdentityChecks {
     }
 }
 
+#[derive(Default, serde::Serialize)]
+pub(crate) struct Scheduling {
+    pub(crate) peak_ready_per_group: usize,
+    pub(crate) sibling_batches: usize,
+    pub(crate) parked: usize,
+    pub(crate) outer_inputs: usize,
+    pub(crate) crossed_boundaries: usize,
+    pub(crate) waves: usize,
+    pub(crate) wave_inputs: usize,
+    pub(crate) wave_outputs: usize,
+    pub(crate) same_site: usize,
+    pub(crate) distinct_activations: usize,
+    pub(crate) shared_activations: usize,
+    pub(crate) shared_call_sites: usize,
+    // Failed comparisons, not unique inputs. An input can try several groups.
+    pub(crate) different_test: usize,
+    pub(crate) different_test_definition: usize,
+    pub(crate) different_control: usize,
+    pub(crate) different_registers: usize,
+    pub(crate) different_state: usize,
+    pub(crate) reductions: usize,
+    pub(crate) inputs: usize,
+    pub(crate) outputs: usize,
+}
+
 pub(crate) struct Profile {
+    pub(crate) scheduling: Scheduling,
     pub(crate) join_identity_checks: JoinIdentityChecks,
     pub(crate) census: Option<crate::branch_census::Census>,
     pub(crate) shapes: Option<Rc<RefCell<crate::observed_shapes::Method>>>,
@@ -172,6 +198,7 @@ impl Profile {
             version_reasons: BTreeMap::new(),
             join_examples: Vec::new(),
             join_probe_visits: 0,
+            scheduling: Default::default(),
             join_identity_checks: Default::default(),
             inlined_getters: 0,
             source_summary_hits: 0,
@@ -206,7 +233,7 @@ impl Profile {
         *self.join_decisions.entry(outcome).or_default() += 1;
         if matches!(outcome, "joined_effects" | "joined_values" | "conditional_array_replacement"
             | "joined_dispatch_effects" | "joined_dispatch_values"
-            | "joined_values_after_writes" | "joined_caller_state" | "joined_caller_values")
+            | "joined_return_state" | "joined_pending_decision" | "joined_values_after_writes" | "joined_caller_state" | "joined_caller_values")
         {
             *self.shared_continuations.entry((site.0, site.1, outcome)).or_default() += 1;
         }
@@ -291,6 +318,7 @@ impl Profile {
                 json!({"irep":id,"method":name(id),"index":index,"kind":kind,"count":n})).collect::<Vec<_>>(),
             "join_decisions": self.join_decisions, "join_probe_visits": self.join_probe_visits,
             "join_identity_checks": self.join_identity_checks,
+            "scheduler": self.scheduling,
         });
         if let Some((methods, names)) = self.run.methods.as_ref().zip(self.run.names.as_ref()) {
             row["method_reanalysis"] = json!(methods.borrow().report(names));

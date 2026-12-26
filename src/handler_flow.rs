@@ -30,6 +30,19 @@ impl Point {
         Self { owner: frame.identity.clone(), handler, index: frame.pc, handled }
     }
 
+    // A sibling can still raise through a nested call. Use the owning
+    // activation and protection interval, independent of dequeue order.
+    fn reachable(&self, owner: &Machine, sibling: &Machine) -> bool {
+        let depth = owner.stack.len();
+        let Some(frame) = sibling.stack.get(depth - 1)
+            .filter(|f| Rc::ptr_eq(&f.identity, &self.owner)) else { return false };
+        let protected = &frame.record.catch_handlers[self.handler];
+        (sibling.stack.len() == depth && sibling.handler_arrival == Some(self.handler))
+            || (!frame.handled.contains(&self.handler)
+                && frame.record.instructions.get(frame.pc).is_some_and(|row|
+                    (protected.begin..protected.end).contains(&row.pc)))
+    }
+
     fn same(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.owner, &other.owner)
             && (self.handler, self.index, &self.handled) == (other.handler, other.index, &other.handled)
@@ -39,7 +52,7 @@ impl Point {
 struct Arrival {
     slot: NodeId,
     point: Point,
-    floor: usize,
+    producer: u64,
     machine: Machine,
     projected: OnceCell<Option<Box<Machine>>>,
 }
@@ -71,63 +84,43 @@ impl Arrival {
 pub(crate) struct Queue(Vec<Arrival>);
 
 impl Queue {
-    pub(crate) fn suspension_floor(
-        &self,
-        machine: &Machine,
-        handler: usize,
-        work: &[(NodeId, Machine)],
-        base: usize,
-    ) -> Option<usize> {
-        if self.0.len() >= PENDING_LIMIT {
-            return None;
-        }
-        let frame = machine.stack.last().unwrap();
-        let depth = machine.stack.len();
+    pub(crate) fn is_empty(&self) -> bool { self.0.is_empty() }
+
+    // Remember the oldest protected sibling. Its successors may leave
+    // the interval and unwind back through another handler. Wait for that
+    // generation to drain, even if its jobs rotate through the queue.
+    pub(crate) fn producer<'a>(
+        &self, machine: &Machine, handler: usize, siblings: impl Iterator<Item = (u64, &'a Machine)>,
+    ) -> Option<u64> {
+        if self.0.len() >= PENDING_LIMIT || machine.stack.is_empty() { return None; }
         let point = Point::new(machine, handler);
-        let protected = &frame.record.catch_handlers[handler];
-        let pending = self.0.iter().filter(|arrival| arrival.point.same(&point))
-            .map(|arrival| arrival.floor).min();
-        let siblings = work.iter().enumerate().rev().take(SIBLING_SCAN_LIMIT)
-            .take_while(|(index, _)| *index >= base)
-            .filter(|(_, (_, sibling))| {
-                // An error may unwind out of a callee into this activation.
-                // Its owning frame keeps the protected call-site cursor.
-                let Some(other) = sibling.stack.get(depth - 1).filter(|other| {
-                    Rc::ptr_eq(&other.identity, &frame.identity)
-                }) else {
-                    return false;
-                };
-                (sibling.stack.len() == depth && sibling.handler_arrival == Some(handler))
-                    || (!other.handled.contains(&handler)
-                        && other
-                            .record
-                            .instructions
-                            .get(other.pc)
-                            .is_some_and(|ins| (protected.begin..protected.end).contains(&ins.pc)))
-            })
-            .map(|(index, _)| index)
-            .last();
-        pending.into_iter().chain(siblings).min()
+        let pending = self.0.iter().filter(|arrival| arrival.point.same(&point)).map(|a| a.producer);
+        let reachable = siblings.take(SIBLING_SCAN_LIMIT)
+            .filter(|(_, sibling)| point.reachable(machine, sibling)).map(|(ticket, _)| ticket);
+        pending.chain(reachable).min()
     }
 
-    pub(crate) fn suspend(&mut self, slot: NodeId, handler: usize, floor: usize, machine: Machine) {
+    pub(crate) fn suspend(&mut self, slot: NodeId, handler: usize, producer: u64, machine: Machine) {
         let point = Point::new(&machine, handler);
-        for arrival in self.0.iter_mut().filter(|arrival| arrival.point.same(&point)) {
-            arrival.floor = arrival.floor.min(floor);
-        }
-        self.0.push(Arrival { slot, point, floor, machine, projected: OnceCell::new() });
+        for a in self.0.iter_mut().filter(|a| a.point.same(&point)) { a.producer = producer; }
+        self.0.push(Arrival { slot, point, producer, machine, projected: OnceCell::new() });
     }
 
-    pub(crate) fn resume(&mut self, plan: &mut Plan, work: usize) -> Option<(NodeId, Machine)> {
-        let (index, _) = self.0.iter().enumerate().filter(|(_, arrival)| work <= arrival.floor)
+    pub(crate) fn resume(
+        &mut self, plan: &mut Plan, ready: impl Iterator<Item = u64>,
+    ) -> Option<(NodeId, Machine)> {
+        if self.0.is_empty() { return None; }
+        let newest = ready.max();
+        let (index, _) = self.0.iter().enumerate()
+            .filter(|(_, arrival)| newest.is_none_or(|ticket| ticket < arrival.producer))
             .min_by(|(_, left), (_, right)| {
-            // A suspended callee's handler can still unwind to a caller.
-            let key = |arrival: &Arrival| (std::cmp::Reverse(arrival.machine.stack.len()),
-                arrival.point.handled.len(), arrival.point.index);
-            key(left).cmp(&key(right))
-                .then_with(|| left.point.handled.cmp(&right.point.handled))
-                .then_with(|| left.slot.0.cmp(&right.slot.0))
-        })?;
+                // A suspended callee's handler can still unwind to a caller.
+                let key = |arrival: &Arrival| (std::cmp::Reverse(arrival.machine.stack.len()),
+                    arrival.point.handled.len(), arrival.point.index);
+                key(left).cmp(&key(right))
+                    .then_with(|| left.point.handled.cmp(&right.point.handled))
+                    .then_with(|| left.slot.0.cmp(&right.slot.0))
+            })?;
         // Both phi builders need a detachable pending exception. No
         // partition of these arrivals can change the anchor's frame.
         if exception_phi::detachable(&self.0[index].machine) {
@@ -425,11 +418,24 @@ mod tests {
         owner.stack[0].handled.insert(0);
         owner.handler_arrival = Some(0);
         let queue = Queue::default();
-        assert_eq!(queue.suspension_floor(&owner, 0, &[(NodeId(0), sibling.clone())], 0), Some(0));
-        assert_eq!(queue.suspension_floor(&owner, 0, &[(NodeId(0), sibling.clone())], 1), None);
+        assert_eq!(queue.producer(&owner, 0, [(3, &sibling), (1, &sibling)].into_iter()), Some(1));
+        assert_eq!(queue.producer(&owner, 0, std::iter::empty()), None);
 
         sibling.stack[0].pc = 1;
-        assert_eq!(queue.suspension_floor(&owner, 0, &[(NodeId(0), sibling)], 0), None);
+        assert_eq!(queue.producer(&owner, 0, [(1, &sibling)].into_iter()), None);
+    }
+
+    #[test]
+    fn a_rotated_queue_waits_for_descendants_but_not_older_work() {
+        let (mut machine, _) = at_protected_method();
+        machine.stack[0].pc = 2;
+        machine.stack[0].handled.insert(0);
+        let mut queue = Queue::default();
+        let mut plan = Plan::default();
+        queue.suspend(NodeId(0), 0, 4, machine);
+        assert!(queue.resume(&mut plan, [2, 4, 1].into_iter()).is_none());
+        assert!(queue.resume(&mut plan, [5, 1, 2].into_iter()).is_none());
+        assert_eq!(queue.resume(&mut plan, [2, 1].into_iter()).unwrap().0, NodeId(0));
     }
 
     #[test]
@@ -443,7 +449,7 @@ mod tests {
         queue.suspend(NodeId(0), 0, 1, machine.clone());
         let frame = machine.stack[0].frame.clone();
         machine.state = machine.state.write(&frame, "retained", temporary.clone()).unwrap();
-        queue.suspend(NodeId(1), 0, 0, machine);
+        queue.suspend(NodeId(1), 0, 1, machine);
 
         let mut scan = crate::reference_scan::Scan::default();
         let first = queue.0[0].join_input(&mut scan);
@@ -475,19 +481,19 @@ mod tests {
         let mut right = left.clone();
         right.array_facts.lasts.insert(array.clone(), Value::int(5));
         let mut queue = Queue::default();
-        queue.suspend(NodeId(0), 0, 0, left.clone());
-        queue.suspend(NodeId(1), 0, 0, right.clone());
+        queue.suspend(NodeId(0), 0, 1, left.clone());
+        queue.suspend(NodeId(1), 0, 1, right.clone());
         let joined = share(&queue.0[1], &queue.0[0]).unwrap();
         assert!(joined.array_facts.lasts.is_empty());
         assert_eq!(joined.iterator_hash_reads.get(&hash, &key, true), Some(&Value::Bool(true)));
 
         left.iterator_hash_reads.clear();
-        queue.suspend(NodeId(2), 0, 0, left);
+        queue.suspend(NodeId(2), 0, 1, left);
         let joined = share(&queue.0[1], &queue.0[2]).unwrap();
         assert!(joined.iterator_hash_reads.get(&hash, &key, true).is_none());
 
         right.state.env.insert(Value::text("k"), Value::text("changed"));
-        queue.suspend(NodeId(3), 0, 0, right);
+        queue.suspend(NodeId(3), 0, 1, right);
         assert!(share(&queue.0[2], &queue.0[3]).is_none());
     }
 
@@ -500,15 +506,15 @@ mod tests {
         let (temporary, expanded) = right.state.allocate("Array", "Array", Default::default(), vec![]);
         right.state = expanded;
         let mut queue = Queue::default();
-        queue.suspend(NodeId(0), 0, 0, left);
-        queue.suspend(NodeId(1), 0, 0, right.clone());
+        queue.suspend(NodeId(0), 0, 1, left);
+        queue.suspend(NodeId(1), 0, 1, right.clone());
         let joined = share(&queue.0[0], &queue.0[1]).expect("dead temporary must not split the handler");
         assert!(joined.state.object(&temporary).is_err());
         assert_eq!(joined.state.next_id, right.state.next_id);
 
         let frame = right.stack[0].frame.clone();
         right.state = right.state.write(&frame, "retained", temporary).unwrap();
-        queue.suspend(NodeId(2), 0, 0, right);
+        queue.suspend(NodeId(2), 0, 1, right);
         assert!(share(&queue.0[0], &queue.0[2]).is_none());
     }
 

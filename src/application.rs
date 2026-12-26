@@ -476,7 +476,7 @@ mod reference_join_tests {
             })?;
             let mut plan = Plan::default();
             plan.expressions = entry.expressions.clone();
-            let mut join = Boundary::dispatch(&entry, &plan, 0, None).expect("forward send boundary");
+            let mut join = Boundary::dispatch(&entry, &plan, None).expect("forward send boundary");
             for types in [Types::ARRAY, Types::HASH] {
                 let mut arm = entry.clone();
                 let mut arena = entry.expressions.borrow_mut();

@@ -10,6 +10,8 @@ module StaticSourceAnalysisChecks
     check_conditional_fields
     check_request_readers
     check_inline_returns
+    check_return_consumers
+    check_pending_decisions
     check_string_identity
     check_uri
     check_uri_delegation
@@ -172,13 +174,15 @@ module StaticSourceAnalysisChecks
     keys = %w[A B C D E].map { |letter| "HTTP_X_#{letter}" }
     allowed = keys.to_h { |key| [key, 'open'] }
     cases = [{}, allowed, allowed.transform_values { 'other' }, *keys.map { |key| allowed.merge(key => 'stop') }]
-    guards = <<~'RUBY'
+    predicate = <<~'RUBY'
       def permitted?(input, allow:, other:)
         return true if input == allow
         return true if input == other
         return false if input == 'stop'
         true
       end
+    RUBY
+    guards = predicate + <<~'RUBY'
       def call(env)
         return [403, {}, ['a']] unless permitted?(env['HTTP_X_A'], allow: 'open', other: 'other')
         return [403, {}, ['b']] unless permitted?(env['HTTP_X_B'], allow: 'open', other: 'other')
@@ -191,6 +195,50 @@ module StaticSourceAnalysisChecks
     StaticRackChecks.compare('inline-guard-returns', cases, oracle: :cruby, release_adapter: true, body: guards) do |manifest|
       work = manifest.fetch('native_admission').fetch('work')
       raise "duplicated guard suffix: #{work}" if work.fetch('branch_forks') > keys.size * 5
+    end
+
+    # The value survives a call and an update. Make both the order and
+    # number of updates observable, including on early failures.
+    checks = keys.map do |key|
+      <<~RUBY
+        accepted = permitted?(env['#{key}'], allow: 'open', other: 'other')
+        count += env['QUERY_STRING'].bytesize + 1
+        return [403, {}, ['#{key}', count.to_s]] unless accepted
+      RUBY
+    end
+    delayed = predicate + <<~RUBY
+      def call(env)
+        count = 0
+        #{checks.join}
+        [200, {}, ['done', count.to_s]]
+      end
+    RUBY
+    delayed_cases = cases.map { |env| env.merge('QUERY_STRING' => 'abc') }
+    StaticRackChecks.compare('saved-guard-returns', delayed_cases, oracle: :cruby, release_adapter: true, body: delayed) do |manifest|
+      work = manifest.fetch('native_admission').fetch('work')
+      raise "duplicated saved guards: #{work}" if work.fetch('instruction_visits') > 500
+    end
+
+    # The number of compatible early exits exceeds the arrival buffer.
+    # Exercise returns on both sides of a partial reduction and the late
+    # failing path, including the second guard after an early success.
+    alternatives = 24.times.map { |i| "return true if text == 'v#{i}'" }.join("\n    ")
+    pairs = [%w[v0 v23], %w[v17 stop], %w[stop v1], %w[v23 other], %w[other stop]]
+    rows = pairs.map { |a, b| { 'HTTP_X_A' => a, 'HTTP_X_B' => b } }
+    StaticRackChecks.compare('wide-guard-returns', rows, oracle: :cruby, release_adapter: true, body: <<~RUBY) do |manifest|
+      def permitted?(text, reject:)
+        #{alternatives}
+        return false if text == reject
+        true
+      end
+      def call(env)
+        return [403, {}, ['a']] unless permitted?(env['HTTP_X_A'], reject: 'stop')
+        return [403, {}, ['b']] unless permitted?(env['HTTP_X_B'], reject: 'stop')
+        [200, {}, ['ok']]
+      end
+    RUBY
+      work = manifest.fetch('native_admission').fetch('work')
+      raise "duplicated wide guards: #{work}" if work.fetch('branch_forks') > 100
     end
 
     # The same split inside a separately analyzed method can exhaust the
@@ -227,6 +275,112 @@ module StaticSourceAnalysisChecks
         [200, {}, [result.to_s, @value]]
       rescue ArgumentError
         [400, {}, [@value]]
+      end
+    RUBY
+  end
+
+  def check_return_consumers
+    # An unused value can still raise. A value consumed by arithmetic can
+    # share an ordinary stop without breaking up an optimized instruction.
+    keys = %w[A B C D E].map { |letter| "HTTP_X_#{letter}" }
+    calls = keys.map { |key| "points(env['#{key}'], fallback: 1)" }
+    cases = [{}, keys.to_h { |key| [key, 'yes'] }, { 'HTTP_X_B' => 'also' },
+             { 'HTTP_X_E' => 'error' }, { 'HTTP_X_BAD' => 'error' }]
+    StaticRackChecks.compare('return-consumers', cases, oracle: :cruby, release_adapter: true, body: <<~RUBY) do |manifest|
+      def points(text, fallback:)
+        return 1 if text == 'yes'
+        return 1 if text == 'also'
+        raise ArgumentError if text == 'error'
+        fallback
+      end
+      def call(env)
+        total = 0
+        points(env['HTTP_X_BAD'], fallback: 0)
+        #{calls.map { |call| "total += #{call}" }.join("\n")}
+        [200, {}, [total.to_s]]
+      rescue ArgumentError
+        [400, {}, [total.to_s]]
+      end
+    RUBY
+      work = manifest.fetch('native_admission').fetch('work')
+      raise "duplicated arithmetic consumers: #{work}" if work.fetch('instruction_visits') > 500
+    end
+  end
+
+  def check_pending_decisions
+    routes = [{}, { 'HTTP_X_A' => 'a' }, { 'HTTP_X_B' => 'b' }, { 'HTTP_X_C' => 'c' }]
+    cases = routes.product(%w[yes no]).map { |route, text| route.merge('QUERY_STRING' => text) }
+    # A deeper elsif can still reach the first callee. Keep the input open
+    # until the remaining callers have had a chance to supply their values.
+    StaticRackChecks.compare('pending-decisions', cases, oracle: :cruby, release_adapter: true,
+                             join: 'joined_pending_decision', body: <<~'RUBY') do |manifest|
+      def decide(test, default:)
+        return 'accept' if test
+        default
+      end
+      def call(env)
+        test = env['QUERY_STRING'] == 'yes'
+        fallback = 'reject'
+        answer = if env['HTTP_X_A'] == 'a'
+          decide(test, default: fallback)
+        elsif env['HTTP_X_B'] == 'b'
+          decide(test, default: fallback)
+        elsif env['HTTP_X_C'] == 'c'
+          decide(test, default: fallback)
+        else
+          decide(test, default: fallback)
+        end
+        [200, {}, [answer]]
+      end
+    RUBY
+      work = manifest.fetch('native_admission').fetch('work')
+      raise "repeated callee split: #{work}" if work.fetch('branch_forks') > 4
+    end
+
+    StaticRackChecks.compare('forwarded-decisions', cases.first(4), oracle: :cruby, release_adapter: true,
+                             join: 'joined_pending_decision', body: <<~'RUBY')
+      def choose(test, fallback:)
+        return 'pass' if test
+        fallback
+      end
+      def left(test, fallback:)
+        choose(test, fallback: fallback)
+      end
+      def right(test, fallback:)
+        choose(test, fallback: fallback)
+      end
+      def call(env)
+        test = env['QUERY_STRING'] == 'yes'
+        fallback = 'reject'
+        answer = if env['HTTP_X_A'] == 'a'
+          left(test, fallback: fallback)
+        else
+          right(test, fallback: fallback)
+        end
+        [200, {}, [answer]]
+      end
+    RUBY
+
+    # The same instruction and condition do not identify a continuation.
+    # Both the normal result and the rescue must observe the right write.
+    StaticRackChecks.compare('observable-decisions', cases.first(4), oracle: :cruby, release_adapter: true,
+                             body: <<~'RUBY')
+      def choose(test, fallback:)
+        raise ArgumentError if test
+        fallback
+      end
+      def call(env)
+        test = env['QUERY_STRING'] == 'yes'
+        answer = if env['HTTP_X_A'] == 'a'
+          @label = 'first'
+          choose(test, fallback: 'a')
+        else
+          @label = 'second'
+          choose(test, fallback: 'b')
+        end
+        [200, {}, [@label, answer]]
+      rescue ArgumentError
+        [400, {}, [@label]]
       end
     RUBY
   end

@@ -1,4 +1,5 @@
 //! Static work queue. Its input contains symbols and type domains, never requests.
+mod scheduler;
 use crate::return_region::{self, Region, Target};
 use crate::{
     analysis_limits::{self, Branches, DiscoveryEdge},
@@ -787,66 +788,22 @@ pub(crate) fn analyze_work(
         });
     let shapes = entry_queue.then(|| profile.as_ref()?.shapes.clone()).flatten();
     let _shape_scope = shapes.as_ref().map(crate::observed_shapes::Method::scope);
-    let mut measured_cuts = Vec::new();
     let mut entering_loop = initial.source_loop.is_some();
-    let base_depth = initial.stack.len();
+    let mut schedule = scheduler::Scheduler::new(initial.stack.len(), entry_queue, native_queue);
+    schedule.collect(&initial);
     let mut work = vec![(root, initial)];
     let placeholder = || Node::Response;
-    let mut handlers = crate::handler_flow::Queue::default();
-    const EFFECT_DEPTH_LIMIT: usize = 16;
     // Only a committed successor can supply inputs to another proof.
     // Keep pending control joins and the effect's exceptional edges intact.
     let resume_effect = |m: &mut Machine, plan: &mut Plan, cuts: &[crate::effect_join::Boundary]| {
         let stop = cuts.iter().filter_map(|b| b.stop(m)).min();
         crate::memo_summaries::after_effect(m, stop, &mut plan.instruction_visits);
     };
-    // A raise within either arm or within an inlined callee can return
-    // through rescue. Schedule that outer meeting before the inner cut.
-    let protect = |m: &Machine, plan: &Plan, floor: usize, stop: Option<usize>,
-                   cuts: &mut Vec<crate::effect_join::Boundary>| {
-        if cuts.len() < EFFECT_DEPTH_LIMIT {
-            if let Some(boundary) = crate::effect_join::Boundary::graph(m, plan, floor, stop, true) {
-                let target = boundary.stop(m);
-                cuts.push(boundary);
-                return target.or(stop);
-            }
+    while let Some((slot, mut m, pending)) = schedule.next(&mut work, plan, profile) {
+        if let Some(test) = pending {
+            schedule.expand((slot, m), test, root, plan, &mut work, forks, profile)?;
+            continue;
         }
-        stop
-    };
-    let mut effect_boundaries: Vec<crate::effect_join::Boundary> = Vec::new();
-    loop {
-        let ready = loop {
-            let Some(boundary) = effect_boundaries.last_mut() else {
-                break handlers.resume(plan, work.len());
-            };
-            if let Some(arrival) = boundary.handlers.resume(plan, work.len()) {
-                break Some(arrival);
-            }
-            if work.len() != boundary.floor {
-                break None;
-            }
-            let depth = effect_boundaries.len();
-            let before = work.len();
-            let releasing = effect_boundaries.pop().unwrap();
-            let inputs = releasing.trial_inputs;
-            if let Some(next) = releasing.resume(plan, &mut work, profile) {
-                let owner = &work[before].1;
-                let outer = effect_boundaries.iter().filter_map(|b| b.stop(owner)).min();
-                if outer.is_none_or(|end| next.target() < end) {
-                    effect_boundaries.push(next);
-                }
-            }
-            if measured_cuts.last().is_some_and(|&(d, _, _)| d == depth) {
-                let (_, start, site) = measured_cuts.pop().unwrap();
-                let c = profile.as_mut().unwrap().census.as_mut().unwrap();
-                c.cut(site, plan.instruction_visits - start);
-                for (slot, m) in &work[before..] { c.edge("after_join", site, *slot, m); }
-            }
-            if let (Some(inputs), Some(p)) = (inputs, profile.as_mut()) {
-                p.trial_cut(inputs, work.len() - before);
-            }
-        };
-        let Some((slot, mut m)) = ready.or_else(|| work.pop()) else { break };
         let mut measured = if entry_queue {
             profile.as_mut().and_then(|p| p.census.as_mut())
                 .and_then(|c| c.begin(slot)).map(|row| (row, plan.instruction_visits))
@@ -863,24 +820,16 @@ pub(crate) fn analyze_work(
             if let Some(handler) = m.handler_arrival.take() {
                 if region.is_none() && (m.at_entry() || m.capture_iterator_backtrace) {
                     plan.handler_arrivals += 1;
-                    // A suspended unwinding path must finish within this cut.
-                    // Siblings outside it belong to a different continuation.
-                    let (queue, base) = match effect_boundaries.iter_mut().rev()
-                        .find(|boundary| boundary.contains_handler(&m))
-                    {
-                        Some(boundary) => (&mut boundary.handlers, boundary.floor),
-                        None => (&mut handlers, 0),
-                    };
-                    if let Some(floor) = queue.suspension_floor(&m, handler, &work, base) {
+                    if let Some((queue, producer)) = schedule.handler(&m, handler) {
                         if let (Some(profile), Some(frame)) = (profile.as_mut(), m.stack.last()) {
                             profile.join((frame.record.id, frame.pc), "suspended_handler", 0);
                         }
-                        queue.suspend(slot, handler, floor, m);
+                        queue.suspend(slot, handler, producer, m);
                         break;
                     }
                 }
             }
-            if let Some(join) = effect_boundaries.iter_mut().rev().find(|join| join.arrived(&m)) {
+            if let Some(join) = schedule.arrival(&m) {
                 let policy = m.block_versions;
                 join.suspend(slot, m);
                 join.compact(policy, plan, profile);
@@ -918,7 +867,7 @@ pub(crate) fn analyze_work(
             if let Some(meter) = &meter {
                 meter.borrow_mut().observe(
                     &m, plan.instruction_visits, native, plan.nodes.len(), forks.total,
-                    entry_queue.then_some(work.as_slice()),
+                    entry_queue.then_some(&|| schedule.pending()),
                 )?;
             }
             // A new binding makes the current body provisional. Collect nearby
@@ -941,7 +890,7 @@ pub(crate) fn analyze_work(
                 })).min();
             let mut pipeline_stop = region_stop;
             let mut transfer_stop = region_stop;
-            for join in &effect_boundaries {
+            for join in schedule.boundaries() {
                 if let Some(pc) = join.stop(&m) {
                     transfer_stop = Some(transfer_stop.map_or(pc, |end| end.min(pc)));
                     if !join.retry() {
@@ -1012,7 +961,7 @@ pub(crate) fn analyze_work(
                 }
                 if !actions.is_empty() {
                     let tail = append_actions(plan, slot, actions);
-                    resume_effect(&mut m, plan, &effect_boundaries);
+                    resume_effect(&mut m, plan, schedule.boundaries());
                     work.push((tail, m));
                     break;
                 }
@@ -1037,7 +986,7 @@ pub(crate) fn analyze_work(
                         completion = result;
                     }
                     if let Some(completion) = completion {
-                        if let Some(result) = unwind_returns(&mut m, completion, &effect_boundaries,
+                        if let Some(result) = unwind_returns(&mut m, completion, schedule.boundaries(),
                             region.is_none(), profile)? {
                             finish(plan, slot, m, result, &mut region)?;
                             break;
@@ -1055,7 +1004,7 @@ pub(crate) fn analyze_work(
                         }
                     }
                     if let Some(completion) = m.finish_tail_return(transfer_rid, end - 1, depth, transfer_stop)? {
-                        if let Some(result) = unwind_returns(&mut m, completion, &effect_boundaries,
+                        if let Some(result) = unwind_returns(&mut m, completion, schedule.boundaries(),
                             region.is_none(), profile)? {
                             finish(plan, slot, m, result, &mut region)?;
                             break;
@@ -1271,58 +1220,12 @@ pub(crate) fn analyze_work(
                             continue;
                         }
                     }
-                    if let Some(profile) = profile {
-                        profile.fork(site, "condition");
-                    }
-                    let transfer_stop = protect(&m, plan, work.len(), transfer_stop, &mut effect_boundaries);
-                    if effect_boundaries.len() < EFFECT_DEPTH_LIMIT {
-                        let local = crate::effect_join::Boundary::new(
-                            &m, plan, work.len(), transfer_stop,
-                        );
-                        if (entry_queue || native_queue) && local.as_ref().is_none_or(|b| !b.local_join())
-                            && effect_boundaries.len() + usize::from(local.is_some()) < EFFECT_DEPTH_LIMIT
-                        {
-                            if let Some(boundary) = crate::effect_join::Boundary::returning(
-                                &m, plan, work.len(), base_depth, &effect_boundaries, entry_queue,
-                            ) {
-                                effect_boundaries.push(boundary);
-                            }
-                        }
-                        if let Some(boundary) = local {
-                            if let Some(profile) = profile {
-                                profile.join(site, "forward_continuation_cut", 0);
-                            }
-                            if entry_queue && profile.as_ref().and_then(|p| p.census.as_ref()).is_some_and(|c| c.matches(site)) {
-                                measured_cuts.push((effect_boundaries.len()+1, plan.instruction_visits, site));
-                            }
-                            effect_boundaries.push(boundary);
-                        }
-                    }
-                    forks.expand(root, &m, 1)?;
-                    let mut yes = m.clone();
-                    let mut no = m;
-                    refine(&mut yes, &value, &test, op == JumpNil, true);
-                    refine(&mut no, &value, &test, op == JumpNil, false);
-                    yes.stack.last_mut().unwrap().pc = yes_pc;
-                    no.stack.last_mut().unwrap().pc = no_pc;
-                    let y = plan.push(placeholder());
-                    let n = plan.push(placeholder());
-                    plan.nodes[slot.0 as usize] = Node::Branch {
-                        test,
-                        yes: y,
-                        no: n,
+                    let branch = scheduler::Test {
+                        site, value, test, nil: op == JumpNil, yes: yes_pc, no: no_pc, region_stop,
                     };
-                    if entry_queue {
-                        if let Some(profile) = profile.as_mut() {
-                            profile.source_condition(site);
-                            if let Some(census) = &mut profile.census {
-                                census.edge("branch", site, y, &yes);
-                                census.edge("branch", site, n, &no);
-                            }
-                        }
+                    if let Some((job, test)) = schedule.decision((slot, m), branch, plan, profile) {
+                        schedule.expand(job, test, root, plan, &mut work, forks, profile)?;
                     }
-                    work.push((n, no));
-                    work.push((y, yes));
                     break;
                 }
             }
@@ -1421,7 +1324,7 @@ pub(crate) fn analyze_work(
             let transfer_stop = if !matches!(step, Step::Continue | Step::Complete(..) | Step::IteratorHash(..))
                 && m.stack.last().is_some_and(|f| f.pc == site.1 && !f.flow.exceptional[f.pc].is_empty())
             {
-                protect(&m, plan, work.len(), transfer_stop, &mut effect_boundaries)
+                schedule.protect(&m, plan, transfer_stop)
             } else {
                 transfer_stop
             };
@@ -1439,7 +1342,7 @@ pub(crate) fn analyze_work(
                         &mut m, site, site.1 + usize::from(reader_test || rescue_match), depth, transfer_stop, profile,
                     )?;
                     if let Some(completion) = completion {
-                        if let Some(result) = unwind_returns(&mut m, completion, &effect_boundaries,
+                        if let Some(result) = unwind_returns(&mut m, completion, schedule.boundaries(),
                             region.is_none(), profile)? {
                             finish(plan, slot, m, result, &mut region)?;
                             break;
@@ -1450,19 +1353,19 @@ pub(crate) fn analyze_work(
                     return Err("Enumerator yield outside its active producer".into());
                 }
                 Step::Call(c) => {
-                    let prior_cuts = effect_boundaries.len();
+                    let prior_cuts = schedule.boundaries().len();
                     if let Some((_, target)) = trial.filter(|(origin, _)| *origin == site) {
-                        if effect_boundaries.len() < EFFECT_DEPTH_LIMIT {
-                            if let Some(b) = crate::effect_join::Boundary::trial(&m, plan, work.len(), transfer_stop, target) {
-                                effect_boundaries.push(b);
+                        if schedule.has_room() {
+                            if let Some(b) = crate::effect_join::Boundary::trial(&m, plan, transfer_stop, target) {
+                                schedule.open(b);
                             }
                         }
                     }
-                    if effect_boundaries.len() < EFFECT_DEPTH_LIMIT {
+                    if schedule.has_room() {
                         if let Some(boundary) = crate::effect_join::Boundary::for_call(
-                            &m, &c, plan, work.len(), transfer_stop,
+                            &m, &c, plan, transfer_stop,
                         ) {
-                            effect_boundaries.push(boundary);
+                            schedule.open(boundary);
                         }
                     }
                     // Establish the source contract on the actual argument before trying
@@ -1557,13 +1460,13 @@ pub(crate) fn analyze_work(
                         caller.pc += 1;
                         if !ordered.is_empty() {
                             let tail = append_actions(plan, slot, ordered);
-                            resume_effect(&mut m, plan, &effect_boundaries);
+                            resume_effect(&mut m, plan, schedule.boundaries());
                             work.push((tail, m));
                             break;
                         }
                         if continue_source_returns {
                             // Call analysis may have added a continuation cut after transfer_stop was read.
-                            let cut = effect_boundaries[prior_cuts..].iter().filter_map(|join| join.stop(&m))
+                            let cut = schedule.boundaries()[prior_cuts..].iter().filter_map(|join| join.stop(&m))
                                 .chain(transfer_stop).min();
                             if crate::branch_reuse::adjacent(&m, site, depth, cut).is_none() { continue; }
                             let (completion, combined) = finish_adjacent(&mut m, site, site.1, depth, cut, profile)?;
@@ -1572,7 +1475,7 @@ pub(crate) fn analyze_work(
                             }
                             if let Some(completion) = completion {
                                 combined_visits(1);
-                                if let Some(result) = unwind_returns(&mut m, completion, &effect_boundaries,
+                                if let Some(result) = unwind_returns(&mut m, completion, schedule.boundaries(),
                                     region.is_none(), profile)? {
                                     finish(plan, slot, m, result, &mut region)?;
                                     break;
@@ -1620,11 +1523,11 @@ pub(crate) fn analyze_work(
                     m.enter_selected(c, crate::machine::ReturnTo::Caller, None, Some(reason))?;
                 }
                 Step::Catch(c, tag) => {
-                    if effect_boundaries.len() < EFFECT_DEPTH_LIMIT {
+                    if schedule.has_room() {
                         if let Some(boundary) = crate::effect_join::Boundary::for_catch(
-                            &m, plan, work.len(), transfer_stop,
+                            &m, plan, transfer_stop,
                         ) {
-                            effect_boundaries.push(boundary);
+                            schedule.open(boundary);
                         }
                     }
                     m.enter_with(c, crate::machine::ReturnTo::Catch(tag))?;
@@ -1693,11 +1596,11 @@ pub(crate) fn analyze_work(
                     if let Some(profile) = profile {
                         profile.fork(site, "refine");
                     }
-                    if effect_boundaries.len() < EFFECT_DEPTH_LIMIT {
+                    if schedule.has_room() {
                         if let Some(boundary) = crate::effect_join::Boundary::dispatch(
-                            &m, plan, work.len(), transfer_stop,
+                            &m, plan, transfer_stop,
                         ) {
-                            effect_boundaries.push(boundary);
+                            schedule.open(boundary);
                         }
                     }
                     forks.expand(root, &m, 1)?;
@@ -1730,7 +1633,7 @@ pub(crate) fn analyze_work(
                     } else {
                         work.push((no, m));
                     }
-                    resume_effect(&mut success, plan, &effect_boundaries);
+                    resume_effect(&mut success, plan, schedule.boundaries());
                     work.push((yes, success));
                     break;
                 }
@@ -1751,7 +1654,7 @@ pub(crate) fn analyze_work(
                             if let Some(Step::IteratorHash(action)) = continuation {
                                 let next = plan.push(placeholder());
                                 plan.nodes[slot.0 as usize] = Node::IteratorHash { action: action.into(), next };
-                                resume_effect(&mut m, plan, &effect_boundaries);
+                                resume_effect(&mut m, plan, schedule.boundaries());
                                 work.push((next, m));
                                 break;
                             }
@@ -1795,7 +1698,7 @@ pub(crate) fn analyze_work(
                     } else {
                         y
                     };
-                    resume_effect(&mut success, plan, &effect_boundaries);
+                    resume_effect(&mut success, plan, schedule.boundaries());
                     work.push((next, success));
                     break;
                 }
@@ -1936,7 +1839,7 @@ pub(crate) fn analyze_work(
                             let frame = error.stack.last_mut().ok_or("Host error continuation")?;
                             frame.registers[destination] = error_value;
                             frame.pc += 1;
-                            resume_effect(&mut error, plan, &effect_boundaries);
+                            resume_effect(&mut error, plan, schedule.boundaries());
                             work.push((n, error));
                         } else if !terminal {
                             if let Some(c) = unwind(&mut error, Completion::Raise(error_value))? {
@@ -2047,7 +1950,7 @@ pub(crate) fn analyze_work(
                             } else {
                                 work.push((no, invalid));
                             }
-                            resume_effect(&mut success, plan, &effect_boundaries);
+                            resume_effect(&mut success, plan, schedule.boundaries());
                             work.push((yes, success));
                         } else if let Some(invalid) = after_pairs {
                             schedule_after_each(plan, &mut work, y, root, success, invalid,
@@ -2058,7 +1961,7 @@ pub(crate) fn analyze_work(
                                     plan, &mut work, y, root, success, *step, forks, &mut region, &unwind,
                                 )?,
                                 None | Some(Step::Continue) => {
-                                    if direct { resume_effect(&mut success, plan, &effect_boundaries); }
+                                    if direct { resume_effect(&mut success, plan, schedule.boundaries()); }
                                     work.push((y, success));
                                 }
                                 _ => return Err("unexpected split block continuation".into()),
@@ -2071,7 +1974,7 @@ pub(crate) fn analyze_work(
                 Step::IteratorHash(action) => {
                     let next = plan.push(placeholder());
                     plan.nodes[slot.0 as usize] = Node::IteratorHash { action: action.into(), next };
-                    resume_effect(&mut m, plan, &effect_boundaries);
+                    resume_effect(&mut m, plan, schedule.boundaries());
                     work.push((next, m));
                     break;
                 }
@@ -2095,7 +1998,7 @@ pub(crate) fn analyze_work(
                     break;
                 }
                 Step::Complete(c) => {
-                    if let Some(result) = unwind_returns(&mut m, c, &effect_boundaries, region.is_none(), profile)? {
+                    if let Some(result) = unwind_returns(&mut m, c, schedule.boundaries(), region.is_none(), profile)? {
                         finish(plan, slot, m, result, &mut region)?;
                         break;
                     }
