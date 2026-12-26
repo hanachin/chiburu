@@ -92,6 +92,8 @@ Across a method call, the analyzer also checks which values the callee needs. Fo
 
 Chiburu turns the request handling plan into Wasm functions. For example, different argument types can produce several functions for one Ruby method. The compiler merges identical bodies. When only constants or other operands differ, it checks whether passing those values as arguments would save space.
 
+A method that reads the request environment can have many branches in a single specialization. To limit the size of the function the engine compiles at once, Chiburu [partitions large acyclic graphs](../src/cfg_structure.rs) into regions with one entry each. [Calls across regions](../src/recursive_wasm.rs) forward the original arguments and return the next region's result or exception. This partitioning skips bodies with loops and recursive functions that must restore temporaries on return.
+
 ```mermaid
 flowchart TD
     Plan["Plan"] -->|lower| AST["Per-function wast AST"]

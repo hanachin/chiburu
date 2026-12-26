@@ -252,18 +252,50 @@ impl Emitter<'_> {
                 _ => return Err("unsupported recursive instruction".into()),
             })
         };
-        // Keep the native continuation in one function. Lexical branches
-        // share its arguments and let temporary values stay in this activation.
+        // A request method can return directly from any continuation. A
+        // recursive frame must restore its own temporaries before returning.
         let indices: BTreeMap<_, _> = order.iter().enumerate().map(|(new, old)| (*old, new)).collect();
         let edges: Vec<Vec<_>> = order.iter().map(|id| {
             graph.edges[id].iter().map(|target| indices[target]).collect()
         }).collect();
+        let name = format!("$native{}{suffix}", function.id);
+        if let Some((parts, owners)) = function.environment.then(||
+            crate::cfg_structure::native_regions(indices[&root], &edges)).flatten()
+        {
+            let args = function.parameters.iter().map(|p| format!("(local.get $p{})", p.0)).collect::<Code>();
+            let result = if value_only { "(result i32)" } else { "(result i32 i32)" };
+            let mut bodies = Code::new();
+            let mut local = vec![0; order.len()];
+            for (i, part) in parts.iter().enumerate() {
+                for (position, &block) in part.blocks.iter().enumerate() { local[block] = position; }
+                let intra: Vec<Vec<_>> = part.blocks.iter().map(|&id| {
+                    edges[id].iter().filter(|&&dst| owners[dst] == Some(i)).map(|&dst| local[dst]).collect()
+                }).collect();
+                let steps = crate::cfg_regions::structure(0, &intra)?;
+                let transfer = |id: NodeId| {
+                    let target = indices[&(id.0 as usize)];
+                    if owners[target] == Some(i) {
+                        format!("(br $cfg{})", local[target])
+                    } else {
+                        let next = owners[target].unwrap();
+                        debug_assert_eq!(target, parts[next].blocks[0]);
+                        format!("(return (call {name}_part{next} {args}))")
+                    }
+                };
+                let mut locals = locals.to_owned();
+                let code = crate::cfg_regions::emit(&steps, |id|
+                    render(self, order[part.blocks[id]], &transfer, &mut locals, &mut globals))?;
+                let part_name = if i == 0 { name.clone() } else { format!("{name}_part{i}") };
+                bodies.push_str(&format!("(func {part_name} {signature}{result}{locals}{code} unreachable)"));
+            }
+            self.active_parameters.clear();
+            return Ok(bodies);
+        }
         let steps = crate::cfg_regions::structure(indices[&root], &edges)?;
         let transfer = |id: NodeId| format!("(br $cfg{})", indices[&(id.0 as usize)]);
         let mut locals = locals.to_owned();
         let code = crate::cfg_regions::emit(&steps, |id| render(self, order[id], &transfer, &mut locals, &mut globals))?;
         self.active_parameters.clear();
-        let name = format!("$native{}{suffix}", function.id);
         if function.environment {
             let result = if value_only { "(result i32)" } else { "(result i32 i32)" };
             return Ok(format!("(func {name} {signature}{result}{locals}{code} unreachable)"));

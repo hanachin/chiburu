@@ -41,6 +41,8 @@ try {
   await check(collection, 200, [newer, older], {
     headers: {origin, referer: origin + "/page", "sec-fetch-site": "same-origin"},
   });
+  // With no Origin, the open request environment exercises URI.parse in Ruby.
+  await check(collection, 200, [newer, older], {headers: {referer: origin + "/page?q=%26#section"}});
   await check(collection, 200, [newer, older], {headers: {"sec-fetch-site": "none"}});
   for (const headers of [
     {origin: foreign}, {origin: "null"}, {origin: foreign, referer: origin},

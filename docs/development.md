@@ -30,9 +30,10 @@ Source builds use CRuby 4.0’s experimental `Ruby::Box` feature. The Nix develo
 | Check optimization rules on bounded inputs | `rake 'check:tlc[optimizations]'` |
 | Prove cost properties under explicit assumptions | `rake check:tlaps` |
 | Articles API and Sinatra blog release builds and HTTP responses | `rake check:box_sinatra` |
+| Release builds and HTTP responses for both apps with `request_field_names` omitted | `rake check:sinatra_open_headers` |
 | Worker startup, Wasm instance sharing and request isolation | `rake check:request_gc` |
 
-Run `check:box_sinatra`, `check:request_gc`, `check:tlc` and `check:tlaps` separately from `check:regressions`. The last task requires a separate TLAPS installation. [Optimization trade-offs](optimization-models.md) shows how to check one rule and read the result.
+Run `check:box_sinatra`, `check:sinatra_open_headers`, `check:request_gc`, `check:tlc` and `check:tlaps` separately from `check:regressions`. The last task requires a separate TLAPS installation. [Optimization trade-offs](optimization-models.md) shows how to check one rule and read the result.
 
 ## Inspect build stages
 

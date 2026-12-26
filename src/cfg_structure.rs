@@ -8,6 +8,7 @@ use serde::Serialize;
 // forward scopes can keep more blocks and their edge values in one function.
 const MAX_BLOCK_DEPTH: usize = 63;
 const MAX_REGION_BLOCKS: usize = 256;
+const MAX_NATIVE_BLOCKS: usize = 4096;
 
 pub(crate) struct Function {
     pub(crate) blocks: Vec<usize>,
@@ -96,6 +97,22 @@ fn partition(
         functions[owner].blocks.push(id);
     }
     (functions, owners, local_edges)
+}
+
+/// Isolated request methods use a single activation for arguments. The
+/// temporaries that survive a transfer are already explicit in the IR.
+/// Partition only large DAGs, keeping loops in their lexical function.
+pub(crate) fn native_regions(root: usize, edges: &[Vec<usize>]) -> Option<(Vec<Function>, Vec<Option<usize>>)> {
+    if edges.len() <= MAX_NATIVE_BLOCKS { return None; }
+    let live: Vec<_> = (0..edges.len()).collect();
+    let order = reverse_postorder(root, &live, edges).ok()?;
+    if order.first() != Some(&root) { return None; }
+    let mut predecessors = vec![Vec::new(); edges.len()];
+    for (id, successors) in edges.iter().enumerate() {
+        for &next in successors { predecessors[next].push(id); }
+    }
+    let (parts, owners, _) = partition(&order, &predecessors, &vec![false; edges.len()], None);
+    Some((parts, owners))
 }
 
 fn schedule(
@@ -227,6 +244,27 @@ pub(crate) fn structure_graph(
 mod tests {
     use super::*;
     use crate::{ids::NodeId, value::Value};
+
+    #[test]
+    fn large_native_dags_split_only_at_single_entries() {
+        let mut edges: Vec<_> = (0..MAX_NATIVE_BLOCKS).map(|i| vec![i + 1]).collect();
+        edges.push(vec![]);
+        edges[0].push(MAX_REGION_BLOCKS + 3);
+        edges[1].push(MAX_NATIVE_BLOCKS);
+        let (parts, owners) = native_regions(0, &edges).unwrap();
+        assert_eq!(parts[0].blocks[0], 0);
+        assert!(parts.iter().all(|part| part.blocks.len() <= MAX_REGION_BLOCKS));
+        for (id, targets) in edges.iter().enumerate() {
+            for &dst in targets {
+                if owners[id] != owners[dst] {
+                    assert_eq!(parts[owners[dst].unwrap()].blocks[0], dst);
+                }
+            }
+        }
+        edges[MAX_NATIVE_BLOCKS].push(1);
+        assert!(native_regions(0, &edges).is_none());
+        assert!(native_regions(0, &[vec![1], vec![]]).is_none());
+    }
 
     fn layout(edges: Vec<Vec<usize>>) -> Layout {
         let nodes: Vec<_> = edges.iter().map(|edges| match edges.as_slice() {

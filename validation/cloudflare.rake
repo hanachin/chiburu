@@ -126,6 +126,22 @@ namespace :check do
     end
   end
 
+  desc 'Compile and exercise the Sinatra applications with an open request environment'
+  task sinatra_open_headers: :compiler do
+    %w[articles-api sinatra-blog].each do |name|
+      Dir.mktmpdir(name) do |dir|
+        env = NativeReleaseCheck.environment(name, dir)
+        options = JSON.parse(env.fetch('CHIBURU_BUILD_OPTIONS'))
+        options.delete('request_field_names')
+        env['CHIBURU_BUILD_OPTIONS'] = JSON.generate(options)
+        NativeReleaseCheck.verify(name, env)
+        if name == 'articles-api'
+          sh ENV.fetch('NODE', 'node'), File.join(__dir__, 'check_open_headers.mjs'), File.join(dir, 'static/release')
+        end
+      end
+    end
+  end
+
   desc 'Build the Sinatra blog and exercise its Worker, form and D1 routes'
   task sinatra_blog: :compiler do
     blog = File.join(RackRelease::ROOT, 'examples', 'sinatra-blog')
