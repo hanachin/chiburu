@@ -32,6 +32,8 @@ flowchart TD
 
 Chiburu compiles Ruby files with `mrbc` and translates the linked bytecode into Ruby for initialization in `Ruby::Box`. The build saves the shared core in `core.json` and the initialized app in `application.json`. Preparing `prepared.json` combines those inputs with request constraints. The build can reuse the core when only application code changes.
 
+The static build checks instruction format and order, function IDs and child references before passing the snapshot to the Rust analyzer. Only Ruby consumers of the indexed IR need the per-instruction index and dependency hashes.
+
 The analyzer accounts for inputs that arrive with each request, such as the HTTP method or path. It generates Wasm to handle those inputs.
 
 When analysis reads a constant registered with `autoload`, or a generator calls `require` for that feature, the [build driver](../compiler/ruby/build/pipeline.rb) [resumes initialization in the original Box](../compiler/ruby/capture/project_capture.rb). It compiles any new sources with `mrbc`. When a later build needs a live Box, the driver replays the saved load order. It walks the graph after each load to reproduce object IDs and links the final image once.

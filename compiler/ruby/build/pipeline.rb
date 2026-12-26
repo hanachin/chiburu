@@ -283,7 +283,7 @@ module ChiburuBuild
 
     def registrations
       @registrations ||= begin
-        snapshot = @prepared ? @prepared.snapshot : JSON.parse(File.read(paths.fetch('prepared'))).fetch('snapshot')
+        snapshot = @prepared_snapshot || JSON.parse(File.read(paths.fetch('prepared'))).fetch('snapshot')
         snapshot.fetch('source_loader').fetch('autoloads')
       end
     end
@@ -406,18 +406,20 @@ module ChiburuBuild
         fields['request_fields_utf8'] = true if @request_fields_utf8
         if draft
           current.update(fields)
-          @prepared = current.publish
+          @prepared = @defer_import ? nil : current.publish
+          @prepared_snapshot = @defer_import ? current.validated_snapshot : @prepared.snapshot
         else
           @prepared = fields.empty? ? current : current.revise(snapshot_changes: fields)
+          @prepared_snapshot = @prepared.snapshot
         end
-        digest = if original.equal?(@prepared.snapshot)
+        digest = if @prepared && original.equal?(@prepared.snapshot)
           @prepared.digest
         elsif input.instance_of?(ChiburuPrototype::RubyIR::Program)
           input.digest
         else
           ChiburuPrototype::RubyIR.digest(original)
         end
-        json_write(paths.fetch('prepared'),{'snapshot'=>@prepared.snapshot,'input_program_digest'=>digest})
+        json_write(paths.fetch('prepared'),{'snapshot'=>@prepared_snapshot,'input_program_digest'=>digest})
       end
     end
     def checked

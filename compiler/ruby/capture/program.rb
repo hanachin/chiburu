@@ -31,10 +31,13 @@ module ChiburuPrototype
     def self.digest(value) = digest_canonical(canonical(value))
     class Instruction
       attr_reader :irep_id, :record, :id
-      def initialize(irep_id, record)
+      def self.checked_pc(record)
         raise Invalid, 'invalid instruction' unless record.is_a?(Hash) && record['pc'].is_a?(Integer) && record['pc'] >= 0 && record['op'].is_a?(String) && record['args'].is_a?(Array)
+        record.fetch('pc')
+      end
+      def initialize(irep_id, record)
         @irep_id, @record = irep_id, record
-        @id = "irep/#{irep_id}/pc/#{record.fetch('pc')}".freeze
+        @id = "irep/#{irep_id}/pc/#{Instruction.checked_pc(record)}".freeze
         freeze
       end
       def pc = record.fetch('pc')
@@ -43,18 +46,35 @@ module ChiburuPrototype
     end
     class Function
       attr_reader :record, :instructions, :id, :digest
-      def initialize(record, serialized_record: nil)
+      def self.checked_id(record)
         raise Invalid, 'invalid IREP ID' unless record['id'].is_a?(Integer) && record['id'] >= 0
-        @record, @id = record, "irep/#{record.fetch('id')}".freeze
+        record.fetch('id')
+      end
+      def self.check_order(id, instructions)
+        previous = -1
+        instructions.each do |instruction|
+          pc = yield instruction
+          raise Invalid, "duplicate or unsorted PCs in irep/#{id}" if pc <= previous
+          previous = pc
+        end
+      end
+      def initialize(record, serialized_record: nil)
+        @record, @id = record, "irep/#{Function.checked_id(record)}".freeze
         @instructions = record.fetch('instructions').map { |row| Instruction.new(record['id'], row) }.freeze
-        pcs = instructions.map(&:pc)
-        raise Invalid, "duplicate or unsorted PCs in #{id}" unless pcs == pcs.uniq.sort
+        Function.check_order(record['id'], instructions, &:pc)
         @digest = (serialized_record ? Digest::SHA256.hexdigest(serialized_record) : RubyIR.digest(record)).freeze
         freeze
       end
     end
     class Program
       attr_reader :snapshot, :functions, :instructions, :digest
+      def self.check_children(records, ids)
+        records.each do |record|
+          record.fetch('children', []).each do |id|
+            raise Invalid, "missing child IREP #{id}" unless ids.key?(id)
+          end
+        end
+      end
       def initialize(snapshot)
         initialize_owned(RubyIR.copy(snapshot))
       end
@@ -83,11 +103,7 @@ module ChiburuPrototype
           end
         end
         ireps_json << ']'
-        @functions.each_value do |function|
-          function.record.fetch('children', []).each do |id|
-            raise Invalid, "missing child IREP #{id}" unless @functions.key?(id)
-          end
-        end
+        Program.check_children(@snapshot.fetch('ireps'), @functions)
         serialized_fields = {}
         @snapshot.each do |key, value|
           serialized_fields[key] = key == 'ireps' ? ireps_json : JSON.generate(RubyIR.canonical(value), max_nesting: 99)

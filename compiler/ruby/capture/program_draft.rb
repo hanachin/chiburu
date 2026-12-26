@@ -42,6 +42,21 @@ module ChiburuPrototype
         @program ||= Program.allocate.tap { |program| program.send(:initialize_owned, @snapshot) }
       end
 
+      # The static compiler reads the immutable snapshot directly. Check the
+      # same graph without indexing or hashing every instruction for Ruby.
+      def validated_snapshot
+        records = @snapshot.fetch('ireps')
+        ids = {}
+        records.each do |record|
+          id = Function.checked_id(record)
+          Function.check_order(id, record.fetch('instructions')) { |row| Instruction.checked_pc(row) }
+          raise Invalid, "duplicate irep/#{id}" if ids.key?(id)
+          ids[id] = true
+        end
+        Program.check_children(records, ids)
+        @snapshot
+      end
+
       private
 
       def replace(changes)

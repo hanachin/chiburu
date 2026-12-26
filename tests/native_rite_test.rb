@@ -510,6 +510,7 @@ class NativeRiteTest < Minitest::Test
     source.clear
     additions.first.clear
     fields.fetch('request_field_names').clear
+    assert_same draft.snapshot, draft.validated_snapshot
     actual = draft.publish
     assert_same actual, draft.publish
     assert_equal original.snapshot, initial
@@ -518,6 +519,24 @@ class NativeRiteTest < Minitest::Test
     assert_empty actual.changed_dependencies(expected)
     assert_raises(FrozenError) { actual.snapshot.fetch('ireps').clear }
     assert_raises(ir::Invalid) { draft.update('extra'=>true) }
+  end
+
+  def test_static_snapshot_rejects_the_same_invalid_records_as_publication
+    require_relative '../compiler/ruby/capture/program_draft'
+    ir = ChiburuPrototype::RubyIR
+    instruction = {'pc'=>0, 'op'=>'STOP', 'args'=>[]}
+    root = {'id'=>0, 'children'=>[], 'instructions'=>[instruction]}
+    [
+      [root, root], [root.merge('id'=>-1)], [root.merge('children'=>[1])],
+      [root.merge('instructions'=>[instruction.merge('args'=>nil)])],
+      [root.merge('instructions'=>[instruction, instruction])],
+      [root.merge('instructions'=>[instruction.merge('pc'=>1), instruction])]
+    ].each do |records|
+      draft = ir::ProgramDraft.new({'ireps'=>records})
+      expected = assert_raises(ir::Invalid) { draft.publish }
+      actual = assert_raises(ir::Invalid) { draft.validated_snapshot }
+      assert_equal expected.message, actual.message
+    end
   end
 
   def test_draft_rejects_invalid_edits
