@@ -9,7 +9,8 @@ class EdgeProbe
   end
 
   def call(env)
-    result = choose(env['HTTP_X_ALT'], env['HTTP_X_SHIFT'])
+    # Compare an owned byte string before resuming at the mixed return.
+    result = choose(env['HTTP_X_ALT'].to_s.b, env.key?('HTTP_X_SHIFT'))
     if result.is_a?(Array)
       number, status = result
     else

@@ -789,6 +789,8 @@ module StaticCoreProfileChecks
 
   # Partial evaluation can handle the conditional return before outlining.
   # Exercise the return join on the same source without the summary too.
+  # Pass a presence flag when only the branch depends on the request.
+  # Borrowing the String itself would keep its reads in the caller.
   def self.check_collection_return(name, cases, join:, residual: 'residual_branches', **options)
     StaticRackChecks.compare(name, cases, **options) do |manifest|
       writes = manifest.fetch('pure_summaries').fetch('memoized_writes')
@@ -874,7 +876,7 @@ module StaticCoreProfileChecks
       end
 
       def call(env)
-        selected = choose(env['HTTP_X_SHIFT'])
+        selected = choose(env.key?('HTTP_X_SHIFT'))
         other = selected
         selected[0] += 1
         [200, {}, [other[0].to_s, ':', other[1].to_s]]
@@ -894,7 +896,7 @@ module StaticCoreProfileChecks
       end
 
       def call(env)
-        pair = choose(env['HTTP_X_SHIFT'])
+        pair = choose(env.key?('HTTP_X_SHIFT'))
         pair[:first][0] += 1
         [200, {}, [pair[:second][0].to_s, ':', pair[:first][1].to_s]]
       end

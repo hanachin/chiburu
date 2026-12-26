@@ -11,7 +11,7 @@ class Probe
     return ResultRow.new(2)
   end
   def call(env)
-    row = choose(env['HTTP_X_SHIFT'])
+    row = choose(env.key?('HTTP_X_SHIFT'))
     data = row.fields
     data[0] += 1
     [200, {}, [row.fields[0].to_s, ':', row.fields[1].to_s]]

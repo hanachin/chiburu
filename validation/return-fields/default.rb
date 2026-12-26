@@ -10,7 +10,7 @@ class Probe
     return make(2)
   end
   def call(env)
-    table = choose(env['HTTP_X_SHIFT'])
+    table = choose(env.key?('HTTP_X_SHIFT'))
     table[:missing][0] += 1
     [200, {}, [table[:row][0].to_s, ':', table[:row][1].to_s]]
   end

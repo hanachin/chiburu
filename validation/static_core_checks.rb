@@ -2081,7 +2081,7 @@ module StaticCoreChecks
       raise "fresh graph not joined: #{stats}" unless stats['residual_branches'] >= 2 && stats['hits'].positive?
     end
 
-    compare_summary_inputs('residual-fields', cases, body: <<~'RUBY') do |manifest|
+    fields = ->(input) { <<~RUBY }
       def initialize
         @base = 9
       end
@@ -2096,12 +2096,19 @@ module StaticCoreChecks
         @price + 1
       end
       def call(env)
-        result = record(env['PATH_INFO'].to_s)
+        result = record(#{input})
         [200, {}, [result.to_s, '/', @price.to_s, '/', @sale.to_s]]
       end
     RUBY
+    # A borrowed field stays in the caller so its reads remain ordered.
+    # An owned copy lets the summary join the two sets of instance writes.
+    input = "env['PATH_INFO'].to_s"
+    compare_summary_inputs('residual-fields', cases, body: fields.call(input))
+    required = { 'CHIBURU_BUILD_OPTIONS' => JSON.generate(required_request_fields: %w[PATH_INFO QUERY_STRING]) }
+    StaticRackChecks.compare('residual-fields-owned', cases, oracle: :cruby, environment: required,
+                             body: fields.call("#{input}.dup")) do |manifest|
       stats = manifest.dig('pure_summaries', 'memoized_writes')
-      raise "missing residual field values: #{stats}" unless stats['residual_branches'].positive?
+      raise "missing residual field values: #{stats}" unless stats['residual_branches'].positive? && stats['residual_joins'].positive?
     end
 
     StaticRackChecks.compare('residual-resume', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
