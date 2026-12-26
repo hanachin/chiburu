@@ -3145,9 +3145,10 @@ impl<'a> Emitter<'a> {
                 format!("(drop {code})")
             });
         }
-        if let Action::ReplaceString { target, source } = action {
+        if let Action::ReplaceString { target, source, copy_encoding } = action {
             self.string_replace_runtime = true;
-            return Ok(format!("(call $string_replace {} {})", self.value(target)?, self.value(source)?));
+            let function = if *copy_encoding { "$string_replace_encoded" } else { "$string_replace" };
+            return Ok(format!("(call {function} {} {})", self.value(target)?, self.value(source)?));
         }
         if let Action::RetagString { target, encoding } = action {
             // force_encoding changes only the encoding byte. In particular,

@@ -44,7 +44,7 @@ const SOURCES: &[(&str, &str, &str)] = &[
     ("string_replace_storage.wat", include_str!("string_replace_storage.wat"),
      "74b968f6043c2ac42735220ae894b299e4b55170d7a41eab617fc4fb6e79bd53"),
     ("string_replace.wat", include_str!("string_replace.wat"),
-     "4561210107f9a55edcb29b8f1c2865829eca925e640c01356e94932e71af9635"),
+     "e2686f7295d7e2853c00b9a28b9d1051698511955c04e5671fc1755348b42edc"),
     ("contracts/string_case_tables.json", include_str!("contracts/string_case_tables.json"),
      "38027d3800fcd27e69ad9f874b1fac68a63f89e1d81fd99c753efa8de7de8a29"),
 ];

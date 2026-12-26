@@ -34,6 +34,11 @@
  (i32.store (local.get $p)(local.get $tag))
  (call $string_set_span (local.get $p)(local.get $bytes)(local.get $n))
  (local.get $p))
+;; String#replace adopts the source encoding. Keep the receiver's
+;; identity and frozen flag and evaluate both operands just once.
+(func $string_replace_encoded (param $target i32) (param $source i32)
+ (call $string_replace (local.get $target)(local.get $source))
+ (i32.store8 offset=1 (local.get $target)(i32.load8_u offset=1 (local.get $source))))
 (func $string_replace (param $target i32) (param $source i32)
  (if (i32.eq (local.get $target)(local.get $source))(then (return)))
  ;; Static direct Strings are immutable templates. All writable allocations

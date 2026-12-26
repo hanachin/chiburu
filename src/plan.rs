@@ -409,7 +409,7 @@ fn rename_hash_action(
             rename_value(value, labels);
             rename_allocations(allocations);
         }
-        Action::ReplaceString { target, source } => {
+        Action::ReplaceString { target, source, .. } => {
             rename_value(target, labels);
             rename_value(source, labels);
         }

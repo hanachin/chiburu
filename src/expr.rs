@@ -1975,7 +1975,10 @@ impl Expressions {
                     })
                     .or_else(|| self.element(&args[0]).and_then(|(_, encoding)| encoding)),
                 Expr::Field(_) | Expr::Body => Some(Encoding::Utf8),
-                Expr::Apply { op: PureOp::RequestRead { encoding, presence: false }, .. } => Some(*encoding),
+                // A computed key can return the same String as a literal
+                // field whose encoding was changed by String#replace.
+                Expr::Apply { op: PureOp::RequestRead { encoding, presence: false }, .. } =>
+                    (!(self.shared_string_writes && self.shared_string_retags)).then_some(*encoding),
                 Expr::Copy { value } | Expr::StringRange { value, .. } => self.encoding(value),
                 Expr::Fold { initial, body, .. } => join_element_types(
                     (types(initial)?, self.encoding(initial)), (types(body)?, self.encoding(body)),

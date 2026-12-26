@@ -1732,7 +1732,7 @@ mod tests {
             plan.push(Node::IteratorHash { action: action.into(), next: NodeId(5) });
         }
         plan.push(Node::Branch { test: output.clone(), yes: NodeId(6), no: NodeId(7) });
-        plan.push(Node::IteratorHash { action: Action::ReplaceString { target: output.clone(), source: Value::text("after") }.into(), next: NodeId(8) });
+        plan.push(Node::IteratorHash { action: Action::ReplaceString { target: output.clone(), source: Value::text("after"), copy_encoding: false }.into(), next: NodeId(8) });
         plan.push(Node::Response);
         plan.push(Node::Response);
         let response = |status| Some(Response { status, headers: ResponseHeaders::Fields(vec![]),

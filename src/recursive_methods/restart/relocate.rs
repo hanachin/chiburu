@@ -412,7 +412,7 @@ impl Slots {
             }
             Action::RetagString { target, .. } | Action::Clear { hash: target }
             | Action::FreezeCollection { value: target } => self.value(target)?,
-            Action::ReplaceString { target, source } | Action::StoreField { row: target, value: source, .. } => {
+            Action::ReplaceString { target, source, .. } | Action::StoreField { row: target, value: source, .. } => {
                 self.value(target)?;
                 self.value(source)?;
             }

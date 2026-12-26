@@ -142,7 +142,7 @@ pub(crate) fn stable_encodings(plan: &crate::plan::Plan) -> bool {
     let effects = |node: &Node, summaries: &[u8]| {
         let action = |action: &Action| match action {
             Action::NativeCall { function, .. } => summaries[*function],
-            Action::RetagString { .. } => RETAG,
+            Action::RetagString { .. } | Action::ReplaceString { copy_encoding: true, .. } => RETAG,
             _ => 0,
         };
         match node {

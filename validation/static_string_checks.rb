@@ -290,7 +290,21 @@ module StaticStringChecks
     APP
   end
 
+  def self.check_shared_replacement
+    cases = [{ 'PATH_INFO' => 'old' }, { 'PATH_INFO' => 'old', 'QUERY_STRING' => '海' }]
+    StaticRackChecks.compare('shared-replacement-encoding', cases, oracle: :cruby, body: <<~'APP')
+      def call(env)
+        text = env['PATH_INFO'].to_s
+        other = text
+        source = env['QUERY_STRING']
+        result = text.replace(source ? source.b : nil.to_s)
+        [200, {}, [other, '/', other.encoding.name, '/', result.equal?(other).to_s, '/', other.frozen?.to_s]]
+      end
+    APP
+  end
+
   def self.run
+    check_shared_replacement
     check_each_string
     check_path_join
     check_mixed_inequality

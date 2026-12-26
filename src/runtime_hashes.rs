@@ -78,7 +78,7 @@ pub enum Action {
     ExceptionCause { target: Value, value: Value, allocations: Vec<Allocation> },
     FreezeString { event: Option<u32>, value: Value },
     FreezeCollection { value: Value },
-    ReplaceString { target: Value, source: Value },
+    ReplaceString { target: Value, source: Value, copy_encoding: bool },
     RetagString { target: Value, encoding: expr::Encoding },
     JoinArray { event: u32, array: Value, separator: Value },
     Snapshot {

@@ -130,7 +130,7 @@ pub(crate) fn send(
     if name == "__string_replace" {
         verify(m, "String", "__core_string_replace", true)?;
     }
-    let (value, action) = apply(m, receiver, source)?;
+    let (value, action) = assign(m, receiver, source, true)?;
     finish(m, value, action, destination)
 }
 
@@ -150,6 +150,12 @@ pub(crate) fn finish(
 pub(crate) fn apply(
     m: &mut Machine, target: &Value, source: &Value,
 ) -> Result<(Value, Option<Action>), Failure> {
+    assign(m, target, source, false)
+}
+
+fn assign(
+    m: &mut Machine, target: &Value, source: &Value, replace: bool,
+) -> Result<(Value, Option<Action>), Failure> {
     crate::string_mutability::check_for_content_change(m, target)?;
     if expr::types(source) != Some(Types::BYTES) {
         return Err(Failure::Ruby(Value::error("TypeError")));
@@ -168,6 +174,23 @@ pub(crate) fn apply(
         }
         return Ok((version, None));
     }
+    // A request String can have aliases outside the active frame. An
+    // optional source, for example nil.to_s, may carry a different tag.
+    // Only copy that tag under the same invalidation contract as a
+    // shared force_encoding. Content edits must keep the original tag.
+    let copy_encoding = replace && {
+        let arena = m.expressions.borrow();
+        arena.shared_string_retags
+            && (m.state.escaped_bytes.contains(target)
+                || arena.may_alias_retagged_string(target)
+                || crate::branch_facts::field(&arena, target).is_some())
+            && !arena.encoding(target).is_some_and(|mode| arena.encoding(source) == Some(mode))
+    };
+    if copy_encoding {
+        m.expressions.borrow_mut().note_string_escape(target);
+        let action = write_shared(m, target, source, true)?;
+        return Ok((target.clone(), Some(action)));
+    }
     let mode = crate::heap_strings::replacement_mode(m, source)?
         .ok_or("shared String replacement needs a proved source encoding")?;
     if m.expressions.borrow().encoding(target) != Some(mode)
@@ -184,6 +207,12 @@ pub(crate) fn apply(
 pub(crate) fn write_shared_contents(
     m: &mut Machine, target: &Value, source: &Value,
 ) -> Result<Action, Failure> {
+    write_shared(m, target, source, false)
+}
+
+fn write_shared(
+    m: &mut Machine, target: &Value, source: &Value, copy_encoding: bool,
+) -> Result<Action, Failure> {
     if !m.building_graph() || m.pure_array_callback {
         return Err("mutation of escaped String".into());
     }
@@ -191,7 +220,7 @@ pub(crate) fn write_shared_contents(
         return Err(Failure::NeedSharedStringWrites);
     }
     invalidate(m);
-    Ok(Action::ReplaceString { target: target.clone(), source: source.clone() })
+    Ok(Action::ReplaceString { target: target.clone(), source: source.clone(), copy_encoding })
 }
 
 pub(crate) fn effect_may_write(action: &Action) -> bool {
@@ -214,7 +243,8 @@ pub(crate) fn outlined_nodes_may_write(
 }
 
 pub(crate) fn nodes_retag(nodes: &[crate::plan::Node]) -> bool {
-    nodes_have_effect(nodes, |action| matches!(action, Action::RetagString { .. }))
+    nodes_have_effect(nodes, |action| matches!(action,
+        Action::RetagString { .. } | Action::ReplaceString { copy_encoding: true, .. }))
 }
 
 /// Preserve the caller's String facts. The emitted effects still run for

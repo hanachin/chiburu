@@ -102,6 +102,8 @@ other.valid_encoding?  # => true
 
 The distinct object created by `dup` can share immutable contents. For `setbyte`, the [replacement routine](../src/string_replace.wat) keeps the target header in place and updates its backing store and validity information. The alias `same` observes the change. The copy `other` keeps the original contents.
 
+`s.replace(source)` also adopts the encoding of `source`. When the encoding can change at runtime, Chiburu updates the tag on the shared header and invalidates facts about the previous contents and encoding. All aliases see the new tag. The receiver keeps its identity, even when the source is frozen.
+
 `force_encoding` updates only the encoding byte in the header. For example, retagging `"🍓"` as US-ASCII makes `valid_encoding?` return false. The bytes remain valid UTF-8, so switching back to UTF-8 can reuse that proof. Retagging unknown bytes as UTF-8 leaves their validity unknown.
 
 ## Dividing validation between compiler and runtime
