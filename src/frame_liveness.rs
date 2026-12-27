@@ -135,6 +135,7 @@ fn capture_slots(
 #[derive(Clone, Debug)]
 pub(crate) struct Liveness {
     pub(crate) captured: BigUint,
+    pub(crate) observations: std::cell::RefCell<std::collections::HashMap<(usize, usize), crate::continuation_demand::observations::Demand>>,
     pub(crate) stores: std::cell::OnceCell<crate::continuation_demand::Stores>,
     pub(crate) overwritten: Vec<Option<usize>>,
     pub(crate) at_join: Vec<BigUint>,
@@ -213,7 +214,7 @@ pub(crate) fn analyze(
             let after = flow.unwind.iter().zip(&flow.exceptional).map(|(normal, exceptional)| {
                 &kept | &lexical | successors(&live, normal) | successors(&live, exceptional)
             }).collect();
-            return Some(Liveness { stores: Default::default(), captured: kept, before: live, after, at_join,
+            return Some(Liveness { observations: Default::default(), stores: Default::default(), captured: kept, before: live, after, at_join,
                 overwritten: overwritten_fields(record, flow) });
         }
     }

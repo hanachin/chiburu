@@ -1,6 +1,7 @@
 //! Find the next point where a distinction between incoming states can
-//! cease to matter. These facts only schedule a meeting. The join still
+//! cease to matter. Stores only schedule a meeting. The join still
 //! compares actual post-states, including exceptions, aliases and effects.
+pub(crate) mod observations;
 use crate::{
     flow::{Flow, Record}, frame_liveness, ids::NodeId, machine::Machine, opcode::Opcode::*,
     reference_scan::Scan, state::State, value::Value,

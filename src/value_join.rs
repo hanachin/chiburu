@@ -364,6 +364,60 @@ pub(crate) fn merge(machines: &[&Machine], edges: &[&Machine], first_expression:
     merge_columns(machines, edges, &incoming, first_expression, allow_mixed, None)
 }
 
+/// Factor inputs that are already available on the incoming edge. An
+/// expression that would repeat a read after unwinding is not eligible.
+pub(crate) fn handler_inputs(machines: &[&Machine]) -> Option<(Vec<Machine>, Vec<Action>)> {
+    let first = *machines.first()?;
+    let frame = first.stack.last()?;
+    let arena = first.expressions.borrow();
+    let mut rows = vec![Vec::new(); machines.len()];
+    let mut columns = Vec::new();
+    let mut add = |target, values: Vec<&Value>| {
+        if values.iter().all(|v| *v == values[0]) || !values.iter().all(|v| {
+            matches!(v, Value::Nil | Value::Integer(_) | Value::Bool(_))
+                || crate::effect_join::Boundary::materialized_scalar(&arena, v)
+        }) { return; }
+        columns.push(target);
+        for (row, value) in rows.iter_mut().zip(values) { row.push(value.clone()); }
+    };
+    for index in 0..frame.registers.len() {
+        let values = machines.iter().map(|m| m.stack.last()?.registers.get(index)).collect::<Option<_>>()?;
+        add((index, None), values);
+    }
+    let mut objects = first.state.heap.iter().filter(|(id, obj)| obj.kind == "Instance"
+        && machines[1..].iter().any(|m| m.state.heap.get(*id).is_some_and(|o| !Rc::ptr_eq(o, obj))))
+        .collect::<Vec<_>>();
+    objects.sort_unstable_by_key(|(id, _)| **id);
+    for (&id, obj) in objects {
+        for name in obj.ivars.keys() {
+            let values = machines.iter().map(|m| m.state.heap.get(&id)?.ivars.get(name)).collect::<Option<_>>()?;
+            add((0, Some((id, name))), values);
+        }
+    }
+    if columns.is_empty() { return None; }
+    let start = arena.nodes.len();
+    drop(arena);
+    let mut bound = rows[0].clone();
+    let inputs = rows.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let (_, actions, _) = merge_columns(machines, machines, &inputs, start, false, Some(&mut bound))?;
+    let mut candidates = Vec::with_capacity(machines.len());
+    for m in machines {
+        let mut next = (*m).clone();
+        for ((index, field), value) in columns.iter().zip(&bound) {
+            if let Some((id, name)) = field {
+                next.state = next.state.update(&Value::Local(*id), |obj| {
+                    *obj.ivars.get_mut(*name).expect("checked field") = value.clone();
+                }).ok()?;
+            } else {
+                next.stack.last_mut()?.registers[*index] = value.clone();
+            }
+        }
+        next.flush().ok()?;
+        candidates.push(next);
+    }
+    Some((candidates, actions))
+}
+
 fn merge_columns(machines: &[&Machine], edges: &[&Machine], incoming: &[&[Value]],
                  first_expression: usize, allow_mixed: bool, arguments: Option<&mut [Value]>)
     -> Option<(Machine, Vec<Action>, References)>
@@ -402,7 +456,11 @@ fn merge_columns(machines: &[&Machine], edges: &[&Machine], incoming: &[&[Value]
         }
     }
     let mut ivars = Vec::new();
-    let mut objects = merged.state.heap.iter().map(|(&id, object)| (id, object)).collect::<Vec<_>>();
+    // Explicit rows already name every input to bind. Their pending
+    // exceptions and unrelated objects have a separate proof.
+    let mut objects = if arguments.is_some() { Vec::new() } else {
+        merged.state.heap.iter().map(|(&id, object)| (id, object)).collect::<Vec<_>>()
+    };
     objects.sort_unstable_by_key(|&(id, _)| id);
     for (id, object) in objects {
         if object.kind != "Instance" || machines.iter().all(|m| Rc::ptr_eq(object, &m.state.heap[&id])) {

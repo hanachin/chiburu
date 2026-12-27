@@ -80,6 +80,31 @@ impl Arrival {
     }
 }
 
+/// Bind scalar inputs before comparing exception payloads. Pending exceptions,
+/// aliases, object layout and saved control contexts still pass through the
+/// regular handler proof. Keep assignments in a separate event so exception
+/// records retain their field numbering.
+fn with_inputs<T>(
+    arrivals: &[&Machine], merge: impl Fn(&[&Machine]) -> Option<T>,
+) -> Option<(T, Vec<crate::runtime_hashes::Action>)> {
+    if let Some(exact) = merge(arrivals) { return Some((exact, vec![])); }
+    let first = *arrivals.first()?;
+    let attempts = first.native_admission.borrow().extended_continuation_joins.clone()?;
+    if arrivals.iter().any(|m| m.pure_array_callback || m.region_materializations.is_some()
+        || !m.effects.is_empty() || !Rc::ptr_eq(&m.expressions, &first.expressions))
+    { return None; }
+    let start = first.expressions.borrow().nodes.len();
+    let result = crate::value_join::handler_inputs(arrivals).and_then(|(machines, actions)| {
+        merge(&machines.iter().collect::<Vec<_>>()).map(|joined| (joined, actions))
+    });
+    if result.is_some() {
+        attempts.update(|n| n + 1);
+    } else if first.expressions.borrow().nodes.len() > start {
+        first.expressions.borrow_mut().truncate(start);
+    }
+    result
+}
+
 #[derive(Default)]
 pub(crate) struct Queue(Vec<Arrival>);
 
@@ -157,6 +182,37 @@ impl Queue {
         Some((slot, first.machine))
     }
 
+    fn publish(&mut self, plan: &mut Plan, indices: &[usize],
+        assignments: Vec<crate::runtime_hashes::Action>, inputs: Vec<crate::runtime_hashes::Action>,
+    ) -> NodeId {
+        assert_eq!(assignments.len(), indices.len());
+        assert!(inputs.is_empty() || inputs.len() == indices.len());
+        if !inputs.is_empty() {
+            let frame = self.0[indices[0]].machine.stack.last().unwrap();
+            plan.continuation_boundary_diagnostics.record((frame.record.id, frame.pc),
+                crate::join_diagnostics::Status::Joined, "joined_handler_inputs", &[indices.len()]);
+        }
+        // The residual graph is in topological order. Allocate every
+        // intermediate edge before reserving the shared handler entry.
+        let mut slots: Vec<_> = indices.iter().map(|&i| self.0[i].slot).collect();
+        for (slot, input) in slots.iter_mut().zip(inputs) {
+            let next = plan.push(Node::Response);
+            plan.nodes[slot.0 as usize] = Node::IteratorHash { action: input.into(), next };
+            *slot = next;
+        }
+        let target = plan.push(Node::Response);
+        for (slot, action) in slots.into_iter().zip(assignments) {
+            plan.nodes[slot.0 as usize] = Node::IteratorHash { action: action.into(), next: target };
+        }
+        let mut index = 0;
+        self.0.retain(|_| {
+            let keep = !indices.contains(&index);
+            index += 1;
+            keep
+        });
+        target
+    }
+
     fn merge_native_exceptions(&mut self, plan: &mut Plan, first: usize) -> Option<(NodeId, Machine)> {
         let anchor = &self.0[first];
         if !crate::exception_phi::candidate(&anchor.machine) {
@@ -172,22 +228,14 @@ impl Queue {
         }
         let mut scan = crate::reference_scan::Scan::default();
         let arrivals = indices.iter().map(|&index| self.0[index].join_input(&mut scan)).collect::<Vec<_>>();
-        let (mut machine, assignments, values) = crate::exception_phi::merge(anchor.point.handler, &arrivals)?;
+        let ((mut machine, assignments, values), inputs) = with_inputs(&arrivals, |rows|
+            crate::exception_phi::merge(anchor.point.handler, rows))?;
         machine.state.next_id = indices.iter().map(|&i| self.0[i].machine.state.next_id).max()?;
         let frame = machine.stack.last()?;
-        let target = plan.push(Node::Response);
         plan.merged_handler_arrivals += (indices.len() - 1) as u64;
         plan.continuation_boundary_diagnostics.record((frame.record.id, frame.pc),
             crate::join_diagnostics::Status::Joined, "native_exception_phi", &[values]);
-        for (index, action) in indices.iter().zip(assignments) {
-            plan.nodes[self.0[*index].slot.0 as usize] = Node::IteratorHash { action: action.into(), next: target };
-        }
-        let mut index = 0;
-        self.0.retain(|_| {
-            let keep = !indices.contains(&index);
-            index += 1;
-            keep
-        });
+        let target = self.publish(plan, &indices, assignments, inputs);
         Some((target, machine))
     }
 
@@ -211,11 +259,11 @@ impl Queue {
         let mut scan = crate::reference_scan::Scan::default();
         let mut partitioned = false;
         let mut tried_string_prefix = false;
-        let (mut machine, assignments) = loop {
+        let ((mut machine, assignments), inputs) = loop {
             let machines = indices.iter().map(|&index| {
                 self.0[index].join_input(&mut scan)
             }).collect::<Vec<_>>();
-            if let Some(result) = exception_phi::merge(handler, &machines) {
+            if let Some(result) = with_inputs(&machines, |rows| exception_phi::merge(handler, rows)) {
                 break result;
             }
             if machines.len() == 2 {
@@ -259,7 +307,6 @@ impl Queue {
         };
         machine.state.next_id = indices.iter().map(|&i| self.0[i].machine.state.next_id).max()?;
         let site = (frame.record.id, frame.pc);
-        let target = plan.push(Node::Response);
         plan.merged_handler_arrivals += (indices.len() - 1) as u64;
         plan.continuation_boundary_diagnostics.record(site, crate::join_diagnostics::Status::Joined,
             "concrete_exception_phi", &[]);
@@ -267,15 +314,7 @@ impl Queue {
             plan.continuation_boundary_diagnostics.record(site, crate::join_diagnostics::Status::Joined,
                 "handler_failure_partition", &[]);
         }
-        for (index, action) in indices.iter().zip(assignments) {
-            plan.nodes[self.0[*index].slot.0 as usize] = Node::IteratorHash { action: action.into(), next: target };
-        }
-        let mut index = 0;
-        self.0.retain(|_| {
-            let keep = !indices.contains(&index);
-            index += 1;
-            keep
-        });
+        let target = self.publish(plan, &indices, assignments, inputs);
         Some((target, machine))
     }
 }
@@ -324,7 +363,30 @@ fn project_for_join(machine: &Machine, scan: &mut crate::reference_scan::Scan) -
     trim_dead(&mut projected)?;
     let roots = continuation_roots(&projected);
     projected.state = projected.state.project_with(&roots, entry, true, scan);
+    retire_private_copies(&mut projected, entry, &roots, machine.stack.last()?.entry_expression as usize);
     Some(projected)
+}
+
+/// Freezing a fresh copy is a fact about its identity, not a root that
+/// keeps the identity alive. Work only on the projected candidate. No
+/// earlier allocation or interned expression can qualify.
+pub(crate) fn retire_private_copies(
+    m: &mut Machine, entry: &State, roots: &[Value], start: usize,
+) -> usize {
+    if entry.frozen_bytes.ptr_eq(&m.state.frozen_bytes) { return 0; }
+    let arena = m.expressions.borrow();
+    let private: std::collections::HashSet<_> = m.state.frozen_bytes.iter().filter(|value| {
+        matches!(value, Value::Dynamic { id, .. } if id.0 as usize >= start
+            && matches!(arena.nodes.get(id.0 as usize), Some(crate::expr::Expr::Copy { .. })))
+            && !entry.frozen_bytes.contains(*value)
+    }).cloned().collect();
+    if private.is_empty() { return 0; }
+    drop(arena);
+    let old = m.state.frozen_bytes.clone();
+    for value in &private { m.state.frozen_bytes.remove(value); }
+    if exception_phi::unobserved_from(m, &private, roots) { return private.len(); }
+    m.state.frozen_bytes = old;
+    0
 }
 
 pub(crate) fn continuation_roots(machine: &Machine) -> Vec<Value> {
@@ -395,9 +457,9 @@ mod tests {
         let snapshot = json!({
             "classes": {"Object": {"id": 1}}, "methods": {}, "objects": [],
             "ireps": [
-                {"id": 1, "nregs": 2, "ilen": 3, "instructions": [
-                    {"pc": 0, "op": "NOP"}, {"pc": 1, "op": "RETNIL"},
-                    {"pc": 2, "op": "RETNIL"}
+                {"id": 1, "nregs": 2, "ilen": 4, "instructions": [
+                    {"pc": 0, "op": "NOP"}, {"pc": 1, "op": "JMP", "args": [1]},
+                    {"pc": 2, "op": "RETURN", "args": [1]}, {"pc": 3, "op": "RETNIL"}
                 ], "catch_handlers": [{"type": 0, "begin": 0, "end": 1, "target": 2}]},
                 {"id": 2, "nregs": 2, "ilen": 1, "instructions": [{"pc": 0, "op": "RETNIL"}]}
             ],
@@ -407,6 +469,95 @@ mod tests {
         let mut owner = Machine::new(World::new(snapshot).unwrap()).unwrap();
         owner.enter(call(1)).unwrap();
         (owner, call)
+    }
+
+    #[test]
+    fn private_copies_retire_only_if_unreachable_from_the_continuation() {
+        let (mut m, _) = at_protected_method();
+        let old = m.expressions.borrow_mut().fresh_copy(Value::text("before"));
+        let start = m.expressions.borrow().nodes.len();
+        let entry = m.state.clone();
+        let key = m.expressions.borrow_mut().fresh_copy(Value::text("key"));
+        m.state.frozen_bytes.extend([old.clone(), key.clone()]);
+        let nested = Value::Sequence(Rc::new(vec![key.clone()]));
+        assert_eq!(retire_private_copies(&mut m, &entry, &[nested], start), 0);
+        m.state.env.insert(Value::text("alias"), key.clone());
+        assert_eq!(retire_private_copies(&mut m, &entry, &[], start), 0);
+        m.state.env.remove(&Value::text("alias"));
+        assert_eq!(retire_private_copies(&mut m, &entry, &[], start), 1);
+        assert!(m.state.frozen_bytes.contains(&old));
+        assert!(!m.state.frozen_bytes.contains(&key));
+    }
+
+    #[test]
+    fn handler_inputs_keep_writes_paired_with_their_register_and_roll_back_failure() {
+        use crate::runtime_hashes::Action;
+        let (mut left, _) = at_protected_method();
+        let (obj, state) = left.state.allocate("Box", "Instance", Default::default(), vec![]);
+        left.state = state.write(&obj, "@n", Value::int(17)).unwrap();
+        left.stack[0].registers[1] = Value::int(5);
+        let attempts = Rc::new(std::cell::Cell::new(0));
+        left.native_admission.borrow_mut().extended_continuation_joins = Some(attempts.clone());
+        let mut right = left.clone();
+        right.state = right.state.write(&obj, "@n", Value::int(19)).unwrap();
+        right.stack[0].registers[1] = Value::int(3);
+        let rows = [&left, &right];
+        let start = left.expressions.borrow().nodes.len();
+        assert!(with_inputs(&rows, |_| None::<()>).is_none());
+        assert_eq!(left.expressions.borrow().nodes.len(), start);
+        assert_eq!(attempts.get(), 0);
+        let (_, actions) = with_inputs(&rows, |candidates| {
+            (candidates[0].state == candidates[1].state
+                && candidates[0].stack[0].registers == candidates[1].stack[0].registers).then_some(())
+        }).unwrap();
+        assert_eq!(attempts.get(), 1);
+        for (action, expected) in actions.iter().zip([[5, 17], [3, 19]]) {
+            let Action::HandlerValues { values, .. } = action else { panic!("missing assignments") };
+            assert_eq!(values.as_slice(), &expected.map(Value::int));
+        }
+    }
+
+    #[test]
+    fn handler_queue_publishes_each_input_with_its_own_exception() {
+        use crate::runtime_hashes::Action;
+        let (mut owner, _) = at_protected_method();
+        owner.native_admission.borrow_mut().extended_continuation_joins = Some(Default::default());
+        owner.stack[0].pc = 2;
+        owner.stack[0].handled.insert(0);
+        let mut queue = Queue::default();
+        let mut plan = Plan::default();
+        let mut edges = Vec::new();
+        for (code, text) in [(11, "left"), (22, "right")] {
+            let mut m = owner.clone();
+            let message = m.expressions.borrow_mut().fresh_copy(Value::text(text));
+            let error = Value::error_with_message("RuntimeError", message.clone());
+            let frame = &mut m.stack[0];
+            frame.registers[1] = Value::int(code);
+            let interval = frame.flow.extents[&0];
+            crate::control_context::push(frame, interval, error.clone());
+            m.state = m.state.write(&frame.frame, "pending", error).unwrap();
+            m.flush().unwrap();
+            let edge = plan.push(Node::Response);
+            edges.push((edge, code, message));
+            queue.suspend(edge, 0, 1, m);
+        }
+        let (target, m) = queue.resume(&mut plan, std::iter::empty()).unwrap();
+        assert!(queue.is_empty());
+        plan.root = Some(edges[0].0);
+        crate::residual_cfg::Graph::application(&plan).unwrap();
+        assert_eq!(plan.merged_handler_arrivals, 1);
+        assert!(matches!(m.stack[0].registers[1], Value::Dynamic { .. }));
+        assert_eq!(exception_phi::pending(&m), crate::control_context::errors(&m.stack[0]).last());
+        for (edge, code, message) in edges {
+            let Node::IteratorHash { action, next } = &plan.nodes[edge.0 as usize] else { panic!() };
+            let Action::HandlerValues { event: inputs, values } = action.as_ref() else { panic!() };
+            assert_eq!(values.as_slice(), &[Value::int(code)]);
+            let Node::IteratorHash { action, next } = &plan.nodes[next.0 as usize] else { panic!() };
+            let Action::HandlerValues { event, values } = action.as_ref() else { panic!() };
+            assert_ne!(event, inputs);
+            assert_eq!(values.as_slice(), &[message]);
+            assert_eq!(next.0, target.0);
+        }
     }
 
     #[test]

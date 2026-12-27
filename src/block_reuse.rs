@@ -10,6 +10,7 @@ use crate::{
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 pub(crate) mod effects;
+pub(crate) mod exits;
 pub(crate) mod pipeline;
 pub(crate) mod conditional_array;
 

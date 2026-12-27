@@ -2,6 +2,7 @@
 //! reduce their exits before publishing them to the enclosing queue. An edge
 //! can also leave the group by returning, raising or reaching an outer join.
 mod decisions;
+pub(super) mod span;
 pub(super) use decisions::Test;
 use decisions::{Pending, Wave};
 use std::collections::VecDeque;
@@ -15,6 +16,46 @@ type Job = (NodeId, Machine);
 type Site = (u64, usize);
 const MAX_NESTING: usize = 16;
 const WAVE_LIMIT: usize = 16;
+
+// Diagnostic orders only change the selection of ready siblings. Never
+// bypass a join, release a handler early or move a pending proof.
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
+enum Order {
+    #[default]
+    Adaptive,
+    Breadth,
+    Depth,
+    Reverse,
+    Random(u64),
+}
+
+impl Order {
+    fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "adaptive" => Self::Adaptive,
+            "breadth" => Self::Breadth,
+            "depth" => Self::Depth,
+            "reverse" => Self::Reverse,
+            _ => Self::Random(name.strip_prefix("random:")?.parse().ok()?),
+        })
+    }
+
+    fn prepare<T>(&mut self, batch: &mut [T], grouped: bool) -> bool {
+        match self {
+            Self::Reverse => batch.reverse(),
+            Self::Random(seed) => {
+                for i in (1..batch.len()).rev() {
+                    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    batch.swap(i, (*seed >> 32) as usize % (i + 1));
+                }
+            }
+            Self::Breadth => return true,
+            Self::Depth => return false,
+            Self::Adaptive => {}
+        }
+        grouped
+    }
+}
 
 #[derive(Default)]
 struct Frontier {
@@ -59,15 +100,25 @@ pub(super) struct Scheduler {
     entry: bool,
     returns: bool,
     issued: u64,
+    order: Order,
     entry_state: Option<crate::state::State>,
+    exits: Option<crate::block_reuse::exits::Exits>,
 }
 
 impl Scheduler {
     pub(super) fn new(base: usize, entry: bool, native: bool) -> Self {
         Self {
             frontiers: vec![Frontier::default()], cuts: Vec::new(), base, entry,
-            returns: entry || native, issued: 0, entry_state: None,
+            returns: entry || native, issued: 0, order: Order::Adaptive, entry_state: None, exits: None,
         }
+    }
+
+    pub(super) fn configure(&mut self) -> super::R<()> {
+        if let Some(name) = std::env::var_os("CHIBURU_ANALYSIS_ORDER") {
+            self.order = name.to_str().and_then(Order::parse)
+                .ok_or_else(|| crate::builtins::Failure::Refusal("invalid CHIBURU_ANALYSIS_ORDER".into()))?;
+        }
+        Ok(())
     }
 
     pub(super) fn collect(&mut self, initial: &Machine) {
@@ -76,7 +127,14 @@ impl Scheduler {
             && std::env::var_os("CHIBURU_CONTINUATION_WORKLIST").as_deref() != Some("0".as_ref())
         {
             self.entry_state = Some(initial.state.clone());
+            if std::env::var_os("CHIBURU_CONTINUATION_EXITS").as_deref() != Some("0".as_ref()) {
+                self.exits = Some(Default::default());
+            }
         }
+    }
+
+    pub(super) fn common_exit(&mut self, m: &Machine, stop: Option<usize>, yes: usize, no: usize) -> Option<crate::value::Value> {
+        self.exits.as_mut()?.common(m, self.base, stop, yes, no)
     }
 
     pub(super) fn boundaries(&self) -> &[Boundary] { &self.cuts }
@@ -215,6 +273,10 @@ impl Scheduler {
                 }
             }
         }
+        if let Some(exits) = &mut self.exits {
+            exits.side_exit(y, &yes, self.base, &self.cuts, profile);
+            exits.side_exit(n, &no, self.base, &self.cuts, profile);
+        }
         work.push((n, no));
         work.push((y, yes));
         Ok(())
@@ -222,7 +284,7 @@ impl Scheduler {
 
     // Only a drained group can release its continuation. A retry gets a
     // distinct frontier, never siblings that were pending before the split.
-    pub(super) fn next(&mut self, batch: &mut Vec<Job>, plan: &mut Plan, profile: &mut Option<Profile>) -> Option<(NodeId, Machine, Option<Test>)> {
+    pub(super) fn next(&mut self, batch: &mut Vec<Job>, plan: &mut Plan, profile: &mut Option<Profile>) -> super::R<Option<(NodeId, Machine, Option<Test>)>> {
         let mut reduced = false;
         loop {
             let depth = self.cuts.len();
@@ -230,18 +292,35 @@ impl Scheduler {
             // Independent activations and already reduced runs keep source
             // order. Only siblings with a common return compete for a turn.
             let grouped = !reduced && self.cuts.last().is_some_and(Boundary::returns);
+            if !batch.is_empty() {
+                if let Some(exits) = &mut self.exits {
+                    exits.forward(batch, self.base, &self.cuts, plan, profile);
+                }
+            }
+            if let Some(clock) = profile.as_mut().filter(|_| self.entry).and_then(|p| p.span.as_mut()) {
+                clock.charge(plan.instruction_visits);
+                clock.publish(batch.iter().map(|job| job.0));
+            }
+            let grouped = self.order.prepare(batch, grouped);
             group.publish(batch, grouped, &mut self.issued, profile);
             let tickets = group.ready.iter().map(|(ticket, _)| *ticket)
                 .chain(group.decisions.pending().map(|input| input.ticket));
             if let Some((slot, m)) = group.handlers.resume(plan, tickets) {
-                return Some((slot, m, None));
+                if let Some(s) = profile.as_mut().filter(|_| self.entry).and_then(|p| p.span.as_mut()) { s.barrier(); }
+                return Ok(Some((slot, m, None)));
             }
-            if let Some((_, (slot, m))) = group.ready.pop_front() { return Some((slot, m, None)); }
+            if let Some((_, (slot, mut m))) = group.ready.pop_front() {
+                if let Some(s) = profile.as_mut().filter(|_| self.entry).and_then(|p| p.span.as_mut()) { s.dispatch(slot); }
+                if let Some(exits) = &mut self.exits { exits.resume(slot, &mut m)?; }
+                return Ok(Some((slot, m, None)));
+            }
             if let Some(pending) = group.decisions.next(plan, self.entry_state.as_ref(), profile) {
+                if let Some(s) = profile.as_mut().filter(|_| self.entry).and_then(|p| p.span.as_mut()) { s.barrier(); }
                 self.cuts.extend(pending.cuts);
-                return Some((pending.job.0, pending.job.1, Some(pending.test)));
+                return Ok(Some((pending.job.0, pending.job.1, Some(pending.test))));
             }
-            let releasing = self.cuts.pop()?;
+            let Some(releasing) = self.cuts.pop() else { return Ok(None) };
+            if let Some(s) = profile.as_mut().filter(|_| self.entry).and_then(|p| p.span.as_mut()) { s.barrier(); }
             let inputs = releasing.trial_inputs;
             let next = releasing.resume(plan, batch, profile);
             reduced = true;
@@ -308,7 +387,7 @@ mod tests {
         let mut plan = Plan::default();
         let mut s = Scheduler::new(1, true, false);
         let mut batch = vec![(NodeId(2), m.clone()), (NodeId(1), m.clone())];
-        assert_eq!(s.next(&mut batch, &mut plan, &mut None).unwrap().0, NodeId(1));
+        assert_eq!(s.next(&mut batch, &mut plan, &mut None).unwrap().unwrap().0, NodeId(1));
         s.open(Boundary::dispatch(&m, &plan, None).unwrap());
         m.stack[0].pc = 1;
         let mut unrelated = caller();
@@ -316,10 +395,40 @@ mod tests {
         assert!(s.arrival(&unrelated).is_none());
         s.arrival(&m).unwrap().suspend(NodeId(3), m.clone());
         batch.push((NodeId(4), m));
-        assert_eq!(s.next(&mut batch, &mut plan, &mut None).unwrap().0, NodeId(4));
+        assert_eq!(s.next(&mut batch, &mut plan, &mut None).unwrap().unwrap().0, NodeId(4));
         // The last producer terminates without an arrival.
-        assert_eq!(s.next(&mut batch, &mut plan, &mut None).unwrap().0, NodeId(3));
-        assert_eq!(s.next(&mut batch, &mut plan, &mut None).unwrap().0, NodeId(2));
-        assert!(s.next(&mut batch, &mut plan, &mut None).is_none());
+        assert_eq!(s.next(&mut batch, &mut plan, &mut None).unwrap().unwrap().0, NodeId(3));
+        assert_eq!(s.next(&mut batch, &mut plan, &mut None).unwrap().unwrap().0, NodeId(2));
+        assert!(s.next(&mut batch, &mut plan, &mut None).unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::Order;
+
+    #[test]
+    fn diagnostic_orders_only_permute_ready_edges() {
+        assert_eq!(Order::parse("random"), None);
+        assert_eq!(Order::parse("random:-1"), None);
+        let edges = [1, 2, 3, 4, 5, 6];
+        let mut reverse = edges;
+        assert!(Order::Reverse.prepare(&mut reverse, true));
+        assert_eq!(reverse, [6, 5, 4, 3, 2, 1]);
+        let mut shuffled = edges;
+        let mut again = edges;
+        let mut a = Order::parse("random:42").unwrap();
+        let mut b = a;
+        for _ in 0..5 {
+            assert!(!a.prepare(&mut shuffled, false));
+            assert!(b.prepare(&mut again, true));
+            assert_eq!(shuffled, again);
+            let mut sorted = shuffled;
+            sorted.sort();
+            assert_eq!(sorted, edges);
+        }
+        assert_ne!(shuffled, edges);
+        assert!(Order::Breadth.prepare(&mut shuffled, false));
+        assert!(!Order::Depth.prepare(&mut shuffled, true));
     }
 }

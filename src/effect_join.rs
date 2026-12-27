@@ -51,8 +51,7 @@ enum Kind {
     // No assumption about the effects or protection of the intervening
     // instructions. Only compare actual exits with the continuation proof.
     Graph,
-    // The caller may need exact return and encoding information. Share
-    // identical live exits without widening the callee's return contract.
+    // Partition by the caller's guard before binding incoming values.
     Returning,
 }
 
@@ -93,11 +92,12 @@ struct JoinUses<'a> {
     candidates: usize,
     paths: usize,
     discarded: usize,
+    retired: usize,
 }
 
 impl<'a> JoinUses<'a> {
     fn new(nodes: &'a [Node], first: &'a Machine) -> Self {
-        Self { nodes, first, effects: None, candidates: 0, paths: 0, discarded: 0 }
+        Self { nodes, first, effects: None, candidates: 0, paths: 0, discarded: 0, retired: 0 }
     }
 
     fn effects(&mut self, arm: &Machine, arena: &Expressions) -> Option<&Uses> {
@@ -121,6 +121,7 @@ impl Boundary {
     fn continuation_exit(
         &self, arm: &Machine, scan: &mut crate::reference_scan::Scan, uses: &mut JoinUses,
         arrays: &crate::array_facts::Facts, hashes: &crate::hash_read_facts::Facts,
+        observations: &[(usize, Value)],
     ) -> Option<Machine> {
         if !Self::can_rejoin(arm) || !arm.effects.is_empty() || arm.handler_arrival.is_some() {
             return None;
@@ -140,6 +141,7 @@ impl Boundary {
             if frame.frame == Value::Local(id) { needed.set_bit(result as u64, true); }
         }
         crate::frame_liveness::clear_dead(&mut frame.registers, &needed);
+        for (r, value) in observations { frame.registers[*r] = value.clone(); }
         if matches!(self.kind, Kind::Graph | Kind::Returning) {
             // A handled marker can affect an unwind only inside the
             // corresponding protected interval. Keep it across any path
@@ -202,6 +204,7 @@ impl Boundary {
         }
         let roots = crate::handler_flow::continuation_roots(&m);
         m.state = m.state.project_with(&roots, &self.state, false, scan);
+        uses.retired += crate::handler_flow::retire_private_copies(&mut m, &self.state, &roots, self.first_expression);
         m.state.next_id = self.state.next_id;
         m.last_collection_producer = None;
         Some(m)
@@ -586,7 +589,7 @@ impl Boundary {
         self.stop_at(m.stack.last()?, m.stack.len())
     }
 
-    fn stop_at(&self, frame: &crate::machine::Activation, depth: usize) -> Option<usize> {
+    pub(crate) fn stop_at(&self, frame: &crate::machine::Activation, depth: usize) -> Option<usize> {
         // An unwind can resume beyond this cut while siblings await it.
         (depth == self.depth && frame.pc <= self.target && std::rc::Rc::ptr_eq(&frame.identity, &self.frame))
             .then_some(self.target)
@@ -814,11 +817,15 @@ impl Boundary {
         if self.arrivals.len() < 2 { return; }
         let mut scan = crate::reference_scan::Scan::default();
         let mut groups: Vec<Vec<(usize, Machine)>> = Vec::new();
+        let observations = if matches!(projection, Projection::Continuation(..)) {
+            crate::continuation_demand::observations::columns(&self.arrivals)
+        } else { vec![] };
+        if let Some(p) = profile { p.scheduling.observed_columns += observations.len(); }
         let mut uses = JoinUses::new(&plan.nodes[self.first_node..], &self.arrivals[0].1);
         for (index, (_, arm)) in self.arrivals.iter().enumerate() {
             let mut m = match projection {
                 Projection::Continuation(arrays) => {
-                    let Some(exit) = self.continuation_exit(arm, &mut scan, &mut uses, arrays, hashes) else { continue };
+                    let Some(exit) = self.continuation_exit(arm, &mut scan, &mut uses, arrays, hashes, &observations) else { continue };
                     exit
                 }
                 Projection::Caller(_) => match self.caller_exit(arm, hashes, &mut scan, compact, &mut uses) {
@@ -834,10 +841,6 @@ impl Boundary {
             m.state.escaped_bytes = self.state.escaped_bytes.clone();
             if let Some(group) = groups.iter_mut().find(|group| {
                 let first = &group[0].1;
-                if self.kind == Kind::Returning {
-                    return m.active_enumerators == first.active_enumerators
-                        && m.same_forward_continuation(first) && m.state == first.state;
-                }
                 m.active_enumerators == first.active_enumerators && m.same_value_continuation(first)
                     && crate::value_join::same_shape(first, &m, false)
                     && (!matches!(projection, Projection::Continuation(..)) || self.can_carry_changes(first, &m))
@@ -847,6 +850,7 @@ impl Boundary {
                 groups.push(vec![(index, m)]);
             }
         }
+        if let Some(profile) = profile { profile.scheduling.retired_frozen_copies += uses.retired; }
         if let (Some(profile), Some(effects)) = (profile.as_mut(), uses.effects.as_ref()) {
             profile.join_identity_checks.record(effects.inspected_nodes, uses.paths, uses.candidates, uses.discarded);
         }
@@ -874,7 +878,7 @@ impl Boundary {
                 && machines[1..].iter().all(|m| first.same_forward_continuation(m) && first.state == m.state);
             let (mut joined, actions) = if same {
                 (first.clone(), None)
-            } else if self.extended_joins.is_some() && self.kind != Kind::Returning {
+            } else if self.extended_joins.is_some() {
                 if matches!(projection, Projection::Continuation(..)) && machines.iter().any(|m| {
                     let arena = m.expressions.borrow();
                     m.stack.last().unwrap().registers.iter().any(|v| !self.prior(v)
@@ -907,6 +911,7 @@ impl Boundary {
             joined.flush().expect("shared caller frame");
             let reason = match (projection, same) {
                 (Projection::Continuation(..), true) if self.kind == Kind::Returning => "joined_return_state",
+                (Projection::Continuation(..), false) if self.kind == Kind::Returning => "joined_return_values",
                 (Projection::Continuation(..), true) if self.kind == Kind::Graph => "joined_control_flow_state",
                 (Projection::Continuation(..), false) if self.kind == Kind::Graph => "joined_control_flow_values",
                 (Projection::Continuation(..), true) => "joined_continuation_state",
@@ -1175,7 +1180,7 @@ impl Boundary {
         expr::types(value).is_some_and(|types| types.subset(Types::INT.union(Types::BOOL).union(Types::NIL)))
     }
 
-    fn materialized_scalar(arena: &Expressions, value: &Value) -> bool {
+    pub(crate) fn materialized_scalar(arena: &Expressions, value: &Value) -> bool {
         Self::joinable_scalar(value) && matches!(value, Value::Dynamic { id, .. } if matches!(
             arena.nodes[id.0 as usize],
             Expr::HashReadSlot { .. } | Expr::NativeValue { field: 0 | 1 | 4, .. } | Expr::HandlerValue { .. }
@@ -1458,7 +1463,7 @@ mod tests {
         arm.state = arm.state.replace_data(&list, vec![Value::int(5)]).unwrap();
         let mut uses = JoinUses::new(&[], &entry);
         let exit = boundary.continuation_exit(&arm, &mut Default::default(), &mut uses,
-            &arm.array_facts, &arm.iterator_hash_reads).unwrap();
+            &arm.array_facts, &arm.iterator_hash_reads, &[]).unwrap();
         let kept = exit.region_materializations.unwrap();
         assert_eq!(exit.state.aliases.get(&Value::Saved(1)), Some(&visible));
         assert!(kept.contains_key(&1));
@@ -1487,6 +1492,32 @@ mod tests {
         assert_eq!(discard(&boundary, &arm, &mut uses).aliases, arm.state.aliases);
         let other = saved_caller();
         assert!(uses.effects(&other, &other.expressions.borrow()).is_none());
+    }
+
+    #[test]
+    fn returning_siblings_share_a_continuation_with_correlated_field_values() {
+        let (mut m, _) = dispatch_caller();
+        let (instance, state) = m.state.allocate("Box", "Instance", Default::default(), vec![]);
+        m.state = state.write(&instance, "@item", Value::int(0)).unwrap();
+        m.stack[0].receiver = instance.clone();
+        let mut plan = Plan::default();
+        let mut cut = Boundary::capture_at(&m, &plan, 1, 1, Kind::Returning, true).unwrap();
+        for input in [5, 9] {
+            let mut arm = m.clone();
+            arm.stack[0].pc = 1;
+            arm.stack[0].registers[1] = Value::int(input);
+            arm.state = arm.state.write(&instance, "@item", Value::int(input + 1)).unwrap();
+            cut.suspend(plan.push(Node::Response), arm);
+        }
+        let mut work = Vec::new();
+        cut.resume(&mut plan, &mut work, &mut None);
+        assert_eq!(work.len(), 1);
+        for (node, input) in plan.nodes.iter().zip([5, 9]) {
+            let Node::IteratorHash { action, next } = node else { panic!("missing edge") };
+            let crate::runtime_hashes::Action::HandlerValues { values, .. } = action.as_ref() else { panic!("missing slots") };
+            assert_eq!(*next, work[0].0);
+            assert_eq!(*values, vec![Value::int(input), Value::int(input+1)]);
+        }
     }
 
     #[test]
@@ -1851,10 +1882,19 @@ mod tests {
     }
 
     #[test]
+    fn unobserved_copies_meet_before_the_move() {
+        reference_meeting(serde_json::json!({"pc": 1, "op": "MOVE", "args": [2, 1]}), true);
+    }
+
+    #[test]
     fn different_references_can_meet_after_the_last_read() {
+        reference_meeting(serde_json::json!({"pc": 1, "op": "ARRAY2", "args": [2, 1, 1]}), false);
+    }
+
+    fn reference_meeting(read: serde_json::Value, early: bool) {
         use serde_json::json;
         let (mut entry, _) = dispatch_caller_with_tail(vec![
-            json!({"pc": 1, "op": "MOVE", "args": [2, 1]}),
+            read,
             json!({"pc": 2, "op": "RETNIL"}),
         ]);
         let (left, state) = entry.state.allocate("Box", "Instance", Default::default(), vec![]);
@@ -1869,13 +1909,20 @@ mod tests {
             cut.suspend(plan.push(Node::Response), arm);
         }
         let mut work = Vec::new();
-        let mut later = cut.resume(&mut plan, &mut work, &mut None).unwrap();
+        let next = cut.resume(&mut plan, &mut work, &mut None);
+        if early {
+            assert!(next.is_none());
+            assert_eq!(work.len(), 1);
+            assert_eq!(work[0].1.stack[0].pc, 1);
+            return;
+        }
+        let mut later = next.unwrap();
         assert_eq!(work.len(), 2);
         for (slot, mut arm) in work.drain(..) {
             assert_eq!(later.stop(&arm), Some(2));
             let value = arm.stack[0].registers[1].clone();
             arm.step().unwrap();
-            assert_eq!(arm.stack[0].registers[2], value);
+            assert_eq!(arm.state.object(&arm.stack[0].registers[2]).unwrap().data, [value]);
             assert!(later.arrived(&arm));
             later.suspend(slot, arm);
         }

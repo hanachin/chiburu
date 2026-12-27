@@ -1,5 +1,6 @@
 //! Static work queue. Its input contains symbols and type domains, never requests.
 mod scheduler;
+pub(crate) use scheduler::span::Span;
 use crate::return_region::{self, Region, Target};
 use crate::{
     analysis_limits::{self, Branches, DiscoveryEdge},
@@ -790,6 +791,7 @@ pub(crate) fn analyze_work(
     let _shape_scope = shapes.as_ref().map(crate::observed_shapes::Method::scope);
     let mut entering_loop = initial.source_loop.is_some();
     let mut schedule = scheduler::Scheduler::new(initial.stack.len(), entry_queue, native_queue);
+    schedule.configure()?;
     schedule.collect(&initial);
     let mut work = vec![(root, initial)];
     let placeholder = || Node::Response;
@@ -799,7 +801,7 @@ pub(crate) fn analyze_work(
         let stop = cuts.iter().filter_map(|b| b.stop(m)).min();
         crate::memo_summaries::after_effect(m, stop, &mut plan.instruction_visits);
     };
-    while let Some((slot, mut m, pending)) = schedule.next(&mut work, plan, profile) {
+    while let Some((slot, mut m, pending)) = schedule.next(&mut work, plan, profile)? {
         if let Some(test) = pending {
             schedule.expand((slot, m), test, root, plan, &mut work, forks, profile)?;
             continue;
@@ -1039,6 +1041,15 @@ pub(crate) fn analyze_work(
                         plan.implied_branches += 1;
                         refine(&mut m, &value, &test, op == JumpNil, truth);
                         m.stack.last_mut().unwrap().pc = if truth { yes_pc } else { no_pc };
+                        continue;
+                    }
+                    if let Some(result) = schedule.common_exit(&m, transfer_stop, yes_pc, no_pc) {
+                        if let Some(p) = profile { p.scheduling.common_exits += 1; }
+                        plan.merged_returns += 1;
+                        if let Some(completion) = unwind(&mut m, Completion::Return(result))? {
+                            finish(plan, slot, m, completion, &mut region)?;
+                            break;
+                        }
                         continue;
                     }
                     if region.is_none() {

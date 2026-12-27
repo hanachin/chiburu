@@ -127,6 +127,16 @@ impl JoinIdentityChecks {
 
 #[derive(Default, serde::Serialize)]
 pub(crate) struct Scheduling {
+    pub(crate) observed_columns: usize,
+    pub(crate) retired_frozen_copies: usize,
+    pub(crate) exit_groups: usize,
+    pub(crate) exit_guards: usize,
+    pub(crate) side_exits: usize,
+    pub(crate) forwarded_returns: usize,
+    pub(crate) exit_inputs: usize,
+    pub(crate) exit_reuses: usize,
+    pub(crate) exit_arrays: usize,
+    pub(crate) common_exits: usize,
     pub(crate) peak_ready_per_group: usize,
     pub(crate) sibling_batches: usize,
     pub(crate) parked: usize,
@@ -155,6 +165,7 @@ pub(crate) struct Scheduling {
 
 pub(crate) struct Profile {
     pub(crate) scheduling: Scheduling,
+    pub(crate) span: Option<crate::symbolic::Span>,
     pub(crate) join_identity_checks: JoinIdentityChecks,
     pub(crate) census: Option<crate::branch_census::Census>,
     pub(crate) shapes: Option<Rc<RefCell<crate::observed_shapes::Method>>>,
@@ -186,6 +197,7 @@ impl Profile {
         Some(Self {
             census: crate::branch_census::Census::configured(),
             shapes: crate::observed_shapes::Method::configured(),
+            span: run.saving().then(Default::default),
             run,
             log,
             visits: BTreeMap::new(),
@@ -296,7 +308,7 @@ impl Profile {
         }));
     }
 
-    pub(crate) fn complete(&self, outcome: &Result<(), crate::builtins::Failure>, visits: u64, outer_visits: u64, forks: usize,
+    pub(crate) fn complete(&mut self, outcome: &Result<(), crate::builtins::Failure>, visits: u64, outer_visits: u64, forks: usize,
         nodes: usize, meter: Option<&RefCell<crate::convergence::Work>>) {
         let mut methods: Vec<_> = self.visits.iter().collect();
         methods.sort_by_key(|&(id, n)| (std::cmp::Reverse(*n), *id));
@@ -322,6 +334,7 @@ impl Profile {
             "join_decisions": self.join_decisions, "join_probe_visits": self.join_probe_visits,
             "join_identity_checks": self.join_identity_checks,
             "scheduler": self.scheduling,
+            "work_span": self.span.as_mut().map(|s| s.report(visits, outer_visits)),
         });
         if let Some((methods, names)) = self.run.methods.as_ref().zip(self.run.names.as_ref()) {
             row["method_reanalysis"] = json!(methods.borrow().report(names));

@@ -299,12 +299,17 @@ fn runtime_trace(m: &mut Machine, trace: &Value, start: u32) -> Option<(Value, O
 }
 
 pub(crate) fn unobserved(m: &Machine, private: &HashSet<Value>) -> bool {
+    unobserved_from(m, private, &[])
+}
+
+pub(crate) fn unobserved_from(m: &Machine, private: &HashSet<Value>, roots: &[Value]) -> bool {
     if private.is_empty() {
         return true;
     }
     let arena = m.expressions.borrow();
     let mut seen = HashSet::new();
     let mut visit = |v: &Value| !contains(&arena, v, private, &mut seen);
+    if !roots.iter().all(&mut visit) { return false; }
     if !m.state.env.iter().chain(m.state.env_presence.iter()).chain(m.state.aliases.iter())
         .chain(m.state.exception_pointers.iter()).chain(m.state.exception_causes.iter())
         .chain(m.state.assumptions.iter()).all(|(key, value)| visit(key) && visit(value))

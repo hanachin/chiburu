@@ -11,6 +11,8 @@ module StaticSourceAnalysisChecks
     check_request_readers
     check_inline_returns
     check_return_consumers
+    check_return_state
+    check_return_observations
     check_pending_decisions
     check_continuation_parameters
     check_string_identity
@@ -280,6 +282,97 @@ module StaticSourceAnalysisChecks
     RUBY
   end
 
+  def check_return_state
+    cases = %w[early late first second].map { |word| ['/', word] }
+    # The late path creates a regexp with a frozen source. On both paths
+    # the caller consumes only the truth of the result.
+    StaticRackChecks.compare('temporary-freeze', cases, oracle: :cruby, release_adapter: true,
+                             join: 'joined_return_state',
+                             body: <<~'RUBY')
+      def allowed?(value, fallback:)
+        return false if value == 'early'
+        return false unless 'text/plain' =~ /json/
+        fallback
+      end
+      def call(env)
+        status = allowed?(env['QUERY_STRING'], fallback: true) ? 403 : 200
+        [status, {}, ['ok']]
+      end
+    RUBY
+
+    # Both exits fail the guard, but the caller can still see the write.
+    StaticRackChecks.compare('return-fields', cases, oracle: :cruby, release_adapter: true,
+                             join: 'joined_return_values', body: <<~'RUBY')
+      class Check
+        attr_reader :number
+        def initialize
+          @number = 0
+        end
+        def allowed?(value, fallback:)
+          if value == 'early'
+            @number = 3
+            return false
+          end
+          @number = fallback
+          return false unless 'text/plain' =~ /json/
+          true
+        end
+      end
+      def call(env)
+        check = Check.new
+        status = check.allowed?(env['QUERY_STRING'], fallback: 5) ? 200 : 403
+        [status, {}, [check.number.to_s]]
+      end
+    RUBY
+
+    # A write before the exception survives the unwind. Both the normal
+    # caller and its handler must use the values from the incoming edge.
+    program = <<~'RUBY'
+      def update(key, fallback:)
+        if key == 'early'
+          @number = 3
+          return false
+        end
+        @number = 5
+        return false if key == 'late'
+        if key == 'first'
+          @number = 7
+          raise ArgumentError, 'A'
+        end
+        @number = fallback
+        raise ArgumentError, 'B'
+      end
+      def call(env)
+        @number = 0
+        result = update(env['QUERY_STRING'], fallback: 9)
+        [200, {}, [result.to_s, @number.to_s]]
+      rescue ArgumentError => e
+        [400, {}, [e.message, @number.to_s]]
+      end
+    RUBY
+
+    %w[adaptive breadth depth reverse random:42].each do |order|
+      StaticRackChecks.compare("return-and-rescue-state-#{order}", cases, oracle: :cruby,
+                               release_adapter: true, body: program,
+                               environment: { 'CHIBURU_ANALYSIS_ORDER' => order })
+    end
+
+    StaticRackChecks.compare('rescue-inputs', cases, oracle: :cruby, release_adapter: true,
+                             join: 'joined_handler_inputs', body: <<~'RUBY')
+      def call(env)
+        if env['QUERY_STRING'] == 'early'
+          number = 11
+          raise ArgumentError, 'left'
+        else
+          number = 22
+          raise ArgumentError, 'right'
+        end
+      rescue ArgumentError => error
+        [400, {}, [error.message, number.to_s]]
+      end
+    RUBY
+  end
+
   def check_return_consumers
     # An unused value can still raise. A value consumed by arithmetic can
     # share an ordinary stop without breaking up an optimized instruction.
@@ -306,6 +399,47 @@ module StaticSourceAnalysisChecks
       work = manifest.fetch('native_admission').fetch('work')
       raise "duplicated arithmetic consumers: #{work}" if work.fetch('instruction_visits') > 500
     end
+  end
+
+  def check_return_observations
+    cases = %w[first second error].product(%w[truth nil exact]).map do |choice, use|
+      { 'QUERY_STRING' => choice, 'HTTP_X_USE' => use }
+    end
+    # All three callers share the same predicate. The two normal returns
+    # agree on truth but differ both as Ruby values and under a nil test.
+    StaticRackChecks.compare('return-observations', cases, oracle: :cruby, release_adapter: true, body: <<~'RUBY')
+      def pick(first)
+        return false if first
+        nil
+      end
+      def relay(first)
+        pick(first)
+      end
+      def guarded(input)
+        raise ArgumentError if input == 'error'
+        relay(input == 'first')
+      ensure
+        @recorded = 'finished'
+      end
+      def call(env)
+        input = env['QUERY_STRING']
+        first = input == 'first'
+        answer = case env['HTTP_X_USE']
+        when 'truth'
+          flag = relay(first)
+          flag ? 'yes' : 'no'
+        when 'nil'
+          relay(first)&.to_s || 'missing'
+        else
+          value = relay(first)
+          value ? 'yes' : value.to_s
+        end
+        guarded(input)
+        [200, {}, [answer, @recorded]]
+      rescue ArgumentError
+        [400, {}, [answer, @recorded]]
+      end
+    RUBY
   end
 
   def check_pending_decisions

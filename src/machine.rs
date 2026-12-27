@@ -4874,18 +4874,39 @@ impl Machine {
             // caller. Restore those writes before this frame can unwind too.
             self.reload()?;
             if let Completion::Return(v) = completion {
-                let parent = self.stack.last_mut().unwrap();
-                let destination = finished.destination.ok_or("missing continuation")?;
-                if let Some(slot) = parent.registers.get_mut(destination) {
-                    *slot = v;
-                } else if !parent.record.instructions.get(parent.pc).is_some_and(|ins| ins.op == crate::opcode::Opcode::TargetDef) {
-                    return Err("continuation register outside activation".into());
-                }
-                parent.pc += 1;
+                self.accept_return(finished.destination, v)?;
                 return Ok(None);
             }
         }
     }
+    fn accept_return(&mut self, destination: Option<usize>, v: Value) -> Result<(), Failure> {
+        let parent = self.stack.last_mut().unwrap();
+        let destination = destination.ok_or("missing continuation")?;
+        if let Some(slot) = parent.registers.get_mut(destination) {
+            *slot = v;
+        } else if !parent.record.instructions.get(parent.pc).is_some_and(|ins| ins.op == crate::opcode::Opcode::TargetDef) {
+            return Err("continuation register outside activation".into());
+        }
+        parent.pc += 1;
+        Ok(())
+    }
+
+    // A projected sequence has already proved every normal return up to
+    // this depth. A childless frame is discarded by unwind_to, so neither
+    // spilling it nor reloading a forwarding temporary can be observed.
+    pub(crate) fn projected_return(&mut self, depth: usize, mut value: Value) -> Result<(), Failure> {
+        debug_assert!(depth > 0 && depth < self.stack.len());
+        let destination = self.stack[depth].destination;
+        while self.stack.len() > depth {
+            let a = self.stack.pop().unwrap();
+            debug_assert!(a.record.children.is_empty() && a.return_to == ReturnTo::Caller);
+            self.state.heap.remove(&a.frame.local()?);
+            if self.stack.len() > depth { value = self.resolve(&value); }
+        }
+        self.reload()?;
+        self.accept_return(destination, value)
+    }
+
     /// Finish a source-known callback without advancing the caller instruction.
     pub(crate) fn known_callback(&mut self, call: Call) -> Result<Value, Failure> {
         let boundary = self.stack.len();
