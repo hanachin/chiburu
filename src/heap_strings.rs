@@ -50,7 +50,7 @@ pub(crate) fn hash_class(world: &crate::world::World, class: &str) -> Slot {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Modes(u8);
 
 impl Modes {
@@ -125,12 +125,46 @@ impl Query {
     }
 
     fn observe(self, machine: &Machine, facts: &Facts) -> Answer {
-        crate::load_hints::inputs::heap_read();
+        crate::load_hints::inputs::heap_read(self);
         let answer = self.answer(facts);
         if let Some(reads) = &machine.native_dependencies {
             reads.borrow_mut().note_heap(self, answer);
         }
         answer
+    }
+}
+
+/// Independent contributions to the shared string analysis. Two
+/// specializations may store exactly the same fact. The second store is
+/// still required if only the second specialization survives a restart.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Write {
+    Store(Slot, Modes, bool),
+    Flow(Slot, Slot),
+}
+
+impl Write {
+    pub(crate) fn relink(self, links: &crate::load_hints::links::Links) -> Result<Self, &'static str> {
+        Ok(match self {
+            Self::Store(slot, modes, mutable) => Self::Store(slot.relink(links)?, modes, mutable),
+            Self::Flow(from, to) => Self::Flow(from.relink(links)?, to.relink(links)?),
+        })
+    }
+
+    fn apply(self, facts: &mut Facts) {
+        match self {
+            Self::Store(slot, modes, mutable) => {
+                if mutable { facts.may_be_mutable.insert(slot); }
+                let entry = facts.written.entry(slot).or_default();
+                *entry = entry.union(modes);
+            }
+            Self::Flow(from, to) => { facts.edges.insert((from, to)); }
+        }
+    }
+
+    fn record(self, facts: &mut Facts) {
+        crate::load_hints::inputs::heap_write(self);
+        self.apply(facts);
     }
 }
 
@@ -191,6 +225,26 @@ impl Facts {
             if after.may_be_mutable.contains(slot) { self.may_be_mutable.insert(*slot); }
         }
         self.edges.extend(after.edges.iter().filter(|(_, target)| writes.contains(target)).copied());
+        true
+    }
+
+    // Bounds are immutable within a pass. A body consulting only these
+    // bounds is independent of unrelated stores, but even an idempotent
+    // observation must be published again for representation selection.
+    pub(crate) fn replay_bounded(&mut self, before: &Self, after: &Self, inputs: &crate::load_hints::inputs::Inputs) -> bool {
+        if inputs.heap_read || inputs.observed_bounds.iter().any(|slot|
+            self.domains_for_replay(slot) != before.domains_for_replay(slot))
+        { return false; }
+        let apply = |facts: &mut Facts| {
+            for write in &inputs.heap_writes { write.apply(facts); }
+            facts.observed.extend(&inputs.observed_bounds);
+        };
+        // A speculative child may have rolled its stores back. Only
+        // replay a transfer that reconstructs the published output.
+        let mut check = before.clone();
+        apply(&mut check);
+        if check != *after { return false; }
+        apply(self);
         true
     }
 
@@ -363,24 +417,20 @@ fn filtered_origin(arena: &Expressions, value: &Value, depth: u8) -> Option<Slot
 }
 
 fn note_store(m: &Machine, slot: Slot) {
-    crate::load_hints::inputs::heap_write(slot);
     if let Some(reads) = &m.native_dependencies { reads.borrow_mut().note_store(slot); }
 }
 
 pub(crate) fn flow(m: &Machine, source: Slot, target: Slot) {
     if source != target {
         note_store(m, target);
-        m.heap_strings.borrow_mut().edges.insert((source, target));
+        Write::Flow(source, target).record(&mut m.heap_strings.borrow_mut());
     }
 }
 
 pub(crate) fn store_unfrozen(m: &Machine, target: Slot, encoding: Option<Encoding>) {
     note_store(m, target);
     let encodings = encoding.map_or(Modes::ALL, Modes::one);
-    let mut facts = m.heap_strings.borrow_mut();
-    facts.may_be_mutable.insert(target);
-    let entry = facts.written.entry(target).or_default();
-    *entry = entry.union(encodings);
+    Write::Store(target, encodings, true).record(&mut m.heap_strings.borrow_mut());
 }
 
 pub(crate) fn store(m: &Machine, target: Slot, value: &Value) {
@@ -411,12 +461,10 @@ pub(crate) fn store_with(m: &Machine, state: &crate::state::State, target: Slot,
             }
         }
         let source = origin(&arena, value, 32);
-        if source.is_none() && !crate::string_mutability::definitely_frozen(&arena, value, state, 64) {
-            facts.may_be_mutable.insert(target);
-        }
+        let mutable = source.is_none() && !crate::string_mutability::definitely_frozen(&arena, value, state, 64);
         if let Some(source) = source {
             if source != target {
-                facts.edges.insert((source, target));
+                Write::Flow(source, target).record(&mut facts);
             }
         }
         let encodings = if source.is_none() {
@@ -424,8 +472,7 @@ pub(crate) fn store_with(m: &Machine, state: &crate::state::State, target: Slot,
         } else {
             Modes::default()
         };
-        let previous = facts.written.entry(target).or_default();
-        *previous = previous.union(encodings);
+        Write::Store(target, encodings, mutable).record(&mut facts);
     }
 }
 
@@ -607,6 +654,67 @@ mod replay_tests {
         facts.relink(&links).unwrap();
         assert_eq!(facts.domains()[&Slot::Return(1)], Modes::one(Encoding::Utf8));
         assert_eq!(facts.domains()[&Slot::Argument(1, 0)], Modes::one(Encoding::Binary));
+    }
+
+    #[test]
+    fn replay_keeps_idempotent_observations_and_checks_their_bounds() {
+        let mut input = crate::load_hints::inputs::Inputs::default();
+        input.observed_bounds.insert(Slot::Hash);
+        let mut before = Facts::default();
+        before.observed.insert(Slot::Hash);
+        before.bounds.insert(Slot::Hash, Modes::TEXT);
+        let mut current = before.clone();
+        current.observed.clear();
+        current.written.insert(Slot::Array, Modes::ALL);
+        assert!(current.replay_bounded(&before, &before, &input));
+        assert!(current.observed.contains(&Slot::Hash));
+        assert_eq!(current.written.get(&Slot::Array), Some(&Modes::ALL));
+        current.bounds.insert(Slot::Hash, Modes::ALL);
+        assert!(!current.replay_bounded(&before, &before, &input));
+    }
+
+    #[test]
+    fn rollback_pins_even_an_idempotent_child_transfer() {
+        use crate::load_hints::inputs;
+        let mut before = Facts::default();
+        let write = Write::Flow(Slot::Hash, Slot::Array);
+        write.apply(&mut before);
+        inputs::start(1, 0);
+        inputs::start(2, 1);
+        write.record(&mut before.clone());
+        inputs::heap_rollback();
+        let child = inputs::finish();
+        let parent = inputs::finish();
+        for input in [child, parent] {
+            let mut current = Facts::default();
+            assert!(input.heap_writes.contains(&write));
+            assert!(!current.replay_bounded(&before, &before, &input));
+            assert!(current.edges.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_this_solutions_contributions_move_to_the_new_pass() {
+        let mut input = crate::load_hints::inputs::Inputs::default();
+        let slot = Slot::Return(7);
+        let store = Write::Store(slot, Modes::TEXT, true);
+        let flow = Write::Flow(Slot::Array, slot);
+        input.heap_writes.extend([store, flow]);
+        let mut before = Facts::default();
+        before.written.insert(slot, Modes::ALL);
+        before.edges.insert((Slot::Hash, slot));
+        store.apply(&mut before);
+        flow.apply(&mut before);
+        let mut current = Facts::default();
+        assert!(current.replay_bounded(&before, &before, &input));
+        assert_eq!(current.written[&slot], Modes::TEXT);
+        assert_eq!(current.edges, BTreeSet::from([(Slot::Array, slot)]));
+        assert!(current.may_be_mutable.contains(&slot));
+        // An abandoned write must not become a new fact on replay.
+        let empty = Facts::default();
+        assert!(!current.replay_bounded(&empty, &empty, &input));
+        input.heap_read = true;
+        assert!(!current.replay_bounded(&before, &before, &input));
     }
 
     #[test]

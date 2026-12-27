@@ -61,6 +61,27 @@ impl SharedValues {
         self.0.ptr_eq(&other.0)
     }
 
+    /// Translate adjacent exits under one fixed renaming. Persistent maps
+    /// share most entries even when their roots differ. Reuse the previous
+    /// image, remove vanished keys and write only actual changes. Revisit
+    /// every live pair so the caller still validates its expression IDs.
+    pub(crate) fn remap(&self, previous: Option<(&Self, &Self)>, rename: impl Fn(Value) -> Value) -> Self {
+        let Some((old, image)) = previous.filter(|(old, _)| !old.is_empty()) else {
+            return self.iter().map(|(k, v)| (rename(k.clone()), rename(v.clone()))).collect();
+        };
+        if old.ptr_eq(self) { return image.clone(); }
+        let mut next = image.clone();
+        for k in old.keys() {
+            if !self.contains_key(k) { next.remove(&rename(k.clone())); }
+        }
+        for (key, value) in self.iter() {
+            let key = rename(key.clone());
+            let value = rename(value.clone());
+            if next.get(&key) != Some(&value) { next.insert(key, value); }
+        }
+        next
+    }
+
     pub fn insert(&mut self, key: Value, value: Value) -> Option<Value> {
         thread_local! {
             static TRUE: Rc<Value> = Rc::new(Value::Bool(true));
@@ -452,6 +473,24 @@ impl State {
 #[cfg(test)]
 mod register_spill_tests {
     use super::*;
+
+    #[test]
+    fn remapped_branches_share_only_matching_facts() {
+        let shift = |v: Value| match v { Value::Local(i) => Value::Local(i + 10), v => v };
+        let old: SharedValues = (0..80).map(|i| (Value::Local(i), Value::Local(i + 1))).collect();
+        let image = old.remap(None, shift);
+        let mut branch = old.clone();
+        branch.remove(&Value::Local(0));
+        branch.insert(Value::Local(1), Value::Nil);
+        branch.insert(Value::Local(90), Value::Bool(true));
+        let result = branch.remap(Some((&old, &image)), shift);
+        assert_eq!(result, branch.remap(None, shift));
+        assert_eq!(result.get(&Value::Local(10)), None);
+        assert_eq!(image.get(&Value::Local(10)), Some(&Value::Local(11)));
+        assert_eq!(result.get(&Value::Local(11)), Some(&Value::Nil));
+        assert_eq!(result.get(&Value::Local(100)), Some(&Value::Bool(true)));
+        assert!(old.remap(Some((&old, &image)), shift).ptr_eq(&image));
+    }
 
     #[test]
     fn shared_value_filter_never_substitutes_for_equality() {

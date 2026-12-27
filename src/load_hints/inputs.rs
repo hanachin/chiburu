@@ -77,7 +77,8 @@ pub(crate) struct Inputs {
     variable_ancestry: BTreeSet<String>,
     pub(crate) projections: crate::recursive_methods::restart::ProjectionReads,
     pub(crate) heap_read: bool,
-    pub(crate) heap_writes: BTreeSet<crate::heap_strings::Slot>,
+    pub(crate) observed_bounds: BTreeSet<crate::heap_strings::Slot>,
+    pub(crate) heap_writes: BTreeSet<crate::heap_strings::Write>,
     pub(crate) binding_tags: u64,
     pub(crate) throw_targets: bool,
     pub(crate) inline_policy: bool,
@@ -175,10 +176,20 @@ pub(crate) fn core_contract(entry: &str) {
 pub(crate) fn projection(key: &crate::recursive_methods::RejectedProjection) {
     note(|inputs| inputs.projections.note(key));
 }
-pub(crate) fn heap_read() { note(|inputs| inputs.heap_read = true); }
-pub(crate) fn heap_write(slot: crate::heap_strings::Slot) {
-    note(|inputs| { inputs.heap_writes.insert(slot); });
+pub(crate) fn heap_read(query: crate::heap_strings::Query) {
+    note(|inputs| match query {
+        crate::heap_strings::Query::Bound(slot) => { inputs.observed_bounds.insert(slot); }
+        _ => inputs.heap_read = true,
+    });
 }
+pub(crate) fn heap_write(write: crate::heap_strings::Write) {
+    note(|inputs| { inputs.heap_writes.insert(write); });
+}
+/// A discarded transfer can look identical to a committed transfer when
+/// its stores were already present. Require an exact heap input for this
+/// solve and its dependents, even if the output check would have passed.
+pub(crate) fn heap_rollback() { note(|inputs| inputs.heap_read = true); }
+
 pub(crate) fn throw_targets() { note(|inputs| inputs.throw_targets = true); }
 pub(crate) fn inline_policy() { note(|inputs| inputs.inline_policy = true); }
 pub(crate) fn binding_tags(mask: u64) { note(|inputs| inputs.binding_tags |= mask); }
@@ -355,6 +366,7 @@ impl Inputs {
         outer.core_contracts.extend(self.core_contracts.iter().cloned());
         outer.projections.include(&self.projections);
         outer.heap_read |= self.heap_read;
+        outer.observed_bounds.extend(&self.observed_bounds);
         outer.heap_writes.extend(&self.heap_writes);
         outer.binding_tags |= self.binding_tags;
         outer.throw_targets |= self.throw_targets;
@@ -382,6 +394,7 @@ impl Inputs {
 
     pub(crate) fn translate(&mut self, links: &links::Links) -> Result<(), &'static str> {
         self.projections.relink(links)?;
+        self.observed_bounds = self.observed_bounds.iter().map(|s| s.relink(links)).collect::<Result<_, _>>()?;
         self.heap_writes = self.heap_writes.iter().map(|s| s.relink(links)).collect::<Result<_, _>>()?;
         self.records = self.records.iter().map(|&id| links.current(id)).collect::<Result<_, _>>()?;
         self.environments = self.environments.iter().map(|&rid| links.current(rid)).collect::<Result<_, _>>()?;

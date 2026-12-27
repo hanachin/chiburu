@@ -404,6 +404,7 @@ fn with_hash_collector(
             m.recursive_methods.borrow_mut().functions.truncate(functions);
             m.expressions.borrow_mut().truncate(first);
             *m.heap_strings.borrow_mut() = string_facts;
+            crate::load_hints::inputs::heap_rollback();
             if m.iterator_local_start.is_some_and(|start| id < start) {
                 return Err("nested Hash iteration needs a collector local to its enclosing block".into());
             }

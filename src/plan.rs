@@ -618,8 +618,16 @@ pub(crate) fn state_mapper(map: impl Fn(&mut Value)) -> impl FnMut(&mut State) {
         let pair = |(k, v): (&Value, &Value)| (rename(k.clone()), rename(v.clone()));
         remap!(env, pair);
         remap!(env_presence, pair);
-        remap!(aliases, pair);
-        remap!(assumptions, pair);
+        if !before.aliases.is_empty() {
+            let prior = last.as_deref().map(|(old, image)| (&old.aliases, &image.aliases));
+            let next = before.aliases.remap(prior, rename);
+            if next != before.aliases { state.aliases = next; }
+        }
+        if !before.assumptions.is_empty() {
+            let prior = last.as_deref().map(|(old, image)| (&old.assumptions, &image.assumptions));
+            let next = before.assumptions.remap(prior, rename);
+            if next != before.assumptions { state.assumptions = next; }
+        }
         remap!(exception_pointers, pair);
         remap!(exception_causes, pair);
         let local = |(id, v): (&u64, &Value)| (*id, rename(v.clone()));

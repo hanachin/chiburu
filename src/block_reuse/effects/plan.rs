@@ -558,6 +558,9 @@ impl Plan {
                 return Some(Self { effects: std::mem::take(effects), result });
             }
         }
+        if effects.backup.as_ref().is_some_and(|candidate| !Rc::ptr_eq(&candidate.heap_strings, &m.heap_strings)) {
+            crate::load_hints::inputs::heap_rollback();
+        }
         // Machine clones share their expression arena. No user call or
         // continuation can publish an ID from an uncommitted path.
         if m.expressions.borrow().nodes.len() != start_expr {

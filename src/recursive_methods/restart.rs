@@ -620,14 +620,14 @@ impl Group {
         if !valid {
             return Err("admission_facts");
         }
-        // Keep stores belonging to unrelated, newly discovered methods.
-        // Querying a domain or frozen state still pins the full input.
+        // Reapply this group’s stores without inheriting unrelated facts.
+        // A query of a mutable domain or frozen state pins the full input.
         let heap = if *m.heap_strings.borrow() == self.input.heap {
             self.heap.clone()
         } else {
-            let inputs = self.input.extension.as_ref().filter(|i| !i.heap_read).ok_or("heap_facts")?;
+            let inputs = self.input.extension.as_ref().ok_or("heap_facts")?;
             let mut merged = m.heap_strings.borrow().clone();
-            if !merged.replay_stores(&self.input.heap, &self.heap, &inputs.heap_writes) {
+            if !merged.replay_bounded(&self.input.heap, &self.heap, inputs) {
                 return Err("heap_facts");
             }
             merged
@@ -936,7 +936,12 @@ impl Extension {
                     let current = &registry.functions[first];
                     if current.entry != cached.entry || current.kinds != cached.kinds
                         || current.projection != cached.projection || current.environment_inputs != cached.environment_inputs
-                    { continue; }
+                    {
+                        if group.visits >= MIN_VISITS {
+                            m.profile_run.restart_build(rid, "different specialization", 0);
+                        }
+                        continue;
+                    }
                 }
                 match group.restore(m, first, true, &s.published) {
                     Ok(relocated) => {
@@ -959,6 +964,7 @@ impl Extension {
                                     Rc::downgrade(new.body.as_ref().unwrap())));
                             }
                         }
+                        if group.visits >= MIN_VISITS { m.profile_run.restart_build(rid, "relinked", group.visits); }
                         group.reads.forward(m);
                         s.saved += group.visits;
                         *s.restored.entry(rid).or_default() += group.visits;
@@ -973,7 +979,10 @@ impl Extension {
                         s.groups.store(m, input, visits, reads);
                         return true;
                     }
-                    Err(reason) => *s.decisions.entry(reason).or_default() += 1,
+                    Err(reason) => {
+                        if group.visits >= MIN_VISITS { m.profile_run.restart_build(rid, reason, 0); }
+                        *s.decisions.entry(reason).or_default() += 1;
+                    },
                 }
             }
             false

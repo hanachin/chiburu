@@ -2675,6 +2675,7 @@ fn invoke_with_encoding(
                     m.expressions.borrow_mut().truncate(expression_start);
                 }
                 *m.heap_strings.borrow_mut() = heap_strings;
+                crate::load_hints::inputs::heap_rollback();
                 let mut registry = m.recursive_methods.borrow_mut();
                 registry.functions.truncate(id);
                 // Neither a speculative union nor a tag missing from an
