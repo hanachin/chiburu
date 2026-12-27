@@ -157,6 +157,11 @@
     {"name": "operand-frame", "module": "NativeOperandFrame", "faults": ["first-two", "truncate", "no-bias"], "invariants": ["Parity", "Report"], "scope": "shared-body operand recovery by row, affine arithmetic and biased loads", "dependencies": ["OptimizationCosts"], "costs": ["affine", "biased-table", "frame-column"]},
     {"name": "immutable-pool", "module": "NativeImmutablePool", "faults": ["prefix", "overlap"], "invariants": ["Parity", "Report"], "scope": "complete reuse, suffix overlap and exclusion of a mutable prefix", "dependencies": ["OptimizationCosts"], "costs": ["immutable-pool"]}
   ],
+  "check_continuation_replay_tlc": [
+    {"name": "continuation-observations", "module": "NativeContinuationObservations", "faults": ["caller", "escape", "false-is-nil"], "invariants": ["Parity", "Report"], "scope": "union of truth, nil and identity observations across ordinary returns", "dependencies": ["OptimizationCosts"], "costs": ["observation"]},
+    {"name": "handler-inputs", "module": "NativeHandlerInputs", "faults": ["early", "overwrite", "field", "old"], "invariants": ["Parity", "Report"], "scope": "ordered input and exception assignments, handler readiness and frozen copy reachability", "dependencies": ["OptimizationCosts"], "costs": ["handler-inputs"]},
+    {"name": "heap-contributions", "module": "NativeHeapContributions", "faults": ["delta", "inherit", "bound", "mutable", "rollback"], "invariants": ["Parity", "Report"], "scope": "bounded heap transfers with duplicate stores, flow edges, observed bounds and rollback", "dependencies": ["OptimizationCosts"], "costs": ["heap-contributions"]}
+  ],
   "check_analysis_algorithms_tlc": [
     {"name": "heap-encoding-work", "module": "NativeHeapEncodingWork", "faults": ["one-round", "cycle", "stale"], "invariants": ["Parity", "Report"], "scope": "propagation of heap String modes, replay sharing and late stores", "dependencies": ["OptimizationCosts"], "costs": ["heap-encoding"]},
     {"name": "demand-propagation", "module": "NativeDemandPropagation", "faults": ["one-hop", "alias", "drop-write"], "invariants": ["Parity", "Bound", "Report"], "scope": "transitive read and write projection over aliased and recursive actuals", "dependencies": ["OptimizationCosts"], "costs": ["field-demand"]},

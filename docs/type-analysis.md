@@ -129,7 +129,11 @@ When [restoring a body](../src/plan.rs), adjacent exits that share an environmen
 
 The analyzer checks [specialization decisions](../src/recursive_methods/restart/projections.rs) for the argument and field combinations the group actually queried. It adds newly recorded refusals once, after validation. If the per-method limit can affect a decision, it checks the entire history for that method.
 
-The call signature includes the keys passed from the request environment (`env`). If analysis of the body also queried the required keys, the analyzer checks those answers too. When a body only writes string facts, it can replay the writes on a destination that still contains all the original facts, preserving additional encodings and aliases.
+The call signature includes the keys passed from the request environment (`env`). If analysis of the body also queried the required keys, the analyzer checks those answers too.
+
+Each group [records its contributions](../src/heap_strings.rs) to the string analysis, including encodings, possible mutability and flows between storage locations. For example, two specializations may both store UTF-8 strings in the same array. The second store leaves no difference between the input and output facts. Recording both stores lets either specialization supply its own facts if the other disappears on the next pass.
+
+Before replaying the recorded operations on a different input, the analyzer checks that they reproduce the original output on the original input. For encoding bounds fixed during a pass it compares only the locations queried and records those observations again. A query about the evolving set of encodings or the frozen state requires an exact match of the string facts. The same restriction applies after rolling back speculative heap writes. A write that repeats an existing fact can pass the output check even when the analyzer discarded it.
 
 A leaf can be reused under a different `catch` if it never queried a target or issued a `throw`. If the caller has modified additional objects since initialization, the analyzer checks that the leaf did not read them, including reads folded into constants.
 
@@ -620,6 +624,35 @@ Several branches of `permitted?` might return `true`. If inline analysis cannot 
 
 In this example each path still runs `record_attempt`. If its effects and the other live values are indistinguishable on all successful paths, the analyzer only needs to process `serve` once. A full return buffer can combine equivalent states before later paths arrive. Incompatible states can continue separately. Exceptions follow the original `rescue` and `ensure` paths. A waiting handler tracks the oldest pending sibling that can reach it. Work issued since that sibling must finish before the handler resumes, even if the order of the queue changes.
 
+### Which differences between inputs matter?
+
+Think of the inputs arriving at the same instruction as rows, with one column for each register. Each row keeps its heap, call stack, exception state and incoming edge in the generated code. The [continuation's demands](../src/continuation_demand/observations.rs) determine which distinctions a column must preserve.
+
+```ruby
+def pick(flag)
+  return false if flag
+  nil
+end
+
+if pick(flag)
+  serve
+end
+```
+
+Here the only consumer of the result is `if`. Both values are false in a condition, so the analysis can use the same result for that test. A caller using `pick(flag)&.to_s` must distinguish `nil` from `false`. Storing the value in a returned array requires the value itself. The analysis combines requirements from copies and branch successors and follows ordinary returns into the caller. Captured registers and unknown uses retain the exact value.
+
+For a [sequence ending in a return](../src/block_reuse/exits.rs), the analyzer follows copies and constant assignments backwards from the result. For example, the inputs to `return [status, headers, body]` can share a description of which three registers to read. Each row supplies its own elements and gets a fresh array. A known test advances just that row while an unresolved test stays at the original branch. Calls, writes, protected regions and pending joins return control to the ordinary analyzer.
+
+If an arm returns directly to a waiting caller, the branch transfer can deliver its value to that join. A method that simply forwards the result needs no intermediate register spill. If a forwarding method also has a pending join, the transfer stops at the innermost one. Siblings still need the original call stack to identify potential producers, so the scheduler keeps it intact until the input’s turn to run.
+
+Sharing this analysis can still produce separate Wasm paths. Before comparing candidates for a join, the analyzer gives a column a common value only when the continuation observes the same result on every input. The join must still verify reachable state and control. A failed proof leaves the original inputs intact.
+
+Suppose only one branch copies and freezes a string. The freeze can affect the continuation only if the copy is still reachable. For copies created after the split, the analyzer checks registers, aliases, exception contexts and the reachable heap before discarding the freeze record from a join candidate.
+
+When return values or instance variables differ, the analyzer can [pass values on incoming edges](../src/value_join.rs) while preserving the object graph. If one branch sets `@count` to 3 and the other sets it to 5, a shared continuation still reads the value from the selected branch. At a [handler entry](../src/handler_flow.rs), immediate and already computed scalar values can travel with the exception from the same edge. The analyzer discards tentative assignments if the checks on exception identity, cause, protected intervals or other state fail.
+
+### Joins across call sites
+
 The [decision queue](../src/symbolic/scheduler/decisions.rs) can also wait before expanding a conditional in a method reached from distinct sends. Consider a test of `ok` inside `decide`.
 
 ```ruby
@@ -654,9 +687,26 @@ The return points, reachable state and exception handling must still agree after
 
 In the `CHIBURU_NATIVE_ANALYSIS_PROFILE` report, `passes[].scheduler` records the largest ready queue in a group (`peak_ready_per_group`), splits queued behind siblings (`sibling_batches`) and group releases with several arrivals (`reductions`). Compare `inputs` and `outputs` at those releases to see how many paths continue separately.
 
+`exit_inputs` counts individual rows advanced through returns and known guards. `exit_groups` counts the groups processed together. `exit_reuses` counts inputs using a previously derived return projection. `common_exits` counts branches whose two returns can use a single result. `observed_columns` counts columns normalized in candidate joins, including candidates that subsequently fail a state check. `side_exits` counts returns delivered directly from a branch to a waiting caller. `forwarded_returns` counts intermediate frames bypassed on return.
+
+`retired_frozen_copies` counts freeze records removed from ordinary join candidates, including unsuccessful attempts. In `continuation_boundary_diagnostics.counts`, `Joined:joined_return_values` counts successful joins with incoming values at a return site. `Joined:joined_handler_inputs` counts successful joins passing values alongside an exception.
+
+For groups costing at least 8,192 instruction visits, `passes[].restart_native_groups` reports attempts to restore a body from the previous pass. `relinked` reports reuse after matching identifiers and the visits saved. `different specialization` counts mismatches of input contracts. Another candidate may still match.
+
 `parameterized` counts successful joins through argument extraction, `parameters` counts the slots bound and `forwarded_frames` counts forwarding frames removed. A join can need zero slots when aligning stack depths is enough.
 
 For decisions collected before a split, compare `wave_inputs` with the number of representatives in `wave_outputs`. `shared_activations` counts inputs shared across distinct invocations and `shared_call_sites` counts those shared across different instruction positions in the stack. The `different_test`, `different_control`, `different_registers` and `different_state` counters classify failed comparisons. Of the predicate mismatches, `different_test_definition` counts comparisons of dynamic tests whose expression definitions, including their operands, differ. Identical definitions can still refer to independent inputs. One input can be compared with several representatives.
+
+### Measuring sensitivity to traversal order and available parallelism
+
+Set `CHIBURU_ANALYSIS_ORDER` to vary how the analyzer chooses ready paths. The default `adaptive` uses breadth first within groups returning to one caller. `breadth` also favors waiting siblings at other splits. `depth` follows new paths first. `reverse` reverses sibling order and `random:42` shuffles siblings using the given seed. All orders respect joins and handler readiness. Even breadth first drains a subtree when a batch would take the queue past 16 entries. Compare responses to the same requests across orders since specialization counts and emitted code can vary.
+
+[`passes[].work_span`](../src/symbolic/scheduler/span.rs) estimates time in symbolic instruction visits. A segment can start once its producer finishes. Resuming a join, handler or deferred decision waits for all segments processed so far. The model counts function analysis outside the entry queue as serial work (`serial_native`).
+
+- `work` counts all visits. `span` measures the longest dependency path with unlimited workers. Sum each quantity over the passes before taking the ratio.
+- `two_lanes` and `four_lanes` assign each segment in dispatch order to the earliest available worker. `under_64` counts the `segments` costing fewer than 64 visits.
+
+For example, 120 units of work and 100 units on four workers predict a 1.2× speedup in this model. Visit costs vary and the model omits shared state conflicts, synchronization and copying. Measure actual build times separately.
 
 ### Partitioning paths by what the continuation observes
 

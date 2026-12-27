@@ -94,6 +94,7 @@ TLC は各モデルの `Init` と `Next` で定めた有限の状態を探索し
 | [部分評価と再開](../spec/NativePartialEvaluation.tla) | `check_pure_summaries_tlc` | 依存先の更新、割り当ての同一性、例外までの書き込みと外部呼び出しの順序 |
 | [分岐の合流](../spec/NativeResidualJoin.tla) | `check_pure_summaries_tlc` | 連続する分岐のレジスタとフィールド、合流できない場合の再開位置、共通部分の訪問回数 |
 | [継続の入力](../spec/NativeContinuationInputs.tla) | `check_pure_summaries_tlc` | フィールドの有無、別名経由の更新、入力の再束縛と不要な依存の排除 |
+| [戻り値の観測](../spec/NativeContinuationObservations.tla)、[例外の合流](../spec/NativeHandlerInputs.tla)、[ヒープへの書き込み](../spec/NativeHeapContributions.tla) | `check_continuation_replay_tlc` | 真偽・nil・同一性の区別、到着順と例外に対応する値、凍結したコピーの到達可能性、重複や取り消しを含む書き込みの再利用。継続・ハンドラー・凍結記録・再解析の件数 |
 | [副作用の後の継続](../spec/NativeEffectContinuation.tla) | `check_pure_summaries_tlc` | 外部応答の再束縛、別名から見える更新、例外時の状態、作用の回数と順序 |
 | [制御移動後の継続](../spec/NativeControlContinuation.tla) | `check_pure_summaries_tlc` | 外側の変数への条件付き代入、ループで持ち越す値、例外時の更新と作用の順序 |
 | [特殊化関数での再利用](../spec/NativeSpecializedContinuation.tla) | `check_pure_summaries_tlc` | 未取得のフィールドと不在の区別、読み書きの許可、更新対象と現在の引数の照合 |
