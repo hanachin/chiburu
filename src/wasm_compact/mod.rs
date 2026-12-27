@@ -5,6 +5,7 @@ mod calls;
 mod dispatch;
 mod entropy;
 mod equal_arguments;
+mod exits;
 mod function_indices;
 pub mod generated;
 mod inline_calls;
@@ -23,6 +24,7 @@ mod request_gc;
 mod sequence;
 mod typed_tails;
 mod unwind_drops;
+mod variants;
 
 use binary::{Module, Result};
 use serde::Serialize;
@@ -101,6 +103,7 @@ pub fn compact_joins(input: &[u8]) -> Result<(Vec<u8>, Report)> {
         }
     };
     joins(&mut current, &mut report)?;
+    residuals(&mut current, &mut report)?;
     let output = current.encode();
     validate(&output)?;
     Ok((output, report))
@@ -138,6 +141,32 @@ fn joins(current: &mut Module<'_>, report: &mut Report) -> Result<()> {
                     break;
                 }
             }
+        }
+    }
+    report.output_bytes = current.size();
+    Ok(())
+}
+
+// Projected results can make distinct unwind paths identical. Simplify
+// those exits before comparing whole bodies, then outline only once on
+// the smaller control graph. No new decoding or data section is needed.
+fn residuals(current: &mut Module<'_>, report: &mut Report) -> Result<()> {
+    let before = current.size();
+    let (candidate, detail) = exits::compact(current)?;
+    accept(current, report, "shared_exits", candidate, detail)?;
+    let (candidate, detail) = variants::compact(current)?;
+    accept(current, report, "shared_variants", candidate, detail)?;
+    if current.size() < before && current.fixed_data_layout {
+        let cleanup: [(&str, Pass); 5] = [
+            ("moves_after_exit_sharing", locals::moves),
+            ("outline_after_exit_sharing", outline::projected),
+            ("outline_after_variant_sharing", outline::branching_blocks),
+            ("liveness_after_sharing", locals::liveness),
+            ("moves_after_sharing", locals::moves),
+        ];
+        for (name, pass) in cleanup {
+            let (candidate, detail) = pass(current)?;
+            accept(current, report, name, Some(candidate), detail)?;
         }
     }
     report.output_bytes = current.size();
@@ -837,6 +866,7 @@ fn finish_module(module: Module<'_>, static_aot: bool, mut report: Report) -> Re
         joins(&mut module, &mut report)?;
         let (candidate, detail) = predicates::compact(&module)?;
         accept(&mut module, &mut report, "predicates", candidate, detail)?;
+        residuals(&mut module, &mut report)?;
     }
     let before_sealing = module.size();
 
@@ -844,11 +874,11 @@ fn finish_module(module: Module<'_>, static_aot: bool, mut report: Report) -> Re
     let request_gc = static_aot && request_gc_enabled();
     let heap = if request_gc { release_globals::heap_start(&module)? } else { None };
     let roles = release_globals::seal_plan(&mut module)?;
-    let (wasm, libraries) = if request_gc {
+    let (wasm, libraries, frame_report) = if request_gc {
         let lowered = request_gc::lower(&module, heap)?;
-        (lowered.wasm, Some(lowered.library_modules))
+        (lowered.wasm, Some(lowered.library_modules), lowered.frame_report)
     } else {
-        (module.encode(), None)
+        (module.encode(), None, None)
     };
     validate(&wasm)?;
     report.output_bytes = wasm.len();
@@ -856,6 +886,9 @@ fn finish_module(module: Module<'_>, static_aot: bool, mut report: Report) -> Re
     report["local_coalescing"] = coalescing;
     report["dispatch"] = dispatch;
     report["before_sealing_bytes"] = before_sealing.into();
+    if let Some(frames) = frame_report {
+        report["call_frames"] = frames;
+    }
     if let Some(libraries) = libraries {
         report["request_gc"] = true.into();
         report["library_modules"] = serde_json::json!(libraries);

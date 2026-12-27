@@ -2,6 +2,7 @@
 //! A Ruby state owns guest data. A separate host argument carries the services
 //! for this invocation. Neither the instance nor the Ruby state retains a
 //! service binding. Only functions that need a context receive it.
+mod frames;
 mod state;
 mod text;
 use super::binary::{Body, Module, Result};
@@ -252,16 +253,36 @@ impl Lower {
     }
 
     fn remap_type(&mut self, m: &Module<'_>, id: usize, context: Context) -> Result<u32> {
+        self.projected_type(m, id, context, None)
+    }
+
+    fn projected_type(
+        &mut self,
+        m: &Module<'_>,
+        id: usize,
+        context: Context,
+        storage: Option<(&frames::Frame, u32)>,
+    ) -> Result<u32> {
         let (params, results) = &m.types[id];
-        let mut args = params.iter().copied().map(ty).collect::<Result<Vec<_>>>()?;
+        let retain = |types: &[u8]| {
+            types
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| storage.is_none_or(|(frame, _)| frame.slot(*i, types.len()).is_none()))
+                .map(|(_, t)| ty(*t))
+                .collect::<Result<Vec<_>>>()
+        };
+        let mut args = retain(params)?;
         if context.state {
             args.push(self.state.reference());
         }
         if context.host {
             args.push(ValType::EXTERNREF);
         }
-        let results = results.iter().copied().map(ty).collect::<Result<Vec<_>>>()?;
-        Ok(self.signature(&args, &results))
+        if let Some((_, array)) = storage {
+            args.push(reference(array));
+        }
+        Ok(self.signature(&args, &retain(results)?))
     }
 
     fn helper(&mut self, params: &[ValType], results: &[ValType], mut f: Function) -> u32 {
@@ -567,17 +588,38 @@ impl Lower {
         Ok(())
     }
 
-    fn body(&mut self, m: &Module<'_>, id: usize, b: &Body<'_>, grow: u32) -> Result<Function> {
+    fn body(
+        &mut self,
+        m: &Module<'_>,
+        id: usize,
+        b: &Body<'_>,
+        grow: u32,
+        frames: &[frames::Frame],
+        array: u32,
+    ) -> Result<Function> {
         let context = self.effects.direct[id];
-        let state = b.arity as u32;
+        let frame = &frames[id];
+        // Hidden arguments follow the retained scalar parameters in this
+        // order: guest state, host capability, activation-local storage.
+        let count = frame.count();
+        let state = b.arity as u32 - count;
+        let storage = state + context.width();
+        let local_base = storage + u32::from(frame.active());
         let host = state + u32::from(context.state);
-        let mut locals = b.locals[b.arity..].iter().copied().map(ty).collect::<Result<Vec<_>>>()?;
-        let tmp = b.locals.len() as u32 + context.width();
-        if b.ops.iter().any(|o| matches!(o.code, 0x11 | 0x24)) {
+        let mut locals = b.locals[b.arity..]
+            .iter()
+            .copied()
+            .map(ty)
+            .collect::<Result<Vec<_>>>()?;
+        let tmp = (b.locals.len() - b.arity) as u32 + local_base;
+        if frame.active() || b.ops.iter().any(|o| matches!(o.code, 0x11 | 0x24)) {
             locals.push(I32);
         }
         let mut f = Function::new_with_locals_types(locals);
-        for op in &b.ops {
+        for (pos, op) in b.ops.iter().enumerate() {
+            if frame.ignored.contains(&pos) {
+                continue;
+            }
             let arg = op.arg as usize;
             let raw = b.bytes_for(op);
             match op.code {
@@ -594,6 +636,17 @@ impl Lower {
                 }
                 0x10 => {
                     self.effects.direct[arg].pass(&mut f, state, host);
+                    if frames[arg].active() {
+                        if frames::fresh(b, pos) {
+                            emit(
+                                &mut f,
+                                &[I::I32Const(frames[arg].width as i32), I::ArrayNewDefault(array)],
+                            );
+                        } else {
+                            debug_assert!(frame.width >= frames[arg].width);
+                            f.instruction(&I::LocalGet(storage));
+                        }
+                    }
                     f.instruction(&I::Call(self.mapped[arg]));
                 }
                 0xd2 => {
@@ -604,10 +657,45 @@ impl Lower {
                     let type_index = self.remap_type(m, arg, target)?;
                     f.instruction(&I::LocalSet(tmp));
                     target.pass(&mut f, state, host);
-                    emit(&mut f, &[I::LocalGet(tmp), I::CallIndirect { type_index, table_index: 0 }]);
+                    emit(
+                        &mut f,
+                        &[
+                            I::LocalGet(tmp),
+                            I::CallIndirect {
+                                type_index,
+                                table_index: 0,
+                            },
+                        ],
+                    );
                 }
-                0x20..=0x22 if context != Context::PURE && arg >= b.arity => {
-                    let n = arg as u32 + context.width();
+                0x20..=0x22 if frame.active() || (context != Context::PURE && arg >= b.arity) => {
+                    let n = if arg >= b.arity {
+                        local_base + (arg - b.arity) as u32
+                    } else if let Some(slot) = frame.slot(arg, b.arity) {
+                        if op.code == 0x20 {
+                            emit(
+                                &mut f,
+                                &[I::LocalGet(storage), I::I32Const(slot as i32), I::ArrayGet(array)],
+                            );
+                        } else {
+                            emit(
+                                &mut f,
+                                &[
+                                    I::LocalSet(tmp),
+                                    I::LocalGet(storage),
+                                    I::I32Const(slot as i32),
+                                    I::LocalGet(tmp),
+                                    I::ArraySet(array),
+                                ],
+                            );
+                            if op.code == 0x22 {
+                                f.instruction(&I::LocalGet(tmp));
+                            }
+                        }
+                        continue;
+                    } else {
+                        frame.locals[arg]
+                    };
                     f.instruction(&match op.code {
                         0x20 => I::LocalGet(n),
                         0x21 => I::LocalSet(n),
@@ -675,9 +763,35 @@ impl Lower {
 pub(super) struct Lowered {
     pub wasm: Vec<u8>,
     pub library_modules: BTreeSet<String>,
+    pub frame_report: Option<serde_json::Value>,
 }
 
 pub(super) fn lower(m: &Module<'_>, heap: Option<u32>) -> Result<Lowered> {
+    let frames = frames::plan(m)?;
+    let functions = frames.iter().filter(|f| f.active()).count();
+    if functions == 0 {
+        return lower_with(m, heap, &frames);
+    }
+    // Wide tuples can still be cheaper as scalars when their fields
+    // are accessed frequently. Both lowerings use the same numeric IR.
+    let mut empty = Vec::new();
+    empty.resize_with(m.ids.len(), frames::Frame::default);
+    let original = lower_with(m, heap, &empty)?;
+    let packed = lower_with(m, heap, &frames)?;
+    let accepted = packed.wasm.len() < original.wasm.len();
+    let report = serde_json::json!({
+        "functions":functions,
+        "projected_parameters":frames.iter().map(|f|f.count() as usize).sum::<usize>(),
+        "input_bytes":original.wasm.len(),
+        "output_bytes":packed.wasm.len(),
+        "accepted":accepted,
+    });
+    let mut result = if accepted { packed } else { original };
+    result.frame_report = Some(report);
+    Ok(result)
+}
+
+fn lower_with(m: &Module<'_>, heap: Option<u32>, frames: &[frames::Frame]) -> Result<Lowered> {
     if m.start.is_some() || m.opaque_table {
         return Err("request GC requires a closed static module without a start function".into());
     }
@@ -756,8 +870,15 @@ pub(super) fn lower(m: &Module<'_>, heap: Option<u32>) -> Result<Lowered> {
         code.function(&f);
     }
     lower.first_helper += code.len();
+
+    let array = lower.types.len();
+    if frames.iter().any(|f| f.active()) {
+        lower.types.ty().array(&StorageType::Val(I32), true);
+    }
     for id in m.imports..m.ids.len() {
-        let signature = lower.remap_type(m, m.ids[id], lower.effects.direct[id])?;
+        let frame = &frames[id];
+        let context = lower.effects.direct[id];
+        let signature = lower.projected_type(m, m.ids[id], context, frame.active().then_some((frame, array)))?;
         lower.mapped[id] = lower.first_helper;
         lower.first_helper += 1;
         lower.functions.function(signature);
@@ -801,7 +922,7 @@ pub(super) fn lower(m: &Module<'_>, heap: Option<u32>) -> Result<Lowered> {
         lower.mapped[id] = grow;
     }
     for (i, body) in m.bodies.iter().enumerate() {
-        code.function(&lower.body(m, i + m.imports, body, grow)?);
+        code.function(&lower.body(m, i + m.imports, body, grow, frames, array)?);
     }
     lower.transfer(&mut imports, true, first_view)?;
     lower.transfer(&mut imports, false, first_view)?;
@@ -831,7 +952,11 @@ pub(super) fn lower(m: &Module<'_>, heap: Option<u32>) -> Result<Lowered> {
         output.section(&RawSection { id: 9, data: &elements });
     }
     output.section(&DataCountSection { count: data.len() }).section(&code).section(&data);
-    Ok(Lowered { wasm: output.finish(), library_modules: lower.effects.library_modules })
+    Ok(Lowered {
+        wasm: output.finish(),
+        library_modules: lower.effects.library_modules,
+        frame_report: None,
+    })
 }
 
 #[cfg(test)]

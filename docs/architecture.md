@@ -122,6 +122,8 @@ After name resolution, [resolved.rs](../src/wasm_compact/resolved.rs) converts t
 
 [src/wasm_compact/](../src/wasm_compact/) retains instructions, branch targets, locals, and encoded fragments for each function. Candidates share unchanged functions. Rewrites update instruction offsets in the affected regions. Size comparisons account for variable-length integers and section lengths.
 
+When several [branches](../src/wasm_compact/exits.rs) return the same constants to the same block, the compiler can emit those constants once at the exit. [Functions](../src/wasm_compact/variants.rs) that differ at a few integer literals or calls with identical signatures can share a body. A selector argument runs only the original branch, preserving writes and traps.
+
 For example, moving repeated code into a shared function can save space. Each request that reaches one of those sites now pays for a call. [Optimization trade-offs](optimization-models.md) explains how to distinguish analysis work, deployment size and work per request.
 
 ### Selecting the deployment module
@@ -326,6 +328,8 @@ The [compiler](../src/wasm_compact/request_gc.rs) propagates each operation's pa
 | Heap access, body reads, [text transfer](strings.md#string-operations-and-io), regexp, JSON, URI, query and multipart processing | `state` |
 | External services returning scalar values, such as a clock reading | `host` |
 | External services returning WIT frames, including D1, Access and timestamps | `state` and `host` |
+
+Private functions can pass many temporaries as arguments and write the results back to the same variables. If every call preserves this correspondence, the compiler can store variables that start at zero and have their final values discarded in a [WasmGC array](../src/wasm_compact/request_gc/frames.rs). Each outer call creates a fresh array. RubyState retains no reference to it. The compiler uses the array only when it produces a smaller module than passing the values individually.
 
 The function table is immutable after compilation. For indirect calls, the compiler groups targets by their original parameter and result types. Every target receives `state`. Only groups with a target that needs an external service pass `host` at every matching call site and table entry.
 
