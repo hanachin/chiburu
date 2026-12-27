@@ -313,7 +313,7 @@ impl Uses {
                 return self.escape(b);
             }
             FreezeString { value, .. } | FreezeCollection { value } | RetagString { target: value, .. }
-            | Snapshot { value, .. } | Clear { hash: value } | Count { hash: value, .. }
+            | InspectCollection { value, .. } | Snapshot { value, .. } | Clear { hash: value } | Count { hash: value, .. }
             | ShiftHash { hash: value, .. } | Copy { hash: value, .. } | LastArray { array: value, .. }
             | PopArray { array: value, .. } | ShiftArray { array: value, .. } | CompactArray { array: value, .. } =>
                 return self.escape(value),

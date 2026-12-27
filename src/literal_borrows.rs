@@ -323,7 +323,7 @@ impl Uses {
                 self.event_value(*event, array);
                 return;
             }
-            Count { .. } | Read { .. } | Clear { .. } | FreezeCollection { .. } | JoinArray { .. } => return,
+            Count { .. } | Read { .. } | Clear { .. } | FreezeCollection { .. } | InspectCollection { .. } | JoinArray { .. } => return,
         };
         for allocation in allocations { self.allocation(allocation); }
     }

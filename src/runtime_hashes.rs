@@ -80,6 +80,7 @@ pub enum Action {
     FreezeCollection { value: Value },
     ReplaceString { target: Value, source: Value, copy_encoding: bool },
     RetagString { target: Value, encoding: expr::Encoding },
+    InspectCollection { event: u32, value: Value },
     JoinArray { event: u32, array: Value, separator: Value },
     Snapshot {
         event: u32,
@@ -1297,15 +1298,16 @@ pub(crate) fn collection_origin(m: &Machine, value: &Value) -> bool {
 
 pub(crate) fn class_refinement(m: &Machine, value: &Value) -> Option<Step> {
     let types = expr::types(value)?;
-    let supported = NATIVE_COLLECTION_VALUE.union(Types::HASH);
-    if types.0.count_ones() < 2 || !collection_origin(m, value)
-        || (!types.subset(supported) && m.expressions.borrow().heap_regions(value).is_none())
-    {
+    if types.0.count_ones() < 2 || !collection_origin(m, value) || types.contains(Types::INSTANCE) {
         return None;
     }
-    let (_, accepted, _) = expr::CLASS_DOMAINS
+    // Re-execute just the send, with the receiver narrowed on both edges.
+    // A domain can occupy more than one runtime tag (true and false).
+    let (first, _, _) = expr::CLASS_DOMAINS
         .into_iter()
         .find(|(domain, _, _)| types.contains(*domain))?;
+    let accepted = expr::CLASS_DOMAINS.into_iter().filter(|(domain, ..)| *domain == first)
+        .fold(0, |mask, (_, tag, _)| mask | tag);
     let test = m.expressions.borrow_mut().intern(
         Expr::TypeTest {
             value: value.clone(),

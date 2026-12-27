@@ -415,7 +415,7 @@ fn rename_hash_action(
         }
         Action::RetagString { target, .. } => rename_value(target, labels),
         Action::Scanner { args, .. } => { for value in args { rename_value(value, labels); } }
-        Action::Snapshot { value, .. } | Action::FreezeString { value, .. }
+        Action::InspectCollection { value, .. } | Action::Snapshot { value, .. } | Action::FreezeString { value, .. }
         | Action::FreezeCollection { value } => rename_value(value, labels),
         Action::HandlerValues { values, .. } => {
             for value in values { rename_value(value, labels); }

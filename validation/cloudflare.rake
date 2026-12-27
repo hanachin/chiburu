@@ -3,6 +3,7 @@
 require 'open3'
 require 'tmpdir'
 require_relative 'rack_release'
+require_relative 'static_rack_checks'
 require_relative 'native_release'
 
 namespace :check do
@@ -167,24 +168,23 @@ namespace :check do
 
   desc 'Compare a Sinatra regexp before filter on CRuby and Wasm'
   task sinatra_regexp_filter: :compiler do
-    fixture = File.join(__dir__, 'sinatra-regexp-filter')
-    gemfile = File.join(RackRelease::ROOT, 'examples/sinatra-blog/Gemfile')
-    required = %w[REQUEST_METHOD SCRIPT_NAME PATH_INFO QUERY_STRING SERVER_NAME SERVER_PORT HTTP_HOST]
-    production = {'APP_ENV' => 'production', 'RACK_ENV' => 'production'}
-    capture = {gemfile: gemfile, environment: production}
-    options = JSON.generate(capture: capture, request_fields_utf8: true,
-                            required_request_fields: required, request_field_names: required + %w[CHIBURU_ACCESS_EMAIL CHIBURU_URL_SCHEME])
-    Dir.mktmpdir('chiburu-sinatra-filter-') do |directory|
-      expected, errors, status = Open3.capture3(production.merge('BUNDLE_GEMFILE' => gemfile),
-        'bundle', 'exec', RbConfig.ruby, File.join(fixture, 'expected.rb'))
-      raise "#{expected}#{errors}" unless status.success?
+    RackRelease.compare_sinatra('sinatra-regexp-filter', %w[CHIBURU_ACCESS_EMAIL CHIBURU_URL_SCHEME])
+  end
 
-      oracle = File.join(directory, 'expected.json')
-      File.write(oracle, expected)
-      release = RackRelease.build(File.join(fixture, 'config.ru'), File.join(directory, 'build'),
-                                  environment: {'CHIBURU_BUILD_OPTIONS' => options, 'CHIBURU_URI_HOST' => '1'})
-      sh ENV.fetch('NODE', 'node'), File.join(fixture, 'check.mjs'), release, oracle
+  desc 'Compare side effects, exceptions and collection snapshots on polymorphic values with CRuby'
+  task polymorphic_values: :compiler do
+    cases = [nil, false, true, 1, ['a'], 'surname', 'xyz', {'name' => ['a']}].map do |input|
+      ['/', JSON.generate(input)]
     end
+    cases << ['/display', '{"name":[true,null,false,-321,"b"]}']
+    cases << ['/snapshot', '{"name":"old"}']
+    StaticRackChecks.compare('polymorphic-values', cases, oracle: :cruby, release_adapter: true,
+                             source: File.join(__dir__, 'polymorphic-dispatch/operations.rb'))
+  end
+
+  desc 'Compare polymorphic form and JSON operations including method override with CRuby'
+  task polymorphic_dispatch: :polymorphic_values do
+    RackRelease.compare_sinatra('polymorphic-dispatch', %w[CONTENT_TYPE CONTENT_LENGTH CHIBURU_URL_SCHEME HTTP_X_HTTP_METHOD_OVERRIDE])
   end
 end
 

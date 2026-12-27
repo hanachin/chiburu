@@ -573,6 +573,8 @@ Within one analysis pass, another call to the same method body with the same arg
 
 [src/runtime_classes.rs](../src/runtime_classes.rs) assigns two runtime tags to direct subclasses of Hash. For classes delegating key operations to `super`, it prefers a class using the same conversion for reads and writes. For nested hashes, it considers classes whose own methods only return `self` without arguments. Each tag requires a unique candidate. The analyzer checks the contents on allocation and writes, and resolves calls using the actual Ruby definitions.
 
+For a value read from a form or JSON, [call analysis](../src/machine.rs) first looks for an operation shared by the possible receiver types. For example, `empty?` can read the length of a string, array or hash at the same offset. When behavior differs, the compiler emits a [runtime tag test](../src/runtime_hashes.rs) and resolves the method on each branch using the already evaluated receiver and arguments. For `value["name"]`, a hash performs a key lookup and a string searches for a substring. With the standard conversions, an array raises `TypeError` for a string index, following the caller’s `rescue` and `ensure` paths. Compilation fails if any reachable branch lacks an implementation.
+
 Rack header access and HEAD responses use these same rules. For methods that read the request environment, the analyzer follows delegated calls to discover the keys actually read. HTTP input and output, [query](../src/rack_query.rs) decoding and [multipart](../src/rack_multipart.rs) decoding have separate contracts.
 
 ### Loops that consume strings

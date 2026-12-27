@@ -215,7 +215,7 @@ impl<'a> Scan<'a> {
             }
             Action::Materialize { allocations } | Action::FreshCollection { allocations } => self.allocations(allocations),
             Action::Scanner { args, .. } | Action::HandlerValues { values: args, .. } => self.values(args),
-            Action::JoinArray { .. } | Action::ReadBinding { .. } | Action::ReadExceptionBinding { .. }
+            Action::InspectCollection { .. } | Action::JoinArray { .. } | Action::ReadBinding { .. } | Action::ReadExceptionBinding { .. }
             | Action::Count { .. } | Action::Read { .. } | Action::Copy { .. }
             | Action::LastArray { .. } | Action::ArrayAt { .. } => {}
         }

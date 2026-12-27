@@ -24,6 +24,7 @@ rake check:regressions
 | 動的に定義したメソッドの Wasm と CRuby での動作 | `rake check:core` |
 | C 拡張と Wasm 互換実装 | `rake check:extension_adapters` |
 | Rack とのクエリデコードの差分、GET、組を受け取る Ruby ブロック | `rake check:query_host` |
+| フォームと JSON の多相的な値、HTTP メソッドの上書きを CRuby と照合 | `rake check:polymorphic_dispatch` |
 | Rack のフォーム解析、`rack.input` の遅延転送と再読み込み | `rake check:multipart_host` |
 | [ヘッダーの委譲、文字列のループ、メソッドの転送](../validation/request-delegates/check.rb) | `rake check:request_delegates` |
 | Wasm の最適化と分岐の合流 | `rake check:optimizer` |

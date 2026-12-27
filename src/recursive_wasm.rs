@@ -571,7 +571,7 @@ fn native_action_globals(action: &crate::runtime_hashes::Action, globals: &mut B
         | Action::Copy { event, .. }
         | Action::LastArray { event, .. }
         | Action::ArrayAt { event, .. }
-        | Action::JoinArray { event, .. }
+        | Action::InspectCollection { event, .. } | Action::JoinArray { event, .. }
         | Action::PopArray { event, .. } | Action::ShiftArray { event, .. } | Action::CompactArray { event, .. } => (Some(*event), &[]),
         Action::FreezeString { event, .. } => (*event, &[]),
         Action::ReplaceString { .. } | Action::RetagString { .. }

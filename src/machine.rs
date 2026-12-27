@@ -1235,28 +1235,23 @@ impl Machine {
                 match self.world.lookup(owner, name, implicit, true, false, None) {
                     Ok(Some((rid, _, entry))) => self.world.snapshot["core_methods"][&entry].as_u64() != Some(rid),
                     Err(_) => true,
-                    Ok(None) => false,
+                    // A missing call can observe the actual receiver through
+                    // method_missing or the NoMethodError itself.
+                    Ok(None) => matches!(crate::reflection::presence(&self.world, owner, name), Ok((false, _))),
                 }
             });
             if concrete {
                 return Ok(Step::Refine { value: receiver, nil_test: false });
             }
         }
-        let collection_dispatch = match name {
-            "class" | "to_h" | "to_i" | "valid_encoding?" => args.is_empty(),
-            "respond_to?" => matches!(args.as_slice(), [_] | [_, _]),
-            "merge" | "merge!" | "update" => crate::expr::types(&receiver).is_some_and(|types| {
-                types.contains(crate::expr::Types::HASH.union(crate::expr::Types::QUERY_PARAMS)
-                    .union(crate::expr::Types::INDIFFERENT_HASH))
-            }),
-            _ => false,
-        };
         if name == "empty?" && args.is_empty() && keywords.is_empty() && block == Value::Nil {
             if let Some(step) = crate::runtime_hashes::union_empty(self, &receiver, implicit, destination)? {
                 return Ok(step);
             }
         }
-        if collection_dispatch && keywords.is_empty() && block == Value::Nil {
+        // Keep shared tag operations intact. All other sends on a union of
+        // represented runtime values use the usual Ruby lookup per domain.
+        if !matches!(name, "!" | "nil?" | "==" | "!=" | "===" | "is_a?" | "kind_of?" | "instance_of?" | "equal?" | "__core_type" | "__core_nil") {
             if let Some(step) = crate::runtime_hashes::class_refinement(self, &receiver) {
                 return Ok(step);
             }
@@ -2126,7 +2121,7 @@ impl Machine {
             return crate::arrays::returning(self, Value::Bool(true), destination)?
                 .ok_or("nil truth continuation".into());
         }
-        if (receiver == Value::Nil || matches!(receiver, Value::Dynamic {
+        if (matches!(receiver, Value::Nil | Value::Bool(_)) || matches!(receiver, Value::Dynamic {
             types: crate::expr::Types::ARRAY | crate::expr::Types::HASH
                 | crate::expr::Types::QUERY_PARAMS | crate::expr::Types::INDIFFERENT_HASH, ..
         }))
@@ -4321,7 +4316,7 @@ impl Machine {
                             vec![],
                             dest + 1,
                         )? {
-                            Step::Continue => {
+                            step @ (Step::Continue | Step::IteratorHash(_)) => {
                                 let text = self
                                     .stack
                                     .last()
@@ -4339,15 +4334,22 @@ impl Machine {
                                     caller.pc -= 1;
                                     caller.registers[dest + 1] = right;
                                     self.flush()?;
-                                    return Ok(crate::string_join::checked_concat(
+                                    let concat = crate::string_join::checked_concat(
                                         &mut self.expressions.borrow_mut(), left, text, dest,
-                                    ));
+                                    );
+                                    // The ordered conversion must precede even
+                                    // the encoding check on the two strings.
+                                    return Ok(match (step, concat) {
+                                        (Step::IteratorHash(action), Step::Checked { test, result, failure, destination, .. }) =>
+                                            Step::CheckedHash { action, test, result, failure, destination },
+                                        (_, concat) => concat,
+                                    });
                                 }
                                 let value = self.finish_interpolation(&left, &text)?;
                                 let caller = self.stack.last_mut().unwrap();
                                 caller.registers[dest] = value;
                                 caller.registers[dest + 1] = right;
-                                Ok(Step::Continue)
+                                Ok(step)
                             }
                             Step::Call(mut call) => {
                                 call.destination = dest;

@@ -191,6 +191,7 @@ pub(crate) struct Emitter<'a> {
     needs_backtrace_join: bool,
     needs_string_dump: bool,
     needs_string_inspect: bool,
+    needs_collection_inspect: bool,
     needs_string_units: bool,
     needs_string_web: bool,
     needs_base64_codec: bool,
@@ -349,6 +350,7 @@ impl<'a> Emitter<'a> {
             needs_backtrace_join: false,
             needs_string_dump: false,
             needs_string_inspect: false,
+            needs_collection_inspect: false,
             needs_string_units: false,
             needs_string_web: false,
             needs_base64_codec: false,
@@ -3171,6 +3173,27 @@ impl<'a> Emitter<'a> {
         match action {
             Action::Materialize { allocations } => self.collection_allocations(allocations, false),
             Action::FreshCollection { allocations } => self.collection_allocations(allocations, true),
+            Action::InspectCollection { event, value } => {
+                if !self.needs_collection_inspect {
+                    self.needs_collection_inspect = true;
+                    self.needs_string_inspect = true;
+                    let mut literal = |s| self.constant(&Value::text(s));
+                    let runtime = include_str!("collection_inspect.wat")
+                        .replace("@NIL@", literal("nil")?)
+                        .replace("@COMMA@", literal(", ")?)
+                        .replace("@ARROW@", literal(" => ")?)
+                        .replace("@ARRAY@", literal("[")?)
+                        .replace("@ARRAY_END@", literal("]")?)
+                        .replace("@RECURSIVE_ARRAY@", literal("[...]")?)
+                        .replace("@HASH@", literal("{")?)
+                        .replace("@HASH_END@", literal("}")?)
+                        .replace("@RECURSIVE_HASH@", literal("{...}")?);
+                    self.host_functions.push_str(&runtime);
+                }
+                let value = self.value(value)?;
+                self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))\n"));
+                Ok(format!("(global.set $hr{event} (call $collection_inspect {value}))"))
+            }
             Action::JoinArray { event, array, separator } => {
                 self.structured_heap_runtime();
                 let array = self.value(array)?;

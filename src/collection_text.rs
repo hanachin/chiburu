@@ -8,6 +8,40 @@ use crate::{
     value::Value,
 };
 
+/// Capture the text at the call, before a later write can change a nested
+/// element. Only use the recursive formatter for verified core methods.
+pub(crate) fn runtime(
+    m: &mut Machine, owner: &str, name: &str, receiver: &Value,
+    implicit: bool, destination: usize,
+) -> Result<Option<Step>, Failure> {
+    use crate::{expr::Expr, runtime_hashes::Action};
+    verify(m, owner, name, implicit)?;
+    let represented = crate::json_host::VALUES.union(crate::runtime_hashes::NATIVE_COLLECTION_VALUE);
+    let mut contents = represented;
+    if let Some(regions) = m.expressions.borrow().heap_regions(receiver) {
+        contents = Types(0);
+        for layer in regions.whole.levels.iter().chain([&regions.whole.deeper]) {
+            contents = contents.union(Types(layer.arrays | layer.hashes)).union(layer.hash_key_types());
+        }
+    }
+    if !contents.subset(represented) {
+        return Err("collection inspection needs represented elements".into());
+    }
+    for (domain, _, class) in m.world.runtime_classes.clone().iter() {
+        if contents.contains(domain) && m.world.classes.contains_key(class) {
+            verify(m, class, "inspect", false)?;
+        }
+    }
+    let mut arena = m.expressions.borrow_mut();
+    let event = arena.nodes.len() as u32;
+    let result = arena.fresh(Expr::HashReadSlot {
+        event, types: Types::BYTES, encoding: None, environment_string: false, owned_string: true,
+    }, Types::BYTES);
+    drop(arena);
+    crate::arrays::returning(m, result, destination)?;
+    Ok(Some(Step::IteratorHash(Action::InspectCollection { event, value: receiver.clone() })))
+}
+
 pub(crate) fn send(
     m: &mut Machine, receiver: &Value, owner: &str, name: &str, args: &[Value],
     implicit: bool, destination: usize,

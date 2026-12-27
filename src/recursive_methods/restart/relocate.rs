@@ -374,7 +374,7 @@ impl Slots {
                 self.values(args)?;
                 self.value(trace)?;
             }
-            Action::Snapshot { event, value } | Action::ReadBinding { event, binding: value, .. }
+            Action::InspectCollection { event, value } | Action::Snapshot { event, value } | Action::ReadBinding { event, binding: value, .. }
             | Action::ReadExceptionBinding { event, binding: value }
             | Action::DeleteBinding { event, binding: value } => {
                 self.event(event)?;

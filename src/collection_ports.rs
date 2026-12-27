@@ -14,6 +14,17 @@ pub(crate) fn send(
     implicit: bool, destination: usize,
 ) -> Result<Option<Step>, Failure> {
     match (owner, name) {
+        // A String key is a valid substring or Hash lookup, but neither an
+        // Array index nor an Integer bit position. Keep the exceptional edge
+        // in the same rescue/ensure region as the original send.
+        ("Array" | "Integer", "[]") if matches!(args, [key] if expr::types(key) == Some(Types::BYTES))
+            && !crate::reflection::presence(&m.world, "String", "to_int")?.0 => {
+            verify(m, owner, name, implicit)?;
+            Err(crate::array_core::error("TypeError", "no implicit conversion of String into Integer"))
+        }
+        (_, "inspect" | "to_s") if args.is_empty() && runtime_hashes::collection_origin(m, receiver)
+            && matches!(expr::types(receiver), Some(Types::ARRAY | Types::HASH | Types::QUERY_PARAMS | Types::INDIFFERENT_HASH)) =>
+            crate::collection_text::runtime(m, owner, name, receiver, implicit, destination),
         ("Array", "==" | "eql?" | "!=") =>
             crate::collection_equality::shared_send(m, receiver, name, args, implicit, destination),
         ("Hash", "to_a" | "flatten") | ("Array", "flatten" | "flatten!") =>
