@@ -137,7 +137,10 @@ impl Regions {
 
     pub(crate) fn decoded_tree(values: Types, keys: Types) -> Self {
         // The same closed value set applies to every Array and Hash in a wire tree.
-        let layer = Layer { arrays: values.0, hashes: values.0, hash_keys: keys.0, ..Layer::default() };
+        // A decoded Hash is fresh. Scalar stores stay inside the recursive
+        // wire domain and cannot introduce back edges or change key types.
+        let layer = Layer { arrays: values.0, hashes: values.0, hash_keys: keys.0,
+            hash_writes: values.0 & !COLLECTIONS.0, ..Layer::default() };
         Self::wide(Domains { levels: [layer; TRACKED_DEPTH], deeper: layer })
     }
 

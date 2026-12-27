@@ -1210,7 +1210,10 @@ fn check_string_value(m: &Machine, hash: &Value, value: &Value) -> Result<(), Fa
                 break;
             }
             Expr::Apply { op: PureOp::ArrayAt, args } => {
-                carried = arena.hash_pair_field(source, 1) || matches!(&args[0], Value::Dynamic { id, .. }
+                // split constructs fresh, mutable String elements. A read
+                // retains the element itself (or nil for a missing field).
+                carried = arena.split_result(&args[0]).is_some()
+                    || arena.hash_pair_field(source, 1) || matches!(&args[0], Value::Dynamic { id, .. }
                     if matches!(arena.nodes[id.0 as usize], Expr::Parameter { private_pair: true, .. }));
                 break;
             }

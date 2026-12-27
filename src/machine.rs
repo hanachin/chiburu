@@ -1005,7 +1005,7 @@ impl Machine {
         } else {
             receiver
         };
-        let args = if self.fresh_strings {
+        let mut args = if self.fresh_strings {
             let known_encoding_name = self.native_frame.is_some()
                 && name == "force_encoding" && args.len() == 1 && block == Value::Nil && keywords.is_empty()
                 && crate::expr::types(&receiver) == Some(crate::expr::Types::BYTES)
@@ -1343,6 +1343,31 @@ impl Machine {
             if args.len() != 1 { return Err(crate::exceptions::wrong_arguments(args.len(), 1)); }
             return crate::arrays::returning(self, Value::Nil, destination)?
                 .ok_or("nil match continuation".into());
+        }
+        if let (Value::Saved(id), "[]", [key], Value::Nil, []) =
+            (&receiver, name, args.as_slice(), &block, keywords.as_slice())
+        {
+            if found.is_none() && self.world.objects[id]["guest_environment"] == "initial-v1" {
+                // Only explicitly captured settings are public constants.
+                // Never consult the compiler process or Worker bindings.
+                let bytes = self.expressions.borrow().literal_bytes(key)
+                    .ok_or("guest ENV read requires a constant string key")?;
+                let name = std::str::from_utf8(&bytes).map_err(|_| "guest ENV key encoding")?;
+                if name.contains('\0') {
+                    return Err(Failure::Ruby(Value::error("ArgumentError")));
+                }
+                let value = match self.world.objects[id]["environment_values"].get(name) {
+                    Some(text) => {
+                        let value = self.expressions.borrow_mut().fresh_copy(
+                            Value::text(text.as_str().ok_or("guest ENV value")?));
+                        crate::string_mutability::intrinsically_frozen(self, &value);
+                        value
+                    }
+                    None => Value::Nil,
+                };
+                return crate::arrays::returning(self, value, destination)?
+                    .ok_or("guest ENV read continuation".into());
+            }
         }
         if class == "ObjectSpace::WeakMap" && found.is_none() && matches!(name, "[]" | "[]=" | "delete") {
             let (Value::Saved(map), "[]", [key], Value::Nil, []) =
@@ -1789,6 +1814,7 @@ impl Machine {
         }
         if self.state.object(&receiver).is_ok_and(|obj| matches!(obj.kind.as_str(), "Instance" | "MethodEnumerator"))
             || (self.state.object(&receiver).is_ok_and(|obj| obj.kind == "Range") && crate::iteration::enumerable(name))
+            || (class == "Array" && name == "each_with_object")
             || (crate::iteration::hash_method(name) && matches!(&receiver, Value::Local(id)
                 if self.state.heap[id].kind == "Hash" && !self.state.runtime_hashes.contains_key(id))
                 && (!matches!(name, "merge!" | "update") || block != Value::Nil))
@@ -1919,6 +1945,15 @@ impl Machine {
             )? {
                 return Ok(step);
             }
+        }
+        // These Hash operations accept positional hashes. Keep real keyword
+        // arguments through Ruby method lookup, including subclass overrides.
+        let mut keywords = keywords;
+        if !keywords.is_empty() && matches!(name, "merge" | "merge!" | "update" | "replace")
+            && (class == "Hash" || self.state.object(&receiver).is_ok_and(|o| o.kind == "Hash"))
+        {
+            let count = keywords.len();
+            args.push(crate::hash_constructor::build(self, "Hash", std::mem::take(&mut keywords), count)?);
         }
         if !keywords.is_empty() {
             if class == "String" && matches!(name, "lines" | "each_line") {
@@ -2120,6 +2155,16 @@ impl Machine {
             crate::dynamic::verify(self, &class, name, implicit)?;
             return crate::arrays::returning(self, Value::Bool(true), destination)?
                 .ok_or("nil truth continuation".into());
+        }
+        if let ("+", "Array" | "String", [right]) = (name, class.as_str(), args.as_slice()) {
+            let conversion = if class == "Array" { "to_ary" } else { "to_str" };
+            if crate::expr::types(right) == Some(crate::expr::Types::INT)
+                && !crate::reflection::presence(&self.world, "Integer", conversion)?.0
+            {
+                crate::dynamic::verify(self, &class, name, implicit)?;
+                return Err(Failure::Ruby(Value::error_with_message("TypeError",
+                    Value::text(&format!("no implicit conversion of Integer into {class}")))));
+            }
         }
         if (matches!(receiver, Value::Nil | Value::Bool(_)) || matches!(receiver, Value::Dynamic {
             types: crate::expr::Types::ARRAY | crate::expr::Types::HASH
@@ -2491,6 +2536,9 @@ impl Machine {
             };
         }
         if receiver == Value::Environment {
+            if name == "fetch" {
+                return crate::request_environment::fetch(self, &args, &block, implicit, destination);
+            }
             if let Some(step) = crate::request_environment::send_cell(self, name, &args, implicit, destination)? {
                 return Ok(step);
             }

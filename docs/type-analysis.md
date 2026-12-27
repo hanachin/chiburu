@@ -626,6 +626,10 @@ Several branches of `permitted?` might return `true`. If inline analysis cannot 
 
 In this example each path still runs `record_attempt`. If its effects and the other live values are indistinguishable on all successful paths, the analyzer only needs to process `serve` once. A full return buffer can combine equivalent states before later paths arrive. Incompatible states can continue separately. Exceptions follow the original `rescue` and `ensure` paths. A waiting handler tracks the oldest pending sibling that can reach it. Work issued since that sibling must finish before the handler resumes, even if the order of the queue changes.
 
+A call used directly as a condition can determine the result on each path inside the callee. For example, consider `record_failure unless permitted?(input)` followed by `serve`. The caller might never fork. When [scheduling the call](../src/effect_join.rs), the analyzer can already look for a common successor after the guarded work. Only failing paths execute `record_failure`. Paths reaching `serve` can share its analysis if the join preserves observable differences such as input positions and writes.
+
+Several paths can reach a single return instruction with different results. For example, a method may build a string, conditionally append a suffix and return the local variable. The [return analysis](../src/return_region.rs) can pass each result to a shared continuation when it proves that the caller's state is preserved and each string is private to the call.
+
 ### Which differences between inputs matter?
 
 Think of the inputs arriving at the same instruction as rows, with one column for each register. Each row keeps its heap, call stack, exception state and incoming edge in the generated code. The [continuation's demands](../src/continuation_demand/observations.rs) determine which distinctions a column must preserve.

@@ -29,6 +29,16 @@ class AutoloadReachabilityTest < Minitest::Test
     FileUtils.remove_entry(@dir)
   end
 
+  def test_autoload_and_require_resolve_the_same_bundled_feature
+    require_relative '../compiler/ruby/chiburu/lib/source_loader_plan'
+    loader = ChiburuPrototype::SourceLoaderPlan
+    %w[json rack/session/cookie chiburu/rack/session_data].each do |feature|
+      required = loader.resolve_runtime('require', feature, [])
+      assert_equal 'ruby', required.last
+      assert_equal required, loader.resolve_runtime('autoload', "#{feature}.rb", [])
+    end
+  end
+
   def write_app(response)
     File.write(@entry, <<~RUBY_SOURCE)
       module Features

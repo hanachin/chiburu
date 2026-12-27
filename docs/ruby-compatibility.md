@@ -77,6 +77,20 @@ Ruby 4 ships Ruby implementations in `erb/util.rb` and `cgi/escape.rb` for envir
 
 `env[key]` and `env.key?(key)` accept string keys computed at run time. Assignments and deletions are visible through other expressions for the same key within the request. After `env.clear`, reads cannot recover the original input. Enumerating the whole environment with `env.each` is unsupported. The compiler rejects operations when it cannot establish key identity, including writes through a key whose contents may change. See [passing HTTP headers](app.md).
 
+`env.fetch(key)` distinguishes a missing key from a stored `nil` or `false`. On a miss, the block receives the key. Without a block, Rack returns the supplied default or raises `KeyError`.
+
+Static AOT supports `ENV["literal"]` for public settings supplied in `capture.environment`. Reads return frozen strings or `nil` for missing names. These settings enter the build snapshot. Worker secrets and process environment variables are never imported automatically.
+
+## Cookie sessions
+
+Chiburu uses Rack's Ruby code to parse cookies, handle session keys and build response headers. The [Cookie store](../lib/chiburu/rack/session_cookie.rb) exchanges authenticated JSON with [Web Crypto](../runtime/host/rack/session.mjs). The wire format matches Rack Session 2.1's V2 encryptor with `serialize_json: true` and the same cookie name and key. Existing Marshal cookies, custom coders, key rotation and `expire_after` are unsupported. Use string keys and JSON values. The cookie name and escaped encrypted value together must fit in 4096 bytes.
+
+Each request gets a fresh RubyState. A missing or invalid cookie starts an empty session. `session.destroy` clears the data and replaces the session ID on the next save. Anyone who retains an older valid cookie can still replay it. Applications requiring immediate revocation need server-side state.
+
+Both [Sinatra sessions and an explicit Rack store](app.md#cookie-sessions) use a separate session hash per request. The store opens the cookie at middleware entry and normally issues a new encrypted cookie with each response, even if the route leaves the session untouched. The adapter supports URL-safe Base64 decoding, secure random IDs, fixed-length comparisons and HMAC-SHA256 for token checks. It does not provide a general OpenSSL implementation.
+
+Run `rake check:rack_sessions` to compare request handling with CRuby and test both directions of V2 cookie exchange.
+
 ## Rack forms
 
 With the default Rack 3.2 parser, URL-encoded forms use a [byte decoder](../compiler/ruby/host/query-service.mjs) and multipart text fields use [host FormData](../compiler/ruby/host/multipart-service.mjs). Both preserve order and duplicate keys. Rack expands nested names and merges query parameters. Multipart files and invalid UTF-8 in multipart bodies produce errors.

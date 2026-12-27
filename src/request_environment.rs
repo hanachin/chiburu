@@ -757,6 +757,46 @@ fn item_key() -> crate::hash_read_facts::Key {
     crate::hash_read_facts::Key::Binding
 }
 
+/// A present nil is a hit. Test the binding before scheduling a missing-key
+/// block, which can itself populate the environment.
+pub(crate) fn fetch(
+    m: &mut Machine, args: &[Value], block: &Value, implicit: bool, destination: usize,
+) -> Result<Step, Failure> {
+    crate::dynamic::verify(m, "Hash", "fetch", implicit)?;
+    crate::collection_fetch::arity(args)?;
+    let key = &args[..1];
+    let literal = m.expressions.borrow().literal_bytes(&key[0]).map(Rc::new);
+    let slot = literal.as_ref().and_then(|key| {
+        let binding = m.state.env.get(&Value::Bytes(key.clone()))?;
+        let pointer = shared(binding).map(|(pointer, _)| pointer).or_else(|| exception_slot(binding))?;
+        Some((key, pointer.clone()))
+    });
+    let present = if let Some((name, pointer)) = slot {
+        crate::recursive_methods::note_environment(m, name);
+        if let Some(value) = m.iterator_hash_reads.get(&pointer, &item_key(), true) {
+            m.resolve(value)
+        } else {
+            let (value, action) = present_cell(m, pointer.clone());
+            m.iterator_hash_reads.observe(pointer, item_key(), true, value);
+            return Ok(Step::IteratorHash(action));
+        }
+    } else {
+        crate::dynamic::send(m, &Value::Environment, "key?", key, false)?
+            .ok_or("environment fetch presence")?
+    };
+    match crate::branch_facts::known(m, &present) {
+        None => return Ok(Step::Refine { value: present, nil_test: false }),
+        Some(false) => return crate::collection_fetch::absent(m, args, block, destination),
+        Some(true) => {}
+    }
+    if let Some(step) = send_cell(m, "[]", key, false, destination)? {
+        return Ok(step);
+    }
+    let value = crate::dynamic::send(m, &Value::Environment, "[]", key, false)?
+        .ok_or("environment fetch value")?;
+    crate::arrays::returning(m, value, destination)?.ok_or("environment fetch continuation".into())
+}
+
 /// Snapshot reads at their source operation, since a subsequent call can
 /// update the same binding. Membership distinguishes an assigned nil from a miss.
 pub(crate) fn send_cell(

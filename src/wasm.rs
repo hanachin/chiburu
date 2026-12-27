@@ -2018,11 +2018,12 @@ impl<'a> Emitter<'a> {
                     PureOp::SymbolText => format!("(call $symbol_text {a})"),
                     PureOp::Concat => format!("(call $concat {a} {b})"),
                     PureOp::PathJoin => format!("(call $path_join {a} {b})"),
-                    PureOp::Add | PureOp::Subtract | PureOp::Multiply | PureOp::GuardedMultiply => format!(
+                    PureOp::Add | PureOp::Subtract | PureOp::Multiply | PureOp::GuardedMultiply | PureOp::BitXor => format!(
                         "(call $integer ({} (i64.load offset=8 {a})(i64.load offset=8 {b})))",
                         match op {
                             PureOp::Add => "i64.add",
                             PureOp::Subtract => "i64.sub",
+                            PureOp::BitXor => "i64.xor",
                             _ => "i64.mul",
                         }
                     ),

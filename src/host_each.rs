@@ -1087,7 +1087,10 @@ fn analyze_loop_with_storage(
                 } else {
                     None
                 };
-                let projected = project_caller(&entry, &exit.state, &mut scan);
+                let mut projected = project_caller(&entry, &exit.state, &mut scan);
+                if projected.heap != entry.heap {
+                    discard_scratch(m, block, &entry, &mut projected)?;
+                }
                 if projected != entry {
                     // A missing field and an existing field containing nil
                     // have different zero-iteration behavior.
@@ -1528,6 +1531,77 @@ fn analyze_loop_with_storage(
         destination,
         after: None,
     })))
+}
+
+/// An inline block can use a captured local as scratch space. The incoming
+/// value must be dead at both the block entry and the caller continuation,
+/// including rescue/ensure edges. Never discard writes to shared cells.
+fn discard_scratch(m: &Machine, block: &Value, entry: &State, projected: &mut State) -> R<()> {
+    // Only follow the original literal through the canonical forwarding
+    // body. A user-defined iterator may save its block for later.
+    let mut literal = block;
+    for caller in m.stack.iter().rev() {
+        let Value::Block { rid, frame: home, .. } = literal else { break };
+        if caller.frame != Value::Local(*home) { break; }
+        if caller.entry.as_deref() == Some("Enumerable#each_with_object")
+            && m.world.snapshot["core_methods"]["Enumerable#each_with_object"].as_u64() == Some(caller.record.id)
+        {
+            literal = &caller.block;
+            continue;
+        }
+        if caller.record.children.as_slice() != [*rid] { break; }
+        let frame = &caller.frame;
+        let Value::Local(id) = frame else { continue };
+        let Some(before) = entry.heap.get(id) else { continue };
+        let Some(after) = projected.heap.get(id) else { continue };
+        if before == after || before.kind != "Frame" || !caller.flow.valid || !caller.flow.context_known {
+            continue;
+        }
+        let Some(body) = m.records.get(rid) else { continue };
+        if !body.children.is_empty() || caller.pc == 0
+            || caller.record.instructions[caller.pc - 1].op != Opcode::Block
+            || !matches!(caller.record.instructions[caller.pc].op, Opcode::SendBlock | Opcode::SendSelfBlock)
+        {
+            continue;
+        }
+        let flow = crate::flow::Flow::decode(body);
+        if !flow.valid || !flow.context_known { continue; }
+        let changed: Vec<_> = before.data.iter().zip(&after.data).enumerate()
+            .filter_map(|(slot, (a, b))| (a != b).then_some(slot)).collect();
+        'slot: for slot in changed {
+            if slot == 0 || slot >= caller.record.nlocals || entry.capture_slots.contains_key(&(*id, slot)) {
+                continue;
+            }
+            // The only closure accessing the slot is the inline block.
+            let mut pending = vec![0];
+            let mut visited = std::collections::HashSet::new();
+            while let Some(pc) = pending.pop() {
+                if !visited.insert(pc) { continue; }
+                let row = &body.instructions[pc];
+                if matches!(row.op, Opcode::ArgumentArray | Opcode::BlockPush | Opcode::Unknown(_)) {
+                    continue 'slot;
+                }
+                if matches!(row.args.as_ref(), [_, n, 0] if *n == slot as i64) {
+                    if row.op == Opcode::GetUpvar { continue 'slot; }
+                    if row.op == Opcode::SetUpvar { continue; }
+                }
+                pending.extend(flow.unwind[pc].iter().chain(&flow.exceptional[pc]).copied());
+            }
+            visited.clear();
+            pending.extend(caller.flow.unwind[caller.pc].iter().chain(&caller.flow.exceptional[caller.pc]).copied());
+            while let Some(pc) = pending.pop() {
+                if !visited.insert(pc) { continue; }
+                let row = &caller.record.instructions[pc];
+                if crate::frame_liveness::operands(row, caller.record.nregs).0.bit(slot as u64) {
+                    continue 'slot;
+                }
+                pending.extend(caller.flow.unwind[pc].iter().chain(&caller.flow.exceptional[pc]).copied());
+            }
+            projected.write_frame_slot(frame, slot, before.data[slot].clone())?;
+        }
+        break;
+    }
+    Ok(())
 }
 
 pub(crate) fn before_host(m: &Machine) -> R<()> {

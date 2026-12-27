@@ -48,6 +48,31 @@ Sinatra looks for `views` and `public` next to `app.rb`. The blog has no `public
 - [Sinatra blog config.ru](../examples/sinatra-blog/config.ru)
 - [Use ERB views](../examples/sinatra-blog/README.md#erb-views)
 
+### Cookie sessions
+
+Use `request.cookies` and `response.set_cookie` for ordinary cookies. If you restrict request headers, include `HTTP_COOKIE`.
+
+[Sinatra sessions](../validation/rack-remote-token/config.ru) use `enable :sessions`. Load `openssl` before `sinatra/base` so Rack selects fixed-length token comparison. Forward all headers used for origin and CSRF checks.
+
+```ruby
+require 'openssl'
+require 'sinatra/base'
+
+class Blog < Sinatra::Base
+  enable :sessions
+end
+```
+
+The [explicit store example](../validation/rack-session/config.ru) puts `use Rack::Session::Cookie, serialize_json: true` before `run` in `config.ru`. Routes can still use `session[:count]` and `session.destroy`. Mounting the store outside Sinatra leaves `sessions?` false, so Sinatra omits `Rack::Protection::RemoteToken`. Provide CSRF protection separately for state-changing requests in this configuration.
+
+Configure a random Worker secret of at least 64 bytes and pass it on each request. Keep it stable across deployments that share sessions. Never put the deployment secret in Ruby source or build settings. The store uses only the runtime binding for encryption. A missing or short key fails the request.
+
+```js
+return app.fetch(request, {bindings: {sessionSecret: env.SESSION_SECRET}})
+```
+
+Use HTTPS and set appropriate cookie attributes for the deployment. Read the [cookie format and lifetime limits](ruby-compatibility.md#cookie-sessions) before migrating an existing application.
+
 ### Lazy loading at build time
 
 When you build a static app from `APP`, reading a constant registered with `autoload` during type analysis runs the corresponding Ruby file in the original initialization `Ruby::Box`. A generator that calls `require` for a registered feature during partial evaluation can also trigger a load. Chiburu records the new definitions and state changes, then restarts analysis from the updated image. In the blog, checking the response body needs `Rack::Files` and compiling an ERB view needs a Tilt template engine.

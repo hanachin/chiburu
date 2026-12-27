@@ -256,6 +256,15 @@ fn slice_source(m: &mut Machine, source: &Value, args: &[Value]) -> R<Option<Val
 }
 
 fn checked_integer(m: &mut Machine, value: &Value) -> R<Option<Value>> {
+    if matches!(value, Value::Dynamic { types: Types::BOOL, .. }) {
+        for class in ["TrueClass", "FalseClass"] {
+            if crate::reflection::presence(&m.world, class, "to_int")?.0 {
+                return Ok(None);
+            }
+            verify(m, class, "__to_int", false)?;
+        }
+        return Err(error("TypeError"));
+    }
     if matches!(value, Value::Symbol(_) | Value::Bool(_)) {
         let class = m.world.owner(value, &m.state)?;
         verify(m, &class, "__to_int", false)?;

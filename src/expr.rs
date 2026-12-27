@@ -78,6 +78,7 @@ pub enum PureOp {
     GuardedMultiply,
     Divide,
     Modulo,
+    BitXor,
     Absolute,
     Int61Fits,
     Int61ProductFits,

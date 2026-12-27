@@ -81,6 +81,10 @@ fn arithmetic_bounds(op: PureOp, (low, high): Interval, (a, b): Interval) -> Opt
     Some(match op {
         PureOp::Add => (low.checked_add(a)?, high.checked_add(b)?),
         PureOp::Subtract => (low.checked_sub(b)?, high.checked_sub(a)?),
+        // Sign extension commutes with XOR. Preserve the byte bound of
+        // getbyte operands when the result feeds another byte operation.
+        PureOp::BitXor if low >= 0 && high <= 255 && a >= 0 && b <= 255 => (0, 255),
+        PureOp::BitXor if int61((low, high)) && int61((a, b)) => (MINIMUM, MAXIMUM),
         PureOp::Multiply => {
             let products = [
                 low.checked_mul(a)?,
@@ -219,6 +223,14 @@ pub(crate) fn send(
         ("+", [right]) => (PureOp::Add, receiver, right),
         ("-", [right]) => (PureOp::Subtract, receiver, right),
         ("*", [right]) => (PureOp::Multiply, receiver, right),
+        ("^", [right]) if expr::types(right) == Some(Types::INT.union(Types::NIL)) => {
+            return Ok(Some(Step::Refine { value: right.clone(), nil_test: true }));
+        }
+        ("^", [Value::Nil]) if !crate::reflection::presence(&m.world, "NilClass", "coerce")?.0 => {
+            verify(m, "Integer", name, implicit)?;
+            return Err(Failure::Ruby(error("TypeError", "nil can't be coerced into Integer")));
+        }
+        ("^", [right]) if expr::types(right) == Some(Types::INT) => (PureOp::BitXor, receiver, right),
         ("/" | "div", [right @ Value::Integer(_)]) => (PureOp::Divide, receiver, right),
         ("%", [right @ Value::Integer(_)]) => (PureOp::Modulo, receiver, right),
         ("abs" | "-@", []) => {
@@ -240,6 +252,7 @@ pub(crate) fn send(
         };
         let value = match name {
             "abs" => left.abs(),
+            "^" => left ^ right,
             "-@" => -right,
             "/" | "div" | "%" if right.is_zero() => {
                 verify_operation(m, name, implicit)?;
@@ -991,6 +1004,7 @@ impl Expressions {
                         | PureOp::Multiply
                         | PureOp::Divide
                         | PureOp::Modulo
+                        | PureOp::BitXor
                         | PureOp::Absolute
                 ) =>
             {

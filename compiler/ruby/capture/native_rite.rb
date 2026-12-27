@@ -12,7 +12,7 @@ module ChiburuPrototype
     # or retry in the interpreter. A branch transfers to a basic block, never
     # to an opcode decoder.
     class NativeRite
-      attr_reader :box
+      attr_reader :box, :environment
 
       def initialize(roots, records, plan, environment: {}, preload: [], internal_entry: false)
         @roots, @records, @plan = roots, records, plan

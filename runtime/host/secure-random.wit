@@ -1,0 +1,9 @@
+package chiburu:random@0.1.0;
+
+interface secure-random {
+  urlsafe-base64: func(length: u32, padding: bool) -> result<string, string>;
+}
+
+world host {
+  import secure-random;
+}

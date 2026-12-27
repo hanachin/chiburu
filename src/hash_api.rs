@@ -71,6 +71,18 @@ pub(crate) fn local(
                 returning(m, receiver.clone(), destination)
             }
             ("replace" | "initialize_copy", [source]) => {
+                // On an empty plain Hash a shallow merge copies the ordered
+                // entries without changing the identity of the receiver.
+                if let Value::Local(id) = source {
+                    if owner == "Hash" && m.state.runtime_hashes.contains_key(id)
+                        && m.state.heap[id].class == "Hash"
+                        && m.state.heap[id].default == Value::Nil
+                        && m.state.object(receiver)?.pairs.is_empty()
+                        && m.state.object(receiver)?.default == Value::Nil
+                    {
+                        return crate::runtime_hashes::merge(m, receiver, args, destination);
+                    }
+                }
                 if crate::collection_equality::known_kind(m, source)? != Some("Hash") {
                     if crate::runtime_hashes::identity(m, source).is_some() || matches!(source, Value::Saved(_)) {
                         return Ok(None);

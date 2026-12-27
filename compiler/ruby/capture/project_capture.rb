@@ -116,7 +116,7 @@ module ChiburuPrototype
         require_relative 'core_capture'
         core = CoreCapture.current_program(@mrbc)
         linker = NativeRelease.new(core.snapshot, records, state)
-        draft = linker.build(bundle, plan, generated_path: @generated_path)
+        draft = linker.build(bundle, plan, generated_path: @generated_path, environment: backend.environment)
         program = output == :draft ? draft : draft.publish
         result = {'program'=>program, 'rite'=>bundle.bytes, 'plan'=>plan}
         if output == :draft

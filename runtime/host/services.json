@@ -24,5 +24,37 @@
     "async": false,
     "codec": "optional-object",
     "module": "chiburu:cloudflare-access/access@0.1.0"
+  },
+  {
+    "wit": "rack/session.wit",
+    "class": "Rack::Session::Cookie",
+    "adapter": "rack/session.mjs",
+    "factory": "createSessionService",
+    "binding": "sessionSecret",
+    "async": true
+  },
+  {
+    "wit": "secure-random.wit",
+    "class": "SecureRandom",
+    "adapter": "secure-random.mjs",
+    "factory": "createSecureRandomService",
+    "binding": "random",
+    "async": false
+  },
+  {
+    "wit": "base64.wit",
+    "class": "Base64",
+    "adapter": "base64.mjs",
+    "factory": "createBase64Service",
+    "binding": "base64",
+    "async": false
+  },
+  {
+    "wit": "crypto.wit",
+    "class": "OpenSSL",
+    "adapter": "crypto.mjs",
+    "factory": "createCryptoService",
+    "binding": "crypto",
+    "async": true
   }
 ]

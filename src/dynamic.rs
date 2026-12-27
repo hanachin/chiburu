@@ -1341,6 +1341,15 @@ pub fn send(
         let op = if name == "nil?" { PureOp::IsNil } else { PureOp::Not };
         return Ok(Some(m.expressions.borrow_mut().apply(op, vec![receiver.clone()], Types::BOOL)));
     }
+    if let ("===" | "==" | "!=" | "eql?", Types::BYTES, [Value::Symbol(_)]) = (name, rt, args) {
+        if !crate::reflection::presence(&m.world, "Symbol", "to_str")?.0 {
+            verify(m, "String", name, implicit)?;
+            if matches!(name, "===" | "!=") {
+                verify(m, "String", "==", false)?;
+            }
+            return Ok(Some(Value::Bool(name == "!=")));
+        }
+    }
     // A String literal pattern can see either a String or a collection.
     // The scalar equality helper checks the tag before reading String data.
     if let ("===", Types::BYTES, [right @ Value::Dynamic { types, .. }]) = (name, rt, args) {

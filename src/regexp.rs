@@ -1689,7 +1689,8 @@ pub(crate) fn table_substitute(
             return Ok(None);
         }
     };
-    let Some(pattern) = crate::regexp_finite::parse(&source, flags) else {
+    let Some(pattern) = crate::regexp_finite::parse(&source, flags)
+        .or_else(|| binary_byte_class(&source, flags)) else {
         return Ok(None);
     };
     if pattern.start != 0 || pattern.end != 0 {
@@ -1716,7 +1717,9 @@ pub(crate) fn table_substitute(
             let key = m.materialize(&key)?;
             let replacement = m.materialize(&replacement)?;
             let arena = m.expressions.borrow();
-            let Some(key) = arena.literal_bytes(&key).filter(|bytes| bytes.is_ascii()) else {
+            let Some((key, _)) = arena.literal_content(&key)
+                .filter(|(bytes, encoding)| bytes.is_ascii() || *encoding == Encoding::Binary)
+            else {
                 return Ok(None);
             };
             let Some((text, _)) = arena.literal_content(&replacement)
@@ -1788,6 +1791,18 @@ fn percent_escape_block(record: &crate::flow::Record) -> bool {
     crate::byte_format::format(record).is_some_and(|(prefix, suffix, upper)| {
         prefix == b"%" && suffix.is_empty() && upper
     })
+}
+
+// Complements are finite only once the subject is known to be binary.
+// Keep this out of the general (possibly Unicode) pattern parser.
+fn binary_byte_class(source: &[u8], flags: i64) -> Option<crate::regexp_finite::Pattern> {
+    use crate::regexp_binary_atoms::{atom, contains, Language};
+    if flags != 0 || !source.starts_with(b"[^") || !source.is_ascii() { return None; }
+    let mut rest = source;
+    let mask = atom(&mut rest, Language::Dfa)?;
+    if !rest.is_empty() { return None; }
+    let words = (0..=u8::MAX).filter(|&b| contains(&mask, b)).map(|b| vec![b]).collect();
+    Some(crate::regexp_finite::Pattern { words, start: 0, end: 0 })
 }
 
 fn percent_escape_table(source: &[u8]) -> Option<Vec<u8>> {

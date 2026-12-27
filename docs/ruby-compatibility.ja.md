@@ -77,6 +77,20 @@ Ruby 4 の標準ライブラリの `erb/util.rb` と `cgi/escape.rb` は、オ�
 
 `env[key]` と `env.key?(key)` には実行時に決まる文字列も使えます。同じ項目を異なるキー式から参照しても、Ruby の代入や削除はそのリクエスト内で共有されます。`env.clear` の後は元の入力を再取得しません。環境全体を列挙する `env.each` は未対応です。書き込み時にキーの内容を固定できない場合など、解析で同一性を保証できない操作はコンパイル時に拒否します。[HTTP ヘッダーの渡し方](app.ja.md)も参照してください。
 
+`env.fetch(key)` はキーがない場合と、値が `nil` や `false` の場合を区別します。キーがない場合だけブロックにキーを渡します。ブロックがなければ既定値を返し、既定値もなければ `KeyError` を送出します。
+
+静的 AOT では `ENV["リテラル"]` で `capture.environment` に明示した公開設定を読めます。値は凍結済みの文字列で、未指定のキーは `nil` です。設定はビルド時のスナップショットに入ります。Worker のシークレットやプロセスの環境変数は自動では取り込みません。
+
+## Cookie セッション
+
+Cookie の解析、セッションのキー操作、レスポンスヘッダーの組み立てには Rack の Ruby コードを使います。[Cookie ストア](../lib/chiburu/rack/session_cookie.rb)は [Web Crypto](../runtime/host/rack/session.mjs) を通して認証・暗号化した JSON を保存します。Cookie 名と鍵が同じ場合、Rack Session 2.1 の V2 形式で `serialize_json: true` を指定した Cookie と相互運用できます。Marshal 形式の既存 Cookie、独自の coder、鍵のローテーション、`expire_after` には対応していません。文字列キーと JSON で表せる値を使います。Cookie 名と暗号化した値の合計はエスケープ後に 4096 バイト以内に収めます。
+
+リクエストごとに独立した RubyState を使います。Cookie がない場合や認証に失敗した場合は空のセッションから始めます。`session.destroy` でデータを消去し、次の保存時にセッション ID を更新します。古い有効な Cookie を持つ人は引き続きそれを使えます。即時失効が必要なアプリにはサーバー側の状態管理が必要です。
+
+[Sinatra のセッションと明示的な Rack ストア](app.ja.md#cookie-セッション)はいずれもリクエストごとにセッションの Hash を作ります。ミドルウェアの入口で Cookie を復元し、ルートがセッションに触れない場合も通常は応答ごとに新しい暗号化 Cookie を発行します。アダプターはトークン検証に必要な URL セーフ Base64 のデコード、乱数生成、固定長比較、HMAC-SHA256 に対応します。OpenSSL 全般には対応していません。
+
+`rake check:rack_sessions` で CRuby と応答を照合し、V2 Cookie の相互運用を両方向で検証します。
+
 ## Rack のフォーム
 
 Rack 3.2 の標準設定では、URL エンコード形式は[バイト列を扱うデコーダー](../compiler/ruby/host/query-service.mjs)、multipart のテキスト項目は[ホストの FormData](../compiler/ruby/host/multipart-service.mjs) で読み取ります。項目の順序と重複を保ち、入れ子の展開とクエリとの結合は Rack が行います。multipart のファイル項目と不正な UTF-8 はエラーになります。

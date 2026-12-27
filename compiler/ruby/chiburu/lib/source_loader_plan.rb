@@ -24,11 +24,15 @@ module ChiburuPrototype
       'chiburu/cloudflare' => 'chiburu/cloudflare.rb',
       'chiburu/cloudflare/access' => 'chiburu/cloudflare/access.rb',
       'chiburu/rack' => 'chiburu/rack.rb',
+      'chiburu/rack/session_data' => 'chiburu/rack/session_data.rb',
+      'rack/session/cookie' => 'chiburu/rack/session_cookie.rb',
       'chiburu/sinatra' => 'chiburu/sinatra.rb'
     }.freeze
 
     def self.standard_feature(kind, feature)
-      return unless kind.to_s == 'require'
+      # An autoload ultimately requires the same feature. Resolve both to
+      # one path so an explicit require cannot install a second copy.
+      return unless %w[require autoload].include?(kind.to_s)
 
       relative = STANDARD_FEATURES[feature.delete_suffix('.rb')]
       File.expand_path("../../../../lib/#{relative}", __dir__) if relative
@@ -38,7 +42,9 @@ module ChiburuPrototype
     # candidate order identical to the static planner without compiling or
     # requiring the target while the registration executes.
     def self.resolve_runtime(kind, feature, load_path, caller_path: nil)
-      return [File.realpath(path), 'ruby'] if (path = standard_feature(kind, feature))
+      if (path = standard_feature(kind, feature))
+        return [File.realpath(path), 'ruby']
+      end
 
       candidates = if kind.to_s == 'require_relative'
                      raise ArgumentError, 'require_relative needs a source path' unless caller_path

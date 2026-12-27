@@ -17,7 +17,7 @@ module ChiburuPrototype
         end
         %w[Enumerable Comparable Kernel].each{|name|@classes[name]['module']=true;@classes[name]['super']=nil}
         @classes['Class']['super']=@classes['Module']['id']
-        {'TypeError'=>'StandardError','RangeError'=>'StandardError','ZeroDivisionError'=>'StandardError','IndexError'=>'StandardError','NameError'=>'StandardError','NoMethodError'=>'NameError','RegexpError'=>'StandardError','ScriptError'=>'Exception','SyntaxError'=>'ScriptError','LoadError'=>'ScriptError','NotImplementedError'=>'ScriptError'}.each do |name,parent|
+        {'TypeError'=>'StandardError','RangeError'=>'StandardError','ZeroDivisionError'=>'StandardError','IndexError'=>'StandardError','KeyError'=>'IndexError','NameError'=>'StandardError','NoMethodError'=>'NameError','RegexpError'=>'StandardError','ScriptError'=>'Exception','SyntaxError'=>'ScriptError','LoadError'=>'ScriptError','NotImplementedError'=>'ScriptError'}.each do |name,parent|
           @classes[name] ||= {'id'=>(@classes.values.map{|entry|entry['id']}+ClosureValues::CLASS_IDS.values).max+1,'super'=>@classes.fetch(parent)['id'],'builtin'=>true}
         end
         @classes['ThreadError'] ||= {'id'=>(@classes.values.map{|entry|entry['id']}+ClosureValues::CLASS_IDS.values).max+1,'super'=>@classes.fetch('StandardError')['id'],'builtin'=>true}

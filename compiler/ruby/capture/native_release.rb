@@ -42,7 +42,13 @@ module ChiburuPrototype
         link_core(records)
       end
 
-      def build(bundle,plan, generated_path:)
+      def build(bundle,plan, generated_path:, environment: {})
+        # Keep the guest's explicit build configuration with its dedicated
+        # facade. The shared core snapshot always starts with an empty ENV.
+        if (facade = @objects.find { |row| row['guest_environment'] == 'initial-v1' })
+          facade['environment_values'] = environment.dup
+          @data.fetch('guest_environment')['keys'] = environment.keys.sort
+        end
         @data['source_digest'] = Digest::SHA256.hexdigest(bundle.bytes)
         @data['source_loader'] = {
           'version'=>'callsite-loader-v1', 'entry_root'=>bundle.entry_root,

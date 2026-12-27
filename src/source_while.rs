@@ -235,6 +235,41 @@ pub(crate) fn outline(m: &mut Machine) -> Result<Option<(EachStep, u64)>, Failur
     let slots = shape.slots.get_or_init(|| crate::frame_liveness::loop_slots(
         &frame.record, &live.at_join[header], header, *latches.last().unwrap(),
     ).into()).clone();
+    // A send such as setbyte changes a String without assigning the
+    // register. Carry an unaliased local duplicate as another loop value.
+    let ordinary = slots.len();
+    let mut slots = slots.to_vec();
+    let prefix = &frame.record.instructions[..header];
+    let scalar = Types::INT.union(Types::BOOL).union(Types::NIL);
+    if frame.record.symbols.iter().any(|name| name == "setbyte")
+        && slots.iter().all(|&i| expr::types(&m.resolve(&frame.registers[i]))
+            .is_some_and(|ty| ty.subset(scalar)))
+    {
+        for (pc, pair) in prefix.windows(2).enumerate() {
+            let [dup, store] = pair else { unreachable!() };
+            if dup.op != Opcode::SendZero || store.op != Opcode::Move
+                || dup.args[0] != store.args[1] || frame.record.symbols[dup.args[1] as usize] != "dup"
+            { continue; }
+            let slot = store.args[0] as usize;
+            if slot == 0 || slot >= frame.record.nlocals || slots.contains(&slot)
+                || !live.at_join[header].bit(slot as u64)
+                || prefix.iter().any(|row| crate::flow::conditional(&row.op) || row.op == Opcode::Jump)
+                || prefix[pc + 2..].iter().any(|row| {
+                    let (uses, defs) = crate::frame_liveness::operands(row, frame.record.nregs);
+                    uses.bit(slot as u64) || defs.bit(slot as u64)
+                })
+            { continue; }
+            let value = m.resolve(&frame.registers[slot]);
+            if expr::types(&value) == Some(Types::BYTES)
+                && crate::string_replace::owned_copy(&m.expressions.borrow(), &value)
+                && !crate::string_mutability::shared(m, &value)
+                && !crate::string_mutability::frozen(m, &value)
+            {
+                slots.push(slot);
+                break;
+            }
+        }
+    }
     let initial = slots.iter().map(|&slot| m.resolve(&frame.registers[slot])).collect::<Vec<_>>();
     // The counter can start as a literal on every incoming edge.
     // A dynamic, invariant upper bound still requires a runtime loop.
@@ -250,7 +285,7 @@ pub(crate) fn outline(m: &mut Machine) -> Result<Option<(EachStep, u64)>, Failur
     // All type masks grow monotonically and every integer endpoint
     // has a finite chain. A register may depend on many other slots.
     loop {
-        let outcome = iteration(m, header, latches.clone(), &slots, &types, &initial, &home);
+        let outcome = iteration(m, header, latches.clone(), &slots, &types, &initial, &home, ordinary);
         m.expressions.borrow_mut().scope = scope;
         let (result, mut incoming, effort) = outcome?;
         for (next, prior) in incoming.iter_mut().zip(&types) { next.widen(*prior); }
@@ -265,7 +300,7 @@ pub(crate) fn outline(m: &mut Machine) -> Result<Option<(EachStep, u64)>, Failur
 
 fn iteration(
     m: &mut Machine, header: usize, latches: Rc<[usize]>, slots: &[usize], types: &[Operand],
-    initial: &[Value], home: &Value,
+    initial: &[Value], home: &Value, ordinary: usize,
 ) -> Result<(EachStep, Vec<Operand>, u64), Failure> {
     let mut child = m.clone();
     child.effects.clear();
@@ -276,7 +311,7 @@ fn iteration(
     let frame = m.stack.last().unwrap();
     // Keeping a subsequent loop in this body's tail would duplicate its
     // work at every exit, or recursively re-enter an enclosing loop.
-    let resume = frame.flow.targets.iter().enumerate().skip(*latches.last().unwrap() + 1)
+    let resume = ordinary != slots.len() || frame.flow.targets.iter().enumerate().skip(*latches.last().unwrap() + 1)
         .any(|(pc, target)| target.is_some_and(|to| to < pc));
     child.source_loop = Some(Stop {
         frame: home.clone(), header, latches, resume, slots: slots.to_vec(), boundary: m.stack.len() - 1,
@@ -297,6 +332,9 @@ fn iteration(
             if domain.array_items != Types(0) || domain.hash_items != Types(0) {
                 arena.set_heap_regions(&read, crate::heap_regions::Regions::shared(domain.array_items, domain.hash_items));
             }
+            if field >= ordinary {
+                return arena.fresh_copy(read);
+            }
             match domain.integer {
                 Some((low, high)) => arena.apply(PureOp::BoundedInteger { low, high }, vec![read], domain.types),
                 None => read,
@@ -307,6 +345,7 @@ fn iteration(
     let frame = child.stack.last_mut().expect("loop frame");
     frame.pc = header;
     frame.visits.clear();
+    let owned = operands[ordinary..].to_vec();
     for (&slot, formal) in slots.iter().zip(operands) {
         frame.registers[slot] = formal;
     }
@@ -373,7 +412,7 @@ fn iteration(
                 projected.next_id = baseline.next_id;
                 projected.aliases.retain(|key, value| {
                     baseline.aliases.contains_key(key)
-                        || if private_copy(&m.expressions.borrow(), key, parameter)
+                        || if owned.contains(key) || private_copy(&m.expressions.borrow(), key, parameter)
                             && !matches!(key, Value::Dynamic { id, .. } if sources.contains(id))
                         {
                             false
@@ -408,6 +447,13 @@ fn iteration(
                 }
                 match &exit.completion {
                     Completion::Return(Value::Record(tag, values)) if tag.as_ref() == "while backedge" => {
+                        // Never split the identity of a mutable copy across
+                        // loop parameters, including on later iterations.
+                        if !owned.is_empty() && values[..ordinary].iter().any(|v|
+                            expr::types(v).is_none_or(|ty| !ty.subset(Types::INT.union(Types::BOOL).union(Types::NIL))))
+                        {
+                            return Err("loop may retain an alias of a mutable string".into());
+                        }
                         for (domain, value) in widened.iter_mut().zip(values.iter()) {
                             domain.add(Operand::from_value(m, value).ok_or("loop operand is not represented")?);
                         }

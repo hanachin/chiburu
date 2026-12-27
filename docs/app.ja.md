@@ -48,6 +48,31 @@ Sinatra は `app.rb` と同じ階層の `views` と `public` を探します。�
 - [Sinatra ブログの config.ru](../examples/sinatra-blog/config.ru)
 - [ERB ビューを使う](../examples/sinatra-blog/README.ja.md#erbビュー)
 
+### Cookie セッション
+
+通常の Cookie には `request.cookies` と `response.set_cookie` を使います。渡すヘッダーを絞る場合は `HTTP_COOKIE` を含めます。
+
+[Sinatra のセッション](../validation/rack-remote-token/config.ru)は `enable :sessions` で有効にできます。Rack が固定長のトークン比較を使えるように `sinatra/base` より前に `openssl` を読み込みます。送信元や CSRF トークンの検証に使うヘッダーも Worker から渡してください。
+
+```ruby
+require 'openssl'
+require 'sinatra/base'
+
+class Blog < Sinatra::Base
+  enable :sessions
+end
+```
+
+[ストアを明示する例](../validation/rack-session/config.ru)では `config.ru` の `run` の前に `use Rack::Session::Cookie, serialize_json: true` を置きます。こちらの構成でもルートから `session[:count]` や `session.destroy` が使えます。ただし、Sinatra の `sessions?` は無効のままなので、セッション用の `Rack::Protection::RemoteToken` は自動では入りません。状態を変更するリクエストには別途 CSRF 対策が必要です。
+
+64 バイト以上のランダムな鍵を Worker のシークレットに登録し、リクエストごとに渡します。セッションを引き継ぐデプロイ間では同じ鍵を使います。本番の鍵を Ruby ソースやビルド設定に入れないでください。暗号化には実行時のバインディングだけを使います。鍵がない場合や短すぎる場合、リクエストは失敗します。
+
+```js
+return app.fetch(request, {bindings: {sessionSecret: env.SESSION_SECRET}})
+```
+
+HTTPS を使い、運用環境に合わせて Cookie 属性を指定してください。既存アプリを移行する場合は [Cookie 形式と有効期間の制約](ruby-compatibility.ja.md#cookie-セッション)を確認してください。
+
 ### ビルド時の遅延ロード
 
 `APP` から静的ビルドするとき、型解析が `autoload` 登録済みの定数を読むと、Chiburu は初期化に使った `Ruby::Box` で対応する Ruby ファイルを実行します。テンプレート生成などの部分評価で同じファイルを `require` した場合も対象です。追加の定義や状態変更を記録してから、更新した初期状態で解析をやり直します。たとえばブログでは、レスポンス本文の型検査で `Rack::Files`、ERB の生成で Tilt のテンプレート実装が必要になります。

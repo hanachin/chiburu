@@ -1,0 +1,8 @@
+package chiburu:crypto@0.1.0;
+interface crypto {
+  compare: func(left: list<u8>, right: list<u8>) -> result<bool, string>;
+  hmac-sha256: func(key: list<u8>, data: list<u8>) -> result<list<u8>, string>;
+}
+world host {
+  import crypto;
+}

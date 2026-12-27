@@ -135,6 +135,27 @@ impl Output {
     }
 }
 
+// A final conditional update can have several concrete exits even when
+// mrbc emits just one RETURN. For example, a method can build a String,
+// append a suffix conditionally and return the local. The producer may
+// itself contain a block. This is only a reason to attempt the proof:
+// every exit must still preserve the caller and return a private result.
+fn guarded_string_tail(m: &Machine, call: &Call, record: &Rc<crate::flow::Record>) -> bool {
+    let rows = &record.instructions;
+    if !m.at_entry() || call.block != Value::Nil || call.args.is_empty()
+        || !record.catch_handlers.is_empty() || rows.len() > 128
+        || !call.args.iter().all(|v| matches!(m.resolve(v), Value::Dynamic { types: Types::BYTES, .. }))
+    { return false; }
+    let [prefix @ .., update, copy, ret] = rows.as_slice() else { return false };
+    if ret.op != Opcode::Return || copy.op != Opcode::Move
+        || copy.args.first() != ret.args.first()
+        || !matches!(update.op, Opcode::Send | Opcode::SendZero | Opcode::SendSelf | Opcode::SendSelfZero)
+    { return false; }
+    let flow = m.flow_for(record);
+    flow.valid && flow.context_known && prefix.iter().enumerate().any(|(pc, row)|
+        crate::flow::conditional(&row.op) && flow.targets[pc] == Some(rows.len() - 2))
+}
+
 pub(crate) fn candidate<'a>(m: &Machine, call: &'a Call) -> Option<Target<'a>> {
     let in_reader = native_body(m);
     if (m.array_callback_depth != 0 && !in_reader)
@@ -150,11 +171,14 @@ pub(crate) fn candidate<'a>(m: &Machine, call: &'a Call) -> Option<Target<'a>> {
     let entry = call.entry.as_deref()?;
     let record = m.records.get(&call.rid)?;
     if m.world.snapshot["core_methods"][entry].as_u64() == Some(call.rid)
-        || record.instructions.len() > 64 || !record.children.is_empty()
         || crate::native_blocks::formal(&call.block).is_none()
     {
         return None;
     }
+    if guarded_string_tail(m, call, record) {
+        return Some(Target::JoinReturns(call));
+    }
+    if record.instructions.len() > 64 || !record.children.is_empty() { return None; }
     if call.block != Value::Nil || record.symbols.iter().any(|name| {
         matches!(name.as_str(), "block_given?" | "throw" | "$!")
     }) {
@@ -166,8 +190,17 @@ pub(crate) fn candidate<'a>(m: &Machine, call: &'a Call) -> Option<Target<'a>> {
         | Opcode::ReturnTrue | Opcode::ReturnFalse | Opcode::ReturnSelf);
     let mut has_dynamic = false;
     let mut borrows_collection = false;
+    // Predicates can consult the request while validating an argument
+    // drawn from a heterogeneous collection. Only join if the caller
+    // state and runtime write checks below prove it is safe.
+    let reads_environment = call.args.contains(&Value::Environment);
     let supported_arguments = call.args.iter().all(|arg| {
         let value = m.resolve(arg);
+        if value == Value::Environment { return true; }
+        if reads_environment && matches!(value, Value::Dynamic { .. }) {
+            has_dynamic = true;
+            return true;
+        }
         if borrowed_collection(m, &value) {
             borrows_collection = true;
             has_dynamic = true;
@@ -269,7 +302,10 @@ pub(crate) fn outline(
     };
     let site = (call.rid, 0);
     let source_entry = call.entry.as_deref();
-    let cache = caller.restart_reuse.as_ref().filter(|_| crate::recursive_methods::native_reuse_enabled());
+    // An absent input can prove a single return where the same guard
+    // has several possible exits for a present, dynamically typed input.
+    let cache = caller.restart_reuse.as_ref().filter(|_| crate::recursive_methods::native_reuse_enabled()
+        && !(joining_returns && call.args.contains(&Value::Environment)));
     let key = cache.and_then(|_| {
         let arena = caller.expressions.borrow();
         Some(DeclinedOutline {
@@ -373,7 +409,12 @@ pub(crate) fn outline(
     let partitions = region.partition_fields(plan, entry);
     let edges = partitions.is_none().then(|| region.edge_partitions()).flatten();
     let partitioned = partitions.is_some() || edges.is_some();
+    // A literal handler result may be shared by multiple RegionExit
+    // edges. It cannot be rewired as a separate collection-return edge.
+    let literal_rescue = region.exits.iter().any(|(_, _, c)| matches!(c, Completion::Return(_)));
     let rejected = region.rejected
+        .or_else(|| (literal_rescue && (region.return_shape.is_some() || partitioned))
+            .then_some("outline_mixed_results"))
         .or_else(|| (!region.other_shapes.is_empty() && !partitioned).then_some("outline_mixed_results"))
         // Keep a fresh literal's bytes and identity available to subsequent
         // compile-time definitions. Direct interpretation reproduces both.
@@ -944,12 +985,58 @@ impl Region<'_> {
         values
     }
 
+    // A rescue that only tests the exception class and returns a literal
+    // does not expose the payload. Interpret the actual handler, including
+    // its constant lookup, and require a single protected interval.
+    fn rescue_literal(&mut self, machine: &Machine, completion: &Completion) -> Option<Value> {
+        use crate::machine::Step;
+        if !self.joining_returns || self.caller.native_frame.is_some()
+            || !matches!(completion, Completion::Raise(_)) || machine.stack.len() != self.boundary
+        { return None; }
+        let frame = machine.stack.last()?;
+        if frame.record.catch_handlers.len() != 1 || frame.record.catch_handlers[0].kind != 0
+            || !frame.record.children.is_empty() || frame.closure != Value::Nil
+            || frame.flow.handler(&frame.record, frame.pc, &frame.handled, false, None).is_none()
+        { return None; }
+        let mut probe = machine.clone();
+        if !self.unchanged(&mut probe) { return None; }
+        let mut probe = machine.clone();
+        probe.unwind_to(completion.clone(), self.boundary - 1).ok()?;
+        probe.handler_arrival.take()?;
+        for _ in 0..16 {
+            let current = probe.stack.last()?;
+            let row = current.record.instructions.get(current.pc)?;
+            if !matches!(row.op, Opcode::Exception | Opcode::GetConstant | Opcode::Rescue
+                | Opcode::JumpIf | Opcode::JumpNot | Opcode::Jump | Opcode::LoadFalse
+                | Opcode::LoadTrue | Opcode::LoadNil | Opcode::Return | Opcode::ReturnFalse
+                | Opcode::ReturnTrue | Opcode::ReturnNil)
+                || row.core_fixed.is_some() || row.core_operation.is_some() || row.aot_jump_target.is_some()
+            { return None; }
+            match probe.step().ok()? {
+                Step::Continue => {}
+                Step::Complete(Completion::Control(Value::Transfer { kind, value, .. }))
+                    if kind.as_ref() == "return" && probe.effects.is_empty()
+                        && matches!(&*value, Value::Nil | Value::Bool(_)) => return Some(*value),
+                _ => return None,
+            }
+        }
+        None
+    }
+
     fn abrupt(&mut self, slot: NodeId, mut machine: Machine, completion: Completion) -> Result<Node, Failure> {
         if self.opaque_block {
             return self.reject("outline_abrupt_block");
         }
         if !machine.effects.is_empty() {
             return self.reject("outline_caller_effects");
+        }
+        if let Some(value) = self.rescue_literal(&machine, &completion) {
+            if let Some(index) = self.exits.iter().position(|(_, _, c)| matches!(c, Completion::Return(v) if v == &value)) {
+                return Ok(Node::RegionExit(index));
+            }
+            let index = self.exits.len();
+            self.exits.push((slot, self.caller.clone(), Completion::Return(value)));
+            return Ok(Node::RegionExit(index));
         }
         let materialized = machine.region_materializations.take().unwrap();
         if let Some(mut parent) = self.caller.region_materializations.clone() {
@@ -1001,6 +1088,13 @@ impl Region<'_> {
         };
         state.aliases.retain(|value, _| !private(value));
         state.frozen_bytes.retain(|value| !private(value));
+        if self.joining_returns && self.return_shape.is_none() && self.outputs.iter()
+            .all(|o| o.exact.is_none() && o.types.subset(Types::BOOL.union(Types::NIL))) {
+            // A boolean predicate does not export the borrowed strings it
+            // reads. Preserve escape marks on every incoming identity.
+            state.escaped_bytes.retain(|value| !matches!(value, Value::Dynamic { id, .. }
+                if id.0 as usize >= self.first_expression && (private(value) || arena.shared_string(value, 64))));
+        }
         project_caller(entry, state, &mut self.references) == *entry
     }
 

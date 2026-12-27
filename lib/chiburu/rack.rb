@@ -2,8 +2,10 @@
 
 class Chiburu
   module Rack
+    # Older entry points call this before loading Rack. Session stores
+    # now load through Rack's own require/autoload sites.
     def self.stub_unsupported_classes
-      require_relative "rack/unsupported_session"
+      nil
     end
   end
 end

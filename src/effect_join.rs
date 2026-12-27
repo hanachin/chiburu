@@ -479,6 +479,28 @@ impl Boundary {
         Self::capture(m, plan, target, kind, false)
     }
 
+    // Some predicates return separately known results. The conditional in
+    // the caller may then never fork. Start collecting before the send, at
+    // a common successor after the guarded work. Only actual arrivals
+    // participate; unwinds and returns can bypass the meeting.
+    fn guarded_successor(m: &Machine, stop: Option<usize>) -> Option<usize> {
+        if !m.at_entry() || !Self::can_rejoin(m) { return None; }
+        let frame = m.stack.last()?;
+        let rows = &frame.record.instructions;
+        let pc = frame.pc + 1;
+        let guard = rows.get(pc)?;
+        if !crate::flow::conditional(&guard.op) || guard.args.first() != rows[frame.pc].args.first() {
+            return None;
+        }
+        let target = crate::block_flow::meeting(&frame.flow, pc, false)?;
+        if target <= pc || stop.is_some_and(|end| target >= end) || crate::flow::terminal(&rows[target].op) {
+            return None;
+        }
+        rows[pc + 1..target].iter().any(|s| matches!(s.op,
+            Opcode::Send | Opcode::SendZero | Opcode::SendSelf | Opcode::SendSelfZero
+            | Opcode::SendBlock | Opcode::SendSelfBlock)).then_some(target)
+    }
+
     /// Share a source continuation after a call with runtime references
     /// or a callback owned by the current frame.
     pub(crate) fn for_call(
@@ -489,6 +511,9 @@ impl Boundary {
             return None;
         }
         m.native_admission.borrow().extended_continuation_joins.as_ref()?;
+        if let Some(target) = Self::guarded_successor(m, stop) {
+            return Self::capture(m, plan, target, Kind::Dispatch, true);
+        }
         let arena = m.expressions.borrow();
         let is_runtime_reference = |value: &Value| {
             let value = m.resolve(value);
@@ -1359,6 +1384,38 @@ mod tests {
             keywords: vec![], entry: None, destination: 0,
         }).unwrap();
         (machine, attempts)
+    }
+
+    #[test]
+    fn predicate_exits_collect_after_guarded_call_before_following_send() {
+        use serde_json::json;
+        let (entry, _) = dispatch_caller_with_tail(vec![
+            json!({"pc": 1, "op": "JMPIF", "args": [1, 1]}),
+            json!({"pc": 2, "op": "SSEND0", "args": [1, 0]}),
+            json!({"pc": 3, "op": "SSEND0", "args": [1, 0]}),
+            json!({"pc": 4, "op": "RETURN", "args": [1]}),
+        ]);
+        let call = Call {
+            rid: 2, receiver: Value::Nil, args: vec![], closure: Value::Nil, block: Value::Nil,
+            keywords: vec![], entry: None, destination: 1,
+        };
+        let mut plan = Plan::default();
+        assert!(Boundary::for_call(&entry, &call, &plan, Some(3)).is_none());
+        let mut cut = Boundary::for_call(&entry, &call, &plan, None).unwrap();
+        assert_eq!(cut.target(), 3);
+        // An observable write separates one return. The other two differ
+        // only in a register overwritten by the next send.
+        for (flag, changed) in [(true, false), (false, true), (false, false)] {
+            let mut arm = entry.clone();
+            arm.stack[0].pc = 3;
+            arm.stack[0].registers[1] = Value::Bool(flag);
+            if changed { arm.state.bind_env(Value::text("seen"), Value::Bool(true), true); }
+            cut.suspend(plan.push(Node::Response), arm);
+        }
+        let mut work = Vec::new();
+        cut.resume(&mut plan, &mut work, &mut None);
+        assert_eq!(work.len(), 2);
+        assert_eq!(work.iter().filter(|(_, arm)| arm.state.env.contains_key(&Value::text("seen"))).count(), 1);
     }
 
     #[test]

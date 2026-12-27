@@ -841,7 +841,10 @@ pub(crate) fn analyze_work(
                 finish(plan, slot, m, Completion::Return(result), &mut region)?;
                 break;
             }
-            if region.is_none() {
+            // A nested call still owns its entire loop activation. Its
+            // continuations return to the enclosing proof just like an
+            // iterator's. Keep the region's own return boundary intact.
+            if region.as_ref().is_none_or(|r| m.stack.len() > r.boundary + 1) {
                 if let Some((step, visits)) = crate::source_while::outline(&mut m)? {
                     plan.instruction_visits += visits;
                     schedule_array_each(plan, &mut work, slot, root, m, step, forks, &mut region, &unwind)?;
