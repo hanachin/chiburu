@@ -458,6 +458,12 @@ module ChiburuBuild
               warn 'Using general Host rows because projection could not prove read-only access'
               retry
             end
+            # Show the compiler's terminal diagnostic after any row replay.
+            # Keep verbose analysis events and successful fallbacks quiet.
+            unless error.status.exitstatus == 3 && request_storage == '0'
+              diagnostic = File.foreach(log).drop_while { |line| !line.start_with?('static AOT: ') }
+              warn diagnostic.join unless diagnostic.empty?
+            end
             # Exit 3 from --auto signals that a split would have unverified effects.
             raise EntryVmRequired.new(log, error.status) if error.status.exitstatus == 3
             raise

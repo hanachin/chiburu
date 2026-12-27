@@ -167,7 +167,7 @@ pub(crate) fn frame_text(
     })
 }
 
-fn location(m: &Machine, id: u64, pc: u32) -> Result<Option<(&str, u64)>, Failure> {
+pub(crate) fn location(m: &Machine, id: u64, pc: u32) -> Result<Option<(&str, u64)>, Failure> {
     let record = m.world.records.get(&id).ok_or("backtrace record")?;
     let mut source = None;
     for table in record["debug_source_maps"].as_array().into_iter().flatten() {

@@ -936,7 +936,7 @@ pub(crate) fn analyze_work(
                 let count = crate::block_reuse::analyze(
                     &mut m, budget.saturating_sub(plan.instruction_visits).min(32) as usize, transfer_stop,
                 ).map_err(|error| match error {
-                    Failure::Refusal(message) => Failure::Refusal(format!("{message}; at {}", analysis_limits::stack(&m))),
+                    Failure::Refusal(message) => crate::analysis_refusal::at(&m, message),
                     other => other,
                 })?;
                 if count != 0 {
@@ -1315,15 +1315,7 @@ pub(crate) fn analyze_work(
                     // A completed callback can be rejected by the caller's
                     // projection check. Account for that work on failure too.
                     plan.instruction_visits += m.nested_analysis_visits - nested_before;
-                    return Err(format!(
-                        "{e}; at {}",
-                        m.stack
-                            .iter()
-                            .map(|a| format!("{}:{}", a.record.id, a.pc))
-                            .collect::<Vec<_>>()
-                            .join(" > ")
-                    )
-                    .into())
+                    return Err(crate::analysis_refusal::at(&m, e))
                 }
             };
             plan.instruction_visits += m.nested_analysis_visits - nested_before;

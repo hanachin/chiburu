@@ -185,6 +185,7 @@ namespace :check do
 
   desc 'Run the diagnostic applications against CRuby and the WIT boundary'
   task diagnostics: :compiler do
+    sh ENV.fetch('RUBY', RbConfig.ruby), File.join(RackRelease::ROOT, 'tests', 'analysis_diagnostics_test.rb')
     sh ENV.fetch('NODE', 'node'), File.join(RackRelease::ROOT, 'validation', 'check_diagnostics.mjs'),
        ENV.fetch('CHIBURU_ANALYSIS')
   end

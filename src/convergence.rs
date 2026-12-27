@@ -37,19 +37,20 @@ pub(crate) struct TotalWork {
     limit: Option<u64>,
     cost: Cell<AnalysisWork>,
     attempts: std::cell::RefCell<Vec<Attempt>>,
-    first_refusal: std::cell::OnceCell<String>,
+    pub(crate) refusals: std::cell::RefCell<crate::analysis_refusal::History>,
 }
 
 impl TotalWork {
-    pub(crate) fn remember_refusal(&self, reason: &str) {
-        self.first_refusal.get_or_init(|| reason.to_owned());
+    pub(crate) fn remember_refusal(&self, reason: &str, trace: &crate::analysis_refusal::Trace) -> usize {
+        let visits = self.attempts.borrow().last().map_or(0, |attempt| attempt.instruction_visits);
+        self.refusals.borrow_mut().record(reason, trace, visits)
     }
 
     pub(crate) fn explain_failure(&self, error: Failure) -> Failure {
-        match (error, self.first_refusal.get()) {
+        match (error, self.refusals.borrow().first()) {
             (Failure::Budget(limit), Some(first)) =>
                 Failure::Budget(format!("{limit}; first admission refusal: {first}")),
-            (Failure::Refusal(reason), Some(first)) if &reason != first =>
+            (Failure::Refusal(reason), Some(first)) if reason != first =>
                 Failure::Refusal(format!("{reason}; first admission refusal: {first}")),
             (other, _) => other,
         }
@@ -325,8 +326,8 @@ mod tests {
     #[test]
     fn budget_keeps_the_first_refusal_and_the_limit() {
         let work = TotalWork::default();
-        work.remember_refusal("write at 12:4");
-        work.remember_refusal("different branch");
+        work.remember_refusal("write at 12:4", &Default::default());
+        work.remember_refusal("different branch", &Default::default());
         assert_eq!(work.explain_failure(Failure::Budget("limit 42".into())),
             Failure::Budget("limit 42; first admission refusal: write at 12:4".into()));
         assert_eq!(work.explain_failure(Failure::SharedArrayDomain), Failure::SharedArrayDomain);

@@ -273,8 +273,9 @@ fn run() -> Result<(), String> {
         chiburu_analysis::world::LOAD_REQUEST.get_or_init(|| load_hints::suspend);
     }
     let entry = chiburu_analysis::application::prepare_entry(snapshot, baseline, reporter);
+    let mut diagnostics = String::new();
     let result = entry.as_ref().map_err(Clone::clone).and_then(|entry| {
-        chiburu_analysis::application::analyze_admitted(entry, reporter, skip_graph_partitions)
+        chiburu_analysis::application::analyze_with_diagnostics(entry, reporter, skip_graph_partitions, &mut diagnostics)
     });
     // A speculative path may have caught the lookup failure. In no case
     // publish a plan or select a fallback while initialization is pending.
@@ -294,15 +295,15 @@ fn run() -> Result<(), String> {
             }) {
                 Ok(result) => result,
                 Err(error @ returning_boundary::BoundaryFailure::EntryVmRequired) => {
-                    eprintln!("static AOT: {reason}; returning VM boundary: {error}");
+                    eprintln!("static AOT: {reason}; returning VM boundary: {error}{diagnostics}");
                     // The packager can select the complete VM before running the Rack entry.
                     std::process::exit(3);
                 }
-                Err(error) => return Err(format!("static AOT: {reason}; returning VM boundary: {error}")),
+                Err(error) => return Err(format!("static AOT: {reason}; returning VM boundary: {error}{diagnostics}")),
             };
             return emit_returning(&dir, reporter, result, Some(&reason), release);
         }
-        Err(error) => return Err(format!("analysis refused: {error:?}")),
+        Err(error) => return Err(format!("analysis refused: {error:?}{diagnostics}")),
     };
     drop(entry);
     let (out, mut manifest) = phase(reporter, "lowering", || {

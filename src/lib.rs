@@ -203,6 +203,7 @@ mod string_ascii;
 mod string_scanner;
 
 mod analysis_profile;
+mod analysis_refusal;
 pub mod analysis_log;
 
 mod ascii_outputs;

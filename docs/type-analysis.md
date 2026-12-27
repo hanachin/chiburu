@@ -755,7 +755,18 @@ The routes to a handler may have observed different array elements or Hash entri
 
 ## Measuring analysis work
 
-Set `CHIBURU_NATIVE_ANALYSIS_PROFILE` to a file path to keep the `passes` array even on failure. The `retry_change` field identifies the sharing or projection policy changed for the next attempt. Visits include work spent analyzing rejected callbacks. If a later attempt runs out of budget, the diagnostic preserves the first admission refusal.
+When static analysis rejects a call, the [diagnostic](../src/analysis_refusal.rs) shows the inferred receiver and argument types, the operation and its callers. For example, `Hash#fetch(String, &Proc)` takes a string and a block. Frames start at the rejected instruction and proceed outwards. A frame without Ruby debug information uses the bytecode record and instruction index. If a later attempt exhausts the budget, the diagnostic preserves the first refusal.
+
+Set `CHIBURU_NATIVE_ANALYSIS_PROFILE` to a file path to keep the `passes` array even on failure. Instruction visits count work done by the analyzer, including analysis of rejected callbacks.
+
+| Question | How to read the profile |
+| --- | --- |
+| What changed? | `attempt` numbers passes within one initialized image. `retry_change` gives the change for the next pass. When `pass` resets to 1, compare the starting `policy` fields. |
+| Which call failed? | Match `refusal_id` to `refusals[].id`. Read the inferred types and operation in `site.call` and the call chain in `site.frames`. A refusal without an associated instruction has a null `site`. |
+| How often did it recur? | Groups match on the reason and the available frames, operation and types. `count` includes the first occurrence. `repeated_instruction_visits` counts visits in subsequent passes that ended in this refusal. |
+| What did the next decision cost? | `retry_result` tracks the next refusal, fixed point or other failure. Its `instruction_visits` includes intervening passes spent rediscovering dependencies. |
+
+For example, if discovery takes 5 visits and a pass ending in the same refusal takes 7, the repeated pass costs 7 visits and the next decision costs 12. These counts overlap. The [diagnostic tests](../tests/analysis_diagnostics_test.rb) show why these observations do not control retries. Joining two string results can hide the exact value needed by `String#to_sym`. Analyzing the returns separately preserves both literal values and lets the application compile.
 
 A smaller partition can take more work to discover. The [work ledger](../src/convergence.rs) in `native_admission.work` counts every entry pass, including retries and optional replays even when the compiler discards the result. `work_attempts` gives the breakdown by pass. `analysis_instruction_visits` covers only the selected pass.
 

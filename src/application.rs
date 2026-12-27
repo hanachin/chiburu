@@ -255,6 +255,15 @@ pub fn prepare_entry(snapshot: J, baseline: J, reporter: Option<crate::analysis_
 pub fn analyze_admitted(
     entry: &Admitted, reporter: Option<crate::analysis_log::Reporter>, skip_graph_partitions: bool,
 ) -> Result<Application, Failure> {
+    analyze_with_diagnostics(entry, reporter, skip_graph_partitions, &mut String::new())
+}
+
+/// Keep file names out of the static refusal stored in a returning VM manifest.
+pub fn analyze_with_diagnostics(
+    entry: &Admitted, reporter: Option<crate::analysis_log::Reporter>, skip_graph_partitions: bool,
+    diagnostics: &mut String,
+) -> Result<Application, Failure> {
+    diagnostics.clear();
     let _texts = crate::value::TextScope::new();
     // Fork the mutable regexp tables before analyzing any request paths.
     // Clones within this attempt intentionally share their definitions.
@@ -273,7 +282,7 @@ pub fn analyze_admitted(
     let total_work = crate::convergence::TotalWork::configured()?;
     policy.skip_graph_partitions = skip_graph_partitions;
     let profiles = crate::analysis_profile::Run::configured(&world, reporter.is_some());
-    crate::analysis_log::phase(reporter, "analysis", || {
+    let result = crate::analysis_log::phase(reporter, "analysis", || {
         let analyze = |initial_string_retags, row_encodings| with_representation_retry(|extended| {
             with_reference_join_retry(
                 |trial| {
@@ -343,7 +352,13 @@ pub fn analyze_admitted(
             report["initialized_program_sha256"] = world.initialized_program_sha256()?.into();
         }
         Ok(app)
-    }).map_err(|error| total_work.explain_failure(error))
+    });
+    let history = total_work.refusals.borrow();
+    profiles.finish_refusals(&history);
+    result.map_err(|error| {
+        *diagnostics = history.explain(&error);
+        total_work.explain_failure(error)
+    })
 }
 
 fn with_representation_retry<T>(
@@ -792,6 +807,15 @@ fn analyze_passes(
         std::env::var("CHIBURU_STATIC_INLINE_INITIAL_ARRAYS").as_deref() == Ok("1");
     admission.borrow_mut().producer_site_hints = callback_hints.as_ref().map(|h| h.producer_sites.clone());
     admission.borrow_mut().callback_input_hints = callback_hints.as_ref().map(|h| h.callback_inputs.clone());
+    // An outer replay resets the pass number. Record the actual
+    // starting policy, even when its first pass ends in discovery.
+    let mut replay_policy = profiles.saving().then(|| serde_json::json!({
+        "callback_hints": callback_hints.is_some(),
+        "hash_merge_widening": hash_merge_budget.is_some(),
+        "mixed_reference_join": mixed_reference_attempts.is_some(),
+        "extended_continuation_join": extended_continuation_joins.is_some(),
+        "string_retags": initial_string_retags, "row_encodings": row_encodings,
+    }));
     admission.borrow_mut().hash_merge_budget = hash_merge_budget;
     admission.borrow_mut().skip_graph_partitions = policy.skip_graph_partitions;
     admission.borrow_mut().mixed_reference_attempts = mixed_reference_attempts;
@@ -850,6 +874,7 @@ fn analyze_passes(
     for pass in 1u32.. {
         let pass_policy = total_work.constrain_pass(policy)?;
         let pass_profile = profiles.for_pass(pass, "admission");
+        let trace = pass_profile.refusal.clone();
         reuse.borrow_mut().advance_pass(&pass_profile);
         admission.borrow_mut().begin();
         if crate::world::LOAD_REQUEST.get().is_some() {
@@ -888,9 +913,10 @@ fn analyze_passes(
         if verify_boundaries {
             admission.borrow_mut().compact_request_methods = true;
         }
-        if let Err(Failure::Refusal(reason)) = &result {
-            total_work.remember_refusal(reason);
-        }
+        let refusal_id = match &result {
+            Err(Failure::Refusal(reason)) => Some(total_work.remember_refusal(reason, &trace)),
+            _ => None,
+        };
         let mut retry_change = None;
         let source_restart = match &result {
             Ok(_) => verify_boundaries || admission.borrow().dirty,
@@ -1041,7 +1067,7 @@ fn analyze_passes(
                 (false, Ok(_)) => ("fixed_point", None),
                 (false, Err(error)) => ("failed", Some(format!("{error:?}"))),
             };
-            profiles.finish_admission(pass, outcome, reason.as_deref(), retry_change.filter(|_| restart));
+            profiles.finish_admission(pass, outcome, reason.as_deref(), retry_change.filter(|_| restart), refusal_id, replay_policy.take());
             if let Some(log) = log {
                 completed_visits += log.visits;
                 log.finish(outcome, reason, facts(&native_methods, result.as_ref().ok()));

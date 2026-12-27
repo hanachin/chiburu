@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 /// argument replays. Only the most recent pass retains full per-site tables.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Run {
+    pub(crate) refusal: crate::analysis_refusal::Trace,
     saved: Option<Rc<RefCell<Saved>>>,
     native_visits: Option<Rc<RefCell<BTreeMap<u64, u64>>>>,
     restart_builds: Option<Rc<RefCell<BTreeMap<(u64, &'static str), (u64, u64)>>>>,
@@ -41,6 +42,32 @@ impl Saved {
     }
 }
 
+/// Link a refusal to the next admission decision, including work spent
+/// relearning source facts. This is an observation, never a retry guard.
+fn link_retries(passes: &mut [Value]) {
+    let mut pending: Option<usize> = None;
+    let mut visits = 0;
+    for index in 0..passes.len() {
+        let (earlier, later) = passes.split_at_mut(index);
+        let row = &later[0];
+        if row["phase"] != "admission" { continue; }
+        visits += row["visits"].as_u64().unwrap_or(0);
+        let refused = row["refusal_id"].is_u64();
+        if !refused && row["outcome"] == "restart" { continue; }
+        if let Some(previous) = pending.take() {
+            let prior = &mut earlier[previous];
+            let outcome = if !refused { row["outcome"].as_str().unwrap_or("unknown") }
+                else if prior["refusal_id"] == row["refusal_id"] { "same_refusal" }
+                else { "different_refusal" };
+            prior["retry_result"] = json!({
+                "outcome": outcome, "attempt": row["attempt"], "instruction_visits": visits,
+            });
+        }
+        if refused { pending = Some(index); }
+        visits = 0;
+    }
+}
+
 impl Run {
     pub(crate) fn configured(world: &crate::world::World, verbose: bool) -> Self {
         let path = std::env::var_os("CHIBURU_NATIVE_ANALYSIS_PROFILE").map(PathBuf::from);
@@ -71,7 +98,7 @@ impl Run {
         let methods = (self.saving() && std::env::var("CHIBURU_METHOD_REANALYSIS").as_deref() == Ok("1"))
             .then(Default::default);
         Self {
-            pass, phase, methods, native_visits: self.names.as_ref().map(|_| Default::default()),
+            pass, phase, methods, refusal: Default::default(), native_visits: self.names.as_ref().map(|_| Default::default()),
             restart_builds: self.saving().then(Default::default), ..self.clone()
         }
     }
@@ -91,12 +118,25 @@ impl Run {
         }
     }
 
+    pub(crate) fn finish_refusals(&self, history: &crate::analysis_refusal::History) {
+        let Some(saved) = &self.saved else { return };
+        if history.first().is_none() { return; }
+        let mut saved = saved.borrow_mut();
+        link_retries(&mut saved.passes);
+        saved.details["refusals"] = json!(history);
+        saved.write();
+    }
+
     pub(crate) fn finish_admission(&self, pass: u32, outcome: &str, reason: Option<&str>,
-        change: Option<&str>) {
+        change: Option<&str>, refusal_id: Option<usize>, policy: Option<Value>) {
         let Some(saved) = &self.saved else { return };
         let mut saved = saved.borrow_mut();
+        let attempt = saved.passes.len();
         if let Some(row) = saved.passes.last_mut() {
             if row["phase"] == "admission" && row["pass"] == pass && row.get("outcome").is_none() {
+                row["attempt"] = attempt.into();
+                if let Some(id) = refusal_id { row["refusal_id"] = id.into(); }
+                if let Some(policy) = policy { row["policy"] = policy; }
                 row["outcome"] = outcome.into();
                 row["reason"] = json!(reason);
                 if let Some(change) = change { row["retry_change"] = change.into(); }
@@ -405,5 +445,32 @@ impl Profile {
 impl Drop for Profile {
     fn drop(&mut self) {
         self.write();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_cost_includes_discovery_and_stops_at_the_next_decision() {
+        let mut rows = vec![
+            json!({"phase":"admission","attempt":1,"outcome":"restart","refusal_id":1,"visits":11}),
+            json!({"phase":"admission","attempt":2,"outcome":"restart","visits":5}),
+            json!({"phase":"admission","attempt":3,"outcome":"failed","refusal_id":1,"visits":7}),
+            json!({"phase":"admission","attempt":4,"outcome":"restart","refusal_id":2,"visits":13}),
+            json!({"phase":"admission","attempt":5,"outcome":"fixed_point","visits":17}),
+            json!({"phase":"heap_encoding_replay","visits":42}),
+        ];
+        link_retries(&mut rows);
+        assert_eq!(rows[0]["retry_result"], json!({
+            "attempt":3, "outcome":"same_refusal", "instruction_visits":12,
+        }));
+        assert!(rows[1].get("retry_result").is_none());
+        assert_eq!(rows[2]["retry_result"]["outcome"], "different_refusal");
+        assert_eq!(rows[3]["retry_result"], json!({
+            "attempt":5, "outcome":"fixed_point", "instruction_visits":17,
+        }));
+        assert!(rows[4].get("retry_result").is_none());
     }
 }
