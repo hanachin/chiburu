@@ -1,0 +1,7 @@
+package chiburu:keys@0.1.0;
+interface bound-key {
+  hmac-sha256: func(data: list<u8>) -> result<list<u8>, string>;
+}
+world host {
+  import bound-key;
+}

@@ -1,6 +1,6 @@
 //! Character positions related to the exact String expression they came from.
 use crate::{
-    expr::{Encoding, Expr, Expressions, PureOp, Types},
+    expr::{Encoding, Expr, Expressions, PureOp, StringEditSpan, Types},
     machine::Machine,
     value::Value,
 };
@@ -83,8 +83,29 @@ fn relative(arena: &Expressions, source: &Value, position: &Value, depth: usize)
     }
 }
 
+// A successful splice retains the prefix preceding its start. For a
+// binary result that prefix is at least as long in bytes as it was in
+// characters, even for a character-indexed edit.
+fn retained_prefix(arena: &Expressions, source: &Value) -> Option<i128> {
+    let mut cursor = source;
+    for _ in 0..16 {
+        let Value::Dynamic { id, .. } = cursor else { return None };
+        match &arena.nodes[id.0 as usize] {
+            Expr::Copy { value } | Expr::Encoded { value, .. } | Expr::Snapshot { value, .. } =>
+                cursor = value,
+            Expr::StringSplice { span: StringEditSpan::Index { start, .. }, .. } =>
+                return Some(i128::from(start.small().ok()?).max(0)),
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn minimum_length(m: &Machine, arena: &Expressions, source: &Value) -> i128 {
     let literal = ascii_length(arena, source).unwrap_or(0);
+    let binary = arena.encoding(source) == Some(Encoding::Binary)
+        && !(arena.shared_string_retags && arena.may_alias_retagged_string(source));
+    let prefix = if binary { retained_prefix(arena, source).unwrap_or(0) } else { 0 };
     m.state
         .assumptions
         .iter()
@@ -102,12 +123,26 @@ fn minimum_length(m: &Machine, arena: &Expressions, source: &Value) -> i128 {
                     ascii_length(arena, literal)
                 }
                 (PureOp::Empty, [value], false) if same_source(value, source) => Some(1),
+                (_, [Value::Dynamic { id, .. }, limit], _) => {
+                    let Expr::Apply { op: length, args } = &arena.nodes[id.0 as usize] else { return None };
+                    if !(*length == PureOp::CharacterLength || binary && *length == PureOp::ByteSize)
+                        || !same_source(&args[0], source) {
+                        return None;
+                    }
+                    let limit = i128::from(limit.small().ok()?);
+                    match (op, truth) {
+                        (PureOp::Greater, true) | (PureOp::LessEqual, false) => Some(limit + 1),
+                        (PureOp::GreaterEqual, true) | (PureOp::Less, false) => Some(limit),
+                        _ => None,
+                    }
+                }
                 _ => None,
             }
         })
         .max()
         .unwrap_or(0)
         .max(literal)
+        .max(prefix)
 }
 
 pub(crate) fn slice_present(m: &Machine, source: &Value, args: &[Value]) -> bool {

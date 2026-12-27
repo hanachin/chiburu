@@ -23,6 +23,7 @@ module ChiburuPrototype
       'json' => 'chiburu/json.rb',
       'chiburu/cloudflare' => 'chiburu/cloudflare.rb',
       'chiburu/cloudflare/access' => 'chiburu/cloudflare/access.rb',
+      'chiburu/openssl' => 'chiburu/openssl.rb',
       'chiburu/rack' => 'chiburu/rack.rb',
       'chiburu/rack/session_data' => 'chiburu/rack/session_data.rb',
       'rack/session/cookie' => 'chiburu/rack/session_cookie.rb',

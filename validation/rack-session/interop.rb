@@ -7,26 +7,16 @@ require 'securerandom'
 require 'rack/session/encryptor'
 require 'open3'
 
-secret = SecureRandom.hex(32)
+# Use the installed gem as the independent peer in both directions.
+secret = 'test-key-only-' * 5
 codec = Rack::Session::Encryptor.new(secret, serialize_json: true, purpose: 'test')
+other = Rack::Session::Encryptor.new(secret, serialize_json: true, purpose: 'other')
 message = {'title' => '沖縄', 'count' => 23, 'state' => [false, nil]}
-payload = JSON.generate([secret, codec.encrypt(message), message])
-result, status = Open3.capture2(ENV.fetch('NODE', 'node'), '--input-type=module', '-e', <<~'JS', stdin_data: payload)
-  import assert from 'node:assert/strict';
-  import fs from 'node:fs';
-  import {createSessionService} from './runtime/host/rack/session.mjs';
-  const [secret, cookie, expected] = JSON.parse(fs.readFileSync(0));
-  const service = createSessionService(secret);
-  const data = await service.open(cookie, 'test');
-  assert.deepEqual(JSON.parse(data.ok), expected);
-  assert.ok((await createSessionService(null).open(cookie, 'test')).err);
-  assert.ok((await createSessionService('short').seal(data.ok, 'test')).err);
-  assert.equal((await service.open(cookie, 'other')).ok, '{}');
-  const saved = await service.seal(data.ok, 'test');
-  assert.notEqual(saved.ok, (await service.seal(data.ok, 'test')).ok);
-  assert.ok((await service.seal("x".repeat(3200), 'test')).err);
-  process.stdout.write(saved.ok);
-JS
-raise 'Rack cookie interop failed' unless status.success? && codec.decrypt(result) == message
-
-puts 'Rack::Session::Encryptor V2 JSON cookies matched in both directions'
+payload = JSON.generate([codec.encrypt(message), other.encrypt(message)])
+result, error, status = Open3.capture3(ENV.fetch('NODE', 'node'), File.join(__dir__, 'encryptor.mjs'),
+                                      ARGV.fetch(0), stdin_data: payload)
+raise error unless status.success?
+JSON.parse(result).each do |wire, text|
+  raise 'Rack cookie interop failed' unless codec.decrypt(wire) == {'title' => text}
+end
+puts 'Unmodified Rack::Session::Encryptor V2 JSON cookies matched in both directions'

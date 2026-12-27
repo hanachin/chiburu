@@ -815,7 +815,15 @@ module ::NativeRiteRuntime
   end
 
   def open_type(id,pc,parent,key,superclass)
-    return parent.const_get(key,false) if parent.const_defined?(key,false)
+    if parent.const_defined?(key,false)
+      type = parent.const_get(key,false)
+      # An empty reopening can be the only reference to a nested class
+      # installed by a native extension (e.g. an exception in a rescue).
+      if (name = NAME.bind_call(parent)) && @extension_roots.key?(name.split('::',2).first)
+        (@constants[token(parent)] ||= {})[key] = token(type)
+      end
+      return type
+    end
     type = superclass ? Class.new(superclass) : Module.new
     @declared[type] = true
     set_const(id,pc,parent,key,type)

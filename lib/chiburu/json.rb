@@ -25,6 +25,14 @@ module JSON
     end
   end
 
+  def self.dump(value)
+    generate(value)
+  end
+
+  def self.load(text)
+    parse(text)
+  end
+
   def self.generate(value, options = nil)
     raise ArgumentError, 'unsupported JSON.generate option' if options && !options.empty?
 

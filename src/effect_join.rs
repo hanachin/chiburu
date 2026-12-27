@@ -115,6 +115,27 @@ impl<'a> JoinUses<'a> {
 }
 
 impl Boundary {
+    // An edit of a fresh String leaves an old-to-new version mapping.
+    // Once the call returns, only an alias reachable from the continuation
+    // can observe this mapping. Check the projected store, registers, and
+    // the inputs of surviving expressions before removing any mappings.
+    fn retire_private_edits(&self, m: &mut Machine) {
+        if m.state.aliases == self.state.aliases { return; }
+        let arena = m.expressions.borrow();
+        let private: std::collections::HashSet<_> = m.state.aliases.keys()
+            .filter(|key| !self.state.aliases.contains_key(key)
+                && matches!(key, Value::Dynamic { types: Types::BYTES, .. })
+                && crate::return_region::private_string(&arena, key, self.first_expression, &[], 0))
+            .cloned().collect();
+        if private.is_empty() { return; }
+        let saved = m.state.aliases.clone();
+        m.state.aliases.retain(|key, _| !private.contains(key));
+        let roots = crate::handler_flow::continuation_roots(m);
+        if !crate::concrete_exception_phi::unobserved_from(m, &private, &roots) {
+            m.state.aliases = saved;
+        }
+    }
+
     /// Compare the state needed at the successor, not the history of each
     /// incoming edge. The frame's live registers are compared separately so
     /// that value_join can bind differing scalar inputs on those edges.
@@ -204,6 +225,7 @@ impl Boundary {
         }
         let roots = crate::handler_flow::continuation_roots(&m);
         m.state = m.state.project_with(&roots, &self.state, false, scan);
+        self.retire_private_edits(&mut m);
         uses.retired += crate::handler_flow::retire_private_copies(&mut m, &self.state, &roots, self.first_expression);
         m.state.next_id = self.state.next_id;
         m.last_collection_producer = None;
@@ -1012,12 +1034,15 @@ impl Boundary {
             }
             if locals.iter().any(|id| !projected.heap.contains_key(id)) { return Err("live_reference"); }
         }
+        m.state = projected;
+        self.retire_private_edits(&mut m);
+        let projected = &m.state;
         base.escaped_bytes = projected.escaped_bytes.clone();
-        if !crate::value_join::compatible_store(&base, &projected) {
+        if !crate::value_join::compatible_store(&base, projected) {
             // Siblings may make the same caller-visible change. Admit this
             // post-state only when all surviving identities already dominate
             // the cut. The group must still pass the peer store/alias proof.
-            if !compact || !self.prior_state(&arena, &projected) {
+            if !compact || !self.prior_state(&arena, projected) {
                 return Err("caller_store");
             }
         }
@@ -1028,7 +1053,6 @@ impl Boundary {
                 return Err("instance_field");
             }
         }
-        m.state = projected;
         Ok(m)
     }
 
@@ -1255,8 +1279,9 @@ impl Boundary {
             projected.iterator_hash_reads = hashes.clone();
             projected.array_facts = self.inherited_arrays.clone();
             let arena = m.expressions.borrow();
+            self.retire_private_edits(&mut projected);
             if !self.prior_state(&arena, &projected.state)
-                || !frame.registers.iter().all(|value| {
+                || !projected.stack.last()?.registers.iter().all(|value| {
                     self.prior(value) && self.stable(&arena, value)
                         // Edge assignments carry an already computed value
                         // or reference, even after writes through an alias.
@@ -1936,6 +1961,33 @@ mod tests {
             cut.resume(&mut plan, &mut work, &mut None);
             assert_eq!(work.len(), expected, "at pc {target}");
         }
+    }
+
+    #[test]
+    fn only_dead_string_edits_created_inside_the_call_can_be_retired() {
+        let (entry, _) = dispatch_caller();
+        let before = entry.expressions.borrow_mut().fresh_copy(Value::text("caller"));
+        let cut = Boundary::dispatch(&entry, &Plan::default(), None).unwrap();
+        let mut arm = entry.clone();
+        let scratch = arm.expressions.borrow_mut().fresh_copy(Value::text("input"));
+        let version = arm.expressions.borrow_mut().fresh_copy(Value::text("edited"));
+        arm.state.aliases.insert(before.clone(), version.clone());
+        arm.state.aliases.insert(scratch.clone(), version.clone());
+
+        // A live expression can read the old identity indirectly.
+        let copy = arm.expressions.borrow_mut().fresh_copy(scratch.clone());
+        arm.stack[0].registers[1] = copy;
+        cut.retire_private_edits(&mut arm);
+        assert_eq!(arm.state.aliases.get(&scratch), Some(&version));
+
+        arm.stack[0].registers[1] = Value::Nil;
+        arm.state.env.insert(Value::text("user.input"), scratch.clone());
+        cut.retire_private_edits(&mut arm);
+        assert_eq!(arm.state.aliases.get(&scratch), Some(&version));
+        arm.state.env.remove(&Value::text("user.input"));
+        cut.retire_private_edits(&mut arm);
+        assert!(!arm.state.aliases.contains_key(&scratch));
+        assert_eq!(arm.state.aliases.get(&before), Some(&version));
     }
 
     #[test]

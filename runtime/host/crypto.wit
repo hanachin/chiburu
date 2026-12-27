@@ -2,6 +2,8 @@ package chiburu:crypto@0.1.0;
 interface crypto {
   compare: func(left: list<u8>, right: list<u8>) -> result<bool, string>;
   hmac-sha256: func(key: list<u8>, data: list<u8>) -> result<list<u8>, string>;
+  aes-gcm-encrypt: func(key: list<u8>, iv: list<u8>, aad: list<u8>, data: list<u8>) -> result<list<u8>, string>;
+  aes-gcm-decrypt: func(key: list<u8>, iv: list<u8>, aad: list<u8>, data: list<u8>) -> result<list<u8>, string>;
 }
 world host {
   import crypto;

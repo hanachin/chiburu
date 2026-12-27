@@ -87,6 +87,46 @@ class ExtensionAdaptersTest < Minitest::Test
     end
   end
 
+  def test_web_crypto_cipher_outside_rack_sessions
+    source = <<~'RUBY'
+      require 'chiburu/openssl'
+      class App
+        def call(env)
+          cipher = OpenSSL::Cipher.new('AES-128-GCM')
+          cipher.encrypt
+          cipher.key = '0123456789abcdef'
+          iv = cipher.random_iv
+          cipher.auth_data = 'metadata'
+          body = cipher.update("prefix\x00")
+          body << cipher.update(env.fetch('PATH_INFO'))
+          body << cipher.final
+          [200, {}, [Base64.strict_encode64(iv + cipher.auth_tag + body)]]
+        end
+      end
+    RUBY
+    with_application(source) do |entry, build|
+      release = RackRelease.build(entry, build)
+      check = <<~'JS'
+        import {createDecipheriv} from 'node:crypto'
+        import {readFile} from 'node:fs/promises'
+        import assert from 'node:assert/strict'
+        import {instantiate} from './app.mjs'
+        const app = await instantiate(await readFile('./app.wasm'))
+        await Promise.all(['hello', '沖縄', 'a'.repeat(70000)].map(async path => {
+          const reply = await app.call({REQUEST_METHOD:'GET', PATH_INFO:path})
+          assert.equal(reply.status, 200)
+          const bytes = Buffer.from(new TextDecoder().decode(reply.body), 'base64')
+          const cipher = createDecipheriv('aes-128-gcm', '0123456789abcdef', bytes.subarray(0, 12))
+          cipher.setAAD(Buffer.from('metadata'))
+          cipher.setAuthTag(bytes.subarray(12, 28))
+          const result = Buffer.concat([cipher.update(bytes.subarray(28)), cipher.final()])
+          assert.equal(result.toString(), 'prefix\x00' + path)
+        }))
+      JS
+      assert system(ENV.fetch('NODE','node'), '--input-type=module', '-e', check, chdir: release)
+    end
+  end
+
   def test_native_state_cannot_cross_the_request_boundary
     with_application(<<~'RUBY') do |entry, build|
       class App

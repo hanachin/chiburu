@@ -26,10 +26,10 @@
     "module": "chiburu:cloudflare-access/access@0.1.0"
   },
   {
-    "wit": "rack/session.wit",
-    "class": "Rack::Session::Cookie",
-    "adapter": "rack/session.mjs",
-    "factory": "createSessionService",
+    "wit": "bound-key.wit",
+    "class": "OpenSSL::HMAC::BoundKey",
+    "adapter": "bound-key.mjs",
+    "factory": "createBoundKeyService",
     "binding": "sessionSecret",
     "async": true
   },

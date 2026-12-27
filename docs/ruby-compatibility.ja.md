@@ -81,15 +81,25 @@ Ruby 4 の標準ライブラリの `erb/util.rb` と `cgi/escape.rb` は、オ�
 
 静的 AOT では `ENV["リテラル"]` で `capture.environment` に明示した公開設定を読めます。値は凍結済みの文字列で、未指定のキーは `nil` です。設定はビルド時のスナップショットに入ります。Worker のシークレットやプロセスの環境変数は自動では取り込みません。
 
+## Web Crypto と OpenSSL
+
+初期化時に `require "chiburu/openssl"` を指定すると、リクエスト処理で [OpenSSL 互換 API](../lib/chiburu/openssl.rb) を使えます。Cookie ストアを使う場合は自動的に読み込みます。RubyState が暗号処理の設定と入力を保持し、[Web Crypto](../runtime/host/crypto.mjs) が暗号化、復号、HMAC を実行します。
+
+- `OpenSSL::Cipher` は AES-128/192/256-GCM、12 バイトの IV、16 バイトの認証タグ、追加認証データに対応します。`update` は入力を蓄えて空のバイナリ文字列を返し、`final` が結果全体を返します。復号時に認証が失敗すると `OpenSSL::Cipher::CipherError` を送出します。逐次出力が必要な用途には使えません。
+- `OpenSSL::HMAC.digest` は `"SHA256"` または `OpenSSL::Digest.new("SHA256")` を受け取ります。`OpenSSL.fixed_length_secure_compare` は同じバイト長の値を比較します。
+- `SecureRandom.random_bytes` は 1 回に 65,536 バイトまで生成できます。`Base64` は `strict_encode64`、`strict_decode64`、`urlsafe_decode64` に対応します。
+
 ## Cookie セッション
 
-Cookie の解析、セッションのキー操作、レスポンスヘッダーの組み立てには Rack の Ruby コードを使います。[Cookie ストア](../lib/chiburu/rack/session_cookie.rb)は [Web Crypto](../runtime/host/rack/session.mjs) を通して認証・暗号化した JSON を保存します。Cookie 名と鍵が同じ場合、Rack Session 2.1 の V2 形式で `serialize_json: true` を指定した Cookie と相互運用できます。Marshal 形式の既存 Cookie、独自の coder、鍵のローテーション、`expire_after` には対応していません。文字列キーと JSON で表せる値を使います。Cookie 名と暗号化した値の合計はエスケープ後に 4096 バイト以内に収めます。
+[Cookie ストア](../lib/chiburu/rack/session_cookie.rb)は Rack Session 2.1 の `Rack::Session::Encryptor::V2` をコンパイルして使います。メッセージごとの鍵の導出、パディング、Cookie 内部のデータの組み立てと検証は gem の Ruby コードが担います。[初期化](../lib/chiburu/rack/session_data.rb)では JSON を選び、秘密鍵の代わりに [HMAC を計算するための参照](../runtime/host/bound-key.mjs)を渡します。`sessionSecret` は 64 バイト以上とし、V2 が使う先頭 32 バイトをホストで非抽出の鍵として読み込みます。Wasm が受け取るのはメッセージごとの導出鍵です。秘密鍵をソースやビルド設定に書くと成果物に含まれるため、必ず実行時のバインディングを使います。
+
+セッションのシリアライズには引数を 1 つ取る `JSON.dump` と `JSON.load` を使います。それぞれ `JSON.generate` と `JSON.parse` と同じ動作をします。Cookie 名と鍵が同じ場合、`serialize_json: true` の V2 Cookie と相互運用できます。文字列キーと JSON で表せる値を使います。V1、Marshal、独自の coder、鍵のローテーション、`expire_after` には対応していません。Cookie 名、等号、エスケープ後の値の合計は 4096 バイト以内に収めます。
 
 リクエストごとに独立した RubyState を使います。Cookie がない場合や認証に失敗した場合は空のセッションから始めます。`session.destroy` でデータを消去し、次の保存時にセッション ID を更新します。古い有効な Cookie を持つ人は引き続きそれを使えます。即時失効が必要なアプリにはサーバー側の状態管理が必要です。
 
-[Sinatra のセッションと明示的な Rack ストア](app.ja.md#cookie-セッション)はいずれもリクエストごとにセッションの Hash を作ります。ミドルウェアの入口で Cookie を復元し、ルートがセッションに触れない場合も通常は応答ごとに新しい暗号化 Cookie を発行します。アダプターはトークン検証に必要な URL セーフ Base64 のデコード、乱数生成、固定長比較、HMAC-SHA256 に対応します。OpenSSL 全般には対応していません。
+[Sinatra のセッションと明示的な Rack ストア](app.ja.md#cookie-セッション)はいずれもリクエストごとにセッションの Hash を作ります。ミドルウェアの入口で Cookie を復元し、ルートがセッションに触れない場合も通常は応答ごとに新しい暗号化 Cookie を発行します。
 
-`rake check:rack_sessions` で CRuby と応答を照合し、V2 Cookie の相互運用を両方向で検証します。
+`rake check:rack_sessions` では [gem の Encryptor を直接使うアプリ](../validation/rack-session/encryptor.ru)を含め、CRuby と Wasm で V2 Cookie の相互運用を両方向で検証します。
 
 ## Rack のフォーム
 

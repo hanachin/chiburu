@@ -21,27 +21,23 @@ module Rack
         end
         @app = app
         @key = options.fetch(:key, "rack.session")
-        @purpose = options.fetch(:key, "")
+        @codec = SessionData.codec(options.fetch(:key, ""))
         @defaults = {path: "/", httponly: true, secure: false}.merge(options)
         @defaults.delete(:secret)
       end
 
-      def self.load_cookie(cookie, purpose)
-        # Percent decoding may yield arbitrary bytes. An encrypted V2
-        # cookie is Base64, so reject non-ASCII before the WIT string lift.
-        cookie = "" unless cookie.ascii_only?
-        data = JSON.parse(__wit_open(cookie, purpose))
-        raise TypeError unless data.is_a?(Hash)
-        data
-      end
-
-      def self.save_cookie(text, purpose)
-        __wit_seal(text, purpose)
+      def load_cookie(cookies)
+        cookie = cookies[@key].to_s
+        return if cookie.empty? || cookie.bytesize > 4096
+        data = @codec.decrypt(cookie)
+        data if data.is_a?(Hash)
+      rescue Encryptor::Error, JSON::ParserError
+        nil
       end
 
       def call(env)
         req = Request.new(env)
-        data = Cookie.load_cookie(req.cookies[@key].to_s, @purpose)
+        data = load_cookie(req.cookies) || {}
         session = SessionData.new(req, data)
         options = @defaults.dup
         env["rack.session"] = session
@@ -51,7 +47,9 @@ module Rack
           if options[:drop]
             Utils.delete_set_cookie_header!(headers, @key, options)
           elsif !options[:defer] || options[:renew]
-            options[:value] = Cookie.save_cookie(session.dump(options[:renew]), @purpose)
+            wire = @codec.encrypt(session.payload(options[:renew]))
+            raise ArgumentError if @key.bytesize + 1 + Utils.escape(wire).bytesize > 4096
+            options[:value] = wire
             Utils.set_cookie_header!(headers, @key, options)
           end
         end

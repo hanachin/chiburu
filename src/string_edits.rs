@@ -203,6 +203,21 @@ fn range_span(m: &mut Machine, range: &Value, size: Option<usize>, bytes: bool) 
     for name in ["begin", "end", "exclude_end?"] {
         verify(m, "Range", name, false)?;
     }
+    // An inclusive -1 and an omitted end both run through the last unit.
+    // The runtime normalizes negative starts and clamps the count to the
+    // remaining bytes or characters. Every Wasm string has a u32 byte size.
+    if size.is_none() && (last == Value::Nil || (!exclusive && last == Value::int(-1))) {
+        let start = if first == Value::Nil {
+            Value::int(0)
+        } else if let Some(index) = checked_integer(m, &first)? {
+            index
+        } else {
+            return Ok(None);
+        };
+        return Ok(Some(StringEditSpan::Index {
+            start, count: Value::int(i64::from(u32::MAX)), bytes,
+        }));
+    }
     let endpoint = |m: &mut Machine, value: &Value| -> R<Option<i128>> {
         let Some(endpoint) = checked_integer(m, value)? else { return Ok(None) };
         let Ok(endpoint) = endpoint.small() else { return Ok(None) };

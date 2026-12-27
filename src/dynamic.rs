@@ -459,6 +459,13 @@ pub fn send(
                     for name in ["__to_int", "+", "-", "<", ">"] {
                         verify(m, "Integer", name, false)?;
                     }
+                    let types = if name != "byteslice" && inclusive && end == Value::int(-1)
+                        && crate::character_bounds::slice_present(m, receiver, &[start.clone(), Value::int(0)])
+                    {
+                        Types::BYTES
+                    } else {
+                        Types::OPTIONAL_BYTES
+                    };
                     return Ok(Some(m.expressions.borrow_mut().fresh(
                         Expr::StringRange {
                             value: receiver.clone(),
@@ -467,7 +474,7 @@ pub fn send(
                             inclusive,
                             bytes: name == "byteslice",
                         },
-                        Types::OPTIONAL_BYTES,
+                        types,
                     )));
                 }
             }

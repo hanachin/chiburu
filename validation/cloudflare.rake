@@ -172,18 +172,25 @@ namespace :check do
     cases = [{'PATH_INFO' => '/'}, {'PATH_INFO' => '/', 'HTTP_COOKIE' => 'theme=light'}]
     StaticRackChecks.compare('byte-edit', [['/abc', ''], ['/abc', 'a'], ['/abc', 'a123']],
                              oracle: :cruby, release_adapter: true, source: File.join(fixture, 'bytes.rb'))
+    StaticRackChecks.compare('binary-record', [['/', ''], ['/a', 'x'], ['/ab', 'abc'], ['/xyz', 'あいう'],
+                                               ['/abcde', 'あい'], ['/1234', 'abcd']],
+                             oracle: :cruby, release_adapter: true, source: File.join(fixture, 'binary.rb'))
     StaticRackChecks.compare('environment-fetch', cases, oracle: :cruby, release_adapter: true,
                              source: File.join(fixture, 'environment.rb'))
     guards = ['', 'bad', 'missing', 'allow', 'test', '/'].map { |value| ['/', value] }
     StaticRackChecks.compare('request-guards', guards, oracle: :cruby, release_adapter: true,
                              source: File.join(fixture, 'guards.rb'))
     gemfile = File.expand_path('../examples/sinatra-blog/Gemfile', __dir__)
-    sh({'BUNDLE_GEMFILE' => gemfile, 'RUBY_BOX' => nil}, 'bundle', 'exec', RbConfig.ruby,
-       File.join(fixture, 'interop.rb'))
     fields = %w[CHIBURU_URL_SCHEME HTTP_COOKIE CONTENT_TYPE CONTENT_LENGTH]
     required = %w[REQUEST_METHOD SCRIPT_NAME PATH_INFO QUERY_STRING SERVER_NAME SERVER_PORT HTTP_HOST]
     options = JSON.generate(capture: {gemfile: gemfile, environment: {'SESSION_SCOPE' => 'example'}}, request_fields_utf8: true,
                             required_request_fields: required, request_field_names: required + fields)
+    Dir.mktmpdir('chiburu-encryptor-') do |directory|
+      release = RackRelease.build(File.join(fixture, 'encryptor.ru'), directory,
+                                  environment: {'CHIBURU_BUILD_OPTIONS' => options})
+      sh({'BUNDLE_GEMFILE' => gemfile, 'RUBY_BOX' => nil}, 'bundle', 'exec', RbConfig.ruby,
+         File.join(fixture, 'interop.rb'), release)
+    end
     Dir.mktmpdir('chiburu-session-') do |directory|
       release = RackRelease.build(File.join(fixture, 'plain.ru'), directory,
                                   environment: {'CHIBURU_BUILD_OPTIONS' => options, 'CHIBURU_URI_HOST' => '1'})

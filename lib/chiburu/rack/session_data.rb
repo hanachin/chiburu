@@ -1,13 +1,29 @@
 # frozen_string_literal: true
 
-require_relative "../session_crypto"
+require "rack/session/encryptor"
+require "chiburu/openssl"
 
 module Rack
   module Session
     class Cookie
+      # Inject a host key in the V2 constructor. The gem's initializer
+      # requires the deployment secret as a String and slices it locally.
+      # All message processing, including the HMAC call, stays in Rack.
+      class BoundEncryptor < Encryptor::V2
+        def initialize(purpose)
+          @options = {serialize_json: true, pad_size: 32, purpose: purpose}
+          @cipher_secret = OpenSSL::HMAC::BoundKey
+          @serializer = JSON
+        end
+      end
+
       # Use Rack's key conversion, enumeration and mutation semantics. The
       # decrypted data and the options live only in the current RubyState.
       class SessionData < Abstract::SessionHash
+        def self.codec(purpose)
+          BoundEncryptor.new(purpose)
+        end
+
         def initialize(req, data)
           @req = req
           @data = data
@@ -28,10 +44,10 @@ module Rack
           @id = nil
         end
 
-        def dump(renew)
+        def payload(renew)
           @id = nil if renew
           @data["session_id"] = id
-          JSON.generate(@data)
+          @data
         end
       end
     end

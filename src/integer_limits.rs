@@ -220,12 +220,16 @@ pub(crate) fn send(
     }
     let zero;
     let (op, left, right) = match (name, args) {
+        // A short unpack, a missing array index, etc. may yield nil.
+        // Re-dispatch on each branch so Ruby coercion and rescue still apply.
+        ("+" | "-" | "*" | "^" | "/" | "%" | "<" | "<=" | ">" | ">=", [right])
+            if expr::types(right) == Some(Types::INT.union(Types::NIL)) =>
+        {
+            return Ok(Some(Step::Refine { value: right.clone(), nil_test: true }));
+        }
         ("+", [right]) => (PureOp::Add, receiver, right),
         ("-", [right]) => (PureOp::Subtract, receiver, right),
         ("*", [right]) => (PureOp::Multiply, receiver, right),
-        ("^", [right]) if expr::types(right) == Some(Types::INT.union(Types::NIL)) => {
-            return Ok(Some(Step::Refine { value: right.clone(), nil_test: true }));
-        }
         ("^", [Value::Nil]) if !crate::reflection::presence(&m.world, "NilClass", "coerce")?.0 => {
             verify(m, "Integer", name, implicit)?;
             return Err(Failure::Ruby(error("TypeError", "nil can't be coerced into Integer")));
@@ -927,6 +931,14 @@ impl Expressions {
                 let Value::Dynamic { id, .. } = &args[0] else {
                     return None;
                 };
+                if let Expr::Apply { op: PureOp::UnpackIntegers { width, signed, .. }, .. } =
+                    self.nodes.get(id.0 as usize)?
+                {
+                    if matches!(width, 1 | 2 | 4) {
+                        let limit = 1i128 << (8 * *width - u8::from(*signed));
+                        return Some((if *signed { -limit } else { 0 }, limit - 1));
+                    }
+                }
                 if matches!(self.nodes.get(id.0 as usize)?, Expr::ScanOutput { .. }) {
                     let (low, high) = self.mapped_integer_item_bounds(&args[0])?;
                     return Some((low as i128, high as i128));

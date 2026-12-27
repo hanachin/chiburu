@@ -81,15 +81,25 @@ Ruby 4 ships Ruby implementations in `erb/util.rb` and `cgi/escape.rb` for envir
 
 Static AOT supports `ENV["literal"]` for public settings supplied in `capture.environment`. Reads return frozen strings or `nil` for missing names. These settings enter the build snapshot. Worker secrets and process environment variables are never imported automatically.
 
+## Web Crypto and OpenSSL
+
+Use `require "chiburu/openssl"` during initialization to enable the [OpenSSL compatibility API](../lib/chiburu/openssl.rb) for requests. The Cookie store loads it automatically. The RubyState holds cipher settings and input. [Web Crypto](../runtime/host/crypto.mjs) performs encryption, decryption and HMAC.
+
+- `OpenSSL::Cipher` supports AES-128/192/256-GCM with a 12-byte IV, a 16-byte tag and additional authenticated data. Each `update` buffers its input and returns an empty binary string. `final` returns the entire result and raises `OpenSSL::Cipher::CipherError` if authentication fails. This API cannot stream output.
+- `OpenSSL::HMAC.digest` accepts `"SHA256"` or `OpenSSL::Digest.new("SHA256")`. `OpenSSL.fixed_length_secure_compare` compares two values of equal byte length.
+- `SecureRandom.random_bytes` generates up to 65,536 bytes per call. `Base64` supports `strict_encode64`, `strict_decode64` and `urlsafe_decode64`.
+
 ## Cookie sessions
 
-Chiburu uses Rack's Ruby code to parse cookies, handle session keys and build response headers. The [Cookie store](../lib/chiburu/rack/session_cookie.rb) exchanges authenticated JSON with [Web Crypto](../runtime/host/rack/session.mjs). The wire format matches Rack Session 2.1's V2 encryptor with `serialize_json: true` and the same cookie name and key. Existing Marshal cookies, custom coders, key rotation and `expire_after` are unsupported. Use string keys and JSON values. The cookie name and escaped encrypted value together must fit in 4096 bytes.
+The [Cookie store](../lib/chiburu/rack/session_cookie.rb) compiles Rack Session 2.1's `Rack::Session::Encryptor::V2`. The gem's Ruby code handles message key derivation, padding, framing and validation. Its [constructor adapter](../lib/chiburu/rack/session_data.rb) selects JSON and supplies a [reference to a host HMAC key](../runtime/host/bound-key.mjs). Pass at least 64 bytes in the runtime `sessionSecret` binding. The host imports the first 32 bytes used by V2 as a non-extractable key. Wasm receives the derived key for each message. Secrets written into source code or build settings can end up in the artifact.
+
+Sessions use the single-argument forms of `JSON.dump` and `JSON.load`, which behave like `JSON.generate` and `JSON.parse` respectively. The store interoperates with V2 cookies using `serialize_json: true` and the same cookie name and key. Use string keys and JSON values. V1, Marshal, custom coders, key rotation and `expire_after` are unsupported. The cookie name, equals sign and escaped encrypted value together must fit in 4096 bytes.
 
 Each request gets a fresh RubyState. A missing or invalid cookie starts an empty session. `session.destroy` clears the data and replaces the session ID on the next save. Anyone who retains an older valid cookie can still replay it. Applications requiring immediate revocation need server-side state.
 
-Both [Sinatra sessions and an explicit Rack store](app.md#cookie-sessions) use a separate session hash per request. The store opens the cookie at middleware entry and normally issues a new encrypted cookie with each response, even if the route leaves the session untouched. The adapter supports URL-safe Base64 decoding, secure random IDs, fixed-length comparisons and HMAC-SHA256 for token checks. It does not provide a general OpenSSL implementation.
+Both [Sinatra sessions and an explicit Rack store](app.md#cookie-sessions) use a separate session hash per request. The store opens the cookie at middleware entry and normally issues a new encrypted cookie with each response, even if the route leaves the session untouched.
 
-Run `rake check:rack_sessions` to compare request handling with CRuby and test both directions of V2 cookie exchange.
+Run `rake check:rack_sessions` to compare request handling with CRuby and test both directions of V2 cookie exchange, including an [application that uses the gem’s Encryptor directly](../validation/rack-session/encryptor.ru).
 
 ## Rack forms
 

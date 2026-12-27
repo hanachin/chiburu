@@ -1,6 +1,8 @@
 package chiburu:base64@0.1.0;
 interface base64 {
   decode-url: func(text: list<u8>) -> result<list<u8>, string>;
+  strict-decode: func(data: list<u8>) -> result<list<u8>, string>;
+  strict-encode: func(data: list<u8>) -> result<string, string>;
 }
 world host {
   import base64;

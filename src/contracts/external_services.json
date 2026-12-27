@@ -165,61 +165,38 @@
     },
     {
       "params": {
-        "cookie": {
-          "kind": "string"
-        },
-        "purpose": {
-          "kind": "string"
-        }
-      },
-      "result": {
-        "kind": "result",
-        "args": [
-          {
-            "kind": "string"
-          },
-          {
-            "kind": "string"
-          }
-        ]
-      },
-      "interface": "session-cookie",
-      "name": "open",
-      "class": "Rack::Session::Cookie",
-      "ruby_name": "open",
-      "module": "chiburu:rack-session/session-cookie@0.1.0+typed-buffer-core-v2+c76fd33c16cca527077cbeb2",
-      "adapter": "rack/session.mjs",
-      "factory": "createSessionService",
-      "binding": "sessionSecret",
-      "async": true
-    },
-    {
-      "params": {
         "data": {
-          "kind": "string"
-        },
-        "purpose": {
-          "kind": "string"
+          "kind": "list",
+          "args": [
+            {
+              "kind": "u8"
+            }
+          ]
         }
       },
       "result": {
         "kind": "result",
         "args": [
           {
-            "kind": "string"
+            "kind": "list",
+            "args": [
+              {
+                "kind": "u8"
+              }
+            ]
           },
           {
             "kind": "string"
           }
         ]
       },
-      "interface": "session-cookie",
-      "name": "seal",
-      "class": "Rack::Session::Cookie",
-      "ruby_name": "seal",
-      "module": "chiburu:rack-session/session-cookie@0.1.0+typed-buffer-core-v2+c76fd33c16cca527077cbeb2",
-      "adapter": "rack/session.mjs",
-      "factory": "createSessionService",
+      "interface": "bound-key",
+      "name": "hmac-sha256",
+      "class": "OpenSSL::HMAC::BoundKey",
+      "ruby_name": "hmac_sha256",
+      "module": "chiburu:keys/bound-key@0.1.0+typed-buffer-core-v2+98ea8da39cf4519364320ef7",
+      "adapter": "bound-key.mjs",
+      "factory": "createBoundKeyService",
       "binding": "sessionSecret",
       "async": true
     },
@@ -247,7 +224,39 @@
       "name": "urlsafe-base64",
       "class": "SecureRandom",
       "ruby_name": "urlsafe_base64",
-      "module": "chiburu:random/secure-random@0.1.0+typed-buffer-core-v2+667039653014c7bfbaffcc41",
+      "module": "chiburu:random/secure-random@0.1.0+typed-buffer-core-v2+4f662d9d8fe6d7702469cfe1",
+      "adapter": "secure-random.mjs",
+      "factory": "createSecureRandomService",
+      "binding": "random",
+      "async": false
+    },
+    {
+      "params": {
+        "length": {
+          "kind": "u32"
+        }
+      },
+      "result": {
+        "kind": "result",
+        "args": [
+          {
+            "kind": "list",
+            "args": [
+              {
+                "kind": "u8"
+              }
+            ]
+          },
+          {
+            "kind": "string"
+          }
+        ]
+      },
+      "interface": "secure-random",
+      "name": "random-bytes",
+      "class": "SecureRandom",
+      "ruby_name": "random_bytes",
+      "module": "chiburu:random/secure-random@0.1.0+typed-buffer-core-v2+4f662d9d8fe6d7702469cfe1",
       "adapter": "secure-random.mjs",
       "factory": "createSecureRandomService",
       "binding": "random",
@@ -284,7 +293,76 @@
       "name": "decode-url",
       "class": "Base64",
       "ruby_name": "decode_url",
-      "module": "chiburu:base64/base64@0.1.0+typed-buffer-core-v2+28197b5dd636d800a1a665ed",
+      "module": "chiburu:base64/base64@0.1.0+typed-buffer-core-v2+c0fe1c4a7697f907470e8817",
+      "adapter": "base64.mjs",
+      "factory": "createBase64Service",
+      "binding": "base64",
+      "async": false
+    },
+    {
+      "params": {
+        "data": {
+          "kind": "list",
+          "args": [
+            {
+              "kind": "u8"
+            }
+          ]
+        }
+      },
+      "result": {
+        "kind": "result",
+        "args": [
+          {
+            "kind": "list",
+            "args": [
+              {
+                "kind": "u8"
+              }
+            ]
+          },
+          {
+            "kind": "string"
+          }
+        ]
+      },
+      "interface": "base64",
+      "name": "strict-decode",
+      "class": "Base64",
+      "ruby_name": "strict_decode",
+      "module": "chiburu:base64/base64@0.1.0+typed-buffer-core-v2+c0fe1c4a7697f907470e8817",
+      "adapter": "base64.mjs",
+      "factory": "createBase64Service",
+      "binding": "base64",
+      "async": false
+    },
+    {
+      "params": {
+        "data": {
+          "kind": "list",
+          "args": [
+            {
+              "kind": "u8"
+            }
+          ]
+        }
+      },
+      "result": {
+        "kind": "result",
+        "args": [
+          {
+            "kind": "string"
+          },
+          {
+            "kind": "string"
+          }
+        ]
+      },
+      "interface": "base64",
+      "name": "strict-encode",
+      "class": "Base64",
+      "ruby_name": "strict_encode",
+      "module": "chiburu:base64/base64@0.1.0+typed-buffer-core-v2+c0fe1c4a7697f907470e8817",
       "adapter": "base64.mjs",
       "factory": "createBase64Service",
       "binding": "base64",
@@ -324,7 +402,7 @@
       "name": "compare",
       "class": "OpenSSL",
       "ruby_name": "compare",
-      "module": "chiburu:crypto/crypto@0.1.0+typed-buffer-core-v2+9b8f3c31cc032c8f53a22764",
+      "module": "chiburu:crypto/crypto@0.1.0+typed-buffer-core-v2+358ce97c7306c858d0b0a24e",
       "adapter": "crypto.mjs",
       "factory": "createCryptoService",
       "binding": "crypto",
@@ -369,7 +447,129 @@
       "name": "hmac-sha256",
       "class": "OpenSSL",
       "ruby_name": "hmac_sha256",
-      "module": "chiburu:crypto/crypto@0.1.0+typed-buffer-core-v2+9b8f3c31cc032c8f53a22764",
+      "module": "chiburu:crypto/crypto@0.1.0+typed-buffer-core-v2+358ce97c7306c858d0b0a24e",
+      "adapter": "crypto.mjs",
+      "factory": "createCryptoService",
+      "binding": "crypto",
+      "async": true
+    },
+    {
+      "params": {
+        "key": {
+          "kind": "list",
+          "args": [
+            {
+              "kind": "u8"
+            }
+          ]
+        },
+        "iv": {
+          "kind": "list",
+          "args": [
+            {
+              "kind": "u8"
+            }
+          ]
+        },
+        "aad": {
+          "kind": "list",
+          "args": [
+            {
+              "kind": "u8"
+            }
+          ]
+        },
+        "data": {
+          "kind": "list",
+          "args": [
+            {
+              "kind": "u8"
+            }
+          ]
+        }
+      },
+      "result": {
+        "kind": "result",
+        "args": [
+          {
+            "kind": "list",
+            "args": [
+              {
+                "kind": "u8"
+              }
+            ]
+          },
+          {
+            "kind": "string"
+          }
+        ]
+      },
+      "interface": "crypto",
+      "name": "aes-gcm-encrypt",
+      "class": "OpenSSL",
+      "ruby_name": "aes_gcm_encrypt",
+      "module": "chiburu:crypto/crypto@0.1.0+typed-buffer-core-v2+358ce97c7306c858d0b0a24e",
+      "adapter": "crypto.mjs",
+      "factory": "createCryptoService",
+      "binding": "crypto",
+      "async": true
+    },
+    {
+      "params": {
+        "key": {
+          "kind": "list",
+          "args": [
+            {
+              "kind": "u8"
+            }
+          ]
+        },
+        "iv": {
+          "kind": "list",
+          "args": [
+            {
+              "kind": "u8"
+            }
+          ]
+        },
+        "aad": {
+          "kind": "list",
+          "args": [
+            {
+              "kind": "u8"
+            }
+          ]
+        },
+        "data": {
+          "kind": "list",
+          "args": [
+            {
+              "kind": "u8"
+            }
+          ]
+        }
+      },
+      "result": {
+        "kind": "result",
+        "args": [
+          {
+            "kind": "list",
+            "args": [
+              {
+                "kind": "u8"
+              }
+            ]
+          },
+          {
+            "kind": "string"
+          }
+        ]
+      },
+      "interface": "crypto",
+      "name": "aes-gcm-decrypt",
+      "class": "OpenSSL",
+      "ruby_name": "aes_gcm_decrypt",
+      "module": "chiburu:crypto/crypto@0.1.0+typed-buffer-core-v2+358ce97c7306c858d0b0a24e",
       "adapter": "crypto.mjs",
       "factory": "createCryptoService",
       "binding": "crypto",
