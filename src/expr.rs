@@ -618,6 +618,10 @@ pub enum Expr {
     EachCursor { event: ExprId },
     EachHash {
         event: ExprId,
+        // Loop slots can wrap an existing Hash. Only an allocating
+        // initializer proves the collector is private to this activation.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fresh: bool,
         #[serde(default)]
         values: Option<Types>,
     },

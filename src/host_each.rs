@@ -778,7 +778,8 @@ fn analyze_loop_with_storage(
             HashInitializer::Existing(hash) => expr::types(hash).expect("represented Hash initializer"),
             HashInitializer::New(_) => Types::HASH,
         };
-        let value = arena.fresh(Expr::EachHash { event: parameter, values: Some(values) }, types);
+        let fresh = !matches!(initializer, HashInitializer::Existing(_));
+        let value = arena.fresh(Expr::EachHash { event: parameter, values: Some(values), fresh }, types);
         if let HashInitializer::Existing(source) = initializer {
             if let Some(regions) = arena.heap_regions(source).cloned() {
                 arena.set_heap_regions(&value, regions);
@@ -1552,7 +1553,7 @@ mod tests {
     #[test]
     fn collector_requires_fresh_arrays_and_checks_every_write() {
         let mut arena = expr::Expressions::default();
-        let hash = arena.fresh(Expr::EachHash { event: crate::ids::ExprId(0), values: None }, Types::HASH);
+        let hash = arena.fresh(Expr::EachHash { event: crate::ids::ExprId(0), values: None, fresh: false }, Types::HASH);
         let array = arena.fresh(Expr::CollectionSlot { event: 1, values: None }, Types::ARRAY);
         let pair = arena.fresh(Expr::ArrayLiteral {
             items: vec![Value::text("key"), array.clone()],

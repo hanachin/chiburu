@@ -244,13 +244,16 @@ pub(crate) fn native_write_target(m: &Machine, value: &Value) -> Result<(), Fail
         return Err("native collection write lacks a represented receiver".into());
     };
     let fresh = match m.expressions.borrow().nodes[id.0 as usize] {
-        Expr::CollectionSlot { .. } | Expr::EachArray { shared: true, .. } => {
+        Expr::CollectionSlot { .. } | Expr::EachArray { shared: true, .. } | Expr::EachHash { fresh: true, .. } => {
             let Value::Dynamic { id: parameter, .. } = receiver else { return Err("native receiver parameter missing".into()); };
             *id > *parameter
         }
         _ => false,
     };
-    if fresh { Ok(()) } else { Err("native collection write may modify an argument".into()) }
+    if fresh { return Ok(()); }
+    let arena = m.expressions.borrow();
+    let origin = &arena.nodes[id.0 as usize];
+    Err(format!("native collection write may modify an argument (receiver {receiver:?}, target {value:?} from {origin:?})").into())
 }
 
 fn scalar(value: &Value) -> bool {

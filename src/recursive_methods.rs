@@ -4315,6 +4315,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_writes_distinguish_new_collectors_from_existing_targets() {
+        use crate::runtime_hashes::native_write_target;
+        let world = crate::world::World::new(serde_json::json!({
+            "objects": [], "ireps": [], "classes": {}, "methods": {},
+        })).unwrap();
+        let mut m = Machine::new(world).unwrap();
+        let collector = |m: &Machine, fresh| {
+            m.expressions.borrow_mut().fresh(crate::expr::Expr::EachHash {
+                event: crate::ids::ExprId(0), values: None, fresh,
+            }, Types::HASH)
+        };
+        let older = collector(&m, true);
+        let receiver = collector(&m, false);
+        m.native_frame = Some(Frame {
+            function: 0, cell_demands: Default::default(), receiver: Some(receiver.clone()), arguments: vec![],
+            distinct_exception_roots: false, trace: Value::Nil, first_local: 0,
+            first_expression: m.expressions.borrow().nodes.len(),
+            exception_arrays: vec![], projection: None, environment: false,
+            environment_learning: None, string_producer: false, value_producer: false,
+            throw_targets: Default::default(), assignment: None,
+        });
+        assert!(native_write_target(&m, &receiver).is_ok());
+        assert!(native_write_target(&m, &older).is_err());
+        assert!(native_write_target(&m, &collector(&m, false)).is_err());
+        assert!(native_write_target(&m, &collector(&m, true)).is_ok());
+    }
+
+    #[test]
     fn residual_inputs_recheck_the_current_projection_even_when_both_rows_are_empty() {
         use crate::projection_reads::{Capture, Graph};
         let world = crate::world::World::new(serde_json::json!({
