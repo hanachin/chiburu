@@ -253,6 +253,50 @@ fn encode_branch(out: &mut Sequence, opcode: u8, targets: &[usize]) {
     out.branch(opcode, targets);
 }
 
+fn label_ends(body: &Body<'_>) -> Vec<usize> {
+    let mut ends = vec![0; body.ops.len()];
+    let mut open = vec![];
+    for (index, op) in body.ops.iter().enumerate() {
+        match op.code {
+            0x02..=0x04 => open.push(index),
+            0x0b => {
+                if let Some(start) = open.pop() {
+                    ends[start] = index;
+                }
+            }
+            _ => (),
+        }
+    }
+    ends
+}
+
+// Canonicalize each external label by first use. The caller translates
+// the helper's tag back to its own branch depth.
+fn exit_slot(m: &Module<'_>, body: &Body<'_>, frames: &[usize], exits: &mut Vec<usize>, outer: usize) -> Option<usize> {
+    let label = *frames.get(frames.len().checked_sub(outer + 1)?)?;
+    if !empty_label(m, &body.ops[label]) {
+        return None;
+    }
+    Some(exits.iter().position(|&existing| existing == outer).unwrap_or_else(|| {
+        exits.push(outer);
+        exits.len() - 1
+    }))
+}
+
+fn destinations(body: &Body<'_>, frames: &[usize], ends: &[usize], exits: &[usize]) -> Vec<usize> {
+    exits
+        .iter()
+        .map(|&exit| {
+            let label = frames[frames.len() - 1 - exit];
+            if body.ops[label].code == 0x03 {
+                label + 1
+            } else {
+                ends[label] + 1
+            }
+        })
+        .collect()
+}
+
 fn block_fragments(
     m: &Module<'_>,
     parameterized: bool,
@@ -261,24 +305,7 @@ fn block_fragments(
 ) -> IndexMap<Fragment, Vec<Site>> {
     let mut groups = IndexMap::<_, Vec<_>>::new();
     for (function, body) in m.bodies.iter().enumerate() {
-        let ends = if outward {
-            let mut ends = vec![0; body.ops.len()];
-            let mut open = vec![];
-            for (index, op) in body.ops.iter().enumerate() {
-                match op.code {
-                    0x02..=0x04 => open.push(index),
-                    0x0b => {
-                        if let Some(start) = open.pop() {
-                            ends[start] = index;
-                        }
-                    }
-                    _ => (),
-                }
-            }
-            ends
-        } else {
-            vec![]
-        };
+        let ends = if outward { label_ends(body) } else { vec![] };
         let mut frames = vec![];
         for (b, end) in body.ops.iter().enumerate() {
             if matches!(end.code, 0x02..=0x04) {
@@ -333,14 +360,7 @@ fn block_fragments(
                             let Some(outer) = target.checked_sub(depth) else {
                                 return Some(target);
                             };
-                            let label = *frames.get(frames.len().checked_sub(outer + 1)?)?;
-                            if !empty_label(m, &body.ops[label]) {
-                                return None;
-                            }
-                            let id = exits.iter().position(|&existing| existing == outer).unwrap_or_else(|| {
-                                exits.push(outer);
-                                exits.len() - 1
-                            });
+                            let id = exit_slot(m, body, &frames, &mut exits, outer)?;
                             Some(depth + id)
                         })
                         .collect::<Option<Vec<_>>>();
@@ -394,17 +414,7 @@ fn block_fragments(
                     range,
                     locals,
                     literals,
-                    exit_sites: exits
-                        .iter()
-                        .map(|&exit| {
-                            let label = frames[frames.len() - 1 - exit];
-                            if body.ops[label].code == 0x03 {
-                                label + 1
-                            } else {
-                                ends[label] + 1
-                            }
-                        })
-                        .collect(),
+                    exit_sites: destinations(body, &frames, &ends, &exits),
                     exits,
                     references: operands,
                 });
@@ -412,6 +422,148 @@ fn block_fragments(
         }
     }
     groups
+}
+
+// Start at a control boundary and stop at another, possibly crossing
+// complete nested blocks. Unlike a whole block, a region must supply all
+// of its own operands. The validated block signature describes its net
+// stack effect, including arguments consumed by an if.
+fn region_effect<'a>(m: &'a Module<'_>, body: &'a Body<'_>, op: &Op) -> Option<(usize, &'a [u8])> {
+    match op.code {
+        0x02..=0x04 => {
+            let (inputs, results): (usize, &[u8]) = match op.arg {
+                -64 => (0, &[]),
+                -1 => (0, &[0x7f]),
+                -2 => (0, &[0x7e]),
+                -3 => (0, &[0x7d]),
+                -4 => (0, &[0x7c]),
+                t if t >= 0 => (m.types[t as usize].0.len(), &m.types[t as usize].1),
+                _ => return None,
+            };
+            Some((inputs + usize::from(op.code == 0x04), results))
+        }
+        0x0d => Some((1, &[])),
+        _ => effect(m, body, op, true),
+    }
+}
+
+fn region_fragments(m: &Module<'_>, references: bool) -> IndexMap<Fragment, Vec<Site>> {
+    let mut groups = IndexMap::<_, Vec<_>>::new();
+    for (function, body) in m.bodies.iter().enumerate() {
+        let ops = &body.ops;
+        let ends = label_ends(body);
+        let mut frames = vec![];
+        for (first, head) in ops.iter().enumerate() {
+            if first > 0 {
+                match ops[first - 1].code {
+                    0x02..=0x04 => frames.push(first - 1),
+                    0x0b => {
+                        frames.pop();
+                    }
+                    0x05 | 0x0d => {}
+                    _ => continue,
+                }
+            }
+            let mut code = Sequence::default();
+            let mut stack = vec![];
+            let mut depth = 0;
+            let mut locals = vec![];
+            let mut writes = vec![];
+            let mut exits = vec![];
+            let mut literals = vec![];
+            let mut kinds = vec![];
+            let mut operands = vec![];
+            // Bound work and the number of overlapping windows per start.
+            let mut windows = 0;
+            for (n, op) in ops[first..].iter().take(240).enumerate() {
+                if depth == 0 {
+                    let Some((take, give)) = region_effect(m, body, op) else {
+                        break;
+                    };
+                    let Some(base) = stack.len().checked_sub(take) else {
+                        break;
+                    };
+                    stack.truncate(base);
+                    stack.extend_from_slice(give);
+                }
+                if matches!(op.code, 0x0f | 0xd2 | 0x0e) || op.uses_data() {
+                    break;
+                }
+                if let Some(d) = op.branches().first().and_then(|t| t.checked_sub(depth)) {
+                    let Some(slot) = exit_slot(m, body, &frames, &mut exits, d) else {
+                        break;
+                    };
+                    if exits.len() > 4 {
+                        break;
+                    }
+                    code.branch(op.code, &[depth + slot]);
+                } else if let Some(s) = op.local() {
+                    let slot = locals.iter().position(|&v| v == s).unwrap_or(locals.len());
+                    if slot == locals.len() {
+                        locals.push(s);
+                    }
+                    if locals.len() > 32 {
+                        break;
+                    }
+                    if op.code != 0x20 && !writes.contains(&slot) {
+                        writes.push(slot);
+                    }
+                    indexed(&mut code, op.code, slot);
+                } else if !references || !record_reference(m, op, &mut kinds, &mut operands, &mut code) {
+                    record_operation(body, op, true, &mut code, &mut literals);
+                    if literals.len() > MAX_LITERALS {
+                        break;
+                    }
+                }
+                match op.code {
+                    0x02..=0x04 => depth += 1,
+                    0x0b => depth -= 1,
+                    _ => {}
+                }
+                if depth != 0 || code.len() < 34 || stack.len() > 6 {
+                    continue;
+                }
+                let next = ops[first + n + 1].code;
+                if !matches!(op.code, 0x0b | 0x0d) && !matches!(next, 0x02..=0x05 | 0x0b | 0x0c | 0x0f) {
+                    continue;
+                }
+                if windows == 16 {
+                    break;
+                }
+                windows += 1;
+                let key = Fragment {
+                    code: Sequence {
+                        bytes: code.bytes.clone(),
+                        ..Sequence::default()
+                    },
+                    local_types: locals.iter().map(|&s| body.locals[s]).collect(),
+                    inputs: vec![],
+                    results: stack.clone(),
+                    reads: (0..locals.len()).collect(),
+                    writes: writes.clone(),
+                    exits: exits.len(),
+                    references: kinds.clone(),
+                };
+                groups.entry(key).or_default().push(Site {
+                    function,
+                    range: head.range.start..op.range.end,
+                    locals: locals.clone(),
+                    literals: literals.clone(),
+                    exits: exits.clone(),
+                    exit_sites: destinations(body, &frames, &ends, &exits),
+                    references: operands.clone(),
+                });
+            }
+        }
+    }
+    groups
+}
+
+pub(super) fn regions<'a>(m: &Module<'a>) -> Result<(Module<'a>, Value)> {
+    extract(m, Shape::Regions, true, true)
+}
+pub(super) fn referenced_regions<'a>(m: &Module<'a>) -> Result<(Module<'a>, Value)> {
+    extract(m, Shape::ReferencedRegions, true, true)
 }
 
 fn score(key: &Fragment, sites: &[Site], blocks: bool) -> isize {
@@ -540,7 +692,16 @@ fn helper(
         let index = order.iter().position(|&i| i == index).unwrap();
         key.inputs.len() + index + if index < reads.len() { 0 } else { extra_parameters }
     };
-    let types: Vec<_> = order[reads.len()..].iter().map(|&i| key.local_types[i]).collect();
+    let mut types: Vec<_> = order[reads.len()..].iter().map(|&i| key.local_types[i]).collect();
+    // On early exits the fallthrough values do not exist. Zero-initialized
+    // locals supply padding below the tag, discarded by the caller's branch.
+    // On fallthrough keep the actual results across the tag-producing block.
+    let temp = key.inputs.len() + extra_parameters + order.len();
+    let stash = key.exits != 0 && !key.results.is_empty();
+    if stash {
+        types.extend_from_slice(&key.results);
+        types.push(0x7f);
+    }
     let mut body = Sequence::outlined(types);
     if key.exits != 0 {
         signed_constant(&mut body, 2, -1); // Select an i32 continuation tag.
@@ -575,6 +736,11 @@ fn helper(
         }
     }
     if key.exits != 0 {
+        if stash {
+            for i in (0..key.results.len()).rev() {
+                indexed(&mut body, 0x21, temp + i);
+            }
+        }
         signed_constant(&mut body, 0x41, 0); // Ordinary fallthrough.
         indexed(&mut body, 0x0c, key.exits);
         for exit in 1..=key.exits {
@@ -585,6 +751,12 @@ fn helper(
             }
         }
         body.push(0x0b);
+        if stash {
+            indexed(&mut body, 0x21, temp + key.results.len());
+            for i in 0..=key.results.len() {
+                indexed(&mut body, 0x20, temp + i);
+            }
+        }
     }
     for index in writes {
         indexed(&mut body, 0x20, local(*index));
@@ -610,6 +782,8 @@ fn helper(
 
 #[derive(Clone, Copy)]
 enum Shape {
+    Regions,
+    ReferencedRegions,
     Linear,
     Stack,
     Block,
@@ -628,11 +802,18 @@ fn extract<'a>(
 ) -> Result<(Module<'a>, Value)> {
     let references = matches!(
         shape,
-        Shape::ReferencedBranches | Shape::ReferencedLinear | Shape::ReferencedStack | Shape::ReferencedBlocks
+        Shape::ReferencedRegions
+            | Shape::ReferencedBranches
+            | Shape::ReferencedLinear
+            | Shape::ReferencedStack
+            | Shape::ReferencedBlocks
     );
-    let outward = matches!(shape, Shape::Branching | Shape::ReferencedBranches);
+    let region = matches!(shape, Shape::Regions | Shape::ReferencedRegions);
+    let outward = region || matches!(shape, Shape::Branching | Shape::ReferencedBranches);
     let blocks = outward || matches!(shape, Shape::Block | Shape::ReferencedBlocks);
-    let groups = if blocks {
+    let groups = if region {
+        region_fragments(m, references)
+    } else if blocks {
         block_fragments(m, parameterized, outward, references)
     } else {
         straight_fragments(
@@ -649,6 +830,9 @@ fn extract<'a>(
             (sites.len() > 1 && gain > 2).then_some((gain, key, sites))
         })
         .collect();
+    if ranked.is_empty() && region {
+        return Ok((m.clone(), json!({"helpers":0,"sites":0})));
+    }
     ranked.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     let mut rewrite = Rewrite::new(m);
     let live = project_writes.then(|| {
@@ -704,13 +888,14 @@ fn extract<'a>(
         if viable.len() < 2 || score(&key, &viable, blocks) < if blocks { 24 } else { 12 } {
             continue;
         }
-        if !blocks {
+        if !blocks || region {
             // Only materialize the normalized instructions for viable groups.
             // The original body is immutable throughout candidate selection.
             let site = &viable[0];
             let source = &m.bodies[site.function];
             let first = source.ops.partition_point(|op| op.range.start < site.range.start);
             let mut sequence = Sequence::default();
+            let mut depth = 0;
             for op in source.ops[first..]
                 .iter()
                 .take_while(|op| op.range.start < site.range.end)
@@ -722,12 +907,20 @@ fn extract<'a>(
                         .position(|&slot| slot == local)
                         .expect("recorded local");
                     indexed(&mut sequence, op.code, index);
+                } else if region && op.branches().first().is_some_and(|&v| v >= depth) {
+                    let slot = site.exits.iter().position(|&d| d + depth == op.branches()[0]).unwrap();
+                    sequence.branch(op.code, &[depth + slot]);
                 } else if references && matches!(op.code, 0x10 | 0x23 | 0x24) {
                     indexed(&mut sequence, op.code, 0);
                 } else if parameterized && matches!(op.code, 0x41 | 0x42) {
                     signed_constant(&mut sequence, op.code, 0);
                 } else {
                     sequence.copy(op, source.bytes_for(op));
+                }
+                match op.code {
+                    0x02..=0x04 => depth += 1,
+                    0x0b => depth -= 1,
+                    _ => {}
                 }
             }
             debug_assert_eq!(sequence.bytes, key.code.bytes);

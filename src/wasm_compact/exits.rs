@@ -43,7 +43,7 @@ struct Landing<'a> {
 // Redirect branches carrying the same constants to an inner, empty label.
 // Other exits still target the original block. Normal fallthrough bypasses
 // the constant producer with the values on the stack.
-fn sink(m: &Module<'_>, b: &Body<'_>) -> Option<(Sequence, usize)> {
+fn sink(m: &Module<'_>, b: &Body<'_>, results: usize) -> Option<(Sequence, usize)> {
     let mut labels = vec![];
     let mut candidates = HashMap::<usize, Landing>::new();
     let ops = &b.ops;
@@ -53,6 +53,15 @@ fn sink(m: &Module<'_>, b: &Body<'_>) -> Option<(Sequence, usize)> {
             0x0b => {
                 if let Some(land) = labels.pop().and_then(|id| candidates.get_mut(&id)) {
                     land.end = i;
+                }
+            }
+            // The implicit function label has no opening instruction.
+            // Use the index past the final end as its distinct key.
+            0x0f if results > 0 => {
+                if let Some((start, bytes)) = payload(m, b, i, results) {
+                    let land = candidates.entry(ops.len()).or_default();
+                    land.end = ops.len() - 1;
+                    land.groups.entry(bytes).or_default().push((start, i));
                 }
             }
             0x0c => {
@@ -103,10 +112,18 @@ fn sink(m: &Module<'_>, b: &Body<'_>) -> Option<(Sequence, usize)> {
     let mut depth = 0;
     let mut levels = vec![0usize];
     let mut out = Sequence::default();
+    if starts.contains(&ops.len()) {
+        signed_constant(&mut out, 0x02, -64);
+        depth = 1;
+    }
     let mut i = 0;
     while i < ops.len() {
         if let Some(&last) = sites.get(&i) {
-            let target = levels[levels.len() - 1 - ops[last].branches()[0]];
+            let target = if ops[last].code == 0x0f {
+                0
+            } else {
+                levels[levels.len() - 1 - ops[last].branches()[0]]
+            };
             out.branch(0x0c, &[depth - target - 1]);
             i = last + 1;
             continue;
@@ -124,7 +141,11 @@ fn sink(m: &Module<'_>, b: &Body<'_>) -> Option<(Sequence, usize)> {
             }
             0x0b => {
                 if let Some(&(x, y)) = ends.get(&i) {
-                    out.branch(0x0c, &[1]);
+                    if i + 1 == ops.len() {
+                        out.push(0x0f);
+                    } else {
+                        out.branch(0x0c, &[1]);
+                    }
                     out.push(0x0b);
                     for item in &ops[x..y] {
                         out.copy(item, b.bytes_for(item));
@@ -346,7 +367,7 @@ pub(super) fn compact<'a>(m: &Module<'a>) -> Result<(Option<Module<'a>>, Value)>
     let mut rw = Rewrite::new(&source);
     let mut sites = 0;
     for (f, b) in source.bodies.iter().enumerate() {
-        if let Some((seq, n)) = sink(&source, b) {
+        if let Some((seq, n)) = sink(&source, b, source.signature(f + source.imports).1.len()) {
             sites += n;
             rw.edits[f].push((b.ops[0].range.start..b.bytes.len(), seq));
         }

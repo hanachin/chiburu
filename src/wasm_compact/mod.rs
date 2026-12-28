@@ -148,7 +148,7 @@ fn joins(current: &mut Module<'_>, report: &mut Report) -> Result<()> {
 }
 
 // Projected results can make distinct unwind paths identical. Simplify
-// those exits before comparing whole bodies, then outline only once on
+// those exits before comparing whole bodies, then identify repeated regions on
 // the smaller control graph. No new decoding or data section is needed.
 fn residuals(current: &mut Module<'_>, report: &mut Report) -> Result<()> {
     let before = current.size();
@@ -168,6 +168,29 @@ fn residuals(current: &mut Module<'_>, report: &mut Report) -> Result<()> {
             let (candidate, detail) = pass(current)?;
             accept(current, report, name, Some(candidate), detail)?;
         }
+    }
+    // A shared exit can expose a shorter equivalent guard. Resolve it
+    // before comparing regions, keeping direct calls wherever possible.
+    if current.size() < before {
+        let (candidate, detail) = exits::compact(current)?;
+        accept(current, report, "simplify_shared_exits", candidate, detail)?;
+    }
+    let start = current.size();
+    // Each round can make a larger common region visible. Bound nesting
+    // and stop as soon as a round no longer saves bytes.
+    for _ in 0..4 {
+        let size = current.size();
+        let (candidate, detail) = outline::regions(current)?;
+        accept(current, report, "shared_regions", Some(candidate), detail)?;
+        if current.size() == size {
+            break;
+        }
+    }
+    if current.fixed_data_layout && current.size() < start {
+        let (candidate, detail) = outline::referenced_regions(current)?;
+        accept(current, report, "shared_region_references", Some(candidate), detail)?;
+        let (candidate, detail) = function_indices::compact(current)?;
+        accept(current, report, "region_function_indices", candidate, detail)?;
     }
     report.output_bytes = current.size();
     Ok(())

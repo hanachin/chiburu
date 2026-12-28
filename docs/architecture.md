@@ -122,7 +122,9 @@ After name resolution, [resolved.rs](../src/wasm_compact/resolved.rs) converts t
 
 [src/wasm_compact/](../src/wasm_compact/) retains instructions, branch targets, locals, and encoded fragments for each function. Candidates share unchanged functions. Rewrites update instruction offsets in the affected regions. Size comparisons account for variable-length integers and section lengths.
 
-When several [branches](../src/wasm_compact/exits.rs) return the same constants to the same block, the compiler can emit those constants once at the exit. [Functions](../src/wasm_compact/variants.rs) that differ at a few integer literals or calls with identical signatures can share a body. A selector argument runs only the original branch, preserving writes and traps.
+When several `return` instructions return the same constants or several [branches](../src/wasm_compact/exits.rs) pass those constants to the same block, the compiler can emit those constants once at the exit. [Functions](../src/wasm_compact/variants.rs) that differ at a few integer literals or calls with identical signatures can share a body. A selector argument runs only the original branch, preserving writes and traps.
+
+[Outlining](../src/wasm_compact/outline.rs) can also share a sequence of checks that produces a value on success and branches out on failure. The region must supply its own stack operands, and branches leaving it must carry no stack values. The helper returns the normal results, an exit tag and the locals needed by the continuations. Each caller restores the live locals before translating the tag back to its own branch target.
 
 For example, moving repeated code into a shared function can save space. Each request that reaches one of those sites now pays for a call. [Optimization trade-offs](optimization-models.md) explains how to distinguish analysis work, deployment size and work per request.
 
@@ -329,7 +331,7 @@ The [compiler](../src/wasm_compact/request_gc.rs) propagates each operation's pa
 | External services returning scalar values, such as a clock reading | `host` |
 | External services returning WIT frames, including D1, Access and timestamps | `state` and `host` |
 
-Private functions can pass many temporaries as arguments and write the results back to the same variables. If every call preserves this correspondence, the compiler can store variables that start at zero and have their final values discarded in a [WasmGC array](../src/wasm_compact/request_gc/frames.rs). Each outer call creates a fresh array. RubyState retains no reference to it. The compiler uses the array only when it produces a smaller module than passing the values individually.
+Private functions can pass many temporaries as arguments and write the results back to the same variables. If every call preserves this correspondence, the compiler can store variables that start at zero and have their final values discarded in a [WasmGC array](../src/wasm_compact/request_gc/frames.rs). For each variable the compiler follows the forwarding chain and weighs the bytes saved on arguments and results against the cost of array accesses. Frequently accessed variables can stay scalar. Repeated runs of adjacent array reads or writes can share a helper when the slot order matches. Each outer call creates a fresh array. RubyState retains no reference to it. The compiler uses the array only when it produces a smaller module than passing the values individually.
 
 The function table is immutable after compilation. For indirect calls, the compiler groups targets by their original parameter and result types. Every target receives `state`. Only groups with a target that needs an external service pass `host` at every matching call site and table entry.
 

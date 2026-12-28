@@ -620,6 +620,10 @@ impl Lower {
             if frame.ignored.contains(&pos) {
                 continue;
             }
+            if let Some(&transfer) = frame.transfers.get(&pos) {
+                emit(&mut f, &[I::LocalGet(storage), I::Call(transfer)]);
+                continue;
+            }
             let arg = op.arg as usize;
             let raw = b.bytes_for(op);
             match op.code {
@@ -767,20 +771,21 @@ pub(super) struct Lowered {
 }
 
 pub(super) fn lower(m: &Module<'_>, heap: Option<u32>) -> Result<Lowered> {
-    let frames = frames::plan(m)?;
+    let mut frames = frames::plan(m)?;
     let functions = frames.iter().filter(|f| f.active()).count();
     if functions == 0 {
-        return lower_with(m, heap, &frames);
+        return lower_with(m, heap, &mut frames);
     }
     // Wide tuples can still be cheaper as scalars when their fields
     // are accessed frequently. Both lowerings use the same numeric IR.
     let mut empty = Vec::new();
     empty.resize_with(m.ids.len(), frames::Frame::default);
-    let original = lower_with(m, heap, &empty)?;
-    let packed = lower_with(m, heap, &frames)?;
+    let original = lower_with(m, heap, &mut empty)?;
+    let packed = lower_with(m, heap, &mut frames)?;
     let accepted = packed.wasm.len() < original.wasm.len();
     let report = serde_json::json!({
         "functions":functions,
+        "transfer_sites":frames.iter().map(|f|f.transfers.len()).sum::<usize>(),
         "projected_parameters":frames.iter().map(|f|f.count() as usize).sum::<usize>(),
         "input_bytes":original.wasm.len(),
         "output_bytes":packed.wasm.len(),
@@ -791,7 +796,7 @@ pub(super) fn lower(m: &Module<'_>, heap: Option<u32>) -> Result<Lowered> {
     Ok(result)
 }
 
-fn lower_with(m: &Module<'_>, heap: Option<u32>, frames: &[frames::Frame]) -> Result<Lowered> {
+fn lower_with(m: &Module<'_>, heap: Option<u32>, frames: &mut [frames::Frame]) -> Result<Lowered> {
     if m.start.is_some() || m.opaque_table {
         return Err("request GC requires a closed static module without a start function".into());
     }
@@ -921,6 +926,7 @@ fn lower_with(m: &Module<'_>, heap: Option<u32>, frames: &[frames::Frame]) -> Re
     if let Some(id) = resize {
         lower.mapped[id] = grow;
     }
+    frames::share_transfers(m, frames, &mut lower, array);
     for (i, body) in m.bodies.iter().enumerate() {
         code.function(&lower.body(m, i + m.imports, body, grow, frames, array)?);
     }

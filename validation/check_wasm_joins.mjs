@@ -121,6 +121,96 @@ async function checkSharing(before, after, values) {
   }
 }
 
+// An early exit can bypass a write, carry an earlier write out of the
+// region, or discard a partial stack. Ordinary completion returns a pair.
+async function checkRegions(before, after) {
+  const wat = join(dir, "regions.wat");
+  const bodies = Array.from({length: 8}, (_, i) => {
+    const tmp = 3 + i;
+    const extra = i % 2;
+    return `
+      (func (export "region${i}") (param i32 i32 i32) (result i32 i64 i32)
+        (local ${"i32 ".repeat(i + 1)})
+        local.get 1 local.set ${tmp}
+        block (result i32 i64)
+          block
+            ${extra ? "block" : ""}
+            block
+              i32.const 99
+              local.get 0 i32.eqz br_if 0
+              local.get 1 i32.const ${11 + i} i32.add local.set ${tmp}
+              i32.const 0 local.get ${tmp} i32.store
+              local.get 0 i32.const 1 i32.eq br_if ${1 + extra}
+              local.get 0 i32.const 2 i32.eq if
+                local.get ${tmp} i32.const 5 i32.mul local.set ${tmp}
+                br 1
+              end
+              local.get ${tmp} local.get 2 i32.div_s local.tee ${tmp}
+              local.get 1 if (result i64) i64.const 9 else i64.const -42 end
+              br ${2 + extra}
+            end
+            local.get ${tmp} i64.const 23 br ${1 + extra}
+            ${extra ? "end" : ""}
+          end
+          local.get ${tmp} i64.const 17
+        end
+        local.get ${tmp})`;
+  });
+  const loops = Array.from({length: 6}, (_, i) => `
+    (func (export "loop${i}") (param i32 i32) (result i32) (local ${"i32 ".repeat(i + 1)})
+      block
+        loop
+          local.get 0 i32.eqz br_if 1
+          local.get 1 i32.const ${i + 2} i32.mul local.set ${i + 2}
+          local.get ${i + 2} i32.const 77 i32.xor local.set 1
+          i32.const 0 local.get 1 i32.store
+          local.get 0 i32.const 1 i32.sub local.tee 0 br_if 0
+          i32.const 23 local.set 1
+        end
+      end
+      local.get 1)`);
+  const returns = Array.from({length: 12}, (_, i) => `
+    local.get 0 i32.const ${i} i32.eq if
+      i32.const 0 i32.const ${i} i32.store
+      i32.const 11 i64.const 34 return
+    end`);
+  writeFileSync(wat, `(module
+    (memory (export "memory") 1)
+    ${bodies.join("")} ${loops.join("")}
+    (func (export "returns") (param i32) (result i32 i64)
+      ${returns.join("")}
+      block (result i32 i64)
+        i32.const 11 i64.const 33 local.get 0 i32.const 12 i32.sub br_table 0 1
+      end
+      drop i64.const 44))`);
+  execFileSync(assembler, [wat, before]);
+  const {stages} = JSON.parse(execFileSync(compiler, ["--compact-wasm-joins", before, after]));
+  assert.ok(stages.some(s => s.name === "shared_exits" && s.detail.sites >= 12 && s.accepted));
+  assert.ok(stages.some(s => s.name === "shared_regions" && s.detail.external_exits >= 2 && s.accepted));
+  const [a, b] = await Promise.all([before, after].map(async file =>
+    (await WebAssembly.instantiate(readFileSync(file))).instance.exports));
+  for (let i = 0; i < 8; i++) {
+    for (const cond of [0, 1, 2, 3]) {
+      for (const x of [0, 100]) {
+        for (const y of [0, -3]) {
+          const check = app => observe({memory: app.memory, run: app["region" + i]}, cond, x, y);
+          assert.deepEqual(check(b), check(a));
+        }
+      }
+    }
+  }
+  for (let i = 0; i < 6; i++) {
+    for (const count of [0, 1, 3, 11]) {
+      const check = app => observe({memory: app.memory, run: app["loop" + i]}, count, 5);
+      assert.deepEqual(check(b), check(a));
+    }
+  }
+  for (let i = -1; i <= 13; i++) {
+    const check = app => observe({memory: app.memory, run: app.returns}, i);
+    assert.deepEqual(check(b), check(a));
+  }
+}
+
 // Exercise the actual GC lowering as well as the scalar Wasm. Calls made
 // from wit_call must start from zero, even on a reused RubyState.
 async function checkFrames(before, after) {
@@ -132,21 +222,42 @@ async function checkFrames(before, after) {
   const zeroLocal = "local.get 2 ".repeat(fields.length);
   const literals = "i32.const 0 ".repeat(fields.length);
   const discard = "drop ".repeat(fields.length);
+  // Vary how the fresh calls produce zeros so they remain separate sites.
+  // Field 1 benefits from sharing. The extra reads of field 48 cost more
+  // than forwarding it as a scalar across these calls.
+  const fresh = Array.from({length: 6}, (_, bit) => {
+    const args = fields.map(n => (n & (1 << bit)) ? "local.get 2" : "i32.const 0");
+    return `local.get 0 ${args.join(" ")} call 0 ${discard} drop`;
+  });
+  const group = [2, 3, 4, 5, 6, 7];
+  const save = group.map(i => `local.set ${i}`).join(" ");
+  const load = group.map(i => `local.get ${i}`).join(" ");
+  const fold = "i32.sub i32.mul i32.add i32.xor i32.sub";
   writeFileSync(wat, `(module
     (memory 1 1024)
     (global (export "__chiburu_global:heap") (mut i32) (i32.const 1024))
     (global (export "__chiburu_global:used") (mut i32) (i32.const 0))
     (func (param i32 ${types}) (result i32 ${types})
       local.get 1 i32.const 7 i32.add local.set 1
-      local.get 48 i32.const 13 i32.add local.set 48
+      local.get 48 i32.const 13 i32.add
+      local.get 48 i32.const 3 i32.shr_u i32.xor
+      local.get 48 i32.const 1 i32.shl i32.add
+      local.get 48 i32.const 17 i32.shr_u i32.xor local.set 48
+      local.get 0 call 2 ${save}
+      ${load} ${fold} local.set 8
+      local.get 1 call 2 ${save}
       local.get 0 if
         local.get 0 i32.const 1 i32.sub ${read} call 0 ${write} drop
       end
-      local.get 1 local.get 48 i32.add ${read})
+      ${load} ${fold} local.get 8 i32.sub
+      local.get 1 local.get 48 i32.add i32.xor ${read})
     (func (export "wit_call") (param i32 i32) (result i32 i32 i32) (local i32)
+      ${fresh.join("\n")}
       local.get 0 ${zeroLocal} call 0 ${discard}
       local.get 1 ${literals} call 0 ${discard}
-      i32.const 0))`);
+      i32.const 0)
+    (func (param i32) (result i32 i32 i32 i32 i32 i32)
+      local.get 0 i32.const 3 i32.const 5 i32.const 7 i32.const 11 i32.const 13))`);
   execFileSync(assembler, [wat, before]);
   const lines = execFileSync(compiler, ["--optimizer-trial", before], {
     input: JSON.stringify(["finish", after]) + "\n",
@@ -154,6 +265,8 @@ async function checkFrames(before, after) {
   }).toString().trim().split("\n");
   const {report} = JSON.parse(lines.at(-1));
   assert.equal(report.call_frames?.accepted, true);
+  assert.equal(report.call_frames.projected_parameters, fields.length - 1);
+  assert.ok(report.call_frames.transfer_sites >= 4);
   const unused = () => assert.fail("unexpected frame transfer");
   const imports = {"chiburu:frame/v1": {getInt32: unused, setInt32: unused, getUint8: unused, setUint8: unused}};
   const [original, optimized] = await Promise.all([before, after].map(async file =>
@@ -201,6 +314,7 @@ try {
   }
   assert.equal(traps, 128);
   await checkSharing(before, after, values);
+  await checkRegions(before, after);
   await checkFrames(before, after);
   console.log(`${cases} Wasm join cases matched, including ${traps} traps. ${unwinds} stack unwind cases matched.`);
 } finally {
