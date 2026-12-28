@@ -45,7 +45,7 @@ pub(crate) fn represented_collection(arena: &expr::Expressions, value: &Value, t
     let Value::Dynamic { id, types: actual } = value else { return None };
     if *actual != types { return None; }
     if !matches!(arena.nodes.get(id.0 as usize)?,
-        Expr::CollectionSlot { .. } | Expr::HeapParameter { .. }
+        Expr::CollectionSlot { .. } | Expr::HeapParameter { .. } | Expr::HostSlot { .. }
         | Expr::EachArray { shared: true, .. } | Expr::EachHash { .. }
         | Expr::HandlerValue { .. } | Expr::RegionValue { field: None, .. }
         | Expr::NativeValue { field: 0, .. }) {

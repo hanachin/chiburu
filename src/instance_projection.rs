@@ -195,8 +195,7 @@ impl Projection {
             || graph.parameters.iter().any(crate::recursive_methods::Kind::collection))
         {
             let mut pass = machine.native_admission.borrow_mut();
-            pass.observe_writes(call.rid, &capture.writes);
-            pass.select(call.rid);
+            pass.select_binding(call.rid, capture);
         }
     }
 

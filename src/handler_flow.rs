@@ -369,16 +369,22 @@ fn project_for_join(machine: &Machine, scan: &mut crate::reference_scan::Scan) -
 
 /// Freezing a fresh copy is a fact about its identity, not a root that
 /// keeps the identity alive. Work only on the projected candidate. No
-/// earlier allocation or interned expression can qualify.
+/// earlier allocation can qualify. Intrinsically frozen literal labels
+/// may be interned across paths. Their use records are also local.
 pub(crate) fn retire_private_copies(
     m: &mut Machine, entry: &State, roots: &[Value], start: usize,
 ) -> usize {
     if entry.frozen_bytes.ptr_eq(&m.state.frozen_bytes) { return 0; }
     let arena = m.expressions.borrow();
     let private: std::collections::HashSet<_> = m.state.frozen_bytes.iter().filter(|value| {
-        matches!(value, Value::Dynamic { id, .. } if id.0 as usize >= start
-            && matches!(arena.nodes.get(id.0 as usize), Some(crate::expr::Expr::Copy { .. })))
-            && !entry.frozen_bytes.contains(*value)
+        let Value::Dynamic { id, .. } = value else { return false };
+        let candidate = match arena.nodes.get(id.0 as usize) {
+            Some(crate::expr::Expr::Copy { .. }) => id.0 as usize >= start,
+            Some(crate::expr::Expr::Encoded { value: Value::Bytes(_), request_input: false, .. }) =>
+                arena.frozen_strings.contains(id),
+            _ => false,
+        };
+        candidate && !entry.frozen_bytes.contains(*value)
     }).cloned().collect();
     if private.is_empty() { return 0; }
     drop(arena);
@@ -386,7 +392,19 @@ pub(crate) fn retire_private_copies(
     for value in &private { m.state.frozen_bytes.remove(value); }
     if exception_phi::unobserved_from(m, &private, roots) { return private.len(); }
     m.state.frozen_bytes = old;
-    0
+    // A surviving copy (for example, a key in a local Hash) must not
+    // keep unrelated temporaries alive across the same continuation.
+    if private.len() == 1 { return 0; }
+    let mut retired = 0;
+    for value in private {
+        m.state.frozen_bytes.remove(&value);
+        if exception_phi::unobserved_from(m, &std::collections::HashSet::from([value.clone()]), roots) {
+            retired += 1;
+        } else {
+            m.state.frozen_bytes.insert(value);
+        }
+    }
+    retired
 }
 
 pub(crate) fn continuation_roots(machine: &Machine) -> Vec<Value> {
@@ -479,8 +497,12 @@ mod tests {
         let entry = m.state.clone();
         let key = m.expressions.borrow_mut().fresh_copy(Value::text("key"));
         m.state.frozen_bytes.extend([old.clone(), key.clone()]);
+        let dead = m.expressions.borrow_mut().fresh_copy(Value::text("dead"));
+        m.state.frozen_bytes.insert(dead.clone());
         let nested = Value::Sequence(Rc::new(vec![key.clone()]));
-        assert_eq!(retire_private_copies(&mut m, &entry, &[nested], start), 0);
+        assert_eq!(retire_private_copies(&mut m, &entry, &[nested], start), 1);
+        assert!(!m.state.frozen_bytes.contains(&dead));
+        assert!(m.state.frozen_bytes.contains(&key));
         m.state.env.insert(Value::text("alias"), key.clone());
         assert_eq!(retire_private_copies(&mut m, &entry, &[], start), 0);
         m.state.env.remove(&Value::text("alias"));

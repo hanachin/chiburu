@@ -116,6 +116,10 @@ The `lower` function in [src/wasm.rs](../src/wasm.rs) builds a `wast` abstract s
 
 [src/wasm_commands.rs](../src/wasm_commands.rs) records the positions of calls, variable references, and control instructions as it emits them. [src/function_locals.rs](../src/function_locals.rs) removes unreachable functions and unused locals. [src/wasm_temporaries/](../src/wasm_temporaries/) uses the call graph to decide where to store expression results.
 
+For example, the two arms of a branch may reach a shared continuation through different functions. [Call path analysis](../src/wasm_temporaries/request_paths.rs) can prove that a request enters the continuation at most once. An expression evaluated only once in that continuation needs no cache. A temporary read and written entirely within the continuation can also live there, saving both callers the cost of passing it.
+
+Shared continuations normally use Wasm parameters and results. The 1,000-parameter limit includes room for the `RubyState` and host references. [Temporary transport](../src/wasm_temporaries/transfer.rs) places only the extra i32 values beyond the parameter or result limit in request storage. The caller writes them immediately before a call and the callee reads them into locals on entry. Results travel in reverse at return. Nested calls can reuse this space because no value stays there across a call. Its size depends on the widest transfer.
+
 ### Sharing functions and comparing sizes
 
 After name resolution, [resolved.rs](../src/wasm_compact/resolved.rs) converts the AST to instructions with numeric indices. [generated.rs](../src/wasm_compact/generated.rs) folds constants, merges identical functions, inlines calls, and removes unused arguments. [families.rs](../src/wasm_compact/families.rs) compares ways to share code across specializations.

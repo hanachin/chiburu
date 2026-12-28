@@ -161,9 +161,44 @@ impl<'a> Scan<'a> {
                 if call.continue_with.is_some() || call.substitution.is_some() { self.uses.opaque = true; }
                 self.values(call.args.iter().map(|arg| &arg.value));
             }
+            // A region links nodes in the same plan. The linear scan already
+            // covers its body, including all stores before an abrupt exit.
+            Node::Region { .. } | Node::RegionExit(_) if !terminal => {}
+            Node::RegionReturn(value) if !terminal => self.value(value),
+            Node::ArrayEach { iteration, .. } if !terminal => self.iteration(iteration, functions),
             Node::Response if terminal => self.uses.opaque = true,
             Node::Branch { .. } | Node::Jump(_) | Node::Response | Node::Exit(_) => {}
             _ => self.uses.opaque = true,
+        }
+    }
+
+    // Ordered iteration is a closed subgraph. Its source, carried values
+    // and actions can retain an identity. Inspect them even for side exits
+    // and nested loops before dropping an unrelated lazy materialization.
+    fn iteration(&mut self, iteration: &crate::plan::ArrayEach, functions: &[Function]) {
+        use crate::plan::{EachNode, HashInitializer};
+        self.value(&iteration.array);
+        self.values(&iteration.input_start);
+        match &iteration.hash {
+            Some(HashInitializer::New(values) | HashInitializer::NewParams(values)
+                | HashInitializer::NewIndifferent(values)) => self.values(values),
+            Some(HashInitializer::Existing(value)) => self.value(value),
+            None => {}
+        }
+        for node in &iteration.nodes {
+            self.uses.inspected_nodes += 1;
+            match node {
+                EachNode::Jump(_) | EachNode::Invalid => {}
+                EachNode::Advance { append, cursor } => self.values(append.iter().chain(cursor)),
+                EachNode::Stop { value, append, cursor, .. } => self.values(value.iter().chain(append).chain(cursor)),
+                EachNode::Hash { action, .. } => self.action(action, functions),
+                EachNode::Loop { iteration, .. } => self.iteration(iteration, functions),
+                EachNode::Host { call, .. } => {
+                    if call.continue_with.is_some() || call.substitution.is_some() { self.uses.opaque = true; }
+                    self.values(call.args.iter().map(|arg| &arg.value));
+                }
+                EachNode::Branch { test, .. } => self.value(test),
+            }
         }
     }
 
@@ -269,6 +304,39 @@ mod tests {
         );
         let Value::Dynamic { id, .. } = value else { unreachable!() };
         (id, value)
+    }
+
+    #[test]
+    fn only_the_returned_identity_escapes_a_region_without_other_effects() {
+        let plan = Plan::default();
+        let (_, untouched) = formal(&plan);
+        let (_, returned) = formal(&plan);
+        let effects = [
+            Node::Region { entry: NodeId(1), next: Some(NodeId(2)), failures: vec![] },
+            Node::RegionReturn(returned.clone()), Node::RegionExit(0),
+        ];
+        let uses = Uses::effects(&plan.expressions.borrow(), &effects, &[], false);
+        assert!(uses.protects(&returned));
+        assert!(!uses.protects(&untouched));
+    }
+
+    #[test]
+    fn an_iteration_can_retain_an_exit_value_without_retaining_unrelated_inputs() {
+        use crate::plan::{ArrayEach, EachNode};
+        let plan = Plan::default();
+        let (parameter, untouched) = formal(&plan);
+        let (_, saved) = formal(&plan);
+        let iteration = ArrayEach {
+            array: Value::Local(12), hash_input: false, shared_array_input: false,
+            reverse: false, map_in_place: false, input_start: None, hash: None,
+            collect: false, shared_output: false, parameter, root: NodeId(0),
+            nodes: vec![EachNode::Stop { index: 0, value: Some(saved.clone()), append: None, cursor: None }],
+        };
+        let effects = [Node::ArrayEach { iteration: Rc::new(iteration), next: NodeId(1), failures: vec![] }];
+        let uses = Uses::effects(&plan.expressions.borrow(), &effects, &[], false);
+        assert!(uses.protects(&saved));
+        assert!(uses.protects(&Value::Local(12)));
+        assert!(!uses.protects(&untouched));
     }
 
     #[test]

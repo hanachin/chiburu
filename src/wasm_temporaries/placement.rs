@@ -1,7 +1,7 @@
 //! Delay creating expression caches until the request call graph is known.
 //! Function bodies here have no parameters or locals. A body that needs
 //! scratch locals lives in its own compute function.
-use super::{body, recursive, request_activations, Graph, Placed, I};
+use super::{body, recursive, request_activations, request_paths::shared_activations, Graph, Placed, I};
 use std::collections::{HashMap, HashSet};
 use wast::{
     core::{
@@ -74,6 +74,7 @@ pub(crate) fn place<'a>(
         Graph::from_records(fields, records).ok_or("unsupported request call graph for expression placement")?;
     let mut cyclic = recursive(&graph.functions);
     let (mut owned, mut once, _) = request_activations(fields, &graph, &cyclic);
+    shared_activations(fields, &graph, &owned, &mut once);
     let mut inline = HashMap::new();
     let mut leaves = HashMap::new();
     let mut callers = HashSet::new();
@@ -228,7 +229,8 @@ mod tests {
         };
         let (report, facts) = place(fields, &pending, None).unwrap();
         let graph = Graph::new(fields).unwrap();
-        let (owned, once, _) = request_activations(fields, &graph, &recursive(&graph.functions));
+        let (owned, mut once, _) = request_activations(fields, &graph, &recursive(&graph.functions));
+        shared_activations(fields, &graph, &owned, &mut once);
         let facts = facts.unwrap();
         assert_eq!(facts.owned, owned);
         assert_eq!(facts.once, once);
@@ -248,6 +250,23 @@ mod tests {
             ],
         );
         assert_eq!((report.inlined, report.uncached_functions, report.globals), (1, 1, 0));
+    }
+
+    #[test]
+    fn a_shared_continuation_does_not_require_caches_on_exclusive_paths() {
+        let expressions = [
+            (1, false, "(global.get $input)"),
+            (2, false, "(call $e1)"),
+            (3, false, "(call $e2)"),
+            (4, false, "(call $e2)"),
+        ];
+        let exclusive = compile(
+            "(if (result i32) (local.get $x) (then (call $e3)) (else (call $e4)))",
+            &expressions,
+        );
+        assert_eq!((exclusive.inlined, exclusive.uncached_functions, exclusive.globals), (1, 3, 0));
+        let both = compile("(i32.add (call $e3) (call $e4))", &expressions);
+        assert_eq!((both.cached_functions, both.globals), (2, 4));
     }
 
     #[test]

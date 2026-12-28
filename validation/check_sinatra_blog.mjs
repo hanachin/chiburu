@@ -11,7 +11,8 @@ import {blogServices, createWorker} from "../examples/sinatra-blog/worker-runtim
 
 const release = resolve(process.argv[2]);
 const workerd = process.argv[3] === "--workerd";
-const reportPath = workerd ? undefined : process.argv[3];
+const sessions = process.argv[3] === "--sessions";
+const reportPath = workerd || sessions ? undefined : process.argv[3];
 let restore;
 const bytes = await readFile(join(release, "app.wasm"));
 let counters, startup, resetShared;
@@ -56,14 +57,20 @@ async function createSqliteHarness() {
   const env = {ACCESS_AUD: "blog", ADMIN_ORIGIN: origin, DB};
   const diagnostics = [];
   const services = blogServices(message => diagnostics.push(message));
-  const worker = createWorker(await instantiate(wasm, {services}));
+  const app = await instantiate(wasm, {services});
+  const session = sessions ? {sessionSecret: "fixture-only-".repeat(6)} : {};
+  const worker = createWorker(sessions ? {
+    fetch(request, options) {
+      return app.fetch(request, {...options, bindings: {...options.bindings, ...session}});
+    },
+  } : app);
   return {
     origin,
     diagnostics,
     failD1() { d1Unavailable = true; },
     async fetchApp(request, fields = {}, accessIdentity) {
       if (!resetShared) counters = undefined;
-      const app = await instantiate(wasm, {services, databases: {DB}, accessIdentity});
+      const app = await instantiate(wasm, {services, databases: {DB}, accessIdentity, ...session});
       return app.fetch(request, {fields});
     },
     fetch: (url, options, authenticated) => worker.fetch(new Request(url, options), env, authenticated ? editor : {}),
@@ -77,12 +84,13 @@ const harness = workerd
   : await createSqliteHarness();
 const {origin} = harness;
 let count = 0;
-async function request(path, status, {method = "GET", ctx = {}, form, from = origin, contentType = "application/x-www-form-urlencoded"} = {}) {
+async function request(path, status, {method = "GET", ctx = {}, form, cookie, from = origin, contentType = "application/x-www-form-urlencoded"} = {}) {
   const options = {method, redirect: "manual"};
   if (form !== undefined) {
     options.headers = {origin: from, "content-type": contentType};
     options.body = form;
   }
+  if (cookie) options.headers = {...options.headers, cookie};
   if (resetShared) resetShared(counters);
   else counters = undefined;
   let response;
@@ -164,7 +172,20 @@ try {
   await post("slug=bad&title=%ZZ&body=C", 400);
   await post("slug=bad&title=A&title[]=B&body=C", 400);
   assert.equal((await harness.first("SELECT count(*) AS n FROM posts")).n, 2);
-  assert.equal((await post(fields, 303)).headers.get("location"), origin + "/articles/new-post");
+  const published = await post(fields, 303);
+  assert.equal(published.headers.get("location"), origin + "/articles/new-post");
+  if (sessions) {
+    const cookie = ({headers}) => {
+      const value = headers.get("set-cookie");
+      assert.ok(value);
+      return value.split(";")[0];
+    };
+    const article = "/articles/new-post";
+    assert.doesNotMatch((await request(article, 200)).text, /Article published/);
+    const first = await request(article, 200, {cookie: cookie(published)});
+    assert.match(first.text, /<p>Article published<\/p>/);
+    assert.doesNotMatch((await request(article, 200, {cookie: cookie(first)})).text, /Article published/);
+  }
   await post(fields, 409);
   const stored = await harness.first("SELECT title,body FROM posts WHERE slug=?", "new-post");
   assert.deepEqual({...stored}, {title: "沖縄 & <Ruby>", body: "A+B <本文>"});

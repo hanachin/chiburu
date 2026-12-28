@@ -411,10 +411,18 @@ impl Pass {
     }
 
     pub(crate) fn learn(&mut self, demand: &crate::projection_reads::Demand) -> Result<(), Failure> {
+        self.learn_binding(demand)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    // The failed private call has already rolled back its body. Only the
+    // retried call needs this extra input. Shared cells and environment
+    // contracts use learn() above because earlier users may depend on them.
+    pub(crate) fn learn_binding(&mut self, demand: &crate::projection_reads::Demand) -> Result<(), Failure> {
         self.fields.learn(demand)?;
         self.projection_retries += 1;
         self.revision += 1;
-        self.dirty = true;
         Ok(())
     }
 
@@ -428,10 +436,14 @@ impl Pass {
         self.selected.contains(&record)
     }
 
-    pub(crate) fn select(&mut self, record: u64) {
-        if self.selected.insert(record) {
+    // A completed inline call is already valid. A later call can choose a
+    // private binding boundary with a different projection, checked against
+    // that receiver and keyed by its graph. Neither choice changes earlier
+    // callers. Keep the revision for dependency checks and discovery.
+    pub(crate) fn select_binding(&mut self, record: u64, capture: &crate::projection_reads::Capture) {
+        let changed = self.fields.observe_binding(record, capture);
+        if self.selected.insert(record) || changed {
             self.revision += 1;
-            self.dirty = true;
         }
     }
 
@@ -481,7 +493,6 @@ impl Pass {
         if self.admitted.insert(record) {
             self.revision += 1;
             self.local_admissions += 1;
-            self.dirty = true;
         }
     }
 }
@@ -780,12 +791,12 @@ mod tests {
         let mut pass = Pass::default();
         let budget = Failure::Budget("limit".into());
         assert!(!pass.budget(&budget));
-        pass.select(7);
+        pass.expand_environment(7, &std::collections::BTreeMap::from([("k".into(), (false, None))]));
         assert!(pass.budget(&budget));
         pass.begin();
         assert!(!pass.budget(&budget));
         pass.admit(7);
-        assert!(pass.budget(&budget));
+        assert!(!pass.budget(&budget));
         pass.begin();
         pass.admit(7);
         assert!(!pass.budget(&budget));

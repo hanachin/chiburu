@@ -218,7 +218,7 @@ fn prepare<'a>(
     if compact {
         let (placement, placed) = placement::place(fields, expressions, records)?;
         report.expression_placement = Some(placement);
-        report.temporary_transport = crate::wasm_temporaries::localize_application(fields, placed);
+        report.temporary_transport = crate::wasm_temporaries::transport(fields, true, placed)?;
     }
     if release_global_markers {
         crate::wasm_compact::release_globals::mark(fields)?;

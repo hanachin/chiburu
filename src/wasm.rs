@@ -4387,6 +4387,7 @@ fn lower_with_facts<'a>(
  {wit_output_functions}
  (memory (export "memory") {pages} 1024)
  (global $heap (mut i32) (i32.const {start}))
+ (global $request_floor i32 (i32.const {start}))
  (global $table i32 (i32.const {table}))
  (global $reply_parts i32 (i32.const {reply_parts}))
  (global $used (mut i32) (i32.const 0))
@@ -4431,7 +4432,7 @@ fn lower_with_facts<'a>(
   (global.set $used (i32.const 1))
   (if (i32.gt_u (local.get $n)(i32.const 1048576))(then (return (i32.const 1)(i32.const 0)(i32.const 0))))
   (if (i32.or (i32.gt_u (local.get $p){capacity})(i32.gt_u (local.get $n)(i32.sub {capacity}(local.get $p))))(then unreachable))
-  (if (i32.lt_u (local.get $p)(i32.const {start}))(then (return (i32.const 1)(i32.const 0)(i32.const 0))))
+  (if (i32.lt_u (local.get $p)(global.get $request_floor))(then (return (i32.const 1)(i32.const 0)(i32.const 0))))
   (if (i32.eqz (call $validate (local.get $p)(local.get $n)))(then (return (i32.const 1)(i32.const 0)(i32.const 0))))
   {saved_array_initializers}
   (call $n{root}))

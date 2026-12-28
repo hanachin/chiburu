@@ -108,7 +108,7 @@ mod tests {
             speculative.learn(&Demand { record: 17, function: 0, argument: None, path: key.clone(),
                 writable: true, domain: None, token: Rc::new(()) }).unwrap();
             speculative.field_domains.get_mut(&17).unwrap().insert(key.clone(), Some(new));
-            speculative.select(17);
+            speculative.select_binding(17, &crate::projection_reads::Capture::summary());
             if !same_tags { speculative.binding_error_shapes.push(Shape::Alternatives(Vec::new())); }
             verified.include_projection_hints(&speculative);
             assert_eq!(verified.fields.paths(17).next(), Some(&key));

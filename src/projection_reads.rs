@@ -53,6 +53,17 @@ impl Contracts {
         self.writes.get(&record).into_iter().flatten()
     }
 
+    // Writes are also registered as accesses in Capture. The assignment
+    // target travels back as a result. Its old value is needed only if the
+    // isolated body actually reads it before assignment.
+    pub(crate) fn observe_binding(&mut self, record: u64, capture: &Capture) -> bool {
+        let mut changed = self.observe_writes(record, &capture.writes);
+        for path in capture.reads.difference(&capture.writes) {
+            changed |= self.reads.entry(record).or_default().insert(path.clone());
+        }
+        changed
+    }
+
     pub(crate) fn observe_writes(&mut self, record: u64, writes: &BTreeSet<Path>) -> bool {
         let previous = self.writes.entry(record).or_default();
         let size = previous.len();

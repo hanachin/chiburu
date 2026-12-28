@@ -237,6 +237,30 @@ impl RequestPaths {
     }
 }
 
+/// Two mutually exclusive callers of a shared continuation can still
+/// execute its body at most once per request. Prove that at join points
+/// before allocating caches, then propagate the proof through the callees
+/// that only this activation can reach.
+pub(super) fn shared_activations(fields: &[ModuleField<'_>], graph: &Graph<'_>, owned: &[bool], once: &mut [bool]) {
+    let mut joins: Vec<_> = graph.functions.iter().enumerate().filter_map(|(id, f)| {
+        (owned[id] && !once[id] && f.callers.iter().any(|&p| p != f.callers[0])).then_some(id)
+    }).collect();
+    if joins.is_empty() { return; }
+    let Some(mut paths) = RequestPaths::new(fields, graph, owned, once) else { return };
+    paths.prepare_once(graph, joins.clone());
+    joins.retain(|&id| paths.at_most_once(graph, id));
+    for &id in &joins { once[id] = true; }
+    while let Some(id) = joins.pop() {
+        let f = &graph.functions[id];
+        for &child in f.exclusive(body(fields, f), graph) {
+            if owned[child] && !once[child] && graph.functions[child].callers.iter().all(|&p| p == id) {
+                once[child] = true;
+                joins.push(child);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

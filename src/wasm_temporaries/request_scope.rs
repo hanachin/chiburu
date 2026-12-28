@@ -94,6 +94,30 @@ mod tests {
     use wast::{core::ModuleKind, parser, Wat};
 
     #[test]
+    fn a_shared_successor_can_own_its_writers_without_threading_state_through_both_callers() {
+        let source = r#"(module
+            (global $used (mut i32) (i32.const 0))
+            (global $slot (mut i32) (i32.const 0))
+            (func $a (global.set $slot (i32.const 4)))
+            (func $b (global.set $slot (i32.add (global.get $slot) (i32.const 1))))
+            (func $shared (result i32) (call $a) (call $b) (global.get $slot))
+            (func $left (result i32) (call $shared))
+            (func $right (result i32) (call $shared))
+            (func (export "wit_call") (param i32) (result i32 i32 i32)
+                (if (global.get $used) (then (return (i32.const 1) (i32.const 0) (i32.const 0))))
+                (global.set $used (i32.const 1))
+                (if (result i32) (local.get 0) (then (call $left)) (else (call $right)))
+                (i32.const 0) (i32.const 0)))"#;
+        let buffer = parser::ParseBuffer::new(source).unwrap();
+        let mut wat = parser::parse::<Wat>(&buffer).unwrap();
+        let Wat::Module(module) = &mut wat else { unreachable!() };
+        let ModuleKind::Text(fields) = &mut module.kind else { unreachable!() };
+        let report = super::super::localize_application(fields, None);
+        assert_eq!((report.request_slots, report.added_parameters, report.forwarded_arguments), (1, 2, 2));
+        wasmparser::Validator::new().validate_all(&wat.encode().unwrap()).unwrap();
+    }
+
+    #[test]
     fn request_state_crosses_branches_returns_and_repeated_calls() {
         // The call can read its own previous write, including at a loop
         // backedge. A per-call zero-initialized local would lose this state.

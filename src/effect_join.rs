@@ -487,7 +487,7 @@ impl Boundary {
         let graph = Self::can_rejoin(m);
         if (!graph && !Self::can_suspend(m))
             || !matches!(instruction.op, Opcode::Send | Opcode::SendZero | Opcode::SendSelf | Opcode::SendSelfZero
-                | Opcode::SendBlock | Opcode::SendSelfBlock)
+                | Opcode::SendBlock | Opcode::SendSelfBlock | Opcode::Super)
             || !graph && instruction.args.get(2).is_some_and(|encoded| *encoded >= 16)
             || !frame.flow.valid
             || !frame.flow.context_known
@@ -533,6 +533,20 @@ impl Boundary {
             return None;
         }
         m.native_admission.borrow().extended_continuation_joins.as_ref()?;
+        // Different exceptions may be rescued to the same value. Collect
+        // normal exits before the caller tests it, even when the receiver
+        // and arguments are private objects and the guard only supplies a
+        // literal fallback. Unrescued exceptions bypass this appointment.
+        if m.at_entry() && Self::can_rejoin(m)
+            && m.records.get(&call.rid).is_some_and(|record| !record.catch_handlers.is_empty())
+            && m.stack.last().is_some_and(|caller| caller.record.instructions.get(caller.pc + 1)
+                .is_some_and(|next| crate::flow::conditional(&next.op)
+                    && next.args.first().copied() == Some(call.destination as i64)))
+        {
+            let mut boundary = Self::dispatch(m, plan, stop)?;
+            boundary.extended = true;
+            return Some(boundary);
+        }
         if let Some(target) = Self::guarded_successor(m, stop) {
             return Self::capture(m, plan, target, Kind::Dispatch, true);
         }
@@ -693,10 +707,15 @@ impl Boundary {
             // edge returns early, they can meet at this successor.
             let mut pcs = paths.iter().map(|(_, m)| m.stack.last().unwrap().pc);
             let tested = pcs.clone().find(|&pc| pc != origin)?;
-            if pcs.clone().any(|pc| pc == origin) && pcs.all(|pc| pc == origin || pc == tested) {
+            // Prefer the common successor. An appointment at the literal
+            // fallback alone lets a still-dynamic truthy arm bypass the
+            // join and expand the rest of the caller independently.
+            if let Some(join) = crate::block_flow::meeting(&frame.flow, origin, false) {
+                join
+            } else if pcs.clone().any(|pc| pc == origin) && pcs.all(|pc| pc == origin || pc == tested) {
                 tested
             } else {
-                crate::block_flow::meeting(&frame.flow, origin, false)?
+                return None;
             }
         } else {
             crate::continuation_demand::next(paths)?
@@ -855,6 +874,71 @@ impl Boundary {
         })
     }
 
+    // When a runtime Hash has an empty fallback, choose the same mutable
+    // representation on that edge. A local identity can be replaced only
+    // before it has escaped the single live register. Keep the allocation
+    // speculative until the entire continuation passes the ordinary proof.
+    fn empty_hash_input(&self, m: &mut Machine) -> Option<crate::runtime_hashes::Allocation> {
+        let registers = &m.stack.last()?.registers;
+        for (index, value) in registers.iter().enumerate() {
+            let Value::Local(id) = *value else { continue };
+            if id < self.state.next_id || m.state.frozen.contains(&id) { continue; }
+            let Ok(o) = m.state.object(value) else { continue };
+            if o.kind != "Hash" || o.class != "Hash" || !o.pairs.is_empty() || !o.data.is_empty()
+                || !o.ivars.is_empty() || o.default != Value::Nil || !o.site.is_empty() || o.hash_indexed
+            { continue; }
+            let Some(regions) = self.arrivals.iter().find_map(|(_, arm)| {
+                let peer = arm.stack.last()?.registers.get(index)?;
+                let (regions, _) = crate::value_join::represented_collection(&arm.expressions.borrow(), peer, Types::HASH)?;
+                Some(regions)
+            }) else { continue };
+            let values = regions.whole.values(Types::HASH)?;
+            let private = std::collections::HashSet::from([value.clone()]);
+            m.stack.last_mut()?.registers[index] = Value::Nil;
+            if !crate::concrete_exception_phi::unobserved_from(m, &private, &crate::handler_flow::continuation_roots(m)) {
+                m.stack.last_mut()?.registers[index] = Value::Local(id);
+                return None;
+            }
+            let (event, hash) = crate::runtime_hashes::collection_slot(m, Types::HASH, Some(values));
+            m.expressions.borrow_mut().set_heap_regions(&hash, crate::heap_regions::Regions::wide(regions.whole));
+            m.state.heap.remove(&id);
+            m.stack.last_mut()?.registers[index] = hash;
+            return Some(crate::runtime_hashes::Allocation::Hash {
+                event, pairs: vec![], types: Types::HASH, frozen: false,
+            });
+        }
+        None
+    }
+
+    // An assignment to a required input can shadow the original field
+    // on just one edge. Compare the bindings as values, without losing
+    // the original reference held by a caller or an ensure clause.
+    fn input_columns(&self) -> Vec<Value> {
+        let first = &self.arrivals[0].1;
+        if !first.at_entry() || self.arrivals[1..].iter().all(|(_, m)| m.state.env.ptr_eq(&first.state.env))
+            || self.arrivals.iter().any(|(_, m)| crate::request_environment::cleared(m))
+        {
+            return vec![];
+        }
+        let arena = first.expressions.borrow();
+        arena.required_request_fields.iter().filter_map(|name| {
+            let key = Value::text(std::str::from_utf8(name).ok()?);
+            let prior = first.state.env.get(&key);
+            let mut different = false;
+            for (_, m) in &self.arrivals {
+                let value = m.state.env.get(&key);
+                different |= value != prior;
+                match (value, m.state.env_presence.get(&key)) {
+                    (None, None) => {}
+                    (Some(value), Some(Value::Bool(true))) if expr::types(value) == Some(Types::BYTES)
+                        && crate::value_join::stored_string(&arena, value) => {}
+                    _ => return None,
+                }
+            }
+            different.then_some(key)
+        }).collect()
+    }
+
     /// Paths with ordered effects can still have the same caller-visible
     /// store. Abstract the incoming scalar values at their common successor.
     fn share_caller_state(
@@ -864,6 +948,8 @@ impl Boundary {
         if self.arrivals.len() < 2 { return; }
         let mut scan = crate::reference_scan::Scan::default();
         let mut groups: Vec<Vec<(usize, Machine)>> = Vec::new();
+        let mut allocations = std::collections::HashMap::new();
+        let fields = if matches!(projection, Projection::Continuation(..)) { self.input_columns() } else { vec![] };
         let observations = if matches!(projection, Projection::Continuation(..)) {
             crate::continuation_demand::observations::columns(&self.arrivals)
         } else { vec![] };
@@ -885,6 +971,19 @@ impl Boundary {
                     }
                 },
             };
+            if matches!(projection, Projection::Continuation(..)) && self.extended_joins.is_some()
+                && m.at_entry()
+            {
+                if let Some(allocation) = self.empty_hash_input(&mut m) { allocations.insert(index, allocation); }
+            }
+            // Only the projected copies have extra columns. Remove them
+            // before exposing the joined frame to the interpreter.
+            for key in &fields {
+                let Value::Bytes(bytes) = key else { unreachable!() };
+                let value = crate::request_environment::value(&m, bytes);
+                m.state.bind_env(key.clone(), Value::Nil, true);
+                m.stack.last_mut().unwrap().registers.push(value);
+            }
             m.state.escaped_bytes = self.state.escaped_bytes.clone();
             if let Some(group) = groups.iter_mut().find(|group| {
                 let first = &group[0].1;
@@ -943,6 +1042,17 @@ impl Boundary {
             if !same || matches!(projection, Projection::Continuation(..)) {
                 self.record_extended_join(true);
             }
+            // Residual nodes are topologically ordered. Reserve the
+            // edge stores before allocating their common successor.
+            for (index, _) in &group {
+                if let Some(allocation) = allocations.remove(index) {
+                    let edge = &mut self.arrivals[*index].0;
+                    let next = plan.push(Node::Response);
+                    let action = crate::runtime_hashes::Action::Materialize { allocations: vec![allocation] };
+                    plan.nodes[edge.0 as usize] = Node::IteratorHash { action: action.into(), next };
+                    *edge = next;
+                }
+            }
             let target = plan.push(Node::Response);
             for (column, (index, _)) in group.iter().enumerate() {
                 let (edge, incoming) = &self.arrivals[*index];
@@ -954,6 +1064,10 @@ impl Boundary {
                     None => Node::Jump(target),
                 };
                 shared[*index] = true;
+            }
+            for key in fields.iter().rev() {
+                let value = joined.stack.last_mut().unwrap().registers.pop().unwrap();
+                joined.state.bind_env(key.clone(), value, true);
             }
             joined.flush().expect("shared caller frame");
             let reason = match (projection, same) {
@@ -1412,6 +1526,69 @@ mod tests {
     }
 
     #[test]
+    fn required_input_can_follow_the_edge_but_deletion_stays_distinct() {
+        let (entry, _) = dispatch_caller();
+        let key = Value::text("ORIGINAL");
+        entry.expressions.borrow_mut().required_request_fields.extend(
+            [b"ORIGINAL".to_vec(), b"NEW".to_vec()]);
+        let other = crate::request_environment::value(&entry, b"NEW");
+        for present in [true, false] {
+            let mut plan = Plan::default();
+            let mut cut = Boundary::capture(&entry, &plan, 1, Kind::Graph, true).unwrap();
+            for replaced in [true, false] {
+                let mut arm = entry.clone();
+                arm.stack[0].pc = 1;
+                if replaced {
+                    arm.state.bind_env(key.clone(), if present { other.clone() } else { Value::Nil }, present);
+                }
+                cut.suspend(plan.push(Node::Response), arm);
+            }
+            let mut work = vec![];
+            cut.resume(&mut plan, &mut work, &mut None);
+            assert_eq!(work.len(), if present { 1 } else { 2 });
+            if present {
+                let merged = &work[0].1;
+                assert_eq!(merged.stack[0].registers.len(), entry.stack[0].registers.len());
+                let Value::Dynamic { id, .. } = &merged.state.env[&key] else { panic!() };
+                assert!(matches!(merged.expressions.borrow().nodes[id.0 as usize], Expr::HandlerValue { .. }));
+            }
+        }
+    }
+
+    #[test]
+    fn a_fresh_empty_fallback_can_share_a_represented_hash_but_not_an_alias() {
+        for alias in [false, true] {
+            let (entry, _) = dispatch_caller();
+            let mut plan = Plan::default();
+            let mut cut = Boundary::capture(&entry, &plan, 1, Kind::Graph, true).unwrap();
+            let mut decoded = entry.clone();
+            let (_, hash) = crate::runtime_hashes::collection_slot(&mut decoded, Types::HASH, Some(Types::OPTIONAL_BYTES));
+            let regions = crate::heap_regions::Regions::decoded_tree(Types::OPTIONAL_BYTES, Types::BYTES);
+            decoded.expressions.borrow_mut().set_heap_regions(&hash, regions);
+            decoded.stack[0].pc = 1;
+            decoded.stack[0].registers[1] = hash;
+            let mut fallback = entry.clone();
+            let (empty, state) = fallback.state.allocate("Hash", "Hash", Default::default(), vec![]);
+            fallback.state = state;
+            fallback.stack[0].pc = 1;
+            fallback.stack[0].registers[1] = empty.clone();
+            if alias {
+                fallback.state.bind_env(Value::text("other"), empty, true);
+            }
+            cut.suspend(plan.push(Node::Response), decoded);
+            let edge = plan.push(Node::Response);
+            cut.suspend(edge, fallback);
+            let mut work = vec![];
+            cut.resume(&mut plan, &mut work, &mut None);
+            assert_eq!(work.len(), if alias { 2 } else { 1 });
+            assert_eq!(matches!(&plan.nodes[edge.0 as usize], Node::IteratorHash { action, .. }
+                if matches!(&**action, Action::Materialize { .. })), !alias);
+            plan.root = Some(edge);
+            crate::residual_cfg::Graph::application(&plan).unwrap();
+        }
+    }
+
+    #[test]
     fn predicate_exits_collect_after_guarded_call_before_following_send() {
         use serde_json::json;
         let (entry, _) = dispatch_caller_with_tail(vec![
@@ -1569,7 +1746,7 @@ mod tests {
         assert_eq!(discard(&boundary, &arm, &mut uses).aliases, arm.state.aliases);
 
         arm.materialize(&Value::Saved(2)).unwrap();
-        let nodes = [Node::RegionExit(0)];
+        let nodes = [Node::RackEncode { success: NodeId(1), failure: NodeId(2), invalid_name: NodeId(3) }];
         let mut uses = JoinUses::new(&nodes, &entry);
         assert_eq!(discard(&boundary, &arm, &mut uses).aliases, arm.state.aliases);
         let other = saved_caller();
@@ -2064,6 +2241,29 @@ mod tests {
         assert_eq!(work.len(), 2);
         assert!(work.iter().any(|(_, arm)| later.arrived(arm)));
         assert!(work.iter().any(|(_, arm)| arm.stack[0].pc == 1));
+    }
+
+    #[test]
+    fn a_known_fallback_and_an_unknown_predicate_meet_after_the_fallback() {
+        use serde_json::json;
+        let (entry, _) = dispatch_caller_with_tail(vec![
+            json!({"pc": 1, "op": "JMPIF", "args": [1, 1]}),
+            json!({"pc": 2, "op": "HASH", "args": [1, 0]}),
+            json!({"pc": 3, "op": "RETURN", "args": [1]}),
+        ]);
+        let mut plan = Plan::default();
+        let mut cut = Boundary::dispatch(&entry, &plan, None).unwrap();
+        let input = entry.expressions.borrow_mut().fresh(Expr::Field(b"field".to_vec()), Types::OPTIONAL_BYTES);
+        for flag in [input, Value::Nil] {
+            let mut arm = entry.clone();
+            arm.stack[0].pc = 1;
+            arm.stack[0].registers[1] = flag;
+            cut.suspend(plan.push(Node::Response), arm);
+        }
+        let mut work = vec![];
+        let later = cut.resume(&mut plan, &mut work, &mut None).unwrap();
+        assert_eq!(later.target, 3);
+        assert_eq!(work.len(), 2);
     }
 
     #[test]

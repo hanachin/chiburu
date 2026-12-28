@@ -17,6 +17,7 @@ mod request_paths;
 pub(crate) mod request_scope;
 mod saved_results;
 mod status_paths;
+mod transfer;
 mod updates;
 use updates::{Analysis, Edits};
 
@@ -41,6 +42,7 @@ pub(crate) struct Report {
     memo_shared_path_guards_removed: usize,
     memo_adjacent_calls_reused: usize,
     request_slots: usize,
+    transfer_words: usize,
     flow_slots: usize,
     flow_arguments: usize,
     flow_results: usize,
@@ -266,6 +268,8 @@ struct Transfers {
     params: Vec<usize>,
     results: Vec<usize>,
     request_results: Vec<usize>,
+    input_tail: Vec<usize>,
+    output_tail: Vec<usize>,
     removed_instructions: HashSet<usize>,
 }
 
@@ -485,7 +489,7 @@ fn request_activations(
 
 #[cfg(test)]
 pub(crate) fn localize(fields: &mut Vec<ModuleField<'_>>) -> Report {
-    transport(fields, false, None)
+    transport(fields, false, None).unwrap()
 }
 
 pub(crate) struct Placed<'a> {
@@ -495,16 +499,17 @@ pub(crate) struct Placed<'a> {
     once: Vec<bool>,
 }
 
+#[cfg(test)]
 pub(crate) fn localize_application<'a>(fields: &mut Vec<ModuleField<'a>>, initial: Option<Placed<'a>>) -> Report {
-    transport(fields, true, initial)
+    transport(fields, true, initial).unwrap()
 }
 
-fn transport<'a>(fields: &mut Vec<ModuleField<'a>>, generated: bool, initial: Option<Placed<'a>>) -> Report {
+pub(crate) fn transport<'a>(fields: &mut Vec<ModuleField<'a>>, generated: bool, initial: Option<Placed<'a>>) -> Result<Report, String> {
     let mut report = Report::default();
     let (mut graph, cyclic, mut initial) = if let Some(placed) = initial {
         (placed.graph, placed.cyclic, Some((placed.owned, placed.once)))
     } else {
-        let Some(graph) = Graph::new(fields) else { return report };
+        let Some(graph) = Graph::new(fields) else { return Ok(report) };
         let cyclic = recursive(&graph.functions);
         (graph, cyclic, None)
     };
@@ -541,6 +546,11 @@ fn transport<'a>(fields: &mut Vec<ModuleField<'a>>, generated: bool, initial: Op
         report.memo_results_localized += shared_memos;
         edits.apply(&mut graph, fields);
         (request_owned, called_once, request_guard) = request_activations(fields, &graph, &cyclic);
+    }
+    // Memo rewrites can change the caller graph. Re-establish shared
+    // owners before choosing where each live request slot must travel.
+    if generated {
+        request_paths::shared_activations(fields, &graph, &request_owned, &mut called_once);
     }
     let mut by_owner = vec![Vec::new(); graph.functions.len()];
     for (id, slot) in graph.slots.iter().enumerate() {
@@ -658,9 +668,13 @@ fn transport<'a>(fields: &mut Vec<ModuleField<'a>>, generated: bool, initial: Op
         request_scope::transport(&graph, guard, &called_once, &mut plans, &mut promoted, &mut removed, &mut report);
     }
     if report.local_slots == 0 && report.unread_slots_removed == 0 {
-        return report;
+        return Ok(report);
     }
 
+    let window = if generated {
+        transfer::Window::reserve(fields, &graph, &mut plans).ok_or("wide call exceeds available request memory")?
+    } else { transfer::Window::default() };
+    report.transfer_words = window.words;
     for (id, info) in graph.functions.iter().enumerate() {
         if getter[id].is_some() || (plans[id].locals.is_empty() && plans[id].params.is_empty()
             && plans[id].removed_instructions.is_empty()
@@ -674,7 +688,7 @@ fn transport<'a>(fields: &mut Vec<ModuleField<'a>>, generated: bool, initial: Op
         let FuncKind::Inline { locals, expression } = &mut function.kind else { unreachable!() };
         let plan = &plans[id];
         let mut wrapper = None;
-        if !plan.params.is_empty() || !plan.results.is_empty() {
+        if !plan.params.is_empty() || !plan.results.is_empty() || !plan.request_results.is_empty() || !plan.output_tail.is_empty() {
             let ty = function.ty.inline.get_or_insert_with(|| wast::core::FunctionType {
                 params: Box::new([]), results: Box::new([]),
             });
@@ -683,10 +697,10 @@ fn transport<'a>(fields: &mut Vec<ModuleField<'a>>, generated: bool, initial: Op
                 params.extend(plan.params.iter().map(|&slot| (Some(graph.slots[slot].name), None, ValType::I32)));
                 ty.params = params.into_boxed_slice();
             }
-            if !plan.results.is_empty() || !plan.request_results.is_empty() {
+            if !plan.results.is_empty() || !plan.request_results.is_empty() || !plan.output_tail.is_empty() {
                 let mut results = std::mem::take(&mut ty.results).into_vec();
                 results.extend(plan.results.iter().map(|_| ValType::I32));
-                if !plan.request_results.is_empty() {
+                if !plan.request_results.is_empty() || !plan.output_tail.is_empty() {
                     // A branch to the implicit function label carries the old
                     // tuple. Catch it in a block before appending the updates.
                     use wast::core::{BlockType, FunctionType, TypeUse};
@@ -706,6 +720,7 @@ fn transport<'a>(fields: &mut Vec<ModuleField<'a>>, generated: bool, initial: Op
         let instructions = std::mem::take(&mut expression.instrs).into_vec();
         let mut body = Vec::with_capacity(instructions.len());
         let wrapped = wrapper.is_some();
+        window.read(&mut body, &graph, &plan.input_tail);
         body.extend(wrapper);
         let mut depth = 0;
         for (position, mut instruction) in instructions.into_iter().enumerate() {
@@ -753,7 +768,9 @@ fn transport<'a>(fields: &mut Vec<ModuleField<'a>>, generated: bool, initial: Op
                             body.push(I::local_get(Index::Id(graph.slots[slot].name)));
                             report.forwarded_arguments += 1;
                         }
+                        window.write(&mut body, &graph, &plans[target].input_tail);
                         body.push(instruction);
+                        window.read(&mut body, &graph, &plans[target].output_tail);
                         body.extend(plans[target].results.iter().chain(&plans[target].request_results).rev()
                             .map(|&slot| I::local_set(Index::Id(graph.slots[slot].name))));
                         continue;
@@ -772,6 +789,7 @@ fn transport<'a>(fields: &mut Vec<ModuleField<'a>>, generated: bool, initial: Op
         body.extend(result_values());
         if wrapped {
             body.push(I::end(None));
+            window.write(&mut body, &graph, &plan.output_tail);
             body.extend(plan.request_results.iter().map(|&slot| I::local_get(Index::Id(graph.slots[slot].name))));
         }
         if !plan.locals.is_empty() {
@@ -798,7 +816,7 @@ fn transport<'a>(fields: &mut Vec<ModuleField<'a>>, generated: bool, initial: Op
     }
     let mut disposition = removed.into_iter();
     fields.retain(|_| !disposition.next().unwrap());
-    report
+    Ok(report)
 }
 
 #[cfg(test)]

@@ -763,6 +763,93 @@ module StaticCoreProfileChecks
     APP
   end
 
+  # The second call must see the first write even when it raises.
+  def self.check_projected_writer
+    cases = [['/one', 'two'], ['/沖縄', ''], ['/ok', 'too long'], ['/ab', 'x']]
+    StaticRackChecks.compare('projected-writer', cases, oracle: :cruby, body: <<~'RUBY') do |manifest|
+      class Writer
+        attr_reader :value
+
+        def initialize(open)
+          @open = open
+          @value = 'old'
+        end
+
+        def store(x)
+          raise ArgumentError if !@open || x.bytesize > 5
+          @value = x.b
+        end
+      end
+
+      def call(env)
+        writer = Writer.new(true)
+        begin
+          writer.store(env['PATH_INFO'])
+          writer.store(env['QUERY_STRING'])
+          writer.store(env['PATH_INFO'])
+        rescue ArgumentError
+          return [400, {}, [writer.value]]
+        end
+        [200, {}, [writer.value]]
+      end
+    RUBY
+      admission = manifest.fetch('native_admission')
+      raise 'missing private projection' unless admission.fetch('local_admissions').positive?
+      raise 'expected one pass with all writer inputs' unless admission.fetch('passes') == 1 &&
+        admission.fetch('projection_retries').zero?
+    end
+  end
+
+  def self.check_restored_input
+    cases = [['', ''], ['/a', 'ok'], ['/x', ''], ['/a', '/x']]
+    fields = {required_request_fields: %w[PATH_INFO QUERY_STRING], request_fields_utf8: true}
+    StaticRackChecks.compare('restored-input', cases, oracle: :cruby,
+                             environment: {'CHIBURU_BUILD_OPTIONS' => JSON.generate(fields)}, body: <<~'RUBY')
+      def use(env)
+        value = env['PATH_INFO']
+        raise ArgumentError if value == '/x'
+        'result=' + value
+      end
+
+      def with_input(env)
+        original = env['PATH_INFO']
+        env['PATH_INFO'] = env['QUERY_STRING'] unless original.empty?
+        use(env)
+      rescue ArgumentError
+        'invalid'
+      ensure
+        env['PATH_INFO'] = original
+      end
+
+      def call(env)
+        value = with_input(env)
+        [200, {}, [value, env['PATH_INFO']]]
+      end
+    RUBY
+  end
+
+  def self.check_rescued_hash
+    cases = ['{', '{}', 'true', '{"note":"abc"}', 'null', '42'].map { |json| ['/', json] }
+    StaticRackChecks.compare('rescued-hash', cases, oracle: :cruby, release_adapter: true, body: <<~'RUBY')
+      require 'json'
+
+      class Reader
+        def read(input)
+          record = JSON.parse(input)
+          record if record.is_a?(Hash)
+        rescue JSON::ParserError
+          nil
+        end
+      end
+
+      def call(env)
+        data = Reader.new.read(env['QUERY_STRING']) || {}
+        data["ok"] = "seen"
+        [200, {}, [data.delete("note").to_s, data["ok"]]]
+      end
+    RUBY
+  end
+
   # Multiple continuations reach the one send in format_item.
   def self.check_repeated_reader
     StaticRackChecks.compare('collection-reader', [['alpha,OK',''],['plain',''],['a,,b',''],['あ,い','']], oracle: :cruby, body: <<~'APP') do |manifest|
@@ -890,6 +977,9 @@ module StaticCoreProfileChecks
     check_string_conversion
     check_return_string_fields
     check_repeated_reader
+    check_projected_writer
+    check_restored_input
+    check_rescued_hash
     check_conditional_array_replacement
     check_key_delegation
     check_callback_recursion

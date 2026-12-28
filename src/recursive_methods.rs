@@ -1986,7 +1986,7 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
             m.native_admission.borrow_mut().preflights += 1;
             match invoke_with(m, call, Target::Instance(projection, binding, kind, value, fields)) {
                 Err(Failure::NeedProjection(demand)) if demand.record == call.rid => {
-                    m.native_admission.borrow_mut().learn(&demand)?;
+                    m.native_admission.borrow_mut().learn_binding(&demand)?;
                     if demand.writable {
                         return Ok(None);
                     }
