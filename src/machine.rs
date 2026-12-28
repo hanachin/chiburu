@@ -3603,52 +3603,58 @@ impl Machine {
                 use crate::expr::{PureOp, Types};
                 let mut value = reg(q[1] as usize)?;
                 let index = q[2] as usize;
-                if let Some(step) = crate::runtime_hashes::array_ref(self, &value, index as i64, dest)? {
-                    return Ok(step);
-                }
-                if let Value::Local(id) = value {
-                    if self.iterator_append_target == Some(id) {
-                        return Err("iterator collector read needs a carried prefix".into());
-                    }
-                    if let Some(array) = self.state.runtime_arrays.get(&id) {
-                        value = array.clone();
-                    }
-                }
-                Some(match &value {
-                    Value::Local(_) if self.state.object(&value)?.kind == "Array" => self
-                        .state
-                        .object(&value)?
-                        .data
-                        .get(index)
-                        .cloned()
-                        .unwrap_or(Value::Nil),
-                    Value::Saved(id) if self.world.objects[id]["kind"] == "Array" => {
-                        let elements = self.world.objects[id]["elements"]
-                            .as_array()
-                            .ok_or("saved Array elements")?;
-                        elements
-                            .get(index)
-                            .map(|element| self.world.decode(element))
-                            .transpose()?
-                            .unwrap_or(Value::Nil)
-                    }
-                    Value::Dynamic { types, .. } if types.contains(Types::ARRAY) => {
-                        if !types.subset(Types::ARRAY.union(Types::NIL)) {
-                            return Err("mixed Array destructuring needs type refinement".into());
+                // AREF is a bytecode read. Unlike a Ruby send it has not
+                // spilled its registers. Reloading the frame here would lose
+                // both the source tuple and earlier assignment destinations.
+                if let Some(array) = crate::runtime_hashes::shared_array(self, &value) {
+                    let (item, read) = crate::runtime_hashes::array_read(self, array, Value::int(index as i64));
+                    effect = Some(read);
+                    Some(item)
+                } else {
+                    if let Value::Local(id) = value {
+                        if self.iterator_append_target == Some(id) {
+                            return Err("iterator collector read needs a carried prefix".into());
                         }
-                        let mut arena = self.expressions.borrow_mut();
-                        let (element, _) = arena
-                            .element(&value)
-                            .ok_or("runtime Array destructuring needs a known element type")?;
-                        arena.apply(
-                            PureOp::ArrayAt,
-                            vec![value, Value::int(index as i64)],
-                            element.union(Types::NIL),
-                        )
+                        if let Some(array) = self.state.runtime_arrays.get(&id) {
+                            value = array.clone();
+                        }
                     }
-                    _ if index == 0 => value,
-                    _ => Value::Nil,
-                })
+                    Some(match &value {
+                        Value::Local(_) if self.state.object(&value)?.kind == "Array" => self
+                            .state
+                            .object(&value)?
+                            .data
+                            .get(index)
+                            .cloned()
+                            .unwrap_or(Value::Nil),
+                        Value::Saved(id) if self.world.objects[id]["kind"] == "Array" => {
+                            let elements = self.world.objects[id]["elements"]
+                                .as_array()
+                                .ok_or("saved Array elements")?;
+                            elements
+                                .get(index)
+                                .map(|element| self.world.decode(element))
+                                .transpose()?
+                                .unwrap_or(Value::Nil)
+                        }
+                        Value::Dynamic { types, .. } if types.contains(Types::ARRAY) => {
+                            if !types.subset(Types::ARRAY.union(Types::NIL)) {
+                                return Err("mixed Array destructuring needs type refinement".into());
+                            }
+                            let mut arena = self.expressions.borrow_mut();
+                            let (element, _) = arena
+                                .element(&value)
+                                .ok_or("runtime Array destructuring needs a known element type")?;
+                            arena.apply(
+                                PureOp::ArrayAt,
+                                vec![value, Value::int(index as i64)],
+                                element.union(Types::NIL),
+                            )
+                        }
+                        _ if index == 0 => value,
+                        _ => Value::Nil,
+                    })
+                }
             }
             ArrayPost => {
                 let [_, pre, post] = q.as_ref() else { return Err("rest assignment operands".into()) };

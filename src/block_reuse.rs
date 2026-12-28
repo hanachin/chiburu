@@ -986,6 +986,27 @@ mod tests {
     }
 
     #[test]
+    fn destructuring_a_shared_result_retains_the_live_source_and_previous_elements() {
+        let mut m = machine(&[("AREF", vec![4, 1, 0]), ("MOVE", vec![2, 4]),
+            ("AREF", vec![4, 1, 1]), ("MOVE", vec![3, 4])]);
+        let array = m.expressions.borrow_mut().fresh(
+            crate::expr::Expr::HeapParameter { values: Types::BYTES }, Types::ARRAY,
+        );
+        // A native return writes the destination after restoring the caller.
+        m.stack[0].registers[1] = array.clone();
+        for index in 0..2 {
+            let Step::IteratorHash(crate::runtime_hashes::Action::ArrayAt { array: source, .. }) =
+                m.step().unwrap() else { panic!("expected an ordered Array read") };
+            assert_eq!(source, array);
+            assert_eq!(m.stack[0].registers[1], array);
+            assert!(matches!(m.step().unwrap(), Step::Continue));
+            assert_eq!(m.stack[0].registers[index + 2], m.stack[0].registers[4]);
+        }
+        assert!(matches!(m.stack[0].registers[2], Value::Dynamic { .. }));
+        assert_ne!(m.stack[0].registers[2], m.stack[0].registers[3]);
+    }
+
+    #[test]
     fn local_array_reads_preserve_references_and_leave_shared_reads_to_the_queue() {
         let rows = [("AREF", vec![4, 1, 0]), ("MOVE", vec![2, 4]),
             ("AREF", vec![4, 1, 5]), ("MOVE", vec![3, 4]), ("RETNIL", vec![])];

@@ -442,13 +442,7 @@ pub(crate) fn outline(
                 .then_some("outline_no_return")
         })
         .or_else(|| {
-            // Distinct exports can share a String, including a String stored
-            // inside an exported collection. Only provably identical columns
-            // are coalesced before lowering.
-            let references = columns.iter().map(|&index| &region.outputs[index]).filter(|output| {
-                output.types.contains(Types::BYTES) || output.collection.is_some()
-            });
-            (references.count() > 1).then_some("outline_instance_string_aliases")
+            (!region.independent_references(&columns)).then_some("outline_instance_string_aliases")
         });
     // A collection read can introduce analysis facts on the inline path.
     // Learn the field layout before discarding that path; the native body
@@ -909,6 +903,45 @@ impl Region<'_> {
             return None;
         }
         yes.iter().zip(no).map(|(y, n)| arena.select(test.clone(), y.value.clone(), n.value.clone()).ok()).collect()
+    }
+
+    // After coalescing identical columns, check the remaining identities on
+    // each edge. A different allocation site on one path cannot disambiguate
+    // aliases on another. A collection could contain any of the Strings.
+    fn independent_references(&self, columns: &[usize]) -> bool {
+        // The slot selected by a guard, or its encoding annotation, is not
+        // an allocation. Follow it to the constructor that owns the identity.
+        fn allocation<'a>(arena: &'a Expressions, mut value: &'a Value, first: usize) -> Option<crate::ids::ExprId> {
+            for _ in 0..64 {
+                let Value::Dynamic { id, .. } = value else { break };
+                if (id.0 as usize) < first { break; }
+                match &arena.nodes[id.0 as usize] {
+                    Expr::Snapshot { value: inner, .. } | Expr::Encoded { value: inner, .. }
+                    | Expr::KnownBytes { value: inner, .. } => value = inner,
+                    Expr::Copy { .. } | Expr::StringRange { .. }
+                    | Expr::Apply { op: PureOp::Slice, .. } => return Some(*id),
+                    _ => break,
+                }
+            }
+            None
+        }
+        let references = columns.iter().copied().filter(|&index| {
+            let output = &self.outputs[index];
+            output.types.contains(Types::BYTES) || output.collection.is_some()
+        });
+        if references.clone().nth(1).is_none() { return true; }
+        if references.clone().any(|i| self.outputs[i].collection.is_some() || self.outputs[i].decimal) {
+            return false;
+        }
+        let arena = self.caller.expressions.borrow();
+        self.normal_exits.iter().all(|(_, row)| {
+            let mut identities = std::collections::BTreeSet::new();
+            references.clone().all(|i| {
+                let value = &row[i].value;
+                *value == Value::Nil || allocation(&arena, value, self.first_expression)
+                    .is_some_and(|id| identities.insert(id))
+            })
+        })
     }
 
     fn columns(&mut self) -> (Vec<usize>, Vec<(usize, usize)>) {

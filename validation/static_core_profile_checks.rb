@@ -763,6 +763,88 @@ module StaticCoreProfileChecks
     APP
   end
 
+  # Multiple continuations reach the one send in format_item.
+  def self.check_repeated_reader
+    StaticRackChecks.compare('collection-reader', [['alpha,OK',''],['plain',''],['a,,b',''],['あ,い','']], oracle: :cruby, body: <<~'APP') do |manifest|
+      class Display
+        def initialize
+          @options = {prefix: "item ", separator: "/"}
+        end
+
+        def pair(parts)
+          first = parts[0].to_s
+          second = parts[1].to_s
+          prefix = @options[:prefix]
+          separator = @options[:separator]
+          [prefix + first, separator + second]
+        end
+
+        def item(parts)
+          first, second = pair(parts)
+          tail = parts[2].to_s
+          x = first.to_s + second.to_s
+          x = x + @options[:separator] + tail unless tail.empty?
+          x
+        end
+      end
+
+      def format_item(display, parts)
+        display.item(parts)
+      end
+
+      def call(env)
+        display = Display.new
+        parts = env['PATH_INFO'].to_s.split(',')
+        [200, {}, [
+          format_item(display, parts), format_item(display, parts), format_item(display, parts),
+          format_item(display, parts), format_item(display, parts), format_item(display, parts),
+          format_item(display, parts), format_item(display, parts), format_item(display, parts)
+        ]]
+      end
+    APP
+      functions = manifest.fetch('native_recursive_functions')
+      %w[item pair].each do |method|
+        unless functions.any? { |f| f['entry'].end_with?("##{method}") && f.dig('instance_projection', 'reads') == ['@options'] }
+          raise "expected a shared method for #{method}"
+        end
+      end
+    end
+  end
+
+  # A guarded slice keeps its source identity when the successful result
+  # is narrowed. Mutating the return must affect the field only on the
+  # path where both came from the very same allocation.
+  def self.check_return_string_fields
+    { 'separate' => 'input.byteslice(-1, 1) || raise(ArgumentError)',
+      'overlap' => 'input.start_with?("a") ? result : (input.byteslice(-1, 1) || raise(ArgumentError))' }.each do |name, field|
+      StaticRackChecks.compare("string-outputs-#{name}", [['abc', ''], ['xyz', ''], ['x', '']],
+                               oracle: :cruby, body: <<~APP) do |manifest|
+        class Parts
+          def cut(input)
+            result = input.byteslice(0, input.bytesize - 1) || raise(ArgumentError)
+            @last = #{field}
+            result
+          end
+
+          def last
+            @last
+          end
+        end
+
+        def call(env)
+          parts = Parts.new
+          left = parts.cut(env['PATH_INFO'].to_s)
+          left << "!"
+          [200, {}, [left, "/", parts.last]]
+        end
+      APP
+        counts = manifest.fetch('continuation_boundary_diagnostics').fetch('counts')
+        expected = name == 'separate' ? 'Joined:outlined_instance_binding' : 'KeepSeparate:outline_instance_string_aliases'
+        raise "missing #{expected} for #{name}" unless counts.fetch(expected, 0).positive?
+      end
+    end
+  end
+
   def self.check_string_conversion
     StaticRackChecks.compare('derived-string', [['EXAMPLE', ''], ['hello  ', ''], ['', '']],
                              oracle: :cruby, body: <<~'APP') do |manifest|
@@ -806,6 +888,8 @@ module StaticCoreProfileChecks
     check_delegated_array_read
     check_delegated_collection
     check_string_conversion
+    check_return_string_fields
+    check_repeated_reader
     check_conditional_array_replacement
     check_key_delegation
     check_callback_recursion

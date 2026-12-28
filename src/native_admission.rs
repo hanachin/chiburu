@@ -21,6 +21,7 @@ pub(crate) struct Pass {
     pub(crate) producer_site_hints: Option<Rc<Cell<usize>>>,
     pub(crate) inlined_producer_sites: BTreeSet<ProducerSite>,
     observed_recursive_inputs: BTreeSet<ProducerSite>,
+    pub(crate) continuation_sites: crate::projection_reads::callees::Sites,
     pub(crate) hash_merge_budget: Option<(usize, Rc<Cell<usize>>)>,
     pub(crate) hash_copy_domains: BTreeMap<crate::runtime_hashes::CopySite, crate::expr::Types>,
     pub(crate) shared_saved_arrays: BTreeSet<u64>,
@@ -240,6 +241,7 @@ impl Pass {
     pub(crate) fn begin(&mut self) {
         self.graph_replay = None;
         self.observed_recursive_inputs.clear();
+        self.continuation_sites.begin_pass();
         self.dirty = false;
         self.value_producers_used = false;
         self.environment_projections_used = false;

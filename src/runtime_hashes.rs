@@ -1467,14 +1467,9 @@ pub(crate) fn destructure(
     (operands, Action::HandlerValues { event, values: reads })
 }
 
-pub(crate) fn array_ref(
-    m: &mut Machine,
-    receiver: &Value,
-    index: i64,
-    destination: usize,
-) -> Result<Option<Step>, Failure> {
-    let Some(array) = shared_array(m, receiver) else { return Ok(None) };
-    array_at(m, array, Value::int(index), destination)
+pub(crate) fn array_read(m: &mut Machine, array: Value, index: Value) -> (Value, Action) {
+    let (event, value) = array_read_slot(m, &array, Some(&index));
+    (value, Action::ArrayAt { event, array, index })
 }
 
 fn detect(
@@ -1500,8 +1495,8 @@ fn array_at(
     index: Value,
     destination: usize,
 ) -> Result<Option<Step>, Failure> {
-    let (event, value) = array_read_slot(m, &array, Some(&index));
-    crate::arrays::returning_with_action(m, value, destination, Some(Action::ArrayAt { event, array, index }))
+    let (value, read) = array_read(m, array, index);
+    crate::arrays::returning_with_action(m, value, destination, Some(read))
 }
 
 pub(crate) fn array_send(

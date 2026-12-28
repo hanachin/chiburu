@@ -202,6 +202,61 @@ fn profitable(sites: usize, decisions: usize, operands: usize) -> bool {
     sites.saturating_sub(1) * decisions >= BOUNDARY_COST + sites * operands
 }
 
+/// A single source send can be reached with many different continuations.
+/// Count analysis work, not runtime invocations. Keep profitable sites as
+/// hints across discovery passes, never their arguments or inferred facts.
+#[derive(Default, Clone, Debug)]
+pub(crate) struct Sites {
+    counts: BTreeMap<crate::native_admission::ProducerSite, usize>,
+    shared: BTreeSet<crate::native_admission::ProducerSite>,
+}
+
+impl Sites {
+    pub(crate) fn begin_pass(&mut self) {
+        self.counts.clear();
+    }
+
+    fn observe(&mut self, site: crate::native_admission::ProducerSite, work: usize, inputs: usize) -> bool {
+        if self.shared.contains(&site) { return true; }
+        let count = self.counts.entry(site).or_default();
+        *count += 1;
+        if !profitable(*count, work, inputs) { return false; }
+        self.shared.insert(site);
+        true
+    }
+}
+
+/// Include calls on a local receiver whose collection input already has
+/// storage or can be promoted by argument binding. A send may split into
+/// normal and exceptional successors. This only schedules a probe.
+/// Projection still proves every access.
+pub(crate) fn repeated_reader(m: &Machine, call: &Call, record: &Record) -> bool {
+    let Some(caller) = m.stack.last() else { return false };
+    let [arg] = call.args.as_slice() else { return false };
+    let collection = match arg {
+        Value::Local(_) => m.state.object(arg).is_ok_and(|object|
+            object.kind == object.class && matches!(object.kind.as_str(), "Hash" | "Array")),
+        Value::Dynamic { types, .. } => matches!(*types, crate::expr::Types::HASH | crate::expr::Types::ARRAY),
+        _ => false,
+    };
+    if !collection {
+        return false;
+    }
+    let mut fields = 0;
+    let mut work = 0;
+    for ins in &record.instructions {
+        match ins.op {
+            Opcode::GetIvar => fields += 1,
+            Opcode::Send | Opcode::SendZero | Opcode::SendSelf | Opcode::SendSelfZero => work += 1,
+            _ if flow::conditional(&ins.op) => work += 1,
+            _ => {}
+        }
+    }
+    let inputs = 2 + fields;
+    fields > 0 && work > inputs && m.native_admission.borrow_mut().continuation_sites
+        .observe((caller.record.id, caller.pc, call.rid), work, inputs)
+}
+
 pub(crate) struct Inputs {
     receiver: BTreeSet<Path>,
     arguments: ArgumentReads,
@@ -334,6 +389,21 @@ mod tests {
         assert_eq!(sites(&record, &flow, "work", &[Some(7)], 1), 2);
         record.instructions[2].args = [4, 2].into();
         assert_eq!(sites(&record, &flow, "work", &[None], 1), 2);
+    }
+
+    #[test]
+    fn repeated_work_is_local_to_a_send_and_its_selected_method() {
+        let mut sites = Sites::default();
+        let site = (1, 4, 7);
+        assert!(!sites.observe(site, 48, 3));
+        sites.begin_pass();
+        assert!(!sites.observe(site, 48, 3));
+        assert!(!sites.observe((1, 5, 7), 48, 3));
+        assert!(!sites.observe((1, 4, 8), 48, 3));
+        assert!(sites.observe(site, 48, 3));
+        sites.begin_pass();
+        assert!(sites.observe(site, 48, 3));
+        assert!(!sites.observe((1, 5, 7), 48, 3));
     }
 
     #[test]

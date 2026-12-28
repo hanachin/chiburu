@@ -1295,7 +1295,11 @@ pub(crate) fn projected_field(m: &Machine, input: &Value) -> Option<(Kind, Value
         // join. Pass its runtime tag just as for a direct argument.
         match arena.encoding(&value) {
             Some(encoding) => Kind::ProjectedBytes { types, encoding, valid: arena.known_valid(&value) },
-            None if arena.shared_string_retags && crate::value_join::stored_string(&arena, &value) =>
+            // An earlier call may have exposed a String that started as a
+            // private expression. Its header now carries the current encoding,
+            // just as for a direct argument or an existing heap slot.
+            None if arena.shared_string_retags && (crate::value_join::stored_string(&arena, &value)
+                || arena.may_alias_retagged_string(&value)) =>
                 Kind::BytesWithRuntimeEncoding { types, valid: arena.known_valid(&value), non_binary: false },
             None => return None,
         }
@@ -1604,7 +1608,10 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
             || ins.op == Opcode::Send && matches!(ins.args.as_ref(), [_, method, 1]
                 if record.symbols.get(*method as usize).is_some_and(|s| s == "[]")));
     let delegated = delegated || reader;
-    let projected = eligible && (delegated || inputs.is_some() || receiver.is_some_and(|object| {
+    let repeated = eligible && receiver.is_some() && !writes_receiver && inputs.is_none()
+        && m.native_frame.is_none() && m.array_callback_depth == 0
+        && crate::projection_reads::callees::repeated_reader(m, call, record);
+    let projected = eligible && (delegated || repeated || inputs.is_some() || receiver.is_some_and(|object| {
         Projection::array_result(m, call, record, object)
             || record.instructions.iter()
                 .filter(|ins| ins.op == Opcode::GetIvar)
@@ -4469,6 +4476,25 @@ mod tests {
         assert!(matches!(&kinds[0], Kind::Exception(Argument {
             status: Some(0), shape: Shape::Alternatives(cases), ..
         }) if cases.len() == 2));
+    }
+
+    #[test]
+    fn repeated_field_projection_keeps_the_escaped_string_and_its_live_tag() {
+        let world = crate::world::World::new(serde_json::json!({
+            "classes": {}, "methods": {}, "ireps": [], "objects": []
+        })).unwrap();
+        let machine = Machine::new(world).unwrap();
+        let value = {
+            let mut arena = machine.expressions.borrow_mut();
+            arena.shared_string_retags = true;
+            arena.fresh_copy(Value::text("item"))
+        };
+        let (kind, first) = projected_field(&machine, &value).unwrap();
+        assert!(matches!(kind, Kind::ProjectedBytes { encoding: Encoding::Utf8, .. }));
+        machine.expressions.borrow_mut().note_string_escape(&first);
+        let (kind, second) = projected_field(&machine, &value).unwrap();
+        assert!(matches!(kind, Kind::BytesWithRuntimeEncoding { types: Types::BYTES, .. }));
+        assert_eq!(first, second);
     }
 
     #[test]
