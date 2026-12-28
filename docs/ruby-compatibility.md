@@ -4,6 +4,8 @@
 
 Chiburu supports basic features of mruby 4.1.1, including Array, Hash, String, blocks, and exceptions. Build your application to check the behavior of the gems and standard libraries it uses.
 
+When the Rack application loads, each Ruby::Box starts with its own empty `ARGV`. The global `$*` refers to the same array. Reading or changing it leaves the builder’s command-line arguments untouched.
+
 During initialization, `eval`, `Binding#eval`, `class_eval`, and `module_eval` can define methods and constants. Request handlers can call the saved methods, procs, and lambdas in Wasm. Static AOT can also compile a known string of instance method definitions passed to `class_eval` or `module_eval`. Wasm cannot compile request input as Ruby or run a loaded C extension directly. See [the example and limits of generating methods](mruby.md#generate-methods-during-initialization).
 
 In a method defined during initialization, `defined?(foo)` can find a private method on `self`. The explicit form `defined?(self.foo)` returns `nil` for that private method. Neither form calls `foo`. A missing method with a dynamic response hook can still prevent compilation.
@@ -67,11 +69,32 @@ Trimming recognizes ASCII space and the characters from `\t` through `\r` at bot
 
 The [compatibility checks](../validation/js-strings/check.mjs) pass the same inputs as JS strings and as byte sequences and compare the results.
 
+Static AOT can compile interpolated regular expressions when the pattern and its options are known during analysis. For example, given `LOWER = /[a-z]+/`, the expression `/\A#{LOWER}\.test\z/i` matches `a.TEST` and rejects `A.test`. The nested pattern keeps its own case sensitivity. A pattern supplied by the request cannot be precompiled.
+
 ### HTML escaping
 
 Ruby 4 ships Ruby implementations in `erb/util.rb` and `cgi/escape.rb` for environments without their optional C extensions. Chiburu raises `LoadError` at these two standard library import sites so it can compile the libraries' own Ruby implementations. Direct application requires and project files with the same feature names keep their usual resolution.
 
 `rake check:erb_views` compares the output of `ERB::Util.html_escape`, `ERB::Util.h`, `CGI.escapeHTML` and `Rack::Utils.escape_html` with CRuby. ERB's `<%= ... %>` does not escape automatically. The [blog example](../examples/sinatra-blog/README.md#erb-views) validates URL path segments separately from escaping values for HTML.
+
+## Request clocks
+
+`Process.clock_gettime(Process::CLOCK_MONOTONIC)` reads the host's `performance.now()`.
+`Process::CLOCK_REALTIME` reads `Date.now()`. Each call reads the clock at run time.
+A block that closes a response body can retain the start time. A Worker clock may
+stay constant between I/O events. Changing units cannot increase its resolution.
+
+- The default unit is `:float_second`. Other units are `:float_millisecond`,
+  `:float_microsecond`, `:second`, `:millisecond` and `:microsecond`. Use
+  `:nanosecond` only for monotonic ticks within the runtime integer range.
+  The clock ID and unit must be known during analysis.
+- Floating-point times keep their binary64 representation across calls.
+  Supported operations include arithmetic and comparisons with another
+  reading or a numeric literal, conversion to integers, and fixed-point
+  formatting such as `sprintf('%.4f', stop - start)`.
+- `Process.pid` returns the virtual process ID `1` for logging. It cannot
+  identify a request. Each request has an isolated RubyState with a single
+  running fiber, so `Monitor.new.synchronize` executes the block in that state.
 
 ## Rack environment
 
@@ -80,6 +103,25 @@ Ruby 4 ships Ruby implementations in `erb/util.rb` and `cgi/escape.rb` for envir
 `env.fetch(key)` distinguishes a missing key from a stored `nil` or `false`. On a miss, the block receives the key. Without a block, Rack returns the supplied default or raises `KeyError`.
 
 Static AOT supports `ENV["literal"]` for public settings supplied in `capture.environment`. Reads return frozen strings or `nil` for missing names. These settings enter the build snapshot. Worker secrets and process environment variables are never imported automatically.
+
+### Sinatra Classic
+
+Use `require 'sinatra'` and top-level route methods such as `get`, then
+`run Sinatra::Application` in `config.ru`. Set `capture.environment` in
+the [build options](app.md) to the following object.
+
+```json
+{"APP_ENV": "production", "RACK_ENV": "production"}
+```
+
+This runs Classic with Sinatra's production defaults. When the response
+body closes, `Rack::CommonLogger` writes the access log to `rack.errors`.
+It uses the monotonic clock described above to measure elapsed time.
+
+Sinatra selects development when both variables are absent. Chiburu
+does not change the environment or the allowed hosts automatically.
+The default development stack and its source-level exception page
+are outside the supported configuration.
 
 ## Web Crypto and OpenSSL
 

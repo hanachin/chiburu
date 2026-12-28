@@ -226,3 +226,122 @@ pub(crate) fn send(
     drop(arena);
     crate::arrays::returning(m, result, destination)
 }
+
+// Parse a positional format once. Only the operations, never literal bytes
+// from the application, become Ruby source. A single join checks encoding
+// compatibility without forking the continuation after every append.
+pub(crate) fn positional(
+    m: &mut Machine,
+    owner: &str,
+    receiver: &Value,
+    name: &str,
+    args: &[Value],
+    implicit: bool,
+    destination: usize,
+) -> Result<Option<Step>, Failure> {
+    if !matches!(name, "format" | "sprintf") || args.len() < 3 || args.len() > 32 || !m.building_graph() {
+        return Ok(None);
+    }
+    let format = m.materialize(&args[0])?;
+    let Some((bytes, expr::Encoding::Utf8)) = m.expressions.borrow().literal_content(&format) else {
+        return Ok(None);
+    };
+    if bytes.len() > 1024 || !bytes.is_ascii() {
+        return Ok(None);
+    }
+    let mut items = Vec::new();
+    let mut fields = Vec::new();
+    let mut at = 0;
+    let mut index = 1;
+    while at < bytes.len() {
+        if bytes[at] != b'%' {
+            let start = at;
+            while at < bytes.len() && bytes[at] != b'%' {
+                at += 1;
+            }
+            fields.push(format!("v[{}]", items.len()));
+            items.push(Value::Bytes(bytes[start..at].to_vec().into()));
+            continue;
+        }
+        at += 1;
+        let zero = bytes.get(at) == Some(&b'0');
+        at += usize::from(zero);
+        let width = if let Some(b'1'..=b'9') = bytes.get(at) {
+            at += 1;
+            bytes[at - 1] - b'0'
+        } else {
+            0
+        };
+        let precision = if bytes.get(at) == Some(&b'.') {
+            if !bytes.get(at + 1).is_some_and(u8::is_ascii_digit) {
+                return Ok(None);
+            }
+            at += 2;
+            i64::from(bytes[at - 1] - b'0')
+        } else {
+            -1
+        };
+        let Some(&kind) = bytes.get(at) else { return Ok(None) };
+        let Some(item) = args.get(index) else { return Ok(None) };
+        let item = m.materialize(item)?;
+        let i = items.len();
+        let conversion = match kind {
+            b's' if expr::types(&item)
+                .is_some_and(|ty| ty.subset(Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL))) =>
+            {
+                format!("v[{i}].to_s")
+            }
+            b'd' if precision == -1
+                && (expr::types(&item) == Some(Types::INT)
+                    || m.expressions.borrow().literal_bytes(&item).is_some()
+                    || crate::conversions::decimal_spelling(m, &item)) =>
+            {
+                format!("Integer(v[{i}])")
+            }
+            b'f' if matches!(&item, Value::Record(tag, _) if tag.as_ref() == crate::process_clock::BINARY64) => {
+                format!("Float(v[{i}])")
+            }
+            _ => return Ok(None),
+        };
+        items.push(item);
+        fields.push(if kind == b's' && width == 0 && precision == -1 {
+            conversion
+        } else if kind == b'd' && width == 0 && precision == -1 {
+            format!("{conversion}.to_s")
+        } else {
+            format!("__vm_format_field({conversion},{kind},{width},{precision},{})", if zero { 8 } else { 0 })
+        });
+        at += 1;
+        index += 1;
+    }
+    if index != args.len()
+        || !crate::host_delegation::intrinsics(
+            m,
+            &[
+                ("String", &["dup", "getbyte", "byteslice", "bytesize", "<<", "to_s"]),
+                ("Array", &["[]", "join", "length"]),
+                ("NilClass", &["to_s"]),
+                ("Integer", &["to_s"]),
+            ],
+            false,
+        )
+        || !crate::host_delegation::intrinsics(m, &[(owner, &["__sprintf", "__vm_format_field"])], true)
+        || verify(m, owner, name, implicit).is_err()
+    {
+        return Ok(None);
+    }
+    let source = format!("def __sprintf(v)\n[{}].join\nend\n", fields.join(","));
+    let rid = crate::generated_code::helper(m, "Object", &source)?;
+    let (array, state) = m.state.allocate("Array", "Array", Default::default(), items);
+    m.state = state;
+    Ok(Some(Step::Call(crate::machine::Call {
+        rid,
+        receiver: receiver.clone(),
+        args: vec![array],
+        closure: Value::Nil,
+        block: Value::Nil,
+        entry: Some("Object#__sprintf".into()),
+        keywords: vec![],
+        destination,
+    })))
+}

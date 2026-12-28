@@ -10,6 +10,11 @@ module ::NativeRiteRuntime
   extend self
   BOX = Ruby::Box.current
   BOX_FEATURES = $LOADED_FEATURES
+  # Ruby::Box shares the process argument array. A Rack application has
+  # no command line, and must not see or consume the builder's arguments.
+  Object.send(:remove_const, :ARGV)
+  Object.const_set(:ARGV, [])
+  ARGUMENTS = ::ARGV
   attr_accessor :app
 
   @loaded = {}
@@ -92,6 +97,14 @@ module ::NativeRiteRuntime
   REPLACE_FIELDS = Array.instance_method(:replace)
   EACH = Array.instance_method(:each)
   PAIRS = Hash.instance_method(:each_pair)
+  PROCESS_MODULE = ::Process
+  PROCESS_PID = PROCESS_MODULE.method(:pid)
+  CLOCK_GETTIME = PROCESS_MODULE.method(:clock_gettime)
+  CLOCK_IDS = {CLOCK_MONOTONIC: ::Process::CLOCK_MONOTONIC, CLOCK_REALTIME: ::Process::CLOCK_REALTIME}.freeze
+  MONITOR_CLASS = defined?(::Monitor) && ::Monitor
+  MONITOR_METHODS = %i[initialize enter exit synchronize].to_h do |key|
+    [key, MONITOR_CLASS&.instance_method(key)]
+  end
   FIBER_CLASS = ::Fiber
   FIBER_CURRENT = FIBER_CLASS.method(:current)
   WEAK_MAP = ObjectSpace::WeakMap
@@ -447,6 +460,17 @@ module ::NativeRiteRuntime
       ref.call(FIBER_CLASS)
       FIBER_CURRENT.call
     end
+    # Preserve the platform's clock IDs only with their original API. A
+    # replacement method or module must go through guest dispatch.
+    clock = CONST_DEFINED.bind_call(Object, :Process, false) && !AUTOLOAD.bind_call(Object, :Process, false) &&
+            PROCESS_MODULE.equal?(CONST_GET.bind_call(Object, :Process, false)) &&
+            (METHOD.bind_call(PROCESS_MODULE, :clock_gettime) rescue nil) == CLOCK_GETTIME &&
+            CLOCK_IDS.all? { |key, id| CONST_DEFINED.bind_call(PROCESS_MODULE, key, false) &&
+              !AUTOLOAD.bind_call(PROCESS_MODULE, key, false) && id.equal?(CONST_GET.bind_call(PROCESS_MODULE, key, false)) }
+    if clock
+      names = (@constants[ref.call(PROCESS_MODULE)] ||= {})
+      CLOCK_IDS.each { |key, id| names[key] = ref.call(id) }
+    end
     queue.each do |obj|
       id = token(obj)
       type = TYPE.bind_call(obj)
@@ -458,7 +482,17 @@ module ::NativeRiteRuntime
       end
       case obj
       when Module
+        if clock && PROCESS_MODULE.equal?(obj)
+          node[:native_methods] = [:clock_gettime]
+          node[:native_methods] << :pid if (METHOD.bind_call(obj, :pid) rescue nil) == PROCESS_PID
+        end
         node[:native_methods] = [:current] if fiber && FIBER_CLASS.equal?(obj)
+        if MONITOR_CLASS && MONITOR_CLASS.equal?(obj) && MONITOR_METHODS.all? { |key, original|
+             (INSTANCE_METHOD.bind_call(obj, key) rescue nil) == original
+           }
+          node[:native_methods] = MONITOR_METHODS.keys
+          node[:monitor_core] = 'reentrant-lock-v1'
+        end
         node[:native_methods] = WEAK_METHODS if WEAK_MAP.equal?(obj)
         node[:name] = NAME.bind_call(obj)
         if @declared[obj] || node[:name] && @extension_roots.key?(node[:name].split('::',2).first)
@@ -913,13 +947,18 @@ module ::NativeRiteRuntime
     [rest,*suffix,*Array.new(post-suffix.size)]
   end
 
-  def bind_args(r,args,kw,blk,strict,mid,spec)
+  # ARGARY (implicit super) reads the method's argument vector too.
+  # Keep a converted positional options hash in that vector.
+  def append_options(args,kw,mid)
+    args + [@ruby2[mid] ? Hash.ruby2_keywords_hash(kw) : kw]
+  end
+
+  def bind_args(r,args,kw,blk,strict,spec)
     req = spec >> 18 & 31
     opt = spec >> 13 & 31
     rest = spec >> 12 & 1
     post = spec >> 7 & 31
     keys = spec & 126 != 0
-    args = args + [@ruby2[mid] ? Hash.ruby2_keywords_hash(kw) : kw] if !kw.empty? && !keys
     args = args.first if !strict && args.size == 1 && Array === args.first && req+opt+post+rest > 1
     n = args.size - req - post
     if strict && (n < 0 || (rest.zero? && n > opt))

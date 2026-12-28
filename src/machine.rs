@@ -1535,6 +1535,16 @@ impl Machine {
             }
         }
         if block == Value::Nil && keywords.is_empty() {
+            if let Some(step) = crate::decimal_format::positional(
+                self, &class, &receiver, name, &args, implicit, destination,
+            )? {
+                return Ok(step);
+            }
+            if let Some(step) = crate::process_clock::send(
+                self, &class, &receiver, name, &args, implicit, destination,
+            )? {
+                return Ok(step);
+            }
             if let Some(step) =
                 crate::time_clock::send(self, &receiver, name, &args, implicit, destination)?
             {
@@ -1559,6 +1569,21 @@ impl Machine {
             )? {
                 return Ok(step);
             }
+        }
+        // A RubyState has a single running fiber, including across host
+        // suspension. No competing caller can acquire this reentrant lock.
+        // Invoke the original block so returns and exceptions unwind normally.
+        if class == "Monitor" && name == "synchronize"
+            && self.world.classes[&class]["monitor_core"] == "reentrant-lock-v1"
+            && self.state.object(&receiver).is_ok_and(|o| o.kind == "OpaqueMonitor")
+        {
+            if !args.is_empty() || !keywords.is_empty() {
+                return Err(Failure::Ruby(Value::error("ArgumentError")));
+            }
+            if block == Value::Nil {
+                return Err(Failure::Ruby(Value::error("LocalJumpError")));
+            }
+            return self.call(block, "call", vec![], Value::Nil, false, vec![], destination);
         }
         if (class == "Proc" || matches!(receiver, Value::Block { .. }))
             && matches!(name, "call" | "[]" | "yield" | "===")
@@ -1902,6 +1927,22 @@ impl Machine {
                 return Err(Failure::Ruby(Value::error_with_message(
                     "TypeError", Value::text("compared with non class/module"),
                 )));
+            }
+            // The guest has one virtual process. Never expose the build
+            // process ID or depend on a Node-specific global in a Worker.
+            if target.as_ref() == "Process" && name == "pid" && found.is_none()
+                && args.is_empty() && keywords.is_empty() && block == Value::Nil
+                && self.world.classes["Process"]["native_methods"].as_array()
+                    .is_some_and(|entries| entries.iter().any(|e| e == "pid"))
+            {
+                crate::dynamic::verify(self, &class, name, implicit)?;
+                return crate::arrays::returning(self, Value::int(1), destination)?
+                    .ok_or("Process.pid continuation".into());
+            }
+            if target.as_ref() == "Process" && name == "clock_gettime" && found.is_none()
+                && block == Value::Nil && keywords.is_empty()
+            {
+                return crate::process_clock::read(self, &class, &args, implicit, destination);
             }
             if target.as_ref() == "Fiber" && name == "current" && found.is_none()
                 && args.is_empty() && block == Value::Nil && keywords.is_empty()

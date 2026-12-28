@@ -2,6 +2,436 @@
   "operations": [
     {
       "params": {
+        "input": {
+          "kind": "list",
+          "args": [
+            {
+              "kind": "u8"
+            }
+          ]
+        },
+        "pattern": {
+          "kind": "list",
+          "args": [
+            {
+              "kind": "u8"
+            }
+          ]
+        },
+        "replacement": {
+          "kind": "list",
+          "args": [
+            {
+              "kind": "u8"
+            }
+          ]
+        }
+      },
+      "result": {
+        "kind": "result",
+        "args": [
+          {
+            "kind": "record",
+            "fields": {
+              "output": {
+                "kind": "list",
+                "args": [
+                  {
+                    "kind": "u8"
+                  }
+                ]
+              },
+              "first": {
+                "kind": "s64"
+              },
+              "last": {
+                "kind": "s64"
+              }
+            }
+          },
+          {
+            "kind": "string"
+          }
+        ]
+      },
+      "interface": "character-class",
+      "name": "replace-line-prefix",
+      "class": "Regexp",
+      "ruby_name": "replace_line_prefix",
+      "module": "chiburu:characters/character-class@0.1.0+typed-buffer-core-v2+18fe8817b0b7e08e6fe83d39",
+      "adapter": "character-class.mjs",
+      "factory": "createCharacterClassService",
+      "binding": "characters",
+      "async": false
+    },
+    {
+      "params": {
+        "input": {
+          "kind": "list",
+          "args": [
+            {
+              "kind": "u8"
+            }
+          ]
+        },
+        "binary": {
+          "kind": "bool"
+        },
+        "category": {
+          "kind": "string"
+        },
+        "negate": {
+          "kind": "bool"
+        },
+        "prefix": {
+          "kind": "string"
+        },
+        "suffix": {
+          "kind": "string"
+        },
+        "upper": {
+          "kind": "bool"
+        },
+        "width": {
+          "kind": "u8"
+        }
+      },
+      "result": {
+        "kind": "result",
+        "args": [
+          {
+            "kind": "record",
+            "fields": {
+              "output": {
+                "kind": "list",
+                "args": [
+                  {
+                    "kind": "u8"
+                  }
+                ]
+              },
+              "first": {
+                "kind": "s64"
+              },
+              "last": {
+                "kind": "s64"
+              }
+            }
+          },
+          {
+            "kind": "string"
+          }
+        ]
+      },
+      "interface": "character-class",
+      "name": "format-ordinals",
+      "class": "Regexp",
+      "ruby_name": "format_ordinals",
+      "module": "chiburu:characters/character-class@0.1.0+typed-buffer-core-v2+18fe8817b0b7e08e6fe83d39",
+      "adapter": "character-class.mjs",
+      "factory": "createCharacterClassService",
+      "binding": "characters",
+      "async": false
+    },
+    {
+      "params": {
+        "seconds": {
+          "kind": "s64"
+        },
+        "offset": {
+          "kind": "s64"
+        },
+        "format": {
+          "kind": "string"
+        },
+        "months": {
+          "kind": "string"
+        }
+      },
+      "result": {
+        "kind": "result",
+        "args": [
+          {
+            "kind": "string"
+          },
+          {
+            "kind": "string"
+          }
+        ]
+      },
+      "interface": "process-clock",
+      "name": "calendar",
+      "class": "Process",
+      "ruby_name": "calendar",
+      "module": "chiburu:process/process-clock@0.1.0+typed-buffer-core-v2+86a4bb358f6701ab69142da0",
+      "adapter": "process-clock.mjs",
+      "factory": "createProcessClockService",
+      "binding": "processClock",
+      "async": false
+    },
+    {
+      "params": {
+        "realtime": {
+          "kind": "bool"
+        },
+        "scale": {
+          "kind": "u32"
+        }
+      },
+      "result": {
+        "kind": "result",
+        "args": [
+          {
+            "kind": "list",
+            "args": [
+              {
+                "kind": "u8"
+              }
+            ]
+          },
+          {
+            "kind": "string"
+          }
+        ]
+      },
+      "interface": "process-clock",
+      "name": "seconds",
+      "class": "Process",
+      "ruby_name": "seconds",
+      "module": "chiburu:process/process-clock@0.1.0+typed-buffer-core-v2+86a4bb358f6701ab69142da0",
+      "adapter": "process-clock.mjs",
+      "factory": "createProcessClockService",
+      "binding": "processClock",
+      "async": false
+    },
+    {
+      "params": {
+        "realtime": {
+          "kind": "bool"
+        },
+        "scale": {
+          "kind": "u32"
+        }
+      },
+      "result": {
+        "kind": "result",
+        "args": [
+          {
+            "kind": "s64"
+          },
+          {
+            "kind": "string"
+          }
+        ]
+      },
+      "interface": "process-clock",
+      "name": "ticks",
+      "class": "Process",
+      "ruby_name": "ticks",
+      "module": "chiburu:process/process-clock@0.1.0+typed-buffer-core-v2+86a4bb358f6701ab69142da0",
+      "adapter": "process-clock.mjs",
+      "factory": "createProcessClockService",
+      "binding": "processClock",
+      "async": false
+    },
+    {
+      "params": {
+        "op": {
+          "kind": "string"
+        },
+        "left": {
+          "kind": "list",
+          "args": [
+            {
+              "kind": "u8"
+            }
+          ]
+        },
+        "right": {
+          "kind": "list",
+          "args": [
+            {
+              "kind": "u8"
+            }
+          ]
+        }
+      },
+      "result": {
+        "kind": "result",
+        "args": [
+          {
+            "kind": "list",
+            "args": [
+              {
+                "kind": "u8"
+              }
+            ]
+          },
+          {
+            "kind": "string"
+          }
+        ]
+      },
+      "interface": "process-clock",
+      "name": "calculate",
+      "class": "Process",
+      "ruby_name": "calculate",
+      "module": "chiburu:process/process-clock@0.1.0+typed-buffer-core-v2+86a4bb358f6701ab69142da0",
+      "adapter": "process-clock.mjs",
+      "factory": "createProcessClockService",
+      "binding": "processClock",
+      "async": false
+    },
+    {
+      "params": {
+        "op": {
+          "kind": "string"
+        },
+        "left": {
+          "kind": "list",
+          "args": [
+            {
+              "kind": "u8"
+            }
+          ]
+        },
+        "right": {
+          "kind": "list",
+          "args": [
+            {
+              "kind": "u8"
+            }
+          ]
+        }
+      },
+      "result": {
+        "kind": "result",
+        "args": [
+          {
+            "kind": "bool"
+          },
+          {
+            "kind": "string"
+          }
+        ]
+      },
+      "interface": "process-clock",
+      "name": "compare",
+      "class": "Process",
+      "ruby_name": "compare",
+      "module": "chiburu:process/process-clock@0.1.0+typed-buffer-core-v2+86a4bb358f6701ab69142da0",
+      "adapter": "process-clock.mjs",
+      "factory": "createProcessClockService",
+      "binding": "processClock",
+      "async": false
+    },
+    {
+      "params": {
+        "value": {
+          "kind": "list",
+          "args": [
+            {
+              "kind": "u8"
+            }
+          ]
+        }
+      },
+      "result": {
+        "kind": "result",
+        "args": [
+          {
+            "kind": "s64"
+          },
+          {
+            "kind": "string"
+          }
+        ]
+      },
+      "interface": "process-clock",
+      "name": "integer",
+      "class": "Process",
+      "ruby_name": "integer",
+      "module": "chiburu:process/process-clock@0.1.0+typed-buffer-core-v2+86a4bb358f6701ab69142da0",
+      "adapter": "process-clock.mjs",
+      "factory": "createProcessClockService",
+      "binding": "processClock",
+      "async": false
+    },
+    {
+      "params": {
+        "value": {
+          "kind": "list",
+          "args": [
+            {
+              "kind": "u8"
+            }
+          ]
+        },
+        "precision": {
+          "kind": "u32"
+        },
+        "width": {
+          "kind": "u32"
+        },
+        "flags": {
+          "kind": "u32"
+        }
+      },
+      "result": {
+        "kind": "result",
+        "args": [
+          {
+            "kind": "string"
+          },
+          {
+            "kind": "string"
+          }
+        ]
+      },
+      "interface": "process-clock",
+      "name": "fixed",
+      "class": "Process",
+      "ruby_name": "fixed",
+      "module": "chiburu:process/process-clock@0.1.0+typed-buffer-core-v2+86a4bb358f6701ab69142da0",
+      "adapter": "process-clock.mjs",
+      "factory": "createProcessClockService",
+      "binding": "processClock",
+      "async": false
+    },
+    {
+      "params": {
+        "value": {
+          "kind": "list",
+          "args": [
+            {
+              "kind": "u8"
+            }
+          ]
+        }
+      },
+      "result": {
+        "kind": "result",
+        "args": [
+          {
+            "kind": "string"
+          },
+          {
+            "kind": "string"
+          }
+        ]
+      },
+      "interface": "process-clock",
+      "name": "display",
+      "class": "Process",
+      "ruby_name": "display",
+      "module": "chiburu:process/process-clock@0.1.0+typed-buffer-core-v2+86a4bb358f6701ab69142da0",
+      "adapter": "process-clock.mjs",
+      "factory": "createProcessClockService",
+      "binding": "processClock",
+      "async": false
+    },
+    {
+      "params": {
         "database": {
           "kind": "string"
         },

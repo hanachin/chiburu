@@ -1901,7 +1901,10 @@ pub(crate) fn analyze_work(
                             continue;
                         }
                         if let Some(substitution) = substitution {
-                            if let Some(truth) =
+                            if substitution.defer_match(&success, destination) {
+                                substitution.resume(&mut success, destination)?;
+                                work.push((y, success));
+                            } else if let Some(truth) =
                                 crate::branch_facts::known(&success, &substitution.test)
                             {
                                 refine(

@@ -248,6 +248,7 @@ impl Value {
             Self::Bool(true) => "TrueClass",
             Self::Bool(false) => "FalseClass",
             Self::Record(kind, _) if kind.as_ref() == crate::opaque_identity::KIND => "Integer",
+            Self::Record(kind, _) if kind.as_ref() == crate::process_clock::BINARY64 => "Float",
             Self::Record(kind, _) if kind.as_ref() == crate::current_fiber::IDENTITY => "Fiber",
             Self::Integer(_) => "Integer",
             Self::Float(_) => "Float",

@@ -157,6 +157,42 @@ fn to_string(m: &mut Machine, value: Value) -> R<Value> {
         .ok_or_else(|| "String conversion needs a represented to_s body".into())
 }
 
+// Integer() is stricter than String#to_i. A decimal spelling from
+// Integer#to_s cannot contain a radix prefix, leading zeroes or junk.
+// A prefix retaining at least the sign and one digit keeps this property.
+pub(crate) fn decimal_spelling(m: &Machine, value: &Value) -> bool {
+    use crate::expr::{Expr, Expressions, PureOp};
+    fn proven(arena: &Expressions, value: &Value, budget: &mut usize) -> bool {
+        if *budget == 0 || arena.mutable_string_content(value) {
+            return false;
+        }
+        *budget -= 1;
+        let Value::Dynamic { id, .. } = value else {
+            let Value::Bytes(bytes) = value else { return false };
+            let Some(n) = std::str::from_utf8(bytes).ok().and_then(|s| s.parse::<i64>().ok()) else {
+                return false;
+            };
+            return (-(1i64 << 60)..(1i64 << 60)).contains(&n) && n.to_string().as_bytes() == bytes.as_slice();
+        };
+        match &arena.nodes[id.0 as usize] {
+            Expr::Apply { op: PureOp::ToString, args } => {
+                matches!(args.as_slice(), [arg] if expr::types(arg) == Some(Types::INT))
+            }
+            Expr::Copy { value } | Expr::Encoded { value, .. } | Expr::Snapshot { value, .. } => {
+                proven(arena, value, budget)
+            }
+            Expr::Select { yes, no, .. } => proven(arena, yes, budget) && proven(arena, no, budget),
+            Expr::StringRange { value, start, end, inclusive, .. } => {
+                *start == Value::int(0)
+                    && end.small().is_ok_and(|n| n >= if *inclusive { 1 } else { 2 })
+                    && proven(arena, value, budget)
+            }
+            _ => false,
+        }
+    }
+    proven(&m.expressions.borrow(), value, &mut 64)
+}
+
 fn to_integer(m: &mut Machine, value: Value, base: Option<&Value>) -> R<Value> {
     let radix = match base {
         None => 0,
@@ -170,6 +206,13 @@ fn to_integer(m: &mut Machine, value: Value, base: Option<&Value>) -> R<Value> {
         Some(_) => return Err("Integer conversion needs a known radix".into()),
     };
     if expr::types(&value) == Some(Types::BYTES) {
+        if matches!(radix, 0 | 10) && m.expressions.borrow().literal_bytes(&value).is_none()
+            && decimal_spelling(m, &value)
+        {
+            // Taking a prefix of an int61 spelling cannot increase its
+            // magnitude. This value is already exact, even across a join.
+            return Ok(m.expressions.borrow_mut().apply(expr::PureOp::ExactDecimal, vec![value], Types::INT));
+        }
         let bytes = known_bytes(m, &value)?;
         return integer(&bytes, radix)?.map(|number| Value::Integer(number.into()))
             .ok_or_else(|| invalid_number(m, &value, "number"));

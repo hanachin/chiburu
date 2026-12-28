@@ -226,16 +226,97 @@ fn now(m: &mut Machine, implicit: bool, destination: usize) -> Result<Option<Ste
     Ok(Some(Step::Host(call)))
 }
 
+// Use the captured month names, and the same offset lookup as the
+// normal facade. A literal format is data, never executable JS.
+fn calendar_fields(
+    m: &mut Machine,
+    receiver: &Value,
+    format: &Value,
+    dest: usize,
+) -> Result<Option<Step>, Failure> {
+    let Some(bytes) = m.expressions.borrow().literal_bytes(format) else { return Ok(None) };
+    if bytes.len() > 128 || !bytes.is_ascii() || !bytes.contains(&b'%') {
+        return Ok(None);
+    }
+    let mut fields = bytes.iter();
+    let mut names = false;
+    while let Some(c) = fields.next() {
+        if *c != b'%' {
+            continue;
+        }
+        match fields.next() {
+            Some(b'Y' | b'm' | b'd' | b'H' | b'M' | b'S' | b'z' | b'%') => {}
+            Some(b'b' | b'h') => names = true,
+            _ => return Ok(None),
+        }
+    }
+    if !verify(
+        m,
+        &[
+            ("Time", &["strftime", "__fields", "utc_offset", "__zone_text", "__pad"]),
+            (TIME_OWNER, &["__days"]),
+            ("String", &["__to_str", "size", "[]", "==", ">=", "<=", "include?", "+", "rjust"]),
+            ("Integer", &["div", "%", "to_s", "+", "-", "*", "<", "<=", "abs"]),
+            ("Array", &["[]"]),
+        ],
+    ) || !lexical(m, "Time#__fields", "Time")
+    {
+        return Ok(None);
+    }
+    let seconds = m.read_ivar(receiver, "@seconds")?;
+    let offset = m.read_ivar(receiver, "@offset")?;
+    let limit = i128::from(crate::timestamp_lower::CALENDAR_LIMIT);
+    if offset != Value::Nil
+        || !m
+            .expressions
+            .borrow()
+            .integer_interval(&seconds, 64)
+            .is_some_and(|(lo, hi)| lo >= -limit && hi <= limit)
+        || m.world.lookup(TIME_OWNER, "__local_offset", true, true, false, None)?.is_some()
+    {
+        return Ok(None);
+    }
+    let mut months = vec![];
+    if names {
+        let Some(rid) = m.world.snapshot["core_methods"]["Time#strftime"].as_u64() else { return Ok(None) };
+        let Ok(value) = m.world.resolve_constant(rid, "MONTHS", None) else { return Ok(None) };
+        let value = m.materialize(&value)?;
+        let Ok(items) = crate::saved::activation_collection(&m.state, &m.world, &value, "Array", true) else {
+            return Ok(None);
+        };
+        let entries = items.data.clone();
+        if entries.len() != 12 {
+            return Ok(None);
+        }
+        for item in entries {
+            let item = m.materialize(&item)?;
+            let Some(name) = m.expressions.borrow().literal_bytes(&item) else { return Ok(None) };
+            if !name.is_ascii() || name.len() < 3 {
+                return Ok(None);
+            }
+            months.extend_from_slice(&name[..3]);
+        }
+    }
+    let mut zone = primitive(m, "local-offset", std::slice::from_ref(&seconds), dest)?;
+    let args = [seconds, zone.result.clone(), format.clone(), Value::Bytes(months.into())];
+    let calendar =
+        host::prepare(m, &Value::Class("Process".into()), "__wit_calendar", &args, true, &Value::Nil, dest)?
+            .ok_or("missing calendar service")?;
+    zone.continue_with = Some(Box::new(host::ContinueWith::Host(calendar)));
+    Ok(Some(Step::Host(zone)))
+}
+
 fn format_time(
     m: &mut Machine,
     receiver: &Value,
     format: &Value,
     dest: usize,
 ) -> Result<Option<Step>, Failure> {
-    let separator = match m.expressions.borrow().literal_bytes(format).as_deref() {
+    let literal = m.expressions.borrow().literal_bytes(format);
+    let separator = match literal.as_deref() {
         Some(b"%Y-%m-%d %H:%M:%S") => b' ',
         Some(b"%Y-%m-%dT%H:%M:%S") => b'T',
-        _ => return Ok(None),
+        _ => return calendar_fields(m, receiver, format, dest),
     };
     if !matches!(receiver, Value::Local(_))
         || !verify(

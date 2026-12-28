@@ -304,7 +304,9 @@ module ChiburuPrototype
         value = case op
         when 'STOP','NOP' then return ''
         when 'ENTER'
-          line = "n=bind_args(r,args,kw,blk,strict,mid,#{a})"
+          line = +''
+          line << 'args=append_options(args,kw,mid) unless kw.empty?; ' if (a & 126).zero?
+          line << "n=bind_args(r,args,kw,blk,strict,#{a})"
           line << "; pc=#{@defaults.inspect}.fetch(n); next" if (a >> 13) & 31 > 0
           return line
         when 'KEY_P' then "kw.key?(#{key})"
@@ -367,7 +369,11 @@ module ChiburuPrototype
             return "@globals[#{name.dump}]=(#{name}=#{x})" if name.match?(/\A\$[a-zA-Z_]\w*\z/) && name != '$_'
             return "#{name}=#{x}"
           end
-          BACKREF.match?(name) ? "($~ = matches[0]; #{name})" : name
+          if name == '$*'
+            '::NativeRiteRuntime::ARGUMENTS'
+          else
+            BACKREF.match?(name) ? "($~ = matches[0]; #{name})" : name
+          end
         when 'GETUPVAR' then "up.fetch(#{c})[#{b}]"
         when 'SETUPVAR' then return "up.fetch(#{c})[#{b}]=#{x}"
         when 'OCLASS' then 'Object'

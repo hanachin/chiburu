@@ -201,6 +201,11 @@ namespace :check do
     RackRelease.compare_sinatra('rack-remote-token', fields + %w[HTTP_X_CSRF_TOKEN HTTP_SEC_FETCH_SITE])
   end
 
+  desc 'Compare Sinatra Classic production responses and access logs with CRuby'
+  task sinatra_classic: :compiler do
+    RackRelease.compare_sinatra('sinatra-classic', %w[CONTENT_TYPE CONTENT_LENGTH CHIBURU_URL_SCHEME])
+  end
+
   desc 'Compare a Sinatra regexp before filter on CRuby and Wasm'
   task sinatra_regexp_filter: :compiler do
     RackRelease.compare_sinatra('sinatra-regexp-filter', %w[CHIBURU_ACCESS_EMAIL CHIBURU_URL_SCHEME])

@@ -1223,6 +1223,21 @@ pub(crate) struct HostSubstitution {
 }
 
 impl HostSubstitution {
+    pub(crate) fn defer_match(&self, m: &Machine, dest: usize) -> bool {
+        matches!(&self.aggregate, Value::Record(tag, _) if tag.as_ref() == "substitution")
+            && (!self.bang || ignores_result(m, dest))
+    }
+
+    pub(crate) fn from_slots(
+        m: &Machine, receiver: &Value, regexp: &Value, bang: bool, aggregate: Value, encoding: Encoding,
+    ) -> Self {
+        let (_, test) = substitution_start(m, &aggregate);
+        Self {
+            test, receiver: receiver.clone(), regexp: regexp.clone(), bang, aggregate, encoding,
+            first_match: false,
+        }
+    }
+
     pub(crate) fn capture_error(&self, m: &mut Machine, error: &mut Value) -> Result<(), Failure> {
         if self.first_match {
             capture_substitution_error(m, error, self.bang, false)
@@ -1625,6 +1640,20 @@ pub(crate) fn table_substitute(
     if !matches!(name, "gsub" | "gsub!") || expr::types(receiver) != Some(Types::BYTES) {
         return Ok(None);
     }
+    if let [regexp] = args {
+        if let Some(step) = crate::ordinal_format::send(m, receiver, name, regexp, block, implicit, destination)? {
+            return Ok(Some(step));
+        }
+    }
+    if let [pattern, replacement] = args {
+        if *block == Value::Nil {
+            if let Some(step) = crate::ordinal_format::line_prefix(
+                m, receiver, name, pattern, replacement, implicit, destination,
+            )? {
+                return Ok(Some(step));
+            }
+        }
+    }
     if *block != Value::Nil {
         let ([regexp], Value::Block { rid, strict: false, .. }) = (args, block) else {
             return Ok(None);
@@ -1889,14 +1918,14 @@ fn literal_replacement(text: &[u8]) -> bool {
     text.is_ascii() && (!text.contains(&b'\\') || text == b"\\")
 }
 
-fn verify_replacement(m: &mut Machine) -> Result<(), Failure> {
+pub(crate) fn verify_replacement(m: &mut Machine) -> Result<(), Failure> {
     for method in ["__to_str", "__core_ruby_string_replacement"] {
         verify(m, "String", method, true)?;
     }
     Ok(())
 }
 
-fn verify_table_substitution(m: &mut Machine, name: &str, implicit: bool) -> Result<(), Failure> {
+pub(crate) fn verify_table_substitution(m: &mut Machine, name: &str, implicit: bool) -> Result<(), Failure> {
     verify(m, "String", name, implicit)?;
     if name == "gsub!" {
         verify(m, "String", "__core_string_mutable", true)?;
@@ -1994,7 +2023,7 @@ fn literal_table_substitute(
     Ok(Some(Step::Host(call)))
 }
 
-fn verify_substitution_receiver(m: &Machine, receiver: &Value, bang: bool) -> Result<(), Failure> {
+pub(crate) fn verify_substitution_receiver(m: &Machine, receiver: &Value, bang: bool) -> Result<(), Failure> {
     if bang {
         if !matches!(receiver, Value::Dynamic { .. }) {
             return Err("gsub! requires represented String identity".into());
@@ -2050,26 +2079,25 @@ fn substitution_aggregate(m: &Machine, receiver: &Value, table: Vec<u8>) -> Valu
 }
 
 fn substitution_start(m: &Machine, aggregate: &Value) -> (Value, Value) {
+    if let Value::Record(key, values) = aggregate {
+        if key.as_ref() == "substitution" {
+            let start = values[1].clone();
+            let known = match start.small() {
+                Ok(n) => Value::Bool(n >= 0),
+                Err(_) => m.expressions.borrow_mut().apply(
+                    PureOp::GreaterEqual,
+                    vec![start.clone(), Value::int(0)],
+                    Types::BOOL,
+                ),
+            };
+            return (start, known);
+        }
+    }
     let mut arena = m.expressions.borrow_mut();
-    let offset = Scalar::Integer {
-        bytes: 8,
-        signed: true,
-        min: -1,
-        max: 67108864,
-    };
-    let start = arena.intern(
-        Expr::WireField {
-            value: aggregate.clone(),
-            index: 1,
-            kind: offset.clone(),
-        },
-        Types::INT,
-    );
-    let test = arena.apply(
-        PureOp::GreaterEqual,
-        vec![start.clone(), Value::int(0)],
-        Types::BOOL,
-    );
+    let offset = Scalar::Integer { bytes: 8, signed: true, min: -1, max: 67108864 };
+    let start = arena
+        .intern(Expr::WireField { value: aggregate.clone(), index: 1, kind: offset.clone() }, Types::INT);
+    let test = arena.apply(PureOp::GreaterEqual, vec![start.clone(), Value::int(0)], Types::BOOL);
     (start, test)
 }
 
@@ -2085,25 +2113,31 @@ pub(crate) fn finish_substitution_result(
     finish_substitution_with_capture(m, receiver, regexp, bang, aggregate, encoding, destination, false)
 }
 
+fn ignores_result(m: &Machine, destination: usize) -> bool {
+    m.stack.last().is_some_and(|frame| {
+        m.register_liveness(frame)
+            .is_some_and(|live| live.after.get(frame.pc).is_some_and(|mask| !mask.bit(destination as u64)))
+    })
+}
+
 fn finish_substitution_with_capture(
-    m: &mut Machine, receiver: &Value, regexp: &Value, bang: bool, aggregate: Value,
-    encoding: Option<Encoding>, destination: usize, trailing_byte: bool,
+    m: &mut Machine,
+    receiver: &Value,
+    regexp: &Value,
+    bang: bool,
+    aggregate: Value,
+    encoding: Option<Encoding>,
+    destination: usize,
+    trailing_byte: bool,
 ) -> Result<Option<Step>, Failure> {
     let (start, test) = substitution_start(m, &aggregate);
     let matched = m.resolve(&test).truth_known();
     // For a private receiver, the table already returns the original bytes
     // when there is no match. If Ruby ignores the return, defer the only
     // observable distinction until a read of the lexical backreference.
-    let discard = bang && m.stack.last().is_some_and(|frame| {
-        m.register_liveness(frame).is_some_and(|live| {
-            live.after.get(frame.pc).is_some_and(|mask| !mask.bit(destination as u64))
-        })
-    });
+    let discard = bang && ignores_result(m, destination);
     if matched.is_none() && bang && !discard {
-        return Ok(Some(Step::Refine {
-            value: test,
-            nil_test: false,
-        }));
+        return Ok(Some(Step::Refine { value: test, nil_test: false }));
     };
     let frame = m.stack.last().ok_or("substitution frame")?;
     let home = m
@@ -2114,18 +2148,30 @@ fn finish_substitution_with_capture(
         .cloned()
         .ok_or("substitution lexical owner")?;
     let mut arena = m.expressions.borrow_mut();
+    let fields = match &aggregate {
+        Value::Record(key, values) if key.as_ref() == "substitution" => Some(values.clone()),
+        _ => None,
+    };
     let result = if matched == Some(false) && bang {
         Value::Nil
     } else {
         let text = match encoding {
+            _ if fields.is_some() => fields.as_ref().unwrap()[0].clone(),
             None => arena.apply(PureOp::ArrayAt, vec![aggregate.clone(), Value::int(0)], Types::BYTES),
             Some(encoding) => {
-                let text = arena.intern(Expr::WireField {
-                    value: aggregate.clone(),
-                    index: 0,
-                    kind: Scalar::Bytes { utf8: encoding == Encoding::Utf8 },
-                }, Types::BYTES);
-                if encoding == Encoding::Ascii { arena.encoded(text, encoding, Types::BYTES) } else { text }
+                let text = arena.intern(
+                    Expr::WireField {
+                        value: aggregate.clone(),
+                        index: 0,
+                        kind: Scalar::Bytes { utf8: encoding == Encoding::Utf8 },
+                    },
+                    Types::BYTES,
+                );
+                if encoding == Encoding::Ascii {
+                    arena.encoded(text, encoding, Types::BYTES)
+                } else {
+                    text
+                }
             }
         };
         if bang {
@@ -2135,39 +2181,35 @@ fn finish_substitution_with_capture(
         }
     };
     let backref = if matched != Some(false) {
-        let end = arena.intern(
-            Expr::WireField {
-                value: aggregate,
-                index: 2,
-                kind: Scalar::Integer {
-                    bytes: 8,
-                    signed: true,
-                    min: -1,
-                    max: 67108864,
+        let end = if let Some(values) = fields {
+            values[2].clone()
+        } else {
+            arena.intern(
+                Expr::WireField {
+                    value: aggregate,
+                    index: 2,
+                    kind: Scalar::Integer { bytes: 8, signed: true, min: -1, max: 67108864 },
                 },
-            },
-            Types::INT,
-        );
+                Types::INT,
+            )
+        };
         let original = arena.fresh_copy(receiver.clone());
         m.state.frozen_bytes.insert(original.clone());
         let (pair, mut state) =
-            m.state
-                .allocate("Array", "Array", Default::default(), vec![start.clone(), end.clone()]);
+            m.state.allocate("Array", "Array", Default::default(), vec![start.clone(), end.clone()]);
         let mut pairs = vec![pair];
         if trailing_byte {
             let capture_start = arena.apply(PureOp::Add, vec![start, Value::int(1)], Types::INT);
-            let (capture, next) = state.allocate("Array", "Array", Default::default(), vec![capture_start, end]);
+            let (capture, next) =
+                state.allocate("Array", "Array", Default::default(), vec![capture_start, end]);
             state = next;
             pairs.push(capture);
         }
         let (spans, state) = state.allocate("Array", "Array", Default::default(), pairs);
-        let fields = [
-            ("@regexp".into(), regexp.clone()),
-            ("@string".into(), original),
-            ("@spans".into(), spans),
-        ]
-        .into_iter()
-        .collect();
+        let fields =
+            [("@regexp".into(), regexp.clone()), ("@string".into(), original), ("@spans".into(), spans)]
+                .into_iter()
+                .collect();
         let (match_data, state) = state.allocate("MatchData", "Instance", fields, vec![]);
         m.state = state;
         // Non-destructive substitution always returns a new String. Branch on

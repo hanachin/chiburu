@@ -1,0 +1,18 @@
+package chiburu:process@0.1.0;
+
+// Float payloads are IEEE 754 binary64, little endian. They are private
+// values, never Ruby strings or indexes into a shared reference table.
+interface process-clock {
+  calendar: func(seconds: s64, offset: s64, format: string, months: string) -> result<string, string>;
+  seconds: func(realtime: bool, scale: u32) -> result<list<u8>, string>;
+  ticks: func(realtime: bool, scale: u32) -> result<s64, string>;
+  calculate: func(op: string, left: list<u8>, right: list<u8>) -> result<list<u8>, string>;
+  compare: func(op: string, left: list<u8>, right: list<u8>) -> result<bool, string>;
+  integer: func(value: list<u8>) -> result<s64, string>;
+  fixed: func(value: list<u8>, precision: u32, width: u32, flags: u32) -> result<string, string>;
+  display: func(value: list<u8>) -> result<string, string>;
+}
+
+world host {
+  import process-clock;
+}

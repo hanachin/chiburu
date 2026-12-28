@@ -4,6 +4,8 @@
 
 Chiburu では、Array、Hash、String、ブロック、例外など、mruby 4.1.1 の基本機能を使えます。Gem や標準ライブラリを使う場合は、アプリをビルドして必要な動作を確認してください。
 
+Rack アプリケーションの初期化時に、Ruby::Box ごとに空の `ARGV` を用意します。`$*` も同じ配列を参照します。アプリケーションが配列を読み書きしても、ビルドに使ったコマンドの引数には影響しません。
+
 初期化時には `eval`、`Binding#eval`、`class_eval`、`module_eval` でメソッドや定数を定義できます。リクエスト中の Wasm では、ビルド時に保存したメソッド、`Proc`、ラムダを呼び出せます。static AOT では、`class_eval` と `module_eval` に渡す文字列が解析時に確定し、インスタンスメソッドの定義だけを含む場合もコンパイルできます。リクエスト入力を Ruby としてコンパイルしたり、読み込んだ C 拡張をそのまま実行したりすることはできません。[初期化時にメソッドを生成する例と制約](mruby.ja.md#初期化時にメソッドを生成する)
 
 初期化時に定義したメソッドの中で、`defined?(foo)` は `self` の非公開メソッドも検出します。同じ非公開メソッドを `defined?(self.foo)` で調べると `nil` が返ります。どちらも `foo` 自体は呼び出しません。メソッドが見つからず、応答の有無が動的なフックに依存する場合は、コンパイルできないことがあります。
@@ -67,11 +69,29 @@ Chiburu は Ractor をサポートしないため、`shareable_constant_value` �
 
 [互換性テスト](../validation/js-strings/check.mjs)では、同じ入力を JS 文字列とバイト列の両方で渡し、結果を照合します。
 
+静的 AOT では、解析中にパターンとオプションを確定できれば、式展開を含む正規表現をコンパイルできます。たとえば `LOWER = /[a-z]+/` を埋め込んだ `/\A#{LOWER}\.test\z/i` は `a.TEST` にマッチし、`A.test` にはマッチしません。埋め込んだ正規表現は大文字と小文字を区別する設定を保ちます。リクエストから受け取るパターンは事前にコンパイルできません。
+
 ### HTML のエスケープ
 
 Ruby 4 の標準ライブラリの `erb/util.rb` と `cgi/escape.rb` は、オプションの C 拡張がない環境でも動く Ruby 実装を同梱しています。Chiburu はこの2か所の読み込みで `LoadError` を発生させ、ライブラリ自身の Ruby 実装をコンパイルします。アプリが直接行う `require` や、同名のプロジェクト内のファイルにはこの選択を適用しません。
 
 `rake check:erb_views` は `ERB::Util.html_escape`、`ERB::Util.h`、`CGI.escapeHTML`、`Rack::Utils.escape_html` の出力を CRuby と照合します。ERB の `<%= ... %>` は自動的にエスケープしません。[ブログの例](../examples/sinatra-blog/README.ja.md#erbビュー)では HTML に値を埋め込む処理と、URL のパスに使える値の検査を分けています。
+
+## リクエスト中の時計
+
+`Process.clock_gettime(Process::CLOCK_MONOTONIC)` はホストの `performance.now()`、
+`Process::CLOCK_REALTIME` は `Date.now()` を読みます。呼ぶたびに実行時に読み、
+応答本文を閉じるブロックにも開始時刻を渡せます。Worker では I/O を挟まない間に
+時計が進まないことがあります。単位を細かくしても時計の分解能は上がりません。
+
+- 単位の既定は `:float_second` です。`:float_millisecond`、`:float_microsecond`、
+  `:second`、`:millisecond`、`:microsecond` にも対応します。`:nanosecond` は
+  実行時の整数の範囲に収まる単調時計で使えます。時計と単位は解析時に確定している必要があります。
+- 浮動小数点の時刻は binary64 のまま保持します。時刻同士や数値リテラルとの四則演算、
+  大小比較、整数変換、固定小数点の書式指定（例 `sprintf('%.4f', stop - start)`）に対応します。
+- `Process.pid` はログ用の仮想プロセス番号 `1` です。リクエストの識別には使えません。
+  リクエストごとに独立した RubyState では、実行中のファイバーが一つのため、
+  `Monitor.new.synchronize` はその状態の中でブロックを実行します。
 
 ## Rack の環境
 
@@ -80,6 +100,24 @@ Ruby 4 の標準ライブラリの `erb/util.rb` と `cgi/escape.rb` は、オ�
 `env.fetch(key)` はキーがない場合と、値が `nil` や `false` の場合を区別します。キーがない場合だけブロックにキーを渡します。ブロックがなければ既定値を返し、既定値もなければ `KeyError` を送出します。
 
 静的 AOT では `ENV["リテラル"]` で `capture.environment` に明示した公開設定を読めます。値は凍結済みの文字列で、未指定のキーは `nil` です。設定はビルド時のスナップショットに入ります。Worker のシークレットやプロセスの環境変数は自動では取り込みません。
+
+### Sinatra の Classic 記法
+
+`require 'sinatra'` の後にトップレベルの `get` でルートを定義し、`config.ru` で
+`run Sinatra::Application` を指定できます。
+[ビルド設定](app.ja.md)の `capture.environment` に次の値を指定してください。
+
+```json
+{"APP_ENV": "production", "RACK_ENV": "production"}
+```
+
+Sinatra の production 環境の既定設定で動作します。アクセスログは
+`Rack::CommonLogger` が応答本文を閉じるときに `rack.errors` に書き込みます。
+経過時間には上記の単調時計を使います。
+
+環境変数を省略すると Sinatra は development を選びます。Chiburu は環境や
+ホストの許可条件を自動で変更しません。development の既定構成と、ソースコードを
+表示する開発用の例外画面はサポート対象外です。
 
 ## Web Crypto と OpenSSL
 

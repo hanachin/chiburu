@@ -258,6 +258,8 @@ mod residual_cfg;
 mod ir_headers;
 
 mod time_clock;
+mod process_clock;
+mod ordinal_format;
 pub mod timestamp_host;
 mod timestamp_lower;
 

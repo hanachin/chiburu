@@ -197,3 +197,15 @@ fn install(m: &mut Machine, unit: Unit, scope: Vec<String>) -> Result<u64, Failu
     m.world.request_lexical.insert(root, scope);
     Ok(root)
 }
+
+// Link the body without executing the definition. This is used for core
+// operations whose callbacks must participate in normal Ruby dispatch.
+pub(crate) fn helper(m: &mut Machine, owner: &str, source: &str) -> Result<u64, Failure> {
+    let scope = vec![owner.to_owned()];
+    let unit = m.generated_code.borrow_mut().link(m, scope.clone(), source.as_bytes().to_vec())?;
+    let root = install(m, unit, scope)?;
+    let [method] = m.records[&root].children.as_slice() else {
+        return Err("expected one core helper".into());
+    };
+    Ok(*method)
+}

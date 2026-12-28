@@ -459,7 +459,17 @@ pub fn send(
                     for name in ["__to_int", "+", "-", "<", ">"] {
                         verify(m, "Integer", name, false)?;
                     }
-                    let types = if name != "byteslice" && inclusive && end == Value::int(-1)
+                    // A prefix covering a known string is a new string with
+                    // exactly the same bytes and encoding, including "".
+                    if start == Value::int(0) && end.small().is_ok_and(|n| n >= 0) {
+                        let mut arena = m.expressions.borrow_mut();
+                        if arena.literal_bytes(receiver).is_some_and(|bytes|
+                            bytes.len() <= (end.small().unwrap() as usize).saturating_add(usize::from(inclusive)))
+                        {
+                            return Ok(Some(arena.fresh_copy(receiver.clone())));
+                        }
+                    }
+                    let types = if start == Value::int(0) || name != "byteslice" && inclusive && end == Value::int(-1)
                         && crate::character_bounds::slice_present(m, receiver, &[start.clone(), Value::int(0)])
                     {
                         Types::BYTES

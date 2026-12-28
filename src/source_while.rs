@@ -200,25 +200,56 @@ pub(crate) fn can_outline(m: &Machine, frame: &crate::machine::Activation) -> bo
     outline_shape(m, frame).is_some()
 }
 
-// Only an input to the loop guard warrants outlining a loop whose
-// carried variables are still constants. An unrelated dynamic value
-// consumed after the loop must not prevent constant evaluation.
-fn dynamic_guard(m: &Machine, frame: &crate::machine::Activation, header: usize, latch: usize) -> bool {
+// Walk the operands of the condition, excluding loop-carried values
+// that only contribute to the result. A short literal String can
+// have a dynamic identity while all its characters are source-known.
+enum Guard { Static, LiteralString, Dynamic }
+
+fn loop_guard(m: &Machine, frame: &crate::machine::Activation, header: usize, latch: usize) -> Guard {
     let body = &frame.record.instructions[header..latch];
-    let Some(end) = body.iter().position(|row| crate::flow::conditional(&row.op)) else { return false };
+    let Some(end) = body.iter().position(|row| crate::flow::conditional(&row.op)) else { return Guard::Static };
     let mut inputs = crate::frame_liveness::operands(&body[end], frame.record.nregs).0;
+    let mut reads_string = false;
     for row in body[..end].iter().rev() {
-        if matches!(row.op, Opcode::Jump | Opcode::JumpUnwind) { return false; }
+        if matches!(row.op, Opcode::Jump | Opcode::JumpUnwind) { return Guard::Static; }
         let (uses, defs) = crate::frame_liveness::operands(row, frame.record.nregs);
         let replaced = &inputs & defs;
         if replaced.bits() != 0 {
+            if matches!(row.op, Opcode::SendZero | Opcode::Send) && row.args.get(1)
+                .and_then(|&index| frame.record.symbols.get(index as usize))
+                .is_some_and(|name| matches!(name.as_str(), "size" | "length" | "bytesize" | "getbyte"))
+            {
+                reads_string = true;
+            }
             inputs ^= replaced;
             inputs |= uses;
         }
     }
-    frame.registers.iter().enumerate().any(|(i, value)| {
-        inputs.bit(i as u64) && matches!(m.resolve(value), Value::Dynamic { .. })
-    })
+    let mut guard = Guard::Static;
+    let mut index = false;
+    let mut other = false;
+    for (i, value) in frame.registers.iter().enumerate() {
+        if !inputs.bit(i as u64) { continue; }
+        let value = m.resolve(value);
+        if matches!(value, Value::Integer(_)) {
+            index = true;
+        } else if matches!(value, Value::Dynamic { .. }) {
+            let arena = m.expressions.borrow();
+            if arena.mutable_string_content(&value)
+                || !arena.literal_content(&value).is_some_and(|(bytes, _)| bytes.len() <= 64)
+            {
+                return Guard::Dynamic;
+            }
+            guard = Guard::LiteralString;
+        } else if i != 0 {
+            // Sends also keep self (R0) live for the caller's frame.
+            other = true;
+        }
+    }
+    match guard {
+        Guard::LiteralString if !reads_string || !index || other => Guard::Dynamic,
+        _ => guard,
+    }
 }
 
 pub(crate) fn outline(m: &mut Machine) -> Result<Option<(EachStep, u64)>, Failure> {
@@ -273,9 +304,13 @@ pub(crate) fn outline(m: &mut Machine) -> Result<Option<(EachStep, u64)>, Failur
     let initial = slots.iter().map(|&slot| m.resolve(&frame.registers[slot])).collect::<Vec<_>>();
     // The counter can start as a literal on every incoming edge.
     // A dynamic, invariant upper bound still requires a runtime loop.
-    if !initial.iter().any(|value| matches!(value, Value::Dynamic { .. }))
-        && (initial.is_empty() || !dynamic_guard(m, frame, header, *latches.last().unwrap()))
-    { return Ok(None); }
+    let dynamic = initial.iter().any(|value| matches!(value, Value::Dynamic { .. }));
+    match loop_guard(m, frame, header, *latches.last().unwrap()) {
+        Guard::LiteralString => return Ok(None),
+        Guard::Static if !dynamic => return Ok(None),
+        _ if initial.is_empty() => return Ok(None),
+        _ => {}
+    }
     let Some(mut types) = initial.iter().map(|value| Operand::from_value(m, value)).collect::<Option<Vec<_>>>() else { return Ok(None) };
     // Widen only from values carried by actual backedges.
     let home = frame.frame.clone();

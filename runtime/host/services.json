@@ -1,5 +1,21 @@
 [
   {
+    "wit": "character-class.wit",
+    "class": "Regexp",
+    "adapter": "character-class.mjs",
+    "factory": "createCharacterClassService",
+    "binding": "characters",
+    "async": false
+  },
+  {
+    "wit": "process-clock.wit",
+    "class": "Process",
+    "adapter": "process-clock.mjs",
+    "factory": "createProcessClockService",
+    "binding": "processClock",
+    "async": false
+  },
+  {
     "wit": "cloudflare/d1.wit",
     "class": "Cloudflare::D1",
     "adapter": "cloudflare/d1.mjs",

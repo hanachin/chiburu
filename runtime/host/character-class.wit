@@ -1,0 +1,11 @@
+package chiburu:characters@0.1.0;
+
+interface character-class {
+  record substitution { output: list<u8>, first: s64, last: s64 }
+  replace-line-prefix: func(input: list<u8>, pattern: list<u8>, replacement: list<u8>) -> result<substitution, string>;
+  format-ordinals: func(input: list<u8>, binary: bool, category: string, negate: bool, prefix: string, suffix: string, upper: bool, width: u8) -> result<substitution, string>;
+}
+
+world host {
+  import character-class;
+}

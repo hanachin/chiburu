@@ -13,6 +13,28 @@ class NativeRiteTest < Minitest::Test
     ChiburuWIT.capture_native_rack(path, **options)
   end
 
+  def test_application_arguments_are_local_to_each_box
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir, 'app.rb')
+      File.write(entry, <<~'SOURCE')
+        initial = ARGV.dup
+        ARGV << "worker"
+        Chiburu.run([initial, ::ARGV, $*, Object.const_get(:ARGV), eval('ARGV')])
+      SOURCE
+      original = ARGV.dup
+      begin
+        ARGV.replace(%w[static:release])
+        2.times do
+          result = capture(entry).fetch(:app)
+          assert_equal [[], %w[worker], %w[worker], %w[worker], %w[worker]], result
+          assert_equal %w[static:release], ARGV
+        end
+      ensure
+        ARGV.replace(original)
+      end
+    end
+  end
+
   def test_callers_from_other_files_and_blocks_match_cruby
     Dir.mktmpdir do |dir|
       entry = File.join(dir, 'app.rb')
@@ -379,6 +401,27 @@ class NativeRiteTest < Minitest::Test
       SOURCE
       result = capture(entry, on_phase: ->(stage,*) { File.unlink(dependency) if stage == 'bundle' })
       assert_equal 2, result[:app]
+    end
+  end
+
+  def test_implicit_super_preserves_keywords_converted_to_a_positional_hash
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir, 'entry.rb')
+      File.write(entry, <<~'SOURCE')
+        class Base
+          attr_reader :options
+          def initialize(app, options = {})
+            @options = options
+          end
+        end
+        class Wrapper < Base
+          def initialize(*)
+            super
+          end
+        end
+        Chiburu.run Wrapper.new(:app, allowed: ['localhost']).options.fetch(:allowed).first
+      SOURCE
+      assert_equal 'localhost', capture(entry)[:app]
     end
   end
 

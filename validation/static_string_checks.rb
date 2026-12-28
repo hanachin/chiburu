@@ -171,6 +171,83 @@ module StaticStringChecks
     RUBY
   end
 
+  def self.check_ordinal_format
+    samples = ['', 'foo', "a\tb\n", "a\0b\x7f", "沖縄💎\u0080"]
+    StaticRackChecks.compare('ordinal-format', samples.map { |s| ['/', s] },
+                             release_adapter: true, oracle: :cruby, body: <<~'APP')
+      def call(env)
+        bytes = env['QUERY_STRING'].to_s.b
+        changed = bytes.gsub!(/[^[:print:]]/) { |c| sprintf("\\x%02X", c.ord) }
+        [200, {}, [changed.nil?.to_s, bytes]]
+      end
+    APP
+  end
+
+  def self.check_line_prefix
+    cases = ["", "abc", "    lead", "    a\n    b\n", "    \n  c\n", "    あ\r\n    い", "    x\ry"]
+    StaticRackChecks.compare('line-prefix', cases.map { |s| ['/', s] }, release_adapter: true,
+                             oracle: :cruby, body: <<~'APP')
+      def call(env)
+        text = env['QUERY_STRING'].to_s
+        out = text.gsub(/^ {4}/, '')
+        [200, {}, [out, '|', text]]
+      end
+    APP
+  end
+
+  def self.check_decimal_prefix
+    StaticRackChecks.compare('decimal-prefix', [['/', ''], ['/', '12345'], ['/', '123456789']],
+                             oracle: :cruby, body: <<~'APP')
+      def call(env)
+        number = env['QUERY_STRING'].to_s.bytesize * 1234
+        [200, {}, [sprintf('%d/%d', number.to_s[0..3], (-number).to_s[0...4])]]
+      end
+    APP
+  end
+
+  def self.check_process_clock
+    StaticRackChecks.compare('process-clock', [['/', ''], ['/', 'again']], release_adapter: true,
+                             oracle: ->(_) { format('true:true:%.4f:-125:%.4f:%.4f', 0.125, 0.0625, 0.00125) }, body: <<~'APP')
+      def call(env)
+        start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        duration = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_second) - start
+        fraction = (duration - duration) + 0.125
+        [200, {}, [sprintf('%s:%s:%.4f:%d:%.4f:%.4f', duration.is_a?(Float).to_s, duration >= 0,
+                         fraction, (-1000 * fraction).to_i, fraction / 2, fraction / 100)]]
+      end
+    APP
+
+    StaticRackChecks.compare('process-ticks', [['/', '']], release_adapter: true,
+                             oracle: ->(_) { 'true:true:true' }, body: <<~'APP')
+      def call(env)
+        m = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+        s = Process.clock_gettime(Process::CLOCK_REALTIME, :second)
+        f = Process.clock_gettime(Process::CLOCK_REALTIME, :float_millisecond)
+        [200, {}, [[m >= 0, s > 0, f > 0].join(':')]]
+      end
+    APP
+  end
+
+  def self.check_literal_format
+    instants = [0, 951_782_400, 1_735_689_599]
+    expected = ->(env) { Time.at(Integer(env['QUERY_STRING'])).utc.strftime('%d/%b/%Y:%H:%M:%S %z') }
+    StaticRackChecks.compare('literal-format', instants.map { |t| ['/', t.to_s] }, oracle: expected,
+                             timestamps: instants.map { |t| [t] }, release_adapter: true, body: <<~'APP')
+      def call(env)
+        [200, {}, [Time.now.utc.strftime('%d/%b/%Y:%H:%M:%S %z')]]
+      end
+    APP
+
+    StaticRackChecks.compare('literal-format-fields', [['/hello', ''], ['/hello', 'a=1']], oracle: :cruby, body: <<~'APP')
+      def call(env)
+        path = env['PATH_INFO'].to_s
+        query = env['QUERY_STRING'].to_s
+        suffix = query.empty? ? '' : '?' + query
+        [200, {}, [sprintf('%s%s %d %0.4f', path, suffix, '200', 0.025)]]
+      end
+    APP
+  end
+
   def self.check_constrained_split
     StaticRackChecks.compare('normalized-request-field', [['', ''], ['', '', 'plain'], ['', 'change', 'plain']],
       oracle: :cruby, optional_request_fields: {'HTTP_X_SHIFT' => 'plain'}, excludes: %w[scanner_run], body: <<~'APP')
@@ -309,6 +386,11 @@ module StaticStringChecks
     check_path_join
     check_mixed_inequality
     check_constrained_split
+    check_literal_format
+    check_process_clock
+    check_line_prefix
+    check_decimal_prefix
+    check_ordinal_format
     check_captureless_prefix
     check_terminal_capture
     check_frozen_header_aliases

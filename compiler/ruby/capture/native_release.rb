@@ -87,6 +87,9 @@ module ChiburuPrototype
         generated_methods(generated_path)
         struct_accessors
         %w[FrozenError IOError EOFError SystemCallError Errno Errno::EMFILE].each { |key| type(@names.fetch(key)) }
+        if (process = @names['Process']) && node(process)['native_methods']&.include?('clock_gettime')
+          @classes.fetch(type(process))['builtin'] = true
+        end
         if (fiber = @names['Fiber']) && node(fiber)['native_methods']&.include?('current')
           @classes.fetch(type(fiber))['builtin'] = true
         end
@@ -362,6 +365,10 @@ module ChiburuPrototype
           entry['struct_keyword_init'] = row['struct_keyword_init']
         end
         entry['native_methods'] = row['native_methods'] if row['native_methods']
+        if row['monitor_core']
+          entry['builtin'] = true
+          entry['monitor_core'] = row.fetch('monitor_core')
+        end
         entry['module'] = true if row['module']
         @classes[name] = entry
         includes = row.fetch('includes',[]).map { |mod| type(mod) }
