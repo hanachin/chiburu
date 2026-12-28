@@ -110,6 +110,9 @@ pub(crate) fn send(
         op
     };
     if !mutating {
+        // ASCII case mapping preserves the runtime tag. Its output bytes
+        // are known even when the tag belongs to a borrowed String.
+        let text = if case { crate::request_environment::known_ascii(m, receiver) } else { None };
         let mut arena = m.expressions.borrow_mut();
         let literal = if case { arena.literal_content(receiver) } else { None };
         let result = if let Some((mut bytes, mode)) = literal.filter(|(bytes, _)| bytes.is_ascii()) {
@@ -117,9 +120,13 @@ pub(crate) fn send(
             let copy = arena.fresh_copy(Value::Bytes(bytes.into()));
             if mode == Encoding::Utf8 { copy } else { arena.encoded(copy, mode, Types::BYTES) }
         } else {
-            arena.apply(op, vec![receiver.clone()], Types::BYTES)
+            arena.apply(op.clone(), vec![receiver.clone()], Types::BYTES)
         };
         drop(arena);
+        if let Some(mut bytes) = text {
+            map_ascii_case(&op, std::rc::Rc::make_mut(&mut bytes).as_mut_slice()).expect("known ASCII case conversion");
+            crate::request_environment::assume_text(m, &result, bytes);
+        }
         return returning(m, result, destination);
     }
     let shared = string_mutability::shared(m, receiver);

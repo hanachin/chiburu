@@ -257,8 +257,8 @@ pub(crate) fn is_text_fact(value: &Value) -> bool {
     matches!(value, Value::Record(kind, _) if kind.as_ref() == INPUT_TEXT)
 }
 
-/// A constrained field has these bytes on the present arm. Retagging or
-/// replacing a borrowed String invalidates the ordered observation.
+/// A constrained field has these bytes on the present arm. This fact
+/// survives a retag but is invalidated by a possible content write.
 pub(crate) fn text_bytes(machine: &Machine, value: &Value) -> Option<Rc<Vec<u8>>> {
     let arena = machine.expressions.borrow();
     let mut value = value;
@@ -1154,10 +1154,12 @@ mod tests {
         let input = header_input(&machine, "CONTENT_TYPE".into(), &value(&machine, b"CONTENT_TYPE"));
         let parameter = {
             let mut arena = machine.expressions.borrow_mut();
-            arena.shared_string_writes = true;
+            arena.shared_string_retags = true;
             arena.fresh(Expr::Parameter { encoding: None, valid: false, pair: None, private_pair: false }, Types::OPTIONAL_BYTES)
         };
         input.bind(&mut machine, parameter.clone()).unwrap();
+        crate::string_replace::invalidate(&mut machine);
+        machine.expressions.borrow_mut().shared_string_writes = true;
         assert_eq!(text_bytes(&machine, &parameter).as_deref().map(Vec::as_slice), Some(b"text/plain".as_slice()));
         crate::string_replace::invalidate(&mut machine);
         assert!(text_bytes(&machine, &parameter).is_none());

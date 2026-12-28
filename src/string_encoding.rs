@@ -13,6 +13,10 @@ const ENCODINGS: [(Encoding, &str, &str); 3] = [
     (Encoding::Ascii, "US_ASCII", "US-ASCII"),
 ];
 
+pub(crate) fn encoding_name(bytes: &[u8]) -> bool {
+    ENCODINGS.iter().any(|(_, _, name)| bytes.eq_ignore_ascii_case(name.as_bytes()))
+}
+
 pub(crate) fn saved_name(m: &Machine, value: &Value) -> Option<u64> {
     let Value::Saved(id) = value else { return None; };
     let string = m.world.objects.get(id)?;
@@ -24,7 +28,7 @@ pub(crate) fn saved_name(m: &Machine, value: &Value) -> Option<u64> {
         return None;
     }
     let bytes = crate::value::unhex(string["bytes"].as_str()?).ok()?;
-    ENCODINGS.iter().any(|(_, _, name)| bytes.eq_ignore_ascii_case(name.as_bytes())).then_some(*id)
+    encoding_name(&bytes).then_some(*id)
 }
 
 fn target_mode(m: &Machine, target: &Value) -> Option<Encoding> {

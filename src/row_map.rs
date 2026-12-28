@@ -134,15 +134,26 @@ impl RowMap {
 // successful reply can invalidate its column encodings. Check the residual
 // program, including calls and loop back edges, before using the result.
 pub(crate) fn stable_encodings(plan: &crate::plan::Plan) -> bool {
+    // A tag write can alias a projected column without invalidating it.
+    // Check text and byte payloads separately: a UTF-8 write preserves a
+    // text column but would invalidate a blob read on the same path.
+    [Encoding::Utf8, Encoding::Binary].into_iter().all(|mode| stable_encoding(plan, mode))
+}
+
+fn stable_encoding(plan: &crate::plan::Plan, mode: Encoding) -> bool {
     use crate::{host::Invocation, plan::{EachNode, Node}, runtime_hashes::Action};
     const ROW: u8 = 1;
     const RETAG: u8 = 2;
-    let host = |call: &Invocation| if call.outputs.iter().any(|slot|
-        slot.kind.map_list().is_some_and(|m| !m.columns.is_empty())) { ROW } else { 0 };
+    let host = |call: &Invocation| {
+        let projects = call.outputs.iter().filter_map(|slot| slot.kind.map_list()).any(|map|
+            !map.columns.is_empty() && map.string_encodings().any(|encoding| encoding == mode));
+        if projects { ROW } else { 0 }
+    };
     let effects = |node: &Node, summaries: &[u8]| {
         let action = |action: &Action| match action {
             Action::NativeCall { function, .. } => summaries[*function],
-            Action::RetagString { .. } | Action::ReplaceString { copy_encoding: true, .. } => RETAG,
+            Action::RetagString { encoding, .. } if *encoding != mode => RETAG,
+            Action::ReplaceString { copy_encoding: true, .. } => RETAG,
             _ => 0,
         };
         match node {
@@ -259,6 +270,52 @@ mod tests {
         assert_eq!(encodings(&layout), [Encoding::Binary, Encoding::Utf8]);
         layout["variants"] = json!([null,true,2]);
         assert!(encodings(&layout).is_empty());
+    }
+
+    #[test]
+    fn row_proof_only_rejects_reachable_encoding_changes() {
+        use crate::{host::{Invocation, Scalar, Slot}, ids::NodeId, plan::{Node, Plan},
+                    runtime_hashes::Action, value::Value};
+
+        let retag = |encoding| Action::RetagString { target: Value::Nil, encoding };
+        let check = |tags: &[u8], action, success, next| {
+            let mut layout = RowMap::parse(&json!({
+                "tag":"type", "payloads":[{"kind":"string"},{"kind":"bytes"},{"kind":"s64"}],
+                "variants":[null,0,1,2], "flag":4,
+            })).unwrap();
+            layout.columns = tags.iter().map(|&tag| Column {
+                key: tag.to_string(), tag, nullable: true,
+            }).collect();
+            let kind = Scalar::List(Box::new(Scalar::StringMap(Box::new(layout))));
+            let call = Invocation {
+                codec: Default::default(), event: 0, module: String::new(), name: String::new(),
+                owner: String::new(), args: vec![], outputs: vec![Slot { kind, value: Value::Nil }],
+                error_start: None, error: Value::Nil, result: Value::Nil, destination: 0,
+                expected_wire: None, expected_list_length: None, expected_span: None,
+                chunked_uri: false, substitution: None, continue_with: None,
+            };
+            let mut plan = Plan::default();
+            plan.nodes = vec![
+                Node::Host { call: call.into(), success: NodeId(success), error: NodeId(2), range: NodeId(2) },
+                Node::IteratorHash { action: std::rc::Rc::new(action), next: NodeId(next) },
+                Node::Response,
+            ];
+            plan.root = Some(NodeId(if next == 0 { 1 } else { 0 }));
+            stable_encodings(&plan)
+        };
+        for (tag, same, other) in [(1, Encoding::Utf8, Encoding::Binary), (2, Encoding::Binary, Encoding::Utf8)] {
+            assert!(check(&[tag], retag(same), 1, 2));
+            assert!(!check(&[tag], retag(other), 1, 2));
+            assert!(!check(&[tag], retag(Encoding::Ascii), 1, 2));
+            assert!(!check(&[1, 2], retag(same), 1, 2));
+            assert!(check(&[tag], retag(other), 2, 0)); // only before the reply
+            assert!(!check(&[tag], retag(other), 1, 0)); // loop back to the write
+            for copy_encoding in [false, true] {
+                let replace = Action::ReplaceString { target: Value::Nil, source: Value::Nil, copy_encoding };
+                assert_eq!(check(&[tag], replace, 1, 2), !copy_encoding);
+            }
+        }
+        assert!(check(&[3], retag(Encoding::Ascii), 1, 2));
     }
 
     #[test]

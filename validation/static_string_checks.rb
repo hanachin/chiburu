@@ -752,6 +752,29 @@ module StaticStringChecks
       end
     end
 
+    StaticRackChecks.compare('recursive-encoding-name', [['ok', ''], ["\xff".b, ''], ['海', '']],
+                             oracle: :cruby, body: <<~'APP') do |manifest|
+      def retag(value, name)
+        case value
+        when Array
+          value.each { |item| retag(item, name) }
+        when String
+          value.force_encoding(name)
+        end
+      end
+      def call(env)
+        text = env['PATH_INFO'].b
+        label = 'uTf-8'.dup
+        retag([text, env['ABSENT']], label)
+        [200, {}, [text.encoding.name, ':', text.valid_encoding?.to_s, ':', label]]
+      end
+    APP
+      functions = manifest.fetch('native_recursive_functions').select { |f| f['entry'].to_s.end_with?('#retag') }
+      unless functions.any? { |f| f.fetch('arguments')[1] == 'borrowed_text' }
+        raise "expected a borrowed encoding name, got #{functions.inspect}"
+      end
+    end
+
     StaticRackChecks.compare('recursive-retag', [['ok', ''], ["\xff".b, ''], ['', '']], oracle: :cruby, body: <<~'APP')
       def retag(value)
         case value

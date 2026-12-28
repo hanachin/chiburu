@@ -32,6 +32,8 @@ pub(crate) enum Kind {
     LiteralBytes { encoding: Encoding, bytes: Rc<Vec<u8>> },
     BytesWithRuntimeEncoding { types: Types, valid: bool, non_binary: bool },
     RetaggableBytes(Types),
+    // Known ASCII content with the original, possibly aliased encoding header.
+    BorrowedText(Rc<Vec<u8>>),
     Int,
     FiniteInt(crate::projection_reads::inputs::Values),
     ProjectedInt { types: Types, low: i64, high: i64 },
@@ -58,7 +60,7 @@ impl Kind {
     pub(crate) fn bytes(&self) -> Option<Types> {
         match self {
             Self::Bytes { types, .. } | Self::ProjectedBytes { types, .. } => Some(*types),
-            Self::LiteralBytes { .. } => Some(Types::BYTES),
+            Self::LiteralBytes { .. } | Self::BorrowedText(_) => Some(Types::BYTES),
             Self::BytesWithRuntimeEncoding { types, .. } | Self::RetaggableBytes(types) => Some(*types),
             _ => None,
         }
@@ -682,6 +684,7 @@ impl Function {
                 Kind::Int | Kind::ProjectedInt { .. } => "bounded_integer",
                 Kind::ProjectedBytes { .. } => "projected_bytes",
                 Kind::LiteralBytes { .. } => "literal_bytes",
+                Kind::BorrowedText(_) => "borrowed_text",
                 Kind::BytesWithRuntimeEncoding { .. } => "bytes_with_runtime_encoding",
                 Kind::RetaggableBytes(_) => "retaggable_string",
                 Kind::Bool | Kind::LiteralBool(_) => "boolean", Kind::Params => "shared_params",
@@ -1335,7 +1338,7 @@ fn formal(m: &Machine, kind: &Kind) -> (ExprId, Value) {
     };
     let types = match kind {
         Kind::Bytes { types, .. } | Kind::ProjectedBytes { types, .. } => *types,
-        Kind::LiteralBytes { .. } => Types::BYTES,
+        Kind::LiteralBytes { .. } | Kind::BorrowedText(_) => Types::BYTES,
         Kind::BytesWithRuntimeEncoding { types, .. } | Kind::RetaggableBytes(types) => *types,
         Kind::Int | Kind::FiniteInt(_) => Types::INT,
         Kind::ProjectedInt { types, .. } => *types,
@@ -1351,7 +1354,7 @@ fn formal(m: &Machine, kind: &Kind) -> (ExprId, Value) {
         _ => Expr::Parameter { encoding, valid, pair: None, private_pair: false },
     };
     let value = arena.fresh(parameter, types);
-    if matches!(kind, Kind::RetaggableBytes(_)) {
+    if matches!(kind, Kind::RetaggableBytes(_) | Kind::BorrowedText(_)) {
         // The formal borrows the caller's String header even on the discovery pass.
         // Recording it here lets a real mutation request a retag-aware replay.
         arena.borrow_string_parameter(id);
@@ -1523,6 +1526,20 @@ fn literal_string_argument(m: &Machine, arguments: &[Value]) -> Option<(Kind, Va
     let (bytes, encoding) = arena.literal_content(&value)?;
     (!bytes.is_empty() && bytes.len() <= 128 && bytes.is_ascii())
         .then_some((Kind::LiteralBytes { encoding, bytes: bytes.into() }, value))
+}
+
+// A recursive call can borrow an aliased String. Keep only the spelling
+// of a known encoding name, independently of its own encoding or validity.
+// Restrict the extra signatures to the same names as saved arguments.
+fn retaggable_argument(m: &Machine, value: &Value, types: Types) -> Kind {
+    if types != Types::BYTES { return Kind::RetaggableBytes(types); }
+    let text = crate::request_environment::known_ascii(m, value).or_else(|| {
+        let (Kind::LiteralBytes { bytes, .. }, _) = literal_string_argument(m, std::slice::from_ref(value))?
+            else { return None };
+        Some(bytes)
+    });
+    text.filter(|bytes| crate::string_encoding::encoding_name(bytes))
+        .map_or(Kind::RetaggableBytes(types), Kind::BorrowedText)
 }
 
 pub(crate) fn exception_argument_case(m: &Machine, call: &Call) -> Option<Value> {
@@ -2250,7 +2267,7 @@ fn invoke_with_encoding(
             let kind = match kind {
                 Kind::Bytes { types, .. } | Kind::BytesWithRuntimeEncoding { types, .. }
                     if recursive && !m.pure_array_callback && uses_retag
-                        && types.contains(Types::BYTES) => Kind::RetaggableBytes(types),
+                        && types.contains(Types::BYTES) => retaggable_argument(m, &argument, types),
                 Kind::BytesWithRuntimeEncoding { types: Types::BYTES, .. }
                     if recursive && !m.pure_array_callback => Kind::RetaggableBytes(Types::BYTES),
                 other => other,
@@ -3505,7 +3522,12 @@ fn analyze_body(
     // A literal specialization still receives the original Ruby object. Its
     // bytes are known at entry until an ordered effect can change them.
     for (kind, value) in f.kinds.iter().zip(&f.arguments) {
-        if let Kind::LiteralBytes { bytes, .. } = kind {
+        // The caller already owns this reference. Passing it through a
+        // callback cannot introduce a new escape on the first iteration.
+        if let Kind::BorrowedText(_) = kind {
+            child.state.escaped_bytes.insert(value.clone());
+        }
+        if let Kind::LiteralBytes { bytes, .. } | Kind::BorrowedText(bytes) = kind {
             crate::request_environment::assume_text(&mut child, value, bytes.clone());
         }
     }
