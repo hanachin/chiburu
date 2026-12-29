@@ -13,6 +13,57 @@ class NativeRiteTest < Minitest::Test
     ChiburuWIT.capture_native_rack(path, **options)
   end
 
+  def test_export_registration_enforces_one_unambiguous_entry
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir, 'app.rb')
+      [
+        'Chiburu.export(:missing)',
+        'Chiburu.export(:then) { |x| x }',
+        'Chiburu.export("invalid-name") { |x| x }',
+        'Chiburu.export(:a) { |x| x }; Chiburu.export(:b) { |x| x }',
+        'Chiburu.run(nil); Chiburu.export(:a) { |x| x }',
+        'Chiburu.export(:a) { |x| x }; Chiburu.run(Object.new)'
+      ].each do |program|
+        File.write(entry, program)
+        assert_raises(ArgumentError, program) { capture(entry) }
+      end
+    end
+  end
+
+  def test_ivar_receiver_guard_and_indirect_method_definition
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir, 'app.rb')
+      File.write(entry, <<~'SOURCE')
+        class Example
+          def test
+            missing = defined?(@source.nil?)
+            @source = nil
+            [missing, defined?(@source.nil?), defined?(@source.unknown)]
+          end
+          __send__("define_method", :label) { "captured" }
+        end
+        class Custom
+          def self.define_method(name)
+            name
+          end
+        end
+        Chiburu.run([Example.new.test, Example.new.label, Custom.send(:define_method, :custom) { 0 }])
+      SOURCE
+      assert_equal [[nil, "method", nil], "captured", :custom], capture(entry).fetch(:app)
+    end
+  end
+
+  def test_extension_can_load_the_captured_psych_syntax_error
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir, 'app.rb')
+      File.write(entry, <<~'SOURCE')
+        require "psych"
+        Chiburu.run(Psych::SyntaxError.name)
+      SOURCE
+      assert_equal "Psych::SyntaxError", capture(entry).fetch(:app)
+    end
+  end
+
   def test_application_arguments_are_local_to_each_box
     Dir.mktmpdir do |dir|
       entry = File.join(dir, 'app.rb')
@@ -385,6 +436,27 @@ class NativeRiteTest < Minitest::Test
       type = nodes.fetch(nodes.fetch(result[:graph][:root])[:class_id])
       method = type[:definitions].fetch(:message)
       assert_equal method[:irep], nodes.fetch(method[:closure])[:irep]
+    end
+  end
+
+  def test_loaded_feature_respects_load_path_shadowing
+    Dir.mktmpdir do |dir|
+      entry = File.join(dir, 'entry.rb')
+      first, last = %w[first last].map do |name|
+        path = File.join(dir, name)
+        Dir.mkdir(path)
+        File.write(File.join(path, 'plugin.rb'), "PLUGIN = :#{name}")
+        path
+      end
+      File.write(entry, <<~'SOURCE')
+        require_relative 'last/plugin'
+        Chiburu.export(:text) { |input| input }
+      SOURCE
+      snapshot = ChiburuWIT.capture_rack(entry, load_path: [first, last]).fetch('program').snapshot
+      features = snapshot.fetch('loaded_features')
+      assert features.fetch(File.realpath(File.join(last, 'plugin.rb')))
+      refute features.key?('plugin')
+      refute features.key?('plugin.rb')
     end
   end
 

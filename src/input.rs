@@ -187,6 +187,7 @@ pub fn program_input(mut raw: J) -> Result<J, String> {
         "builtin_semantics",
         "mrbc_format",
         "root_app_id",
+        "string_export",
         "optional_request_fields",
         "request_field_names",
         "required_request_fields",
@@ -210,6 +211,7 @@ pub fn program_input(mut raw: J) -> Result<J, String> {
         "symbols",
         "method_definition_names",
         "edit_records",
+        "loaded_features",
     ] {
         if let Some(v) = object.shift_remove(key) {
             out.insert(key.into(), v);

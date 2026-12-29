@@ -91,7 +91,7 @@ module ChiburuPrototype
         [segments, absolute]
       end
 
-      def record_operand(node, kind, name, prefix, operand_key)
+      def record_operand(node, kind, name, prefix, operand_key, replace: true)
         token = Digest::SHA256.hexdigest("#{@path}:#{node.location.start_offset}:#{name}")[0, 12]
         api_name = "#{prefix}#{token}__"
         # `self` avoids resolving the guest-visible Host constant. Dispatch
@@ -100,7 +100,7 @@ module ChiburuPrototype
         original = @source.b.byteslice(node.location.start_offset, node.location.end_offset - node.location.start_offset)
         # Keep following source lines aligned with CRuby's DBG positions.
         source += "\n" * original.count("\n") + ")"
-        @replacements << [node.location.start_offset, node.location.end_offset, source]
+        @replacements << [node.location.start_offset, node.location.end_offset, source] if replace
         @manifest << {
           'kind'=>kind, operand_key=>name, 'literal'=>true,
           'synthetic_name'=>api_name, 'token'=>token, 'source_path'=>@path,
@@ -108,6 +108,7 @@ module ChiburuPrototype
           'start_offset'=>node.location.start_offset, 'end_offset'=>node.location.end_offset,
           'original_sha256'=>nil
         }
+        source
       end
 
       def record_method_call(node, target)
@@ -115,15 +116,21 @@ module ChiburuPrototype
           raise ArgumentError, "#{@path}:#{node.location.start_line}:#{node.location.start_column}: defined? method calls currently require no target arguments, block, or safe navigation"
         end
         receiver = target.receiver
+        # A missing ivar and an ivar holding nil have different defined?
+        # results. Guard the existing receiver thunk before evaluating it.
+        if receiver.is_a?(Prism::InstanceVariableReadNode)
+          guard = record_operand(receiver, 'defined_instance_variable', receiver.name.to_s,
+                                 INSTANCE_VARIABLE_API_PREFIX, 'instance_variable', replace: false)
+        end
         receiver_kind = case receiver
                         when nil then 'implicit'
                         when Prism::SelfNode then 'self'
-                        when Prism::LocalVariableReadNode then 'local'
+                        when Prism::LocalVariableReadNode, Prism::InstanceVariableReadNode then 'local'
                         when Prism::ConstantReadNode then 'constant'
                         when Prism::ConstantPathNode then 'constant_path'
                         else
                           kind = receiver.class.name.split('::').last
-                          raise ArgumentError, "#{@path}:#{node.location.start_line}:#{node.location.start_column}: defined? method receiver supports self, local variables, and pure constant paths (got #{kind})"
+                          raise ArgumentError, "#{@path}:#{node.location.start_line}:#{node.location.start_column}: defined? method receiver supports self, local and instance variables, and pure constant paths (got #{kind})"
                         end
         segments = nil
         absolute = false
@@ -146,6 +153,7 @@ module ChiburuPrototype
         end
         original = @source.b.byteslice(node.location.start_offset, node.location.end_offset - node.location.start_offset)
         source += "\n" * original.count("\n") + ')'
+        source = "(#{guard} && #{source})" if guard
         @replacements << [node.location.start_offset, node.location.end_offset, source]
         @manifest << {
           'kind'=>'defined_method_call', 'method'=>selector, 'receiver_kind'=>receiver_kind,

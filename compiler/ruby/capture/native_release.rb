@@ -59,6 +59,7 @@ module ChiburuPrototype
           'core_apis'=>plan.fetch('core_apis')
         }
         loader = @data.fetch('source_loader')
+        @data['loaded_features'] = loaded_features(loader.fetch('states'), plan.fetch('load_path'))
         loader['extensions'] = @graph.fetch('extensions')
         @data['extension_methods'] = @graph.fetch('extension_methods')
         @data['extension_methods'].each_key do |owner|
@@ -93,6 +94,7 @@ module ChiburuPrototype
         if (fiber = @names['Fiber']) && node(fiber)['native_methods']&.include?('current')
           @classes.fetch(type(fiber))['builtin'] = true
         end
+        @data['string_export'] = @graph['export'] if @graph['export']
         @data['root_app_id'] = value(@graph.fetch('root')).fetch('ref')
         link_native_aliases
         @nodes.each do |idx,row|
@@ -152,6 +154,26 @@ module ChiburuPrototype
       end
 
       private
+
+      # A require_relative during initialization can satisfy a later require.
+      # Check the actual load-path order before accepting a short spelling.
+      def loaded_features(states, paths)
+        features = {}
+        roots = paths.map { |path| File.join(File.expand_path(path), '') }.uniq
+        states.each_key do |path|
+          next unless path.end_with?('.rb')
+          features[path] = true
+          roots.each do |root|
+            next unless path.start_with?(root)
+            name = path.delete_prefix(root)
+            [name, name.delete_suffix('.rb')].each do |feature|
+              selected, kind = SourceLoaderPlan.resolve_runtime('require', feature, paths)
+              features[feature] = true if kind == 'ruby' && states.key?(selected)
+            end
+          end
+        end
+        features
+      end
 
       # Bind before installing overrides. A CRuby primitive can have a
       # Ruby implementation in the linked core (for example Hash#to_h).
@@ -426,6 +448,9 @@ module ChiburuPrototype
         case klass
         when 'String'
           obj.merge!('kind'=>'String','bytes'=>row.fetch('bytes'),'encoding'=>'binary','string_mode'=>row.fetch('string_mode'))
+        when 'Range'
+          obj.merge!('kind'=>'Range', 'begin'=>value(row.fetch('begin')), 'end'=>value(row.fetch('end')),
+            'exclude_end'=>row.fetch('exclude_end'))
         when 'Array'
           obj.merge!('kind'=>'Array','elements'=>row.fetch('elements').map { |v| value(v) })
         when 'Hash'

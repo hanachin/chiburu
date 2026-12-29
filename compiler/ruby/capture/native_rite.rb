@@ -36,7 +36,7 @@ module ChiburuPrototype
         Dir.mktmpdir('chiburu-native') do |dir|
           # rb_require in a C extension bypasses the generated SEND helper.
           # Supply only tiny entry points into already compiled RITE bodies.
-          %w[strscan/strscan digest].each do |feature|
+          %w[strscan/strscan digest psych/syntax_error].each do |feature|
             path = @roots.keys.find { |key| key.end_with?("/#{feature}.rb") }
             next unless path
             shim = File.join(dir,"#{feature}.rb")

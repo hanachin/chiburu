@@ -182,7 +182,7 @@ module ChiburuPrototype
           # These CRuby extensions call rb_require during Init_*. Link their
           # Ruby dependencies too, even when no Ruby call site mentions them.
           if %w[native host_initialization_api].include?(call['resolution'])
-            dependency = {'strscan'=>'strscan/strscan', 'openssl.so'=>'digest'}[call['feature']]
+            dependency = {'strscan'=>'strscan/strscan', 'openssl.so'=>'digest', 'psych.so'=>'psych/syntax_error'}[call['feature']]
             if dependency
               file, kind = resolve('require', dependency, path)
               queue << file if kind == 'ruby'

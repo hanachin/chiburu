@@ -2,7 +2,15 @@
 # Loaded in a fresh Box alongside the generated functions.
 class ::Chiburu
   def self.run(app)
-    ::NativeRiteRuntime.app = app
+    ::NativeRiteRuntime.register(app)
+  end
+
+  def self.export(name, &body)
+    raise ArgumentError, 'export requires a block' unless body
+    unless (Symbol === name || String === name) && /\A[a-zA-Z_]\w*\z/.match?(name.to_s) && name.to_s != 'then'
+      raise ArgumentError, 'invalid export name'
+    end
+    ::NativeRiteRuntime.register(body, name.to_s.dup.freeze)
   end
 end
 
@@ -15,7 +23,13 @@ module ::NativeRiteRuntime
   Object.send(:remove_const, :ARGV)
   Object.const_set(:ARGV, [])
   ARGUMENTS = ::ARGV
-  attr_accessor :app
+  attr_reader :app
+
+  def register(target, name = nil)
+    raise ArgumentError, 'only one entry may be registered' if defined?(@app) && (@export || name)
+    @export = name
+    @app = target
+  end
 
   @loaded = {}
   @autoloads = {}
@@ -56,12 +70,21 @@ module ::NativeRiteRuntime
   FREEZE = Object.instance_method(:freeze)
   ALLOCATE = Class.instance_method(:allocate)
   SEND = BasicObject.instance_method(:__send__)
+  INDIRECT_SEND = {send: Kernel.instance_method(:send), __send__: SEND}.freeze
+  DEFINERS = %i[define_method define_singleton_method].each_with_object({}) do |key, methods|
+    owner = key == :define_method ? Module : Kernel
+    methods[key] = methods[key.to_s] = owner.instance_method(key)
+  end.freeze
   PUBLIC_SEND = Kernel.instance_method(:public_send)
   PROTECTED = Module.instance_method(:protected_method_defined?)
   MEMBER = Module.instance_method(:===)
   MATCH_GROUP = MatchData.instance_method(:[])
   FROZEN = Object.instance_method(:frozen?)
   TYPE = Object.instance_method(:class)
+  RANGE = Range
+  RANGE_BEGIN = Range.instance_method(:begin)
+  RANGE_END = Range.instance_method(:end)
+  RANGE_EXCLUDE = Range.instance_method(:exclude_end?)
   RECORD = Struct
   RECORD_VALUES = Struct.instance_method(:values)
   DATA_RECORD = Data
@@ -611,6 +634,10 @@ module ::NativeRiteRuntime
         end
         node[:private_constants] = node[:constants].keys - CONSTANTS.bind_call(obj,false)
         node[:superclass] = ref.call(parent) if parent
+      when RANGE
+        node[:begin] = ref.call(RANGE_BEGIN.bind_call(obj))
+        node[:end] = ref.call(RANGE_END.bind_call(obj))
+        node[:exclude_end] = RANGE_EXCLUDE.bind_call(obj)
       when RECORD, DATA_RECORD
         # values/deconstruct allocate a new array on each walk. The backing
         # slots belong to the same record, even when a field has changed.
@@ -685,11 +712,12 @@ module ::NativeRiteRuntime
       {owner: NAME.bind_call(owner), name: key, feature: name,
        path: ROOTS.key?(dest) ? dest : nil, resolution: ROOTS.key?(dest) ? 'ruby' : 'unresolved'}
     end
-    {root: root, nodes: nodes, globals: globals, autoloads: pending, loader_events: @loader_events, file_inputs: @file_inputs.keys.sort, extensions: @extensions, adapters: adapters,
+    {root: root, export: @export, nodes: nodes, globals: globals, autoloads: pending, loader_events: @loader_events, file_inputs: @file_inputs.keys.sort, extensions: @extensions, adapters: adapters,
      extension_methods: @extension_methods}
   end
 
   def wrap_for_release
+    return if @export
     @app = Host::Rack::Application.new(Host::Rack::Boundary.new(@app))
   end
 
@@ -975,6 +1003,13 @@ module ::NativeRiteRuntime
     supplied
   end
 
+  def builtin_selector?(obj, original)
+    method = METHOD.bind_call(obj, original.name)
+    method.owner.equal?(original.owner) && method.original_name == original.name && !method.source_location
+  rescue NameError
+    false
+  end
+
   def invoke(id,pc,path,obj,key,r,a,spec,has_block,mid,blk,frame=nil,matches=nil)
     pos = spec & 15
     keys = spec >> 4 & 15
@@ -988,6 +1023,14 @@ module ::NativeRiteRuntime
       args = args[0...-1]
     end
     block = has_block ? r[slot] : nil
+    # A reflective call to the built-in definer installs the same captured
+    # closure as a direct call. Respect overrides of both selectors.
+    if !@stage && (sender = INDIRECT_SEND[key]) && kw.empty? &&
+       (Symbol === args.first || String === args.first) && (definer = DEFINERS[args.first]) &&
+       definer.owner === obj && builtin_selector?(obj, sender) && builtin_selector?(obj, definer)
+      key = definer.name
+      args = args.drop(1)
+    end
     if @stage
       stage_guard(obj,key,args,kw,block)
       if key == :bind_call && UnboundMethod === obj && kw.empty?
@@ -1086,7 +1129,7 @@ module ::NativeRiteRuntime
   # before the Box was created. Register the linked implementation under
   # that path while the extension defines the classes its wrapper needs.
   def extension(path)
-    feature = {'strscan.so'=>'strscan/strscan.rb', 'openssl.so'=>'digest.rb'}[extension_name(path)]
+    feature = {'strscan.so'=>'strscan/strscan.rb', 'openssl.so'=>'digest.rb', 'psych.so'=>'psych/syntax_error.rb'}[extension_name(path)]
     wrapper = feature && ROOTS.keys.find { |file| file.end_with?("/#{feature}") }
     # Standard native components may require their own Ruby wrapper.
     # It has already run as RITE even after the initial shim is gone.
@@ -1096,7 +1139,7 @@ module ::NativeRiteRuntime
     # original Box so native constants are installed alongside its classes.
     return BOX.require(path) unless wrapper
     BOX_FEATURES << wrapper unless BOX_FEATURES.include?(wrapper)
-    load_unit(wrapper) if feature == 'digest.rb'
+    load_unit(wrapper) if feature && feature != 'strscan/strscan.rb'
     loaded = BOX.require(path)
     load_unit(wrapper) if feature == 'strscan/strscan.rb'
     loaded

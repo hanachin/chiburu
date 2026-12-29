@@ -66,6 +66,7 @@ pub(crate) struct Inputs {
     pub(crate) objects: BTreeSet<u64>,
     sites: BTreeSet<(u64, u64)>,
     constant_names: BTreeSet<String>,
+    features: BTreeSet<String>,
     pub(crate) regexps: crate::regexp_constant_host::Definitions,
     core_contracts: BTreeSet<String>,
     classes: BTreeSet<String>,
@@ -205,6 +206,10 @@ pub(crate) fn header_plan(id: u64, key: &Rc<str>, runtime: bool) {
 }
 pub(crate) fn forward_environment(owner: u64, callee: u64) {
     note(|inputs| { inputs.forwarding.insert((owner, callee)); });
+}
+
+pub(crate) fn feature(name: &str) {
+    note(|inputs| record_name(&mut inputs.features, name));
 }
 
 pub(crate) fn constant_name(name: &str) {
@@ -363,6 +368,7 @@ impl Inputs {
     fn merge_into(&self, outer: &mut Self) {
         outer.sites.extend(&self.sites);
         outer.constant_names.extend(self.constant_names.iter().cloned());
+        outer.features.extend(self.features.iter().cloned());
         outer.core_contracts.extend(self.core_contracts.iter().cloned());
         outer.projections.include(&self.projections);
         outer.heap_read |= self.heap_read;
@@ -451,6 +457,9 @@ impl Inputs {
         }
         for owner in &self.ancestry {
             row!("ancestor", world.ancestor_chain(owner));
+        }
+        for feature in &self.features {
+            row!("loaded_feature", world.snapshot["loaded_features"][feature] == true);
         }
         for name in &self.constant_names {
             row!("constant_presence", world.has_constant_named(name));
@@ -587,6 +596,19 @@ mod tests {
         })).unwrap();
         world.cache_analysis();
         world
+    }
+
+    #[test]
+    fn replay_checks_only_the_features_queried_by_require() {
+        let old = image();
+        start(3, 0);
+        feature("parser");
+        let inputs = finish();
+        let mut changed = image();
+        Rc::make_mut(&mut changed.snapshot)["loaded_features"] = json!({"other": true});
+        assert!(inputs.check(&old, &changed).is_ok());
+        Rc::make_mut(&mut changed.snapshot)["loaded_features"]["parser"] = json!(true);
+        assert!(inputs.check(&old, &changed).is_err());
     }
 
     #[test]
