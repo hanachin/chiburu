@@ -209,6 +209,7 @@ pub fn program_input(mut raw: J) -> Result<J, String> {
         "core_fixed_definitions",
         "symbols",
         "method_definition_names",
+        "edit_records",
     ] {
         if let Some(v) = object.shift_remove(key) {
             out.insert(key.into(), v);

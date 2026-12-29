@@ -11,6 +11,8 @@ use serde::Deserialize;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 pub(crate) mod capture;
+pub mod edit_inputs;
+pub mod edits;
 
 type FlowCache = Rc<RefCell<HashMap<u64, (Rc<Record>, Rc<Flow>)>>>;
 type CachedLiveness = (Rc<Record>, Option<Rc<crate::frame_liveness::Liveness>>);
@@ -263,6 +265,7 @@ enum Execution {
 
 #[derive(Clone, Debug)]
 pub struct Machine {
+    pub(crate) edit_entry: Option<Rc<edits::Entry>>,
     pub(crate) recursive_methods: Rc<RefCell<crate::recursive_methods::Registry>>,
     pub(crate) native_dependencies: Option<Rc<RefCell<crate::recursive_methods::BodyReads>>>,
     pub(crate) restart_reuse: Option<Rc<RefCell<crate::recursive_methods::RestartCache>>>,
@@ -500,6 +503,7 @@ impl Machine {
             restart_admission_reads: None,
             restart_array_domain_read: None,
             method_resume: None,
+            edit_entry: None,
             heap_strings: Default::default(),
             native_frame: None,
             value_producers: true,
@@ -622,6 +626,7 @@ impl Machine {
         self.restart_reuse = None;
     }
     pub(crate) fn profile_shortcut(&self, rid: u64, kind: &'static str) {
+        edits::shortcut(self, rid);
         crate::load_hints::call(self, rid);
         if let Some(methods) = &self.profile_run.methods {
             if let Some(record) = self.records.get(&rid) { methods.borrow_mut().shortcut(record, kind); }
@@ -668,6 +673,7 @@ impl Machine {
 
     fn enter_at(&mut self, c: Call, return_to: ReturnTo, arm: Option<crate::guarded_store::Selection>,
         reason: Option<&'static str>, residual: Option<(usize, Vec<Value>)>) -> Result<(), Failure> {
+        self.edit_entry = edits::enter(self, &c, &return_to, residual.is_some());
         crate::load_hints::call(self, c.rid);
         let r = self.records.get(&c.rid).ok_or("missing method body")?.clone();
         let flow = self.flow_for(&r);
@@ -3461,6 +3467,52 @@ impl Machine {
                 })
             }
             LoadSymbol => Some(Value::Symbol(symbols[q[1] as usize].as_str().into())),
+            EditPredicate => {
+                use crate::expr::{self, PureOp, Types};
+                let key = u32::try_from(*q.get(1).ok_or("missing predicate key")?)
+                    .map_err(|_| "invalid predicate key")?;
+                if std::env::var_os("CHIBURU_EDIT_SESSION").is_none() {
+                    return Err("unexpected edit predicate".into());
+                }
+                let inputs = [reg(dest)?, reg(dest + 1)?];
+                {
+                    let arena = self.expressions.borrow();
+                    for input in &inputs {
+                        if expr::types(input) != Some(Types::INT)
+                            || !crate::decimal_integer::already_exact(&arena, input)
+                            || matches!(input, Value::Integer(_) if input.small().is_err())
+                        {
+                            return Err("edit predicate requires exact integers".into());
+                        }
+                    }
+                    edit_inputs::observe(key, &arena, &inputs);
+                }
+                // Admit the entire replacement language at every call
+                // site. Overrides and visibility changes invalidate it.
+                let operators = &["==", "<", "<=", ">", ">=", "+", "-", "*"];
+                if !crate::host_delegation::intrinsics(self, &[("Integer", operators)], false) {
+                    return Err("edit predicate requires core integer dispatch".into());
+                }
+                Some(self.expressions.borrow_mut().apply(
+                    PureOp::EditPredicate { key }, inputs.into(), Types::BOOL,
+                ))
+            }
+            TextParameter | DecimalParameter => {
+                use crate::expr::{Expr, PureOp, Types};
+                let [_, key] = q.as_ref() else { return Err("invalid edit parameter".into()) };
+                let key = u32::try_from(*key).map_err(|_| "invalid edit parameter")?;
+                let mut arena = self.expressions.borrow_mut();
+                let text = arena.fresh(Expr::TextParameter(key), Types::BYTES);
+                // The editor links canonical decimal i32 immediates. Use
+                // the existing Wasm conversion, with no Ruby dispatch.
+                Some(if op == DecimalParameter {
+                    let value = arena.apply(PureOp::ExactDecimal, vec![text], Types::INT);
+                    let bounds = PureOp::BoundedInteger { low: i32::MIN.into(), high: i32::MAX.into() };
+                    arena.apply(bounds, vec![value], Types::INT)
+                } else {
+                    text
+                })
+            }
             StringLiteral | Symbol => {
                 let raw = crate::value::unhex(
                     a.record.pool[q[1] as usize]["bytes"]

@@ -103,6 +103,8 @@ CHIBURU_URI_HOST=1 APP="$app_dir/config.ru" BUILD_DIR="$app_dir/build" \
   rake static:release
 ```
 
+To check Wasm responses as you edit Ruby or ERB, see [local incremental builds](development.md#rebuild-wasm-after-source-edits).
+
 ## Run on Cloudflare Workers
 
 In your Worker, pass the Wasm module to `instantiate` from the generated `app.mjs`. Call `app.fetch(request)` for an HTTP response. For D1, use `app.fetch(request, {bindings: {databases: {DB: env.DB}}})`.

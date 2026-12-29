@@ -49,8 +49,12 @@ pub struct Output {
 #[derive(Default)]
 pub struct Symbols(bumpalo::Bump);
 
+mod edit;
+pub use edit::EditSession;
+
 /// The generated module is independent of the symbolic analysis arena.
 pub struct LoweredModule<'a> {
+    revision: Option<edit::Revision<'a>>,
     placement: Plan<'a>,
     details: bool,
     projected_header_loads: usize,
@@ -150,6 +154,7 @@ pub(crate) struct Emitter<'a> {
     scalar_header_loads: usize,
     pub(crate) wit_outputs: crate::wit_output::Outputs,
     js_text: js_text::Text,
+    edit_predicates: BTreeSet<u32>,
     pub(crate) js_target: bool,
     pub(crate) js_strings: bool,
     pub(crate) host_frames: crate::host_frames::Frames,
@@ -309,6 +314,7 @@ impl<'a> Emitter<'a> {
             scalar_header_loads: 0,
             wit_outputs: Default::default(),
             js_text: js_text::Text::new(&arena, js_target),
+            edit_predicates: BTreeSet::new(),
             js_target,
             js_strings: false,
             host_frames: Default::default(),
@@ -1219,6 +1225,14 @@ impl<'a> Emitter<'a> {
         let body = if let Some(projection) = Self::projection(&e, ExprId(id)) {
             projection
         } else { match e {
+            Expr::TextParameter(key) => {
+                if !self.js_target || !crate::wasm_compact::request_gc_enabled() {
+                    return Err("link-time text requires string builtins and request GC".into());
+                }
+                self.js_strings = true;
+                let slot = self.js_text.parameter(key);
+                format!("(call $js_spill (global.get $js_lit{slot}) (i32.const -1))")
+            }
             Expr::AddressText(_) => return Err("Ruby string contents depend on a runtime object address".into()),
             Expr::FiniteStringLookup { key, entries, .. } => self.finite_string_lookup(&key, &entries)?,
             Expr::ClassName { display, .. } => {
@@ -1554,7 +1568,7 @@ impl<'a> Emitter<'a> {
                 self.needs_arrays = true;
                 self.concat_array(&left, &right)?
             }
-            Expr::BacktracePrefix { items, tail } => {
+            Expr::BacktracePrefix { items, tail, .. } => {
                 self.needs_backtraces = true;
                 self.needs_arrays = true;
                 let count = items.len();
@@ -1955,6 +1969,14 @@ impl<'a> Emitter<'a> {
                 }
             } else if let Some(length) = (op == PureOp::CharacterLength).then(|| self.text_length(&args[0])).flatten() {
                 format!("(call $integer (i64.extend_i32_u {length}))")
+            } else if let PureOp::EditPredicate { key } = op {
+                if !crate::wasm_compact::request_gc_enabled() || std::env::var_os("CHIBURU_EDIT_SESSION").is_none() {
+                    return Err("unlinked edit predicate outside editor".into());
+                }
+                self.edit_predicates.insert(key);
+                let left = self.integer_operand(&args[0])?;
+                let right = self.integer_operand(&args[1])?;
+                format!("(call $bool (call $edit_{key} {left} {right}))")
             } else if op == PureOp::Equal && self.index_comparison(&args[0], &args[1]) {
                 format!("(call $bool (i64.eq {} {}))", self.integer_operand(&args[0])?, self.integer_operand(&args[1])?)
             } else if op == PureOp::ToString && expr::types(&args[0]) == Some(Types::INT) {
@@ -3815,7 +3837,7 @@ pub fn emit_with_log(
 pub fn lower<'a>(
     app: &Application, reporter: Option<crate::analysis_log::Reporter>, symbols: &'a Symbols,
 ) -> R<LoweredModule<'a>> {
-    lower_with_facts(app, reporter, None, None, &symbols.0)
+    lower_with_facts(app, reporter, None, None, &symbols.0, None)
 }
 
 #[chiburu_wasm_templates::lower]
@@ -3824,6 +3846,7 @@ fn lower_with_facts<'a>(
     proven_borrows: Option<crate::literal_borrows::Borrows>,
     region_reads: Option<HashSet<u32>>,
     symbols: &'a bumpalo::Bump,
+    session: Option<&'a EditSession<'_>>,
 ) -> R<LoweredModule<'a>> {
     use crate::analysis_log::phase;
     crate::residual_contract::verify()?;
@@ -3844,10 +3867,22 @@ fn lower_with_facts<'a>(
     let mut expressions = Vec::new();
     let mut offset = 0;
     let mut has_constructor = false;
+    let mut inputs = edit::Inputs::default();
+    let mut reused = 0;
+    let mut emitted_bodies = 0;
     let mut emit_function = |body: Code, cache: bool| -> R<()> {
         has_constructor |= body.has_constructor();
         let builder = if cache { &mut cached } else { &mut bodies };
-        builder.append(symbols, &body, &mut offset)?;
+        if let Some(session) = session {
+            if !body.is_empty() {
+                let recorded = inputs.functions.record(cache, &body);
+                let hit = session.append(symbols, builder, recorded, &mut offset)?;
+                emitted_bodies += 1;
+                reused += usize::from(hit);
+            }
+        } else {
+            builder.append(symbols, &body, &mut offset)?;
+        }
         Ok(())
     };
     phase(reporter, "native_functions", || {
@@ -3919,7 +3954,7 @@ fn lower_with_facts<'a>(
         let borrows = crate::literal_borrows::Borrows::analyze(&app.plan, &e.expressions(), Some(&observations));
         if borrows.allows_any() {
             drop((e, functions, bodies, cached, expressions, structured, layout));
-            return lower_with_facts(app, reporter, Some(borrows), region_reads, symbols);
+            return lower_with_facts(app, reporter, Some(borrows), region_reads, symbols, session);
         }
         e.literal_borrows = borrows;
     }
@@ -3933,7 +3968,7 @@ fn lower_with_facts<'a>(
         let borrows = std::mem::take(&mut e.literal_borrows);
         let reads = std::mem::take(&mut e.region_reads);
         drop((e, functions, bodies, cached, expressions, structured, layout, results));
-        return lower_with_facts(app, reporter, Some(borrows), Some(reads), symbols);
+        return lower_with_facts(app, reporter, Some(borrows), Some(reads), symbols, session);
     }
     debug_assert!(region_reads.as_ref().is_none_or(|reads| e.region_reads.is_subset(reads)));
     let lookup_scratch = if e.finite_lookup_tables.is_empty() { 0 } else { 8 };
@@ -4239,6 +4274,10 @@ fn lower_with_facts<'a>(
         js_imports.push_str(r#"(import "chiburu:bridge/v1" "fetch-body" (func $fetch_body (result i32 i32)))"#);
     }
     js_imports.push_str(e.js_text.imports());
+    for &key in &e.edit_predicates {
+        let name = format!("\"{key}\"");
+        js_imports.push_str(&format!(r#"(import "chiburu:edit/guard" {name} (func $edit_{key} (param i64 i64)(result i32)))"#));
+    }
     for (&cell, layout) in &e.storage.declarations {
         if layout.scalar.is_none() { continue; }
         for field in layout.fields() {
@@ -4710,8 +4749,19 @@ fn lower_with_facts<'a>(
         },
     );
     drop((functions, host_functions, data));
+    let expressions: std::rc::Rc<[Pending]> = expressions.into();
     let mut shell = Builder::default();
     shell.append(symbols, &wat, &mut offset)?;
+    if session.is_some() {
+        for builder in [&shell, &bodies, &cached] {
+            inputs.addresses.extend(builder.addresses(frame_layout.as_ref())?);
+        }
+        inputs.shell = wat;
+        inputs.expressions = expressions.clone();
+        if std::env::var_os("CHIBURU_EDIT_TRACE").is_some() {
+            eprintln!("edit wasm fragments {reused}/{emitted_bodies}");
+        }
+    }
     let (mut module, mut records) = shell.module(bodies, cached, frame_layout.as_ref())?;
     let triples = array_tuples::lower(&app.plan, &mut module, &mut records, e.constants.get(&Value::int(0)).copied());
     let placement = Plan { module, records, expressions };
@@ -4745,7 +4795,11 @@ fn lower_with_facts<'a>(
         emission_facts.insert("frame_files".into(), serde_json::to_value(report)
             .map_err(|error| error.to_string())?);
     }
+    // Array tuple rewrites also consult the symbolic plan. Do not
+    // identify the rewritten module by the original commands.
+    let revision = session.filter(|_| triples == 0).map(|s| edit::Revision { previous: &s.previous, proofs: &s.proofs, inputs });
     Ok(LoweredModule {
+        revision,
         placement,
         details: app.plan.analysis_diagnostics.is_some(),
         projected_header_loads: e.scalar_header_loads,
@@ -4783,8 +4837,10 @@ impl<'a> LoweredModule<'a> {
         let mut emission_optimization = serde_json::json!({
             "backend": "wast-ast", "recorded_functions": plan.records.len(),
         });
-        let crate::function_locals::Assembly { wasm, locals: function_locals, compaction: report, release_plan } = phase(reporter, "wasm_assembly", ||
-            crate::function_locals::assemble(plan, self.details, release_global_markers))?;
+        let crate::function_locals::Assembly { wasm, locals: function_locals, compaction: report, release_plan } = phase(reporter, "wasm_assembly", || match self.revision {
+            Some(revision) => revision.assemble(plan, self.details, release_global_markers),
+            None => crate::function_locals::assemble(plan, self.details, release_global_markers),
+        })?;
         emission_optimization["generated_wasm_compaction"] = serde_json::to_value(report).map_err(|e| e.to_string())?;
         emission_optimization["scalar_objects"]["projected_header_loads"] = self.projected_header_loads.into();
         emission_optimization.as_object_mut().expect("assembly optimization report").extend(self.emission_facts);

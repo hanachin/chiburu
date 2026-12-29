@@ -472,13 +472,23 @@ pub(crate) fn optimize_with_packing(input: Vec<u8>, pack_initial_data: bool) -> 
     let (plan, report) = optimize_module(module, pack_initial_data)?;
     Ok((plan.encode()?, report))
 }
+#[path = "generated/bindings.rs"]
+mod bindings;
+pub(crate) use bindings::relink;
+
 pub(crate) fn optimize_ast(
     module: &mut wast::core::Module<'_>,
     markers: bool,
+    previous: Option<&super::ReleasePlan>,
 ) -> Result<(super::ReleasePlan, Report)> {
     let mut resolved = Module::resolve(module)?;
     super::release_globals::check_resolved(&resolved.globals, &mut resolved.exports, markers)?;
     module.kind = wast::core::ModuleKind::Text(Vec::new());
+    if let Some(previous) = previous.filter(|_| super::editing()) {
+        let plan = super::ReleasePlan(resolved.layout_after(Some(&previous.0)));
+        let report = Report { input_bytes: resolved.size(), output_bytes: plan.len(), ..Default::default() };
+        return Ok((plan, report));
+    }
     optimize_module(resolved, false)
 }
 fn optimize_module(mut module: Module<'_>, pack_initial_data: bool) -> Result<(super::ReleasePlan, Report)> {
@@ -486,6 +496,11 @@ fn optimize_module(mut module: Module<'_>, pack_initial_data: bool) -> Result<(s
         input_bytes: module.size(),
         ..Report::default()
     };
+    if super::editing() {
+        let plan = super::ReleasePlan(module.layout());
+        report.output_bytes = plan.len();
+        return Ok((plan, report));
+    }
     let (simplified, stats) = simplify_generated::simplify(&module)?;
     if simplified.size() < module.size() {
         module = simplified;

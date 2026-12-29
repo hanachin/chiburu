@@ -664,6 +664,10 @@ impl Body<'_> {
 }
 impl Module<'_> {
     pub fn layout(&self) -> late::Module<'static> {
+        self.layout_after(None)
+    }
+
+    pub fn layout_after(&self, previous: Option<&late::Module<'static>>) -> late::Module<'static> {
         let byte = super::families::type_byte;
         let types = self
             .types
@@ -703,8 +707,28 @@ impl Module<'_> {
         m.fixed_data_layout = self.sections[12].is_some() || self.segments.iter().any(|(end, _)| end.is_none());
         m.data = self.active.clone();
         m.memory_minimum = self.limits.map(|t| t.0);
+        // Index by canonical bytes after name resolution, so an index
+        // shift misses only for bodies that refer to a shifted operand.
+        // Parameter types are not present in the code section.
+        let mut known = std::collections::HashMap::new();
+        if let Some(old) = previous {
+            for b in &old.bodies {
+                known.insert((b.bytes.as_ref(), &b.locals[..b.arity]), b);
+            }
+        }
+        let mut reused = 0;
         for (i, body) in self.bodies.iter().enumerate() {
-            m.bodies.push(body.layout(&m.signature(m.imports + i).0).into());
+            let params = &m.signature(m.imports + i).0;
+            let next = if let Some(b) = known.get(&(body.bytes.as_slice(), params.as_slice())) {
+                reused += 1;
+                Arc::clone(b)
+            } else {
+                body.layout(params).into()
+            };
+            m.bodies.push(next);
+        }
+        if previous.is_some() && std::env::var_os("CHIBURU_EDIT_TRACE").is_some() {
+            eprintln!("edit wasm layouts {reused}/{}", self.bodies.len());
         }
         debug_assert_eq!(m.size(), self.size());
         m

@@ -168,6 +168,7 @@ pub(crate) fn discard_restored(
     entry: &crate::state::State,
     state: &mut crate::state::State,
 ) -> Result<(), String> {
+    if state.captures.ptr_eq(&entry.captures) { return Ok(()); }
     let mut frames = std::collections::BTreeSet::new();
     let mut cells = std::collections::BTreeSet::new();
     for (saved, frame) in &state.captures {
@@ -205,6 +206,7 @@ pub(crate) fn discard_restored(
         }
         frames.insert(*frame);
     }
+    if frames.is_empty() { return Ok(()); }
     state.captures.retain(|_, frame| !frames.contains(frame));
     state.capture_slots.retain(|(frame, _), _| !frames.contains(frame));
     for cell in cells {

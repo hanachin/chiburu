@@ -16,9 +16,10 @@ use wast::{
 pub(crate) struct Plan<'a> {
     pub module: wast::Wat<'a>,
     pub records: crate::wasm_commands::Records,
-    pub expressions: Vec<Pending>,
+    pub expressions: std::rc::Rc<[Pending]>,
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct Pending {
     name: String,
     value: String,
@@ -34,7 +35,7 @@ impl Pending {
     }
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Clone, Default, serde::Serialize)]
 pub(crate) struct Report {
     candidates: usize,
     inlined: usize,
@@ -62,6 +63,7 @@ pub(crate) fn place<'a>(
     fields: &mut Vec<ModuleField<'a>>,
     pending: &'a [Pending],
     records: Option<crate::wasm_commands::Records>,
+    proofs: Option<&mut super::Proofs>,
 ) -> Result<(Report, Option<Placed<'a>>), String> {
     let mut report = Report {
         candidates: pending.len(),
@@ -74,7 +76,7 @@ pub(crate) fn place<'a>(
         Graph::from_records(fields, records).ok_or("unsupported request call graph for expression placement")?;
     let mut cyclic = recursive(&graph.functions);
     let (mut owned, mut once, _) = request_activations(fields, &graph, &cyclic);
-    shared_activations(fields, &graph, &owned, &mut once);
+    shared_activations(fields, &graph, &owned, &mut once, proofs);
     let mut inline = HashMap::new();
     let mut leaves = HashMap::new();
     let mut callers = HashSet::new();
@@ -227,10 +229,10 @@ mod tests {
         let ModuleKind::Text(fields) = &mut module.kind else {
             unreachable!()
         };
-        let (report, facts) = place(fields, &pending, None).unwrap();
+        let (report, facts) = place(fields, &pending, None, None).unwrap();
         let graph = Graph::new(fields).unwrap();
         let (owned, mut once, _) = request_activations(fields, &graph, &recursive(&graph.functions));
-        shared_activations(fields, &graph, &owned, &mut once);
+        shared_activations(fields, &graph, &owned, &mut once, None);
         let facts = facts.unwrap();
         assert_eq!(facts.owned, owned);
         assert_eq!(facts.once, once);

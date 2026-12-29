@@ -1,6 +1,7 @@
 //! Build Wasm from typed fragments. Static templates are compiled by the
 //! proc macro. Only symbols outlive a fragment, in the module’s name arena.
 use bumpalo::Bump;
+pub(crate) mod fragments;
 #[path = "../compiler/wasm-templates/src/ops.rs"]
 mod ops;
 pub(crate) use ops::Op;
@@ -412,7 +413,7 @@ enum Action<'a> {
 /// Positions are relative to one function. Module field offsets stay stable
 /// across pruning. This also covers unnamed functions and forward references.
 pub(crate) type Records = std::collections::HashMap<usize, Sites>;
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Sites {
     pub references: Vec<u32>,
     pub locals: Vec<u32>,
@@ -760,6 +761,12 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    pub fn addresses(&self, layout: Option<&crate::frame_files::Layout>) -> R<Vec<i32>> {
+        self.relocations.iter().map(|(_, _, part)| {
+            Ok(layout.ok_or("unresolved literal address")?.address(part))
+        }).collect()
+    }
+
     fn complete(&mut self, layout: Option<&crate::frame_files::Layout>) -> R<()> {
         if !self.pending.is_empty() || !self.instructions.is_empty() {
             return Err("unfinished Wasm fragment".into());
@@ -920,7 +927,7 @@ mod tests {
         let unused = crate::wasm_prune::unused(fields, Some(&records));
         assert_eq!(unused, crate::wasm_prune::unused(fields, None));
         assert_eq!(unused.unwrap().1, 1);
-        crate::wasm_temporaries::placement::place(fields, &[], Some(records)).unwrap();
+        crate::wasm_temporaries::placement::place(fields, &[], Some(records), None).unwrap();
         let wasm = module.encode().unwrap();
         wasmparser::Validator::new().validate_all(&wasm).unwrap();
     }

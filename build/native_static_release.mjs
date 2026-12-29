@@ -15,7 +15,11 @@ const readJson = file => JSON.parse(fs.readFileSync(file));
 const proof = readJson(path.join(compiled, "manifest.json"));
 const wasm = fs.readFileSync(wasmPath);
 const selectedBytes = fs.readFileSync(path.join(compiled, "application.wasm"));
-const module = new WebAssembly.Module(wasm);
+const editing = process.env.CHIBURU_EDIT_SESSION === "1";
+const inspection = editing
+  ? (await import(pathToFileURL(path.join(root, "build/wasm_measure.mjs")).href)).inspectWasm(wasm)
+  : null;
+const module = inspection?.module ?? new WebAssembly.Module(wasm);
 const operationBoundary = proof.schema === "returning-operation-aot-v1";
 const nativeAOT = !operationBoundary && proof.execution_backend === "static-aot";
 const uriReference = mode === "--uri-operation-reference";
@@ -78,7 +82,11 @@ if (markers.length || globalLayout) {
     throw Error("verified runtime global layout does not match packaged Wasm");
   }
 }
+if (editing && !requestGC) throw Error("editor requires request GC");
 validateOptimizerInterfaces(selectedModule, module, markers, requestGC);
+if (editing) {
+  fs.writeFileSync(path.join(compiled, "app.size.json"), JSON.stringify(inspection.measurement, null, 2) + "\n");
+}
 const arraySites = proof.array_sites ?? {};
 const aotStringMethods = proof.aot_string_methods ?? [];
 const aotStringABI = proof.aot_string_method_abi ?? 1;
@@ -648,7 +656,7 @@ function rackApplication(run) {
 `;
 const plugin = fileURLToPath(new URL("./js_minify_plugin.cjs", import.meta.url));
 let jsFormatter = "none";
-const compact = formatter.transform(source, "chiburu-release.mjs", plugin);
+const compact = editing ? source : formatter.transform(source, "chiburu-release.mjs", plugin);
 if (Buffer.byteLength(compact) < Buffer.byteLength(source)) {
   source = compact;
   jsFormatter = "babel-lexical";

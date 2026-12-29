@@ -10,6 +10,12 @@ require_relative 'build/native_static_pipeline'
 
 root = File.expand_path(ENV.fetch('CHIBURU_SOURCE', 'compiler/ruby'), __dir__)
 directory = File.expand_path(ENV.fetch('BUILD_DIR', 'build/output'), __dir__)
+editing = Rake.application.top_level_tasks == ['static:edit']
+ENV.delete('CHIBURU_EDIT_SESSION')
+if editing
+  ENV['CHIBURU_EDIT_SESSION'] = '1'
+  directory = File.join(directory, 'incremental')
+end
 if ENV['APP'] && !ENV['APP'].empty? && !ENV['PREPARED']
   require File.join(root, 'build/pipeline')
   upstream = ChiburuBuild::Pipeline.new(root: root, environment: ENV.to_h.merge('BUILD_DIR' => directory))

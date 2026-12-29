@@ -446,6 +446,7 @@ fn describe(m: &mut Machine, method: &Method, bound: bool) -> R<Value> {
         text.push_str(&format!("({})", method.definition));
     }
     if let Body::Ruby(rid, _) = method.body {
+        crate::machine::edits::read_position(rid);
         let location = &m.world.records[&rid]["source_location"];
         if let (Some(file), Some(line)) = (location[0].as_str(), location[1].as_u64()) {
             text.push_str(&format!(" {file}:{line}"));

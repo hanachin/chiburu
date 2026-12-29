@@ -96,6 +96,7 @@ pub(super) struct Scheduler {
     // Reuse drained buffers so sequential forks do not allocate new queues.
     frontiers: Vec<Frontier>,
     cuts: Vec<Boundary>,
+    references: crate::reference_scan::Shared,
     base: usize,
     entry: bool,
     returns: bool,
@@ -108,6 +109,7 @@ pub(super) struct Scheduler {
 impl Scheduler {
     pub(super) fn new(base: usize, entry: bool, native: bool) -> Self {
         Self {
+            references: crate::reference_scan::Scan::scheduler(),
             frontiers: vec![Frontier::default()], cuts: Vec::new(), base, entry,
             returns: entry || native, issued: 0, order: Order::Adaptive, entry_state: None, exits: None,
         }
@@ -147,7 +149,8 @@ impl Scheduler {
                     input.edges.iter().copied().chain([input.job.0])))).collect()
     }
 
-    pub(super) fn open(&mut self, cut: Boundary) {
+    pub(super) fn open(&mut self, mut cut: Boundary) {
+        cut.references = Some(self.references.clone());
         self.cuts.push(cut);
         if self.cuts.len() == self.frontiers.len() {
             self.frontiers.push(Frontier::default());

@@ -181,7 +181,7 @@ pub(super) fn lower(
 "#);
     let arena = bumpalo::Bump::new();
     let (module, records) = crate::wasm_commands::module(&arena, &wat)?;
-    let plan = crate::wasm_temporaries::placement::Plan { module, records, expressions: vec![] };
+    let plan = crate::wasm_temporaries::placement::Plan { module, records, expressions: Default::default() };
     let assembly = crate::function_locals::assemble(plan, false, release_global_markers)?;
     Ok((assembly.wasm, assembly.release_plan))
 }

@@ -4,7 +4,17 @@ import crypto from 'node:crypto';
 import {pathToFileURL} from 'node:url';
 
 export function measureWasm(bytes) {
-  const module = new WebAssembly.Module(bytes); // Validate actual bytes, not a proof's claims.
+  return inspectWasm(bytes).measurement;
+}
+
+// The packager also needs the validated module for interface checks.
+// Derive both results from one byte sequence.
+export function inspectWasm(bytes) {
+  const module = new WebAssembly.Module(bytes);
+  return {module, measurement: describe(bytes, module)};
+}
+
+function describe(bytes, module) {
   const imports = WebAssembly.Module.imports(module);
   const exports = WebAssembly.Module.exports(module);
   let position = 8;
@@ -18,10 +28,59 @@ export function measureWasm(bytes) {
     throw Error('invalid u32');
   }
   const memories = [], sections = [];
+  let textParameters, predicates, editOffset;
+  const guards = WebAssembly.Module.customSections(module, "chiburu.edit");
+  if (guards.length > 1) throw Error("duplicate edit metadata");
+  const editable = imports.some(i => i.module === "wasm:js/string-constants" && i.name.startsWith("\0chiburu.edit."));
   while (position < bytes.length) {
-    const id = byte(), size = u32(), start = position, end = start + size;
+    const id = byte(), length = position, size = u32(), start = position, end = start + size;
     if (end > bytes.length) throw Error('truncated section');
     sections.push({id, payload_bytes: size});
+    if (id === 0 && guards.length) {
+      if (end !== bytes.length || editOffset !== undefined) throw Error("unexpected editor metadata position");
+      editOffset = length - 1;
+    }
+    // Index the actual fields once while validating the template. An
+    // arbitrary byte match could also point into code, data or a URL.
+    if (id === 2 && editable) {
+      const slots = [];
+      if (u32() !== imports.length) throw Error("unexpected import count");
+      for (const item of imports) {
+        const moduleSize = u32();
+        position += moduleSize;
+        const from = position;
+        const nameSize = u32();
+        position += nameSize;
+        const to = position;
+        const kind = byte();
+        if (kind === 0) u32();
+        else if (kind === 3 && item.module === "wasm:js/string-constants" && byte() === 0x6f && byte() === 0) {
+          const match = /^\0chiburu\.edit\.(\d+)$/.exec(item.name);
+          if (match) slots.push([from, to, Number(match[1])]);
+        } else throw Error("unsupported editable import");
+      }
+      if (position !== end) throw Error("invalid import section");
+      textParameters = {length, start, end, slots};
+    }
+    if (id === 10 && guards.length) {
+      // Only read body lengths. The backend supplies exact ordinals
+      // after function sharing, pruning, and request-state lowering.
+      const entries = JSON.parse(new TextDecoder().decode(guards[0]));
+      const keys = new Map(entries);
+      if (!keys.size || entries.length !== keys.size) throw Error("invalid predicate map");
+      const slots = [];
+      for (let n = u32(), i = 0; i < n; i++) {
+        const from = position, bytes = u32();
+        if (keys.has(i)) {
+          const match = /^(\d+)$/.exec(keys.get(i));
+          if (!match || bytes !== 3 || byte() !== 0 || byte() !== 0 || byte() !== 11)
+            throw Error("invalid predicate function");
+          slots.push([from, position, Number(match[1])]);
+        } else position += bytes;
+      }
+      if (position !== end || slots.length !== keys.size) throw Error("invalid code section");
+      predicates = {length, start, end, slots};
+    }
     if (id === 5) {
       const count = u32();
       for (let i = 0; i < count; i++) {
@@ -33,7 +92,10 @@ export function measureWasm(bytes) {
     }
     position = end;
   }
+  if (guards.length && (!predicates || editOffset === undefined)) throw Error("missing predicate bodies");
   return {schema: 'wasm-measurement-v1', valid: true,
+    ...(predicates && {predicates, editOffset}),
+    ...(textParameters && {text_parameters: textParameters}),
     raw_wasm_bytes: bytes.length,
     sha256: crypto.createHash('sha256').update(bytes).digest('hex'), imports, exports, memories, sections,
     request_execution_used: false};

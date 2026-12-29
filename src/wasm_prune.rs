@@ -5,7 +5,7 @@ use wast::{
     token::Index,
 };
 
-#[derive(Default, serde::Serialize)]
+#[derive(Clone, Default, serde::Serialize)]
 pub(crate) struct Report {
     pub(crate) removed_functions: usize,
     pub(crate) removed_globals: usize,

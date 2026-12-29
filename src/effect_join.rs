@@ -74,6 +74,7 @@ pub(crate) struct Boundary {
     compact_exhausted: bool,
     passive: bool,
     pub(crate) trial_inputs: Option<usize>,
+    pub(crate) references: Option<crate::reference_scan::Shared>,
 }
 
 #[derive(Clone, Copy)]
@@ -206,8 +207,14 @@ impl Boundary {
         crate::arrays::forget_refinements(&self.state, &mut m.state);
         let restored = m.state.captures.len() > self.state.captures.len()
             || m.state.aliases.keys().any(|k| matches!(k, Value::Saved(_)) && !self.state.aliases.contains_key(k));
+        let mut projected = false;
+        let mut roots = crate::handler_flow::continuation_roots(&m);
         if restored {
-            if let Some(state) = self.discard_restored_caches(&m, &self.state, &arena, uses, scan) {
+            let count = roots.len();
+            let restored = self.discard_restored_caches(&m, &self.state, &arena, uses, scan, &mut roots);
+            roots.truncate(count);
+            if let Some((state, exact)) = restored {
+                projected = exact;
                 // A nested body must still verify the initial contents of a
                 // materialization before retiring its entry in the exit proof.
                 if let Some(now) = &mut m.region_materializations {
@@ -223,8 +230,9 @@ impl Boundary {
                 m.state = state;
             }
         }
-        let roots = crate::handler_flow::continuation_roots(&m);
-        m.state = m.state.project_with(&roots, &self.state, false, scan);
+        if !projected {
+            m.state = m.state.project_with(&roots, &self.state, false, scan);
+        }
         self.retire_private_edits(&mut m);
         uses.retired += crate::handler_flow::retire_private_copies(&mut m, &self.state, &roots, self.first_expression);
         m.state.next_id = self.state.next_id;
@@ -389,6 +397,7 @@ impl Boundary {
             compact_exhausted: false,
             passive: false,
             trial_inputs: None,
+            references: None,
         })
     }
 
@@ -802,7 +811,8 @@ impl Boundary {
             self.share_continuation(plan, work, profile);
         }
         let mut resumed: Vec<Arrival> = Vec::new();
-        let mut scan = crate::reference_scan::Scan::default();
+        let references = self.references.clone().unwrap_or_default();
+        let mut scan = references.borrow_mut();
         for (slot, machine) in std::mem::take(&mut self.arrivals) {
             let Some(mut shared) = effects.and_then(|effects| self.project(&machine, effects, &hashes, &mut scan)) else {
                 resumed.push(Arrival { edges: vec![slot], original: machine, projected: None });
@@ -946,7 +956,8 @@ impl Boundary {
         hashes: &crate::hash_read_facts::Facts, projection: Projection<'_>, compact: bool,
     ) {
         if self.arrivals.len() < 2 { return; }
-        let mut scan = crate::reference_scan::Scan::default();
+        let references = self.references.clone().unwrap_or_default();
+        let mut scan = references.borrow_mut();
         let mut groups: Vec<Vec<(usize, Machine)>> = Vec::new();
         let mut allocations = std::collections::HashMap::new();
         let fields = if matches!(projection, Projection::Continuation(..)) { self.input_columns() } else { vec![] };
@@ -1136,7 +1147,8 @@ impl Boundary {
                 || m.state.aliases.iter().any(|(key, value)| matches!((key, value), (Value::Saved(_), Value::Local(_)))
                     && !base.aliases.contains_key(key)))
         {
-            if let Some(state) = self.discard_restored_caches(&m, &base, &arena, uses, scan) {
+            let mut roots = crate::handler_flow::continuation_roots(&m);
+            if let Some((state, _)) = self.discard_restored_caches(&m, &base, &arena, uses, scan, &mut roots) {
                 m.state = state;
             }
         }
@@ -1172,8 +1184,8 @@ impl Boundary {
 
     fn discard_restored_caches(
         &self, machine: &Machine, entry: &State, arena: &Expressions, uses: &mut JoinUses,
-        scan: &mut crate::reference_scan::Scan,
-    ) -> Option<State> {
+        scan: &mut crate::reference_scan::Scan, roots: &mut Vec<Value>,
+    ) -> Option<(State, bool)> {
         // Drop restored lexical slots only if their initial values are intact
         // and no continuation root retains the restored frame.
         let mut state = machine.state.clone();
@@ -1203,7 +1215,9 @@ impl Boundary {
             }
             candidates.insert(*saved, value.clone());
         }
-        let mut roots = crate::handler_flow::continuation_roots(machine);
+        // Reuse this projection iff the eventual continuation has the
+        // same local roots. Saved and Dynamic values carry no local edges.
+        let mut exact = true;
         if !candidates.is_empty() {
             uses.candidates += candidates.len();
             uses.paths += 1;
@@ -1211,24 +1225,27 @@ impl Boundary {
             candidates.retain(|_, value| !effects.protects(value));
             // An IR use of a parent can also retain any of its children.
             // Resolve those edges in this path's heap, not the first arm's.
+            let before = roots.len();
             roots.extend(effects.local_roots());
+            exact = roots[before..].iter().all(|v| matches!(v, Value::Local(id) if entry.heap.contains_key(id)));
         }
-        state = state.project_with(&roots, entry, false, scan);
+        state = state.project_with(roots, entry, false, scan);
         if machine.state.captures.iter().any(|(saved, frame)| !entry.captures.contains_key(saved)
             && state.heap.contains_key(frame))
             || state.capture_slots.values().any(|cell| !state.capture_cells.contains_key(cell))
         {
             return None;
         }
-        if candidates.is_empty() { return Some(state); }
-        let retained = Uses::continuation(arena, &state, &roots, &candidates);
+        if candidates.is_empty() { return Some((state, exact)); }
+        let retained = Uses::continuation(arena, &state, roots, &candidates);
         for (saved, value) in candidates {
             if retained.protects(&value) { continue; }
+            if matches!(value, Value::Local(_)) { exact = false; }
             state.aliases.remove(&Value::Saved(saved));
             state.frozen_bytes.remove(&value);
             uses.discarded += 1;
         }
-        Some(state)
+        Some((state, exact))
     }
 
 
@@ -1431,6 +1448,11 @@ impl Boundary {
     }
 
     fn stable(&self, arena: &Expressions, value: &Value) -> bool {
+        if !matches!(value, Value::Dynamic { .. } | Value::Pointer { .. } | Value::Sequence(_)
+            | Value::Record(..) | Value::Block { .. } | Value::Error { .. } | Value::Transfer { .. })
+        {
+            return self.prior(value);
+        }
         let mut todo = vec![value.clone()];
         let mut seen = std::collections::HashSet::new();
         while let Some(value) = todo.pop() {
@@ -1645,7 +1667,33 @@ mod tests {
 
     fn discard(boundary: &Boundary, arm: &Machine, uses: &mut JoinUses) -> State {
         boundary.discard_restored_caches(arm, &boundary.state, &arm.expressions.borrow(),
-            uses, &mut Default::default()).unwrap()
+            uses, &mut Default::default(), &mut crate::handler_flow::continuation_roots(arm)).unwrap().0
+    }
+
+    #[test]
+    fn reused_projection_must_have_the_same_local_roots() {
+        let entry = saved_caller();
+        let boundary = Boundary::dispatch(&entry, &Plan::default(), None).unwrap();
+        let mut arm = entry.clone();
+        arm.materialize(&Value::Saved(1)).unwrap();
+        let (extra, state) = arm.state.allocate("Box", "Instance", Default::default(), vec![]);
+        arm.state = state;
+        for (root, exact) in [(entry.stack[0].frame.clone(), true), (extra, false)] {
+            let nodes = [Node::IteratorHash {
+                action: Action::HandlerValues { event: 0, values: vec![root] }.into(), next: NodeId(0),
+            }];
+            let mut uses = JoinUses::new(&nodes, &entry);
+            let mut roots = crate::handler_flow::continuation_roots(&arm);
+            let (state, reusable) = boundary.discard_restored_caches(&arm, &boundary.state, &arm.expressions.borrow(),
+                &mut uses, &mut Default::default(), &mut roots).unwrap();
+            assert_eq!(reusable, exact);
+            assert_eq!(state == state.project(&crate::handler_flow::continuation_roots(&arm), &entry.state, false), exact);
+        }
+        arm.materialize(&Value::Saved(65)).unwrap();
+        let mut uses = JoinUses::new(&[], &entry);
+        let (_, reusable) = boundary.discard_restored_caches(&arm, &boundary.state, &arm.expressions.borrow(),
+            &mut uses, &mut Default::default(), &mut crate::handler_flow::continuation_roots(&arm)).unwrap();
+        assert!(!reusable);
     }
 
     #[test]

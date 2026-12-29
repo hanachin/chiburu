@@ -743,6 +743,7 @@ mod join_tests;
 
 /// The selected static module, retained for size optimization without a
 /// round trip through the intermediate application.wasm artifact.
+#[derive(Clone)]
 pub struct ReleasePlan(Module<'static>);
 
 impl ReleasePlan {
@@ -859,10 +860,19 @@ impl<'a> Trial<'a> {
     }
 }
 
+pub(crate) fn editing() -> bool {
+    request_gc_enabled() && std::env::var_os("CHIBURU_EDIT_SESSION").is_some()
+}
+
 impl ReleasePlan {
     pub fn finish(self, static_aot: bool) -> Result<Release> {
         let mut module = self.0;
         let mut report = Report::new(module.size());
+        // The editor needs a runnable module immediately. Skip the fixed
+        // point of size passes, but retain sealing, GC and validation.
+        if static_aot && editing() {
+            return finish_module(module, true, report);
+        }
         let (rounds, inlining) = if static_aot {
             (compact_rounds(&mut module, &mut report)?, inline(&mut module)?)
         } else {
@@ -884,7 +894,7 @@ pub(crate) fn request_gc_enabled() -> bool {
 fn finish_module(module: Module<'_>, static_aot: bool, mut report: Report) -> Result<Release> {
     let (mut module, coalescing) = large_locals::run(module)?;
     let mut dispatch = Value::Null;
-    if static_aot && module.section(0).is_none() {
+    if static_aot && !editing() && module.section(0).is_none() {
         (module, dispatch) = dispatch::run(module)?;
         joins(&mut module, &mut report)?;
         let (candidate, detail) = predicates::compact(&module)?;

@@ -85,6 +85,62 @@ module ChiburuPrototype
         end
       end
 
+      # Compare a new unit with the exact bytes linked into the live Box.
+      # A new loader call or a changed lowering needs a new projection.
+      def original_unit(path)
+        @units.assoc(path).last
+      end
+
+      # Preserve synthetic selector identities only for the same ordered
+      # static literals, at the same source lines. Their columns may move.
+      def editable_unit(unit)
+        path = unit.fetch('path')
+        return if @prepared_sources.key?(path)
+        return unit if unit['transformed_sha256'] == unit['sha256']
+        sites = unit.fetch('regexp_literal_encoding_sites', [])
+        return if sites.empty? || sites.any? { |s| s['kind'] != 'regexp_literal' || s['interpolated'] }
+        return unless other_lowerings_empty?(unit)
+        source = File.binread(path)
+        return unless Digest::SHA256.hexdigest(source) == unit['sha256']
+        unit.merge('literal_inputs'=>literal_inputs(sites, source))
+      end
+
+      def other_lowerings_empty?(unit)
+        %w[defined_constant_lowerings source_file_literal_lowerings keyword_default_local_lowerings
+           implicit_super_block_lowerings].all? { |field| unit.fetch(field, []).empty? }
+      end
+
+      def literal_inputs(sites, source)
+        sites.map do |site|
+          [site.except('original_sha256', 'start_offset', 'end_offset', 'column'),
+           source.byteslice(site.fetch('start_offset')...site.fetch('end_offset'))]
+        end
+      end
+
+      def edited_unit(unit)
+        path = unit.fetch('path')
+        source = File.read(path, encoding: 'UTF-8')
+        parsed = Prism.parse(source, filepath: path)
+        raise ArgumentError, "#{path}: #{parsed.errors.map(&:message).join('; ')}" unless parsed.success?
+        visitor = SourceLoaderPlan::Calls.new(path, source)
+        visitor.visit(parsed.value)
+        sites = unit.fetch('regexp_literal_encoding_sites', [])
+        calls = unit.fetch('callsites').reject { |c| c['kind'] == 'regexp_literal' }
+        return unless calls.size == visitor.items.size && calls.zip(visitor.items).all? do |saved, call|
+          saved.slice(*call.keys) == call
+        end
+        fresh = {'path'=>path, 'callsites'=>[]}
+        plan = UNIT_MANIFESTS.to_h { |key| [key, []] }
+        Dir.mktmpdir('chiburu-edit') do |dir|
+          tokens = sites.map { |s| s.fetch('token') }
+          bytes = compile_uncached_unit(fresh, 0, dir, plan, {}, nil, stable_tokens: tokens)
+          return unless other_lowerings_empty?(fresh) && fresh['compiler_flags'] == unit['compiler_flags']
+          updated = fresh.fetch('regexp_literal_encoding_sites')
+          return unless literal_inputs(updated, source.b) == unit.fetch('literal_inputs', [])
+          bytes
+        end
+      end
+
       private
 
       def load_feature(row)
@@ -129,12 +185,15 @@ module ChiburuPrototype
         result
       end
 
+      UNIT_MANIFESTS = %w[callsites defined_constant_lowering regexp_literal_lowering keyword_default_local_lowering
+                          implicit_super_block_lowering source_file_literal_lowering].freeze
+
       # Persist the compiler result and its plan deltas together. The synthetic
       # entry lives in a new temporary directory on every capture, so only stable
       # source paths use the Rake unit store.
       def compile_source_unit(unit,index,dir,plan,source_path_map,on_phase)
         return compile_uncached_unit(unit,index,dir,plan,source_path_map,on_phase) unless @source_units && unit.fetch('path') != plan.fetch('entry') && !@prepared_sources.key?(unit.fetch('path'))
-        names=%w[callsites defined_constant_lowering regexp_literal_lowering keyword_default_local_lowering implicit_super_block_lowering source_file_literal_lowering]
+        names = UNIT_MANIFESTS
         offsets=names.to_h { |name| [name,plan.fetch(name).length] }
         call_count=unit.fetch('callsites').length
         prior_paths=source_path_map.keys
@@ -163,13 +222,13 @@ module ChiburuPrototype
         @prepared_sources.key?(path) ? File.read(@prepared_sources.fetch(path), encoding: 'UTF-8') : source
       end
 
-      def compile_uncached_unit(unit,index,dir,plan,source_path_map,on_phase)
+      def compile_uncached_unit(unit,index,dir,plan,source_path_map,on_phase,stable_tokens: [])
         raw_source = File.binread(unit.fetch('path')).force_encoding(Encoding::UTF_8)
         original_source = compilation_source(unit, raw_source)
         lowering = DefinedConstantLowering.new(unit.fetch('path'), original_source)
         regexp_lowering = RegexpLiteralLowering.new(unit.fetch('path'), lowering.source,
           source_sha256: lowering.original_sha256, original_source: original_source,
-          prior_replacements: lowering.replacements)
+          prior_replacements: lowering.replacements, stable_tokens: stable_tokens)
         keyword_lowering = KeywordDefaultLocalLowering.new(unit.fetch('path'),regexp_lowering.source)
         super_lowering = ImplicitSuperBlockLowering.new(unit.fetch('path'),keyword_lowering.source)
         source_file = SourceFileLiteralLowering.new(unit.fetch('path'),super_lowering.source)

@@ -128,6 +128,11 @@ impl Text {
         arena.literal_bytes(value)
     }
 
+    pub(super) fn parameter(&mut self, key: u32) -> usize {
+        let next = self.literals.len();
+        *self.literals.entry(format!("\0chiburu.edit.{key}")).or_insert(next)
+    }
+
     fn literal(&mut self, arena: &Expressions, value: &Value) -> Option<usize> {
         let bytes = Self::utf8_bytes(arena, value)?;
         // Bound the duplicated payload and per-instance global index space.

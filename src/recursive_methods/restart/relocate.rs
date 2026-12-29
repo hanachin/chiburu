@@ -194,7 +194,7 @@ impl Slots {
             | SplitSpans { value } | SplitFields { value, .. } | StringUnits { value, .. }
             | IvarDecimalSnapshot { source: value } | InputLength { value }
             | StringOrdinal { value } | StringCharacter { value } => self.value(value)?,
-            BacktracePrefix { items, tail } => { self.values(items)?; self.value(tail)?; }
+            BacktracePrefix { items, tail, .. } => { self.values(items)?; self.value(tail)?; }
             ArrayConcat { left, right } | BacktraceConcat { left, right } | SamePointer { left, right }
             | Split { value: left, separator: right, .. } | HashLookup { hash: left, key: right, .. } => {
                 self.value(left)?; self.value(right)?;
@@ -327,7 +327,7 @@ impl Slots {
             }
             HashShiftSlot { event, .. } | NativeValue { event, .. } | HostSlot { event, .. } | HandlerValue { event, .. } | CollectionSlot { event, .. }
             | HashReadSlot { event, .. } | Clock { event } => self.event(event)?,
-            AddressText(_) => return None,
+            AddressText(_) | TextParameter(_) => return None,
         }
         Some(())
     }

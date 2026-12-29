@@ -103,6 +103,8 @@ CHIBURU_URI_HOST=1 APP="$app_dir/config.ru" BUILD_DIR="$app_dir/build" \
   rake static:release
 ```
 
+Ruby や ERB を編集しながら Wasm で動作を確かめるには、[ローカルでの増分ビルド](development.ja.md#ソースを編集しながら-wasm-で確認する)も利用できます。
+
 ## Cloudflare Workers で動かす
 
 Worker から生成した `app.mjs` の `instantiate` に Wasm モジュールを渡します。戻ってきたアプリの `app.fetch(request)` が HTTP 応答を返します。データベースを使う場合は、リクエストの D1 バインディングを `app.fetch(request, {bindings: {databases: {DB: env.DB}}})` として渡します。Worker の起動手順と設定例は以下を参照してください。

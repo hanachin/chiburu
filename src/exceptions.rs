@@ -275,6 +275,7 @@ pub(crate) fn object_send(
         return crate::arrays::returning(m, value, destination);
     }
     let Value::Error { class, identity, .. } = receiver else { return Ok(None) };
+    if name == "backtrace" { crate::machine::edits::observe_trace(); }
     let value = match (name, args) {
         ("initialize", _) => {
             verify(m, class, name, implicit)?;

@@ -25,6 +25,8 @@ pub(crate) fn pure(op: &Opcode) -> bool {
             | LoadLiteral
             | LoadSymbol
             | StringLiteral
+            | TextParameter
+            | DecimalParameter
             | Symbol
     )
 }

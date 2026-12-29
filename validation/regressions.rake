@@ -17,6 +17,11 @@ namespace :check do
     ENV['CHIBURU_ANALYSIS'] = File.join(target, 'release', 'chiburu-analysis')
   end
 
+  desc 'Compare incremental link, reanalysis and recapture results with expected Rack responses'
+  task incremental: :compiler do
+    sh ENV.fetch('RUBY', RbConfig.ruby), File.join(RackRelease::ROOT, 'tests', 'incremental_build_test.rb')
+  end
+
   desc 'Check reachable constant reads and selected autoloads against the Wasm release'
   task autoload: :compiler do
     sh ENV.fetch('RUBY', RbConfig.ruby), File.join(RackRelease::ROOT, 'tests', 'autoload_reachability_test.rb')

@@ -40,7 +40,9 @@ module ::NativeRiteRuntime
       @closures[callable]&.first
     end
     frame = SOURCE_FRAMES[id]
-    [SOURCE_PATHS.fetch(frame.first), frame.last.first.last] if frame
+    return unless frame
+    ENTERED[['definition', id]] = true if defined?(ENTERED)
+    [SOURCE_PATHS.fetch(frame.first), frame.last.first.last]
   end
 
   def source_label(id, parent, depth)
@@ -84,7 +86,9 @@ module ::NativeRiteRuntime
     # Only the block executing an instruction has a mapped source line.
     return if offset < changes.first.first
     index = changes.bsearch_index { |generated, _| generated > offset } || changes.length
-    [SOURCE_PATHS.fetch(root), changes[index - 1].last, *source_label(id, parent, depth)]
+    line = changes[index - 1].last
+    ENTERED[['caller', id, line]] = true if defined?(ENTERED)
+    [SOURCE_PATHS.fetch(root), line, *source_label(id, parent, depth)]
   end
 
   def source_callers(key, *args)

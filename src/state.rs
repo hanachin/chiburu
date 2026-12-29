@@ -1,7 +1,7 @@
 pub(crate) mod snapshot;
 
 use crate::value::Value;
-use indexmap::{IndexMap, IndexSet};
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::rc::Rc;
 
@@ -389,12 +389,12 @@ impl State {
             out.next_id = out.heap.keys().copied().max().map_or(0, |id| id + 1);
             return out;
         }
-        let mut live = IndexSet::new();
+        let mut live = crate::reference_scan::Live::new(self.heap.len());
         let mut todo = Vec::new();
         for r in roots {
             references.value(r, &mut todo)
         }
-        todo.extend(entry.heap.keys().copied());
+
         todo.extend(self.captures.values().copied());
         for v in self.capture_cells.values() {
             references.value(v, &mut todo)
@@ -425,6 +425,20 @@ impl State {
                 references.value(v, &mut todo)
             }
         }
+        // All caller identities are roots. Visit their outgoing edges in
+        // heap order, without hashing every ID to find its object again.
+        // Keep even caller IDs missing in the exit (e.g. bookkeeping roots).
+        for &id in entry.heap.keys() { live.insert(id); }
+        if !entry.heap.is_empty() {
+            for (id, object) in &self.heap {
+                if live.contains(id) {
+                    references.object(object, &mut todo);
+                }
+            }
+            for (id, value) in self.runtime_arrays.iter().chain(self.runtime_hashes.iter()) {
+                if live.contains(id) { references.value(value, &mut todo); }
+            }
+        }
         while let Some(id) = todo.pop() {
             if !live.insert(id) {
                 continue;
@@ -437,21 +451,19 @@ impl State {
             }
         }
         let mut out = self.clone();
-        out.heap = self
-            .heap
-            .iter()
-            .filter(|(id, _)| live.contains(*id))
-            .map(|(id, o)| (*id, o.clone()))
-            .collect();
+        // A continuation usually drops a few temporaries from a large
+        // shared caller heap. Keep the persistent trie and its unchanged
+        // branches, computing the allocation cursor in the same traversal.
+        let mut next_id = 0;
+        out.heap.retain(|id, _| {
+            if !live.contains(id) { return false; }
+            next_id = next_id.max(*id + 1);
+            true
+        });
         out.runtime_arrays.retain(|id, _| live.contains(id));
         out.runtime_hashes.retain(|id, _| live.contains(id));
-        out.next_id = out.heap.keys().copied().max().map_or(0, |i| i + 1);
-        out.frozen = self
-            .frozen
-            .iter()
-            .filter(|id| live.contains(*id))
-            .copied()
-            .collect();
+        out.next_id = next_id;
+        out.frozen.retain(|id| live.contains(id));
         if handler {
             out.assumptions = self
                 .assumptions

@@ -44,7 +44,7 @@ fn effects(ins: &Instruction, count: usize, all: &BigUint) -> (BigUint, BigUint)
             | RaiseIf | MatchError => (dest()?, empty()),
             GetQualifiedConstant | Intern | ArraySplat | AddImmediate | SubtractImmediate
             | AddImmediateLocal | SubtractImmediateLocal => (dest()?, dest()?),
-            GetIndex | Add | Subtract | Multiply | Divide | Equal | Less | LessEqual | Greater
+            EditPredicate | GetIndex | Add | Subtract | Multiply | Divide | Equal | Less | LessEqual | Greater
             | GreaterEqual | RangeInclusive | RangeExclusive | ArrayConcat | StringConcat => {
                 (range(a()?, 2)?, dest()?)
             }

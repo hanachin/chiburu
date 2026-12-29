@@ -2,7 +2,7 @@
 //! A memo owns every Rc it keys, so copy-on-write and address reuse cannot
 //! change a cached value. Mutable heap contents are always read by the caller.
 use crate::value::Value;
-use std::{collections::{BTreeSet, HashMap, HashSet}, rc::Rc};
+use std::{collections::{HashMap, HashSet}, rc::Rc};
 
 struct Entry { _owner: Rc<Vec<Value>>, roots: Rc<[u64]> }
 
@@ -25,21 +25,31 @@ impl Pool {
     pub(crate) fn extend(&mut self, value: &Value, output: &mut Vec<u64>) {
         match value {
             Value::Local(id) => { self.visits += 1; output.push(*id); return; }
-            Value::Sequence(_) | Value::Record(_, _) | Value::Block { .. } | Value::Pointer { .. }
+            Value::Sequence(items) | Value::Record(_, items) => {
+                if let Some(entry) = self.memo.get(&(Rc::as_ptr(items) as usize)) {
+                    self.visits += 1;
+                    self.hits += 1;
+                    output.extend_from_slice(&entry.roots);
+                    return;
+                }
+            }
+            Value::Block { .. } | Value::Pointer { .. }
                 | Value::Error { .. } | Value::Transfer { .. } => (),
             _ => { self.visits += 1; return; }
         }
         enum Work<'a> { Visit(&'a Value), Finish(&'a Rc<Vec<Value>>, usize) }
         let mut work = vec![Work::Visit(value)];
-        let mut roots = Vec::new();
+        let mut roots = Vec::<u64>::new();
         let mut uncached = HashSet::new();
         while let Some(item) = work.pop() {
             match item {
                 Work::Finish(values, start) => {
-                    let unique: BTreeSet<_> = roots.drain(start..).collect();
-                    let refs: Rc<[u64]> = unique.into_iter().collect::<Vec<_>>().into();
-                    roots.extend_from_slice(&refs);
+                    let mut unique: Vec<_> = roots.drain(start..).collect();
+                    unique.sort_unstable();
+                    unique.dedup();
+                    roots.extend_from_slice(&unique);
                     if self.memo.len() < self.limit {
+                        let refs = unique.into();
                         self.memo.insert(Rc::as_ptr(values) as usize, Entry { _owner: values.clone(), roots: refs });
                     }
                 }
@@ -79,13 +89,16 @@ impl Pool {
                 }
             }
         }
-        output.extend(roots.into_iter().collect::<BTreeSet<_>>());
+        roots.sort_unstable();
+        roots.dedup();
+        output.extend(roots);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     fn oracle(value: &Value) -> BTreeSet<u64> {
         let mut out=vec![]; value.references(&mut out); out.into_iter().collect()

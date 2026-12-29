@@ -748,6 +748,8 @@ Consider an expensive operation after `return if a && b`. When `a` is false, Rub
 2. The analyzer intersects observations of arrays and hashes and follows the [references needed at resumption](../src/handler_flow.rs) through the [object graph](../src/state.rs). It preserves identities present on entry, callers, aliases, pending exceptions and transfer targets. A restored closure frame or snapshot string can be omitted when its initial state is intact and no reference survives. The string check covers bytes, encoding, frozen status, mutation and retention by callees.
 3. Paths with equal observable states share one analysis of the suffix. [Edge assignments](../src/value_join.rs) can pass evaluated integers and runtime references to a common continuation. Paths stay separate when these assignments cannot preserve a distinction the continuation needs.
 
+The [scheduler](../src/symbolic/scheduler.rs) caches [direct references](../src/reference_scan.rs) for each version of an object across joins. If one path changes only `child.value` in `parent.child.value`, both paths can reuse the edge from `parent` to `child`. Each path still looks up `child` in its own heap. Within a path, the join can reuse the reachability check for restored objects when the extra references used by the check and the aliases it removes cannot change which objects are reachable.
+
 For example, consider two calls that can each return a different String.
 
 ```ruby

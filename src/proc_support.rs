@@ -73,6 +73,7 @@ pub(crate) fn send(
         ("source_location", []) => source_location(m, *rid),
         ("inspect" | "to_s", []) => {
             let address = copy.map_or_else(|| format!("{frame:x}{rid:016x}"), |id| format!("{id:x}"));
+            crate::machine::edits::read_position(*rid);
             let source = &m.world.records[rid]["source_location"];
             let file = source[0].as_str().unwrap_or("-");
             let line = source[1].as_u64().map_or_else(|| "-".into(), |line| line.to_string());
@@ -139,6 +140,7 @@ pub(crate) fn parameters(m: &mut Machine, rid: u64, strict: bool) -> R<Value> {
 }
 
 pub(crate) fn source_location(m: &mut Machine, rid: u64) -> Value {
+    crate::machine::edits::read_position(rid);
     let row = &m.world.records[&rid]["source_location"];
     if let (Some(file), Some(line)) = (row[0].as_str(), row[1].as_i64()) {
         let file = m.expressions.borrow_mut().fresh_copy(Value::text(file));

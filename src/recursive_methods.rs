@@ -2852,7 +2852,7 @@ fn invoke_with_encoding(
         .map(|error| (error.status, error)).collect();
     let cause_writes = raised_errors.iter().map(|(_, error)| bind_causes(&error.cause_writes))
         .collect::<Result<Vec<_>, _>>()?;
-    let trace = trace(m)?;
+    let trace = crate::backtrace_values::call_trace(m)?;
     let mut arena = m.expressions.borrow_mut();
     let event = arena.nodes.len() as u32;
     let payload = arena.fresh(
@@ -3059,12 +3059,6 @@ fn invoke_with_encoding(
         binding,
         assignment,
     }))
-}
-
-fn trace(m: &mut Machine) -> Result<Value, Failure> {
-    let frames = crate::backtrace_values::frames(m)?;
-    let caller = m.native_frame.as_ref().map(|frame| frame.trace.clone());
-    Ok(crate::backtrace_values::prepend(m, frames, caller))
 }
 
 /// The loop stops at this error. Its native event slots remain live, while the

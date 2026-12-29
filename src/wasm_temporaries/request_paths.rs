@@ -1,5 +1,7 @@
 //! Prove request-wide call and assignment properties through private callees.
 use super::{body, flow, Control, Graph, I, Index, ModuleField};
+mod reuse;
+pub(crate) use reuse::Proofs;
 
 // Each lane is a four-bit set of possible states for one proof. Combining
 // lanes lets a single traversal follow the same paths for independent slots.
@@ -28,6 +30,7 @@ struct Function {
 pub(super) struct RequestPaths {
     // Functions outside the closed request order have no rank.
     rank: Vec<Option<usize>>,
+    order: Vec<usize>,
     visited: Vec<u64>,
     reads: Vec<u64>,
     writes: Vec<u64>,
@@ -112,13 +115,66 @@ impl Function {
     }
 }
 
+// For activation counts we need only the existence of a read and of a
+// second read. Keep one bit per query, instead of computing the three
+// transfer rows needed for arbitrary reads and writes. A non-returning
+// branch can witness a violation but cannot carry a read to its caller.
+#[derive(Clone, Copy, Default)]
+struct Visits {
+    returns: u64,
+    read: u64,
+    carried: u64,
+    twice: u64,
+}
+
+#[derive(Default)]
+struct Work {
+    seen: Vec<(u64, u64)>,
+    pending: Vec<(usize, u64, u64)>,
+}
+
+impl Function {
+    fn visits(&self, active: u64, read: u64, calls: &[Visits], work: &mut Work) -> Visits {
+        let end = self.events.len();
+        work.seen.clear();
+        work.seen.resize(end + 1, (0, 0));
+        work.pending.push((0, active, read & active));
+        let mut result = Visits { returns: !active, read: read & active, ..Default::default() };
+        while let Some((pos, paths, carried)) = work.pending.pop() {
+            let (seen, known) = &mut work.seen[pos];
+            let mut carried = carried & !*known;
+            let mut paths = (paths & !*seen) | carried;
+            if paths == 0 { continue; }
+            *known |= carried;
+            *seen |= paths;
+            if pos == end {
+                result.returns |= paths;
+                result.carried |= carried;
+                continue;
+            }
+            if let Event::Call(id) = self.events[pos] {
+                let next = calls[id as usize];
+                result.twice |= (paths & next.twice) | (carried & next.read);
+                result.read |= paths & next.read;
+                carried = (carried & next.returns) | (paths & next.carried);
+                paths &= next.returns;
+            }
+            if paths != 0 {
+                work.pending.extend(self.edges.targets(pos).map(|next| (next, paths, carried)));
+            }
+        }
+        result
+    }
+}
+
 impl RequestPaths {
     pub(super) fn new(
         fields: &[ModuleField<'_>], graph: &Graph<'_>, owned: &[bool], called_once: &[bool],
     ) -> Option<Self> {
         let root = graph.functions.iter().enumerate().position(|(id, f)| owned[id] && f.exported)?;
         let mut rank = vec![None; owned.len()];
-        for (position, id) in flow::order(graph, owned, root).into_iter().enumerate() {
+        let order = flow::order(graph, owned, root);
+        for (position, &id) in order.iter().enumerate() {
             rank[id] = Some(position);
         }
         let mut functions: Vec<_> = (0..owned.len()).map(|_| None).collect();
@@ -138,7 +194,7 @@ impl RequestPaths {
         }
         let once = called_once.iter().map(|&known| known.then_some(true)).collect();
         Some(Self {
-            rank, root, functions, writers, once, visited: vec![0; owned.len()],
+            rank, order, root, functions, writers, once, visited: vec![0; owned.len()],
             reads: vec![0; owned.len()], writes: vec![0; graph.slots.len()],
             relevant: Vec::new(), summaries: vec![UNCHANGED; owned.len()],
         })
@@ -148,10 +204,38 @@ impl RequestPaths {
         ids.sort_unstable();
         ids.dedup();
         ids.retain(|&id| self.once[id].is_none());
-        for batch in ids.chunks(LANES) {
-            let passed = self.batch(graph, batch.iter().copied().map(Query::Once));
+        if ids.is_empty() { return; }
+        let identity = Visits { returns: !0, ..Default::default() };
+        let mut calls = vec![identity; graph.functions.len()];
+        let mut work = Work::default();
+        // order admits a callee only after *all* its callers. Walk it
+        // backwards once for a batch: when we visit a function we know
+        // both the full set of active lanes and all callee summaries.
+        // Unranked readers (cycles or callers outside the region) fail.
+        for batch in ids.chunks(u64::BITS as usize) {
+            self.clear_batch();
             for (i, &id) in batch.iter().enumerate() {
-                self.once[id] = Some(passed & lane(i) != 0);
+                if self.rank[id].is_some() {
+                    self.reads[id] = 1 << i;
+                    self.visited[id] = 1 << i;
+                }
+            }
+            for &id in self.order.iter().rev() {
+                let active = self.visited[id];
+                if active == 0 { continue; }
+                self.relevant.push(id);
+                calls[id] = self.functions[id].as_ref().unwrap().visits(active, self.reads[id], &calls, &mut work);
+                if id != self.root {
+                    for &caller in &graph.functions[id].callers {
+                        self.visited[caller] |= active;
+                    }
+                }
+            }
+            let valid = self.visited[self.root];
+            let passed = valid & !calls[self.root].twice;
+            for &id in &self.relevant { calls[id] = identity; }
+            for (i, &id) in batch.iter().enumerate() {
+                self.once[id] = Some(passed & (1 << i) != 0);
             }
         }
     }
@@ -181,12 +265,34 @@ impl RequestPaths {
         self.batch(graph, [query]) & 1 != 0
     }
 
-    fn batch(&mut self, graph: &Graph<'_>, queries: impl IntoIterator<Item = Query>) -> u64 {
+    // Mark all ancestors of the reader and any writers already in pending.
+    // A caller outside the analyzed region invalidates just this query.
+    fn mark_callers(&mut self, graph: &Graph<'_>, reader: usize, mask: u64, pending: &mut Vec<usize>) -> u64 {
+        self.reads[reader] |= mask;
+        pending.push(reader);
+        while let Some(id) = pending.pop() {
+            if self.visited[id] & mask != 0 { continue; }
+            if self.visited[id] == 0 { self.relevant.push(id); }
+            self.visited[id] |= mask;
+            if self.rank[id].is_none() {
+                pending.clear();
+                return 0;
+            }
+            if id != self.root { pending.extend(&graph.functions[id].callers); }
+        }
+        mask
+    }
+
+    fn clear_batch(&mut self) {
         for id in self.relevant.drain(..) {
             self.visited[id] = 0;
             self.reads[id] = 0;
             self.summaries[id] = UNCHANGED;
         }
+    }
+
+    fn batch(&mut self, graph: &Graph<'_>, queries: impl IntoIterator<Item = Query>) -> u64 {
+        self.clear_batch();
         let mut pending = Vec::new();
         let mut written = Vec::new();
         let mut valid = 0;
@@ -194,7 +300,6 @@ impl RequestPaths {
         for (i, query) in queries.into_iter().enumerate() {
             let mask = lane(i);
             let reader = query.reader();
-            self.reads[reader] |= mask;
             match query {
                 Query::Once(_) => once |= mask,
                 Query::Stable { slot, .. } => {
@@ -203,19 +308,7 @@ impl RequestPaths {
                     pending.extend(&self.writers[slot]);
                 }
             }
-            pending.push(reader);
-            valid |= mask;
-            while let Some(id) = pending.pop() {
-                if self.visited[id] & mask != 0 { continue; }
-                if self.visited[id] == 0 { self.relevant.push(id); }
-                self.visited[id] |= mask;
-                if self.rank[id].is_none() {
-                    valid &= !mask;
-                    pending.clear();
-                    break;
-                }
-                if id != self.root { pending.extend(&graph.functions[id].callers); }
-            }
+            valid |= self.mark_callers(graph, reader, mask, &mut pending);
         }
         valid &= self.visited[self.root];
         self.relevant.sort_unstable_by_key(|&id| std::cmp::Reverse(self.rank[id]));
@@ -241,13 +334,27 @@ impl RequestPaths {
 /// execute its body at most once per request. Prove that at join points
 /// before allocating caches, then propagate the proof through the callees
 /// that only this activation can reach.
-pub(super) fn shared_activations(fields: &[ModuleField<'_>], graph: &Graph<'_>, owned: &[bool], once: &mut [bool]) {
+pub(super) fn shared_activations(
+    fields: &[ModuleField<'_>], graph: &Graph<'_>, owned: &[bool], once: &mut [bool], proofs: Option<&mut Proofs>,
+) {
     let mut joins: Vec<_> = graph.functions.iter().enumerate().filter_map(|(id, f)| {
         (owned[id] && !once[id] && f.callers.iter().any(|&p| p != f.callers[0])).then_some(id)
     }).collect();
     if joins.is_empty() { return; }
     let Some(mut paths) = RequestPaths::new(fields, graph, owned, once) else { return };
-    paths.prepare_once(graph, joins.clone());
+    // Only calls are observable for activation counts. In particular,
+    // an inserted scalar calculation does not invalidate a path proof.
+    for function in paths.functions.iter_mut().flatten() {
+        if function.events.len() > 2 {
+            let edges = function.edges.project(&mut function.events, |e| matches!(e, Event::Call(_)));
+            function.edges = std::rc::Rc::new(edges);
+        }
+    }
+    if let Some(proofs) = proofs {
+        proofs.prepare(&mut paths, graph, &joins);
+    } else {
+        paths.prepare_once(graph, joins.clone());
+    }
     joins.retain(|&id| paths.at_most_once(graph, id));
     for &id in &joins { once[id] = true; }
     while let Some(id) = joins.pop() {
@@ -265,6 +372,43 @@ pub(super) fn shared_activations(fields: &[ModuleField<'_>], graph: &Graph<'_>, 
 mod tests {
     use super::*;
     use wast::{core::ModuleKind, parser, Wat};
+
+    #[test]
+    fn whole_batches_match_individual_proofs_on_shared_and_nonreturning_paths() {
+        use std::fmt::Write;
+        let mut source = String::from("(module (global $used (mut i32) (i32.const 0))");
+        for i in 0..130 {
+            write!(source, " (func $f{i})").unwrap();
+        }
+        source.push_str(" (func $stop (call $f63) unreachable)
+            (func $request (export \"wit_call\") (param $x i32) (result i32 i32 i32)
+             (if (global.get $used) (then (return (i32.const 1) (i32.const 0) (i32.const 0))))
+             (global.set $used (i32.const 1))
+             (if (local.get $x) (then (call $stop)) (else (call $f64)))
+             (call $f63) (call $f64)
+             (loop $repeat (call $f127) (br_if $repeat (local.get $x)))");
+        for i in 0..130 {
+            if matches!(i, 63 | 64 | 127) { continue; }
+            write!(source, " (call $f{i})").unwrap();
+            if i % 3 == 0 { write!(source, " (call $f{i})").unwrap(); }
+        }
+        source.push_str(" (i32.const 0) (i32.const 0) (i32.const 0)))");
+        let buf = parser::ParseBuffer::new(&source).unwrap();
+        let Wat::Module(module) = parser::parse::<Wat>(&buf).unwrap() else { unreachable!() };
+        let ModuleKind::Text(fields) = &module.kind else { unreachable!() };
+        let graph = Graph::new(fields).unwrap();
+        let cyclic = super::super::recursive(&graph.functions);
+        let (owned, _, _) = super::super::request_activations(fields, &graph, &cyclic);
+        let mut paths = RequestPaths::new(fields, &graph, &owned, &vec![false; owned.len()]).unwrap();
+        paths.prepare_once(&graph, (0..130).rev().collect());
+        for id in 0..130 {
+            let expected = paths.proves(&graph, Query::Once(id));
+            assert_eq!(paths.once[id], Some(expected), "function {id}");
+        }
+        assert!(paths.at_most_once(&graph, 63));
+        assert!(!paths.at_most_once(&graph, 64));
+        assert!(!paths.at_most_once(&graph, 127));
+    }
 
     #[test]
     fn checks_mutually_exclusive_calls_and_writes_across_functions() {

@@ -2,6 +2,7 @@ use super::{I, Index};
 use wast::token::Id;
 
 /// Instruction successors share one allocation, including the usual fallthrough.
+#[derive(PartialEq, Eq)]
 pub(super) struct Control {
     offsets: Vec<u32>,
     targets: Vec<u32>,
@@ -15,6 +16,30 @@ impl Control {
     pub(super) fn targets(&self, pos: usize) -> impl DoubleEndedIterator<Item = usize> + ExactSizeIterator + '_ {
         self.targets[self.offsets[pos] as usize..self.offsets[pos + 1] as usize]
             .iter().map(|&target| target as usize)
+    }
+
+    // Delete only transparent fallthrough instructions. Incoming
+    // branches to a deleted instruction land on its first live successor.
+    // A backedge, trap or early return is always retained.
+    pub(super) fn project<T: Copy>(&self, events: &mut Vec<T>, keep: impl Fn(T) -> bool) -> Self {
+        let mut map = Vec::with_capacity(self.len() + 1);
+        let mut offsets = Vec::new();
+        let mut targets = Vec::new();
+        for i in 0..self.len() {
+            map.push(offsets.len() as u32);
+            let next = &self.targets[self.offsets[i] as usize..self.offsets[i + 1] as usize];
+            if !keep(events[i]) && next == [(i + 1) as u32] {
+                continue;
+            }
+            events[offsets.len()] = events[i];
+            offsets.push(targets.len() as u32);
+            targets.extend_from_slice(next);
+        }
+        events.truncate(offsets.len());
+        map.push(offsets.len() as u32);
+        offsets.push(targets.len() as u32);
+        for target in &mut targets { *target = map[*target as usize]; }
+        Self { offsets, targets }
     }
 
     pub(super) fn predecessors(&self) -> Self {

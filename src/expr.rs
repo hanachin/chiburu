@@ -68,6 +68,9 @@ pub enum PureOp {
     /// A read of the immutable request input. Ruby updates shadow it in State.
     RequestRead { encoding: Encoding, presence: bool },
     Equal,
+    /// A separate pure Wasm body. Its boolean result must stay opaque
+    /// to every caller, even when a specialization has constant inputs.
+    EditPredicate { key: u32 },
     CharacterLength,
     Not,
     Truth,
@@ -209,6 +212,9 @@ pub enum Expr {
     /// Ruby created a String containing a heap address. Its type is known,
     /// but its bytes are unavailable in a static artifact.
     AddressText(u32),
+    /// A fresh Ruby UTF-8 string with a link-time value. Neither its size
+    /// nor its contents are available to the specializer.
+    TextParameter(u32),
     FiniteStringLookup {
         key: Value,
         entries: Rc<Vec<(Vec<u8>, Value)>>,
@@ -348,6 +354,10 @@ pub enum Expr {
     BacktracePrefix {
         items: Vec<Value>,
         tail: Value,
+        // Source coordinates for a live editor only. The emitted values
+        // and the serialized expression already contain the rendered text.
+        #[serde(skip)]
+        sites: Option<Rc<[crate::backtrace_values::Site]>>,
     },
     BacktraceConcat {
         left: Value,
@@ -685,7 +695,7 @@ pub enum Expr {
     },
 }
 impl Expr {
-    pub(crate) fn visit_inputs(&self, mut visit: impl FnMut(&Value)) {
+    pub(crate) fn visit_inputs<'a>(&'a self, mut visit: impl FnMut(&'a Value)) {
         match self {
             Self::FiniteStringLookup { key, entries, .. } => {
                 visit(key);
@@ -809,7 +819,7 @@ impl Expr {
                 visit(item);
             }
             Self::StackPop { stack } => visit(stack),
-            Self::BacktracePrefix { items, tail } => {
+            Self::BacktracePrefix { items, tail, .. } => {
                 for item in items {
                     visit(item);
                 }
@@ -933,7 +943,7 @@ impl Expr {
                     visit(guard);
                 }
             }
-            Self::AddressText(_)
+            Self::AddressText(_) | Self::TextParameter(_)
             | Self::Field(_)
             | Self::Body
             | Self::SharedEmptyArray
@@ -1925,7 +1935,7 @@ impl Expressions {
                 Expr::Apply { op: PureOp::PackInteger { .. } | PureOp::Base64Decode { mode: 3 }, .. } =>
                     Some(Encoding::Binary),
                 Expr::StringCharacter { value } => self.encoding(value),
-                Expr::CalendarTime { .. }
+                Expr::TextParameter(_) | Expr::CalendarTime { .. }
                 | Expr::DiagnosticText { .. }
                 | Expr::Apply {
                     op: PureOp::JoinEncodingError,
@@ -2308,7 +2318,7 @@ impl Expressions {
             Expr::ArrayLiteral { items } => items.iter().try_fold((Types(0), None), |acc, item| {
                 Some(join_element_types(acc, (types(item)?, self.encoding(item))))
             }),
-            Expr::BacktracePrefix { items, tail } => {
+            Expr::BacktracePrefix { items, tail, .. } => {
                 let prefix = if items.is_empty() {
                     (Types(0), None)
                 } else {

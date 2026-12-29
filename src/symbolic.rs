@@ -110,6 +110,7 @@ pub(crate) fn analyze_with_log(
     let native_body = initial.native_frame.is_some();
     let count_native_body = native_body && initial.array_callback_depth == 1;
     let entry = initial.at_entry();
+    if entry { crate::machine::edits::begin(&initial); }
     if entry { native_registry.borrow_mut().budget = initial.node_budget; }
     let mut profile = entry
         .then(|| crate::analysis_profile::Profile::configured(log.take(), initial.profile_run.clone()))
@@ -790,7 +791,8 @@ pub(crate) fn analyze_work(
     let shapes = entry_queue.then(|| profile.as_ref()?.shapes.clone()).flatten();
     let _shape_scope = shapes.as_ref().map(crate::observed_shapes::Method::scope);
     let mut entering_loop = initial.source_loop.is_some();
-    let mut schedule = scheduler::Scheduler::new(initial.stack.len(), entry_queue, native_queue);
+    let base = if entry_queue && root.0 != 0 { 1 } else { initial.stack.len() };
+    let mut schedule = scheduler::Scheduler::new(base, entry_queue, native_queue);
     schedule.configure()?;
     schedule.collect(&initial);
     let mut work = vec![(root, initial)];
@@ -813,6 +815,9 @@ pub(crate) fn analyze_work(
             None
         };
         loop {
+            if let Some(entry) = m.edit_entry.take() {
+                crate::machine::edits::record(slot, entry, entry_queue);
+            }
             if let Some((row, _)) = &mut measured {
                 row.step(&m);
             }
@@ -836,6 +841,14 @@ pub(crate) fn analyze_work(
                 join.suspend(slot, m);
                 join.compact(policy, plan, profile);
                 break;
+            }
+            // A suspended input is not the state consumed by the continuation.
+            if entry_queue {
+                crate::machine::edits::position(slot, &m);
+                if let Some(next) = crate::machine::edits::continuation(&m, plan, slot) {
+                    plan.nodes[slot.0 as usize] = Node::Jump(next);
+                    break;
+                }
             }
             if let Some(result) = m.source_loop.as_ref().and_then(|stop| stop.result(&m, std::mem::take(&mut entering_loop))) {
                 finish(plan, slot, m, Completion::Return(result), &mut region)?;
@@ -1359,6 +1372,9 @@ pub(crate) fn analyze_work(
                     return Err("Enumerator yield outside its active producer".into());
                 }
                 Step::Call(c) => {
+                    let _dispatch = if entry_queue {
+                        crate::machine::edits::dispatch(slot, &m, &c)
+                    } else { None };
                     let prior_cuts = schedule.boundaries().len();
                     if let Some((_, target)) = trial.filter(|(origin, _)| *origin == site) {
                         if schedule.has_room() {

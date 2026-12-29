@@ -118,6 +118,7 @@ macro_rules! define {
     ($($op:ident => $name:literal,)*) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         #[allow(dead_code)] // Some instructions are only used by optional emitters.
+        #[repr(u8)]
         pub enum Op { $($op,)* }
     }
 }

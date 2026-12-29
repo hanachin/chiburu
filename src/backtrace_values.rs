@@ -13,6 +13,7 @@ pub(crate) fn caller(m: &mut Machine, args: &[Value], destination: usize) -> Res
     let mut frames = Vec::with_capacity(m.stack.len());
     for frame in m.stack.iter().rev() {
         let pc = frame.record.instructions.get(frame.pc).ok_or("caller instruction missing")?.pc;
+        crate::machine::edits::read_position(frame.record.id);
         let Some((path, line)) = location(m, frame.record.id, pc)? else {
             frames.push("(unknown)".into());
             continue;
@@ -129,25 +130,75 @@ pub(crate) fn capture_with_prefix(
     Ok(())
 }
 
-pub(crate) fn frames(m: &Machine) -> Result<Vec<String>, Failure> {
-    let mut frames = Vec::with_capacity(m.stack.len());
-    for frame in m.stack.iter().rev() {
-        let pc = frame
-            .record
-            .instructions
-            .get(frame.pc)
-            .ok_or("backtrace instruction")?
-            .pc;
-        if m.world.is_main(&frame.receiver)
-            && crate::continuation_boundary::method_entry(&m.state, frame).is_none()
-        {
-            frames.push(location(m, frame.record.id, pc)?
-                .map_or_else(|| "(unknown)".into(), |(path, line)| format!("{path}:{line}")));
-        } else {
-            frames.push(frame_text(m, frame.record.id, pc, frame.entry.as_deref())?);
+// Native calls accept a residual trace. Its elements are opaque to
+// symbolic execution (only array shape and encoding are known), so the
+// original record and bytecode offset suffice to relink a moved frame.
+// Concrete Arrays and Kernel#caller can be inspected by Ruby during
+// analysis and must still record their dependencies.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Site {
+    index: usize,
+    record: u64,
+    pc: u32,
+    label: Option<String>,
+}
+
+pub(crate) fn call_trace(m: &mut Machine) -> Result<Value, Failure> {
+    let mut sites = Vec::new();
+    let frames = stack_frames(m, Some(&mut sites))?;
+    let items = frames.into_iter().map(|s| Value::text(&s)).collect();
+    let tail = m.native_frame.as_ref().map_or(Value::Nil, |frame| frame.trace.clone());
+    let sites = (!sites.is_empty()).then(|| sites.into());
+    Ok(m.expressions.borrow_mut().fresh(Expr::BacktracePrefix { items, tail, sites }, Types::ARRAY))
+}
+
+pub(crate) fn relink(arena: &mut expr::Expressions, moved: &std::collections::BTreeMap<u64, &serde_json::Value>) {
+    if moved.is_empty() { return; }
+    for node in &mut arena.nodes {
+        // Prefix nodes are always fresh. No interned key is rewritten.
+        let Expr::BacktracePrefix { items, sites: Some(sites), .. } = node else { continue };
+        for site in sites.iter() {
+            if let Some(record) = moved.get(&site.record) {
+                let source = source_location(record, site.pc);
+                items[site.index] = Value::text(&render(source, site.label.as_deref()));
+            }
         }
     }
+}
+
+pub(crate) fn frames(m: &Machine) -> Result<Vec<String>, Failure> {
+    stack_frames(m, None)
+}
+
+fn stack_frames(m: &Machine, mut residual: Option<&mut Vec<Site>>) -> Result<Vec<String>, Failure> {
+    let mut frames = Vec::with_capacity(m.stack.len());
+    for frame in m.stack.iter().rev() {
+        let pc = frame.record.instructions.get(frame.pc).ok_or("backtrace instruction")?.pc;
+        let record = frame.record.id;
+        let main = m.world.is_main(&frame.receiver)
+            && crate::continuation_boundary::method_entry(&m.state, frame).is_none();
+        let name = (!main).then(|| label(frame.entry.as_deref()));
+        if let Some(sites) = residual.as_mut().filter(|_| crate::machine::edits::editable(record)) {
+            sites.push(Site { index: frames.len(), record, pc, label: name.map(str::to_owned) });
+        } else {
+            crate::machine::edits::capture_position(record);
+        }
+        frames.push(render(location(m, record, pc)?, name));
+    }
     Ok(frames)
+}
+
+fn label(entry: Option<&str>) -> &str {
+    entry.and_then(|entry| entry.rsplit_once('#')).map_or("<block>", |(_, label)| label)
+}
+
+fn render(source: Option<(&str, u64)>, label: Option<&str>) -> String {
+    match (source, label) {
+        (Some((path, line)), Some(name)) => format!("{path}:{line}:in '{name}'"),
+        (None, Some(name)) => format!("(compiled):in '{name}'"),
+        (Some((path, line)), None) => format!("{path}:{line}"),
+        (None, None) => "(unknown)".into(),
+    }
 }
 
 pub(crate) fn frame_text(
@@ -156,19 +207,16 @@ pub(crate) fn frame_text(
     pc: u32,
     entry: Option<&str>,
 ) -> Result<String, Failure> {
-    let source = location(m, id, pc)?;
-    let label = entry
-        .and_then(|entry| entry.rsplit_once('#'))
-        .map_or("<block>", |(_, label)| label);
-    Ok(if let Some((path, line)) = source {
-        format!("{path}:{line}:in '{label}'")
-    } else {
-        format!("(compiled):in '{label}'")
-    })
+    crate::machine::edits::capture_position(id);
+    Ok(render(location(m, id, pc)?, Some(label(entry))))
 }
 
 pub(crate) fn location(m: &Machine, id: u64, pc: u32) -> Result<Option<(&str, u64)>, Failure> {
     let record = m.world.records.get(&id).ok_or("backtrace record")?;
+    Ok(source_location(record, pc))
+}
+
+fn source_location(record: &serde_json::Value, pc: u32) -> Option<(&str, u64)> {
     let mut source = None;
     for table in record["debug_source_maps"].as_array().into_iter().flatten() {
         if table["start"].as_u64().unwrap_or(0) > pc as u64 {
@@ -180,11 +228,11 @@ pub(crate) fn location(m: &Machine, id: u64, pc: u32) -> Result<Option<(&str, u6
             }
         }
     }
-    Ok(source.or_else(|| {
+    source.or_else(|| {
         record["source_location"][0]
             .as_str()
             .zip(record["source_location"][1].as_u64())
-    }))
+    })
 }
 
 pub(crate) fn allocate(m: &mut Machine, frames: Vec<String>) -> Result<Value, Failure> {
@@ -206,10 +254,11 @@ pub(crate) fn allocate(m: &mut Machine, frames: Vec<String>) -> Result<Value, Fa
 pub(crate) fn prepend(m: &mut Machine, frames: Vec<String>, caller: Option<Value>) -> Value {
     let items = frames.into_iter().map(|text| Value::text(&text)).collect();
     let tail = caller.unwrap_or(Value::Nil);
-    m.expressions.borrow_mut().fresh(Expr::BacktracePrefix { items, tail }, Types::ARRAY)
+    m.expressions.borrow_mut().fresh(Expr::BacktracePrefix { items, tail, sites: None }, Types::ARRAY)
 }
 
 pub(crate) fn expose(m: &mut Machine, value: Value) -> Value {
+    crate::machine::edits::observe_trace();
     if expr::types(&value) != Some(Types::ARRAY) {
         return value;
     }
@@ -233,5 +282,30 @@ pub(crate) fn expose(m: &mut Machine, value: Value) -> Value {
 fn mark(arena: &mut crate::expr::Expressions, value: &Value) {
     if let Value::Dynamic { id, .. } = value {
         arena.source_frames.insert(*id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn moving_one_method_only_updates_its_residual_frames() {
+        let mut original = expr::Expressions::default();
+        let frame = Value::text("app.rb:4:in 'run'");
+        let site = Site { index: 1, record: 2, pc: 8, label: Some("run".into()) };
+        original.fresh(Expr::BacktracePrefix {
+            items: vec![frame.clone(), frame.clone()],
+            tail: Value::Nil,
+            sites: Some(vec![site].into()),
+        }, Types::ARRAY);
+        let mut revision = original.clone();
+        let row = json!({"debug_source_maps":[{"file":"app.rb","points":[[0,4],[8,5],[10,6]]}]});
+        relink(&mut revision, &[(2, &row)].into());
+        let Expr::BacktracePrefix { items, .. } = &revision.nodes[0] else { panic!() };
+        assert_eq!(items, &[frame.clone(), Value::text("app.rb:5:in 'run'")]);
+        let Expr::BacktracePrefix { items, .. } = &original.nodes[0] else { panic!() };
+        assert_eq!(items, &[frame.clone(), frame]);
     }
 }

@@ -44,17 +44,19 @@ function projection(db, sql) {
   return result;
 }
 
-const {snapshot} = JSON.parse(readFileSync(process.argv[2], "utf8"));
+const input = JSON.parse(readFileSync(0, "utf8"));
+const [bindings, pools] = process.argv[3] === "--pools" ? input :
+  [input, Object.values(JSON.parse(readFileSync(process.argv[2], "utf8")).snapshot.ireps).map(r => r.pool)];
 const queries = new Set();
-for (const record of Object.values(snapshot.ireps)) {
-  for (const literal of record.pool ?? []) {
+for (const pool of pools) {
+  for (const literal of pool ?? []) {
     if (typeof literal?.bytes !== "string") continue;
     const sql = Buffer.from(literal.bytes, "hex").toString("utf8");
     if (/^\s*SELECT\b/i.test(sql)) queries.add(sql);
   }
 }
 const contracts = [];
-for (const [name, files] of Object.entries(JSON.parse(readFileSync(0, "utf8")))) {
+for (const [name, files] of Object.entries(bindings)) {
   const db = new DatabaseSync(":memory:");
   try {
     for (const file of files) db.exec(readFileSync(file, "utf8"));

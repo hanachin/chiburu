@@ -52,6 +52,7 @@ module ChiburuBuild
       end
     end
 
+    attr_reader :edits
     def request_names(option)
       return unless @options.key?(option)
       names = @options.fetch(option)
@@ -159,6 +160,10 @@ module ChiburuBuild
       gemfile ||= adjacent if File.file?(adjacent)
       @application = AppPreparation.new(self, gemfile: gemfile)
       @application.install
+      if ENV['CHIBURU_EDIT_SESSION'] == '1'
+        require_relative 'edit_session'
+        @edits = EditSession.new(self)
+      end
       sources = source_files
       capture_sources = sources.reject { |path| path.start_with?(File.join(root,'emission/')) }
       build_sources = [File.join(root,'Rakefile'),__FILE__,File.join(__dir__,'source_units.rb')]
@@ -193,7 +198,8 @@ module ChiburuBuild
       file paths.fetch('core') => common+[core_config,@core_inventory]+core_sources(sources) do
         stage('core') { produce_core }
       end
-      file paths.fetch('capture') => common+[@application.manifest,capture_config,node,paths.fetch('core'),@app_inventory,@capture_inventory]+capture_sources+app_dependencies do
+      refresh = @edits ? [stamp('editor', Process.clock_gettime(Process::CLOCK_MONOTONIC))] : []
+      file paths.fetch('capture') => refresh+common+[@application.manifest,capture_config,node,paths.fetch('core'),@app_inventory,@capture_inventory]+capture_sources+app_dependencies do
         stage('capture') { capture }
       end
       # Standalone preparation and VM consumers still need inert RITE roots.
@@ -299,13 +305,21 @@ module ChiburuBuild
     end
 
     def resume_capture(request, discovery)
+      if @edits
+        @edits.checkpoints.request(request, discovery) { link_load(request, discovery) }
+      else
+        link_load(request, discovery)
+      end
+    end
+
+    def link_load(request, discovery)
       row = load_registration(request)
       image = live_capture
       query, @suspended_generator = @suspended_generator, nil
       @live_capture = with_reference do
         image.fetch('session').resume(row) do
           next unless query
-          following = @stage_service.evaluate(query)&.fetch('load_request', nil)
+          following = @stage_service.evaluate(query) { |ids| @edits.observe(ids) }&.fetch('load_request', nil)
           load_registration(following) if following
         end
       end
@@ -335,6 +349,11 @@ module ChiburuBuild
     end
 
     def stage_call(query)
+      return evaluate(query) unless @edits
+      @edits.checkpoints.query(query) { @edits.stage(query, evaluate(query)) }
+    end
+
+    def evaluate(query)
       if (operation = query['path_operation'])
         paths = query.fetch('arguments')
         path = case operation
@@ -356,7 +375,7 @@ module ChiburuBuild
       end
       unavailable = registrations.filter_map { |row| row['feature'] unless row['resolution'] == 'ruby' && row['path'] }
       query = query.merge('unavailable'=>unavailable)
-      result = @stage_service.evaluate(query)
+      result = @stage_service.evaluate(query) { |ids| @edits.observe(ids) }
       @suspended_generator = query if result&.dig('load_request', 'require')
       result
     end
@@ -419,7 +438,9 @@ module ChiburuBuild
         else
           ChiburuPrototype::RubyIR.digest(original)
         end
-        json_write(paths.fetch('prepared'),{'snapshot'=>@prepared_snapshot,'input_program_digest'=>digest})
+        snapshot = @edits ? @edits.prepare(@prepared_snapshot, value) : @prepared_snapshot
+        json_write(paths.fetch('prepared'),{'snapshot'=>snapshot,'input_program_digest'=>digest})
+        @edits&.checkpoints&.store
       end
     end
     def checked

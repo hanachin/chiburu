@@ -132,6 +132,7 @@ module ChiburuPrototype
       end
 
       def source(append: false)
+        @observe_edits = ENV['CHIBURU_EDIT_SESSION'] == '1'
         wrappers = {}
         files = @plan.fetch('files').to_h do |unit|
           features = unit.fetch('callsites').filter_map do |site|
@@ -154,6 +155,7 @@ module ChiburuPrototype
         define = lambda do |name, value|
           code << (append ? "#{name}.merge!(#{value.inspect})\n" : "#{name} = #{value.inspect}\n")
         end
+        code << "ENTERED = {}\n" if !append && @observe_edits
         define.call('ROOTS', @roots)
         define.call('NATIVE_WRAPPERS', wrappers)
         define.call('FEATURES', files.slice(*@roots.keys))
@@ -248,6 +250,7 @@ module ChiburuPrototype
         @matches = @match_scopes && @match_scopes[@lexical_parents.fetch(id).last || id]
         initial_match = @matches && @match_scopes[id] ? '[nil]' : 'nil'
         out = +"def self.f#{id}(s,scope,up=[],args=[],kw={},blk=nil,mid=nil,home=nil,escape=nil,matches=#{initial_match})\n"
+        out << "ENTERED[#{id}]=true\n" if @observe_edits
         out << "path=#{path.dump}; r=[s]; owner=scope.first; here=Object.new; strict=home.nil?; home ||= here\n"
         out << "catch(here) do\n"
         out << "last_error=ex=nil; pc=0\nwhile true\nbegin\ncase pc\nwhen 0\n" unless targets.empty?

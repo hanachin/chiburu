@@ -86,14 +86,27 @@ module ChiburuBuild
     end
 
     class EntryVmRequired < CommandFailed; end
+    class UnprovenPredicate < CommandFailed; end
 
     class LoadRequested < CommandFailed; end
 
     def self.digest(path)
-      Digest::SHA256.file(path).hexdigest
+      # Recheck the compiler and inputs even in a long-lived editor.
+      # Use the accelerated implementation when the host provides it.
+      @file_digest ||= if ENV['CHIBURU_EDIT_SESSION']
+        begin
+          require 'openssl'
+          OpenSSL::Digest::SHA256
+        rescue LoadError
+          Digest::SHA256
+        end
+      else
+        Digest::SHA256
+      end
+      @file_digest.file(path).hexdigest
     end
 
-    def self.run(command, log, root:, environment: {}, on_load: nil, &stage)
+    def self.run(command, log, root:, environment: {}, on_load: nil, worker: nil, &stage)
       if command.first.is_a?(Hash)
         environment = environment.merge(command.first)
         command = command.drop(1)
@@ -103,7 +116,11 @@ module ChiburuBuild
         Open3.popen2e(environment, *command, chdir: root) do |input, output, wait|
           input.close unless stage
           output.each_line do |line|
-            if stage && line.start_with?('[chiburu.load] ')
+            if worker && line.start_with?('[chiburu.edit] ')
+              file.flush
+              worker.checkpoint(input, line)
+              next
+            elsif stage && line.start_with?('[chiburu.load] ')
               request = JSON.parse(line.delete_prefix('[chiburu.load] '))
               raise "unexpected load request" unless on_load
               input.puts(on_load.call(request))
@@ -142,7 +159,7 @@ module ChiburuBuild
 
     # Migrations belong to the trusted application source tree. Each binding
     # gets its own in-memory SQLite database, without a connection to D1.
-    def self.row_contracts(bindings, prepared, root)
+    def self.row_contracts(bindings, prepared, root, pools: nil)
       return if bindings.nil?
       raise ArgumentError, 'd1_migrations must map binding names to directories' unless bindings.is_a?(Hash)
       files = bindings.transform_values do |path|
@@ -152,7 +169,11 @@ module ChiburuBuild
         paths.map { |name| File.expand_path(File.join(path, name), root) }
       end
       command = [ENV.fetch('NODE', 'node'), File.join(ROOT, 'build/d1_columns.mjs'), prepared]
-      output, error, status = Open3.capture3(*command, stdin_data: JSON.generate(files), chdir: root)
+      # The column analyzer only reads literal pools. A resumed compilation
+      # already has the complete, ordered pools for this exact revision.
+      command << '--pools' if pools
+      input = pools ? [files, pools] : files
+      output, error, status = Open3.capture3(*command, stdin_data: JSON.generate(input), chdir: root)
       raise "D1 column analysis failed: #{error}" unless status.success?
       output unless output == '[]'
     end
@@ -334,7 +355,8 @@ module ChiburuBuild
       desc 'Select a Rust compiler backend for the initialized program'
       task 'static:compile' => [prepared, baseline, compiler] do
         options = JSON.parse(ENV.fetch('CHIBURU_BUILD_OPTIONS', '{}'))
-        contracts = row_contracts(options['d1_migrations'], prepared, ROOT)
+        pools = upstream&.edits&.checkpoints&.literal_pools
+        contracts = row_contracts(options['d1_migrations'], prepared, ROOT, pools: pools)
         specs = options.fetch('host_services', [])
         services = ExternalServices.application(specs)
         settings = COMPILER_SETTINGS.to_h { |key| [key, ENV[key]] }
@@ -386,7 +408,7 @@ module ChiburuBuild
         files = %w[application.wasm manifest.json]
         saved = File.join(compiled, 'external-operations.json')
         catalog_matches = encoded_services ? File.file?(saved) && File.read(saved) == encoded_services : !File.exist?(saved)
-        if !ENV['CHIBURU_NATIVE_ANALYSIS_PROFILE'] && previous == identity && catalog_matches && files.all? { |name| File.file?(File.join(compiled, name)) }
+        if !upstream&.edits && !ENV['CHIBURU_NATIVE_ANALYSIS_PROFILE'] && previous == identity && catalog_matches && files.all? { |name| File.file?(File.join(compiled, name)) }
           cached = read_json(manifest)
           if (!direct_release || artifacts_valid.call(cached)) && cached['wasm_sha256'] == digest(File.join(compiled, 'application.wasm')) &&
              ((cached['execution_backend'] == 'static-aot' && cached['schema'] != 'returning-operation-aot-v1') ||
@@ -440,7 +462,8 @@ module ChiburuBuild
             'restart'
           end
           begin
-            run(command + [prepared, baseline, output], log, root: root, on_load: on_load) do |query|
+            edits = upstream&.edits
+            stage = lambda do |query|
               result = upstream.stage_call(query)
               if query.key?('path_operation') && result.key?('value')
                 predicates << [query.fetch('path_operation'), query.fetch('arguments').first, result.fetch('value')]
@@ -448,11 +471,35 @@ module ChiburuBuild
               dependencies.concat(result.fetch('files', [])) if result
               result
             end
+            if edits&.revision
+              raise EditWorker::Replay unless identity.except('prepared') == previous.except('prepared')
+              worker_result = edits.worker.resume(output, identity, edits.revision)
+              dependencies.concat(identity.fetch('staged_files').keys)
+              predicates.concat(identity.fetch('file_predicates'))
+            elsif edits&.start_worker?
+              command.first['CHIBURU_EDIT_WORKER'] = '1'
+              edits.worker.start do
+                run(command + [prepared, baseline, output], log, root: root, on_load: on_load,
+                    worker: edits.worker, &stage)
+              end
+            else
+              run(command + [prepared, baseline, output], log, root: root, on_load: on_load, &stage)
+            end
+            edits&.checkpoints&.complete!
             identity['staged_files'] = fingerprint.call(dependencies)
             identity['file_predicates'] = predicates.uniq if upstream
+            if edits&.revision
+              edits.worker.remember_revision(output, identity, edits.revision) if worker_result == :generated
+            elsif edits&.start_worker?
+              edits.worker.remember(output, identity)
+            end
           rescue LoadRequested
             retry
           rescue CommandFailed => error
+            if upstream&.edits && ENV['CHIBURU_EDIT_REGIONS'] != '0' &&
+               File.foreach(log).any? { |line| line.include?('edit predicate requires ') }
+              raise UnprovenPredicate.new(log, error.status)
+            end
             if command.first['CHIBURU_ROW_CONTRACTS'] && File.read(log).include?('row contract requires read-only projection')
               command.first['CHIBURU_ROW_CONTRACTS'] = nil
               warn 'Using general Host rows because projection could not prove read-only access'
@@ -583,6 +630,9 @@ module ChiburuBuild
         unless optimizer
           raise 'invalid native release artifacts' unless artifacts_valid.call(proof)
           selected_wasm = File.join(compiled, 'app.checked.wasm')
+          # static:edit always packages this exact file. The packager checks
+          # both interfaces and measures the same validated module.
+          next if upstream&.edits && request_gc
           run([node, validator, wasm, selected_wasm, verification], File.join(static, 'optimize-validation.log'), root: root)
           run([node, measure, selected_wasm, File.join(compiled, 'app.size.json')], File.join(static, 'size.log'), root: root)
           next
@@ -720,8 +770,64 @@ module ChiburuBuild
           run([node, File.join(__dir__, 'native_static_release.mjs'), root, compiled, input, output, global_layout, *options],
               File.join(static, "#{name}.log"), root: root)
           raise 'packager changed verified Wasm' unless digest(File.join(output, 'app.wasm')) == digest(input)
+          upstream.edits.finish(output) if upstream&.edits
           publish(output, File.join(static, name))
         end
+      end
+
+      # Bundler may change RUBYOPT, PATH and BUNDLE_GEMFILE in the live
+      # process. A fresh capture must start with the caller's environment.
+      initial_environment = ENV.to_h if upstream&.edits
+      desc 'Build an editable Rack app and refresh on each line of stdin'
+      task 'static:edit' do
+        raise 'static:edit requires APP and an isolated build' unless upstream&.edits
+        if vm_experiments || request_storage != '1' || ENV.fetch('CHIBURU_JS_STRINGS', '1') != '1'
+          raise 'static:edit requires static AOT, request GC and JS string builtins'
+        end
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        restart = lambda do |env = initial_environment|
+          exec(env, RbConfig.ruby, $0, 'static:edit', unsetenv_others: true)
+        end
+        compile = lambda do
+          Rake::Task['static:release'].invoke
+        rescue UnprovenPredicate, EditPredicates::OutsideDomain
+          # The RITE selector alone does not establish operand types.
+          warn 'Cannot isolate comparison, retrying with ordinary Ruby dispatch'
+          restart.call(initial_environment.merge('CHIBURU_EDIT_REGIONS' => '0'))
+        end
+        begin
+          compile.call
+        rescue EditCheckpoints::Invalid
+          warn 'chiburu.edit rebuild (inputs changed during capture)'
+          restart.call
+        end
+        warn "chiburu.edit ready #{Process.clock_gettime(Process::CLOCK_MONOTONIC) - started}s"
+        while STDIN.gets
+          started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          begin
+            result = upstream.edits.refresh
+            if [:resumed, :reanalyze].include?(result)
+              begin
+                %w[compile provider measure build release].each { |t| Rake::Task["static:#{t}"].reenable }
+                compile.call
+              rescue EditWorker::Replay
+                result = upstream.edits.replay
+                retry
+              end
+            end
+          rescue EditPredicates::OutsideDomain
+            warn 'chiburu.edit rebuild (integer operation may overflow)'
+            restart.call(initial_environment.merge('CHIBURU_EDIT_REGIONS' => '0'))
+          rescue EditSession::SyntaxFailure => error
+            warn error.message
+            result = :invalid
+          rescue EditCheckpoints::Invalid
+            result = :rebuild
+          end
+          warn "chiburu.edit #{result} #{Process.clock_gettime(Process::CLOCK_MONOTONIC) - started}s"
+          restart.call if result == :rebuild
+        end
+        upstream.edits.worker.close
       end
 
       desc 'Package the selected Rack release'

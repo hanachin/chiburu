@@ -208,6 +208,7 @@ fn admit(world: &mut World, baseline: &World, contracts: &mut Contracts) -> Resu
 }
 pub use crate::wit_values::{Response, ResponseBody, ResponseHeaders};
 
+#[derive(Clone)]
 pub struct Application {
     /// Source records are released when symbolic analysis returns. The
     /// emitter receives only the closed graph and its response values.

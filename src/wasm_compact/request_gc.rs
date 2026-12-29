@@ -17,6 +17,7 @@ use wasm_encoder::{
 use wasmparser::{BinaryReader, DataKind, DataSectionReader, Operator};
 
 const VIEW: [&str; 4] = ["getInt32", "getUint8", "setInt32", "setUint8"];
+const EDIT_GUARD: &str = "chiburu:edit/guard";
 const STORAGE: &str = "chiburu:arena/v1";
 const FIELD: &str = "chiburu:field/v1";
 const BUILTIN: &str = "wasm:js-string";
@@ -141,7 +142,7 @@ fn effects(m: &Module<'_>, imports: &[(&str, &str)]) -> Result<Effects> {
     let mut library_modules = BTreeSet::new();
     for (id, &(module, name)) in imports.iter().enumerate() {
         needs[id] = match (module, name) {
-            (BUILTIN, _) | (BRIDGE, "measure" | "trim-ref") => Context::PURE,
+            (BUILTIN | EDIT_GUARD, _) | (BRIDGE, "measure" | "trim-ref") => Context::PURE,
             (STORAGE | FIELD, _) | (BRIDGE, "decode-ref" | "write" | "substitute-ascii" | "offer" | "materialize-body" | "borrow-body" | "fetch-body" | "request-header") => {
                 Context::STATE
             }
@@ -832,6 +833,7 @@ fn lower_with(m: &Module<'_>, heap: Option<u32>, frames: &mut [frames::Frame]) -
     let mut imports = ImportSection::new();
     let mut first_view = 0;
     let mut intrinsics = Vec::new();
+    let mut predicates = Vec::new();
     let mut resize = None;
     for (id, &(module, name)) in incoming.iter().enumerate() {
         if module == STORAGE {
@@ -841,6 +843,14 @@ fn lower_with(m: &Module<'_>, heap: Option<u32>, frames: &mut [frames::Frame]) -
                 ("grow", [0x7f], []) if resize.is_none() => resize = Some(id),
                 _ => return Err("invalid request arena operation".into()),
             }
+            continue;
+        }
+        if module == EDIT_GUARD {
+            let (params, result) = &m.types[m.ids[id]];
+            if params.as_slice() != [0x7e, 0x7e] || result.as_slice() != [0x7f] {
+                return Err("invalid predicate signature".into());
+            }
+            predicates.push((id, name));
             continue;
         }
         if module == FIELD {
@@ -869,6 +879,16 @@ fn lower_with(m: &Module<'_>, heap: Option<u32>, frames: &mut [frames::Frame]) -
         );
     }
     lower.first_helper = first_view + VIEW.len() as u32;
+    // Bind the private imports to fixed function indices after optimization.
+    // Preserve the code-section ordinal even when a site is cloned or dropped.
+    let mut links = Vec::new();
+    for (id, name) in predicates {
+        let mut body = Function::new([]);
+        body.instruction(&I::Unreachable);
+        let index = lower.helper(&[I64, I64], &[I32], body);
+        lower.mapped[id] = index;
+        links.push((index - lower.first_helper, name));
+    }
     lower.plan_accesses(m)?;
     let mut code = CodeSection::new();
     for f in lower.helpers.drain(..) {
@@ -958,6 +978,13 @@ fn lower_with(m: &Module<'_>, heap: Option<u32>, frames: &mut [frames::Frame]) -
         output.section(&RawSection { id: 9, data: &elements });
     }
     output.section(&DataCountSection { count: data.len() }).section(&code).section(&data);
+    if !links.is_empty() {
+        let data = serde_json::to_vec(&links).map_err(|e| e.to_string())?;
+        output.section(&wasm_encoder::CustomSection {
+            name: "chiburu.edit".into(),
+            data: data.into(),
+        });
+    }
     Ok(Lowered {
         wasm: output.finish(),
         library_modules: lower.effects.library_modules,

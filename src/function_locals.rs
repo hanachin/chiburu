@@ -8,7 +8,7 @@ use wast::{
     Wat,
 };
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     expression_placement: Option<placement::Report>,
@@ -23,7 +23,7 @@ pub struct Report {
     retained_functions: Option<Vec<String>>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Function {
     function: String,
     before: usize,
@@ -63,10 +63,11 @@ fn local_cost(locals: &[wast::core::Local<'_>], counts: &HashMap<&str, usize>, b
     size + uleb(runs)
 }
 
+#[derive(Clone)]
 pub(crate) struct Assembly {
     pub wasm: Vec<u8>,
     pub locals: Report,
-    pub compaction: crate::wasm_compact::generated::Report,
+    pub compaction: std::rc::Rc<crate::wasm_compact::generated::Report>,
     pub release_plan: crate::wasm_compact::ReleasePlan,
 }
 
@@ -75,20 +76,30 @@ pub(crate) fn assemble(
     details: bool,
     release_global_markers: bool,
 ) -> Result<Assembly, String> {
+    assemble_after(plan, details, release_global_markers, None, None)
+}
+
+pub(crate) fn assemble_after(
+    plan: placement::Plan<'_>,
+    details: bool,
+    release_global_markers: bool,
+    previous: Option<&crate::wasm_compact::ReleasePlan>,
+    proofs: Option<&mut [crate::wasm_temporaries::Proofs; 2]>,
+) -> Result<Assembly, String> {
     let placement::Plan {
         mut module,
         records,
         expressions,
     } = plan;
-    let report = prepare(&mut module, details, true, true, Some(records), &expressions)?;
+    let report = prepare(&mut module, details, true, true, Some(records), &expressions, proofs)?;
     let Wat::Module(module) = &mut module else {
         unreachable!()
     };
-    let (plan, compaction) = crate::wasm_compact::generated::optimize_ast(module, release_global_markers)?;
+    let (plan, compaction) = crate::wasm_compact::generated::optimize_ast(module, release_global_markers, previous)?;
     Ok(Assembly {
         wasm: plan.encode()?,
         locals: report,
-        compaction,
+        compaction: compaction.into(),
         release_plan: plan,
     })
 }
@@ -100,6 +111,7 @@ fn prepare<'a>(
     release_global_markers: bool,
     records: Option<crate::wasm_commands::Records>,
     expressions: &'a [placement::Pending],
+    mut proofs: Option<&mut [crate::wasm_temporaries::Proofs; 2]>,
 ) -> Result<Report, String> {
     let Wat::Module(module) = wat else {
         return Err("expected emitted Wasm module".into());
@@ -216,9 +228,9 @@ fn prepare<'a>(
         }
     }
     if compact {
-        let (placement, placed) = placement::place(fields, expressions, records)?;
+        let (placement, placed) = placement::place(fields, expressions, records, proofs.as_mut().map(|p| &mut p[0]))?;
         report.expression_placement = Some(placement);
-        report.temporary_transport = crate::wasm_temporaries::transport(fields, true, placed)?;
+        report.temporary_transport = crate::wasm_temporaries::transport(fields, true, placed, proofs.map(|p| &mut p[1]))?;
     }
     if release_global_markers {
         crate::wasm_compact::release_globals::mark(fields)?;
@@ -231,7 +243,7 @@ pub(crate) fn fixture(text: &str, compact: bool, markers: bool) -> Result<(Vec<u
     let buffer = wast::parser::ParseBuffer::new(text).map_err(|e| e.to_string())?;
     let module = wast::parser::parse::<Wat>(&buffer).map_err(|e| e.to_string())?;
     let mut wat = module;
-    let mut report = prepare(&mut wat, true, compact, markers, None, &[])?;
+    let mut report = prepare(&mut wat, true, compact, markers, None, &[], None)?;
     let wasm = wat.encode().map_err(|error| error.to_string())?;
     drop(wat);
 

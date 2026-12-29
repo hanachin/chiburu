@@ -306,75 +306,123 @@ fn run() -> Result<(), String> {
         Err(error) => return Err(format!("analysis refused: {error:?}{diagnostics}")),
     };
     drop(entry);
-    let (out, mut manifest) = phase(reporter, "lowering", || {
-        let symbols = chiburu_analysis::wasm::Symbols::default();
-        let module = chiburu_analysis::wasm::lower(&app, reporter, &symbols)?;
-        let manifest = phase(reporter, "release_analysis_storage", || {
-            let mut manifest = application_manifest(app, auto, input_hash, baseline_hash)?;
-            manifest["graph_partitions_enabled"] = (!skip_graph_partitions).into();
-            Ok::<_, String>(manifest)
+    let worker = std::env::var_os("CHIBURU_EDIT_WORKER").is_some() && std::env::var_os("CHIBURU_EDIT_SESSION").is_some();
+    let permanent = chiburu_analysis::wasm::Symbols::default();
+    let session = worker.then(|| chiburu_analysis::wasm::EditSession::new(&permanent));
+    let emit = |app: chiburu_analysis::application::Application, input_hash: String, dir: &std::path::Path| -> Result<(), String> {
+        let baseline_hash = baseline_hash.clone();
+        let (out, mut manifest) = phase(reporter, "lowering", || {
+            let symbols = chiburu_analysis::wasm::Symbols::default();
+            let module = match &session {
+                Some(session) => session.lower(&app, reporter, &symbols)?,
+                None => chiburu_analysis::wasm::lower(&app, reporter, &symbols)?,
+            };
+            let manifest = phase(reporter, "release_analysis_storage", || {
+                let mut manifest = application_manifest(app, auto, input_hash, baseline_hash)?;
+                let inputs = chiburu_analysis::machine::edit_inputs::snapshot();
+                if !inputs.is_empty() {
+                    manifest["edit_integer_inputs"] = serde_json::json!(inputs);
+                }
+                manifest["graph_partitions_enabled"] = (!skip_graph_partitions).into();
+                Ok::<_, String>(manifest)
+            })?;
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            phase(reporter, "release_allocator_pages", || {
+                unsafe extern "C" {
+                    fn malloc_trim(pad: usize) -> std::ffi::c_int;
+                }
+                // The symbolic graph is gone. Discard free pages in the system
+                // allocator before optimizing the emitted Wasm.
+                // malloc_trim takes a byte count and needs no caller-owned memory.
+                unsafe {
+                    malloc_trim(0);
+                }
+                Ok::<_, String>(())
+            })?;
+            let out = module.assemble_with_globals(reporter, release_global_markers)?;
+            Ok::<_, String>((out, manifest))
         })?;
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        phase(reporter, "release_allocator_pages", || {
-            unsafe extern "C" {
-                fn malloc_trim(pad: usize) -> std::ffi::c_int;
-            }
-            // The symbolic graph is gone. Discard free pages in the system
-            // allocator before optimizing the emitted Wasm.
-            // malloc_trim takes a byte count and needs no caller-owned memory.
-            unsafe {
-                malloc_trim(0);
-            }
-            Ok::<_, String>(())
+        if release {
+            write_release(&dir, reporter, out.release_plan, true, &mut manifest)?;
+        }
+        manifest["wasm_sha256"] = sha(&out.wasm).into();
+        manifest["wasm_bytes"] = out.wasm.len().into();
+        manifest["emitted_control_nodes"] = out.emitted_control_nodes.into();
+        manifest["live_expression_nodes"] = out.live_expressions.into();
+        manifest["literal_bytes"] = out.literal_bytes.into();
+        manifest["host_imports"] = serde_json::to_value(&out.host_imports).map_err(|error| error.to_string())?;
+        manifest["static_regexp_patterns"] =
+            serde_json::to_value(out.static_regexp_patterns).map_err(|error| error.to_string())?;
+        manifest["function_locals"] = serde_json::to_value(out.function_locals).map_err(|error| error.to_string())?;
+        manifest["emission_optimization"] = out.emission_optimization;
+        manifest["lower_presence"] = serde_json::to_value(&out.lower_presence).map_err(|error| error.to_string())?;
+        manifest["control_layout"] = serde_json::to_value(&out.control_layout).map_err(|error| error.to_string())?;
+        manifest["structured_control"] =
+            serde_json::to_value(&out.structured_control).map_err(|error| error.to_string())?;
+        manifest["wit_outputs"] = serde_json::to_value(&out.wit_outputs).map_err(|error| error.to_string())?;
+        manifest["host_frames"] = serde_json::to_value(&out.host_frames).map_err(|error| error.to_string())?;
+        if out
+            .host_imports
+            .iter()
+            .any(|(module, name)| chiburu_analysis::uri_host::is_uri_decode(module, name))
+        {
+            manifest["uri_host_sources"] = serde_json::to_value(chiburu_analysis::uri_host::source_contract()?)
+                .map_err(|error| error.to_string())?;
+        }
+        if let Some(operation) = chiburu_analysis::returning_host::string_contract(&out.host_imports) {
+            manifest["returning_string"] = operation.clone();
+        }
+        if let Some(operation) = chiburu_analysis::time_vm_format::contract(&out.host_imports) {
+            manifest["vm_time_format"] = operation.clone();
+        }
+        let timestamp_sources = chiburu_analysis::timestamp_host::source_contract(&out.host_imports)?;
+        if !timestamp_sources.is_empty() {
+            manifest["timestamp_host_sources"] =
+                serde_json::to_value(timestamp_sources).map_err(|error| error.to_string())?;
+        }
+        let json = serde_json::to_string_pretty(&manifest).unwrap();
+        phase(reporter, "write_output", || {
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            fs::write(dir.join("application.wasm"), &out.wasm).map_err(|e| e.to_string())?;
+            fs::write(dir.join("manifest.json"), &json).map_err(|e| e.to_string())
         })?;
-        let out = module.assemble_with_globals(reporter, release_global_markers)?;
-        Ok::<_, String>((out, manifest))
-    })?;
-    if release {
-        write_release(&dir, reporter, out.release_plan, true, &mut manifest)?;
+        if !worker { println!("{json}"); }
+        Ok(())
+    };
+    if !worker { return emit(app, input_hash, &dir); }
+    emit(app.clone(), input_hash, &dir)?;
+    use std::io::Write;
+    let mut outcome = "ready".to_owned();
+    loop {
+        println!("[chiburu.edit] {outcome}");
+        std::io::stdout().flush().map_err(|e| e.to_string())?;
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).map_err(|e| e.to_string())? == 0 { break; }
+        let command: serde_json::Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+        let output = command["output"].as_str().map(std::path::Path::new).unwrap_or(&dir);
+        use chiburu_analysis::machine::edits::Revision;
+        let status = if command["records"].as_array().is_some_and(Vec::is_empty) {
+            Ok(Revision::Changed(app.clone()))
+        } else {
+            chiburu_analysis::machine::edits::resume(&app, &command)
+        };
+        let status = match status {
+            Ok(Revision::Changed(next)) => emit(next, command["sha256"].as_str().ok_or("missing digest")?.into(), output),
+            Ok(Revision::Original { visits, program }) => {
+                let proof = serde_json::json!({
+                    "visits": visits, "program": program,
+                    "inputs": chiburu_analysis::machine::edit_inputs::snapshot(),
+                });
+                outcome = format!("original {proof}");
+                continue;
+            }
+            Err(error) => Err(error),
+        };
+        outcome = match status {
+            Ok(()) => "ready".into(),
+            Err(error) => format!("invalid {}", error.lines().next().unwrap_or("unknown")),
+        };
     }
-    manifest["wasm_sha256"] = sha(&out.wasm).into();
-    manifest["wasm_bytes"] = out.wasm.len().into();
-    manifest["emitted_control_nodes"] = out.emitted_control_nodes.into();
-    manifest["live_expression_nodes"] = out.live_expressions.into();
-    manifest["literal_bytes"] = out.literal_bytes.into();
-    manifest["host_imports"] = serde_json::to_value(&out.host_imports).map_err(|error| error.to_string())?;
-    manifest["static_regexp_patterns"] =
-        serde_json::to_value(out.static_regexp_patterns).map_err(|error| error.to_string())?;
-    manifest["function_locals"] = serde_json::to_value(out.function_locals).map_err(|error| error.to_string())?;
-    manifest["emission_optimization"] = out.emission_optimization;
-    manifest["lower_presence"] = serde_json::to_value(&out.lower_presence).map_err(|error| error.to_string())?;
-    manifest["control_layout"] = serde_json::to_value(&out.control_layout).map_err(|error| error.to_string())?;
-    manifest["structured_control"] =
-        serde_json::to_value(&out.structured_control).map_err(|error| error.to_string())?;
-    manifest["wit_outputs"] = serde_json::to_value(&out.wit_outputs).map_err(|error| error.to_string())?;
-    manifest["host_frames"] = serde_json::to_value(&out.host_frames).map_err(|error| error.to_string())?;
-    if out
-        .host_imports
-        .iter()
-        .any(|(module, name)| chiburu_analysis::uri_host::is_uri_decode(module, name))
-    {
-        manifest["uri_host_sources"] = serde_json::to_value(chiburu_analysis::uri_host::source_contract()?)
-            .map_err(|error| error.to_string())?;
-    }
-    if let Some(operation) = chiburu_analysis::returning_host::string_contract(&out.host_imports) {
-        manifest["returning_string"] = operation.clone();
-    }
-    if let Some(operation) = chiburu_analysis::time_vm_format::contract(&out.host_imports) {
-        manifest["vm_time_format"] = operation.clone();
-    }
-    let timestamp_sources = chiburu_analysis::timestamp_host::source_contract(&out.host_imports)?;
-    if !timestamp_sources.is_empty() {
-        manifest["timestamp_host_sources"] =
-            serde_json::to_value(timestamp_sources).map_err(|error| error.to_string())?;
-    }
-    let json = serde_json::to_string_pretty(&manifest).unwrap();
-    phase(reporter, "write_output", || {
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        fs::write(dir.join("application.wasm"), &out.wasm).map_err(|e| e.to_string())?;
-        fs::write(dir.join("manifest.json"), &json).map_err(|e| e.to_string())
-    })?;
-    println!("{json}");
     Ok(())
 }
 fn application_manifest(

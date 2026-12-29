@@ -1,14 +1,51 @@
 //! Read-only root summaries shared by the exits of one analysis.
 use crate::{immutable_references::Pool, state::Instance, value::Value};
-use std::{collections::HashMap, rc::Rc};
+use std::{collections::{HashMap, HashSet}, rc::{Rc, Weak}};
+
+/// Allocation normally gives consecutive IDs. Bound the dense prefix by
+/// the actual heap size: resumptions, sparse heaps and handler references
+/// may contain arbitrary u64 IDs and must still compare exactly.
+pub(crate) struct Live {
+    words: Vec<u64>,
+    sparse: HashSet<u64>,
+}
+
+impl Live {
+    pub fn new(objects: usize) -> Self {
+        Self { words: vec![0; objects / 16 + 1], sparse: HashSet::new() }
+    }
+
+    pub fn insert(&mut self, id: u64) -> bool {
+        if id / 64 >= self.words.len() as u64 { return self.sparse.insert(id); }
+        let word = &mut self.words[(id / 64) as usize];
+        let mask = 1 << (id % 64);
+        let fresh = *word & mask == 0;
+        *word |= mask;
+        fresh
+    }
+
+    pub fn contains(&self, id: &u64) -> bool {
+        if id / 64 >= self.words.len() as u64 { return self.sparse.contains(id); }
+        self.words[(id / 64) as usize] & (1 << (id % 64)) != 0
+    }
+}
+
+// A scheduler can reuse outgoing edges between successive joins. Only
+// the allocation identifies an object, never the local ID in a branch.
+pub(crate) type Shared = Rc<std::cell::RefCell<Scan>>;
 
 #[derive(Default)]
 pub(crate) struct Scan {
     values: Pool,
-    objects: HashMap<*const Instance, (Rc<Instance>, Box<[u64]>)>,
+    objects: HashMap<*const Instance, (Weak<Instance>, Box<[u64]>)>,
 }
 
 impl Scan {
+    pub(crate) fn scheduler() -> Shared {
+        // Keep the immutable container pool small over a whole worklist.
+        Rc::new(std::cell::RefCell::new(Self { values: Pool::new(256), ..Self::default() }))
+    }
+
     pub(crate) fn value(&mut self, value: &Value, roots: &mut Vec<u64>) {
         self.values.extend(value, roots);
     }
@@ -23,8 +60,9 @@ impl Scan {
             roots.extend_from_slice(found);
             return;
         }
-        // An owned Rc forces writes to fork a new object. Cache outgoing
-        // edges, not transitive heap reachability, which is path-specific.
+        // A Weak reserves the address without retaining the object. Even
+        // for a sole owner, Rc::make_mut must detach before a write. Never
+        // cache transitive reachability: a child can change on another arm.
         let start = roots.len();
         for value in object.ivars.values().chain(&object.data).chain(object.site.values()) {
             self.value(value, roots);
@@ -34,8 +72,11 @@ impl Scan {
             self.value(value, roots);
         }
         self.value(&object.default, roots);
-        if self.objects.len() < 4096 {
-            self.objects.insert(key, (object.clone(), roots[start..].into()));
+        if roots.len() - start <= 64 {
+            if self.objects.len() == 4096 {
+                self.objects.clear();
+            }
+            self.objects.insert(key, (Rc::downgrade(object), roots[start..].into()));
         }
     }
 }
@@ -59,6 +100,44 @@ mod tests {
         exit.assumptions.insert(Value::Local(99), Value::Bool(true));
         let projected = exit.project_with(&[], &entry, true, &mut scan);
         assert!(projected.assumptions.is_empty());
+    }
+
+    #[test]
+    fn scheduler_edges_do_not_retain_objects_or_survive_in_place_updates() {
+        let (array, mut state) = State::default().allocate("Array", "Array", Default::default(), vec![Value::Local(1)]);
+        let mut object = state.heap.remove(&array.local().unwrap()).unwrap();
+        let shared = Scan::scheduler();
+        let mut roots = vec![];
+        shared.borrow_mut().object(&object, &mut roots);
+        assert_eq!(Rc::strong_count(&object), 1);
+        let old = Rc::downgrade(&object);
+        Rc::make_mut(&mut object).data[0] = Value::Local(2);
+        assert!(old.upgrade().is_none());
+        shared.borrow_mut().object(&object, &mut roots);
+        assert_eq!(roots, [1, 2]);
+    }
+
+    #[test]
+    fn caller_roots_match_explicit_walk_even_for_sparse_and_missing_ids() {
+        let (parent, mut entry) = State::default().allocate("Array", "Array", Default::default(), vec![]);
+        let sparse = u64::MAX - 1;
+        entry.heap.insert(sparse, entry.object_ref(&parent).unwrap().clone());
+        let (child, exit) = entry.allocate("Array", "Array", Default::default(), vec![parent.clone()]);
+        let (runtime, exit) = exit.allocate("Hash", "Hash", Default::default(), vec![]);
+        let (dead, exit) = exit.allocate("Array", "Array", Default::default(), vec![]);
+        let mut exit = exit.replace_data(&parent, vec![child.clone()]).unwrap();
+        exit.heap.remove(&sparse);
+        exit.runtime_hashes.insert(sparse, runtime.clone());
+        exit.assumptions.insert(Value::Local(sparse), Value::Bool(true));
+        let roots = [parent, Value::Local(sparse)];
+        for handler in [false, true] {
+            let result = exit.project(&[], &entry, handler);
+            assert_eq!(result, exit.project(&roots, &State::default(), handler));
+            assert!(result.object(&runtime).is_ok());
+            assert!(result.object(&child).is_ok());
+            assert!(result.object(&dead).is_err());
+            assert_eq!(result.assumptions.get(&Value::Local(sparse)), Some(&Value::Bool(true)));
+        }
     }
 
     #[test]

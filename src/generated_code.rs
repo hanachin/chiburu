@@ -64,7 +64,7 @@ impl Cache {
     // Flows and liveness are shared by record ID. Two branches can discover
     // different code in the same position, so max(machine.records) alone
     // cannot safely assign identities to either kind of generated code.
-    fn reserve(&mut self, m: &Machine, count: usize) -> Result<u64, Failure> {
+    pub(crate) fn reserve(&mut self, m: &Machine, count: usize) -> Result<u64, Failure> {
         if count == 0 {
             return Err("empty generated unit".into());
         }

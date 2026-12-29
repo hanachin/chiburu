@@ -16,7 +16,10 @@ module ChiburuBuild
       @summary={'compiled'=>[],'reused'=>[]}
     end
     def fetch(source)
-      path=File.join(@directory,Digest::SHA256.hexdigest(File.expand_path(source))+'.json')
+      key = File.expand_path(source)
+      # A restart after an editor save must also handle restored mtimes.
+      key += "\0" + Digest::SHA256.file(source).hexdigest if ENV['CHIBURU_EDIT_SESSION']
+      path=File.join(@directory,Digest::SHA256.hexdigest(key)+'.json')
       fresh=nil
       unless Rake::Task.task_defined?(path)
         file path => [source,*@dependencies] do

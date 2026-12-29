@@ -308,7 +308,10 @@ pub(crate) fn unobserved_from(m: &Machine, private: &HashSet<Value>, roots: &[Va
     }
     let arena = m.expressions.borrow();
     let mut seen = HashSet::new();
-    let mut visit = |v: &Value| !contains(&arena, v, private, &mut seen);
+    // Most joins retire only expression identities. In that case a
+    // scalar or local cannot be private, even inside a composite value.
+    let dynamic_only = private.iter().all(|v| matches!(v, Value::Dynamic { .. }));
+    let mut visit = |v: &Value| !contains(&arena, v, private, &mut seen, dynamic_only);
     if !roots.iter().all(&mut visit) { return false; }
     if !m.state.env.iter().chain(m.state.env_presence.iter()).chain(m.state.aliases.iter())
         .chain(m.state.exception_pointers.iter()).chain(m.state.exception_causes.iter())
@@ -334,31 +337,42 @@ pub(crate) fn unobserved_from(m: &Machine, private: &HashSet<Value>, roots: &[Va
         })
 }
 
-fn contains(
-    arena: &Expressions, value: &Value, private: &HashSet<Value>, seen: &mut HashSet<crate::ids::ExprId>,
+fn contains<'a>(
+    arena: &'a Expressions, value: &'a Value, private: &HashSet<Value>, seen: &mut HashSet<crate::ids::ExprId>,
+    dynamic_only: bool,
 ) -> bool {
-    let mut pending = vec![value.clone()];
-    while let Some(value) = pending.pop() {
-        if private.contains(&value) || matches!(&value, Value::Dynamic { id, .. }
-            if private.iter().any(|other| matches!(other, Value::Dynamic { id: other, .. } if id == other)))
-        {
+    // Borrow the expression graph and visit the first value directly.
+    // Most roots are leaves and need no work-list allocation.
+    let mut pending: Vec<&Value> = Vec::new();
+    let mut current = Some(value);
+    while let Some(value) = current {
+        if !dynamic_only && private.contains(value) {
             return true;
         }
         match value {
-            Value::Dynamic { id, .. } if seen.insert(id) => {
-                arena.nodes[id.0 as usize].visit_inputs(|value| pending.push(value.clone()));
+            Value::Dynamic { id, .. } if seen.insert(*id) => {
+                if private.iter().any(|other| matches!(other, Value::Dynamic { id: other, .. } if id == other)) {
+                    return true;
+                }
+                arena.nodes[id.0 as usize].visit_inputs(|input| pending.push(input));
             }
-            Value::Record(_, values) | Value::Sequence(values) => pending.extend(values.iter().cloned()),
+            Value::Record(_, values) | Value::Sequence(values) => pending.extend(values.iter()),
             Value::Block { receiver, incoming, frame, copy, .. } => {
-                pending.extend([*receiver, *incoming, Value::Local(frame)]);
-                pending.extend(copy.map(Value::Local));
+                if !dynamic_only && (private.contains(&Value::Local(*frame))
+                    || copy.is_some_and(|id| private.contains(&Value::Local(id)))) {
+                    return true;
+                }
+                pending.push(receiver);
+                pending.push(incoming);
             }
-            Value::Error { message, backtrace, identity, cause, .. } =>
-                pending.extend([*message, *backtrace, *identity, *cause]),
-            Value::Transfer { value, target, .. } => pending.extend([*value, *target]),
-            Value::Pointer { id, .. } => pending.push(*id),
+            Value::Error { message, backtrace, identity, cause, .. } => {
+                pending.extend([message.as_ref(), backtrace.as_ref(), identity.as_ref(), cause.as_ref()]);
+            }
+            Value::Transfer { value, target, .. } => pending.extend([value.as_ref(), target.as_ref()]),
+            Value::Pointer { id, .. } => pending.push(id),
             _ => {}
         }
+        current = pending.pop();
     }
     false
 }

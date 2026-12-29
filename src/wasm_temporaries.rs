@@ -14,6 +14,7 @@ mod initialization;
 mod memo;
 pub(crate) mod placement;
 mod request_paths;
+pub(crate) use request_paths::Proofs;
 pub(crate) mod request_scope;
 mod saved_results;
 mod status_paths;
@@ -24,7 +25,7 @@ use updates::{Analysis, Edits};
 use control::{control, Control};
 use initialization::AccessIndex;
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub(crate) struct Report {
     local_slots: usize,
     passed_slots: usize,
@@ -489,7 +490,7 @@ fn request_activations(
 
 #[cfg(test)]
 pub(crate) fn localize(fields: &mut Vec<ModuleField<'_>>) -> Report {
-    transport(fields, false, None).unwrap()
+    transport(fields, false, None, None).unwrap()
 }
 
 pub(crate) struct Placed<'a> {
@@ -501,10 +502,10 @@ pub(crate) struct Placed<'a> {
 
 #[cfg(test)]
 pub(crate) fn localize_application<'a>(fields: &mut Vec<ModuleField<'a>>, initial: Option<Placed<'a>>) -> Report {
-    transport(fields, true, initial).unwrap()
+    transport(fields, true, initial, None).unwrap()
 }
 
-pub(crate) fn transport<'a>(fields: &mut Vec<ModuleField<'a>>, generated: bool, initial: Option<Placed<'a>>) -> Result<Report, String> {
+pub(crate) fn transport<'a>(fields: &mut Vec<ModuleField<'a>>, generated: bool, initial: Option<Placed<'a>>, proofs: Option<&mut Proofs>) -> Result<Report, String> {
     let mut report = Report::default();
     let (mut graph, cyclic, mut initial) = if let Some(placed) = initial {
         (placed.graph, placed.cyclic, Some((placed.owned, placed.once)))
@@ -550,7 +551,7 @@ pub(crate) fn transport<'a>(fields: &mut Vec<ModuleField<'a>>, generated: bool, 
     // Memo rewrites can change the caller graph. Re-establish shared
     // owners before choosing where each live request slot must travel.
     if generated {
-        request_paths::shared_activations(fields, &graph, &request_owned, &mut called_once);
+        request_paths::shared_activations(fields, &graph, &request_owned, &mut called_once, proofs);
     }
     let mut by_owner = vec![Vec::new(); graph.functions.len()];
     for (id, slot) in graph.slots.iter().enumerate() {

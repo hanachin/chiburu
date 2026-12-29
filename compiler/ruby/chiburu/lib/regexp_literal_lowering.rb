@@ -12,7 +12,8 @@ module ChiburuPrototype
 
     class Visitor < Prism::Visitor
       attr_reader :replacements, :manifest
-      def initialize(path,source)
+      def initialize(path,source,stable_tokens=[])
+        @stable_tokens = stable_tokens
         @path=path;@source=source;@replacements=[];@manifest=[]
       end
       def visit_regular_expression_node(node)
@@ -33,7 +34,7 @@ module ChiburuPrototype
             raise ArgumentError,"#{@path}:#{node.location.start_line}: unsupported mruby Regexp literal flag #{flag.inspect}"
           end
         end
-        token=Digest::SHA256.hexdigest("#{@path}:#{node.location.start_offset}:#{node.location.end_offset}:#{encoding}")[0,16]
+        token = @stable_tokens[@manifest.size] || Digest::SHA256.hexdigest("#{@path}:#{node.location.start_offset}:#{node.location.end_offset}:#{encoding}")[0,16]
         selector="#{API_PREFIX}#{token}__"
         pattern=node.unescaped
         pattern_literal=JSON.generate(pattern).gsub('#','\\#')
@@ -98,14 +99,14 @@ module ChiburuPrototype
     end
 
     attr_reader :source,:manifest,:original_sha256,:transformed_sha256
-    def initialize(path,source,source_sha256:nil,original_source:nil,prior_replacements:[])
+    def initialize(path,source,source_sha256:nil,original_source:nil,prior_replacements:[],stable_tokens:[])
       @path=File.expand_path(path);@source=source.dup.force_encoding(Encoding::UTF_8)
       @original_source=(original_source || source).dup.force_encoding(Encoding::UTF_8)
       result=Prism.parse(@source,filepath:@path)
       unless result.success?
         raise ArgumentError,"#{@path}: Ruby parse failed: #{result.errors.map(&:message).join('; ')}"
       end
-      visitor=Visitor.new(@path,@source);visitor.visit(result.value)
+      visitor=Visitor.new(@path,@source,stable_tokens);visitor.visit(result.value)
       @manifest=visitor.manifest
       @original_sha256=source_sha256 || Digest::SHA256.hexdigest(@source.b)
       @manifest.each do |item|

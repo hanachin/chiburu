@@ -20,6 +20,7 @@ module ChiburuBuild
       bundle_files = @gemfile ? [@gemfile, @gemfile + '.lock'].select { |path| File.file?(path) } : []
       state = {'root' => File.dirname(@entry), 'entry' => name, 'entry_source' => @entry,
                'sources' => {}, 'stages' => [], 'dependencies' => [@entry, *bundle_files]}
+      state['source_sha256'] = Digest::SHA256.file(@entry).hexdigest if ENV['CHIBURU_EDIT_SESSION']
       input = @pipeline.stamp('app-prepare-input', state)
       if File.extname(@pipeline.entry) == '.ru'
         require_relative '../host/rackup_source'

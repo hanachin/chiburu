@@ -1287,6 +1287,7 @@ fn analyze_loop_with_storage(
                                 event, values: vec![trace],
                             });
                             let suffix = arena.fresh(Expr::BacktracePrefix {
+                                sites: None,
                                 items: frames.into_iter().map(|s| Value::text(&s)).collect(),
                                 tail: Value::Nil,
                             }, Types::ARRAY);

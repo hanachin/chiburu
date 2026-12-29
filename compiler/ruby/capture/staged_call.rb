@@ -35,9 +35,11 @@ module ChiburuPrototype
               runtime.stage(query, @root, @references, &method(:validate_source))
             end
             result = {error: result} if String === result
+            result = [runtime::ENTERED.keys, result] if ENV['CHIBURU_EDIT_SESSION']
             write.write(JSON.generate(result))
           rescue Exception => e
-            write.write(JSON.generate(error: "#{e.class}: #{e.message.to_s.byteslice(0,300)} #{e.backtrace&.first(4)}"))
+            error = {error: "#{e.class}: #{e.message.to_s.byteslice(0,300)} #{e.backtrace&.first(4)}"}
+            write.write(JSON.generate(ENV['CHIBURU_EDIT_SESSION'] ? [runtime::ENTERED.keys, error] : error))
           ensure
             write.close
             exit! 0
@@ -47,8 +49,13 @@ module ChiburuPrototype
         output = read.read
         raise Unsupported, 'partial evaluation worker stopped' if output.empty?
         result = JSON.parse(output)
+        if ENV['CHIBURU_EDIT_SESSION']
+          entered, result = result
+          yield entered if block_given?
+        end
         return result unless result && result.key?('body')
-        compile(result)
+        origin = Digest::SHA256.hexdigest(JSON.generate(query)) if ENV['CHIBURU_EDIT_SESSION']
+        compile(result, origin: origin)
       ensure
         read&.close
         write&.close
@@ -72,10 +79,10 @@ module ChiburuPrototype
         end
       end
 
-      def compile(result)
+      def compile(result, origin: nil)
         source = result.delete('body')
         digest = Digest::SHA256.hexdigest(source)
-        path = "generated/#{digest}.rb"
+        path = "generated/#{origin || digest}.rb"
         wrapper = "class Generated\n#{source}\nend\n"
         lowering = DefinedConstantLowering.new(path, wrapper)
         sites = lowering.manifest.to_h { |row| [row.fetch('synthetic_name'),row] }
