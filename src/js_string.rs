@@ -17,7 +17,7 @@ pub(crate) fn contains_text(kind: &Scalar) -> bool {
 }
 
 #[chiburu_wasm_templates::lower]
-pub(crate) fn imports() -> Code {
+pub(crate) fn imports(response: bool) -> Code {
     let mut imports = if request_gc_enabled() {
         r#"
 (import "chiburu:field/v1" "put" (func $field_put (param i32 externref i32 i32)))
@@ -26,7 +26,6 @@ pub(crate) fn imports() -> Code {
 (import "chiburu:field/v1" "get" (func $field_get (param i32)(result externref)))
 (import "chiburu:field/v1" "width" (func $field_width (param i32)(result i32)))
 (import "chiburu:bridge/v1" "write" (func $write_ref (param externref i32 i32)))
-(import "chiburu:bridge/v1" "offer" (func $offer_ref (param externref i32 i32)(result i32)))
 (import "chiburu:bridge/v1" "trim-ref" (func $trim_ref (param i32 i32 externref)(result externref)))
 (import "chiburu:bridge/v1" "measure" (func $measure_ref (param externref)(result i32)))
 (import "chiburu:bridge/v1" "decode-ref" (func $js_decode_ref (param i32 i32)(result externref)))
@@ -44,6 +43,9 @@ pub(crate) fn imports() -> Code {
 (import "chiburu:text/v2" "response-ref" (func $js_response_ref (param externref i32)(result i32)))
 "#
     };
+    if response && request_gc_enabled() {
+        imports.push_str(r#"(import "chiburu:bridge/v1" "offer" (func $offer_ref (param externref i32 i32)(result i32)))"#);
+    }
     imports.push_str(
         r#"
 (import "wasm:js-string" "equals" (func $bi_equals (param externref externref)(result i32)))
@@ -112,7 +114,7 @@ pub(crate) fn prepare_text() -> Code {
 }
 
 #[chiburu_wasm_templates::lower]
-pub(crate) fn runtime(view_pool: bool, literal_end: usize) -> Code {
+pub(crate) fn runtime(view_pool: bool, literal_end: usize, response: bool) -> Code {
     let mut runtime =
         include_str!("js_string.wat").replace(";; LITERAL_END", &format!("(i32.const {literal_end})"));
     if request_gc_enabled() {
@@ -124,6 +126,14 @@ pub(crate) fn runtime(view_pool: bool, literal_end: usize) -> Code {
                  (return (i32.add (local.get $p)(i32.const 4)))",
             );
         runtime.push_str(include_str!("js_string_gc.wat"));
+        if response {
+            runtime.push_str(r#"
+(func $js_response_body (param $s i32)(param $cursor i32)(result i32)
+ (call $offer_ref (call $js_get (local.get $s))(call $js_size (local.get $s))(local.get $cursor)))
+(func $js_response_ref (param $text externref)(param $n i32)(result i32)
+ (call $offer_ref (local.get $text)(local.get $n)(i32.const 0)))
+"#);
+        }
         runtime.push_str(
             "(func $js_field (param $p i32)(param $word i32)(result i32)(local.get $p))
           (func $js_result (param $s i32)(param $n i32)(param $tag i32)(result i32)(local.get $s))",

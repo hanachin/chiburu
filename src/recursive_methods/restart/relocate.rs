@@ -85,7 +85,7 @@ impl Slots {
             if !entry.imports(id) || old.scopes.contains_key(&id) || old.return_choices.contains(&id)
                 || old.row_shapes.contains_key(&id) { continue; }
             let expr = &old.nodes[i as usize];
-            if !matches!(expr, Expr::Field(_) | Expr::Body | Expr::SavedArray(_) | Expr::ClassName { .. } | Expr::Encoded { .. }
+            if !matches!(expr, Expr::Field(_) | Expr::TextInput | Expr::Body | Expr::SavedArray(_) | Expr::ClassName { .. } | Expr::Encoded { .. }
                 | Expr::Apply { .. } | Expr::Select { .. } | Expr::TypeTest { .. } | Expr::EncodingIs { .. }
                 | Expr::StringRange { .. } | Expr::InputLength { .. } | Expr::KnownBytes { .. })
             { continue; }
@@ -185,7 +185,7 @@ impl Slots {
         use Expr::*;
         match expr {
             Parameter { .. } | ArrayParameter { .. } | HeapParameter { .. } | HashPairParameter { .. }
-            | Field(_) | Body | ClassName { .. } | SavedArray(_) | SharedEmptyArray => {}
+            | Field(_) | TextInput | Body | ClassName { .. } | SavedArray(_) | SharedEmptyArray => {}
             Apply { args, .. } | ArrayLiteral { items: args } | RegionPack { items: args } => self.values(args)?,
             NativeErrorIn { status: value, .. } | NativeErrorField { pointer: value, .. }
             | TypeTest { value, .. } | EncodingIs { value, .. } | Encoded { value, .. }

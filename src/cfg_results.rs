@@ -8,7 +8,7 @@ pub(crate) enum Results {
     #[default]
     Status,
     Value,
-    Rack,
+    Entry,
 }
 
 #[chiburu_wasm_templates::lower]
@@ -17,7 +17,7 @@ impl Results {
         match self {
             Self::Status => "(result i32)",
             Self::Value => "(result i32 i32)",
-            Self::Rack => "(result i32 i32 i32)",
+            Self::Entry => "(result i32 i32 i32)",
         }
     }
 
@@ -27,7 +27,7 @@ impl Results {
         match self {
             Self::Status => Default::default(),
             Self::Value => "(i32.const 0)",
-            Self::Rack => "(i32.const 0)(i32.const 0)",
+            Self::Entry => "(i32.const 0)(i32.const 0)",
         }
     }
 }
@@ -68,11 +68,11 @@ fn solve(
         }
     }
     let mut results = vec![Results::Status; nodes.len()];
-    results[representative(&mut parents, root)] = Results::Rack;
+    results[representative(&mut parents, root)] = Results::Entry;
     for id in live.clone() {
         match &nodes[id] {
-            Node::Response | Node::RackResult(_) => {
-                results[representative(&mut parents, id)] = Results::Rack;
+            Node::TextResult(_) | Node::Response | Node::RackResult(_) => {
+                results[representative(&mut parents, id)] = Results::Entry;
             }
             Node::Region { entry, next: Some(_), .. }
                 if observes_value(reads, id as u32) =>
@@ -113,8 +113,8 @@ mod tests {
         let graph = Graph::application(&plan).unwrap();
         let results = solve(&plan.nodes, &graph, 0, 0..8, |id| id, Some(&HashSet::from([1])));
         assert_eq!(results, [
-            Results::Rack, Results::Rack, Results::Rack, Results::Value,
-            Results::Value, Results::Status, Results::Rack, Results::Value,
+            Results::Entry, Results::Entry, Results::Entry, Results::Value,
+            Results::Value, Results::Status, Results::Entry, Results::Value,
         ]);
     }
 

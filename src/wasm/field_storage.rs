@@ -93,7 +93,8 @@ impl Storage {
                     Node::ArrayEach { iteration, .. } => uses.iteration(plan, arena, iteration),
                     Node::Host { call, .. } => uses.host(arena, call),
                     Node::Branch { test, .. } => uses.escape(test),
-                    Node::RegionReturn(value) | Node::RackHeaders { hash: value, .. } => uses.escape(value),
+                    Node::TextResult(None) => {},
+                    Node::TextResult(Some(value)) | Node::RegionReturn(value) | Node::RackHeaders { hash: value, .. } => uses.escape(value),
                     Node::Exit(exit) => {
                         if exit.effects.iter().any(|e| !matches!(e, Effect::Barrier)) { return Self::default(); }
                         let (Completion::Return(v) | Completion::Raise(v) | Completion::Control(v)) = &exit.completion;

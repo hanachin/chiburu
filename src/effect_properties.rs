@@ -161,7 +161,7 @@ pub(crate) fn join_effects(nodes: &[Node]) -> Option<JoinEffects> {
                 _ => return None,
             },
             Node::Exit(exit) if !exit.effects.is_empty() => return None,
-            Node::Exit(_) | Node::Branch { .. } | Node::Jump(_) | Node::Response
+            Node::Exit(_) | Node::Branch { .. } | Node::Jump(_) | Node::TextResult(_) | Node::Response
             | Node::RegionExit(_) | Node::RegionReturn(_) => {}
             _ => return None,
         }

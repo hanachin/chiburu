@@ -272,6 +272,7 @@ fn run() -> Result<(), String> {
     if auto && std::env::var_os("CHIBURU_RESUME_CAPTURE").is_some() {
         chiburu_analysis::world::LOAD_REQUEST.get_or_init(|| load_hints::suspend);
     }
+    let string_export = snapshot.get("snapshot").unwrap_or(&snapshot).get("string_export").is_some();
     let entry = chiburu_analysis::application::prepare_entry(snapshot, baseline, reporter);
     let mut diagnostics = String::new();
     let result = entry.as_ref().map_err(Clone::clone).and_then(|entry| {
@@ -283,7 +284,7 @@ fn run() -> Result<(), String> {
     load_hints::finish(reporter);
     let app = match result {
         Ok(app) => app,
-        Err(Failure::Refusal(reason) | Failure::Budget(reason)) if auto => {
+        Err(Failure::Refusal(reason) | Failure::Budget(reason)) if auto && !string_export => {
             let result = match phase(reporter, "returning_boundary", || {
                 returning_boundary::select_admitted(
                     entry.map_err(|e| format!("{e:?}"))?,
@@ -432,6 +433,9 @@ fn application_manifest(
     baseline_hash: String,
 ) -> Result<serde_json::Value, String> {
     let mut manifest = serde_json::json!({"schema":"native-application-v1","wasm_sha256":null,"wasm_bytes":null,"analysis_instruction_visits":app.plan.instruction_visits,"source_transfer_instructions":app.plan.source_transfer_instructions,"source_transfer_batches":app.plan.source_transfer_batches,"merged_literal_branches":app.plan.merged_branches,"merged_forward_regions":app.plan.merged_forward_regions,"handler_arrivals":app.plan.handler_arrivals,"merged_handler_arrivals":app.plan.merged_handler_arrivals,"implied_branches":app.plan.implied_branches,"merged_returns":app.plan.merged_returns,"joined_source_returns":app.plan.joined_source_returns,"join_probe_visits":app.plan.join_probe_visits,"inlined_getters":app.plan.inlined_getters,"control_nodes":app.plan.nodes.len(),"emitted_control_nodes":null,"expression_nodes":app.plan.expressions.borrow().nodes.len(),"live_expression_nodes":null,"literal_bytes":null,"host_imports":null,"static_regexp_patterns":null,"function_locals":null,"analysis_limits":app.plan.analysis_limits,"analysis_function_branches":app.plan.analysis_function_branches,"continuation_boundary_diagnostics":app.plan.continuation_boundary_diagnostics,"host_call_sites":app.plan.host_call_sites()});
+    if let Some(name) = app.plan.string_export.as_ref() {
+        manifest["string_export"] = name.clone().into();
+    }
     if let Some(definitions) = app.regexp_definitions {
         manifest["regexp_definitions"] = definitions;
     }

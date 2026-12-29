@@ -456,9 +456,13 @@ fn request_activations(
     // An accepted request marks this private guard before doing work or
     // invoking any import. A host reentry cannot start a second request.
     let ops = body(fields, &graph.functions[root]);
-    let [I::global_get(Index::Id(guard)), I::if_(_), I::i32_const(1), I::i32_const(0), I::i32_const(0),
-        I::return_, I::end(_), I::i32_const(1), I::global_set(Index::Id(mark)), ..] = ops
-    else { return (owned, once, None) };
+    let (guard, mark) = match ops {
+        [I::global_get(Index::Id(guard)), I::if_(_), I::i32_const(1), I::i32_const(0), I::i32_const(0),
+         I::return_, I::end(_), I::i32_const(1), I::global_set(Index::Id(mark)), ..]
+        | [I::global_get(Index::Id(guard)), I::if_(_), I::unreachable, I::end(_),
+           I::i32_const(1), I::global_set(Index::Id(mark)), ..] => (guard, mark),
+        _ => return (owned, once, None),
+    };
     let Some(&guard_id) = graph.slot_ids.get(guard.name()) else { return (owned, once, None) };
     let slot = &graph.slots[guard_id];
     if guard.name() != mark.name() || slot.owner != Some(root) || slot.shared_writer || slot.writes != 1 {

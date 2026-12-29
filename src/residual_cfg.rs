@@ -49,7 +49,7 @@ impl Graph {
         }
         let edges = plan.nodes.iter().map(|node| {
             let (call, next): (Option<NodeId>, Vec<NodeId>) = match node {
-                Node::Response | Node::Exit(_) | Node::RackResult(_) | Node::RegionReturn(_)
+                Node::TextResult(_) | Node::Response | Node::Exit(_) | Node::RackResult(_) | Node::RegionReturn(_)
                 | Node::RegionExit(_) | Node::LoopNext { .. } => {
                     (None, Vec::new())
                 }

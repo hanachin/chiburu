@@ -111,7 +111,7 @@ impl Text {
             match &arena.nodes[id.0 as usize] {
                 Expr::Copy { value: input } | Expr::Snapshot { value: input, .. }
                 | Expr::Encoded { value: input, .. } | Expr::KnownBytes { value: input, .. } => value = input,
-                Expr::Field(_) | Expr::Body | Expr::WireField { .. } | Expr::HostSlot { .. }
+                Expr::Field(_) | Expr::TextInput | Expr::Body | Expr::WireField { .. } | Expr::HostSlot { .. }
                 | Expr::EachValue { .. } | Expr::HashReadSlot { .. } | Expr::HashLookup { .. }
                 | Expr::Parameter { .. } | Expr::RegionValue { .. } | Expr::NativeValue { .. }
                 | Expr::Apply { op: PureOp::Concat | PureOp::ArrayAt, .. } => return true,

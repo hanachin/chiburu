@@ -23,7 +23,10 @@ pub(crate) enum Mode {
 
 /// Native functions and iterator bodies inherit request inputs but return Ruby values.
 pub(crate) fn mode(m: &Machine) -> Option<Mode> {
-    m.rack_response_mode.filter(|_| m.at_entry())
+    match m.entry_result {
+        Some(crate::application::EntryResult::Rack(mode)) if m.at_entry() => Some(mode),
+        _ => None,
+    }
 }
 
 pub(crate) fn finish(
@@ -130,7 +133,7 @@ pub(crate) fn start(m: &mut Machine, response: &Value) -> Result<bool, Failure> 
     let frame = m.stack.last_mut().ok_or("Rack response continuation missing")?;
     frame.pc = pc;
     frame.registers[result] = response.clone();
-    m.rack_response_mode = Some(Mode::Adapter { header_each, headers: None });
+    m.entry_result = Some(crate::application::EntryResult::Rack(Mode::Adapter { header_each, headers: None }));
     Ok(true)
 }
 

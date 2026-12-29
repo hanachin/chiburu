@@ -230,7 +230,7 @@ fn stable_encoding(plan: &crate::plan::Plan, mode: Encoding) -> bool {
                         }
                     }
                 }
-                Node::Exit(_) | Node::RackResult(_) | Node::Response => {}
+                Node::Exit(_) | Node::RackResult(_) | Node::TextResult(_) | Node::Response => {}
             }
         }
     }

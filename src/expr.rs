@@ -246,6 +246,7 @@ pub enum Expr {
     },
     Field(Vec<u8>),
     Body,
+    TextInput,
     SavedArray(u64),
     ClassName {
         class: Rc<str>,
@@ -945,7 +946,7 @@ impl Expr {
             }
             Self::AddressText(_) | Self::TextParameter(_)
             | Self::Field(_)
-            | Self::Body
+            | Self::TextInput | Self::Body
             | Self::SharedEmptyArray
             | Self::SavedArray(_)
             | Self::ClassName { .. }
@@ -1790,7 +1791,7 @@ impl Expressions {
                 return true;
             }
             match &self.nodes[id.0 as usize] {
-                Expr::Field(_) | Expr::Encoded { request_input: true, .. } | Expr::Body
+                Expr::Field(_) | Expr::Encoded { request_input: true, .. } | Expr::TextInput | Expr::Body
                 | Expr::Apply { op: PureOp::RequestRead { presence: false, .. }, .. }
                 | Expr::HashLookup { contains: false, .. }
                 | Expr::HashReadSlot { .. } | Expr::EachValue { shared: true, .. }
@@ -1989,7 +1990,7 @@ impl Expressions {
                             })
                     })
                     .or_else(|| self.element(&args[0]).and_then(|(_, encoding)| encoding)),
-                Expr::Field(_) | Expr::Body => Some(Encoding::Utf8),
+                Expr::Field(_) | Expr::TextInput | Expr::Body => Some(Encoding::Utf8),
                 // A computed key can return the same String as a literal
                 // field whose encoding was changed by String#replace.
                 Expr::Apply { op: PureOp::RequestRead { encoding, presence: false }, .. } =>

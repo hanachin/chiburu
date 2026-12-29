@@ -2,11 +2,11 @@
 
 # アーキテクチャ
 
-Chiburu はビルド時に Ruby アプリの初期化を済ませます。その状態を使ってリクエスト処理を解析し、Cloudflare Workers で読み込める Wasm と JavaScript を作ります。
+Chiburu はビルド時に Ruby アプリの初期化を済ませます。その状態から公開した入口を解析し、Cloudflare Workers やブラウザーで読み込める Wasm と JavaScript を作ります。
 
 ## ビルドの流れ
 
-以下は、Hello、記事 API、Sinatra ブログが使う `static-aot` の流れです。リポジトリのルートで `APP` と `BUILD_DIR` を指定して `rake static:release` を実行します。
+以下は、Hello、記事 API、Sinatra ブログ、WANI のエスケープとスライド分割の例が使う `static-aot` の流れです。リポジトリのルートで `APP` と `BUILD_DIR` を指定して `rake static:release` を実行します。
 
 ```mermaid
 flowchart TD
@@ -15,8 +15,11 @@ flowchart TD
     Code -->|Ruby に変換| Init["CRuby の Ruby::Box で初期化"]
     Init -->|クラス・オブジェクト・メソッド| State["core.json + application.json"]
     State --> Snapshot["prepared.json"]
-    Input["リクエストの入力条件"] --> Snapshot
-    Snapshot --> Analyze["Rust で call を記号実行"]
+    Input["入口ごとの入力条件"] --> Snapshot
+    Snapshot -->|Chiburu.run| Rack["Rack 環境を渡して call を呼ぶ"]
+    Snapshot -->|Chiburu.export| Text["UTF-8 文字列を渡してブロックを呼ぶ"]
+    Rack --> Analyze["Rust で記号実行"]
+    Text --> Analyze
     Analyze -->|登録済みファイルの追加ロード| Init
     Init -.->|必要なときに fork| Generator["Ruby でコードを生成"]
     Analyze -.->|既知の引数とハッシュのキー| Generator
@@ -32,9 +35,11 @@ flowchart TD
 
 Chiburu は `mrbc` で各ファイルをコンパイルし、リンクしたバイトコードを Ruby に変換して `Ruby::Box` 内で初期化します。共通コアは `core.json` に、初期化済みのアプリは `application.json` に保存します。アプリのコードだけを変更した場合は共通コアを再利用できます。
 
-`prepared.json` は、これらの情報にリクエストの入力条件を加えた中間ファイルです。静的ビルドでは、命令の形式と順序、関数 ID と参照先を検証し、初期状態をそのまま Rust の解析器に渡します。Ruby 側で各命令の索引や依存関係のハッシュを作るのは、Ruby で IR を操作する場合に限ります。
+`prepared.json` は、これらの情報に入口の入力条件を加えた中間ファイルです。静的ビルドでは、命令の形式と順序、関数 ID と参照先を検証し、初期状態をそのまま Rust の解析器に渡します。Ruby 側で各命令の索引や依存関係のハッシュを作るのは、Ruby で IR を操作する場合に限ります。
 
-解析では、HTTP メソッドやパスなど、リクエストが来るまで決まらない値を扱います。その値に応じて動作するコードを Wasm にします。
+[入口の検証](../src/application.rs)では、初期化で保存したオブジェクトと Ruby の基本クラスを確認します。`Chiburu.run` では Rack のアダプターも検証し、HTTP メソッドやパスなどを実行時の入力とします。`Chiburu.export` では、保存したブロックの `self` と捕捉した変数を復元し、文字列一つを実行時の入力とします。
+
+二つの入口は記号実行、特殊化、Wasm 生成を共有します。最上位に戻ったところで、Rack の応答か、JS に返す文字列かを判定します。[WANI の例](../examples/wani)では、同じ Ruby メソッドを両方の入口から別々にビルドして比較できます。
 
 解析中に `autoload` 登録済みの定数を読むか、コード生成器が登録済みのファイルを `require` すると、[ビルド処理](../compiler/ruby/build/pipeline.rb)が[元の Box で初期化を続けます](../compiler/ruby/capture/project_capture.rb)。未コンパイルのソースは `mrbc` を通して追加します。別のビルドで Box が必要になった場合は、保存した順にロードし、オブジェクト番号を再現するために各段階でグラフを走査します。リンクは最後に一度だけ行います。
 

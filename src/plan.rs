@@ -31,6 +31,7 @@ pub struct Exit {
 pub enum Node {
     Exit(Rc<Exit>),
     Response,
+    TextResult(Option<Value>),
     Jump(NodeId),
     RackHeaders { hash: Value, success: NodeId, failure: NodeId },
     RackEncode { success: NodeId, failure: NodeId, invalid_name: NodeId },
@@ -153,6 +154,7 @@ pub enum EachNode {
 }
 #[derive(Clone, Debug, Default)]
 pub struct Plan {
+    pub string_export: Option<String>,
     pub(crate) runtime_classes: crate::runtime_classes::RuntimeClasses,
     pub(crate) native_exit_array_shapes: BTreeMap<NodeId, crate::array_facts::Shape>,
     pub(crate) native_exit_hash_keys: BTreeMap<NodeId, crate::hash_read_facts::Keys>,
@@ -299,7 +301,8 @@ impl Plan {
                 Node::Branch { test, .. } => rename_value(test, labels),
                 Node::RackHeaders { hash, .. } => rename_value(hash, labels),
                 Node::Response | Node::Jump(_) | Node::RackEncode { .. } | Node::RackResult(_) => {}
-                Node::RegionReturn(value) => rename_value(value, labels),
+                Node::TextResult(None) => {},
+                Node::TextResult(Some(value)) | Node::RegionReturn(value) => rename_value(value, labels),
                 Node::RegionExit(_) | Node::Region { .. } => {}
                 Node::IteratorHash { action, .. } => rename_hash_action(Rc::make_mut(action), labels),
                 Node::ArrayEach { iteration, .. } => rename_each(Rc::make_mut(iteration), labels),

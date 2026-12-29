@@ -561,6 +561,7 @@ impl<'a> Emitter<'a> {
                 format!("(global.get $hr{event})"),
             Expr::HandlerValue { event, field, .. } => format!("(global.get $handler{event}_{field})"),
             Expr::RegionValue { event, field: None, .. } => format!("(global.get $region{event})"),
+            Expr::TextInput => "(global.get $text_input)".into(),
             Expr::Body => "(call $input_body)".into(),
             _ => return None,
         })
@@ -2701,7 +2702,7 @@ impl<'a> Emitter<'a> {
         match result {
             ControlResults::Status => self.control_results.status_only_functions += 1,
             ControlResults::Value => self.control_results.status_value_functions += 1,
-            ControlResults::Rack => (),
+            ControlResults::Entry => (),
         }
         Ok(format!("(func $n{entry} {} {locals}{body})\n", result.signature()))
     }
@@ -2763,7 +2764,7 @@ impl<'a> Emitter<'a> {
                 match transfers.result() {
                     ControlResults::Status => format!("(drop {value})(i32.const 0)"),
                     ControlResults::Value => format!("(i32.const 0){value}"),
-                    ControlResults::Rack => format!("(i32.const 0){value}(i32.const 0)"),
+                    ControlResults::Entry => format!("(i32.const 0){value}(i32.const 0)"),
                 }
             }
             Node::RegionExit(index) => {
@@ -2780,7 +2781,7 @@ impl<'a> Emitter<'a> {
                 let entry = transfers.shared.target(*entry);
                 let result = transfers.results[entry];
                 let mut code = format!("(call $n{entry})");
-                if result == ControlResults::Rack {
+                if result == ControlResults::Entry {
                     code.push_str("(drop)");
                 }
                 if let Some(next) = next {
@@ -2858,6 +2859,11 @@ impl<'a> Emitter<'a> {
             Node::RackResult(event) => {
                 let event = event.0;
                 format!("(i32.const 0)(global.get $rack_ptr{event})(global.get $rack_len{event})")
+            }
+            Node::TextResult(None) => "(i32.const 1)(i32.const 0)(i32.const 0)".into(),
+            Node::TextResult(Some(value)) => {
+                let value = self.value(value)?;
+                format!("(i32.const 0){value}(i32.const 0)")
             }
             Node::Response => {
                 let Some(response) = self
@@ -3855,6 +3861,13 @@ fn lower_with_facts<'a>(
     let structured = phase(reporter, "control_structure", || crate::cfg_structure::structure(app, &graph, &layout))?;
     let results = cfg_results::for_application(&app.plan.nodes, &graph, &layout, region_reads.as_ref());
     let mut e = phase(reporter, "emitter_setup", || Ok::<_, String>(Emitter::new(app, proven_borrows)))?;
+    let text_entry = app.plan.string_export.is_some();
+    if text_entry {
+        if !e.js_target || !crate::wasm_compact::request_gc_enabled() {
+            return Err("Chiburu.export requires JS String Builtins and WasmGC".into());
+        }
+        e.js_strings = true;
+    }
     e.wit_outputs = crate::wit_output::Outputs::new(layout.live_nodes().filter_map(|id| {
         app.responses.get(&id).and_then(Option::as_ref)
     }));
@@ -3989,12 +4002,12 @@ fn lower_with_facts<'a>(
         || e.host_functions.has_constructor();
     // Check each constrained field on its bounded wire span before any app or
     // host call. Absent entries never visit this code; empty values still do.
-    let js_request_fields = e.js_target && (e.js_strings || !e.input_fields.is_empty() || e.computed_fields);
+    let js_request_fields = !text_entry && e.js_target && (e.js_strings || !e.input_fields.is_empty() || e.computed_fields);
     let deferred_headers = js_request_fields && e.request_index.is_none() && crate::wasm_compact::request_gc_enabled();
     if deferred_headers {
         e.host_functions.push_str(include_str!("js_request_headers.wat"));
     }
-    e.js_strings = js_request_fields;
+    e.js_strings = text_entry || js_request_fields;
     let mut request_field_checks = Code::new();
     let request_index = e.request_index.clone();
     // Open contracts size their hash table at validation time.
@@ -4203,7 +4216,7 @@ fn lower_with_facts<'a>(
     }
     if e.js_strings {
         e.host_functions = e.host_functions.replace("(func $string_data ", "(func $byte_string_data ");
-        e.host_functions.push_str(crate::js_string::runtime(view_pool, literal_end));
+        e.host_functions.push_str(crate::js_string::runtime(view_pool, literal_end, !text_entry));
     } else if !e.imports.is_empty() {
         e.host_functions.push_str("(func $put_host_text (param $p i32)(param $s i32)(result i32)
           (call $put_string (local.get $p)(local.get $s)))");
@@ -4251,8 +4264,8 @@ fn lower_with_facts<'a>(
     }
     let js_byte_substitution = e.js_strings && e.needs_js_byte_substitution;
     let mut js_imports = match (e.js_strings, js_byte_substitution) {
-        (_, true) => format!("{}{}", crate::js_string::imports(), crate::js_string::substitution_import()),
-        (true, false) => crate::js_string::imports().to_owned(),
+        (_, true) => format!("{}{}", crate::js_string::imports(!text_entry), crate::js_string::substitution_import()),
+        (true, false) => crate::js_string::imports(!text_entry).to_owned(),
         (false, false) => Code::new(),
     };
     if e.needs_js_decode {
@@ -4287,7 +4300,11 @@ fn lower_with_facts<'a>(
     let host_functions = std::mem::take(&mut e.host_functions);
     let (host_frame_functions, host_frames) =
         std::mem::take(&mut e.host_frames).finish(!e.imports.is_empty(), e.js_strings);
-    let (wit_output_functions, wit_outputs) = std::mem::take(&mut e.wit_outputs).finish(e.js_strings);
+    let (wit_output_functions, wit_outputs) = if text_entry {
+        (Code::new(), Default::default())
+    } else {
+        std::mem::take(&mut e.wit_outputs).finish(e.js_strings)
+    };
     let arrays = if e.needs_arrays {
         format!("{}{}", include_str!("array_runtime.wat"), include_str!("array_literal.wat"))
     } else {
@@ -4417,6 +4434,33 @@ fn lower_with_facts<'a>(
         writeln!(saved_array_initializers, "(call $runtime_shared_array_init (i32.const {address}))").unwrap();
     }
     functions.parts.push(crate::wasm_commands::Part::Functions);
+    // The graph uses a common status and two result words. A text entry
+    // owns its input header in RubyState and returns the JS reference directly.
+    let entry = if text_entry {
+        format!(r#"
+ (global $text_input (mut i32) (i32.const 0))
+ (func (export "wit_call") (param $input externref)(result i32 externref)
+  (local $status i32)(local $out i32)
+  (if (global.get $used)(then unreachable))
+  (global.set $used (i32.const 1))
+  (global.set $text_input (call $js_spill (local.get $input)(i32.const -1)))
+  (if (i32.gt_u (i32.load offset=4 (global.get $text_input))(i32.const 1048576))
+   (then (return (i32.const 2)(local.get $input))))
+  {saved_array_initializers}
+  (call $n{root})(drop)(local.set $out)(local.set $status)
+  (if (local.get $status)(then (return (local.get $status)(local.get $input))))
+  (i32.const 0)(call $js_ref (local.get $out)))"#)
+    } else {
+        format!(r#" (func (export "wit_call") (param $p i32)(param $n i32)(result i32 i32 i32)
+  (if (global.get $used)(then (return (i32.const 1)(i32.const 0)(i32.const 0))))
+  (global.set $used (i32.const 1))
+  (if (i32.gt_u (local.get $n)(i32.const 1048576))(then (return (i32.const 1)(i32.const 0)(i32.const 0))))
+  (if (i32.or (i32.gt_u (local.get $p){capacity})(i32.gt_u (local.get $n)(i32.sub {capacity}(local.get $p))))(then unreachable))
+  (if (i32.lt_u (local.get $p)(global.get $request_floor))(then (return (i32.const 1)(i32.const 0)(i32.const 0))))
+  (if (i32.eqz (call $validate (local.get $p)(local.get $n)))(then (return (i32.const 1)(i32.const 0)(i32.const 0))))
+  {saved_array_initializers}
+  (call $n{root}))"#)
+    };
     let wat = format!(
         r#"(module
  {imports}
@@ -4466,15 +4510,7 @@ fn lower_with_facts<'a>(
  {string_encoding_error}
  {time}
  {functions}
- (func (export "wit_call") (param $p i32)(param $n i32)(result i32 i32 i32)
-  (if (global.get $used)(then (return (i32.const 1)(i32.const 0)(i32.const 0))))
-  (global.set $used (i32.const 1))
-  (if (i32.gt_u (local.get $n)(i32.const 1048576))(then (return (i32.const 1)(i32.const 0)(i32.const 0))))
-  (if (i32.or (i32.gt_u (local.get $p){capacity})(i32.gt_u (local.get $n)(i32.sub {capacity}(local.get $p))))(then unreachable))
-  (if (i32.lt_u (local.get $p)(global.get $request_floor))(then (return (i32.const 1)(i32.const 0)(i32.const 0))))
-  (if (i32.eqz (call $validate (local.get $p)(local.get $n)))(then (return (i32.const 1)(i32.const 0)(i32.const 0))))
-  {saved_array_initializers}
-  (call $n{root}))
+ {entry}
 )"#,
         runtime = runtime,
         unicode_case = if e.needs_string_successor || e.unicode_case_modes.contains(&true) { include_str!("string_case.wat") } else { Code::new() },

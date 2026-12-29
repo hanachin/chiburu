@@ -375,6 +375,21 @@ pub(crate) fn valid_content(m: &Machine, arena: &Expressions, value: &Value) -> 
         }) {
             return true;
         }
+        // The JS boundary checks Unicode on entry. A later write through
+        // an alias invalidates the guarantee, even when it occurs in a callee.
+        if m.at_entry() && m.source_loop.is_none() && m.state.string_write_end == 0
+            && !m.native_admission.borrow().dirty
+        {
+            match &arena.nodes[id.0 as usize] {
+                Expr::TextInput => return true,
+                Expr::Snapshot { value, .. } | Expr::Copy { value } =>
+                    return proven(m, arena, value, fuel),
+                Expr::Apply { op: PureOp::StringDeleteEdge { .. }, args }
+                    if arena.known_valid(&args[1]) && arena.encoding(&args[1]) == Some(crate::expr::Encoding::Utf8) =>
+                    return proven(m, arena, &args[0], fuel),
+                _ => {}
+            }
+        }
         if arena.mutable_string_content(value) {
             return false;
         }

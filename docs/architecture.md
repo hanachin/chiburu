@@ -2,11 +2,11 @@
 
 # Architecture
 
-Chiburu initializes the Ruby app at build time. It analyzes request handling from that state and produces Wasm and JavaScript for Cloudflare Workers.
+Chiburu initializes the Ruby app at build time. It analyzes the registered entry from that state and produces Wasm and JavaScript for Cloudflare Workers or browsers.
 
 ## Build pipeline
 
-Hello, the Articles API and the Sinatra blog use the `static-aot` path shown below. Set `APP` and `BUILD_DIR` and run `rake static:release` from the repository root.
+Hello, the Articles API, the Sinatra blog and the WANI escaping and splitting examples use the `static-aot` path shown below. Set `APP` and `BUILD_DIR` and run `rake static:release` from the repository root.
 
 ```mermaid
 flowchart TD
@@ -15,8 +15,11 @@ flowchart TD
     Code -->|Transpile to Ruby| Init["Initialize in CRuby's Ruby::Box"]
     Init -->|Classes, objects and methods| State["core.json + application.json"]
     State --> Snapshot["prepared.json"]
-    Input["Request constraints"] --> Snapshot
-    Snapshot --> Analyze["Symbolically execute call in Rust"]
+    Input["Entry constraints"] --> Snapshot
+    Snapshot -->|Chiburu.run| Rack["Invoke call with a Rack environment"]
+    Snapshot -->|Chiburu.export| Text["Invoke the block with one UTF-8 string"]
+    Rack --> Analyze["Symbolic execution in Rust"]
+    Text --> Analyze
     Analyze -->|Load a registered feature| Init
     Init -.->|Fork when needed| Generator["Run the Ruby generator"]
     Analyze -.->|Known arguments and hash keys| Generator
@@ -30,11 +33,13 @@ flowchart TD
     App --> Release
 ```
 
-Chiburu compiles Ruby files with `mrbc` and translates the linked bytecode into Ruby for initialization in `Ruby::Box`. The build saves the shared core in `core.json` and the initialized app in `application.json`. Preparing `prepared.json` combines those inputs with request constraints. The build can reuse the core when only application code changes.
+Chiburu compiles Ruby files with `mrbc` and translates the linked bytecode into Ruby for initialization in `Ruby::Box`. The build saves the shared core in `core.json` and the initialized app in `application.json`. Preparing `prepared.json` combines those inputs with entry constraints. The build can reuse the core when only application code changes.
 
 The static build checks instruction format and order, function IDs and child references before passing the snapshot to the Rust analyzer. Only Ruby consumers of the indexed IR need the per-instruction index and dependency hashes.
 
-The analyzer accounts for inputs that arrive with each request, such as the HTTP method or path. It generates Wasm to handle those inputs.
+[Entry validation](../src/application.rs) checks the saved objects and Ruby core classes. For `Chiburu.run`, it also checks the Rack adapter. Request fields such as method and path become runtime inputs. For `Chiburu.export`, it restores the block’s `self` and captured locals and supplies one string at runtime.
+
+Both entries share symbolic execution, specialization and Wasm generation. At the outermost return, the entry contract determines whether to produce a Rack response or a string for JS. The [WANI example](../examples/wani) builds the same Ruby method separately through each entry and compares the results.
 
 When analysis reads a constant registered with `autoload`, or a generator calls `require` for that feature, the [build driver](../compiler/ruby/build/pipeline.rb) [resumes initialization in the original Box](../compiler/ruby/capture/project_capture.rb). It compiles any new sources with `mrbc`. When a later build needs a live Box, the driver replays the saved load order. It walks the graph after each load to reproduce object IDs and links the final image once.
 

@@ -19,7 +19,7 @@ pub(crate) fn length_source(arena: &Expressions, value: &Value) -> (Value, usize
         // not expose a mutable slot by erasing the first capture of it.
         if !matches!(inner, Value::Bytes(_) | Value::Nil)
             && !matches!(inner, Value::Dynamic { id, .. } if matches!(arena.nodes[id.0 as usize],
-                Expr::Field(_) | Expr::Body | Expr::Parameter { .. } | Expr::Copy { .. }
+                Expr::Field(_) | Expr::TextInput | Expr::Body | Expr::Parameter { .. } | Expr::Copy { .. }
                 | Expr::Encoded { .. }))
         {
             break;
@@ -44,7 +44,7 @@ pub(crate) fn stable_scalar(arena: &Expressions, source: &Value) -> bool {
         *fuel -= 1;
         use PureOp::*;
         match &arena.nodes[id.0 as usize] {
-            Expr::Field(_) | Expr::Body => true,
+            Expr::Field(_) | Expr::TextInput | Expr::Body => true,
             Expr::Encoded { value, .. } | Expr::Copy { value } => stable(arena, value, fuel),
             Expr::Apply { op: ByteSize | CharacterLength | Empty | IsNil | Not | Truth | Equal
                 | Greater | GreaterEqual | Less | LessEqual | Add | Subtract | Multiply

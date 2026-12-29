@@ -91,6 +91,28 @@ class IncrementalBuildTest < Minitest::Test
     assert_equal [status, body], JSON.parse(log)
   end
 
+  def test_export_edits_preserve_the_entry_contract
+    build('Chiburu.export(:label) { |s| s + "!" }') do
+      check_export = lambda do |name, expected|
+        script = <<~JS
+          import {readFileSync} from "node:fs";
+          import {instantiate} from "./app.mjs";
+          const app = await instantiate(readFileSync("app.wasm"));
+          console.log(JSON.stringify([Object.keys(app), app[#{name.to_json}]("🍣")]));
+        JS
+        log, status = Open3.capture2e(ENV.fetch('NODE', 'node'), '--input-type=module', '-e', script, chdir: @release)
+        assert status.success?, log
+        assert_equal [[name], expected], JSON.parse(log)
+      end
+      check_export.call('label', '🍣!')
+      edit(@source.sub('!', '?'), 'resumed')
+      check_export.call('label', '🍣?')
+      edit(@source.sub(':label', ':title'), 'rebuild')
+      expect_event('ready')
+      check_export.call('title', '🍣!')
+    end
+  end
+
   def test_incremental_wasm_rebinds_literals_and_invalidates_changed_code
     build(<<~'APP') do
       class Example

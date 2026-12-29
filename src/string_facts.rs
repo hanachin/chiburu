@@ -215,7 +215,7 @@ impl Expressions {
                 }
                 Expr::Apply { op: PureOp::Concat | PureOp::PathJoin, args } =>
                     input(&args[0])?.concat(input(&args[1])?),
-                Expr::TextParameter(_) => Facts::new(Some(Encoding::Utf8), UTF8),
+                Expr::TextInput | Expr::TextParameter(_) => Facts::new(Some(Encoding::Utf8), UTF8),
                 Expr::Field(_) if self.request_fields_utf8 =>
                     Facts::new(Some(Encoding::Utf8), UTF8),
                 Expr::HostSlot { slot, kind: crate::host::Scalar::Bytes { utf8: true }, .. }

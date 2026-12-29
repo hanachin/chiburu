@@ -12,10 +12,6 @@
  (call $js_count (i32.const 0)(call $js_size (local.get $s))(call $js_get (local.get $s))))
 (func $js_write (param $s i32)(param $p i32)(param $n i32)
  (call $write_ref (call $js_get (local.get $s))(local.get $p)(local.get $n)))
-(func $js_response_body (param $s i32)(param $cursor i32)(result i32)
- (call $offer_ref (call $js_get (local.get $s))(call $js_size (local.get $s))(local.get $cursor)))
-(func $js_response_ref (param $text externref)(param $n i32)(result i32)
- (call $offer_ref (local.get $text)(local.get $n)(i32.const 0)))
 (func $js_spill (param $text externref)(param $n i32)(result i32)
  (local $s i32)
  (if (i32.lt_s (local.get $n)(i32.const 0))(then

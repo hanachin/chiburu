@@ -200,7 +200,7 @@ pub(crate) fn structure_graph(
     let mut successors = vec![Vec::new(); size];
     for &source in &live {
         let edges = &graph.edges[source];
-        if matches!(nodes[source], Node::Response | Node::ArrayEach { .. }) {
+        if matches!(nodes[source], Node::TextResult(_) | Node::Response | Node::ArrayEach { .. }) {
             boundaries[source] = true;
         }
         for &target in &edges.next {

@@ -316,7 +316,7 @@ pub struct Machine {
     pub fresh_strings: bool,
     execution: Execution,
     pub rack_binary: bool,
-    pub(crate) rack_response_mode: Option<crate::rack_response::Mode>,
+    pub(crate) entry_result: Option<crate::application::EntryResult>,
     pub nested_analysis_visits: u64,
     pub inlined_getters: u64,
     pub(crate) ivar_readers: im_rc::HashMap<u64, crate::ivar_getter::Reader>,
@@ -426,7 +426,7 @@ impl Machine {
             && self.effects == other.effects
             && self.types == other.types
             && self.outer_homes == other.outer_homes
-            && self.rack_response_mode == other.rack_response_mode
+            && self.entry_result == other.entry_result
             && self.fresh_strings == other.fresh_strings
             && self.execution == other.execution
             && self.rack_binary == other.rack_binary
@@ -545,7 +545,7 @@ impl Machine {
             fresh_strings: false,
             execution: Execution::Direct,
             rack_binary: false,
-            rack_response_mode: None,
+            entry_result: None,
             nested_analysis_visits: 0,
             inlined_getters: 0,
             ivar_readers,
@@ -1332,6 +1332,21 @@ impl Machine {
                 return Err(Failure::Refusal(error));
             }
         };
+        if name == "require" && implicit && found.is_none() && block == Value::Nil
+            && keywords.is_empty() && args.len() == 1
+            && self.world.ancestors(&class)?.iter().any(|owner| owner == "Kernel" || owner == "Object")
+        {
+            let feature = self.expressions.borrow().literal_bytes(&args[0])
+                .and_then(|bytes| String::from_utf8(bytes).ok());
+            if feature.is_some_and(|key| {
+                crate::load_hints::inputs::feature(&key);
+                self.world.snapshot["loaded_features"][&key] == true
+            }) {
+                crate::dynamic::verify(self, &class, name, true)?;
+                return crate::arrays::returning(self, Value::Bool(false), destination)?
+                    .ok_or_else(|| "require continuation".into());
+            }
+        }
         if class == "Symbol" && found.is_none() && keywords.is_empty()
             && matches!(name, "[]" | "slice" | "=~" | "match" | "match?")
         {

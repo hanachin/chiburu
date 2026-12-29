@@ -16,17 +16,6 @@ export function stringRuntime(exports, readFrame, transfers) {
     if (!value) transfers.set(state, value = {});
     return value;
   }
-  function materialize(start, size, state) {
-    const input = transfers.get(state);
-    if (!input?.body || size !== input.body.length || start < 0 || start + size > 67108864) throw Error("invalid body transfer");
-    exports().write_frame(new DataView(input.body.buffer, input.body.byteOffset, size), start, size, state);
-  }
-  function borrow(target, start, size, state) {
-    const input = transfers.get(state);
-    const from = start - input.start;
-    if (from < 0 || size < 0 || from + size > input.body.length) throw Error("invalid body span");
-    input.text.borrow(target, input.body.subarray(from, from + size));
-  }
   function decode(ptr, n, state) {
     const input = ptr >= 0 && transfers.get(state);
     const data = input?.body && ptr >= input.start && n >= 0 && ptr + n <= input.start + input.body.length
@@ -50,11 +39,7 @@ export function stringRuntime(exports, readFrame, transfers) {
     }
     return substituteAscii(value, {text: value, bytes}, ptr, data.table, (p, n) => decode(p, n, state), s => s);
   }
-  function offer(text, bytes, cursor, state) {
-    return transfers.get(state)?.text?.offer(text, bytes, cursor) ?? 0;
-  }
-  const bridge = {measure, write, "trim-ref": trimText, "decode-ref": decode, "substitute-ascii": substitute, offer,
-    "materialize-body": materialize, "borrow-body": borrow};
+  const bridge = {measure, write, "trim-ref": trimText, "decode-ref": decode, "substitute-ascii": substitute};
   return {bridge};
 }
 

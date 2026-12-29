@@ -41,7 +41,7 @@ fn edges(node: &mut Node, mut visit: impl FnMut(&mut NodeId)) {
             visit(entry);
             next.iter_mut().chain(failures).for_each(visit);
         }
-        Response | RackResult(_) | RegionExit(_) | RegionReturn(_) => {}
+        TextResult(_) | Response | RackResult(_) | RegionExit(_) | RegionReturn(_) => {}
         Loop { .. } | LoopNext { .. } | Exit(_) => unreachable!("validated entry graph"),
     }
 }

@@ -5,6 +5,7 @@ use crate::{application::Application, ids::NodeId, plan::Node, structural_keys::
 #[derive(PartialEq, Eq, Hash)]
 pub(crate) enum Header<'a> {
     Exit(Option<ResponseKey>),
+    TextResult(Option<Id>),
     RegionReturn(Id),
     RackResult(NodeId),
     RegionExit(usize),
@@ -19,6 +20,7 @@ impl<'a> Header<'a> {
         Ok(match &app.plan.nodes[id] {
             Node::Response => Self::Exit(app.responses.get(&id).ok_or("response missing")?
                 .as_ref().map(|response| keys.response(response))),
+            Node::TextResult(value) => Self::TextResult(value.as_ref().map(|v| keys.value(v))),
             Node::RegionReturn(value) => Self::RegionReturn(keys.value(value)),
             Node::RackResult(event) => Self::RackResult(*event),
             Node::RegionExit(index) => Self::RegionExit(*index),

@@ -245,6 +245,9 @@ if (requestGC) {
     if (libraries.has(op.interface) && external.has(op.interface)) throw Error("mixed WIT interface");
   }
 }
+const stringExport = proof.string_export;
+if (stringExport !== undefined && (!requestGC || !nativeAOT || mode || typeof stringExport !== "string" ||
+    !/^[A-Za-z_]\w*$/.test(stringExport) || stringExport === "then")) throw Error("unsupported string export");
 const usesText = requestGC ? WebAssembly.Module.exports(module).some(e => e.name === "set_text")
   : imports.some(i=>i.module==="chiburu:text/v2");
 const hasHost = operations.length > 0 || usesText;
@@ -271,7 +274,7 @@ if (fs.existsSync(schemaBuilder)) {
   const candidate = shared.declarations + "\n" + declarations(shared.expressions);
   if (Buffer.byteLength(candidate) < Buffer.byteLength(wireSchemas)) wireSchemas = candidate;
 }
-let source = `const codec=${codec};\n${wireSchemas}`;
+let source = stringExport ? (operations.length ? `const codec=${codec};\nconst operations=${JSON.stringify(operations)};` : "") : `const codec=${codec};\n${wireSchemas}`;
 const adapters = linkExternal(services, operations, requestGC, isolate);
 if (uses("json") || adapters.needsValues) {
   const values = isolate(fs.readFileSync(path.join(runtimeRoot, "json/value-tree.mjs"), "utf8"), "encodeTree,numeric,maxItems,maxDepth,inlineTree");
@@ -289,9 +292,10 @@ const hostLiterals = proof.host_frames?.byte_literals ?? [];
 if (requestGC) {
   const literals = hostLiterals.length ? "hostLiterals.map(s=>new TextEncoder().encode(s))" : "undefined";
   if (hostLiterals.length) source += `const hostLiterals=${JSON.stringify(hostLiterals)};\n`;
-  const adapter = fs.readFileSync(new URL("./request_gc.mjs", import.meta.url), "utf8");
+  const adapter = ["./state_io.mjs", stringExport ? "./string_export.mjs" : "./request_gc.mjs"]
+    .map(file => fs.readFileSync(new URL(file, import.meta.url), "utf8")).join("\n");
   const textHost = usesText ? isolate(fs.readFileSync(new URL("./request_text.mjs", import.meta.url), "utf8"),
-    "stringRuntime,bindText", codecBindings + substitution + trimming) : "undefined";
+    stringExport && !operations.length ? "stringRuntime" : "stringRuntime,bindText", codecBindings + substitution + trimming) : "undefined";
   const host = operations.length ? isolate(fs.readFileSync(new URL("./request_services.mjs", import.meta.url), "utf8"),
     "bindServices") : "undefined";
   source += `const requestGC=${isolate(adapter, "link,linked", `const textHost=${textHost},host=${host},byteLiterals=${literals};`)};\n`;
@@ -585,8 +589,16 @@ export async function instantiate(input, options={}) {
   const module=input instanceof WebAssembly.Module?input:await WebAssembly.compile(input${stringBuiltins ? ',{builtins:["js-string"],importedStringConstants:"wasm:js/string-constants"}' : ""});
   ${stringBuiltins ? `if(${requestGC ? "!requestGC.linked.has(module)&&" : hasHost ? "!hostContract.links.has(module)&&" : ""}WebAssembly.Module.imports(module).some(i=>i.module==="wasm:js-string"||i.module==="wasm:js/string-constants"))
     throw Error('Compile with WebAssembly JavaScript String Builtins enabled (builtins: ["js-string"], importedStringConstants: "wasm:js/string-constants")');` : ""}
-  ${requestGC ? `const run=requestGC.link(module,${hasHost ? "operations" : "[]"});` : ""}
-  ${entryLoader}${operationLoader}return rackApplication(async (bytes,rackInput,http,bindings=options)=>{
+  ${requestGC ? `const run=requestGC.link(module,${operations.length ? "operations" : "[]"});` : ""}
+  `;
+  if (stringExport) {
+    source += `${requestSetup}
+  const libraries=${providers(libraries)};
+  return {[${JSON.stringify(stringExport)}]: text => run(text, ${operations.length ? "services" : "null"}, libraries)};
+}
+`;
+  } else {
+    source += `${entryLoader}${operationLoader}return rackApplication(async (bytes,rackInput,http,bindings=options)=>{
     ${selectEntry}${requestGC ? `${requestSetup}
     return run(bytes,${operations.length ? "services" : "null"},${providers(libraries)},${asyncHost},rackInput,http${adapters.rows});` : hasHost ? `${serviceSetup}
     const binding=binder.bind(hostContract,module,services,
@@ -606,20 +618,21 @@ export async function instantiate(input, options={}) {
   });
 }
 `;
+  }
 }
-const httpAdapter = fs.readFileSync(new URL("./rack_http.mjs", import.meta.url), "utf8");
-source += httpAdapter + "\n";
-// Rack names in the compiler's closed set are Unicode strings. Cache
-// their wire bytes once per module. Overrides outside the set are checked.
-const fieldNames = JSON.stringify(proof.request_field_names);
-const acceptedFields = !proof.request_field_names ? "null"
-  : usesText && !entryDispatch && !operationBoundary
-    ? `(()=>{const encoder=new TextEncoder();return new Map(${fieldNames}.map(name=>[name,encoder.encode(name)]));})()`
-    : `new Set(${fieldNames})`;
-const eagerHeaders = [...(proof.required_request_fields ?? []), ...Object.keys(proof.optional_request_fields ?? {})]
-  .filter(name => name.startsWith("HTTP_") && name !== "HTTP_HOST");
-const deferHeaders = requestGC && !proof.request_field_names && imports.some(i => i.module === "chiburu:bridge/v1" && i.name === "request-header");
-source += `const eagerHeaders=${deferHeaders ? JSON.stringify(eagerHeaders) : "null"};
+if (!stringExport) {
+  source += fs.readFileSync(new URL("./rack_http.mjs", import.meta.url), "utf8") + "\n";
+  // Rack names in the compiler's closed set are Unicode strings. Cache
+  // their wire bytes once per module. Overrides outside the set are checked.
+  const fieldNames = JSON.stringify(proof.request_field_names);
+  const acceptedFields = !proof.request_field_names ? "null"
+    : usesText && !entryDispatch && !operationBoundary
+      ? `(()=>{const encoder=new TextEncoder();return new Map(${fieldNames}.map(name=>[name,encoder.encode(name)]));})()`
+      : `new Set(${fieldNames})`;
+  const eagerHeaders = [...(proof.required_request_fields ?? []), ...Object.keys(proof.optional_request_fields ?? {})]
+    .filter(name => name.startsWith("HTTP_") && name !== "HTTP_HOST");
+  const deferHeaders = requestGC && !proof.request_field_names && imports.some(i => i.module === "chiburu:bridge/v1" && i.name === "request-header");
+  source += `const eagerHeaders=${deferHeaders ? JSON.stringify(eagerHeaders) : "null"};
 const canDeferBody=${requestGC} && typeof WebAssembly.Suspending==="function" && typeof WebAssembly.promising==="function";
 const acceptedFields=${acceptedFields};
 function rackApplication(run) {
@@ -654,6 +667,7 @@ function rackApplication(run) {
   }};
 }
 `;
+}
 const plugin = fileURLToPath(new URL("./js_minify_plugin.cjs", import.meta.url));
 let jsFormatter = "none";
 const compact = editing ? source : formatter.transform(source, "chiburu-release.mjs", plugin);
@@ -673,6 +687,7 @@ const executionBackend = entryDispatch ? "entry-dispatch" : uriReference ? "uri-
   stringReference ? "string-operation" : timeReference ? "time-operation" :
     fullReference ? "full-vm" : vmCalls ? "aot-with-vm" : "static-aot";
 const report = {
+  ...(stringExport ? {string_export: stringExport} : {}),
   schema: "chiburu-native-static-release-v1", execution_backend: executionBackend,
   ...(entryDispatch ? {entry_vm_path: "entry-vm/app.wasm"} : {}),
   ...(returningURI ? {uri_vm_path: "uri-vm/app.wasm", returning_operation: "uri.decode-component"} : {}),

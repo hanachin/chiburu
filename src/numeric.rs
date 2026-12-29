@@ -18,7 +18,7 @@ pub(crate) fn byte_width(arena: &Expressions, value: &Value) -> Option<u32> {
             Value::Nil => Some(0),
             Value::Bytes(bytes) => u32::try_from(bytes.len()).ok(),
             Value::Dynamic { id, .. } => match arena.nodes.get(id.0 as usize)? {
-                Expr::Field(_) | Expr::Body => Some(1_048_576),
+                Expr::Field(_) | Expr::TextInput | Expr::Body => Some(1_048_576),
                 Expr::StringCharacter { .. } => Some(4),
                 Expr::HostSlot { kind: crate::host::Scalar::Bytes { .. }, .. }
                 | Expr::WireField { kind: crate::host::Scalar::Bytes { .. }, .. } => Some(1_048_576),

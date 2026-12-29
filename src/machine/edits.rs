@@ -96,7 +96,12 @@ pub(crate) fn dispatch(slot: NodeId, m: &Machine, call: &Call) -> Option<Dispatc
 }
 
 pub(crate) fn enter(m: &Machine, call: &Call, return_to: &ReturnTo, residual: bool) -> Option<Rc<Entry>> {
-    if matches!(return_to, ReturnTo::RackResponse) && m.stack.is_empty() {
+    // A Rack adapter can run another call on an empty stack while it
+    // finishes the response. Only the original entry owns a root checkpoint.
+    let entry = matches!(return_to, ReturnTo::RackResponse)
+        || (matches!(return_to, ReturnTo::Caller)
+            && m.entry_result == Some(crate::application::EntryResult::Text));
+    if entry && m.stack.is_empty() {
         if std::env::var_os("CHIBURU_EDIT_WORKER").is_some()
             && m.world.snapshot["edit_records"]
                 .as_array()

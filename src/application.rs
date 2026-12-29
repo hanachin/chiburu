@@ -14,7 +14,7 @@ pub(crate) fn lexical(world: &mut World, rid: u64, name: &str) -> Result<Value, 
     world.resolve_constant(rid, name, None)
 }
 /// Check every source definition and lexical binding consumed by the inlined ABI.
-fn admit(world: &mut World, baseline: &World, contracts: &mut Contracts) -> Result<(), String> {
+fn admit(world: &mut World, baseline: &World) -> Result<(), String> {
     for (k, v) in [
         ("builtin_semantics", "sealed-core-v1"),
         ("mrbc_format", "RITE0400"),
@@ -53,6 +53,10 @@ fn admit(world: &mut World, baseline: &World, contracts: &mut Contracts) -> Resu
             return Err("primitive superclass changed".into());
         }
     }
+    Ok(())
+}
+
+fn admit_rack(world: &mut World, baseline: &World, contracts: &mut Contracts) -> Result<(), String> {
     for (owner, name, want) in [
         ("Object", "Host", "Host"),
         ("Host", "Rack", "Host::Rack"),
@@ -207,6 +211,13 @@ fn admit(world: &mut World, baseline: &World, contracts: &mut Contracts) -> Resu
     Ok(())
 }
 pub use crate::wit_values::{Response, ResponseBody, ResponseHeaders};
+
+/// The admission contract at the root. Nested calls return ordinary Ruby values.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EntryResult {
+    Text,
+    Rack(crate::rack_response::Mode),
+}
 
 #[derive(Clone)]
 pub struct Application {
@@ -539,6 +550,19 @@ fn admit_entry(snapshot: J, baseline: J) -> Result<Admitted, Failure> {
     let mut world = World::new(snapshot)?;
     let reference = World::new(baseline)?;
     let mut baseline = reference.clone();
+    admit(&mut world, &baseline)?;
+    if let Some(name) = world.snapshot.get("string_export") {
+        let name = name.as_str().ok_or("invalid export name")?;
+        if name.is_empty() || name == "then" || !name.bytes().enumerate().all(|(i, c)| {
+            c == b'_' || c.is_ascii_alphabetic() || i != 0 && c.is_ascii_digit()
+        }) {
+            return Err("invalid export name".into());
+        }
+        let id = world.snapshot["root_app_id"].as_u64().ok_or("missing export block")?;
+        let receiver = Value::Saved(id);
+        let contracts = Contracts::new(baseline);
+        return Ok(Admitted { world, reference, contracts, receiver, rack_binary: false });
+    }
     // The historical snapshot pins the LF-joining adapter. Current captures
     // replace only its header iteration block. Admit both exact source bodies.
     let header_block = |world: &World| {
@@ -556,7 +580,7 @@ fn admit_entry(snapshot: J, baseline: J) -> Result<Admitted, Failure> {
         }
     }
     let mut contracts = Contracts::new(baseline.clone());
-    admit(&mut world, &baseline, &mut contracts)?;
+    admit_rack(&mut world, &baseline, &mut contracts)?;
     let root = world.snapshot["root_app_id"]
         .as_u64()
         .ok_or("root application missing")?;
@@ -1169,7 +1193,76 @@ fn analyze_entry(
             .ok_or("invalid native branch budget")?;
     }
     m.contracts = Some(contracts);
-    m.rack_response_mode = Some(crate::rack_response::Mode::Direct);
+    let export = m.world.snapshot["string_export"].as_str().map(str::to_owned);
+    if export.is_some() {
+        enter_export(&mut m, receiver)?;
+    } else {
+        enter_rack(&mut m, receiver, rack_binary)?;
+    }
+    let source_records = m.world.records.len();
+    m.world.cache_analysis();
+    let regexp_engine = m.world.literal_regexp.clone();
+    let native = m.recursive_methods.clone();
+    let mut visits = 0;
+    let result = crate::symbolic::analyze_with_log(m, log, &mut visits);
+    {
+        let registry = native.borrow();
+        total_work.charge(visits, registry.branch_forks, registry.body_analyses);
+        total_work.record_retries(&registry.reuse.retry);
+    }
+    if !admission.borrow().input_sets_disabled {
+        let mut pass = admission.borrow_mut();
+        if pass.dirty || result.is_ok() && !pass.compact_request_methods && pass.used_discovery_inlining {
+            crate::recursive_methods::input_sets::observe(&mut pass.input_sets, &native.borrow(), false);
+        } else if result.is_ok() {
+            let mut table = pass.input_sets.clone();
+            if crate::recursive_methods::input_sets::observe(&mut table, &native.borrow(), true) {
+                pass.graph_replay = Some(table);
+            }
+        }
+    }
+    if (result.is_err() || admission.borrow().dirty) && !admission.borrow().early_exception_sharing_disabled {
+        let direct = std::env::var("CHIBURU_STATIC_SHARE_EXCEPTION_ARGUMENTS").as_deref() != Ok("0");
+        crate::recursive_methods::partitions::observe(&mut admission.borrow_mut().partitions, &native.borrow(), direct);
+        if direct && shared_string_retags {
+            restart_reuse.borrow_mut().observed_exception_arguments =
+                crate::recursive_methods::observed_exception_arguments(&native.borrow());
+        }
+    }
+    let mut plan = result?;
+    plan.string_export = export;
+    heap_strings.borrow().validate()?;
+    if !admission.borrow().dirty {
+        plan.ordered_hash_iterations = crate::hash_iteration::validate(&plan)?;
+    }
+    let responses = std::mem::take(&mut plan.rack_responses);
+    let regexp_definitions = regexp_engine.borrow().definitions();
+    Ok(Application {
+        source_records,
+        nested_shared_arrays,
+        plan,
+        responses,
+        regexp_definitions,
+    })
+}
+
+fn enter_export(m: &mut Machine, entry: Value) -> Result<(), Failure> {
+    m.entry_result = Some(EntryResult::Text);
+    let Value::Saved(id) = entry else { return Err("missing export block".into()) };
+    let rid = m.world.objects.get(&id).and_then(|o| o["irep"].as_u64())
+        .ok_or("export needs a captured Ruby block")?;
+    let closure = m.saved_closure(&serde_json::json!({"ref": id}), rid, &Value::Nil, false)?;
+    let Value::Block { receiver, .. } = &closure else { return Err("invalid export block".into()) };
+    let receiver = receiver.as_ref().clone();
+    let input = m.expressions.borrow_mut().intern(crate::expr::Expr::TextInput, crate::expr::Types::BYTES);
+    m.enter(Call {
+        rid, receiver, args: vec![input], closure, block: Value::Nil,
+        entry: None, keywords: vec![], destination: 0,
+    })
+}
+
+fn enter_rack(m: &mut Machine, receiver: Value, rack_binary: bool) -> Result<(), Failure> {
+    m.entry_result = Some(EntryResult::Rack(crate::rack_response::Mode::Direct));
     m.rack_binary = rack_binary;
     let body = crate::request_resources::body(&mut m.expressions.borrow_mut(), rack_binary);
     crate::request_resources::seed(&mut m.state, body)?;
@@ -1208,7 +1301,7 @@ fn analyze_entry(
         crate::expr::Types::BYTES,
     );
     m.state.bind_env(Value::text("rack.url_scheme"), scheme, true);
-    crate::request_environment::seed_input_contract(&mut m)?;
+    crate::request_environment::seed_input_contract(m)?;
     let owner = m.world.owner(&receiver, &m.state)?;
     let (rid, closure, key) = m
         .world
@@ -1226,49 +1319,5 @@ fn analyze_entry(
         entry: Some(key),
         keywords: vec![],
         destination: 0,
-    }, crate::machine::ReturnTo::RackResponse)?;
-    let source_records = m.world.records.len();
-    m.world.cache_analysis();
-    let regexp_engine = m.world.literal_regexp.clone();
-    let native = m.recursive_methods.clone();
-    let mut visits = 0;
-    let result = crate::symbolic::analyze_with_log(m, log, &mut visits);
-    {
-        let registry = native.borrow();
-        total_work.charge(visits, registry.branch_forks, registry.body_analyses);
-        total_work.record_retries(&registry.reuse.retry);
-    }
-    if !admission.borrow().input_sets_disabled {
-        let mut pass = admission.borrow_mut();
-        if pass.dirty || result.is_ok() && !pass.compact_request_methods && pass.used_discovery_inlining {
-            crate::recursive_methods::input_sets::observe(&mut pass.input_sets, &native.borrow(), false);
-        } else if result.is_ok() {
-            let mut table = pass.input_sets.clone();
-            if crate::recursive_methods::input_sets::observe(&mut table, &native.borrow(), true) {
-                pass.graph_replay = Some(table);
-            }
-        }
-    }
-    if (result.is_err() || admission.borrow().dirty) && !admission.borrow().early_exception_sharing_disabled {
-        let direct = std::env::var("CHIBURU_STATIC_SHARE_EXCEPTION_ARGUMENTS").as_deref() != Ok("0");
-        crate::recursive_methods::partitions::observe(&mut admission.borrow_mut().partitions, &native.borrow(), direct);
-        if direct && shared_string_retags {
-            restart_reuse.borrow_mut().observed_exception_arguments =
-                crate::recursive_methods::observed_exception_arguments(&native.borrow());
-        }
-    }
-    let mut plan = result?;
-    heap_strings.borrow().validate()?;
-    if !admission.borrow().dirty {
-        plan.ordered_hash_iterations = crate::hash_iteration::validate(&plan)?;
-    }
-    let responses = std::mem::take(&mut plan.rack_responses);
-    let regexp_definitions = regexp_engine.borrow().definitions();
-    Ok(Application {
-        source_records,
-        nested_shared_arrays,
-        plan,
-        responses,
-        regexp_definitions,
-    })
+    }, crate::machine::ReturnTo::RackResponse)
 }

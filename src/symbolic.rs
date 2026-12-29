@@ -78,6 +78,23 @@ fn finish(
     if m.native_frame.is_some() && m.array_callback_depth == 1 {
         return crate::recursive_methods::finish(plan, slot, m, completion);
     }
+    if m.at_entry() && m.entry_result == Some(crate::application::EntryResult::Text) {
+        if !m.effects.is_empty() {
+            return Err("export effects not lowered".into());
+        }
+        plan.nodes[index] = match completion {
+            Completion::Return(value) => {
+                let value = m.materialize(&value)?;
+                if crate::expr::types(&value) != Some(crate::expr::Types::BYTES) {
+                    return Err("Chiburu.export must return a String".into());
+                }
+                Node::TextResult(Some(value))
+            }
+            Completion::Raise(_) => Node::TextResult(None),
+            Completion::Control(_) => return Err("unhandled export control transfer".into()),
+        };
+        return Ok(());
+    }
     if let Some(mode) = crate::rack_response::mode(&m) {
         return crate::rack_response::finish(plan, slot, m, mode, completion);
     }
@@ -1730,8 +1747,8 @@ pub(crate) fn analyze_work(
                     let no = plan.push(placeholder());
                     plan.nodes[slot.0 as usize] = Node::RackHeaders { hash, success: yes, failure: no };
                     let mut success = m.clone();
-                    let Some(crate::rack_response::Mode::Adapter { ref mut headers, .. }) =
-                        success.rack_response_mode
+                    let Some(crate::application::EntryResult::Rack(crate::rack_response::Mode::Adapter { ref mut headers, .. })) =
+                        success.entry_result
                     else {
                         return Err("Rack header projection outside the adapter".into());
                     };
@@ -1763,7 +1780,7 @@ pub(crate) fn analyze_work(
                     // The pinned adapter only returns the encoded value after ensure.
                     // The graph retains the encoded buffer through that continuation.
                     crate::arrays::returning(&mut success, Value::Nil, destination)?;
-                    success.rack_response_mode = Some(crate::rack_response::Mode::Encoded(slot));
+                    success.entry_result = Some(crate::application::EntryResult::Rack(crate::rack_response::Mode::Encoded(slot)));
                     work.push((success_node, success));
 
                     for (node, mut failed, class) in [
@@ -2389,7 +2406,7 @@ mod tests {
                     Resource::Input.allocate(&mut entry.state, Some(&Value::text("data"))).unwrap();
                 }
                 if response {
-                    entry.rack_response_mode = Some(rack_response::Mode::Direct);
+                    entry.entry_result = Some(crate::application::EntryResult::Rack(rack_response::Mode::Direct));
                 }
                 let plan = analyze(entry).unwrap();
                 assert_eq!(plan.merged_returns, 1);
@@ -2428,7 +2445,7 @@ mod tests {
     #[test]
     fn nested_plans_and_probes_do_not_inherit_the_response_boundary() {
         let mut m = machine();
-        m.rack_response_mode = Some(rack_response::Mode::Direct);
+        m.entry_result = Some(crate::application::EntryResult::Rack(rack_response::Mode::Direct));
         m.begin_graph();
         assert!(rack_response::uncaught_error(&m));
         m.array_callback_depth = 1;
