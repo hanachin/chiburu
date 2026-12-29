@@ -667,7 +667,12 @@ pub fn send(
             if matches!(index, Value::Integer(n) if n.to_i64().is_none()) {
                 Value::Nil
             } else {
-                let types = m.expressions.borrow().span_element(&r, index).unwrap_or(element.union(Types::NIL));
+                let arena = m.expressions.borrow();
+                let in_bounds = arena.array_position(&r, index).is_some();
+                let types = if in_bounds { element } else {
+                    arena.span_element(&r, index).unwrap_or(element.union(Types::NIL))
+                };
+                drop(arena);
                 operation(m, PureOp::ArrayAt, vec![r, index.clone()], types)
             }
         }

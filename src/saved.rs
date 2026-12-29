@@ -284,7 +284,7 @@ impl Machine {
         if kind == "Hash" {
             self.generated_code.borrow_mut().staging.observe(id)?;
         }
-        if !matches!(kind, "Array" | "Hash" | "String") {
+        if !matches!(kind, "Array" | "Hash" | "String" | "Range") {
             return Ok(value);
         }
         if self.native_frame.as_ref().is_some_and(|frame| !frame.environment && !frame.string_producer && !frame.value_producer)
@@ -376,7 +376,7 @@ impl Machine {
                     && saved["bytes"].as_str().and_then(|hex| crate::value::unhex(hex).ok()) == Some(bytes)
                     && self.state.frozen_bytes.contains(&resolved) == frozen
             }
-            Some(kind @ ("Array" | "Hash")) => {
+            Some(kind @ ("Array" | "Hash" | "Range")) => {
                 let Ok(id) = resolved.local() else { return false };
                 let Ok(current) = self.state.object(&resolved) else { return false };
                 !self.state.escaped_arrays.contains(&id)
@@ -578,7 +578,13 @@ pub(crate) fn saved_contents(
     object: &serde_json::Value,
     kind: &str,
 ) -> Result<Instance, String> {
-    let data = if kind == "Array" {
+    let data = if kind == "Range" {
+        vec![
+            world.decode(object.get("begin").ok_or("saved Range begin")?)?,
+            world.decode(object.get("end").ok_or("saved Range end")?)?,
+            Value::Bool(object["exclude_end"].as_bool().ok_or("saved Range exclusion flag")?),
+        ]
+    } else if kind == "Array" {
         object["elements"]
             .as_array()
             .ok_or("saved Array elements")?

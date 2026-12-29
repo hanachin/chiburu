@@ -606,7 +606,7 @@ fn native_node_globals(node: &Node, globals: &mut BTreeSet<String>, value_only: 
         Node::ArrayEach { iteration, .. } => {
             globals.insert(format!("each{}_array", iteration.parameter.0));
             globals.insert(format!("each{}_value", iteration.parameter.0));
-            if iteration.input_start.is_some() {
+            if iteration.indexed || iteration.input_start.is_some() {
                 globals.insert(format!("each{}_cursor", iteration.parameter.0));
             }
             iteration.walk_nodes(&mut |node| {
@@ -616,7 +616,7 @@ fn native_node_globals(node: &Node, globals: &mut BTreeSet<String>, value_only: 
                     EachNode::Loop { iteration, .. } => {
                         globals.insert(format!("each{}_array", iteration.parameter.0));
                         globals.insert(format!("each{}_value", iteration.parameter.0));
-                        if iteration.input_start.is_some() {
+                        if iteration.indexed || iteration.input_start.is_some() {
                             globals.insert(format!("each{}_cursor", iteration.parameter.0));
                         }
                     }

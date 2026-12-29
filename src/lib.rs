@@ -154,6 +154,7 @@ mod string_transforms;
 mod extension_adapters;
 mod string_substitution;
 mod string_units;
+mod string_lines;
 mod string_web;
 mod structured_lower;
 

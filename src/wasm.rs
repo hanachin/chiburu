@@ -147,6 +147,7 @@ pub(crate) struct Emitter<'a> {
     handler_slots: BTreeSet<u32>,
     exception_cause_runtime: bool,
     scanner_runtime: bool,
+    scanner_spans: bool,
     string_freeze_runtime: bool,
     string_replace_runtime: bool,
     observes_string_identity: bool,
@@ -204,6 +205,7 @@ pub(crate) struct Emitter<'a> {
     needs_hash_format: bool,
     needs_hash_compare: bool,
     needs_string_split: bool,
+    needs_string_lines: bool,
     needs_string_unit_array: bool,
     needs_sha256: bool,
     needs_ascii_case_variants: bool,
@@ -307,6 +309,7 @@ impl<'a> Emitter<'a> {
             handler_slots: BTreeSet::new(),
             exception_cause_runtime: false,
             scanner_runtime: false,
+            scanner_spans: false,
             string_freeze_runtime: false,
             string_replace_runtime: false,
             observes_string_identity,
@@ -364,6 +367,7 @@ impl<'a> Emitter<'a> {
             needs_hash_format: false,
             needs_hash_compare: false,
             needs_string_split: false,
+            needs_string_lines: false,
             needs_string_unit_array: false,
             needs_sha256: false,
             needs_ascii_case_variants: false,
@@ -555,8 +559,8 @@ impl<'a> Emitter<'a> {
             Expr::EachArray { event, .. } | Expr::EachHash { event, .. } =>
                 format!("(global.get $each{}_array)", event.0),
             Expr::EachValue { event, .. } => format!("(global.get $each{}_value)", event.0),
-            Expr::EachCursor { event } => format!("(global.get $each{}_cursor)", event.0),
-            Expr::HashReadSlot { event, .. } | Expr::HashShiftSlot { event, .. } | Expr::CollectionSlot { event, .. }
+            Expr::EachCursor { event, .. } => format!("(global.get $each{}_cursor)", event.0),
+            Expr::ScannerCount { event } | Expr::HashReadSlot { event, .. } | Expr::HashShiftSlot { event, .. } | Expr::CollectionSlot { event, .. }
             | Expr::Snapshot { event, .. } | Expr::NativeValue { event, field: 0 | 4, .. } =>
                 format!("(global.get $hr{event})"),
             Expr::HandlerValue { event, field, .. } => format!("(global.get $handler{event}_{field})"),
@@ -2137,6 +2141,11 @@ impl<'a> Emitter<'a> {
                         format!("(call $codec_unpack_integers {a} (i32.wrap_i64 (i64.load offset=8 {b}))(i32.const {count})(i32.const {width})(i32.const {})(i32.const {}))",
                             u8::from(big), u8::from(signed))
                     }
+                    PureOp::StringLines { chomp } => {
+                        self.needs_arrays = true;
+                        self.needs_string_lines = true;
+                        format!("(call $string_lines {a} {b} (i32.const {}))", u8::from(chomp))
+                    }
                     PureOp::StringSplitLimit => {
                         self.needs_arrays = true;
                         self.needs_string_split = true;
@@ -2421,6 +2430,19 @@ impl<'a> Emitter<'a> {
         let mut code = format!(
             "(local.set $array (call $array_dense {input}))(local.set $length (i32.load offset=4 (local.get $array)))"
         );
+        if let Iteration::FindPosition { first } = mode {
+            code.push_str(&format!(
+                "(local.set $i (i32.const {first}))
+                 (block $done (loop $next
+                    (br_if $done (i32.ge_u (local.get $i) (local.get $length)))
+                    {bind_index}
+                    (if (call $truth {body}) (then (return (call $integer (i64.extend_i32_u (local.get $i))))))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br $next)))
+                 (i32.const 0)"
+            ));
+            return Ok(self.expression_function(id, locals, &code));
+        }
         if mode == Iteration::ReverseReturn {
             code.push_str(&format!(
                 "(local.set $i (local.get $length))
@@ -2460,7 +2482,7 @@ impl<'a> Emitter<'a> {
             )
         };
         match mode {
-            Iteration::ReverseReturn => unreachable!("reverse loop emitted above"),
+            Iteration::ReverseReturn | Iteration::FindPosition { .. } => unreachable!("loop emitted above"),
             Iteration::Map | Iteration::MapPrefix | Iteration::MapLive(_) => {
                 code.push_str(&append("(local.get $result)"));
             }
@@ -3192,6 +3214,11 @@ impl<'a> Emitter<'a> {
                     self.needs_string_boundaries = true;
                     self.host_functions.push_str(include_str!("string_scanner/runtime.wat"));
                 }
+                if matches!(op, crate::string_scanner::Op::HostFinish(_)) && !self.scanner_spans {
+                    self.scanner_spans = true;
+                    self.needs_arrays = true;
+                    self.host_functions.push_str(include_str!("string_scanner/spans.wat"));
+                }
                 let args = args.iter().map(|v| self.value(v)).collect::<R<Vec<_>>>()?;
                 self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))"));
                 return Ok(format!("(global.set $hr{event} {})",op.wat(&args)));
@@ -3426,7 +3453,7 @@ impl<'a> Emitter<'a> {
             &crate::runtime_hashes::Action::HandlerValues { event: p, values: values.to_vec() }
         )).transpose()?.unwrap_or_default();
         let input_start = iteration.input_start.as_ref().map(|start| self.value(start)).transpose()?;
-        if input_start.is_some() {
+        if iteration.indexed || input_start.is_some() {
             self.host_functions.push_str(&format!("(global $each{p}_cursor (mut i32)(i32.const 0))\n"));
         }
         self.host_functions.push_str(&format!(
@@ -3495,8 +3522,11 @@ impl<'a> Emitter<'a> {
                     } else {
                         format!("(br_if $cfg{done} (i32.ge_u (local.get $i)(i32.load offset=4 (local.get $array))))")
                     };
+                    let index = if iteration.indexed {
+                        format!("(global.set $each{p}_cursor (call $integer (i64.extend_i32_u (local.get $i))))")
+                    } else { Code::new() };
                     return Ok(format!(
-                        "{guard}(local.set $p{p} (call $array_at (local.get $array)
+                        "{guard}{index}(local.set $p{p} (call $array_at (local.get $array)
                             (i64.extend_i32_u (local.get $i)))) {}", branch(root)
                     ));
                 }
@@ -4306,7 +4336,11 @@ fn lower_with_facts<'a>(
         std::mem::take(&mut e.wit_outputs).finish(e.js_strings)
     };
     let arrays = if e.needs_arrays {
-        format!("{}{}", include_str!("array_runtime.wat"), include_str!("array_literal.wat"))
+        let mut runtime = format!("{}{}", include_str!("array_runtime.wat"), include_str!("array_literal.wat"));
+        if e.needs_string_lines {
+            runtime.push_str(include_str!("string_lines.wat"));
+        }
+        runtime
     } else {
         Code::new()
     };

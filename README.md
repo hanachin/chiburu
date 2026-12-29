@@ -20,6 +20,7 @@ Chiburu takes its name from *chiburuu*, the Okinawan word for “head.”
 - Small web apps with Rack.
 - JSON APIs and pages rendered with ERB in Sinatra.
 - Apps that store data in Cloudflare D1 and read Cloudflare Access identity data from Ruby.
+- Ruby functions that transform strings in a browser or Node.js.
 
 ## Your first Rack app
 
@@ -57,6 +58,45 @@ You should see `200 Hello, Chiburu!`. The entry point is in the [Hello Ruby sour
 `instantiate(wasm)` enables WebAssembly JavaScript String Builtins when needed. If you pass a precompiled module, use the [host string compilation options](docs/development.md#host-strings).
 
 To run this sample on Cloudflare Workers, follow the [Hello deployment guide](examples/hello/README.md).
+
+## Call Ruby from a browser
+
+`Chiburu.export` gives a Ruby block a name and makes it available as a synchronous JavaScript function. The [WANI example](examples/wani/app.rb) exports an HTML escaping function.
+
+```ruby
+require 'wani/core/safe_html'
+
+Chiburu.export(:escape) do |text|
+  Wani::Core::SafeHTML.escape(text)
+end
+```
+
+In the development shell above, point the checker at the `lib` directory of a trusted [WANI checkout](https://github.com/ledsun/wani/tree/c91e657e67dd8b269a1033b0577ff88ccef42bc8). It also builds a [Rack app](examples/wani/rack.rb) that calls the same method and checks both outputs against CRuby.
+
+```sh
+ruby examples/wani/check.rb /path/to/wani/lib
+```
+
+The [slide splitting check](examples/wani/check_slides.rb) removes a leading BOM, normalizes CRLF and calls WANI’s `front_matter` and `split_slides` in order. It compares the configuration, slide text, warning counts and exceptions with CRuby. JSON numbers and intermediate integer results, including `time_limit * 60_000`, must fit the signed 61-bit integer range. The check stops before Markdown rendering. Supply the `lib` directories for WANI and its dependencies. Pass `--bench` to time splitting and JSON generation for 1, 10 and 50 slides after warmup.
+
+```sh
+ruby examples/wani/check_slides.rb /path/to/wani/lib /path/to/kramdown/lib /path/to/kramdown-parser-gfm/lib /path/to/rexml/lib /path/to/rouge/lib
+```
+
+Serve `app.mjs` and `app.wasm` from `examples/wani/build/app/static/release/` together. Call the function from a browser ES module.
+
+```js
+import {instantiate} from "./app.mjs";
+
+const bytes = await (await fetch(new URL("./app.wasm", import.meta.url))).arrayBuffer();
+const app = await instantiate(bytes);
+console.log(app.escape("<猫>")); // &lt;猫&gt;
+```
+
+- Choose one entry per build, either `Chiburu.run` or `Chiburu.export`. Export names use ASCII letters, digits and underscores, with no leading digit. The name `then` is reserved.
+- The runtime requires WasmGC and JavaScript String Builtins. Each call starts with fresh Ruby state from the build snapshot and reuses the Wasm instance. No HTTP request or environment is needed.
+- Pass one JavaScript string of up to 1 MiB in UTF-8. Unpaired surrogates and invalid UTF-8 results raise `TypeError`. Oversized inputs raise `RangeError`. Uncaught Ruby exceptions raise a JavaScript `Error`.
+- Static AOT must establish that the block returns a Ruby `String` on every normal return. Asynchronous host operations are unsupported.
 
 ## More guides
 

@@ -64,6 +64,11 @@ pub(crate) enum ContinueWith {
     },
     Call(crate::machine::Call),
     Host(Invocation),
+    Scanner {
+        before: crate::runtime_hashes::Action,
+        after: crate::runtime_hashes::Action,
+        result: Value,
+    },
     YieldPairs {
         block: Value, invalid: Value, invalid_class: Rc<str>, limit_class: Rc<str>,
     },

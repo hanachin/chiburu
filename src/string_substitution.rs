@@ -111,7 +111,13 @@ fn runtime(
     implicit: bool,
     destination: usize,
 ) -> R<Option<Step>> {
-    if pattern.is_empty() || !template.is_ascii() || !crate::branch_facts::ascii_content(m, receiver) {
+    // An ASCII needle never matches within a multibyte code point.
+    let unicode = {
+        let arena = m.expressions.borrow();
+        arena.encoding(receiver) == Some(Encoding::Utf8)
+            && crate::branch_facts::valid_content(m, &arena, receiver)
+    };
+    if pattern.is_empty() || !template.is_ascii() || !(unicode || crate::branch_facts::ascii_content(m, receiver)) {
         return Ok(None);
     }
     // Prefix and suffix references depend on the match position.

@@ -1398,8 +1398,7 @@ impl Machine {
             return crate::arrays::returning(self, value, destination)?
                 .ok_or("saved WeakMap read continuation".into());
         }
-        if (matches!(&receiver, Value::Class(owner) if owner.as_ref() == "StringScanner") ||
-            matches!(&receiver, Value::Local(id) if self.state.heap.get(id).is_some_and(|o| o.kind == "StringScanner")))
+        if matches!(&receiver, Value::Local(id) if self.state.heap.get(id).is_some_and(|o| o.kind == "StringScanner"))
             && found.is_none() && block == Value::Nil
         {
             if let Some(step) = crate::string_scanner::send(self, &receiver, name, &args, &keywords, destination)? {
@@ -1868,6 +1867,13 @@ impl Machine {
             || matches!(name, "tap" | "then" | "!~" | "`" | "clamp")
         {
             if let Some((rid, entry)) = crate::reflection::core_instance_body(self, &class, name, implicit)? {
+                if matches!(entry.as_str(), "Enumerable#find" | "Enumerable#detect")
+                    && args.is_empty() && keywords.is_empty() && class == "Range"
+                {
+                    if let Some(step) = crate::ranges::find_position(self, &receiver, &block, destination)? {
+                        return Ok(step);
+                    }
+                }
                 if entry == "Set#divide" {
                     if let Value::Block { rid, strict, .. } = &block {
                         crate::dynamic::verify(self, "Proc", "arity", false)?;
@@ -2016,6 +2022,13 @@ impl Machine {
         {
             let count = keywords.len();
             args.push(crate::hash_constructor::build(self, "Hash", std::mem::take(&mut keywords), count)?);
+        }
+        if class == "String" && matches!(name, "lines" | "each_line") {
+            if let Some(step) = crate::string_lines::send(
+                self, &receiver, name, &args, &keywords, &block, implicit, destination,
+            )? {
+                return Ok(step);
+            }
         }
         if !keywords.is_empty() {
             if class == "String" && matches!(name, "lines" | "each_line") {
@@ -2316,7 +2329,7 @@ impl Machine {
         if string_regexp
             || matches!(
                 (class.as_str(), name),
-                (
+                ("SingletonClass:Regexp", "compile") | (
                     "Regexp",
                     "match"
                         | "match?"
@@ -2324,6 +2337,7 @@ impl Machine {
                         | "=~"
                         | "==="
                         | "named_captures"
+                        | "to_s" | "source" | "options"
                         | "__host_metadata"
                 ) | (
                     "MatchData",
@@ -2359,14 +2373,8 @@ impl Machine {
             }));
         }
         if keywords.is_empty() && block == Value::Nil {
-            if let Some(value) =
-                crate::regexp::escape_literal(self, &receiver, name, &args, implicit)?
-            {
-                self.reload()?;
-                let caller = self.stack.last_mut().ok_or("Regexp escape continuation")?;
-                caller.registers[destination] = value;
-                caller.pc += 1;
-                return Ok(Step::Continue);
+            if let Some(step) = crate::regexp::escape(self, &receiver, name, &args, implicit, destination)? {
+                return Ok(step);
             }
             if let Some(step) =
                 crate::constant_names::send(self, &receiver, name, &args, implicit, destination)?
@@ -2841,6 +2849,10 @@ impl Machine {
             "Array"
         } else if ancestry.iter().any(|name| name == "Struct") {
             "Struct"
+        } else if ancestry.iter().any(|owner| owner == "StringScanner"
+            && self.world.classes[owner]["host_initialization_api"] == "strscan")
+        {
+            "StringScanner"
         } else if target == "Range" {
             "Range"
         } else if target == "String" && name == "new" && keywords.is_empty() {
@@ -2878,7 +2890,7 @@ impl Machine {
                 initializer = None;
             }
             let origin = native.as_deref().unwrap_or(&target);
-            if initializer.is_none() && (matches!(origin, "MatchData" | "Range"
+            if initializer.is_none() && (matches!(origin, "Regexp" | "MatchData" | "Range"
                 | "Enumerator::Generator" | "Enumerator::Yielder") || ancestry.iter().any(|owner| owner == "Set")) {
                 let initializer_owner = if ancestry.iter().any(|owner| owner == "Set") { "Set" } else { origin };
                 let key = format!("{initializer_owner}#initialize");
@@ -2900,6 +2912,8 @@ impl Machine {
                     keywords,
                     destination,
                 }));
+            } else if kind == "StringScanner" && block == Value::Nil {
+                return crate::string_scanner::initialize(self, &v, &args, &keywords, destination);
             } else if kind == "String" && keywords.is_empty() {
                 crate::dynamic::verify(self, origin, "initialize", true)?;
                 let contents = crate::class_copy::string_storage(self, &args)?;
@@ -4747,6 +4761,17 @@ impl Machine {
                             crate::dynamic::verify(self, "Hash", &name, true)?;
                             self.flush()?;
                             return self.hash_delegate(&receiver, &name, args, dest);
+                        }
+                        if found.is_none() && block == Value::Nil
+                            && self.state.object(&receiver).is_ok_and(|o| o.kind == "StringScanner")
+                            && rest.first().is_some_and(|owner| owner == "StringScanner")
+                        {
+                            self.flush()?;
+                            if name == "initialize" {
+                                return crate::string_scanner::initialize(self, &receiver, &args, &keywords, dest);
+                            }
+                            return crate::string_scanner::send(self, &receiver, &name, &args, &keywords, dest)?
+                                .ok_or("super needs a supported StringScanner method".into());
                         }
                         if found.is_none() && name == "initialize"
                             && self.state.object(&receiver).is_ok_and(|o| o.kind == "Instance")

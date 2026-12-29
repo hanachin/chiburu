@@ -143,7 +143,19 @@ export function createRegexpOperations(loadTranslator,loadParser,loadEmulatedReg
   return new EmulatedRegexp(details.pattern,flags,details.options);
  };
  const patterns=new Map();let translate,parser;
- const splitPatterns=new Map();
+ const splitPatterns=new Map(),metadataBySource=new Map();
+ // Interpolated patterns can come from unbounded input. Retain only a
+ // bounded working set of short patterns, never subjects or match results.
+ const remember=(cache,key,value)=>{
+  if(key.length>4096)return;
+  if(cache.size>=64&&!cache.has(key))cache.delete(cache.keys().next().value);
+  cache.set(key,value);
+ };
+ const copyMetadata=([options,encoding,fixed,names,captures])=>{
+  const groups=Object.create(null);
+  for(const name of names)groups[name]=captures[name].slice();
+  return [options,encoding,fixed,names.slice(),groups];
+ };
  const splitInteger=(value,label)=>{
   let result;
   if(typeof value==='bigint')result=value;
@@ -194,12 +206,17 @@ export function createRegexpOperations(loadTranslator,loadParser,loadEmulatedReg
   const translatedFlags=[...splitFlagSet].join('');
   re=compile(details,translatedFlags);
   assertCaptureTranslation(parser,originalAst,re);
-  splitPatterns.set(key,re);return re;
+  remember(splitPatterns,key,re);return re;
  };
  const metadata=(...payload)=>{
    if(payload.length!==2)throw Error('invalid Regexp metadata request');
    let [source,options]=payload;source=unicode(source);options=Number(options);
    if(!Number.isInteger(options)||options<0||(options&~55)!==0||((options&16)!==0&&(options&32)!==0))throw Error('unsupported Regexp options');
+   // Validate the original options before lookup. Inferring fixed
+   // encoding below can change the key used by the matching engine.
+   const requested=JSON.stringify([source,options]);
+   const saved=metadataBySource.get(requested);
+   if(saved)return copyMetadata(saved);
    const ascii=[...source].every(char=>char.codePointAt(0)<128);
    if(!parser){const module=loadParser();parser=module.parse??module.default?.parse??module.default;}
    if(/\\x[0-9a-fA-F]{2}/.test(source))throw Error('unsupported Regexp byte escape encoding metadata');
@@ -223,9 +240,11 @@ export function createRegexpOperations(loadTranslator,loadParser,loadEmulatedReg
    {
     const original=namedCaptureMap(originalAst);
     assertCaptureTranslation(parse,originalAst,re);
-    patterns.set(key,re);
+    remember(patterns,key,re);
     const names=Object.keys(original),encoding=(options&32)?((options&16)?'BINARY':'US_ASCII'):(options&16)?'UTF_8':'US_ASCII';
-    return [options,encoding,(options&16)!==0,names,original];
+    const result=[options,encoding,(options&16)!==0,names,original];
+    remember(metadataBySource,requested,result);
+    return copyMetadata(result);
    }
  };
  const split=(...payload)=>{
@@ -296,7 +315,7 @@ export function createRegexpOperations(loadTranslator,loadParser,loadEmulatedReg
     re=compile(details);
    if(!parser){const module=loadParser();parser=module.parse??module.default?.parse??module.default;}
    assertCaptureTranslation(parser,parser(asciiShorthand(source),{flags,rules:{captureGroup:false}}),re);
-   patterns.set(key,re);
+   remember(patterns,key,re);
   }
   if(predicate){
    const chars=[...input];if(start<0)start+=chars.length;

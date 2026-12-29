@@ -28,7 +28,15 @@ fn flatten(m: &mut Machine, value: &Value, args: &mut Vec<WireArgument>, depth: 
         return Err(Failure::Ruby(Value::error("RangeError")));
     }
     let value = m.materialize(value)?;
-    if let Value::Local(_) = value {
+    if let Value::Local(id) = value {
+        // A collector is still a local Ruby object after an ordered loop,
+        // but its completed contents are a represented runtime Array.
+        if let Some(array) = m.state.runtime_arrays.get(&id) {
+            if m.iterator_append_target != Some(id) && expr::types(array) == Some(Types::ARRAY) {
+                args.push(WireArgument { kind: Scalar::JsonValue(depth as u8), value: array.clone() });
+                return Ok(());
+            }
+        }
         let object = m.state.object(&value)?.clone();
         match object.kind.as_str() {
             "Hash" => {

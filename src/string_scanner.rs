@@ -7,7 +7,7 @@ use crate::{
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum Op {
-    New, Pos, Eos, Reset, ClearMatch, Matched, Capture, Run(u8), Literal(u8),
+    New, Pos, Eos, Reset, ClearMatch, Matched, Capture, Run(u8), Literal(u8), HostFinish(u8),
     Get(bool), Peek, Seek, Rest, RestSize, Terminate, SetString, MatchInfo(u8),
 }
 
@@ -29,6 +29,7 @@ impl Op {
             Self::Reset => format!("(call $scanner_reset {p})"),
             Self::Matched => format!("(call $scanner_matched {p})"),
             Self::Literal(mode) => format!("(call $scanner_literal {p} {} (i32.const {mode}))", args[1]),
+            Self::HostFinish(mode) => format!("(call $scanner_spans {p} {} (i32.const {mode}))", args[1]),
             Self::Run(mode) => format!("(call $scanner_run {p} {} (i32.const {mode}))", args[1]),
             Self::Get(character) => format!("(call $scanner_get {p} (i32.const {}))", u8::from(character)),
             Self::Capture | Self::Peek | Self::Seek => {
@@ -60,9 +61,15 @@ fn effect(m: &Machine, op: Op, args: Vec<Value>, types: Types, encoding: Option<
     let event = arena.nodes.len() as u32;
     // Captures allocate an independent String; the scanner keeps offsets only.
     let owned_string = op == Op::Capture;
-    let slot = arena.fresh(Expr::HashReadSlot {
-        event, types, encoding, environment_string: false, owned_string,
-    }, types);
+    // Byte cursors, lengths and capture counts are bounded by the
+    // address space. This also applies after refining an optional match.
+    let slot = if types.contains(Types::INT) {
+        arena.fresh(Expr::ScannerCount { event }, types)
+    } else {
+        arena.fresh(Expr::HashReadSlot {
+            event, types, encoding, environment_string: false, owned_string,
+        }, types)
+    };
     (slot, Action::Scanner { op, event, args })
 }
 
@@ -82,33 +89,38 @@ fn string_result(m: &Machine, source: &Value, types: Types) -> Option<Encoding> 
     })
 }
 
+pub(crate) fn initialize(
+    m: &mut Machine, receiver: &Value, args: &[Value], keywords: &[(Value, Value)], destination: usize,
+) -> Result<Step, Failure> {
+    let scanner = m.state.object(receiver)?;
+    if scanner.kind != "StringScanner" || !scanner.data.is_empty() {
+        return Err("StringScanner needs fresh native storage".into());
+    }
+    let source = match args {
+        [source] | [source, _] => source,
+        _ => return Err(crate::exceptions::wrong_arguments(args.len(), "1..2")),
+    };
+    let fixed = match keywords {
+        [] => Value::Bool(false),
+        [(Value::Symbol(key), value)] if key.as_ref() == "fixed_anchor" => value.clone(),
+        _ => return Err("unsupported StringScanner constructor keywords".into()),
+    };
+    let source = m.materialize(source)?;
+    if expr::types(&source) != Some(Types::BYTES) { return Err("StringScanner.new needs a represented String".into()); }
+    retain_source(m, &source);
+    let (pointer, action) = effect(m, Op::New, vec![source.clone(), fixed.clone()], Types::INT, None);
+    m.state = m.state.replace_data(receiver, vec![pointer, source, fixed])?;
+    returning_with_action(m, receiver.clone(), destination, Some(action))?
+        .ok_or_else(|| "StringScanner constructor continuation".into())
+}
+
 pub(crate) fn send(m: &mut Machine, receiver: &Value, name: &str, args: &[Value],
     keywords: &[(Value, Value)], destination: usize) -> Result<Option<Step>, Failure> {
-    if matches!(receiver, Value::Class(c) if c.as_ref() == "StringScanner") && name == "new" {
-        if !m.world.classes.get("StringScanner").is_some_and(|c| c["host_initialization_api"] == "strscan")
-            || m.world.lookup("StringScanner", "initialize", true, true, true, None)?.is_some() { return Ok(None); }
-        let source = match args {
-            [source] | [source, _] => source,
-            _ => return Err(crate::exceptions::wrong_arguments(args.len(), "1..2")),
-        };
-        let fixed = match keywords {
-            [] => Value::Bool(false),
-            [(Value::Symbol(key), value)] if key.as_ref() == "fixed_anchor" => value.clone(),
-            _ => return Err("unsupported StringScanner constructor keywords".into()),
-        };
-        let source = m.materialize(source)?;
-        if expr::types(&source) != Some(Types::BYTES) { return Err("StringScanner.new needs a represented String".into()); }
-        retain_source(m, &source);
-        let (pointer, action) = effect(m, Op::New, vec![source.clone(), fixed.clone()], Types::INT, None);
-        let (scanner, state) = m.state.allocate("StringScanner", "StringScanner", Default::default(), vec![pointer, source, fixed]);
-        m.state = state;
-        return returning_with_action(m, scanner, destination, Some(action));
-    }
     let Ok(object) = m.state.object(receiver) else { return Ok(None) };
-    if object.kind != "StringScanner" || object.class != "StringScanner" { return Ok(None); }
+    if object.kind != "StringScanner" { return Ok(None); }
+    let Some(expected) = arity(name) else { return Ok(None) };
     let [pointer, source, fixed] = object.data.as_slice() else { return Err("invalid StringScanner layout".into()); };
     let (pointer, source, fixed) = (pointer.clone(), source.clone(), fixed.clone());
-    let Some(expected) = arity(name) else { return Ok(None) };
     if !keywords.is_empty() { return Err("StringScanner method with unsupported keywords".into()); }
     if args.len() != expected { return Err(crate::exceptions::wrong_arguments(args.len(), expected)); }
     let mut operands = vec![pointer];
@@ -229,12 +241,9 @@ pub(crate) fn send(m: &mut Machine, receiver: &Value, name: &str, args: &[Value]
                 return returning_with_action(m, value, destination, Some(action));
             }
             let Some((bytes, flags)) = crate::regexp::substitution_regexp(m, re)? else { return Err("StringScanner needs a literal Regexp".into()); };
-            let program = m.world.cursor_patterns.borrow_mut().get(bytes, flags).ok_or("StringScanner Regexp needs a supported deterministic byte pattern")?;
             let encoding = m.expressions.borrow().non_ascii_encoding(&source);
             let binary = encoding == Some(Encoding::Binary)
                 || crate::branch_facts::known(m, &crate::string_encoding::is_encoding(m, &source, Encoding::Binary)) == Some(true);
-            if program.binary_only && !binary
-                && !crate::branch_facts::ascii_content(m, &source) { return Err("StringScanner byte pattern needs a binary or ASCII-only subject".into()); }
             if !binary {
                 match crate::string_encoding::validate_bytes(m, &source) {
                     Ok(Some(step)) => return Ok(Some(step)),
@@ -246,6 +255,33 @@ pub(crate) fn send(m: &mut Machine, receiver: &Value, name: &str, args: &[Value]
                     Ok(None) => {}
                 }
             }
+            let program = m.world.cursor_patterns.borrow_mut().get(bytes.clone(), flags);
+            let Some(program) = program else {
+                if binary && !crate::branch_facts::ascii_content(m, &source) {
+                    return Err("StringScanner host search needs a text subject".into());
+                }
+                // The scanner's cursor is a byte offset. In the default mode anchors
+                // and lookbehind see only the suffix. With fixed_anchor the original
+                // subject remains visible and search starts at the current position.
+                let fixed = fixed.truth_known().ok_or("dynamic StringScanner anchor mode")?;
+                let (subject, offset, before) = if fixed {
+                    let (pos, read) = effect(m, Op::Pos, operands.clone(), Types::INT, None);
+                    (source.clone(), pos, read)
+                } else {
+                    let (rest, read) = effect(m, Op::Rest, operands.clone(), Types::BYTES, Some(Encoding::Utf8));
+                    (rest, Value::int(0), read)
+                };
+                let args = [Value::Bytes(bytes.into()), Value::int(flags), subject, offset];
+                let mut call = crate::host::prepare(m, &Value::Class("Host::Regexp".into()), "__wit_search",
+                    &args, true, &Value::Nil, destination)?.ok_or("missing scanner search primitive")?;
+                operands.push(call.result.clone());
+                let (result, after) = effect(m, Op::HostFinish(mode), operands, result_type,
+                    string_result(m, &source, result_type));
+                call.continue_with = Some(Box::new(crate::host::ContinueWith::Scanner { before, after, result }));
+                return Ok(Some(Step::Host(call)));
+            };
+            if program.binary_only && !binary
+                && !crate::branch_facts::ascii_content(m, &source) { return Err("StringScanner byte pattern needs a binary or ASCII-only subject".into()); }
             operands.push(Value::Bytes(program.table));
             (Op::Run(mode), result_type)
         }

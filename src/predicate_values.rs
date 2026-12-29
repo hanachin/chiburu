@@ -72,7 +72,7 @@ pub(crate) fn capture_split(m: &Machine, value: &Value) -> Result<Option<(Value,
     {
         let arena = m.expressions.borrow();
         if !arena.scopes.contains_key(id) || !matches!(arena.nodes[id.0 as usize], Expr::Split { .. }
-            | Expr::Apply { op: PureOp::StringSplitLimit, .. }) {
+            | Expr::Apply { op: PureOp::StringSplitLimit | PureOp::StringLines { .. }, .. }) {
             return Ok(None);
         }
     }

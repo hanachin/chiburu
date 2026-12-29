@@ -41,7 +41,11 @@ pub(crate) fn alphabet(arena: &Expressions, value: &Value, depth: usize) -> Opti
     if depth >= 64 {
         return None;
     }
-    if let Some((bytes, mode)) = arena.literal_content(value) {
+    // ASCII spelling is independent of the tag, including when a slice
+    // or a case conversion is known by its bytes alone.
+    if let Some((bytes, mode)) = arena.literal_content(value).or_else(||
+        arena.literal_bytes(value).filter(|bytes| bytes.is_ascii()).map(|bytes| (bytes, Encoding::Ascii))
+    ) {
         if mode != Encoding::Utf8 && !bytes.is_ascii() {
             return None;
         }

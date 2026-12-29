@@ -1,0 +1,30 @@
+;; Host::Regexp returns optional start/end records in bytes. Copy offsets, not
+;; captures. The scanner must keep referring to the original mutable String.
+(func $scanner_spans (param $p i32)(param $spans i32)(param $mode i32)(result i32)
+ (local $count i32)(local $base i32)(local $pos i32)(local $i i32)(local $pair i32)
+ (local $a i32)(local $b i32)(local $slot i32)(local $storage i32)
+ (i32.store offset=8 (local.get $p)(i32.const 0))
+ (if (i32.eqz (local.get $spans))(then (return (i32.const 0))))
+ (local.set $pos (i32.load offset=4 (local.get $p)))
+ (if (i32.gt_u (local.get $pos)(i32.load offset=4 (i32.load (local.get $p))))(then (return (i32.const 0))))
+ (local.set $base (select (i32.const 0)(local.get $pos)(i32.load offset=12 (local.get $p))))
+ (local.set $count (i32.load offset=4 (local.get $spans)))
+ (local.set $storage (local.get $p))
+ (if (i32.gt_u (local.get $count)(i32.const 9))(then
+  (local.set $storage (call $alloc (i32.add (i32.const 16)(i32.shl (local.get $count)(i32.const 3)))))
+  (i32.store offset=24 (local.get $p)(local.get $storage))))
+ (loop $copy
+  (local.set $pair (call $array_item (local.get $spans)(local.get $i)))
+  (local.set $slot (i32.add (local.get $storage)(i32.shl (local.get $i)(i32.const 3))))
+  (if (local.get $pair)(then
+   (local.set $a (i32.add (local.get $base)(i32.load offset=8 (call $array_item (local.get $pair)(i32.const 0)))))
+   (local.set $b (i32.add (local.get $base)(i32.load offset=8 (call $array_item (local.get $pair)(i32.const 1)))))
+   (i32.store offset=16 (local.get $slot)(local.get $a))
+   (i32.store offset=20 (local.get $slot)(local.get $b)))
+   (else (i32.store offset=16 (local.get $slot)(i32.const -1))))
+  (local.set $i (i32.add (local.get $i)(i32.const 1)))
+  (br_if $copy (i32.lt_u (local.get $i)(local.get $count))))
+ (local.set $a (i32.load offset=16 (local.get $storage)))
+ (if (i32.and (i32.eqz (i32.and (local.get $mode)(i32.const 4)))(i32.ne (local.get $a)(local.get $pos)))
+  (then (return (i32.const 0))))
+ (call $scanner_finish (local.get $p)(local.get $a)(i32.load offset=20 (local.get $storage))(local.get $count)(local.get $mode)))

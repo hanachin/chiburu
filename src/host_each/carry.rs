@@ -45,6 +45,21 @@ impl Location {
     }
 }
 
+// A branch records type refinements in the same table as mutations.
+// Only forget a refinement when the original operand still has exactly
+// the same runtime value. Inspect the end of the chain to detect writes
+// through the narrowed reference.
+fn unchanged_operand(state: &State, value: &Value) -> bool {
+    if !state.aliases.contains_key(value) { return true; }
+    match (value, state.resolve_alias(value)) {
+        (Value::Dynamic { id, types }, Value::Dynamic { id: refined, types: subset }) =>
+            id == refined && subset.subset(*types),
+        (Value::Dynamic { types, .. }, Value::Nil) => types.contains(Types::NIL),
+        (Value::Dynamic { types: Types::BOOL, .. }, Value::Bool(_)) => true,
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Domain {
     types: Types,
@@ -68,6 +83,8 @@ pub(crate) struct Changes {
 }
 
 impl Changes {
+    pub(super) fn has_collections(&self) -> bool { !self.collections.is_empty() }
+
     pub(crate) fn observe(&mut self, m: &Machine, entry: &State, plan: &Plan, each: Option<ExprId>) {
         self.visits = Some(plan.instruction_visits);
         for node in &plan.nodes {
@@ -115,7 +132,9 @@ impl Changes {
                         }
                     }
                     "Hash" | "Array" if before.class == before.kind && before.ivars.is_empty()
-                        && before.pairs.is_empty() && before.data.is_empty() && before.default == Value::Nil
+                        && before.pairs.is_empty() && before.default == Value::Nil
+                        && (before.data.is_empty() || before.kind == "Array"
+                            && after.data.starts_with(&before.data))
                         && !entry.frozen.contains(id) && !entry.escaped_arrays.contains(id)
                         && !entry.runtime_arrays.contains_key(id) && !entry.runtime_hashes.contains_key(id)
                         && (before.pairs != after.pairs || before.data != after.data) => {
@@ -187,7 +206,7 @@ impl Changes {
         }
     }
 
-    pub(super) fn prepare(self, m: &mut Machine) -> R<Carry> {
+    pub(super) fn prepare(mut self, m: &mut Machine) -> R<Carry> {
         let mut carry = Carry::default();
         let mut allocations = Vec::new();
         for (id, items) in self.collections {
@@ -195,8 +214,22 @@ impl Changes {
                 return Err("iterator collector needs represented scalar items".into());
             }
             if m.state.heap[&id].kind == "Array" {
+                // Preserve the initial prefix even on a zero-trip loop. A
+                // String already reachable through the Array must keep its
+                // shared identity, not a second private loop-carried buffer.
+                let prefix: Vec<_> = m.state.heap[&id].data.iter().map(|item| m.resolve(item)).collect();
+                for item in &prefix {
+                    if !expr::types(item).is_some_and(|types| types.subset(items)) {
+                        return Err("iterator collector needs a represented initial element".into());
+                    }
+                    if let Value::Dynamic { id, types: Types::BYTES } = item {
+                        self.slots.remove(&Location::Buffer(*id));
+                    }
+                    crate::runtime_hashes::mark_escape(m, item);
+                    crate::heap_strings::store(m, crate::heap_strings::Slot::Array, item);
+                }
                 let (event, array) = collection_slot(m, Types::ARRAY, Some(items));
-                allocations.push(Allocation::Array { event, items: vec![], frozen: false });
+                allocations.push(Allocation::Array { event, items: prefix, frozen: false });
                 carry.arrays.push(array.clone());
                 m.expressions.borrow_mut().set_heap_regions(&array, crate::heap_regions::Regions::writable_array(items));
                 m.state.runtime_arrays.insert(id, array);
@@ -415,7 +448,7 @@ impl Carry {
             if !expr::types(&value).is_some_and(|ty| ty.subset(domain.types))
                 || domain.encoding.is_some_and(|enc| m.expressions.borrow().encoding(&value) != Some(enc))
                 || (value != Value::Nil && live::shape(&m.expressions.borrow(), &value) != domain.shape)
-                || state.aliases.contains_key(&value)
+                || !unchanged_operand(state, &value)
             {
                 return Err("iterator state escapes its carried domain".into());
             }

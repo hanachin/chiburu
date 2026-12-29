@@ -257,7 +257,7 @@ impl Slots {
                 }
             }
             Snapshot { event, value, .. } => { self.event(event)?; self.value(value)?; }
-            EachArray { event, .. } | EachValue { event, .. } | EachCursor { event } | EachHash { event, .. } =>
+            EachArray { event, .. } | EachValue { event, .. } | EachCursor { event, .. } | EachHash { event, .. } =>
                 *event = self.slot(*event)?,
             IterationIndex { parameter, array } => {
                 *parameter = self.slot(*parameter)?;
@@ -326,7 +326,7 @@ impl Slots {
                 *event = crate::return_region::native_event(self.callee(owner)?, node).ok()?;
             }
             HashShiftSlot { event, .. } | NativeValue { event, .. } | HostSlot { event, .. } | HandlerValue { event, .. } | CollectionSlot { event, .. }
-            | HashReadSlot { event, .. } | Clock { event } => self.event(event)?,
+            | ScannerCount { event } | HashReadSlot { event, .. } | Clock { event } => self.event(event)?,
             AddressText(_) | TextParameter(_) => return None,
         }
         Some(())
@@ -674,7 +674,7 @@ mod tests {
         assert_eq!(retained, block(10, 9));
         let mut iter = ArrayEach {
             array: item(3), hash_input: false, shared_array_input: false, reverse: false,
-            map_in_place: false, input_start: None, hash: None, collect: true, shared_output: false,
+            map_in_place: false, indexed: false, input_start: None, hash: None, collect: true, shared_output: false,
             parameter: ExprId(4), root: NodeId(0),
             nodes: vec![EachNode::Advance { append: Some(item(5)), cursor: None }],
         };

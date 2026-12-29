@@ -119,6 +119,7 @@ pub enum PureOp {
     MatchLastGroup,
     StringDeleteEdge { suffix: bool },
     StringSplitLimit,
+    StringLines { chomp: bool },
     Sha256Hex,
     Base64Encode { line: u32, mode: u8 },
     Base64Decode { mode: u8 },
@@ -189,6 +190,7 @@ pub enum Iteration {
     MapLive(ExprId),
     Compact,
     ReverseReturn,
+    FindPosition { first: u32 },
     Select,
     Reject,
     Any,
@@ -627,7 +629,8 @@ pub enum Expr {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pair: Option<PairShape>,
     },
-    EachCursor { event: ExprId },
+    EachCursor { event: ExprId, indexed: bool },
+    ScannerCount { event: u32 },
     EachHash {
         event: ExprId,
         // Loop slots can wrap an existing Hash. Only an allocating
@@ -954,7 +957,7 @@ impl Expr {
             | Self::HostSlot { .. }
             | Self::EachArray { .. }
             | Self::EachHash { .. }
-            | Self::EachCursor { .. }
+            | Self::EachCursor { .. } | Self::ScannerCount { .. }
             | Self::HashReadSlot { .. } | Self::HashShiftSlot { .. }
             // A captured value only reads its event slot at execution time.
             // The source expression remains available for type/encoding proofs.
@@ -1573,7 +1576,7 @@ impl Expressions {
                 | PureOp::StringScrub | PureOp::StringSuccessor
                 | PureOp::MatchPrefix | PureOp::MatchSuffix | PureOp::MatchLastGroup
                 | PureOp::StringDeleteEdge { .. }
-                | PureOp::StringSplitLimit
+                | PureOp::StringSplitLimit | PureOp::StringLines { .. }
                 | PureOp::Sha256Hex
                 | PureOp::Base64Encode { .. }
                 | PureOp::Base64Decode { .. }
@@ -2147,6 +2150,7 @@ impl Expressions {
             return false;
         };
         match &self.nodes[id.0 as usize] {
+            Expr::Apply { op: PureOp::StringLines { .. }, args } => self.known_valid(&args[0]),
             Expr::StringUnits { value, mode } =>
                 *mode != StringUnitKind::Character || self.known_valid(value),
             Expr::Split { .. } | Expr::SplitFields { .. } | Expr::TextLoop { .. }
@@ -2240,6 +2244,19 @@ impl Expressions {
     }
     /// A successful regexp search contains the full match at slot zero.
     /// Other captures may be absent. Each participating span has two offsets.
+    /// Lower bound for a position known to lie in this exact Array
+    /// version. A search result only has this property on its Integer arm.
+    pub(crate) fn array_position(&self, array: &Value, index: &Value) -> Option<u32> {
+        let Value::Dynamic { id, types: Types::INT } = index else { return None };
+        match &self.nodes[id.0 as usize] {
+            Expr::IterationIndex { array: rows, .. }
+                if matches!(array, Value::Dynamic { id, .. } if id == rows) => Some(0),
+            Expr::Iterate { array: rows, mode: Iteration::FindPosition { first }, .. }
+                if rows == array => Some(*first),
+            _ => None,
+        }
+    }
+
     pub(crate) fn span_element(&self, array: &Value, index: &Value) -> Option<Types> {
         let i = index.small().ok()?;
         if i == 0 && self.is_span_list(array) {
@@ -2297,7 +2314,7 @@ impl Expressions {
                 self.element_pair(&args[0]).map(|[left, right]| join_element_types(left, right)),
             Expr::Apply { op: PureOp::UnpackIntegers { .. }, .. } =>
                 Some((Types::INT.union(Types::NIL), None)),
-            Expr::Apply { op: PureOp::StringSplitLimit, args } =>
+            Expr::Apply { op: PureOp::StringSplitLimit | PureOp::StringLines { .. }, args } =>
                 Some((Types::BYTES, self.encoding(&args[0]))),
             Expr::StringUnits { value, mode: StringUnitKind::Character } =>
                 Some((Types::BYTES, self.encoding(value))),

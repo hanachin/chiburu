@@ -1518,6 +1518,16 @@ pub(crate) fn array_send(
         ));
         return Err(Failure::Ruby(Value::error_with_message("ArgumentError", message)));
     }
+    if name == "each_with_index" && args.is_empty() {
+        verify(m, "Array", name, implicit)?;
+        if *block == Value::Nil {
+            verify(m, "Array", "to_enum", true)?;
+            return crate::iteration::wrap(m, receiver.clone(), name, vec![], destination);
+        }
+        if matches!(block, Value::Block { .. }) {
+            return crate::host_each::indexed(m, array, receiver.clone(), block, false, destination).map(Some);
+        }
+    }
     if let Some(step) = crate::arrays::scan_shared(
         m, array.clone(), name, args, block, implicit, destination,
     )? {

@@ -30,6 +30,14 @@ The [build](mruby.md) uses the Prism version of `mrbc` from mruby 4.1.1. Initial
 | Paths | `File.join` combines path components and nested arrays using `/` without accessing the filesystem. For example, `File.join(["/blog/", "/posts"])` returns `"/blog/posts"`. A NUL byte or recursive array raises `ArgumentError`. |
 | Strings | UTF-8 rejects overlong forms, surrogates and values above U+10FFFF. `scrub` replaces each malformed subpart. For example, `"\xe3\x81".scrub('?')` returns `"?"` and `"\xc0\xaf".scrub('?')` returns `"??"`. Binary strings retain their bytes. |
 
+For a runtime String, `lines` and the block forms of `lines` and `each_line` support a separator and `chomp:` value known at build time. The default separator keeps LF and CRLF unless chomped. An empty separator selects paragraph mode. The Wasm loop builds the records before yielding, so an early `break` still incurs the cost of splitting the entire input.
+
+An encoding name known during analysis, such as `text.encode("UTF-8")`, selects the same conversion as the corresponding Encoding object. Encoding a UTF-8 String as UTF-8 returns an independent copy. On valid UTF-8, `gsub` and `gsub!` can match a finite set of nonempty ASCII strings with a fixed ASCII replacement. For example, `copy.gsub!(/\r\n?/, "\n")` normalizes both CRLF and lone CR without splitting multibyte characters.
+
+Ranges created during initialization retain both endpoints and the end exclusion flag. In an index search such as `(1...rows.length).find { |i| rows[i].strip == "---" }`, Wasm stops at the first match when the lower bound is a known nonnegative integer and analysis proves the predicate has no observable effects or exceptions. The position after a match is a valid slice boundary for that same array version.
+
+After initialization, `require` returns `false` for a statically known feature that resolves on the load path to a Ruby file already loaded during initialization. This also covers a file first loaded by `require_relative`. Wasm does not load files from the runtime filesystem.
+
 `String#succ` and `next` propagate carries across Unicode letters and digits. For example, `"a-z".succ` returns `"b-a"`, `"９".succ` returns `"１０"`, and `"\xff\xff".b.succ.bytes` returns `[1, 0, 0]`. The block form of `scrub` works when analysis can isolate the invalid byte sequences. See the [string architecture](strings.md).
 
 Prism accepts calls such as `f(value, &nil)` to pass no block. Declaring a parameter as in `def f(value, &nil)`, formerly accepted by mruby 4.0, is a syntax error. To reject blocks, take `&block` and check it explicitly.
@@ -37,6 +45,8 @@ Prism accepts calls such as `f(value, &nil)` to pass no block. Declaring a param
 Chiburu has no Ractor support and ignores the `shareable_constant_value` magic comment. Use `freeze` explicitly on values that need to be frozen.
 
 Regular expressions use Chiburu’s `Regexp` and `MatchData` with CRuby as the reference. When `mrbc` compiles `$1` or `$&` to a method call on `$~`, the call reads Chiburu’s saved match. The Wasm module does not include mruby’s regexp engine or promise its full feature set.
+
+`Regexp.escape` and `Regexp.quote` can quote runtime text. With a dynamic pattern and fixed flags, `Regexp.new` and `Regexp.compile` validate the pattern at construction, even when no match follows. Keep the generated `regexp.mjs` next to `app.mjs` when present. A call such as `Regexp.compile(pattern).match?(text)` can compile even when reading the pattern’s named captures would require metadata unavailable during analysis.
 
 The development interpreter and the Edge runtime expose different APIs. Requests have no bindings to the build machine’s environment, processes or signals through `mruby-env`, `mruby-process` or `mruby-signal`. The runtime also excludes `IO.pipe`, `Task::Queue` and the optional `mruby-string-bitops` extension. The guest’s `RUBY_VERSION` describes the CRuby compatibility target. Use the toolchain to identify the compiler version.
 
@@ -243,6 +253,6 @@ The earlier public release runs RITE using a Rust VM and reports its own selecte
 
 ## StringScanner in static AOT
 
-After `require 'strscan'`, a `StringScanner` created during a request keeps the original string reference, byte position, and capture ranges in Wasm. `scan` and `skip` advance the position on a successful match. `check` and `match?` preserve it. All four update the last match. The implementation also supports `scan_until`, numbered captures via `[]`, `pos`, `pos=`, `peek`, `getch`, `get_byte`, `reset`, and `string=`.
+After `require 'strscan'`, a `StringScanner` created during a request keeps the original string reference, byte position, and capture ranges in Wasm. `scan` and `skip` advance the position on a successful match. `check` and `match?` preserve it. All four update the last match. The implementation also supports `scan_until`, numbered captures via `[]`, `pos`, `pos=`, `peek`, `getch`, `get_byte`, `reset`, and `string=`. A subclass can call `super(text)` from `initialize` and keep its own Ruby instance variables alongside the scanner state.
 
-String patterns match bytes. Regular expression literals can use character classes, alternatives selectable by the first byte, repetitions, and up to eight numbered capture groups. Named captures, backreferences, and patterns requiring backtracking are outside the supported scope. For non-ASCII bytes or case-insensitive byte matching, the compiler checks that the input is binary or ASCII-only.
+String patterns match bytes. Wasm handles regular expression literals with character classes, alternatives selectable by the first byte, repetitions and up to eight numbered capture groups using a table. For patterns outside this subset, including atomic groups, the host can search supported text subjects and return byte ranges to Wasm. The search uses the suffix at the scanner position by default. With `fixed_anchor: true` it keeps the original subject and starts at the current offset. Captures are accessed by number. For non-ASCII bytes or case-insensitive byte matching, the compiler checks that the input is binary or ASCII-only.

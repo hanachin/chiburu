@@ -83,6 +83,7 @@ pub struct ArrayEach {
     pub shared_array_input: bool,
     pub reverse: bool,
     pub map_in_place: bool,
+    pub indexed: bool,
     pub input_start: Option<Value>,
     pub hash: Option<HashInitializer>,
     pub collect: bool,

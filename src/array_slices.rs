@@ -171,6 +171,16 @@ fn bound(m: &Machine, value: &Value) -> Result<(i128, i128), Failure> {
         .ok_or_else(|| "runtime Array slice requires a bounded Integer position or count".into())
 }
 
+// A found index and the position immediately following it are both
+// legal slice boundaries, including the empty suffix at the array end.
+fn valid_boundary(m: &Machine, array: &Value, position: &Value) -> bool {
+    let arena = m.expressions.borrow();
+    if arena.array_position(array, position).is_some() { return true; }
+    let Value::Dynamic { id, types: Types::INT } = position else { return false };
+    matches!(&arena.nodes[id.0 as usize], Expr::Apply { op: PureOp::Add, args }
+        if arena.array_position(array, &args[0]).is_some() && args[1].small() == Ok(1))
+}
+
 fn normalize(m: &Machine, raw: &Value, size: Value) -> Result<Value, Failure> {
     let (low, high) = bound(m, raw)?;
     if low >= 0 {
@@ -285,7 +295,8 @@ fn slice(
         start = normalize(m, &start, size.clone())?;
     }
     if !edit {
-        return returning(m, window(m, array, start, count, true), destination);
+        let present = range && valid_boundary(m, array, &start);
+        return returning(m, window(m, array, start, count, !present), destination);
     }
     for test in [
         nonnegative(m, &start),
@@ -496,13 +507,16 @@ impl Range {
         let zero = Value::int(0);
         let start = if self.start == Value::Nil {
             zero.clone()
+        } else if valid_boundary(m, array, &self.start) {
+            self.start.clone()
         } else {
             normalize(m, &self.start, size.clone())?
         };
         let end = if self.end == Value::Nil {
             size
         } else {
-            let end = normalize(m, &self.end, size)?;
+            let end = if valid_boundary(m, array, &self.end) { self.end.clone() }
+                else { normalize(m, &self.end, size)? };
             if self.exclusive { end } else { op(m, PureOp::Add, end, Value::int(1), Types::INT) }
         };
         let count = op(m, PureOp::Subtract, end, start.clone(), Types::INT);

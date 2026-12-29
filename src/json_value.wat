@@ -26,6 +26,13 @@
    (if (local.get $p)(then (i32.store8 (local.get $p)(i32.const 5))))
    ;; JSON_WRITE_TEXT
    (return (i32.add (local.get $count)(i32.const 5))(i32.add (local.get $count)(i32.const 5)))))
+  ;; A shared Array (8) wraps the same persistent stack (7) used by a
+  ;; private collector. Both are Arrays on the wire. Read the stack in
+  ;; insertion order via array_dense below, without changing the wrapper.
+  (if (i32.eq (local.get $tag)(i32.const 8))(then
+   (local.set $v (i32.load offset=8 (local.get $v)))
+   (local.set $tag (i32.const 7))))
+  (if (i32.eq (local.get $tag)(i32.const 7))(then (local.set $tag (i32.const 4))))
   (br_if $bad (i32.and (i32.ne (local.get $tag)(i32.const 4))(i32.ne (local.get $tag)(i32.const 5))))
   (br_if $bad (i32.gt_u (local.get $count)(i32.const 4096)))
   (if (local.get $p)(then

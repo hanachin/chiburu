@@ -22,6 +22,11 @@ namespace :check do
     sh ENV.fetch('RUBY', RbConfig.ruby), File.join(RackRelease::ROOT, 'tests', 'incremental_build_test.rb')
   end
 
+  desc "Compile and invoke synchronous Ruby string exports"
+  task string_export: :compiler do
+    sh RbConfig.ruby, File.join(RackRelease::ROOT, "tests", "string_export_test.rb")
+  end
+
   desc 'Check reachable constant reads and selected autoloads against the Wasm release'
   task autoload: :compiler do
     sh ENV.fetch('RUBY', RbConfig.ruby), File.join(RackRelease::ROOT, 'tests', 'autoload_reachability_test.rb')
@@ -158,6 +163,7 @@ namespace :check do
     node = ENV.fetch('NODE', 'node')
     ruby = {'RUBY' => RbConfig.ruby}
     sh node, File.join(RackRelease::ROOT, 'compiler/ruby/host/tests/decoder-views.mjs')
+    sh node, File.join(RackRelease::ROOT, 'compiler/ruby/host/tests/regexp-metadata.mjs')
     strings = File.join(__dir__, 'js-strings')
     joins = File.join(__dir__, 'string-return-join')
     Dir.mktmpdir('chiburu-host-strings-') do |directory|

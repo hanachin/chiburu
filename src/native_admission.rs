@@ -765,7 +765,7 @@ mod tests {
                     iteration: Rc::new(crate::plan::ArrayEach {
                         array: Value::Nil, hash_input: false, shared_array_input: false, reverse: false,
                         map_in_place: false,
-                        input_start: None, hash: None, collect: false,
+                        indexed: false, input_start: None, hash: None, collect: false,
                         shared_output: false, parameter: crate::ids::ExprId(0), root: NodeId(0),
                         nodes: vec![EachNode::Hash {
                             action: (Action::NativeCall {

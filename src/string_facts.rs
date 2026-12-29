@@ -236,6 +236,13 @@ impl Expressions {
                     Facts(Facts::new(self.encoding(current), ANY).0 & RUBY_VALID),
                 Expr::Apply { op: PureOp::CharSlice | PureOp::StringReverse | PureOp::UnicodeCase { .. }, args } =>
                     input(&args[0])?.transform(Transform::Characters),
+                // An entire UTF-8 edge can only end or start at a character
+                // boundary. ASCII replacements cannot split multibyte text.
+                Expr::Apply { op: PureOp::StringDeleteEdge { .. }, args } if input(&args[1])?.utf8() =>
+                    input(&args[0])?.transform(Transform::PreserveUtf8),
+                Expr::Substitute { value, pattern, replacement, .. }
+                    if input(pattern)?.ascii() && input(replacement)?.ascii() =>
+                    input(value)?.transform(Transform::PreserveUtf8),
                 Expr::Apply { op: PureOp::Slice | PureOp::ByteSliceOne | PureOp::StringDeleteEdge { .. }, args } =>
                     input(&args[0])?.transform(Transform::Bytes),
                 Expr::Apply { op: PureOp::StringRepeat | PureOp::Strip | PureOp::LStrip | PureOp::RStrip

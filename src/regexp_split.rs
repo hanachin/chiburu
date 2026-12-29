@@ -112,7 +112,7 @@ impl SplitYield {
             return crate::arrays::returning(m, self.receiver, destination)?
                 .ok_or("empty split continuation".into());
         }
-        crate::host_each::analyze_split(m, fields, &self.block, self.receiver, destination)
+        crate::host_each::analyze_string_parts(m, "String#split", fields, &self.block, self.receiver, destination)
     }
 }
 

@@ -1,5 +1,5 @@
 ;; A scanner owns a string reference, byte cursor, capture count and anchor flag,
-;; followed by nine pairs of byte offsets. A zero capture count denotes failure.
+;; followed by nine inline pairs of byte offsets. Larger matches use a separate vector. A zero capture count denotes failure.
 (func $scanner_new (param $s i32)(param $fixed i32)(result i32)
  (local $p i32)
  (local.set $p (call $alloc (i32.const 88)))
@@ -27,6 +27,8 @@
  (if (i64.lt_s (local.get $index)(i64.const 0))(then (local.set $index (i64.add (local.get $index)(local.get $count)))))
  (if (i64.ge_u (local.get $index)(local.get $count))(then (return (i32.const 0))))
  (local.set $pair (i32.add (local.get $p)(i32.shl (i32.wrap_i64 (local.get $index))(i32.const 3))))
+ (if (i64.gt_u (local.get $count)(i64.const 9))(then
+  (local.set $pair (i32.add (i32.load offset=24 (local.get $p))(i32.shl (i32.wrap_i64 (local.get $index))(i32.const 3))))))
  (local.set $a (i32.load offset=16 (local.get $pair)))
  (if (i32.eq (local.get $a)(i32.const -1))(then (return (i32.const 0))))
  (call $byteslice (i32.load (local.get $p))(i64.extend_i32_u (local.get $a))

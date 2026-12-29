@@ -328,7 +328,7 @@ mod tests {
         let (_, saved) = formal(&plan);
         let iteration = ArrayEach {
             array: Value::Local(12), hash_input: false, shared_array_input: false,
-            reverse: false, map_in_place: false, input_start: None, hash: None,
+            reverse: false, map_in_place: false, indexed: false, input_start: None, hash: None,
             collect: false, shared_output: false, parameter, root: NodeId(0),
             nodes: vec![EachNode::Stop { index: 0, value: Some(saved.clone()), append: None, cursor: None }],
         };

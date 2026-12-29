@@ -45,7 +45,7 @@ pub(crate) fn scalar_method(value: &Value, name: &str) -> bool {
     }
 }
 
-fn wrap(m: &mut Machine, target: Value, method: &str, args: Vec<Value>, dest: usize) -> Result<Option<Step>, Failure> {
+pub(crate) fn wrap(m: &mut Machine, target: Value, method: &str, args: Vec<Value>, dest: usize) -> Result<Option<Step>, Failure> {
     let value = allocate(m, vec![target, Value::Symbol(method.into()), Value::Sequence(args.into())]);
     returning(m, value, dest)
 }
@@ -156,6 +156,17 @@ pub(crate) fn send(m: &mut Machine, receiver: &Value, owner: &str, name: &str,
     }
     let object = m.state.object(receiver).ok();
     if let Some(object) = object.filter(|o| o.kind == "MethodEnumerator") {
+        if matches!(name, "map" | "collect") && args.is_empty() && matches!(block, Value::Block { .. }) {
+            if let [target, Value::Symbol(selector), Value::Sequence(stored)] = object.data.as_slice() {
+                if selector.as_ref() == "each_with_index" && stored.is_empty() {
+                    if let Some(array) = crate::runtime_hashes::shared_array(m, target) {
+                        verify(m, owner, name, implicit)?;
+                        verify(m, owner, "each", false)?;
+                        return crate::host_each::indexed(m, array, Value::Nil, block, true, dest).map(Some);
+                    }
+                }
+            }
+        }
         if name.starts_with("__enum_") && m.stack.last().is_some_and(|frame| {
             frame.entry.as_deref().is_some_and(|entry| entry.starts_with("Enumerator#")
                 && m.world.snapshot["core_methods"][entry].as_u64() == Some(frame.record.id))

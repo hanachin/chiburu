@@ -109,19 +109,47 @@ pub(crate) fn send(
     } else {
         op
     };
+    // Keeping a known byte sequence lets subsequent conversions, including
+    // symbol lookup, run entirely during analysis. A shared mutable receiver
+    // must still take the in-place path below.
+    let literal = m.expressions.borrow().literal_content(receiver);
+    if let Some((mut bytes, mode)) = literal.filter(|(bytes, _)| {
+        bytes.is_ascii() && (!mutating || !string_mutability::shared(m, receiver))
+    }) {
+        let original = mutating.then(|| bytes.clone());
+        if case {
+            map_ascii_case(&op, &mut bytes).expect("known ASCII case conversion");
+        } else {
+            // Ruby treats NUL as padding only on the right.
+            let space = |b: &u8| matches!(*b, b'\t'..=b'\r' | b' ');
+            if op != PureOp::LStrip {
+                while bytes.last().is_some_and(|b| *b == 0 || space(b)) {
+                    bytes.pop();
+                }
+            }
+            if op != PureOp::RStrip {
+                let start = bytes.iter().take_while(|b| space(b)).count();
+                bytes.drain(..start);
+            }
+        }
+        if original.as_ref() == Some(&bytes) {
+            return returning(m, Value::Nil, destination);
+        }
+        let mut arena = m.expressions.borrow_mut();
+        let copy = arena.fresh_copy(Value::Bytes(bytes.into()));
+        let result = if mode == Encoding::Utf8 { copy } else { arena.encoded(copy, mode, Types::BYTES) };
+        drop(arena);
+        if mutating {
+            m.replace_string_alias(receiver, result.clone())?;
+        }
+        return returning(m, result, destination);
+    }
     if !mutating {
         // ASCII case mapping preserves the runtime tag. Its output bytes
         // are known even when the tag belongs to a borrowed String.
         let text = if case { crate::request_environment::known_ascii(m, receiver) } else { None };
         let mut arena = m.expressions.borrow_mut();
-        let literal = if case { arena.literal_content(receiver) } else { None };
-        let result = if let Some((mut bytes, mode)) = literal.filter(|(bytes, _)| bytes.is_ascii()) {
-            map_ascii_case(&op, &mut bytes).expect("known ASCII case conversion");
-            let copy = arena.fresh_copy(Value::Bytes(bytes.into()));
-            if mode == Encoding::Utf8 { copy } else { arena.encoded(copy, mode, Types::BYTES) }
-        } else {
-            arena.apply(op.clone(), vec![receiver.clone()], Types::BYTES)
-        };
+        let result = arena.apply(op.clone(), vec![receiver.clone()], Types::BYTES);
         drop(arena);
         if let Some(mut bytes) = text {
             map_ascii_case(&op, std::rc::Rc::make_mut(&mut bytes).as_mut_slice()).expect("known ASCII case conversion");

@@ -899,8 +899,10 @@ impl Expressions {
                 let Expr::Scan { bounds: Some((low, high)), .. } = self.nodes.get(id.0 as usize)? else { return None };
                 Some((*low as i128, *high as i128))
             }
-            Expr::IterationIndex { .. } => Some((0, MEMORY_LIMIT - 1)),
-            Expr::EachCursor { .. } => Some((0, 1_048_576)),
+            Expr::Iterate { mode: expr::Iteration::FindPosition { .. }, .. }
+            | Expr::IterationIndex { .. } => Some((0, MEMORY_LIMIT - 1)),
+            Expr::EachCursor { indexed: false, .. } => Some((0, 1_048_576)),
+            Expr::EachCursor { indexed: true, .. } | Expr::ScannerCount { .. } => Some((0, u32::MAX as i128)),
             Expr::StringOrdinal { .. } => Some((0, 0x1f_ffff)),
             Expr::AsciiStringOp { to: None, .. } | Expr::CharClassIndex { .. } | Expr::StringIndex { .. } | Expr::StringSearch { .. } => {
                 Some((0, MEMORY_LIMIT))

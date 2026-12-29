@@ -148,6 +148,7 @@ In WasmGC builds for JS, the generated JS holds constant Regexp patterns of at l
 
 | Boundary | Behavior |
 | --- | --- |
+| `Chiburu.export` | The [export adapter](../build/string_export.mjs) accepts a well-formed JS string and stores its reference and UTF-8 byte length in fresh RubyState for each call. It returns a JS reference directly or strictly decodes UTF-8 if only bytes are available. Inputs are limited to 1 MiB. Direct results bypass the service frame. |
 | Rack input | Well-formed JS text values can travel by reference. The [fixed field index](../src/js_request_fields.wat) stores their byte counts during validation. HTTP bodies and values supplied as bytes retain their original bytes. |
 | JSON, Cloudflare Access and D1 | Callers that accept references can receive [nested keys and values from JSON and Access](../runtime/host/json/value-tree.mjs) and D1 strings by reference. D1 BLOBs stay as bytes. |
 | Interpreting external input as text | Unknown bytes undergo strict decoding. Even an ASCII JSON input such as `"\ud800"` can produce an unpaired surrogate after parsing. The host rejects it before passing it as a WIT string. |

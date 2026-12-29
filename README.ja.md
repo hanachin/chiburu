@@ -20,6 +20,7 @@ Chiburu の名前は、沖縄の言葉で「頭」を意味する「チブルー
 - Rack で小さな Web アプリを作る。
 - Sinatra で JSON API や ERB を使ったページを書く。
 - Cloudflare D1 にデータを保存し、Cloudflare Access の認証情報を Ruby で読む。
+- ブラウザーや Node.js から、文字列を受け取って返す Ruby の処理を呼ぶ。
 
 ## 最初の Rack アプリ
 
@@ -58,6 +59,45 @@ JS
 `instantiate(wasm)` は必要に応じて WebAssembly JavaScript String Builtins を有効にします。コンパイル済みのモジュールを渡す場合は、[ホスト文字列のコンパイル設定](docs/development.ja.md#ホスト文字列)を使ってください。
 
 Cloudflare Workers で動かす場合は、[Hello を Cloudflare Workers に配備する](examples/hello/README.ja.md) を参照してください。
+
+## ブラウザーから Ruby を呼ぶ
+
+`Chiburu.export` でブロックに名前を付けると、生成した JS から同期的に呼び出せます。[WANI の例](examples/wani/app.rb)では HTML のエスケープ処理を公開します。
+
+```ruby
+require 'wani/core/safe_html'
+
+Chiburu.export(:escape) do |text|
+  Wani::Core::SafeHTML.escape(text)
+end
+```
+
+上の開発環境で、信頼できる [WANI のソース](https://github.com/ledsun/wani/tree/c91e657e67dd8b269a1033b0577ff88ccef42bc8) の `lib` を指定します。次のコマンドは同じメソッドを [Rack から呼ぶ版](examples/wani/rack.rb)もビルドし、両方の出力を CRuby と照合します。
+
+```sh
+ruby examples/wani/check.rb /path/to/wani/lib
+```
+
+[スライド分割の差分テスト](examples/wani/check_slides.rb)では、BOM と CRLF を正規化し、WANI の `front_matter` と `split_slides` を順に呼びます。設定、スライド本文、警告数、例外の有無を CRuby と照合します。フロントマターの JSON 数値と `time_limit * 60_000` などの計算結果は、符号付き 61 ビットの整数に限ります。Markdown から HTML への変換は含みません。WANI と依存する gem の `lib` を指定してください。`--bench` を付けると、初期化後の 1・10・50 枚の分割と JSON 生成にかかる時間も測定します。
+
+```sh
+ruby examples/wani/check_slides.rb /path/to/wani/lib /path/to/kramdown/lib /path/to/kramdown-parser-gfm/lib /path/to/rexml/lib /path/to/rouge/lib
+```
+
+`examples/wani/build/app/static/release/` の `app.mjs` と `app.wasm` を同じディレクトリで配信します。ブラウザーの ES モジュールから次のように呼べます。
+
+```js
+import {instantiate} from "./app.mjs";
+
+const bytes = await (await fetch(new URL("./app.wasm", import.meta.url))).arrayBuffer();
+const app = await instantiate(bytes);
+console.log(app.escape("<猫>")); // &lt;猫&gt;
+```
+
+- 1 回のビルドで公開できる入口は `Chiburu.run` または `Chiburu.export` の一つです。公開名は英字か `_` で始まる ASCII の英数字と `_` で指定します。`then` は予約名です。
+- WasmGC と JavaScript String Builtins が必要です。インスタンスは共有し、Ruby の状態は呼び出すたびに初期化時の状態から作ります。HTTP の環境やリクエストは不要です。
+- 入力は UTF-8 換算で 1 MiB までの JS 文字列です。単独のサロゲートや不正な UTF-8 の出力は `TypeError`、入力の長さ超過は `RangeError`、未捕捉の Ruby 例外は `Error` になります。
+- 静的 AOT で戻り値が `String` と判定できる処理が対象です。非同期のホスト呼び出しは使えません。
 
 ## 次に読むもの
 

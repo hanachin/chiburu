@@ -90,9 +90,16 @@ pub(crate) fn convert(
     if expr::types(receiver) != Some(Types::BYTES) {
         return Ok(None);
     }
-    let Some(target) = target_mode(m, target) else {
-        return Ok(None);
-    };
+    let mode = target_mode(m, target).or_else(|| {
+        // A literal encoding name selects the same conversion as the
+        // corresponding Encoding object. Leave force_encoding's coercion
+        // and user-defined name resolution to its Ruby implementation.
+        if name == "force_encoding" { return None; }
+        let bytes = m.expressions.borrow().literal_bytes(target)?;
+        ENCODINGS.iter().find_map(|(mode, _, label)|
+            bytes.eq_ignore_ascii_case(label.as_bytes()).then_some(*mode))
+    });
+    let Some(target) = mode else { return Ok(None) };
     saved(m, target)?;
     verify(m, "String", name, implicit)?;
     let mutating = name != "encode";

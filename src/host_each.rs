@@ -307,8 +307,9 @@ pub(crate) fn analyze(
         array, "Array#each", destination)
 }
 
-pub(crate) fn analyze_split(
+pub(crate) fn analyze_string_parts(
     m: &mut Machine,
+    method: &str,
     array: Value,
     block: &Value,
     receiver: Value,
@@ -324,7 +325,7 @@ pub(crate) fn analyze_split(
         None => captured_array(m, block)?,
     };
     analyze_loop(m, array, block, target, types, encoding, valid,
-        receiver, "String#split", destination)
+        receiver, method, destination)
 }
 
 pub(crate) fn analyze_input(
@@ -343,7 +344,7 @@ pub(crate) fn analyze_input(
     };
     each.iteration.input_start = Some(start);
     let position = m.expressions.borrow_mut().fresh(
-        Expr::EachCursor { event: each.iteration.parameter }, Types::INT,
+        Expr::EachCursor { event: each.iteration.parameter, indexed: false }, Types::INT,
     );
     m.state = crate::rack_input::set_position(&m.state, receiver, position)?;
     Ok(step)
@@ -428,6 +429,7 @@ enum Input {
     Local,
     Shared,
     YieldPairs,
+    Indexed,
 }
 
 // Host producers return the successfully decoded prefix and a possible
@@ -537,6 +539,21 @@ fn scalar_array_collector(
     arrays.then(crate::heap_regions::Regions::scalar_array_hash)
 }
 
+// Fuse a bound each_with_index producer with its consumer. An Array
+// enumerator observes the live length and yields two arguments, never a
+// materialized Array of pairs.
+pub(crate) fn indexed(
+    m: &mut Machine, array: Value, result: Value, block: &Value, mapping: bool, destination: usize,
+) -> R<Step> {
+    verify(m, "Array", "each_with_index", false)?;
+    verify(m, "Array", "each", false)?;
+    if mapping { verify(m, "Array", "<<", false)?; }
+    let types = crate::runtime_hashes::array_domain(m, &array);
+    let method = if mapping { "Array#map" } else { "Array#each" };
+    analyze_loop_with_storage(m, array, block, None, types, None, false, result,
+        method, destination, Input::Indexed, Default::default())
+}
+
 pub(crate) fn analyze_shared_array(
     m: &mut Machine, array: Value, block: &Value, receiver: &Value,
     method: &str, destination: usize,
@@ -601,6 +618,7 @@ fn analyze_loop_with_storage(
     let reverse = shared_array_input && method == "Array#reverse_each";
     let map_in_place = matches!(method, "Array#map!" | "Array#collect!");
     let input_lines = method == "Host::Rack::Input#each";
+    let string_parts = matches!(method, "String#split" | "String#lines" | "String#each_line");
     let mapping = matches!(method, "Array#map" | "Array#collect");
     let block_map = mapping && matches!(block, Value::Block { .. });
     let first_native_loop = m.array_callback_depth == 1
@@ -620,7 +638,7 @@ fn analyze_loop_with_storage(
         verify(m, owner, name, implicit)?;
     }
     let forwarded_input_block = input_lines && !matches!(block, Value::Block { .. });
-    let (rid, receiver) = if mapping {
+    let (rid, receiver) = if mapping && input != Input::Indexed {
         let rid = m.world.snapshot["core_methods"][method].as_u64()
             .ok_or("canonical Method map iterator missing")?;
         (rid, array.clone())
@@ -808,7 +826,7 @@ fn analyze_loop_with_storage(
         let (mut argument, input_position) = if input_lines {
             let mut arena = m.expressions.borrow_mut();
             let line = arena.fresh_copy(argument);
-            let position = arena.fresh(Expr::EachCursor { event: parameter }, Types::INT);
+            let position = arena.fresh(Expr::EachCursor { event: parameter, indexed: false }, Types::INT);
             drop(arena);
             child.state = crate::rack_input::set_position(&child.state, &result, position.clone())?;
             (line, Some(position))
@@ -822,11 +840,14 @@ fn analyze_loop_with_storage(
             }
         }
         let snapshot = carry.enter(&mut child, &mut argument)?;
-        let wrapper = mapping || forwarded_input_block;
+        let wrapper = (mapping && input != Input::Indexed) || forwarded_input_block;
         // A producer yielding k, v supplies two arguments even to a
         // single-argument block. Bind both reads at the start of the
         // iteration, as for destructuring a shared pair in Array#each.
-        let args = if input == Input::YieldPairs {
+        let args = if input == Input::Indexed {
+            let index = m.expressions.borrow_mut().fresh(Expr::EachCursor { event: parameter, indexed: true }, Types::INT);
+            vec![argument.clone(), index]
+        } else if input == Input::YieldPairs {
             let (values, reads) = crate::runtime_hashes::destructure(&mut child, argument.clone(), 2);
             pair_binding = Some((values.clone(), reads));
             values
@@ -861,15 +882,29 @@ fn analyze_loop_with_storage(
         }
         Ok::<_, Failure>((crate::symbolic::analyze(child)?, entry, input_position, snapshot))
     };
-    // Object iteration enters the ordered path directly. Its first
-    // analysis discovers the locations that may carry references.
+    // Object and String iterators enter the ordered path directly. The
+    // first analysis discovers locals that carry state between yields.
     let mut inputs = (child, argument, receiver);
     let (mut plan, entry, input_position, snapshot) = loop {
-        let retry = (carry.has_fields() || input_type == Types::INSTANCE).then(|| inputs.clone());
+        let retry = (carry.has_fields() || input_type == Types::INSTANCE || string_parts).then(|| inputs.clone());
         let outer_scope = m.expressions.borrow_mut().scope.replace(parameter);
-        let result = analyze(m, inputs.0, inputs.1, inputs.2, &carry);
+        let analysis = analyze(m, inputs.0, inputs.1, inputs.2, &carry);
         m.expressions.borrow_mut().scope = outer_scope;
-        let result = result?;
+        let attempt = analysis?;
+        // String producers skip Array's callback summary. If a pre-populated
+        // collector grew on this trip, promote its prefix before analyzing
+        // subsequent trips, just as for text.lines.each.
+        if string_parts && target.is_none() && carry.before.is_empty() {
+            let mut changes = Changes::default();
+            changes.observe(m, &attempt.1, &attempt.0, Some(parameter));
+            if changes.has_collections() {
+                m.nested_analysis_visits += attempt.0.instruction_visits;
+                let prepared = changes.prepare(m)?;
+                return analyze_loop_with_storage(m, array, block, target, input_type, encoding,
+                    valid, result, method, destination, input, prepared);
+            }
+        }
+        let result = attempt;
         let Some(original) = retry else { break result };
         if !carry.widen(m, &result.1, &result.0)? { break result; }
         m.nested_analysis_visits += result.0.instruction_visits;
@@ -1263,11 +1298,15 @@ fn analyze_loop_with_storage(
                                 .instructions
                                 .iter()
                                 .filter(|ins| ins.op == Opcode::BlockCall);
-                            let pc = sites
-                                .next()
-                                .filter(|_| sites.next().is_none())
-                                .ok_or("iterator yield site")?
-                                .pc;
+                            // The line iterator has several yield sites
+                            // (and lines forwards through a nested block).
+                            // Its native loop represents one method call.
+                            let pc = if matches!(method, "String#lines" | "String#each_line") {
+                                0
+                            } else {
+                                sites.next().filter(|_| sites.next().is_none())
+                                    .ok_or("iterator yield site")?.pc
+                            };
                             frames.push(crate::backtrace_values::frame_text(
                                 m, rid, pc, Some(method),
                             )?);
@@ -1298,7 +1337,14 @@ fn analyze_loop_with_storage(
                         } else { crate::backtrace_values::allocate(m, frames)? };
                         let fresh_message = {
                             let arena = m.expressions.borrow();
-                            private_string(&arena, &message, first_expression, &public, 0)
+                            // A diagnostic may select a literal based on the
+                            // current element. Save the selected text at the
+                            // throw site, before the loop operands disappear.
+                            let literal_choice = matches!(message.as_ref(), Value::Dynamic { id, .. }
+                                if matches!(&arena.nodes[id.0 as usize], Expr::Select {
+                                    yes: Value::Bytes(_), no: Value::Bytes(_), ..
+                                }));
+                            (literal_choice || private_string(&arena, &message, first_expression, &public, 0))
                                 && !crate::return_region::frozen_result(
                                     &arena,
                                     &message,
@@ -1381,7 +1427,7 @@ fn analyze_loop_with_storage(
                     }
                     (Completion::Control(Value::Transfer { kind, target, value }), buffer)
                         if kind.as_ref() == "break" && target.as_ref() == block
-                            && (method == "String#split" || hash_input || shared_array_input || input_lines
+                            && (string_parts || hash_input || shared_array_input || input_lines
                                 || m.stack.last().is_some_and(|caller|
                                     crate::proc_support::break_target(&caller.frame, block, &target))) =>
                     {
@@ -1434,7 +1480,7 @@ fn analyze_loop_with_storage(
         }
     }
     nodes.extend(captured_stops);
-    if target.is_some() && !hash && !append_seen && method != "String#split" {
+    if target.is_some() && !hash && !append_seen && !string_parts {
         return Err("effectful iterator collector never appends".into());
     }
     if let Some(backref) = backref.filter(|_| backref_changed) {
@@ -1519,6 +1565,7 @@ fn analyze_loop_with_storage(
             shared_array_input,
             reverse,
             map_in_place,
+            indexed: input == Input::Indexed,
             input_start: None,
             hash: initializer,
             collect: mapping || hash || (target.is_some() && append_seen),

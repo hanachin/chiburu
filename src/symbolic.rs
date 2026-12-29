@@ -1818,7 +1818,18 @@ pub(crate) fn analyze_work(
                         let mut split_step = None;
                         let mut ruby_argument_error = None;
                         let mut after_pairs = None;
+                        let mut after_scanner = None;
                         match continuation.map(|value| *value) {
+                            Some(crate::host::ContinueWith::Scanner { before, after, result }) => {
+                                let next = plan.push(placeholder());
+                                plan.nodes[slot.0 as usize] = Node::IteratorHash { action: before.into(), next };
+                                slot = next;
+                                success.reload()?;
+                                let frame = success.stack.last_mut().ok_or("scanner continuation")?;
+                                frame.registers[destination] = result;
+                                frame.pc += 1;
+                                after_scanner = Some(after);
+                            }
                             Some(crate::host::ContinueWith::Call(next)) => success.enter(next)?,
                             Some(crate::host::ContinueWith::Host(next)) => next_host = Some(next),
                             Some(crate::host::ContinueWith::YieldPairs { block, invalid, invalid_class, .. }) => {
@@ -1994,6 +2005,11 @@ pub(crate) fn analyze_work(
                             }
                             resume_effect(&mut success, plan, schedule.boundaries());
                             work.push((yes, success));
+                        } else if let Some(action) = after_scanner {
+                            let next = plan.push(placeholder());
+                            plan.nodes[y.0 as usize] = Node::IteratorHash { action: action.into(), next };
+                            resume_effect(&mut success, plan, schedule.boundaries());
+                            work.push((next, success));
                         } else if let Some(invalid) = after_pairs {
                             schedule_after_each(plan, &mut work, y, root, success, invalid,
                                 (Value::Nil, destination), forks, &mut region, &unwind)?;

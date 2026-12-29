@@ -42,6 +42,42 @@ pub(crate) fn initialize(
     returning(m, receiver.clone(), destination)?.ok_or_else(|| "Range initialization continuation".into())
 }
 
+/// A nonnegative half-open range ending at this exact array snapshot's
+/// length enumerates valid positions. Keep the predicate in the loop so
+/// that only the prefix through the first truthy result is evaluated.
+pub(crate) fn find_position(
+    m: &mut Machine, receiver: &Value, block: &Value, destination: usize,
+) -> Result<Option<Step>, Failure> {
+    use expr::{Expr, Iteration, PureOp};
+    if !matches!(block, Value::Block { .. }) { return Ok(None); }
+    let [start, Value::Dynamic { id, .. }, Value::Bool(true)] = fields(m, receiver)? else {
+        return Ok(None);
+    };
+    let Some(first) = start.small().ok().and_then(|n| u32::try_from(n).ok()) else { return Ok(None) };
+    let (rows, array, element, encoding, valid) = {
+        let arena = m.expressions.borrow();
+        let Expr::Apply { op: PureOp::ByteSize, args } = &arena.nodes[id.0 as usize] else { return Ok(None) };
+        let [rows @ Value::Dynamic { id, types: Types::ARRAY }] = args.as_slice() else { return Ok(None) };
+        let Some((element, encoding)) = arena.element(rows) else { return Ok(None) };
+        (rows.clone(), *id, element, encoding, arena.element_valid(rows))
+    };
+    verify(m, "Range", "each", false)?;
+    for selector in ["succ", "<", "==", "+", "respond_to?"] {
+        verify(m, "Integer", selector, false)?;
+    }
+    let (parameter, _) = crate::arrays::iteration_formal(m, &rows, element, encoding, valid);
+    let cursor = m.expressions.borrow_mut().intern(Expr::IterationIndex { parameter, array }, Types::INT);
+    let mut visits = 0;
+    let entry = m.state.clone();
+    let Some(body) = crate::arrays::total_callback(m, &entry, block, &[cursor], Some(parameter), &mut visits)
+        else { return Ok(None) };
+    m.nested_analysis_visits += visits;
+    let value = m.expressions.borrow_mut().intern(Expr::Iterate {
+        array: rows, parameter, body, guard: None, mode: Iteration::FindPosition { first },
+    }, Types::INT.union(Types::NIL));
+    returning(m, value, destination)
+}
+
 pub(crate) fn splat(m: &mut Machine, value: &Value) -> Result<Option<Vec<Value>>, Failure> {
     if !m.state.object(value).is_ok_and(|o| o.kind == "Range" && o.class == "Range") {
         return Ok(None);
