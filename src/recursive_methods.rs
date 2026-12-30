@@ -2697,11 +2697,12 @@ fn invoke_with_encoding(
             || f.body.is_some() && f.snapshot_reads.permits(&f.excluded_objects, &excluded_objects);
         let found = first.into_iter().chain(matches)
             .find(|f| accepts_snapshot(f)).map(|f| f.id);
-        // A completed body receiving just one tree cannot compare it
-        // with another input tree. Independent allocations of that exact
-        // layout can share code. Recursive backedges still match by id.
+        // A body receiving just one tree cannot compare it with another
+        // input tree. Share completed code for the same logical layout.
+        // During a solve also coalesce sibling jobs before they start.
+        // Never redirect a backedge into an active or provisional body.
         let found = found.or_else(|| {
-            if !recursive_projection || registry.solving { return None; }
+            if !recursive_projection || kinds.iter().any(|k| matches!(k, Kind::TreeArray(..))) { return None; }
             let mut rows = kinds.iter().enumerate().filter_map(|(i, kind)| match kind {
                 Kind::RuntimeInstance(shape, layout) => Some((i, shape, layout)),
                 _ => None,
@@ -2713,10 +2714,22 @@ fn invoke_with_encoding(
                 Some(Expr::CollectionSlot { values: Some(Types::INSTANCE), .. }));
             if !collector(shape.rows) { return None; }
             registry.functions.iter().find(|f| {
-                f.body.is_some() && f.kinds.len() == kinds.len() && compatible(f) && accepts_snapshot(f)
+                f.kinds.len() == kinds.len() && compatible(f) && accepts_snapshot(f)
                     && matches!(&f.kinds[slot], Kind::RuntimeInstance(other, prior)
                         if other.member == shape.member && prior == layout && collector(other.rows)
-                            && arena.object_rows.get(&other.rows) == Some(prior))
+                            && arena.object_rows.get(&other.rows) == Some(prior)
+                            && if registry.solving {
+                                // Both collectors must belong to the same
+                                // iteration of the current caller. Any new
+                                // field demand invalidates the enclosing
+                                // proof and reruns its original producers.
+                                f.passes == 0 && f.body.is_none()
+                                    && m.native_frame.as_ref().is_some_and(|caller|
+                                        f.id > caller.function && (other.rows.0 as usize) >= caller.first_expression
+                                            && (shape.rows.0 as usize) >= caller.first_expression)
+                                    && arena.scopes.get(&shape.rows).is_some_and(|scope|
+                                        arena.scopes.get(&other.rows) == Some(scope))
+                            } else { f.body.is_some() })
                     && f.kinds[..slot] == kinds[..slot] && f.kinds[slot + 1..] == kinds[slot + 1..]
             }).map(|f| f.id)
         });
