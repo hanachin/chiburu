@@ -1985,6 +1985,7 @@ class StringExportTest < Minitest::Test
         end
       end
       class Reader
+        DEFAULTS = {star: "*"}
         def initialize
           @src = nil
           @stack = []
@@ -1992,7 +1993,7 @@ class StringExportTest < Minitest::Test
           @marks = {open: ">", other: "+"}
         end
         def marker(names)
-          names.map { |name| @marks[name] }.join
+          names.map { |name| name == :star ? DEFAULTS[name] : @marks[name] }.join
         end
         def read(node, names = nil, text = nil)
           @stack.push([@node, @src])
@@ -2004,6 +2005,7 @@ class StringExportTest < Minitest::Test
             child = Node.new
             @node.children << child
             read(child, [:other]) if ch == mark
+            read(child, [:star]) if ch == "!"
           end
           @node, @src = @stack.pop
           nil
@@ -2019,6 +2021,8 @@ class StringExportTest < Minitest::Test
       assert.equal(app.shape("++"), "(()())");
       assert.equal(app.shape(">>猫"), "((()()))");
       assert.equal(app.shape(">+猫"), "(((())))");
+      assert.equal(app.shape("!*猫"), "(((())))");
+      assert.equal(app.shape("!+猫"), "((()()))");
     JS
   end
 

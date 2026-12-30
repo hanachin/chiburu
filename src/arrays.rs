@@ -382,10 +382,21 @@ pub fn send(
                 let default = Value::text("");
                 let separator = args.first().unwrap_or(&default);
                 if expr::types(separator) == Some(Types::BYTES) {
-                    let values = values
-                        .iter()
-                        .map(|value| m.materialize(value))
-                        .collect::<Result<Vec<_>, _>>()?;
+                    // join copies the contents of plain String elements.
+                    // A read-only view must not install the temporary as
+                    // the saved object's identity in the caller.
+                    let mut view = None;
+                    let values = values.iter().map(|value| {
+                        if m.native_frame.is_some() && matches!(value, Value::Saved(id) if
+                            m.world.objects[id]["kind"] == "String" && m.world.objects[id]["frozen"] != true
+                            && m.world.objects[id]["singleton_class"].is_null()
+                            && m.world.objects[id].get("class").is_none_or(|c| c == "String"))
+                        {
+                            view.get_or_insert_with(|| m.clone()).materialize_readonly_string(value)
+                        } else {
+                            m.materialize(value)
+                        }
+                    }).collect::<Result<Vec<_>, _>>()?;
                     if values
                         .iter()
                         .all(|value| expr::types(value) == Some(Types::BYTES))

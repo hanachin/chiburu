@@ -1112,6 +1112,19 @@ impl Machine {
             {
                 crate::hash_keys::snapshot_string_key(self, &receiver, name, &args, implicit)
             } else { None };
+            // Appending to a fresh inline Array stores the reference.
+            // Leave a saved String's identity intact until a consumer
+            // actually reads or writes it. Never do this for an override
+            // or for a store into a shared heap buffer.
+            let keep_reference = matches!(name, "<<" | "push") && block == Value::Nil && keywords.is_empty()
+                && matches!(args.as_slice(), [value @ Value::Saved(id)] if
+                    self.world.objects[id]["kind"] == "String" && self.world.objects[id]["frozen"] != true
+                    && !self.state.aliases.contains_key(value) && !self.state.forbidden_saved_reads.contains(value))
+                && matches!(&receiver, Value::Local(id) if self.native_frame.as_ref().is_some_and(|f| *id >= f.first_local)
+                    && !self.state.runtime_arrays.contains_key(id) && !self.state.escaped_arrays.contains(id)
+                    && self.state.object(&receiver).is_ok_and(|o| o.kind == "Array" && o.class == "Array"
+                        && !o.site.contains_key(crate::class_objects::SINGLETON_SLOT)))
+                && crate::exception_union::intrinsic(self, "Array", name, implicit)?;
             let borrowed_text = name == "+" && self.native_frame.is_some()
                 && block == Value::Nil && keywords.is_empty()
                 && crate::expr::types(&receiver) == Some(crate::expr::Types::BYTES)
@@ -1120,7 +1133,9 @@ impl Machine {
                     && self.world.objects[id].get("class").is_none_or(|c| c == "String"))
                 && crate::exception_union::intrinsic(self, "String", name, implicit)?;
             args.iter().enumerate()
-                .map(|(index, value)| if borrowed_text {
+                .map(|(index, value)| if keep_reference {
+                    Ok(value.clone())
+                } else if borrowed_text {
                     self.clone().materialize_readonly_string(value)
                 } else if index == 0 && text_argument.is_some() {
                     Ok(text_argument.clone().unwrap())
