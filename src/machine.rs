@@ -3801,7 +3801,13 @@ impl Machine {
             GetIvar => {
                 let receiver = a.receiver.clone();
                 let field = symbols[q[1] as usize].clone();
-                let binding = self.ivar_binding(&receiver, &field)?;
+                let reader = a.record.id;
+                let binding = self.ivar_binding(&receiver, &field).map_err(|mut error| {
+                    if let Failure::NeedProjection(demand) = &mut error {
+                        demand.reader = Some((reader, pc));
+                    }
+                    error
+                })?;
                 if let Some((pointer, encoding)) = crate::request_environment::shared(&binding) {
                     let (value, action) = crate::request_environment::read_field(self, pointer.clone(), encoding);
                     effect = action;

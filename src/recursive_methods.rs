@@ -2347,6 +2347,26 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
                     && demand.argument.is_none() && paths.insert(demand.path.clone()) =>
                 {
                     m.native_admission.borrow_mut().learn_binding(&demand)?;
+                    // The missing input can be deep inside an inlined method.
+                    // Wait for the whole straight-line read group before
+                    // restarting the recursive solve. A move cannot change
+                    // self or its fields. Stop at any other instruction.
+                    if let Some((reader, pc)) = demand.reader.filter(|_| demand.path.len() == 1 && saved.is_some())
+                        .and_then(|(rid, pc)| m.records.get(&rid).map(|reader| (reader, pc)))
+                    {
+                        use crate::opcode::Opcode::{GetIvar, Move};
+                        for op in reader.instructions.iter().skip(pc + 1) {
+                            if op.op == Move { continue; }
+                            if op.op != GetIvar { break; }
+                            let key = &reader.symbols[op.args[1] as usize];
+                            if saved.as_ref().is_some_and(|frame| frame.synthetic_read(key)) { continue; }
+                            let mut next = demand.clone();
+                            next.path = vec![key.clone()];
+                            if paths.insert(next.path.clone()) {
+                                m.native_admission.borrow_mut().learn_binding(&next)?;
+                            }
+                        }
+                    }
                 }
                 result => return result,
             }

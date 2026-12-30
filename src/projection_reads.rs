@@ -102,6 +102,9 @@ pub struct Demand {
     pub(crate) writable: bool,
     pub(crate) domain: Option<crate::request_environment::Domain>,
     pub(crate) token: Rc<()>,
+    // A scheduling hint for the owning activation only. It is not
+    // part of the field identity or the persistent input contract.
+    pub(crate) reader: Option<(u64, usize)>,
 }
 
 impl PartialEq for Demand {
@@ -747,7 +750,7 @@ impl Formal {
         let mut path = object.path.clone();
         path.push(field.into());
         Failure::NeedProjection(Demand {
-            record: self.record, function: self.function, argument: object.argument, path, writable, domain, token: self.token.clone(),
+            record: self.record, function: self.function, argument: object.argument, path, writable, domain, token: self.token.clone(), reader: None,
         })
     }
 

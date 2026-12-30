@@ -151,7 +151,7 @@ mod tests {
         assert!(candidate(&machine, &call, record).is_none());
         let path = vec![String::from("@items")];
         machine.native_admission.borrow_mut().fields.learn(&Demand {
-            record: 1, function: 0, argument: None, path: path.clone(), writable: false, domain: None, token: Rc::new(()),
+            record: 1, function: 0, argument: None, path: path.clone(), writable: false, domain: None, token: Rc::new(()), reader: None,
         }).unwrap();
         let expected = (BTreeSet::from([path]), Keys::from([(Rc::from("tenant"), (false, None))]));
         assert_eq!(candidate(&machine, &call, record), Some(expected.clone()));
