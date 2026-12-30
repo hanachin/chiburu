@@ -1147,11 +1147,12 @@ fn iteration(
                             }), next }
                         }
                     }
-                    Completion::Return(value) if fields.is_empty()
-                        && !matches!(value, Value::Record(tag, _) if tag.as_ref() == "while resume") => {
-                        let types = expr::types(value).filter(|types| types.subset(Types::NIL.union(Types::BOOL).union(Types::INT)))
-                            .ok_or("loop return needs a represented scalar")?;
-                        normal = normal.union(types);
+                    // Plain scalars share the compact normal exit. Other
+                    // returns need the same edge transfer as an exception
+                    // or a write, even when no outer fields changed.
+                    Completion::Return(value) if fields.is_empty() && expr::types(value)
+                        .is_some_and(|types| types.subset(Types::NIL.union(Types::BOOL).union(Types::INT))) => {
+                        normal = normal.union(expr::types(value).unwrap());
                         EachNode::Stop { index: 0, value: Some(value.clone()), append: None, cursor: None }
                     }
                     Completion::Raise(_) | Completion::Return(_) => {

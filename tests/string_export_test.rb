@@ -1972,6 +1972,29 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_scanner_loop_returns_symbols_and_strings_without_outer_writes
+    check(<<~'APP', 'last', <<~'JS')
+      require 'strscan'
+      class Reader
+        def last(text)
+          src = StringScanner.new(text)
+          final = ""
+          until src.eos?
+            final = src.getch
+            return :done if final == "!"
+          end
+          final
+        end
+      end
+      Chiburu.export(:last) { |text| Reader.new.last(text).to_s }
+    APP
+      assert.equal(app.last(""), "");
+      assert.equal(app.last("abc"), "c");
+      assert.equal(app.last("a雪"), "雪");
+      assert.equal(app.last("a!b"), "done");
+    JS
+  end
+
   def test_recursive_row_append_keeps_string_aliases
     check(<<~'APP', 'grow', <<~'JS')
       require 'strscan'
