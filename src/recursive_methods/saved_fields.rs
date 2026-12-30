@@ -1,8 +1,8 @@
 //! A matched save/restore of receiver fields is a private activation
-//! record if neither the saved values nor the backing stack are observed.
-//! The receiver projection verifies that every exit has really restored
-//! the frame. A read of an incoming slot, observation of the Array, or
-//! recoverable exception while the frame is live invalidates the proof.
+//! record if the save stack itself is unobservable. Ordinary reads of a
+//! saved field need its incoming value in the receiver projection. This
+//! projection verifies that every returning exit has restored the frame.
+//! A recoverable exception while the frame is live invalidates the proof.
 //! Only an exception that terminates the export can abandon a live frame.
 use super::*;
 use crate::opcode::Opcode::*;
@@ -45,19 +45,29 @@ impl Frame {
         let end = (pc + 2..code.len()).find(|i| get(*i).is_some_and(|(_, name)| name == stack))?;
         let (tmp, _) = get(end)?;
         let pop = code.get(end + 1)?;
-        let concat = code.get(end + 2)?;
-        let nil = code.get(end - 1)?;
-        if tmp <= record.nlocals as i64 || nil.op != LoadNil || nil.args[0] != tmp - 1
-            || pop.op != SendZero || pop.args[0] != tmp || record.symbols[pop.args[1] as usize] != "pop"
-            || concat.op != ArrayConcat || concat.args[0] != tmp - 1 { return None; }
+        if pop.op != SendZero || pop.args[0] != tmp || record.symbols[pop.args[1] as usize] != "pop"
+        { return None; }
+        // Parallel assignment can read the popped tuple directly or
+        // splat it into an empty array. The matched push proves the pop
+        // returns an Array. Both forms must restore every field in order.
+        let (first, tuple) = if code.get(end + 2)?.op == ArrayConcat {
+            let nil = code.get(end - 1)?;
+            if nil.op != LoadNil || nil.args[0] != tmp - 1 || code[end + 2].args[0] != tmp - 1 {
+                return None;
+            }
+            (end + 3, tmp - 1)
+        } else {
+            (end + 2, tmp)
+        };
+        if tuple < record.nlocals as i64 { return None; }
         for (i, name) in fields.iter().enumerate() {
-            let item = code.get(end + 3 + i * 2)?;
-            let store = code.get(end + 4 + i * 2)?;
-            if item.op != ArrayRef || item.args.as_ref() != [tmp, tmp - 1, i as i64]
-                || store.op != SetIvar || store.args[0] != tmp || &record.symbols[store.args[1] as usize] != name
+            let item = code.get(first + i * 2)?;
+            let store = code.get(first + i * 2 + 1)?;
+            if item.op != ArrayRef || item.args.as_ref() != [tuple + 1, tuple, i as i64]
+                || store.op != SetIvar || store.args[0] != tuple + 1 || &record.symbols[store.args[1] as usize] != name
             { return None; }
         }
-        let restore = (end, end + 3 + fields.len() * 2, (tmp - 1) as usize);
+        let restore = (end, first + fields.len() * 2, tuple as usize);
         Some(Self { record: record.id, terminal_raise: false, stack, fields, save, restore })
     }
 
@@ -188,12 +198,15 @@ impl Frame {
         Ok(())
     }
 
-    pub(crate) fn check(&self, state: &crate::state::State, receiver: &Value, key: &str) -> Result<(), Failure> {
+    pub(crate) fn check(&self, formal: &crate::projection_reads::Formal, state: &crate::state::State, receiver: &Value, key: &str) -> Result<(), Failure> {
         if self.stack == key && state.object(receiver)?.ivars.get(key) != Some(&self.saved_stack(receiver)) {
             return Err("recursive call observes an unknown saved stack".into());
         }
         if self.temporary(key) && !state.object(receiver)?.ivars.contains_key(key) {
-            return Err("recursive call observes a saved field before replacing it".into());
+            // Only the save itself is synthetic. A real read before the
+            // first assignment borrows the incoming value from the caller.
+            formal.check(receiver, key, false)?;
+            return Err("missing projected value of saved field".into());
         }
         Ok(())
     }

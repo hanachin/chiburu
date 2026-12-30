@@ -652,6 +652,11 @@ impl Formal {
         *reference == self.receiver()
     }
 
+    pub(crate) fn borrowed_instance(&self, reference: &Value) -> bool {
+        self.object(reference).is_some_and(|o| o.object.kind == "Instance"
+            && (o.argument.is_some() || !o.path.is_empty()))
+    }
+
     pub(crate) fn exact_collection(&self, reference: &Value) -> bool {
         self.object(reference).is_some_and(|o| o.exact_collection)
     }

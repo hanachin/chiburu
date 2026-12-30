@@ -1890,6 +1890,71 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_recursive_call_borrows_the_saved_scanner_and_restores_after_a_loop
+    check(<<~'APP', 'shape', <<~'JS')
+      require 'strscan'
+      class Node
+        attr_reader :children
+        def initialize
+          @children = []
+        end
+        def self.shape(node)
+          "(" + node.children.map { |child| shape(child) }.join + ")"
+        end
+      end
+      class Marker
+        attr_reader :kind
+        def initialize(kind)
+          @kind = kind
+        end
+      end
+      class Reader
+        def initialize
+          @stack = []
+          @group = Marker.new(:group)
+          @node = @src = nil
+        end
+        def starts?(marker, ch)
+          ch == (marker.kind == :group ? "[" : ">")
+        end
+        def read(node, marker, text = nil)
+          @stack.push([@node, @src])
+          @node = node
+          @src = text ? StringScanner.new(text) : @src
+          until @src.eos?
+            ch = @src.getch
+            child = Node.new
+            @node.children << child
+            read(child, marker) if starts?(marker, ch)
+            group(child) if starts?(@group, ch)
+          end
+          @node, @src = @stack.pop
+          nil
+        end
+        def group(node)
+          @stack.push(@node)
+          @node = node
+          done = false
+          while !@src.eos? && !done
+            done = @src.getch == "]"
+            @node.children << Node.new unless done
+          end
+          @node = @stack.pop
+        end
+      end
+      Chiburu.export(:shape) do |text|
+        root = Node.new
+        Reader.new.read(root, Marker.new(:child), text)
+        Node.shape(root)
+      end
+    APP
+      assert.equal(app.shape(""), "()");
+      assert.equal(app.shape(">a"), "((()))");
+      assert.equal(app.shape("[猫🐈]雪"), "((()())())");
+      assert.equal(app.shape(">[a]b"), "(((())()))");
+    JS
+  end
+
   def test_tree_collector_shares_appends_across_recursive_frames
     check(<<~'APP', 'events', <<~'JS')
       require 'strscan'

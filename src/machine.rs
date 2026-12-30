@@ -1128,7 +1128,12 @@ impl Machine {
             // or rebases them at the next projected boundary.
             let borrowed = !source_callback && args.iter().any(|value| projected.contains(value));
             let forward = borrowed && shared_projection && block == Value::Nil && keywords.is_empty()
-                && projection.object_inputs
+                // A recursive activation can lend its projected objects to
+                // a source helper on self. Keep the helper in this projection:
+                // missing fields demand their original paths on self or an argument.
+                && (projection.object_inputs || projection.graph.saved.is_some()
+                    && implicit && projected.is_root(&receiver)
+                    && args.iter().all(|v| !projected.contains(v) || projected.borrowed_instance(v)))
                 && (projected.contains(&receiver) || crate::projection_reads::instance(&self.state, &receiver)
                     || matches!(receiver, Value::Class(_)));
             if (borrowed && !forward)
@@ -2852,7 +2857,7 @@ impl Machine {
     ) -> Result<Value, Failure> {
         if let Some((formal, projection)) = frame.and_then(|f| f.projection.as_ref()) {
             if let Some(saved) = projection.graph.saved.as_ref().filter(|_| formal.is_root(receiver)) {
-                saved.check(state, receiver, key)?;
+                saved.check(formal, state, receiver, key)?;
             }
         }
         Self::projected_field(frame, receiver, key, false)?;
@@ -2870,7 +2875,7 @@ impl Machine {
         if let Some((formal, projection)) = self.native_frame.as_ref().and_then(|f| f.projection.as_ref()) {
             if let Some(saved) = projection.graph.saved.as_ref().filter(|_| formal.is_root(receiver)) {
                 if write { saved.check_write(&self.state, receiver, key)?; }
-                else { saved.check(&self.state, receiver, key)?; }
+                else { saved.check(formal, &self.state, receiver, key)?; }
             }
         }
         Self::projected_field(self.native_frame.as_ref(), receiver, key, write)

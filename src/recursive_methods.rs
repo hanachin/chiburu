@@ -2019,6 +2019,15 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
     if m.world.request_dispatch_changed {
         return Ok(None);
     }
+    // A helper borrowing the recursive caller's projected arguments must
+    // read them in the same proof. Do not specialize the partial objects
+    // as complete values. A recursive edge still needs its own entry.
+    if m.native_frame.as_ref().and_then(|frame| frame.projection.as_ref()).is_some_and(|(formal, p)|
+        p.graph.saved.as_ref().is_some_and(|s| s.record != call.rid)
+            && formal.is_root(&call.receiver) && call.args.iter().any(|arg| formal.borrowed_instance(arg)))
+    {
+        return Ok(None);
+    }
     if let Some(retry) = crate::arrays::objects::tree::Schema::recursive_input(m, call) {
         return Err(retry);
     }
@@ -2136,9 +2145,13 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
             }
         }
         let mut paths: BTreeSet<_> = m.native_admission.borrow().fields.paths(call.rid).cloned().collect();
+        let saved = saved_fields::Frame::capture(m, call);
         if let Some(record) = m.records.get(&call.rid) {
             for row in record.instructions.iter().filter(|ins| ins.op == crate::opcode::Opcode::GetIvar) {
                 let field = &record.symbols[row.args[1] as usize];
+                // Ignore synthetic reads made by the save itself. Keep
+                // actual reads discovered by the body on an earlier pass.
+                if saved.as_ref().is_some_and(|frame| frame.covers(field)) { continue; }
                 // Only seed directly representable reads. A closure or other
                 // unprojectable object on a dead branch need not cross the
                 // boundary. A live read still raises NeedProjection below.
@@ -2148,10 +2161,6 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
                     paths.insert(vec![field.clone()]);
                 }
             }
-        }
-        let saved = saved_fields::Frame::capture(m, call);
-        if let Some(frame) = &saved {
-            paths.retain(|path| !path.first().is_some_and(|name| frame.covers(name)));
         }
         // A demand for a later local argument of this method does not
         // imply a borrow of the cursor at an entry receiving a stored row.
