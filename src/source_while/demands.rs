@@ -14,6 +14,7 @@ struct Evidence {
     // Schedule consumers of previously widened inputs after their
     // producers. Only register numbers survive, never a row or a type.
     carried: num_bigint::BigUint,
+    cursors: BTreeSet<Owner>,
     strings: BTreeSet<u64>,
     fields: BTreeSet<(Owner, String)>,
     collections: Vec<(Owner, crate::host_each::CollectionHint)>,
@@ -77,6 +78,32 @@ impl Demands {
         for (&register, (a, b)) in slots.iter().zip(prior.iter().zip(next)) {
             if a != b { hints.carried.set_bit(register as u64, true); }
         }
+    }
+
+    // A nested recursive call may be the last branch to request a
+    // shared cursor. Remember its source path, never the cell itself.
+    pub(super) fn cursor(&mut self, m: &Machine, rid: u64, header: usize, id: u64) {
+        if self.0.len() >= 256 && !self.0.contains_key(&(rid, header)) { return; }
+        if let Some(owner) = Owner::locate(m, id) {
+            self.0.entry((rid, header)).or_default().cursors.insert(owner);
+        }
+    }
+
+    pub(super) fn cursors(&self, m: &Machine, rid: u64, header: usize) -> Option<Vec<super::Input>> {
+        let hints = self.0.get(&(rid, header))?;
+        let mut inputs = BTreeSet::new();
+        for owner in &hints.cursors {
+            let Some(id) = owner.bind(m) else { continue };
+            if m.source_loop.as_ref().is_some_and(|parent| id < parent.first_local) { continue; }
+            let object = &m.state.heap[&id];
+            let mut fields = object.ivars.values().filter(|v| crate::request_environment::shared(v).is_none()).peekable();
+            if object.kind == "StringScanner" && object.site.is_empty() && fields.peek().is_some()
+                && fields.all(|v| expr::types(&m.resolve(v)) == Some(Types::INT))
+            {
+                inputs.insert(super::Input::Cursor(id));
+            }
+        }
+        (!inputs.is_empty()).then(|| inputs.into_iter().collect())
     }
 
     pub(super) fn observe(&mut self, m: &Machine, rid: u64, header: usize, extra: &[Location], changes: &Changes) {
@@ -151,6 +178,31 @@ mod tests {
         let mut other = BigUint::from(1u32);
         demands.prioritize(4, 3, &mut other);
         assert_eq!(other, BigUint::from(1u32));
+    }
+
+    #[test]
+    fn shared_counter_requests_follow_the_current_cursor_not_its_old_id() {
+        let mut m = Machine::new(World::new(serde_json::json!({
+            "classes": {}, "methods": {}, "objects": [],
+            "ireps": [{"id": 1, "nregs": 4, "nlocals": 2, "ilen": 1, "instructions": [
+                {"pc": 0, "op": "RETURN", "args": [0]}
+            ]}]
+        })).unwrap()).unwrap();
+        let (root, state) = m.state.allocate("Root", "Instance", Default::default(), vec![]);
+        let (a, state) = state.allocate("Cursor", "StringScanner", Default::default(), vec![]);
+        let (b, state) = state.allocate("Cursor", "StringScanner", Default::default(), vec![]);
+        m.state = state.write(&root, "@input", a.clone()).unwrap()
+            .write(&a, "@count", Value::int(1)).unwrap()
+            .write(&b, "@count", Value::int(2)).unwrap();
+        m.enter(Call { rid: 1, receiver: root.clone(), args: vec![], closure: Value::Nil,
+            block: Value::Nil, keywords: vec![], entry: None, destination: 1 }).unwrap();
+        let mut cache = Demands::default();
+        cache.cursor(&m, 1, 0, a.local().unwrap());
+        m.state = m.state.write(&root, "@input", b.clone()).unwrap();
+        assert_eq!(cache.cursors(&m, 1, 0).unwrap(), [super::super::Input::Cursor(b.local().unwrap())]);
+        assert!(cache.cursors(&m, 1, 1).is_none());
+        m.state = m.state.write(&b, "@count", Value::text("unknown")).unwrap();
+        assert!(cache.cursors(&m, 1, 0).is_none());
     }
 
     #[test]

@@ -528,9 +528,10 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
     let mut new_trees = std::collections::BTreeSet::new();
     let mut contracts = m.source_loop.as_ref().map(|stop| stop.contracts.clone()).unwrap_or_default();
     let rid = frame.record.id;
-    let mut seed = if m.native_frame.is_some() {
-        m.recursive_methods.borrow().loop_demands.rebind(m, rid, header, &fields, initial.len())
+    let mut cursors = if m.native_frame.is_some() {
+        m.recursive_methods.borrow().loop_demands.cursors(m, rid, header)
     } else { None };
+    let mut rebind = m.native_frame.is_some();
     // All type masks grow monotonically and every integer endpoint
     // has a finite chain. A register may depend on many other slots.
     loop {
@@ -540,8 +541,15 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
         let mut assumed_fields = header_fields.clone();
         let mut effort = 0;
         let first_expression = m.expressions.borrow().nodes.len();
+        // Resolve other input paths after cursor counters have become
+        // shared cells so no stale loop operands are carried with them.
+        let seed = if cursors.is_none() && std::mem::take(&mut rebind) {
+            m.recursive_methods.borrow().loop_demands.rebind(m, rid, header, &fields, initial.len())
+        } else { None };
         let seeded = seed.is_some();
-        let outcome = if let Some((extra, changes)) = seed.take() {
+        let outcome = if let Some(inputs) = cursors.take() {
+            Err(Failure::NeedLoopInputs(inputs))
+        } else if let Some((extra, changes)) = seed {
             Ok(Attempt::Discover(extra, changes, vec![]))
         } else {
             iteration(m, contracts.clone(), header, latches.clone(), &slots, &mut assumed, &initial, &home, ordinary,
@@ -618,6 +626,9 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                     match input {
                         Input::Array(id) => promote_array(m, id, &mut before)?,
                         Input::Cursor(id) => {
+                            if m.native_frame.is_some() {
+                                m.recursive_methods.borrow_mut().loop_demands.cursor(m, rid, header, id);
+                            }
                             let cells = crate::string_scanner::share_fields(m, &Value::Local(id))?;
                             if cells.is_empty() { return Err("scanner fields already shared at loop entry".into()); }
                             before.push(Action::Materialize { allocations: cells });
