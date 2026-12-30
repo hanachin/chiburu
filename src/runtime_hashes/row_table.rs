@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     arrays::objects::{live, tree},
     heap_regions::{INDEX_LIMIT, Regions},
-    source_while::Input,
+    source_while::{Input, Table},
 };
 
 pub(super) fn candidate(m: &Machine, id: u64) -> bool {
@@ -38,23 +38,22 @@ pub(super) fn index_source(m: &Machine, id: u64, value: &Value, first: u64) -> R
     Ok(())
 }
 
-pub(super) fn publish(
-    m: &mut Machine, hash: &Value, raw: &Value, allocations: &mut Vec<Allocation>,
-) -> Result<Option<Value>, Failure> {
-    let (Value::Local(id), Value::Dynamic { id: table, .. }, Some(stop)) =
-        (raw, hash, &m.source_loop) else { return Ok(None) };
-    let first = stop.first_local;
-    if *id < first || !candidate(m, *id) { return Ok(None); }
-    let (region, binding) = {
-        let arena = m.expressions.borrow();
-        let Some(region) = arena.heap_regions(hash).filter(|r|
-            r.columns().is_some() || **r == Regions::dictionary()) else { return Ok(None) };
-        (region.clone(), arena.instance_refs.get(table).copied())
-    };
+struct Row {
+    items: Vec<Value>,
+    columns: Vec<u16>,
+    owner: Option<crate::ids::ExprId>,
+}
+
+pub(super) fn demand(m: &Machine, table: u64, row: u64, first: u64) -> Result<Input, Failure> {
+    let Row { columns, owner, .. } = describe(m, row, first)?;
+    Ok(Input::RowTable { root: Table::Local(table), columns: columns.into(), rows: owner })
+}
+
+fn describe(m: &Machine, id: u64, first: u64) -> Result<Row, Failure> {
     let mut items = Vec::new();
     let mut columns = Vec::new();
     let mut owner = None;
-    for field in &m.state.heap[id].data {
+    for field in &m.state.heap[&id].data {
         let item = m.resolve(field);
         // The list which already contains a local instance must publish
         // that instance first. Never allocate a second copy for this row.
@@ -72,9 +71,26 @@ pub(super) fn publish(
         columns.push(ty.0);
         items.push(item);
     }
+    Ok(Row { items, columns, owner })
+}
+
+pub(super) fn publish(
+    m: &mut Machine, hash: &Value, raw: &Value, allocations: &mut Vec<Allocation>,
+) -> Result<Option<Value>, Failure> {
+    let (Value::Local(id), Value::Dynamic { id: table, .. }, Some(stop)) =
+        (raw, hash, &m.source_loop) else { return Ok(None) };
+    let first = stop.first_local;
+    if *id < first || !candidate(m, *id) { return Ok(None); }
+    let (region, binding) = {
+        let arena = m.expressions.borrow();
+        let Some(region) = arena.heap_regions(hash).filter(|r|
+            r.columns().is_some() || **r == Regions::dictionary()) else { return Ok(None) };
+        (region.clone(), arena.instance_refs.get(table).copied())
+    };
+    let Row { items, columns, owner } = describe(m, *id, first)?;
     let Some(expected) = region.columns() else {
         return Err(Failure::NeedLoopInputs(vec![Input::RowTable {
-            root: binding.map_or(*table, |s| s.rows), columns: columns.into(), rows: owner,
+            root: Table::Published(binding.map_or(*table, |s| s.rows)), columns: columns.into(), rows: owner,
         }]));
     };
     if columns.len() != expected.len() || columns.iter().zip(expected).any(|(&a, &b)| a & !b != 0)

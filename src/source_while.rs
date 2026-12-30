@@ -26,6 +26,12 @@ pub(crate) const BODY_LIMIT: u64 = 65_536;
 // Report all known demands to the loop that owns the objects in one
 // suspension. IDs are valid only in the enclosing activation.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Table {
+    Local(u64),
+    Published(ExprId),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Input {
     Array(u64),
     Cursor(u64),
@@ -33,14 +39,14 @@ pub enum Input {
     Dictionary(u64),
     PartitionedDictionary(ExprId),
     ObjectIndex { id: u64, rows: ExprId },
-    RowTable { root: ExprId, columns: Rc<[u16]>, rows: Option<ExprId> },
+    RowTable { root: Table, columns: Rc<[u16]>, rows: Option<ExprId> },
 }
 
 impl Input {
     fn id(&self) -> Option<u64> {
         match self {
             Self::Array(id) | Self::Cursor(id) | Self::NestedHash(id) | Self::Dictionary(id) => Some(*id),
-            Self::ObjectIndex { id, .. } => Some(*id),
+            Self::ObjectIndex { id, .. } | Self::RowTable { root: Table::Local(id), .. } => Some(*id),
             Self::PartitionedDictionary(_) | Self::RowTable { .. } => None,
         }
     }
@@ -637,13 +643,25 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                 // must allocate it first. Rediscover younger inputs on replay
                 // rather than leaking child-local IDs to the parent.
                 let outer = inputs.iter().cloned().filter(|input| match input {
-                    Input::PartitionedDictionary(root) | Input::RowTable { root, .. } => !dictionaries.contains_key(root),
+                    Input::PartitionedDictionary(root) | Input::RowTable { root: Table::Published(root), .. } => !dictionaries.contains_key(root),
                     _ => m.source_loop.as_ref().map(|p| p.first_local).or(m.suspended_loop)
                         .zip(input.id()).is_some_and(|(first, id)| id < first),
                 }).collect::<Vec<_>>();
                 if !outer.is_empty() { return Err(Failure::NeedLoopInputs(outer)); }
                 m.state = state.clone();
                 for input in inputs {
+                    // The first store can discover both the header and
+                    // its columns. Install them together before replay.
+                    if let Input::Dictionary(id) | Input::RowTable { root: Table::Local(id), .. } = input {
+                        if let Some(demand) = m.native_frame.as_ref()
+                            .and_then(|f| f.projection.as_ref()?.0.dictionary(id)) {
+                            return Err(demand);
+                        }
+                        before.push(crate::runtime_hashes::dictionary(m, id)?);
+                        let hash = &m.state.runtime_hashes[&id];
+                        let Value::Dynamic { id, .. } = hash else { unreachable!() };
+                        dictionaries.insert(*id, hash.clone());
+                    }
                     match input {
                         Input::Array(id) => promote_array(m, id, &mut before)?,
                         Input::Cursor(id) => {
@@ -670,7 +688,10 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                         }
                         Input::RowTable { root, columns, rows } => {
                             use crate::{arrays::objects::live, heap_regions::Regions};
-                            let hash = &dictionaries[&root];
+                            let hash = match root {
+                                Table::Local(id) => &m.state.runtime_hashes[&id],
+                                Table::Published(root) => &dictionaries[&root],
+                            };
                             let mut arena = m.expressions.borrow_mut();
                             if arena.heap_regions(hash) != Some(&Regions::dictionary()) {
                                 return Err("incompatible Hash row contracts".into());
@@ -692,16 +713,7 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                             }
                             arena.set_heap_regions(owner, Regions::partitioned_dictionary());
                         }
-                        Input::Dictionary(id) => {
-                            if let Some(demand) = m.native_frame.as_ref()
-                                .and_then(|f| f.projection.as_ref()?.0.dictionary(id)) {
-                                return Err(demand);
-                            }
-                            before.push(crate::runtime_hashes::dictionary(m, id)?);
-                            let hash = &m.state.runtime_hashes[&id];
-                            let Value::Dynamic { id, .. } = hash else { unreachable!() };
-                            dictionaries.insert(*id, hash.clone());
-                        }
+                        Input::Dictionary(_) => {}
                         Input::NestedHash(id) => {
                             if !crate::runtime_hashes::nested::candidate(m, &m.state, id) {
                                 return Err("nested Hash changed before the call".into());

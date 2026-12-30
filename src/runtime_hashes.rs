@@ -2316,7 +2316,10 @@ pub(crate) fn send(
                 && (empty_collector(&m.state, *item) || row_table::candidate(m, *item))
                 && !m.state.frozen.contains(id) && m.expressions.borrow().literal_content(key).is_none()
             {
-                return Err(Failure::NeedLoopInputs(vec![crate::source_while::Input::Dictionary(*id)]));
+                let input = if row_table::candidate(m, *item) {
+                    row_table::demand(m, *id, *item, stop.first_local)?
+                } else { crate::source_while::Input::Dictionary(*id) };
+                return Err(Failure::NeedLoopInputs(vec![input]));
             }
         }
         discover_iterator_target(m, receiver, name, args)?;
