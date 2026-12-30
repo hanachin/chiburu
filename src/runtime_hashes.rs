@@ -1,5 +1,6 @@
 //! Ordered reads and writes of a request-local, nil-default String-key Hash.
 pub(crate) mod snapshot;
+pub(crate) mod nested;
 
 use crate::{
     arrays::returning,

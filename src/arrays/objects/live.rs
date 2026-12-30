@@ -21,6 +21,28 @@ pub(crate) fn bind(arena: &mut expr::Expressions, value: &Value, shape: Shape) {
     arena.instance_refs.insert(*id, shape);
 }
 
+// Regexp rows share a field contract, but a lookup must
+// still return the actual stored identity, including a possible miss.
+pub(crate) fn pattern_row(m: &Machine, table: &Value, row: &Value) -> Vec<FieldKey> {
+    let Value::Dynamic { id: rows, .. } = table else { unreachable!() };
+    let mut arena = m.expressions.borrow_mut();
+    let layout = arena.object_rows.entry(*rows).or_insert_with(|| {
+        let fields = [("@source", Types::BYTES), ("@options", Types::INT)].into_iter()
+            .map(|(name, ty)| (name.into(), Field::Column {
+                key: FieldKey::ivar("Regexp", name), source: None, ty, encoding: None, bound: None,
+            })).collect();
+        Rc::new(Layout {
+            objects: vec![Object { class: "Regexp".into(), frozen: false, fields }],
+            producers: Default::default(), variants: Default::default(), array_fields: Default::default(),
+            hash_fields: Default::default(), string_maps: Default::default(), collectors: Default::default(),
+            symbol_fields: Default::default(), column: None,
+        })
+    });
+    let keys = layout.objects[0].fields.iter().map(|(name, _)| FieldKey::ivar("Regexp", name)).collect();
+    bind(&mut arena, row, Shape { rows: *rows, member: 0 });
+    keys
+}
+
 pub(crate) fn root(m: &Machine, rows: &Value, value: &Value) {
     let Value::Dynamic { id, .. } = rows else { unreachable!() };
     let mut arena = m.expressions.borrow_mut();

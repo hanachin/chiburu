@@ -322,6 +322,43 @@ pub(crate) fn plan(m: &Machine, call: &Call) -> Option<Inputs> {
     Some(Inputs { receiver, arguments, environment })
 }
 
+// Recursive entries with optional arguments or private save stacks
+// need not admit a full provenance walk. Collect lexical block reads
+// and those of one directly called helper. These are only preflight
+// hints: dispatch, field membership and all stores are checked again.
+pub(crate) fn helper_fields(m: &Machine, call: &Call) -> BTreeSet<String> {
+    let mut fields = BTreeSet::new();
+    let Ok(owner) = m.world.owner(&call.receiver, &m.state) else { return fields };
+    let mut world = m.world.clone();
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![(call.rid, true)];
+    while let Some((rid, direct)) = pending.pop() {
+        if seen.len() == LIMIT { break; }
+        if !seen.insert((rid, direct)) { continue; }
+        let Some(record) = m.records.get(&rid) else { continue };
+        for ins in &record.instructions {
+            match ins.op {
+                Opcode::GetIvar => { fields.insert(record.symbols[ins.args[1] as usize].clone()); }
+                Opcode::Block => {
+                    if let Some(child) = record.children.get(ins.args[1] as usize) {
+                        pending.push((*child, direct));
+                    }
+                }
+                Opcode::SendSelf | Opcode::SendSelfZero if direct => {
+                    let name = &record.symbols[ins.args[1] as usize];
+                    let Ok(Some((callee, closure, entry))) = world.lookup(&owner, name, true, true, false, None)
+                        else { continue };
+                    if closure.is_null() && m.world.snapshot["core_methods"][entry].as_u64() != Some(callee) {
+                        pending.push((callee, false));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    fields
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

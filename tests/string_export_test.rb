@@ -3971,6 +3971,40 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_two_index_pattern_table_in_a_scanner_loop
+    check(<<~'APP', 'read', <<~'JS')
+      require 'strscan'
+      class Reader
+        def initialize
+          @built = 0
+          @table = Hash.new { |h, k| h[k] = {} }
+        end
+        def lookup(stop, start)
+          @table[stop][start] ||= begin
+            @built += 1
+            /(?=#{Regexp.union(stop, start)})/
+          end
+        end
+        def read(text)
+          src = StringScanner.new(text)
+          out = +""
+          until src.eos?
+            c = src.getch
+            pat = lookup(/#{Regexp.escape(c)}/, /x/)
+            out << "!" if src.check(pat)
+          end
+          out + @built.to_s
+        end
+      end
+      Chiburu.export(:read) { |text| Reader.new.read(text) }
+    APP
+      assert.equal(app.read(""), "0");
+      assert.equal(app.read("aaxaax"), "!!!!2");
+      assert.equal(app.read("雪雪.bx"), "!!4");
+      assert.equal(app.read("::cc"), "!!2");
+    JS
+  end
+
   def test_constant_lookup_and_nested_regexp_with_literal_options
     check(<<~'APP', 'lookup', <<~'JS')
       module Grammars

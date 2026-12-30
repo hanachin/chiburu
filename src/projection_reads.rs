@@ -525,7 +525,7 @@ impl Graph {
 // Exact, bounded inputs carry no caller-local IDs or expression numbers.
 // Preserve the original index and order. Formal::verify rejects a change
 // to any projected object, even when mutated through a second field.
-fn literal_collection(state: &State, value: &Value) -> bool {
+pub(crate) fn literal_collection(state: &State, value: &Value) -> bool {
     let Ok(o) = state.object(value) else { return false };
     let literal = |v: &Value| matches!(v, Value::Symbol(_) | Value::Bool(_) | Value::Integer(_)
         | Value::Nil | Value::Class(_) | Value::Saved(_));

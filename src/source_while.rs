@@ -27,12 +27,13 @@ pub(crate) const BODY_LIMIT: u64 = 65_536;
 pub enum Input {
     Array(u64),
     Cursor(u64),
+    NestedHash(u64),
 }
 
 impl Input {
     fn id(self) -> u64 {
         match self {
-            Self::Array(id) | Self::Cursor(id) => id,
+            Self::Array(id) | Self::Cursor(id) | Self::NestedHash(id) => id,
         }
     }
 }
@@ -603,6 +604,12 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                                 }
                             }
                         }
+                        Input::NestedHash(id) => {
+                            if !crate::runtime_hashes::nested::candidate(m, &m.state, id) {
+                                return Err("nested Hash changed before the call".into());
+                            }
+                            before.push(crate::runtime_hashes::nested::allocate(m, id)?);
+                        }
                     }
                 }
                 state = m.state.clone();
@@ -611,6 +618,14 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
             Err(Failure::NeedArrayPromotion(id)) if state.heap.contains_key(&id) => {
                 m.state = state.clone();
                 promote_array(m, id, &mut before)?;
+                state = m.state.clone();
+                continue;
+            }
+            Err(Failure::NeedHashPromotion(id)) if crate::runtime_hashes::nested::candidate(m, &state, id)
+                && m.source_loop.as_ref().is_none_or(|parent| id >= parent.first_local) =>
+            {
+                m.state = state.clone();
+                before.push(crate::runtime_hashes::nested::allocate(m, id)?);
                 state = m.state.clone();
                 continue;
             }
@@ -1222,6 +1237,8 @@ fn replayable(m: &Machine, entry: &crate::state::State, action: &Action) -> bool
             return entry.runtime_arrays.values().any(|v| v == array)
                 || m.expressions.borrow().heap_regions(array).is_some_and(|region|
                     region.whole.writes(Types::ARRAY) != Types(0)),
+        Action::Write { hash, allocations, .. } if crate::runtime_hashes::nested::table(m, hash) =>
+            return matches!(allocations.as_slice(), [] | [crate::runtime_hashes::Allocation::Instance { .. }]),
         Action::Write { hash, allocations, .. } if allocations.is_empty() || matches!(
             allocations.as_slice(), [crate::runtime_hashes::Allocation::Hash { types: Types::HASH, frozen: false, .. }]
         ) =>

@@ -897,6 +897,9 @@ impl Machine {
         use crate::class_union::{self, Selection};
         use crate::exception_union::{self, Alternatives};
         self.counts.calls += 1;
+        if let Some(step) = crate::runtime_hashes::nested::send(self, &receiver, name, &args,
+            block == Value::Nil && keywords.is_empty(), destination)?
+        { return Ok(step); }
         if matches!(args.as_slice(), [Value::Record(tag, _)] if tag.as_ref() == crate::source_while::PATTERN) {
             let class = self.world.owner(&receiver, &self.state)?;
             if self.world.lookup(&class, name, implicit, true, false, None)?.is_some()
@@ -1147,7 +1150,14 @@ impl Machine {
             // Pass a projected object only to a closed source method. The
             // ordinary proof checks its field accesses in the same activation
             // or rebases them at the next projected boundary.
-            let borrowed = !source_callback && args.iter().any(|value| projected.contains(value));
+            let pattern_input = shared_projection && block == Value::Nil && keywords.is_empty()
+                && !args.is_empty() && args.iter().all(|v| self.state.object(v).is_ok_and(|o|
+                    o.kind == "Instance" && o.class == "Regexp" && o.site.is_empty()))
+                && (matches!(&receiver, Value::Class(owner) if owner.as_ref() == "Regexp" && name == "union" && args.len() >= 2)
+                    || args.len() == 1 && matches!(name, "scan" | "check" | "skip" | "scan_until" | "match?")
+                        && self.state.object(&receiver).is_ok_and(|o| o.kind == "StringScanner"))
+                && self.world.lookup(&self.world.owner(&receiver, &self.state)?, name, implicit, true, false, None)?.is_none();
+            let borrowed = !source_callback && !pattern_input && args.iter().any(|value| projected.contains(value));
             let forward = borrowed && shared_projection && block == Value::Nil && keywords.is_empty()
                 // A recursive activation can lend its projected objects to
                 // a source helper on self. Keep the helper in this projection:
@@ -1206,7 +1216,11 @@ impl Machine {
                 let dispatch = shared_projection && matches!(name, "send" | "__send__" | "public_send")
                     && (block == Value::Nil || local_block) && self.world.owner(&receiver, &self.state)
                         .is_ok_and(|owner| crate::exception_union::intrinsic(self, &owner, name, implicit).unwrap_or(false));
-                let verified = dispatch || symbol_read || shape_query || implicit && (name == "raise" || name == "fail"
+                let pattern_read = shared_projection && block == Value::Nil && keywords.is_empty()
+                    && args.is_empty() && matches!(name, "source" | "options" | "__host_metadata" | "to_s")
+                    && self.state.object(&receiver).is_ok_and(|o| o.kind == "Instance" && o.class == "Regexp")
+                    && self.world.lookup("Regexp", name, implicit, true, false, None)?.is_none();
+                let verified = pattern_read || dispatch || symbol_read || shape_query || implicit && (name == "raise" || name == "fail"
                     || local_transfer || name.starts_with("__chiburu_regexp_literal_"));
                 if forward || !verified {
                     // A known source body can keep using the same projected

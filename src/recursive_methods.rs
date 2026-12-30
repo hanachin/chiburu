@@ -1330,8 +1330,10 @@ pub(crate) fn projected_field(m: &Machine, input: &Value) -> Option<(Kind, Value
             // An earlier call may have exposed a String that started as a
             // private expression. Its header now carries the current encoding,
             // just as for a direct argument or an existing heap slot.
-            None if arena.shared_string_retags && (crate::value_join::stored_string(&arena, &value)
-                || arena.may_alias_retagged_string(&value)) =>
+            // An immutable copy can have a data-dependent encoding
+            // without requiring a mutable-header replay of the whole
+            // application. Preserve its tag on the same String reference.
+            None if arena.shared_string_retags || crate::return_region::frozen_result(&arena, &value, &m.state) =>
                 Kind::BytesWithRuntimeEncoding { types, valid: arena.known_valid(&value), non_binary: false },
             None => return None,
         }
@@ -2166,6 +2168,22 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
         if saved.is_some() {
             crate::projection_reads::scalar_keys(&m.state, &call.receiver, &mut paths);
         }
+        if saved.is_some() || m.source_loop.is_some() {
+            let receiver = m.state.object(&call.receiver)?;
+            for name in crate::projection_reads::callees::helper_fields(m, call) {
+                if saved.as_ref().is_some_and(|frame| frame.covers(&name)) { continue; }
+                let Some(value @ Value::Local(id)) = receiver.ivars.get(&name) else { continue };
+                // Hints for literal inputs add no dynamic parameters.
+                // An auto-vivifying table must reach the same preheader
+                // as other borrowed resources on this activation.
+                if crate::projection_reads::literal_collection(&m.state, value)
+                    || m.source_loop.as_ref().is_some_and(|stop| *id < stop.first_local)
+                        && crate::runtime_hashes::nested::candidate(m, &m.state, *id)
+                {
+                    paths.insert(vec![name]);
+                }
+            }
+        }
         // A demand for a later local argument of this method does not
         // imply a borrow of the cursor at an entry receiving a stored row.
         let cursor = saved.as_ref().filter(|_| reads.keys().any(|pos|
@@ -2220,17 +2238,34 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
                     return Err("recursive cursor has multiple projection roots".into());
                 }
             }
+            for field in paths.iter().filter_map(|p| p.first()) {
+                if let Some(Value::Local(id)) = m.state.object(&call.receiver)?.ivars.get(field) {
+                    if m.source_loop.as_ref().is_some_and(|stop| *id < stop.first_local)
+                        && crate::runtime_hashes::nested::candidate(m, &m.state, *id)
+                    {
+                        inputs.insert(Input::NestedHash(*id));
+                    }
+                }
+            }
             if !inputs.is_empty() {
                 return Err(Failure::NeedLoopInputs(inputs.into_iter().collect()));
             }
             let ordinary = paths.iter().filter(|p| !p.first().is_some_and(|name| cursors.contains_key(name)));
+            let needs_tags = std::cell::Cell::new(false);
             let Some((mut graph, mut fields)) = crate::projection_reads::Graph::recursive(
                 &m.state, &call.receiver, ordinary, &call.args, &reads, |value| {
                     let actual = m.resolve(value);
-                    runtime_instance(m, &actual).map(|kind| (kind, actual))
-                        .or_else(|| projected_field(m, value))
+                    let field = runtime_instance(m, &actual).map(|kind| (kind, actual.clone()))
+                        .or_else(|| projected_field(m, value));
+                    if field.is_none() && expr::types(&actual).is_some_and(|t| t.subset(Types::OPTIONAL_BYTES)) {
+                        needs_tags.set(!m.expressions.borrow().shared_string_retags);
+                    }
+                    field
                 },
             ) else {
+                if needs_tags.get() {
+                    return Err(Failure::NeedSharedStringRetags);
+                }
                 return Err(format!("recursive receiver needs represented fields {paths:?}").into());
             };
             graph.saved = saved.clone();
@@ -3697,13 +3732,18 @@ fn solve(caller: &mut Machine, first: usize, reuse: bool) -> Result<(), Failure>
                 let function = &registry.functions[id];
                 let literal = function.kinds[..function.source_arity].iter()
                     .any(|kind| matches!(kind, Kind::LiteralBytes { .. }));
-                if function.environment && (literal || function.projection.as_ref()
+                // A field String passed alongside a writable collector is
+                // borrowed. Check all callees after the group has converged.
+                let borrowed_strings = !function.environment && function.projection.as_ref().is_some_and(|p|
+                    p.graph.parameters.iter().enumerate().any(|(i, kind)| !p.graph.cursor_parameter(i)
+                        && matches!(kind, Kind::ProjectedBytes { .. } | Kind::BytesWithRuntimeEncoding { .. })));
+                if borrowed_strings || function.environment && (literal || function.projection.as_ref()
                     .is_some_and(|projection| projection.graph.borrows_collection()))
                 {
                     let candidate = |callee| plans.get(&callee).map(|pending| (&pending.plan, pending.entry_expression));
                     if let Some(reason) = crate::string_replace::projected_field_write(
                         &body.plan, body.entry_expression, &function.arguments, &registry.functions,
-                        true, candidate,
+                        function.environment, candidate,
                     ) {
                         if let (Some(cache), Some(projection)) = (&caller.restart_reuse, &function.projection) {
                             if reuse && registry.visits.saturating_sub(initial_visits) >= 4096 {
@@ -3984,7 +4024,9 @@ fn analyze_body(
             (projection.graph.saved.is_some() || projection.graph.parameters.iter().enumerate()
                 .any(|(index, k)| matches!(k, Kind::RuntimeInstance(..)) || projection.graph.cursor_parameter(index)))
             && projection.graph.parameters.iter().enumerate().all(|(index, k)| projection.graph.cursor_parameter(index)
-                || matches!(k, Kind::TreeArray(..) | Kind::RuntimeInstance(..) | Kind::ProjectedInt { .. } | Kind::Bool)
+                || matches!(k, Kind::TreeArray(..) | Kind::RuntimeInstance(..) | Kind::ProjectedInt { .. } | Kind::Bool
+                    | Kind::Heap(Types::HASH, Some(Types::INSTANCE))
+                    | Kind::ProjectedBytes { .. } | Kind::BytesWithRuntimeEncoding { .. })
                 || matches!(k, Kind::FreshHeap(Types::ARRAY, region)
                 if region.whole.writes(Types::ARRAY) != Types(0)
                 && region.whole.writes(Types::ARRAY).subset(Types::OPTIONAL_BYTES.union(Types::BOOL).union(Types::INT)))));
