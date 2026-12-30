@@ -371,7 +371,7 @@ pub(crate) fn outline(
     let before = plan.instruction_visits;
     let result =
         crate::symbolic::analyze_work(plan, entry, callee, profile, forks, Some(&mut region));
-    if let Err(error @ (Failure::Budget(_) | Failure::SharedArrayDomain | Failure::NeedSharedStringWrites | Failure::NeedSharedStringRetags | Failure::NeedSharedCollectionFreeze | Failure::NeedSharedSavedArray(_) | Failure::NeedSharedSavedHash(..) | Failure::NeedHashCopyDomain | Failure::NeedHashPromotion(_) | Failure::NeedTreePromotion(..) | Failure::NeedArrayPromotion(_) | Failure::NeedCursorPromotion(_) | Failure::NeedNativeBoundary(_) | Failure::NeedProjection(_) | Failure::NeedEnvironment(_) | Failure::NeedEnvironmentBatch(_))) = result {
+    if let Err(error @ (Failure::Budget(_) | Failure::SharedArrayDomain | Failure::NeedSharedStringWrites | Failure::NeedSharedStringRetags | Failure::NeedSharedCollectionFreeze | Failure::NeedSharedSavedArray(_) | Failure::NeedSharedSavedHash(..) | Failure::NeedHashCopyDomain | Failure::NeedHashPromotion(_) | Failure::NeedTreePromotion(..) | Failure::NeedArrayPromotion(_) | Failure::NeedLoopInputs(_) | Failure::NeedNativeBoundary(_) | Failure::NeedProjection(_) | Failure::NeedEnvironment(_) | Failure::NeedEnvironmentBatch(_))) = result {
         return Err(error);
     }
     {

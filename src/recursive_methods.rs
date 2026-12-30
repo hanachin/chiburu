@@ -2163,6 +2163,9 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
                 }
             }
         }
+        if saved.is_some() {
+            crate::projection_reads::scalar_keys(&m.state, &call.receiver, &mut paths);
+        }
         // A demand for a later local argument of this method does not
         // imply a borrow of the cursor at an entry receiving a stored row.
         let cursor = saved.as_ref().filter(|_| reads.keys().any(|pos|
@@ -2172,6 +2175,8 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
             pending.extend(crate::string_scanner::share_fields(m, scanner)?);
         }
         loop {
+            use crate::source_while::Input;
+            let mut inputs = BTreeSet::new();
             // Allocate receiver collectors once at the surrounding loop,
             // including their initial prefix. Every recursive activation
             // must append to the same Array.
@@ -2184,7 +2189,7 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
                             o.kind == "Array" && o.class == "Array" && o.ivars.is_empty() && o.site.is_empty()
                                 && o.data.iter().all(|v| expr::types(&m.resolve(v)).is_some_and(|t|
                                     t.subset(Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL))))) {
-                            return Err(Failure::NeedArrayPromotion(*id));
+                            inputs.insert(Input::Array(*id));
                         }
                     }
                 }
@@ -2201,7 +2206,7 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
                     if object.ivars.values().any(|v| request_environment::shared(v).is_none()) {
                         let id = value.local()?;
                         if m.source_loop.as_ref().is_some_and(|stop| id < stop.first_local) {
-                            return Err(Failure::NeedCursorPromotion(id));
+                            inputs.insert(Input::Cursor(id));
                         }
                         continue;
                     }
@@ -2214,6 +2219,9 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
                 if !ids.insert(scanner.local()?) || call.args.contains(scanner) {
                     return Err("recursive cursor has multiple projection roots".into());
                 }
+            }
+            if !inputs.is_empty() {
+                return Err(Failure::NeedLoopInputs(inputs.into_iter().collect()));
             }
             let ordinary = paths.iter().filter(|p| !p.first().is_some_and(|name| cursors.contains_key(name)));
             let Some((mut graph, mut fields)) = crate::projection_reads::Graph::recursive(
@@ -2901,7 +2909,7 @@ fn invoke_with_encoding(
     };
     if needs_build && !attempt.as_ref().is_some_and(|(_, start, _)| retry::restore(m, id, *start)) {
         if let Err(error) = build(m, id) {
-            if matches!(error, Failure::NeedTreePromotion(..) | Failure::NeedArrayPromotion(_) | Failure::NeedCursorPromotion(_) | Failure::NeedHashPromotion(_)) {
+            if matches!(error, Failure::NeedTreePromotion(..) | Failure::NeedArrayPromotion(_) | Failure::NeedLoopInputs(_) | Failure::NeedHashPromotion(_)) {
                 // The enclosing loop may retry with a broader layout without
                 // restarting this pass. Discard the unfinished call graph.
                 m.recursive_methods.borrow_mut().functions.truncate(id);

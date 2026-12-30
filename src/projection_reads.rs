@@ -574,6 +574,26 @@ fn plain_symbol_keys(object: &Instance, capacity: usize) -> bool {
         && object.pairs.iter().all(|(key, _)| matches!(key, Value::Symbol(_)))
 }
 
+// A recursive projection may reach lookups through a send or a callback
+// long after the first read of the container. Include immediate entries
+// together: they need no runtime parameter, borrow or further projection.
+// Never interpret a partial parent as a real Hash or invent missing keys.
+pub(crate) fn scalar_keys(state: &State, receiver: &Value, paths: &mut BTreeSet<Path>) {
+    let Ok(object) = state.object(receiver) else { return };
+    for (field, value) in &object.ivars {
+        if !recursive_symbol_hash(state, value) || symbol_hash(state, value) { continue; }
+        let Ok(hash) = state.object(value) else { continue };
+        if hash.kind != "Hash" { continue; }
+        for (key, value) in &hash.pairs {
+            if let Value::Symbol(name) = key {
+                if matches!(value, Value::Bool(_) | Value::Integer(_) | Value::Nil | Value::Symbol(_) | Value::Class(_)) {
+                    paths.insert(vec![field.clone(), format!(":{name}")]);
+                }
+            }
+        }
+    }
+}
+
 fn recursive_symbol_hash(state: &State, reference: &Value) -> bool {
     let Ok(object) = state.object(reference) else { return false };
     if reference.local().is_ok_and(|id| state.runtime_hashes.contains_key(&id)) { return false; }

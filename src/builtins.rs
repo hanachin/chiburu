@@ -18,7 +18,7 @@ pub enum Failure {
     NeedHashCopyDomain,
     NeedHashPromotion(u64),
     NeedArrayPromotion(u64),
-    NeedCursorPromotion(u64),
+    NeedLoopInputs(Vec<crate::source_while::Input>),
     NeedTreePromotion(Value, Box<crate::arrays::objects::tree::Schema>),
     NeedNativeBoundary(u64),
     NeedProjection(crate::projection_reads::Demand),

@@ -20,6 +20,23 @@ pub(crate) use frontier::Frontier;
 // separately from the nested bodies charged to the enclosing analysis.
 pub(crate) const BODY_LIMIT: u64 = 65_536;
 
+// A recursive call needs a coherent view of its entire input graph.
+// Report all known demands to the loop that owns the objects in one
+// suspension. IDs are valid only in the enclosing activation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Input {
+    Array(u64),
+    Cursor(u64),
+}
+
+impl Input {
+    fn id(self) -> u64 {
+        match self {
+            Self::Array(id) | Self::Cursor(id) => id,
+        }
+    }
+}
+
 type Contracts = Rc<Vec<Rc<crate::arrays::objects::Layout>>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -362,6 +379,18 @@ fn pattern_parts(m: &mut Machine, value: &Value) -> Result<Option<(Value, Value)
         .then_some((source, flags)))
 }
 
+fn promote_array(m: &mut Machine, id: u64, before: &mut Vec<Action>) -> Result<(), Failure> {
+    if m.state.runtime_arrays.contains_key(&id) || m.state.frozen.contains(&id)
+        || m.state.escaped_arrays.contains(&id) || !m.state.heap.get(&id).is_some_and(|o|
+            o.class == "Array" && o.kind == "Array" && o.ivars.is_empty() && o.site.is_empty())
+    { return Err(Failure::NeedArrayPromotion(id)); }
+    before.extend(crate::host_each::Changes::scalar_collector(id).prepare_collections(m)?);
+    let array = &m.state.runtime_arrays[&id];
+    let items = crate::runtime_hashes::array_domain(m, array);
+    m.expressions.borrow_mut().set_heap_regions(array, crate::heap_regions::Regions::writable_array(items));
+    Ok(())
+}
+
 pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Result<Option<EachStep>, Failure> {
     let Some(frame) = m.stack.last() else { return Ok(None) };
     let at_header = frame.flow.unwind_headers.contains(&frame.pc);
@@ -549,36 +578,39 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                 state = m.state.clone();
                 continue;
             }
-            Err(Failure::NeedCursorPromotion(id)) if state.heap.contains_key(&id)
-                && m.source_loop.as_ref().is_none_or(|parent| id >= parent.first_local) =>
-            {
-                // Replay from the enclosing header so earlier reads and
-                // later recursive calls use the same cells. Retire any
-                // loop-carried copies discovered before the call.
+            Err(Failure::NeedLoopInputs(inputs)) => {
+                // If a cursor or other input predates this loop, its owner
+                // must allocate it first. Rediscover younger inputs on replay
+                // rather than leaking child-local IDs to the parent.
+                let outer = inputs.iter().copied().filter(|input|
+                    m.source_loop.as_ref().is_some_and(|parent| input.id() < parent.first_local)
+                ).collect::<Vec<_>>();
+                if !outer.is_empty() { return Err(Failure::NeedLoopInputs(outer)); }
                 m.state = state.clone();
-                let cells = crate::string_scanner::share_fields(m, &Value::Local(id))?;
-                if cells.is_empty() { return Err("scanner fields already shared at loop entry".into()); }
-                before.push(Action::Materialize { allocations: cells });
-                for i in (0..fields.len()).rev() {
-                    if matches!(&fields[i], Location::Ivar(owner, _) if *owner == id) {
-                        fields.remove(i);
-                        initial.remove(slots.len() + i);
-                        types.remove(slots.len() + i);
+                for input in inputs {
+                    match input {
+                        Input::Array(id) => promote_array(m, id, &mut before)?,
+                        Input::Cursor(id) => {
+                            let cells = crate::string_scanner::share_fields(m, &Value::Local(id))?;
+                            if cells.is_empty() { return Err("scanner fields already shared at loop entry".into()); }
+                            before.push(Action::Materialize { allocations: cells });
+                            // A shared cell replaces any earlier loop-carried copy.
+                            for i in (0..fields.len()).rev() {
+                                if matches!(&fields[i], Location::Ivar(owner, _) if *owner == id) {
+                                    fields.remove(i);
+                                    initial.remove(slots.len() + i);
+                                    types.remove(slots.len() + i);
+                                }
+                            }
+                        }
                     }
                 }
                 state = m.state.clone();
                 continue;
             }
-            Err(Failure::NeedArrayPromotion(id)) if !state.runtime_arrays.contains_key(&id)
-                && !state.frozen.contains(&id) && !state.escaped_arrays.contains(&id)
-                && state.heap.get(&id).is_some_and(|o| o.class == "Array" && o.kind == "Array"
-                    && o.ivars.is_empty() && o.site.is_empty()) =>
-            {
+            Err(Failure::NeedArrayPromotion(id)) if state.heap.contains_key(&id) => {
                 m.state = state.clone();
-                before.extend(crate::host_each::Changes::scalar_collector(id).prepare_collections(m)?);
-                let array = &m.state.runtime_arrays[&id];
-                let items = crate::runtime_hashes::array_domain(m, array);
-                m.expressions.borrow_mut().set_heap_regions(array, crate::heap_regions::Regions::writable_array(items));
+                promote_array(m, id, &mut before)?;
                 state = m.state.clone();
                 continue;
             }
