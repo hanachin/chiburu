@@ -22,7 +22,7 @@ pub(crate) fn symbol_test(arena: &expr::Expressions, value: &Value, name: &str) 
         Expr::Snapshot { value: Value::Dynamic { id, .. }, .. } => *id,
         _ => *id,
     };
-    let Expr::LoadField { row, field } = &arena.nodes[source.0 as usize] else { return None };
+    let Expr::LoadField { row, field, .. } = &arena.nodes[source.0 as usize] else { return None };
     let reference = live::shape(arena, row)?;
     let layout = arena.object_rows.get(&reference.rows)?;
     let FieldKey::Ivar { name: field, .. } = field else { return None };
@@ -96,7 +96,7 @@ pub(super) fn refine_field(m: &Machine, layout: &Layout, row: &Value, name: &str
             Expr::Snapshot { value: Value::Dynamic { id, .. }, .. } => *id,
             _ => *id,
         };
-        let Expr::LoadField { row: tested, field } = &arena.nodes[source.0 as usize] else { continue };
+        let Expr::LoadField { row: tested, field, .. } = &arena.nodes[source.0 as usize] else { continue };
         if !matches!((tested, row), (Value::Dynamic { id: a, .. }, Value::Dynamic { id: b, .. }) if a == b) { continue; }
         let FieldKey::Ivar { name: tag, .. } = field else { continue };
         let tag = tag.as_ref();
@@ -140,6 +140,40 @@ pub struct Schema {
     collectors: Collectors,
     symbol_fields: SymbolFields,
     invalid: bool,
+}
+
+// A suspended store has no successor under the old layout. Other
+// pending branches can still contribute constraints for the same array.
+// Discard the entire provisional body and recheck it after widening.
+#[derive(Default)]
+pub(crate) struct Promotions(Option<(Value, Box<Schema>)>);
+
+impl Promotions {
+    pub(crate) fn suspend(&mut self, first: usize, array: Value, schema: Box<Schema>) -> R<()> {
+        if !matches!(array, Value::Dynamic { id, types: Types::ARRAY } if (id.0 as usize) < first)
+            || schema.invalid || schema.linked()
+        {
+            return Err(Failure::NeedTreePromotion(array, schema));
+        }
+        if let Some((owner, prior)) = &mut self.0 {
+            if owner != &array { return Err(Failure::NeedTreePromotion(array, schema)); }
+            let layout = schema.into_contract()?;
+            let mut merged = prior.clone();
+            merged.include(&layout)?;
+            *prior = merged;
+        } else {
+            self.0 = Some((array, schema));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self, result: R<()>) -> R<()> {
+        match self.0 {
+            Some((array, schema)) if !matches!(result, Err(Failure::Budget(_))) =>
+                Err(Failure::NeedTreePromotion(array, schema)),
+            _ => result,
+        }
+    }
 }
 
 fn scalar(value: &Value) -> Option<Types> {
@@ -315,13 +349,17 @@ impl Schema {
     }
 
     pub(crate) fn recursive_input(m: &Machine, call: &Call) -> Option<Failure> {
-        let stop = m.source_loop.as_ref()?;
-
-        if !call.args.iter().any(|a| matches!(a, Value::Local(id) if *id >= stop.first_local))
-            || !m.stack.iter().any(|frame| frame.record.id == call.rid && frame.receiver == call.receiver)
-        { return None; }
+        let first = if m.stack.iter().any(|frame| frame.record.id == call.rid && frame.receiver == call.receiver) {
+            m.source_loop.as_ref()?.first_local
+        } else {
+            let first = m.suspended_loop?;
+            if !m.suspended_methods.iter().any(|(rid, owner)| *rid == call.rid
+                && m.world.owner(&call.receiver, &m.state).as_ref() == Ok(owner)) { return None; }
+            first
+        };
+        if !call.args.iter().any(|a| matches!(a, Value::Local(id) if *id >= first)) { return None; }
         for (id, array) in m.state.heap.iter() {
-            if *id >= stop.first_local || array.kind != "Array" || array.class != "Array"
+            if *id >= first || array.kind != "Array" || array.class != "Array"
                 || m.state.runtime_arrays.contains_key(id) || !array.ivars.is_empty()
                 || m.state.frozen.contains(id) || m.state.escaped_arrays.contains(id)
                 || !array.data.iter().any(|v| call.args.contains(v)
@@ -473,7 +511,7 @@ impl Schema {
         while let Value::Dynamic { id, .. } = current {
             match &arena.nodes[id.0 as usize] {
                 Expr::Snapshot { value, .. } => current = value,
-                Expr::LoadField { row, field: FieldKey::Ivar { name, .. } } => {
+                Expr::LoadField { row, field: FieldKey::Ivar { name, .. }, .. } => {
                     let Some(shape) = live::shape(&arena, row) else { return Ok(()) };
                     let layout = &arena.object_rows[&shape.rows];
                     if shape.member != 0 || layout.objects.len() != 1 || layout.string_maps.contains(name.as_ref()) {
@@ -497,7 +535,7 @@ impl Schema {
     // The first pass observes loop exits. An intermediate assignment may
     // require a larger storage domain even if a later store overwrites it.
     pub(super) fn include_write(m: &Machine, row: &Value, reference: live::Shape, layout: &Layout,
-        name: &str, incoming: Types, element: Option<Types>,
+        name: &str, incoming: Types, value: &Value, element: Option<Types>,
     ) -> R<()> {
         if reference.member != 0
             || !matches!(m.expressions.borrow().nodes.get(reference.rows.0 as usize),
@@ -520,6 +558,14 @@ impl Schema {
         let ty = next.fields.entry(name.to_owned()).or_insert(Types::NIL);
         if ty.contains(Types::HASH) || next.symbol_fields.contains_key(name) { return Ok(()); }
         let mut changed = new_field || !incoming.subset(*ty);
+        if incoming.contains(Types::BYTES) {
+            let observed = m.expressions.borrow().encoding(value);
+            let prior = next.encodings.entry(name.to_owned()).or_insert(observed);
+            if prior.is_some() && *prior != observed {
+                *prior = None;
+                changed = true;
+            }
+        }
         *ty = ty.union(incoming);
         if let Some(items) = element {
             match next.array_fields.insert(name.to_owned(), items) {
@@ -929,13 +975,45 @@ pub(crate) fn pack(m: &mut Machine, array: &Value, item: &Value, allocations: &m
         check_integer(m, reference, *ty, &value)?;
         runtime_hashes::mark_escape(m, &value);
         crate::heap_strings::store(m, crate::heap_strings::Slot::Array, &value);
-        if ty.contains(Types::ARRAY) || ty.contains(Types::NIL) && ty.contains(Types::HASH)
+        if ty.contains(Types::ARRAY.union(Types::BYTES)) || ty.contains(Types::NIL) && ty.contains(Types::HASH)
             || layout.variants.0.contains_key(name) {
-            m.array_facts.fields.define(reference.rows, &result, key, &value);
+            m.array_facts.fields.define(&m.expressions.borrow(), reference.rows, &result, key, &value);
         }
         fields.push(key.clone());
         items.push(value);
     }
     allocations.push(Allocation::Instance { event, fields, items });
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sibling_stores_widen_once_and_never_publish_the_incomplete_body() {
+        let array = Value::Dynamic { id: ExprId(3), types: Types::ARRAY };
+        let schema = |encoding| Box::new(Schema {
+            class: Some("Piece".into()),
+            fields: BTreeMap::from([("@word".into(), Types::BYTES)]),
+            encodings: BTreeMap::from([("@word".into(), Some(encoding))]),
+            ..Schema::default()
+        });
+        for (a, b) in [(Encoding::Binary, Encoding::Utf8), (Encoding::Utf8, Encoding::Binary)] {
+            let mut pending = Promotions::default();
+            pending.suspend(4, array.clone(), schema(a)).unwrap();
+            pending.suspend(4, array.clone(), schema(b)).unwrap();
+            let Err(Failure::NeedTreePromotion(target, combined)) = pending.finish(Ok(())) else { panic!() };
+            assert_eq!(target, array);
+            assert_eq!(combined.encodings["@word"], None);
+        }
+
+        // A new array is private to its branch. Its identity may go away
+        // when the queue replays, so its owner must handle the promotion.
+        let mut pending = Promotions::default();
+        assert!(matches!(pending.suspend(3, array.clone(), schema(Encoding::Ascii)),
+            Err(Failure::NeedTreePromotion(..))));
+        pending.suspend(4, array, schema(Encoding::Utf8)).unwrap();
+        assert!(matches!(pending.finish(Err(Failure::Budget("stop".into()))), Err(Failure::Budget(_))));
+    }
 }

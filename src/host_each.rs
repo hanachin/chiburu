@@ -215,6 +215,17 @@ fn exit_source<'a>(
     values.get(*field as usize).unwrap_or(value)
 }
 
+// A diagnostic can read a saved string in its predicate without returning
+// that string. Both alternatives must be literal bytes. Snapshot the chosen
+// text at the throw site, while the predicate's operands are still in scope.
+fn literal_message_choice(arena: &expr::Expressions, value: &Value, public: &[Value]) -> bool {
+    let Value::Dynamic { id, .. } = value else { return false };
+    matches!(&arena.nodes[id.0 as usize], Expr::Select {
+        yes: Value::Bytes(_), no: Value::Bytes(_), ..
+    }) && !arena.saved_strings.contains(id)
+        && !public.iter().any(|v| matches!(v, Value::Dynamic { id: other, .. } if other == id))
+}
+
 // Only the message and identity of the same native exception result may
 // use the callee's ownership proof. A re-raised argument or a replaced
 // message must still pass the ordinary iterator escape check.
@@ -684,6 +695,39 @@ pub(crate) fn ordered(
 // Keep other aliases to the old object intact.
 pub(crate) const UNREADABLE_FIELD: &str = "unrepresented iterator field";
 
+// A terminal exception cannot reach a later write through an alias, or
+// a read of a cursor awaiting restoration by an enclosing iterator. Only
+// drop these analysis facts in the projection. Export the actual exception
+// from the unmodified exit state and keep checking all other heap changes.
+pub(crate) fn discard_terminal_scratch(
+    m: &Machine, completion: &Completion, baseline: &State, state: &mut State,
+) -> R<()> {
+    if !matches!(completion, Completion::Raise(_)) || m.may_resume_on_raise() {
+        return Ok(());
+    }
+    let terminal = m.native_frame.as_ref().map_or(
+        matches!(m.entry_result, Some(crate::application::EntryResult::Text)),
+        |f| f.projection.as_ref().is_some_and(|(_, p)|
+            p.graph.saved.as_ref().is_some_and(|s| s.raises_terminate())),
+    );
+    if !terminal { return Ok(()); }
+    state.escaped_bytes = baseline.escaped_bytes.clone();
+    // Likewise, alias substitutions describe how subsequent reads would
+    // resolve. Never reset these on a normal, rescued or ensured exit.
+    state.aliases = baseline.aliases.clone();
+    for (id, object) in &baseline.heap {
+        let Some(after) = state.heap.get(id) else { continue };
+        if Rc::ptr_eq(object, after) { continue; }
+        let fields = after.ivars.iter().filter(|(_, v)| matches!(v, Value::Record(tag, _)
+            if tag.as_ref() == UNREADABLE_FIELD))
+            .filter_map(|(key, _)| Some((key.clone(), object.ivars.get(key)?.clone()))).collect::<Vec<_>>();
+        for (key, old) in fields {
+            *state = state.write(&Value::Local(*id), &key, old)?;
+        }
+    }
+    Ok(())
+}
+
 fn local_cursor(state: &State, value: &Value, first: u64) -> bool {
     matches!(value, Value::Local(id) if *id >= first &&
         state.heap.get(id).is_some_and(|o| o.kind == "StringScanner"))
@@ -807,7 +851,9 @@ fn analyze_loop_with_storage(
     child.stack.clear();
     // The stack indices of the suspended source loop are not part of
     // the callback's stack. Its own Ruby loops get independent latches.
-    child.source_loop = None;
+    if let Some(stop) = child.source_loop.take() {
+        child.suspended_loop = Some(stop.first_local);
+    }
     if let Some(home) = &return_home {
         child.outer_homes.push(home.clone());
     }
@@ -996,12 +1042,17 @@ fn analyze_loop_with_storage(
     // Object and String iterators enter the ordered path directly. The
     // first analysis discovers locals that carry state between yields.
     let block_self = receiver.clone();
-    if input_type == Types::INSTANCE && method == "Array#each" {
+    if input_type == Types::INSTANCE && (method == "Array#each" || mapping) {
         child.array_facts.fields = m.array_facts.fields.for_element(&m.expressions.borrow(), &argument);
     }
     let mut inputs = (child, argument, receiver);
     let (mut plan, entry, input_position, snapshot) = loop {
-        let retry = (carry.has_fields() || input_type == Types::INSTANCE || input_type == Types::ARRAY || discover_collections).then(|| inputs.clone());
+        // A shared array of scalars can still carry block-local writes.
+        // In particular a nested iterator may publish its collector before
+        // the first pass that discovers assignments to captured locals.
+        let retry = (carry.has_fields() || matches!(input_type, Types::INSTANCE | Types::ARRAY)
+            || discover_collections || input == Input::Shared && method == "Array#each")
+            .then(|| inputs.clone());
         let outer_scope = m.expressions.borrow_mut().scope.replace(parameter);
         let analysis = analyze(m, inputs.0, inputs.1, inputs.2, &carry);
         m.expressions.borrow_mut().scope = outer_scope;
@@ -1015,23 +1066,27 @@ fn analyze_loop_with_storage(
                 // The recursive callee appends to an Array owned outside
                 // this block. Publish its empty prefix even on zero trips.
                 let prepared = Changes::tree(id, *schema).prepare(m)?;
-                carry.before.extend(prepared.before);
-                carry.arrays.extend(prepared.arrays);
+                carry.add_storage(prepared);
                 return analyze_loop_with_storage(m, array, block, target, input_type, encoding,
                     valid, result, method, destination, input, carry);
             }
             result => result?,
         };
-        // These paths skip Array's callback summary. A collector can
-        // already contain a prefix on the first trip.
-        if discover_collections && target.is_none() && carry.before.is_empty() {
+        // A lookup can succeed only after an earlier iteration inserts
+        // the key. Recheck for additional collectors after installing
+        // the primary Hash, even if the first trip could not reach them.
+        if discover_collections && target.is_none() || method == "Array#each" && hash {
             let mut changes = Changes::default();
             changes.observe(m, &attempt.1, &attempt.0, Some(parameter));
             if changes.has_collections() {
                 m.nested_analysis_visits += attempt.0.instruction_visits;
-                let prepared = changes.prepare(m)?;
+                if carry.before.is_empty() && discover_collections {
+                    carry = changes.prepare(m)?;
+                } else if !changes.extend_collections(m, &mut carry)? {
+                    return Err("callback collector has no stable caller storage".into());
+                }
                 return analyze_loop_with_storage(m, array, block, target, input_type, encoding,
-                    valid, result, method, destination, input, prepared);
+                    valid, result, method, destination, input, carry);
             }
         }
         let result = attempt;
@@ -1201,10 +1256,18 @@ fn analyze_loop_with_storage(
                 let returned_buffer = carry.returned_buffer(m, &exit)?;
                 transfer = carry.leave(m, &entry, &mut exit.state, first_expression)?;
                 let arena = m.expressions.borrow();
-                if !excludes_materialized_strings(&arena, item_value, first_expression, &public)
-                    || matches!(&exit.completion, Completion::Raise(Value::Error { message, identity, .. })
-                        if !has_private_native_message(&arena, message, identity)
-                            && !excludes_materialized_strings(&arena, exit_source(&arena, &sources, message), first_expression, &public))
+                let exposes_message = match &exit.completion {
+                    Completion::Raise(Value::Error { message, identity, .. })
+                        if !public.is_empty() && !has_private_native_message(&arena, message, identity) =>
+                    {
+                        let source = exit_source(&arena, &sources, message);
+                        !literal_message_choice(&arena, source, &public)
+                            && !excludes_materialized_strings(&arena, source, first_expression, &public)
+                    }
+                    _ => false,
+                };
+                if exposes_message
+                    || !excludes_materialized_strings(&arena, item_value, first_expression, &public)
                 {
                     return Err("effectful iterator exposes a saved String identity".into());
                 }
@@ -1310,6 +1373,7 @@ fn analyze_loop_with_storage(
                 exit.state.aliases.retain(|key, value| !matches!(key, Value::Local(id)
                     if *id >= entry.next_id && crate::runtime_hashes::snapshot::promoted_row(value)));
                 let mut projected = project_caller(&entry, &exit.state, &mut scan);
+                discard_terminal_scratch(m, &exit.completion, &entry, &mut projected)?;
                 if projected.heap != entry.heap {
                     discard_scratch(m, block, &entry, &mut projected)?;
                 }
@@ -1359,8 +1423,17 @@ fn analyze_loop_with_storage(
                         .into_iter()
                         .filter_map(|(name, differs)| differs.then_some(name))
                         .collect();
+                    let detail = entry.heap.iter().filter_map(|(id, before)| {
+                        let after = projected.heap.get(id)?;
+                        if before == after { return None; }
+                        let field = before.ivars.iter().find(|(k, v)| after.ivars.get(*k) != Some(*v))
+                            .map(|(name, _)| name.clone()).or_else(||
+                                before.data.iter().zip(&after.data).position(|(a, b)| a != b)
+                                    .map(|i| format!("slot {i}"))).unwrap_or_else(|| "contents".into());
+                        Some(format!(" ({} {field})", before.class))
+                    }).min().unwrap_or_default();
                     return Err(format!(
-                        "effectful iterator changes unrepresented caller state: {}",
+                        "effectful iterator changes unrepresented caller state: {}{detail}",
                         changed.join(", ")
                     )
                     .into());
@@ -1527,15 +1600,9 @@ fn analyze_loop_with_storage(
                         } else { crate::backtrace_values::allocate(m, frames)? };
                         let fresh_message = {
                             let arena = m.expressions.borrow();
-                            // A diagnostic may select a literal based on the
-                            // current element. Save the selected text at the
-                            // throw site, before the loop operands disappear.
-                            let literal_choice = matches!(message.as_ref(), Value::Dynamic { id, .. }
-                                if matches!(&arena.nodes[id.0 as usize], Expr::Select {
-                                    yes: Value::Bytes(_), no: Value::Bytes(_), ..
-                                }));
                             let source = exit_source(&arena, &sources, &message);
-                            (literal_choice || private_string(&arena, source, first_expression, &public, 0))
+                            (literal_message_choice(&arena, source, &public)
+                                || private_string(&arena, source, first_expression, &public, 0))
                                 && !crate::return_region::frozen_result(
                                     &arena,
                                     &message,
@@ -1862,6 +1929,24 @@ pub(crate) fn result(m: &mut Machine, receiver: Value, destination: usize) -> R<
 mod tests {
     use super::*;
     use crate::{ids::NodeId, runtime_hashes::Allocation};
+
+    #[test]
+    fn a_diagnostic_can_test_a_saved_string_but_must_not_return_it() {
+        let mut arena = expr::Expressions::default();
+        let saved = arena.fresh_copy(Value::text("a"));
+        let test = arena.fresh(Expr::EncodingIs {
+            value: saved.clone(), encoding: Encoding::Ascii,
+        }, Types::BOOL);
+        let public = std::slice::from_ref(&saved);
+        let choice = arena.select(test.clone(), Value::text("a"), Value::text("b")).unwrap();
+        assert!(literal_message_choice(&arena, &choice, public));
+        assert!(!literal_message_choice(&arena, &choice, std::slice::from_ref(&choice)));
+        for (yes, no) in [(saved.clone(), Value::text("b")), (Value::text("a"), saved.clone())] {
+            let alias = arena.select(test.clone(), yes, no).unwrap();
+            assert!(!literal_message_choice(&arena, &alias, public));
+            assert!(!excludes_materialized_strings(&arena, &alias, 0, public));
+        }
+    }
 
     #[test]
     fn collector_requires_fresh_arrays_and_checks_every_write() {

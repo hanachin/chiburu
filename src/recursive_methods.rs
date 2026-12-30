@@ -3350,6 +3350,18 @@ pub(crate) fn export_error(m: &mut Machine, error: &Value) -> Result<Value, Fail
         let Value::Dynamic { id, .. } = value else {
             return Err("modified native error requires explicit loop export".into());
         };
+        // A nested iterator has already saved the dynamic backtrace on
+        // its exceptional exit and appended its own Ruby frames. Forward
+        // that whole prefix to the next iterator's HandlerValues action.
+        // Reading the original native slot again would drop those frames.
+        if number == 3 && matches!(&arena.nodes[id.0 as usize], Expr::BacktraceConcat {
+            left: Value::Dynamic { id: saved, types: Types::ARRAY },
+            right: Value::Dynamic { id: suffix, types: Types::ARRAY },
+        } if matches!(arena.nodes[saved.0 as usize], Expr::HandlerValue { element: Some((Types::BYTES, _)), .. })
+            && matches!(arena.nodes[suffix.0 as usize], Expr::BacktracePrefix { tail: Value::Nil, .. }))
+        {
+            return Ok(value.clone());
+        }
         let Expr::NativeValue {
             event: source,
             field,
@@ -3755,6 +3767,7 @@ fn analyze_body(
     child.native_dependencies = reads;
     child.stack.clear();
     child.suspended_methods.clear();
+    child.suspended_loop = None;
     child.iterator_blocks.clear();
     child.iterator_return = None;
     child.iterator_hash_source = None;
@@ -4623,6 +4636,38 @@ pub(crate) fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outer_iterator_keeps_an_already_exported_native_backtrace() {
+        let world = crate::world::World::new(serde_json::json!({
+            "objects": [], "ireps": [], "classes": {}, "methods": {},
+        })).unwrap();
+        let mut m = Machine::new(world).unwrap();
+        let mut arena = m.expressions.borrow_mut();
+        let mut native = |field, ty| arena.fresh(Expr::NativeValue {
+            event: 0, field, encoding: None, hash_values: None, array_values: None,
+            dense_array: false, fresh_string: false,
+        }, ty);
+        let message = native(2, Types::BYTES);
+        let identity = crate::exceptions::native_identity(native(4, Types(0)), true);
+        let left = arena.fresh(Expr::HandlerValue {
+            event: 2, field: 0, joined_string: false, shared_heap_read: false,
+            encoding: None, modes: None, element: Some((Types::BYTES, None)),
+        }, Types::ARRAY);
+        let right = arena.fresh(Expr::BacktracePrefix {
+            sites: None, items: vec![Value::text("inner")], tail: Value::Nil,
+        }, Types::ARRAY);
+        let trace = arena.fresh(Expr::BacktraceConcat { left, right: right.clone() }, Types::ARRAY);
+        drop(arena);
+        let error = |backtrace| Value::Error {
+            class: "RuntimeError".into(), message: Box::new(message.clone()),
+            identity: Box::new(identity.clone()), backtrace: Box::new(backtrace),
+            cause: Box::new(Value::Nil), cause_explicit: false,
+        };
+        let Value::Error { backtrace, .. } = export_error(&mut m, &error(trace.clone())).unwrap() else { panic!() };
+        assert_eq!(*backtrace, trace);
+        assert!(export_error(&mut m, &error(right)).is_err());
+    }
 
     #[test]
     fn native_writes_distinguish_new_collectors_from_existing_targets() {

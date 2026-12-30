@@ -1,25 +1,29 @@
 //! Reaching field definitions on a symbolic path. A physical row keeps its
 //! identity when the value in a column changes. The version is an analysis
 //! fact only: a join still loads from the row, with no runtime version tag.
-use crate::{expr::{self, Expr, Expressions, FieldKey, Types}, ids::ExprId, value::Value};
+use crate::{expr::{self, Expr, Expressions, FieldKey, Types}, heap_strings::Modes, ids::ExprId, value::Value};
 use im_rc::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Definition {
     source: Option<ExprId>,
     types: Types,
+    modes: Modes,
 }
 
 impl Definition {
-    fn new(value: &Value) -> Option<Self> {
+    const EMPTY: Self = Self { source: None, types: Types(0), modes: Modes::EMPTY };
+
+    fn new(arena: &Expressions, value: &Value) -> Option<Self> {
         let source = match value { Value::Dynamic { id, .. } => Some(*id), _ => None };
-        Some(Self { source, types: expr::types(value)? })
+        Some(Self { source, types: expr::types(value)?, modes: crate::heap_strings::expression_modes(arena, value, 32) })
     }
 
     fn join(self, other: Self) -> Self {
         Self {
             source: self.source.filter(|_| self.source == other.source),
             types: self.types.union(other.types),
+            modes: self.modes.union(other.modes),
         }
     }
 }
@@ -41,11 +45,11 @@ impl Versions {
         self.tags.get(&(row_id(row)?, FieldKey::ivar(class, name))).map(AsRef::as_ref)
     }
 
-    pub(crate) fn define(&mut self, owner: ExprId, row: &Value, key: &FieldKey, value: &Value) {
+    pub(crate) fn define(&mut self, arena: &Expressions, owner: ExprId, row: &Value, key: &FieldKey, value: &Value) {
         if let (Some(id), Value::Symbol(symbol)) = (row_id(row), value) {
             self.tags.insert((id, key.clone()), symbol.clone());
         }
-        if let (Value::Dynamic { id, .. }, Some(def)) = (row, Definition::new(value)) {
+        if let (Value::Dynamic { id, .. }, Some(def)) = (row, Definition::new(arena, value)) {
             self.rows.insert((*id, key.clone()), def);
             if let Some(older) = self.rows.get_mut(&(owner, key.clone())) {
                 *older = older.join(def);
@@ -54,7 +58,7 @@ impl Versions {
     }
 
     pub(crate) fn store(&mut self, arena: &Expressions, row: &Value, key: &FieldKey, value: &Value) {
-        let (Value::Dynamic { id, .. }, Some(def)) = (row, Definition::new(value)) else {
+        let (Value::Dynamic { id, .. }, Some(def)) = (row, Definition::new(arena, value)) else {
             *self = Self::default();
             return;
         };
@@ -75,7 +79,8 @@ impl Versions {
     // definition reaches it. A possible aliasing store kills the load.
     // This is a borrowed read only. Ruby-visible reads take a snapshot.
     pub(crate) fn borrow(&mut self, arena: &mut Expressions, row: &Value, key: &FieldKey, types: Types) -> Value {
-        let load = Expr::LoadField { row: row.clone(), field: key.clone() };
+        let modes = self.modes(arena, row, key);
+        let load = Expr::LoadField { row: row.clone(), field: key.clone(), modes };
         let Value::Dynamic { id, .. } = row else { return arena.fresh(load, types) };
         if let Some(source) = self.rows.get(&(*id, key.clone())).and_then(|def| def.source) {
             if arena.nodes.get(source.0 as usize) == Some(&load) {
@@ -84,7 +89,10 @@ impl Versions {
         }
         let value = arena.fresh(load, types);
         if let Value::Dynamic { id: source, .. } = value {
-            self.rows.insert((*id, key.clone()), Definition { source: Some(source), types });
+            self.rows.insert((*id, key.clone()), Definition {
+                source: Some(source), types,
+                modes: if types.contains(Types::BYTES) { modes.unwrap_or(Modes::ALL) } else { Modes::EMPTY },
+            });
         }
         value
     }
@@ -96,6 +104,19 @@ impl Versions {
         let id = row_id(row)?;
         let def = self.rows.get(&(id, key.clone()))?;
         def.source.filter(|_| def.types == Types::ARRAY)
+    }
+
+    // The column describes all stores. A particular load can have fewer
+    // reaching definitions. Only narrow its tag if aliases cannot retag it.
+    pub(crate) fn modes(&self, arena: &Expressions, row: &Value, key: &FieldKey) -> Option<Modes> {
+        if arena.shared_string_retags { return None; }
+        let id = row_id(row)?;
+        let def = self.rows.get(&(id, key.clone())).or_else(|| {
+            let shape = arena.instance_refs.get(&id)?;
+            self.rows.get(&(shape.rows, key.clone()))
+        })?;
+        (def.types.contains(Types::BYTES) && def.modes != Modes::ALL && def.modes != Modes::EMPTY)
+            .then_some(def.modes)
     }
 
     pub(crate) fn read(&self, owner: ExprId, row: &Value, key: &FieldKey, fallback: Types) -> Types {
@@ -207,32 +228,33 @@ pub(crate) fn preserves_unvisited(
 struct Column {
     owner: ExprId,
     key: FieldKey,
-    older: Types,
-    stops: Vec<Types>,
+    older: Definition,
+    stops: Vec<Definition>,
 }
 
 impl Column {
     // Follow the definitions of one fresh allocation. A write to a
     // different known allocation leaves it alone. Indirect stores are
     // included for the older rows as well as the current one.
-    fn reach(&mut self, body: &[EachNode], allocation: ExprId, first: crate::ids::NodeId, value: Types) {
+    fn reach(&mut self, arena: &Expressions, body: &[EachNode], allocation: ExprId, first: crate::ids::NodeId, value: Definition) -> Option<()> {
         let mut pending = vec![(first, value)];
-        let mut seen = vec![Types(0); body.len()];
+        let mut seen = vec![Definition::EMPTY; body.len()];
         while let Some((at, mut ty)) = pending.pop() {
             let joined = &mut seen[at.0 as usize];
-            if ty.subset(*joined) { continue; }
-            *joined = joined.union(ty);
+            let next = joined.join(ty);
+            if next == *joined { continue; }
+            *joined = next;
             match &body[at.0 as usize] {
                 EachNode::Hash { action, next } => {
                     if let Action::StoreField { row, field, value, .. } = action.as_ref() {
                         if field == &self.key && row_id(row) == Some(allocation) {
-                            ty = expr::types(value).expect("represented field store");
+                            ty = Definition::new(arena, value)?;
                         }
                     }
                     pending.push((*next, ty));
                 }
-                EachNode::Advance { .. } => self.older = self.older.union(ty),
-                EachNode::Stop { index, .. } => self.stops[*index] = self.stops[*index].union(ty),
+                EachNode::Advance { .. } => self.older = self.older.join(ty),
+                EachNode::Stop { index, .. } => self.stops[*index] = self.stops[*index].join(ty),
                 EachNode::Jump(next) => pending.push((*next, ty)),
                 EachNode::Branch { yes, no, .. } => pending.extend([(*yes, ty), (*no, ty)]),
                 EachNode::Host { success, error, range, .. } =>
@@ -244,6 +266,7 @@ impl Column {
                 EachNode::Invalid => {}
             }
         }
+        Some(())
     }
 
     fn summarize(mut self, arena: &Expressions, body: &[EachNode], latch: &mut Versions, exits: &mut [Versions]) {
@@ -267,27 +290,27 @@ impl Column {
                         let id = ExprId(*event);
                         if arena.instance_refs.get(&id).is_some_and(|shape| shape.rows == self.owner) {
                             let Some(i) = fields.iter().position(|key| *key == self.key) else { return };
-                            let Some(ty) = items.get(i).and_then(expr::types) else { return };
-                            self.reach(body, id, *next, ty);
+                            let Some(ty) = items.get(i).and_then(|v| Definition::new(arena, v)) else { return };
+                            if self.reach(arena, body, id, *next, ty).is_none() { return; }
                         }
                     }
                 }
                 Action::StoreField { row, field, value, .. } if field == &self.key => {
                     if !row_id(row).is_some_and(|id| fresh(arena, id)) {
-                        let Some(ty) = expr::types(value) else { return };
-                        self.older = self.older.union(ty);
+                        let Some(ty) = Definition::new(arena, value) else { return };
+                        self.older = self.older.join(ty);
                     }
                 }
                 _ => {}
             }
         }
-        if self.older != Types(0) {
-            latch.rows.insert((self.owner, self.key.clone()), Definition { source: None, types: self.older });
+        if self.older.types != Types(0) {
+            latch.rows.insert((self.owner, self.key.clone()), self.older);
         }
         for (exit, last) in exits.iter_mut().zip(self.stops) {
-            let types = self.older.union(last);
-            if types != Types(0) {
-                exit.rows.insert((self.owner, self.key.clone()), Definition { source: None, types });
+            let reaching = self.older.join(last);
+            if reaching.types != Types(0) {
+                exit.rows.insert((self.owner, self.key.clone()), reaching);
             }
         }
     }
@@ -318,9 +341,9 @@ pub(crate) fn summarize(
             if arena.instance_refs.get(&owner).is_none_or(|s| s.rows != owner) { continue; }
             for (_, field) in &layout.objects[0].fields {
                 let Field::Column { key, ty, .. } = field else { continue };
-                if ty.contains(Types::ARRAY) && ty.contains(Types::BYTES)
+                if ty.contains(Types::BYTES)
                     || ty.contains(Types::NIL) && ty.contains(Types::HASH) {
-                    columns.push(Column { owner, key: key.clone(), older: Types(0), stops: vec![Types(0); count] });
+                    columns.push(Column { owner, key: key.clone(), older: Definition::EMPTY, stops: vec![Definition::EMPTY; count] });
                 }
             }
         }
@@ -360,6 +383,35 @@ mod tests {
     }
 
     #[test]
+    fn only_reaching_string_stores_contribute_to_a_loads_encoding() {
+        use crate::expr::Encoding;
+        let mut arena = Expressions::default();
+        let row = allocation(&mut arena, None, Types::INSTANCE);
+        let key = FieldKey::ivar("Row", "@text");
+        let mut versions = Versions::default();
+        versions.define(&arena, ExprId(10), &row, &key, &Value::Nil);
+        let empty = versions.clone();
+        versions.store(&arena, &row, &key, &Value::text("猫"));
+        versions.intersect(&empty);
+        let loaded = versions.borrow(&mut arena, &row, &key, Types::OPTIONAL_BYTES);
+        assert_eq!(arena.encoding(&loaded), Some(Encoding::Utf8));
+
+        let binary = arena.encoded(Value::text("b"), Encoding::Binary, Types::BYTES);
+        let other = arena.fresh(Expr::Field(b"maybe".to_vec()), Types::INSTANCE);
+        versions.store(&arena, &other, &key, &binary);
+        let mixed = versions.borrow(&mut arena, &row, &key, Types::OPTIONAL_BYTES);
+        assert_ne!(mixed, loaded);
+        assert_eq!(arena.encoding(&mixed), None);
+        assert_eq!(crate::heap_strings::expression_modes(&arena, &mixed, 8),
+            Modes::one(Encoding::Utf8).union(Modes::one(Encoding::Binary)));
+        versions.store(&arena, &row, &key, &binary);
+        assert_eq!(versions.modes(&arena, &row, &key), Some(Modes::one(Encoding::Binary)));
+        arena.shared_string_retags = true;
+        assert_eq!(versions.modes(&arena, &row, &key), None);
+        assert_eq!(arena.encoding(&loaded), None);
+    }
+
+    #[test]
     fn a_must_alias_replaces_the_definition_and_a_may_alias_joins_it() {
         let mut arena = Expressions::default();
         let owner = ExprId(10);
@@ -369,7 +421,7 @@ mod tests {
         let any = arena.fresh(Expr::Field(b"indirect".to_vec()), Types::INSTANCE);
         let mut versions = Versions::default();
         let domain = Types::BYTES.union(Types::ARRAY);
-        for row in [&one, &two] { versions.define(owner, row, &FieldKey::ivar("Row", "@a"), &Value::text("a")); }
+        for row in [&one, &two] { versions.define(&arena, owner, row, &FieldKey::ivar("Row", "@a"), &Value::text("a")); }
         let before = versions.clone();
         versions.store(&arena, &one, &FieldKey::ivar("Row", "@a"), &array);
         assert_eq!(versions.read(owner, &one, &FieldKey::ivar("Row", "@a"), domain), Types::ARRAY);
@@ -438,7 +490,7 @@ mod tests {
                 EachNode::Advance { append: None, cursor: None },
             ];
             let mut latch = Versions::default();
-            let column = Column { owner: ExprId(0), key: key.clone(), older: Types(0), stops: vec![] };
+            let column = Column { owner: ExprId(0), key: key.clone(), older: Definition::EMPTY, stops: vec![] };
             column.summarize(&arena, &body, &mut latch, &mut []);
             !latch.is_empty()
         };
@@ -465,9 +517,12 @@ mod tests {
                 EachNode::Stop { index: 1, value: None, append: None, cursor: None },
             ],
         };
-        let mut column = Column { owner: ExprId(0), key: FieldKey::ivar("Item", "@text"), older: Types(0), stops: vec![Types(0); 2] };
-        column.reach(&body.nodes, row, body.root, Types::BYTES);
-        assert_eq!(column.older, Types::ARRAY);
-        assert_eq!(column.stops, [Types::BYTES, Types::ARRAY]);
+        let mut column = Column { owner: ExprId(0), key: FieldKey::ivar("Item", "@text"), older: Definition::EMPTY, stops: vec![Definition::EMPTY; 2] };
+        let arena = Expressions::default();
+        let text = Definition::new(&arena, &Value::text("text")).unwrap();
+        column.reach(&arena, &body.nodes, row, body.root, text).unwrap();
+        assert_eq!(column.older.types, Types::ARRAY);
+        assert_eq!(column.stops[0], text);
+        assert_eq!(column.stops[1].types, Types::ARRAY);
     }
 }

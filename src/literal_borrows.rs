@@ -482,8 +482,8 @@ mod tests {
         let mut plan = Plan::default();
         let mut arena = plan.expressions.borrow_mut();
         let row = arena.fresh(Expr::CollectionSlot { event: 1, values: None }, Types::INSTANCE);
-        let write = arena.fresh(Expr::LoadField { row: row.clone(), field: crate::expr::FieldKey::ivar("Row", "@parts") }, Types::ARRAY);
-        let read = arena.fresh(Expr::LoadField { row, field: crate::expr::FieldKey::ivar("Row", "@parts") }, Types::ARRAY);
+        let write = arena.fresh(Expr::LoadField { row: row.clone(), field: crate::expr::FieldKey::ivar("Row", "@parts"), modes: None }, Types::ARRAY);
+        let read = arena.fresh(Expr::LoadField { row, field: crate::expr::FieldKey::ivar("Row", "@parts"), modes: None }, Types::ARRAY);
         let text = arena.fresh_copy(Value::text(""));
         let other = arena.fresh_copy(Value::text(""));
         let last = arena.fresh(Expr::HashReadSlot { event: 2, types: Types::BYTES, encoding: None,

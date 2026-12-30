@@ -6,6 +6,7 @@ use crate::instance_projection::{slot, slot_presence, slot_value};
 use super::{Action, Completion, Expr, Machine, Node, R, State, Types, Value, expr};
 use crate::{plan::Plan, runtime_hashes::{Allocation, collection_slot}};
 use crate::ids::ExprId;
+use crate::heap_strings::{Modes, expression_modes};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -63,7 +64,7 @@ fn unchanged_operand(state: &State, value: &Value) -> bool {
 #[derive(Clone, Copy)]
 struct Domain {
     types: Types,
-    encoding: Option<expr::Encoding>,
+    modes: Modes,
     shape: Option<live::Shape>,
 }
 
@@ -137,11 +138,10 @@ impl Changes {
                         let field = self.slots.entry(Location::Buffer(*id)).or_insert_with(|| Field {
                             initial: key.clone(),
                             presence: None,
-                            domain: Domain { types: Types::BYTES, encoding: arena.encoding(key), shape: None },
+                            domain: Domain { types: Types::BYTES, modes: expression_modes(&arena, key, 32), shape: None },
                         });
-                        if field.domain.encoding != arena.encoding(exit.state.resolve_alias(key)) {
-                            field.domain.encoding = None;
-                        }
+                        field.domain.modes = field.domain.modes.union(
+                            expression_modes(&arena, exit.state.resolve_alias(key), 32));
                     }
                 }
             }
@@ -250,14 +250,14 @@ impl Changes {
                 let shape = live::shape(&arena, &initial).or_else(|| live::shape(&arena, new));
                 let field = self.slots.entry(location).or_insert_with(|| Field {
                     domain: Domain {
-                        types: a, shape, encoding: (a == Types::BYTES).then(|| arena.encoding(&initial)).flatten(),
+                        types: a, shape, modes: expression_modes(&arena, &initial, 32),
                     },
                     initial,
                     presence: (presence != Value::Bool(true)).then_some(presence),
                 });
                 field.domain.types = field.domain.types.union(b);
                 field.domain.shape = field.domain.shape.or(shape);
-                if field.domain.encoding != arena.encoding(new) { field.domain.encoding = None; }
+                field.domain.modes = field.domain.modes.union(expression_modes(&arena, new, 32));
             }
         }
     }
@@ -276,9 +276,28 @@ impl Changes {
                 _ => return None,
             }
             (field.presence.is_none()
-                && field.domain.types.subset(Types::INT.union(Types::BOOL).union(Types::NIL)))
+                && field.domain.types.subset(Types::INT.union(Types::BOOL).union(Types::OPTIONAL_BYTES)))
                 .then(|| location.clone())
         })
+    }
+
+    // A later trip can expose a second collector behind a test on
+    // the first one. Preserve previously bound scalar parameters. Only
+    // storage owned by a caller can be lifted out of this callback.
+    pub(super) fn extend_collections(mut self, m: &mut Machine, carry: &mut Carry) -> R<bool> {
+        self.collections.retain(|id, _| m.state.heap.contains_key(id)
+            && !m.state.runtime_arrays.contains_key(id) && !m.state.runtime_hashes.contains_key(id));
+        if self.collections.is_empty() { return Ok(false); }
+        for (&id, items) in &self.collections {
+            if m.source_loop.as_ref().is_some_and(|outer| id < outer.first_local)
+                && items.subset(Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL))
+                && m.state.heap[&id].kind == "Array"
+            { return Err(crate::builtins::Failure::NeedArrayPromotion(id)); }
+        }
+        self.slots.clear();
+        let extra = self.prepare(m)?;
+        carry.add_storage(extra);
+        Ok(true)
     }
 
     pub(crate) fn prepare_collections(mut self, m: &mut Machine) -> R<Vec<Action>> {
@@ -381,14 +400,15 @@ impl Changes {
 }
 
 fn operand(m: &Machine, event: u32, field: usize, domain: Domain, shared_heap_read: bool) -> R<Value> {
-    let Domain { types, encoding, shape } = domain;
+    let Domain { types, modes, shape } = domain;
     if types.contains(Types::INSTANCE) && (!types.subset(Types::INSTANCE.union(Types::NIL)) || shape.is_none()) {
         return Err("iterator needs a stable instance layout".into());
     }
     let mut arena = m.expressions.borrow_mut();
     let value = arena.fresh(Expr::HandlerValue {
         event, field: field.try_into().map_err(|_| "too many iterator state slots")?,
-        joined_string: false, shared_heap_read, encoding, modes: None, element: None,
+        joined_string: false, shared_heap_read, encoding: modes.singleton(),
+        modes: types.contains(Types::BYTES).then_some(modes), element: None,
     }, types);
     if let Some(shape) = shape { live::bind(&mut arena, &value, shape); }
     if types == Types::INT {
@@ -400,7 +420,7 @@ fn operand(m: &Machine, event: u32, field: usize, domain: Domain, shared_heap_re
     Ok(value)
 }
 
-const PRESENCE: Domain = Domain { types: Types::BOOL, encoding: None, shape: None };
+const PRESENCE: Domain = Domain { types: Types::BOOL, modes: Modes::EMPTY, shape: None };
 
 impl Field {
     // Keep the two projections independent. Unobserved presence can be
@@ -438,6 +458,15 @@ pub(super) struct Carry {
 }
 
 impl Carry {
+    pub(super) fn add_storage(&mut self, storage: Self) {
+        // Widening can replace the initial scalar transfer on the next
+        // retry. Keep it last, after all of the collector allocations.
+        debug_assert!(!storage.has_fields());
+        let at = self.before.len() - usize::from(self.has_fields());
+        self.before.splice(at..at, storage.before);
+        self.arrays.extend(storage.arrays);
+    }
+
     fn initialize(&mut self, m: &mut Machine) -> R<()> {
         self.event = m.expressions.borrow().nodes.len() as u32;
         let mut values = vec![];
@@ -447,7 +476,9 @@ impl Carry {
         let shared_retags = m.expressions.borrow().shared_string_retags;
         for (location, field) in &mut self.slots {
             if !matches!(location, Location::Buffer(_)) {
-                if shared_retags { field.domain.encoding = None; }
+                if shared_retags && field.domain.types.contains(Types::BYTES) {
+                    field.domain.modes = Modes::ALL;
+                }
                 crate::runtime_hashes::mark_escape(m, &field.initial);
             }
             // A zero-trip loop retains the original reference and presence.
@@ -479,10 +510,9 @@ impl Carry {
                 field.domain.shape = field.domain.shape.or(observed.domain.shape);
                 changed |= types != field.domain.types;
                 field.domain.types = types;
-                if field.domain.encoding.is_some() && field.domain.encoding != observed.domain.encoding {
-                    field.domain.encoding = None;
-                    changed = true;
-                }
+                let modes = field.domain.modes.union(observed.domain.modes);
+                changed |= modes != field.domain.modes;
+                field.domain.modes = modes;
             } else {
                 self.slots.insert(location, observed);
                 changed = true;
@@ -491,14 +521,13 @@ impl Carry {
         // The probe may have seen only the first iteration. A fixed
         // encoding must also hold after every path through the loop body.
         for (location, field) in &mut self.slots {
-            if !matches!(location, Location::Buffer(_)) || field.domain.encoding.is_none() { continue; }
+            if !matches!(location, Location::Buffer(_)) || field.domain.modes == Modes::ALL { continue; }
             for node in &plan.nodes {
                 let Node::Exit(exit) = node else { continue };
-                if m.expressions.borrow().encoding(&location.read(&exit.state)?) != field.domain.encoding {
-                    field.domain.encoding = None;
-                    changed = true;
-                    break;
-                }
+                let modes = expression_modes(&m.expressions.borrow(), &location.read(&exit.state)?, 32);
+                let joined = field.domain.modes.union(modes);
+                changed |= joined != field.domain.modes;
+                field.domain.modes = joined;
             }
         }
         if changed {
@@ -526,14 +555,14 @@ impl Carry {
             location.write(&mut child.state, input)?;
         }
         if store_argument {
-            let encoding = child.expressions.borrow().encoding(argument);
-            let input = operand(child, event, values.len(), Domain { types: Types::BYTES, encoding, shape: None }, true)?;
+            let modes = expression_modes(&child.expressions.borrow(), argument, 32);
+            let input = operand(child, event, values.len(), Domain { types: Types::BYTES, modes, shape: None }, true)?;
             values.push(std::mem::replace(argument, input));
             crate::runtime_hashes::mark_escape(child, argument);
             // Saving the block argument does not change its current tag.
             // Keep the input contract as a predicate on this iteration's
             // snapshot. Alias writes invalidate it via string_replace.
-            if encoding.is_some() && child.expressions.borrow().shared_string_retags {
+            if modes.singleton().is_some() && child.expressions.borrow().shared_string_retags {
                 child.state.assume(crate::heap_strings::tag_observation(argument), true);
             }
         }
@@ -588,7 +617,7 @@ impl Carry {
                 }
             }
             if !expr::types(&value).is_some_and(|ty| ty.subset(domain.types))
-                || domain.encoding.is_some_and(|enc| m.expressions.borrow().encoding(&value) != Some(enc))
+                || !expression_modes(&m.expressions.borrow(), &value, 32).subset(domain.modes)
                 || (value != Value::Nil && live::shape(&m.expressions.borrow(), &value) != domain.shape)
                 || !unchanged_operand(state, &value)
             {

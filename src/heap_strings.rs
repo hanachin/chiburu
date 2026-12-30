@@ -54,6 +54,7 @@ pub(crate) fn hash_class(world: &crate::world::World, class: &str) -> Slot {
 pub struct Modes(u8);
 
 impl Modes {
+    pub(crate) const EMPTY: Self = Self(0);
     pub(crate) const ALL: Self = Self(7);
     const TEXT: Self = Self(bit(Encoding::Utf8) | bit(Encoding::Ascii));
 
@@ -77,7 +78,7 @@ impl Modes {
         self.0 & bit(mode) != 0
     }
 
-    fn subset(self, other: Self) -> bool {
+    pub(crate) fn subset(self, other: Self) -> bool {
         self.0 & !other.0 == 0
     }
 
@@ -490,11 +491,14 @@ pub(crate) fn expression_modes(arena: &Expressions, value: &Value, fuel: u8) -> 
     let Value::Dynamic { id, .. } = value else { return Modes::ALL };
     match &arena.nodes[id.0 as usize] {
         Expr::RegionValue { modes, .. } if *modes != Modes::default() => *modes,
-        Expr::HandlerValue { modes: Some(modes), .. } => *modes,
+        Expr::HandlerValue { modes: Some(modes), .. }
+        | Expr::LoadField { modes: Some(modes), .. } => *modes,
         Expr::Select { yes, no, .. } => {
             expression_modes(arena, yes, fuel - 1).union(expression_modes(arena, no, fuel - 1))
         }
-        Expr::Copy { value } | Expr::Snapshot { value, .. } => expression_modes(arena, value, fuel - 1),
+        Expr::Copy { value } | Expr::Snapshot { value, .. }
+        | Expr::MatchCapture { subject: value, .. } | Expr::StringRange { value, .. }
+        | Expr::StringCharacter { value } => expression_modes(arena, value, fuel - 1),
         _ => Modes::ALL,
     }
 }

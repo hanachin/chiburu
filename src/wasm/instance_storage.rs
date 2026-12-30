@@ -73,7 +73,7 @@ mod tests {
         let b = FieldKey::ivar("Node", "@b");
         let c = FieldKey::ivar("Node", "@c");
         for field in [c.clone(), a.clone(), FieldKey::ivar("Other", "@b")] {
-            arena.fresh(Expr::LoadField { row: Value::Nil, field }, Types::BYTES);
+            arena.fresh(Expr::LoadField { row: Value::Nil, field, modes: None }, Types::BYTES);
         }
         let mut plan = Instances::analyze(&arena);
         assert_eq!(plan.reserve(&[b.clone(), c.clone(), a.clone()]), 2);

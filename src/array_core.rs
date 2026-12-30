@@ -131,7 +131,7 @@ pub(crate) fn local_read_ready(
     let Value::Local(id) = receiver else { return false };
     if m.contracts.is_none() || m.native_frame.is_some() || m.projection_capture.is_some()
         || !m.world.dispatch_unchanged() || m.iterator_append_target == Some(*id)
-        || m.state.escaped_arrays.contains(id)
+        || m.state.escaped_arrays.contains(id) || m.state.runtime_arrays.contains_key(id)
         || !m.state.object(receiver).is_ok_and(|object| object.kind == "Array" && object.class == "Array")
     {
         return false;

@@ -287,6 +287,9 @@ pub struct Machine {
     // True if unwinding an outlined iterator can resume in a suspended caller.
     pub(crate) suspended_unwind: bool,
     pub(crate) suspended_methods: Vec<(u64, String)>,
+    // A nested callback can recursively enter a method whose source loop
+    // still owns a collector. Keep the allocation boundary, not its stack.
+    pub(crate) suspended_loop: Option<u64>,
     pub(crate) source_loop: Option<crate::source_while::Stop>,
     pub(crate) iterator_return: Option<(u64, usize, usize)>,
     pub(crate) iterator_hash_source: Option<(Value, crate::ids::ExprId)>,
@@ -445,6 +448,7 @@ impl Machine {
             && self.array_hash_collector == other.array_hash_collector
             && self.suspended_unwind == other.suspended_unwind
             && self.suspended_methods == other.suspended_methods
+            && self.suspended_loop == other.suspended_loop
             && self.source_loop == other.source_loop
             && self.iterator_return == other.iterator_return
             && self.iterator_hash_source == other.iterator_hash_source
@@ -522,6 +526,7 @@ impl Machine {
             shared_saved_arrays: Default::default(),
             suspended_unwind: false,
             suspended_methods: vec![],
+            suspended_loop: None,
             source_loop: None,
             iterator_return: None,
             iterator_hash_source: None,
@@ -2591,6 +2596,11 @@ impl Machine {
                 return Ok(step);
             }
             if let ("force_encoding", [target]) = (name, args.as_slice()) {
+                if let Some(step) = crate::string_encoding::scoped_slice(
+                    self, &receiver, target, implicit, destination,
+                )? {
+                    return Ok(step);
+                }
                 if let Some(call) = crate::string_encoding::named_retag(
                     self, &receiver, target, implicit, destination,
                 )? {

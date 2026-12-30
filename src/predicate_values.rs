@@ -34,6 +34,15 @@ fn capture_result(m: &mut Machine, value: &Value, fused: bool) -> Result<Option<
     if let Some(saved) = capture_split(m, value)? {
         return Ok(Some(saved));
     }
+    if needs_snapshot(m, value, fused) {
+        return snapshot(m, value.clone()).map(Some);
+    }
+    Ok(None)
+}
+
+/// Predict the ordered read before a straight-line instruction consumes
+/// it. Only the actual send may allocate the snapshot and its event.
+pub(crate) fn needs_snapshot(m: &Machine, value: &Value, fused: bool) -> bool {
     let save_string_result = {
         let arena = m.expressions.borrow();
         // A scoped String operation is otherwise evaluated at every use,
@@ -52,13 +61,7 @@ fn capture_result(m: &mut Machine, value: &Value, fused: bool) -> Result<Option<
             ));
         scoped_character_operation || text_dependency(&arena, value, fused)
     };
-    if save_string_result {
-        return snapshot(m, value.clone()).map(Some);
-    }
-    if !m.state.runtime_hashes.is_empty() && reads_current_heap(&m.expressions.borrow(), value) {
-        return snapshot(m, value.clone()).map(Some);
-    }
-    Ok(None)
+    save_string_result || !m.state.runtime_hashes.is_empty() && reads_current_heap(&m.expressions.borrow(), value)
 }
 
 /// A parameterized expression otherwise runs at every use. A Ruby split

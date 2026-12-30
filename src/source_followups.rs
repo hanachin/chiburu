@@ -361,7 +361,9 @@ impl Followups {
             match m.step_prepared()? {
                 Step::Continue => None,
                 Step::Complete(completion) => Some(completion),
-                _ => return Err("source followup requires a queue decision".into()),
+                _ => return Err(format!(
+                    "source followup {} requires a queue decision at {}:{pc}", kind.name(), origin.0,
+                ).into()),
             }
         };
         Ok(Some((kind.name(), completion)))
@@ -502,6 +504,9 @@ fn string_concat_ready(m: &mut Machine, destination: usize) -> bool {
     [&left, &right]
         .iter()
         .all(|value| crate::expr::types(value) == Some(crate::expr::Types::BYTES))
+        // String#to_s may take an ordered snapshot even when its return
+        // type and encoding are already known. Schedule that action.
+        && !crate::predicate_values::needs_snapshot(m, &right, false)
         && crate::branch_facts::compatible_strings(m, &left, &right)
         && matches!(
             m.world.lookup("String", "to_s", false, true, false, None),

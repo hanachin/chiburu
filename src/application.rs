@@ -329,14 +329,17 @@ pub fn analyze_with_diagnostics(
         // Check the lifetime assumption on the complete graph, after
         // specialization. A retag before a Host reply cannot affect it.
         let projected = std::env::var_os("CHIBURU_ROW_CONTRACTS").is_some();
-        let mut first = analyze(true, projected);
+        // Text exports have a UTF-8 entry contract. A write that could
+        // change a shared header requests a fresh analysis with mutable tags.
+        let mutable_tags = world.snapshot.get("string_export").is_none();
+        let mut first = analyze(mutable_tags, projected);
         if projected && first.0.as_ref().is_ok_and(|(app, _, _)| !crate::row_map::stable_encodings(&app.plan)) {
             if let Some(error) = total_work.exhausted() { return Err(error); }
             if let Some(reporter) = reporter {
                 reporter.event("row_encoding_retry", serde_json::json!({}));
             }
             *world.literal_regexp.borrow_mut() = Default::default();
-            first = analyze(true, false);
+            first = analyze(mutable_tags, false);
         }
         let (result, extended_joins, extended_replayed) = if let (Err(Failure::Refusal(reason)), ..) = &first {
             // Retry the other header policy with fresh state and the same
@@ -346,7 +349,7 @@ pub fn analyze_with_diagnostics(
                 reporter.event("string_encoding_admission_retry", serde_json::json!({ "reason": reason }));
             }
             *world.literal_regexp.borrow_mut() = Default::default();
-            analyze(false, false)
+            analyze(!mutable_tags, false)
         } else {
             first
         };

@@ -302,7 +302,11 @@ pub enum Expr {
         element: Types,
     },
     InstanceView { row: Value, member: usize },
-    LoadField { row: Value, field: FieldKey },
+    LoadField {
+        row: Value, field: FieldKey,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        modes: Option<crate::heap_strings::Modes>,
+    },
     SamePointer {
         left: Value,
         right: Value,
@@ -1966,7 +1970,10 @@ impl Expressions {
                 Expr::Apply { op: PureOp::Sha256Hex | PureOp::Base64Encode { .. }, .. } => Some(Encoding::Utf8),
                 Expr::Apply { op: PureOp::PackInteger { .. } | PureOp::Base64Decode { mode: 3 }, .. } =>
                     Some(Encoding::Binary),
-                Expr::LoadField { row, field } => crate::arrays::objects::tree::encoding(self, row, field),
+                Expr::LoadField { row, field, modes } => match modes {
+                    Some(modes) => modes.singleton(),
+                    None => crate::arrays::objects::tree::encoding(self, row, field),
+                },
                 Expr::StringCharacter { value } => self.encoding(value),
                 Expr::TextParameter(_) | Expr::CalendarTime { .. }
                 | Expr::DiagnosticText { .. }

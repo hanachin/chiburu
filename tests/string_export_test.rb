@@ -379,6 +379,24 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_scan_discovers_an_array_write_only_after_a_repeated_key
+    check(<<~'APP', 'edit', <<~'JS')
+      Chiburu.export(:edit) do |text|
+        seen = {}
+        duplicates = []
+        text.scan(/(.)(.)/).each do |key, value|
+          duplicates << value if seen.key?(key)
+          seen[key] = value
+        end
+        duplicates.join
+      end
+    APP
+      for (const [input, output] of [["", ""], ["a1", ""], ["a1a2", "2"], ["a1b2a雪b猫a!", "雪猫!"]]) {
+        assert.equal(app.edit(input), output, input);
+      }
+    JS
+  end
+
   def test_scan_membership_reads_the_collector_before_its_first_store
     check(<<~'APP', 'duplicates', <<~'JS')
       Chiburu.export(:duplicates) do |input|
@@ -3557,6 +3575,141 @@ class StringExportTest < Minitest::Test
       for (const text of ["", "  ", "no spaces", " ".repeat(4096) + "猫 a", " 🐾"]) {
         assert.equal(app.trim(text), text.replace(/^ +/, ""));
       }
+    JS
+  end
+
+  def test_a_byte_slice_restores_the_input_even_when_the_slice_raises
+    check(<<~'APP', 'extract', <<~'JS')
+      require 'strscan'
+      class Slice
+        def read(range, cursor)
+          result = nil
+          begin
+            original = cursor.string.encoding
+            cursor.string.force_encoding("ASCII-8BIT")
+            result = cursor.string[range].force_encoding(original)
+          ensure
+            cursor.string.force_encoding(original)
+          end
+          result
+        end
+      end
+      Chiburu.export(:extract) do |text|
+        cursor = StringScanner.new(text)
+        value = Slice.new.read(1...4, cursor)
+        [value, text.length.to_s, cursor.string.encoding.name].join("|")
+      end
+    APP
+      assert.equal(app.extract("!猫🐈"), "猫|3|UTF-8");
+      assert.equal(app.extract("abcde"), "bcd|5|UTF-8");
+      assert.throws(() => app.extract(""), /uncaught Ruby exception/);
+      assert.equal(app.extract("!雪"), "雪|2|UTF-8");
+    JS
+  end
+
+  def test_an_observable_temporary_retag_reaches_the_other_alias
+    check(<<~'APP', 'widths', <<~'JS')
+      require 'strscan'
+      class Reader
+        def widths(text)
+          cursor = StringScanner.new(text)
+          original = text.encoding
+          begin
+            cursor.string.force_encoding("ASCII-8BIT")
+            width = text.length
+          ensure
+            cursor.string.force_encoding(original)
+          end
+          width.to_s + "/" + text.length.to_s
+        end
+      end
+      Chiburu.export(:widths) { |text| Reader.new.widths(text) }
+    APP
+      assert.equal(app.widths("a猫🐈"), "8/3");
+      assert.equal(app.widths(""), "0/0");
+      assert.equal(app.widths("é"), "2/1");
+    JS
+  end
+
+  def test_only_the_final_field_store_reaches_the_next_text_match
+    check(<<~'APP', 'pairs', <<~'JS')
+      require 'strscan'
+      class Piece
+        attr_accessor :text
+        def initialize(text)
+          @text = text
+        end
+      end
+      Chiburu.export(:pairs) do |text|
+        scan = StringScanner.new(text)
+        rows = []
+        while scan.scan(/([^,]+),?/)
+          row = Piece.new("".b)
+          rows << row
+          row.text = scan[1]
+        end
+        rows.map do |row|
+          word = row.text
+          match = word && word.match(/(.)\1/)
+          match ? match[1].to_s : "-"
+        end.join
+      end
+    APP
+      assert.equal(app.pairs(""), "");
+      assert.equal(app.pairs("猫猫,ab,🐈🐈,雪"), "猫-🐈-");
+      assert.equal(app.pairs("aa,éé,猫🐈"), "aé-");
+    JS
+  end
+
+  def test_nested_iteration_carries_a_local_across_strings_from_a_field
+    check(<<~'APP', 'widths', <<~'JS')
+      require 'strscan'
+      class Row
+        attr_reader :parts
+        def initialize(word)
+          @parts = [word, word]
+        end
+      end
+      Chiburu.export(:widths) do |text|
+        scan = StringScanner.new(text)
+        rows = []
+        while scan.scan(/([^,]+),?/)
+          rows << Row.new(scan[1].to_s)
+        end
+        rows.map do |row|
+          count = 0
+          row.parts.each { |word| count += word.length }
+          count.to_s
+        end.join(",")
+      end
+    APP
+      assert.equal(app.widths(""), "");
+      assert.equal(app.widths("a,雪だるま,🐈"), "2,8,2");
+      assert.equal(app.widths("é,aaa"), "2,6");
+    JS
+  end
+
+  def test_optional_string_field_keeps_the_encoding_of_a_loop_capture
+    check(<<~'APP', 'last', <<~'JS')
+      require 'strscan'
+      class Cursor
+        def last(text)
+          scanner = StringScanner.new(text)
+          @word = nil
+          while scanner.scan(/([^,]+),?/)
+            @word = scanner[1]
+          end
+          return "empty" unless @word
+          match = @word.match(/(.)\1/)
+          match ? match[1].to_s : "single"
+        end
+      end
+      Chiburu.export(:last) { |text| Cursor.new.last(text) }
+    APP
+      assert.equal(app.last(""), "empty");
+      assert.equal(app.last("a,猫猫"), "猫");
+      assert.equal(app.last("éé,🐈🐈"), "🐈");
+      assert.equal(app.last("aa,🐈雪"), "single");
     JS
   end
 

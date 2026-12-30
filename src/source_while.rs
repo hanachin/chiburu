@@ -4,6 +4,7 @@ use crate::{
     builtins::Failure,
     expr::{self, Expr, PureOp, Types},
     flow::Record,
+    heap_strings::Modes,
     host_each::{EachExit, EachStep, Location},
     ids::{ExprId, NodeId},
     machine::{Completion, Machine},
@@ -15,7 +16,9 @@ use crate::{
 use std::rc::Rc;
 mod frontier;
 pub(crate) use frontier::Frontier;
-pub(crate) const BODY_LIMIT: u64 = 16_384;
+// A loop can inline a chain of parser callbacks. Limit its own work
+// separately from the nested bodies charged to the enclosing analysis.
+pub(crate) const BODY_LIMIT: u64 = 65_536;
 
 type Contracts = Rc<Vec<Rc<crate::arrays::objects::Layout>>>;
 
@@ -102,9 +105,9 @@ impl Stop {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Operand {
     types: Types,
-    // Only private buffers may rely on the entry tag. A different or
-    // unknown tag on any latch removes the assumption for the next pass.
-    encoding: Option<expr::Encoding>,
+    // Union the tags of the String arms of all reaching definitions.
+    // Nil and other non-string alternatives add no encoding.
+    modes: Modes,
     integer: Option<(i64, i64)>,
     array_items: Types,
     hash_items: Types,
@@ -141,13 +144,13 @@ impl Operand {
         } else { Types(0) };
         let shape = crate::arrays::objects::live::shape(&m.expressions.borrow(), value);
         if types.contains(Types::INSTANCE) && shape.is_none() { return None; }
-        let encoding = if types == Types::BYTES { m.expressions.borrow().encoding(value) } else { None };
-        Some(Self { types, encoding, integer, array_items, hash_items, shape })
+        let modes = crate::heap_strings::expression_modes(&m.expressions.borrow(), value, 32);
+        Some(Self { types, modes, integer, array_items, hash_items, shape })
     }
 
     fn add(&mut self, value: Self) {
         if self.shape.is_none() { self.shape = value.shape; }
-        if self.encoding != value.encoding { self.encoding = None; }
+        self.modes = self.modes.union(value.modes);
         self.types = self.types.union(value.types);
         self.array_items = self.array_items.union(value.array_items);
         self.hash_items = self.hash_items.union(value.hash_items);
@@ -242,6 +245,16 @@ fn outline_shape<'a>(m: &Machine, frame: &'a crate::machine::Activation) -> Opti
 
 pub(crate) fn can_outline(m: &Machine, frame: &crate::machine::Activation) -> bool {
     outline_shape(m, frame).is_some()
+}
+
+// The proof for merging a callee's returns cannot schedule a loop of
+// its own. A cursor condition depends on the next runtime input even
+// when every register still holds the same reference.
+pub(crate) fn cursor_header(m: &Machine) -> bool {
+    let Some(frame) = m.stack.last() else { return false };
+    if !frame.flow.loop_headers.contains(&frame.pc) { return false; }
+    outline_shape(m, frame).is_some_and(|shape| matches!(
+        loop_guard(m, frame, shape.header, *shape.latches.last().unwrap()), Guard::Cursor))
 }
 
 // Walk the operands of the condition, excluding loop-carried values
@@ -430,7 +443,7 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
             if fields.contains(&field) { continue; }
             let Some(value) = object.ivars.get(key) else { continue };
             let value = m.resolve(value);
-            if !expr::types(&value).is_some_and(|t| t.subset(scalar)) { continue; }
+            if !expr::types(&value).is_some_and(|t| t.subset(scalar.union(Types::BYTES))) { continue; }
             fields.push(field);
             initial.push(value);
         }
@@ -451,7 +464,6 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
     let Some(mut types) = initial.iter().map(|value| Operand::from_value(m, value)).collect::<Option<Vec<_>>>() else {
         return Ok(None);
     };
-    for operand in &mut types[..ordinary] { operand.encoding = None; }
     // Widen only from values carried by actual backedges.
     let home = frame.frame.clone();
     let scope = m.expressions.borrow().scope;
@@ -478,7 +490,7 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
             trace.source_loop(rid, || serde_json::json!({
                 "irep": rid, "header": header, "instruction_visits": effort, "total_visits": *visits,
                 "phase": match &outcome {
-                    Ok(Attempt::Discover(..)) => "discover",
+                    Ok(Attempt::Discover(..) | Attempt::SavedStrings(_)) => "discover",
                     Ok(Attempt::Complete(..)) => "verify",
                     Err(_) => "interrupted",
                 },
@@ -563,6 +575,20 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
         };
         let (mut result, mut incoming) = match outcome {
             Attempt::Complete(result, incoming) => (result, incoming),
+            Attempt::SavedStrings(mut ids) => {
+                // Establish each initialized String identity once, ahead
+                // of every possible first use, then recheck all backedges.
+                m.state = state.clone();
+                ids.sort_unstable();
+                for id in ids {
+                    let key = Value::Saved(id);
+                    if m.state.aliases.contains_key(&key)
+                        || m.materialize(&key)? == key
+                    { return Err("loop cannot project saved String identity".into()); }
+                }
+                state = m.state.clone();
+                continue;
+            }
             Attempt::Discover(extra, changes) => {
                 // Re-run with all newly observed locations at once, including
                 // writes performed by a nested send through another alias.
@@ -637,16 +663,22 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
 }
 
 enum Attempt {
+    SavedStrings(Vec<u64>),
     Discover(Vec<Location>, crate::host_each::Changes),
     Complete(EachStep, Vec<Operand>),
 }
 
 fn formal(arena: &mut expr::Expressions, event: u32, field: usize, domain: Operand,
-    encoding: Option<expr::Encoding>, buffer: bool) -> Value
+    buffer: bool) -> Value
 {
+    // A write through another alias can change a shared header even if
+    // every assignment to this variable has the same tag.
+    let modes = (domain.types.contains(Types::BYTES) && (buffer || !arena.shared_string_retags))
+        .then_some(domain.modes);
+    let encoding = modes.and_then(Modes::singleton);
     let read = arena.fresh(Expr::HandlerValue {
         event, field: field as u8, joined_string: false, shared_heap_read: !buffer,
-        encoding, modes: None, element: None,
+        encoding, modes, element: None,
     }, domain.types);
     if domain.array_items != Types(0) || domain.hash_items != Types(0) {
         arena.set_heap_regions(&read, crate::heap_regions::Regions::shared(domain.array_items, domain.hash_items));
@@ -678,9 +710,17 @@ fn iteration(
     let frame = m.stack.last().unwrap();
     // Keeping a subsequent loop in this body's tail would duplicate its
     // work at every exit, or recursively re-enter an enclosing loop.
-    let resume = !frame.record.children.is_empty() || frame.closure != Value::Nil
+    // A caller-visible assignment (including the restore of a saved
+    // receiver field) belongs to the continuation, not the repeated
+    // body. This also applies to inline methods without a block.
+    let tail = *latches.last().unwrap() + 1;
+    // Construct a result tuple once at the exit, where the caller may
+    // immediately destructure it. EachNode::Stop has only a scalar result.
+    let needs_continuation = frame.record.instructions[tail..].iter()
+        .any(|ins| matches!(ins.op, Opcode::SetIvar | Opcode::Array | Opcode::Array2));
+    let resume = needs_continuation || !frame.record.children.is_empty() || frame.closure != Value::Nil
         || initial.is_empty() || !fields.is_empty() || ordinary != slots.len()
-        || frame.flow.targets.iter().enumerate().skip(*latches.last().unwrap() + 1)
+        || frame.flow.targets.iter().enumerate().skip(tail)
             .any(|(pc, target)| target.is_some_and(|to| to < pc));
     child.source_loop = Some(Stop {
         frame: home.clone(), header, latches, wait: Rc::from([]), resume, slots: slots.to_vec(), boundary: m.stack.len() - 1,
@@ -689,6 +729,13 @@ fn iteration(
     child.iterator_return = None;
     let lexical = m.state.object(home)?.ivars.get("backref_owner").ok_or("loop lexical scope")?.clone();
     child.state = child.state.write(&lexical, "backref", crate::loop_backref::unknown())?;
+    // A carried field may still be reachable from a different local.
+    // Writes through either reference must use the shared header.
+    for (location, value) in fields.iter().zip(&initial[slots.len()..]) {
+        if !matches!(location, Location::Buffer(_)) {
+            crate::runtime_hashes::mark_escape(&mut child, value);
+        }
+    }
     let outer_scope = m.expressions.borrow().scope;
     let (parameter, operands) = {
         let mut arena = m.expressions.borrow_mut();
@@ -704,8 +751,7 @@ fn iteration(
         let operands: Vec<_> = types.iter().enumerate().map(|(field, domain)| {
             let buffer = field >= ordinary && (field < slots.len()
                 || matches!(fields[field - slots.len()], Location::Buffer(_)));
-            let encoding = if buffer { domain.encoding } else { None };
-            formal(&mut arena, event, field, *domain, encoding, buffer)
+            formal(&mut arena, event, field, *domain, buffer)
         }).collect();
         (ExprId(event), operands)
     };
@@ -791,16 +837,30 @@ fn iteration(
                 state.frozen_bytes.retain(|value| entry.frozen_bytes.contains(value)
                     || matches!(value, Value::Dynamic { id, .. } if sources.contains(id))
                     || !private_copy(&arena, value, parameter));
-                state.escaped_bytes.retain(|value| entry.escaped_bytes.contains(value)
-                    || !matches!(value, Value::Dynamic { id, .. } if arena.scopes.get(id) == Some(&parameter)
-                        && (matches!(arena.nodes[id.0 as usize], Expr::HashLookup { .. } | Expr::HashReadSlot { .. })
-                            // A saved read has a local name, like a Hash slot.
-                            // Its String is already shared through the row.
-                            || matches!(&arena.nodes[id.0 as usize],
-                                Expr::Snapshot { value: Value::Dynamic { id: read, .. }, .. }
-                                    if matches!(arena.nodes[read.0 as usize], Expr::LoadField { .. }))
-                            || !sources.contains(id) && (private_copy(&arena, value, parameter)
-                                || crate::return_region::private_string(&arena, value, parameter.0 as usize, &[], 0)))));
+                state.escaped_bytes.retain(|value| {
+                    let Value::Dynamic { id, .. } = value else { return true };
+                    if entry.escaped_bytes.contains(value) { return true; }
+                    if !sources.contains(id) && private_copy(&arena, value, parameter) { return false; }
+                    // Formatting nil and booleans returns an immutable
+                    // constant. No future mutation needs an escape fact.
+                    if matches!(&arena.nodes[id.0 as usize], Expr::Apply { op: PureOp::ToString, args }
+                        if expr::types(&args[0]).is_some_and(|ty| ty.subset(Types::NIL.union(Types::BOOL))))
+                    { return false; }
+                    if arena.scopes.get(id) != Some(&parameter) { return true; }
+                    // A saved read has a local name, like a Hash slot. Its
+                    // String is already shared through the row.
+                    match &arena.nodes[id.0 as usize] {
+                        Expr::HashLookup { .. } | Expr::HashReadSlot { .. } => false,
+                        // A join marks the original incoming aliases as
+                        // escaped. The slot itself is local to this visit.
+                        Expr::HandlerValue { joined_string: true, shared_heap_read: true, .. }
+                            if !sources.contains(id) => false,
+                        Expr::Snapshot { value: Value::Dynamic { id: read, .. }, .. }
+                            if matches!(arena.nodes[read.0 as usize], Expr::LoadField { .. }) => false,
+                        _ => sources.contains(id)
+                            || !crate::return_region::private_string(&arena, value, parameter.0 as usize, &[], 0),
+                    }
+                });
                 drop(arena);
                 // Remove the unobservable frame before tracing roots; its
                 // dead temporary registers must not keep loop allocations live.
@@ -822,8 +882,14 @@ fn iteration(
                         {
                             return Err("loop exposes a private String version".into());
                         }
-                    } else if !expr::types(&value).is_some_and(|t| t.subset(Types::INT.union(Types::NIL).union(Types::BOOL))) {
+                    } else if !expr::types(&value).is_some_and(|t| t.subset(Types::INT.union(Types::OPTIONAL_BYTES).union(Types::BOOL))) {
                         return Err("loop location requires a scalar".into());
+                    } else if expr::types(&value).is_some_and(|ty| ty.contains(Types::BYTES)) {
+                        // The slot carries the actual String reference. It must
+                        // never alias a private buffer version across a latch.
+                        if owned.iter().any(|private| state.resolve_alias(private) == &value) {
+                            return Err("loop field exposes a private String version".into());
+                        }
                     }
                     field_values.push(value);
                     location.write(&mut state, location.read(&entry)?)?;
@@ -833,24 +899,7 @@ fn iteration(
                 // reference from a carried location will still keep them live.
                 state.aliases.retain(|key, value| !matches!(key, Value::Local(id)
                     if *id >= entry.next_id && crate::runtime_hashes::snapshot::promoted_row(value)));
-                if matches!(exit.completion, Completion::Raise(_)) && !m.may_resume_on_raise()
-                    && m.native_frame.as_ref().map_or(matches!(m.entry_result, Some(crate::application::EntryResult::Text)),
-                        |f| f.projection.as_ref().is_some_and(|(_, p)| p.graph.saved.as_ref().is_some_and(|s| s.raises_terminate())))
-                {
-                    // This edge terminates the export before the caller can
-                    // overwrite the iterator's scratch cursor. No rescue or
-                    // ensure can inspect it. Keep checking every other write.
-                    for (id, object) in &baseline.heap {
-                        let Some(after) = state.heap.get(id) else { continue };
-                        if Rc::ptr_eq(object, after) { continue; }
-                        let fields = after.ivars.iter().filter(|(_, v)| matches!(v, Value::Record(tag, _)
-                            if tag.as_ref() == crate::host_each::UNREADABLE_FIELD))
-                            .filter_map(|(key, _)| Some((key.clone(), object.ivars.get(key)?.clone()))).collect::<Vec<_>>();
-                        for (key, old) in fields {
-                            state = state.write(&Value::Local(*id), &key, old)?;
-                        }
-                    }
-                }
+                crate::host_each::discard_terminal_scratch(m, &exit.completion, &baseline, &mut state)?;
                 let mut projected = state.project(&[], &baseline, false);
                 projected.next_id = baseline.next_id;
                 projected.aliases.retain(|key, value| {
@@ -866,6 +915,12 @@ fn iteration(
                         } }
                 });
                 if projected != baseline {
+                    let strings: Vec<_> = projected.aliases.keys().filter_map(|key| {
+                        let Value::Saved(id) = key else { return None };
+                        (!baseline.aliases.contains_key(key) && m.world.objects[id]["kind"] == "String")
+                            .then_some(*id)
+                    }).collect();
+                    if !strings.is_empty() { return Ok(Attempt::SavedStrings(strings)); }
                     if projected.runtime_arrays != baseline.runtime_arrays {
                         if let Some(retry) = crate::arrays::objects::tree::Schema::promoted_input(
                             m, &baseline, &projected, parameter,
@@ -1068,17 +1123,20 @@ fn iteration(
 
 fn private_copy(arena: &expr::Expressions, value: &Value, scope: ExprId) -> bool {
     let Value::Dynamic { id, .. } = value else { return false };
-    if arena.scopes.get(id) != Some(&scope) || arena.saved_strings.contains(id) {
-        return false;
+    if arena.saved_strings.contains(id) { return false; }
+    // An interned encoding annotation has no scope of its own. The
+    // allocation that supplies its bytes must belong to this iteration.
+    if let Expr::Encoded { value, request_input: false, .. } = &arena.nodes[id.0 as usize] {
+        return private_copy(arena, value, scope);
     }
+    if arena.scopes.get(id) != Some(&scope) { return false; }
     match &arena.nodes[id.0 as usize] {
         // Captures and repetition allocate a new String on every visit,
         // including when the repetition count is one.
         Expr::Copy { .. } | Expr::MatchCapture { .. }
         | Expr::Apply { op: PureOp::StringRepeat, .. }
         | Expr::HashReadSlot { owned_string: true, .. } => true,
-        Expr::Snapshot { value, .. } | Expr::Encoded { value, .. }
-        | Expr::KnownBytes { value, .. } => private_copy(arena, value, scope),
+        Expr::Snapshot { value, .. } | Expr::KnownBytes { value, .. } => private_copy(arena, value, scope),
         _ => false,
     }
 }
@@ -1153,13 +1211,15 @@ impl Export<'_> {
                 value.clone(),
             Value::Dynamic { types, .. } => {
                 let mut arena = self.outer.expressions.borrow_mut();
-                let encoding = arena.encoding(value);
+                let modes = types.contains(Types::BYTES).then(||
+                    crate::heap_strings::expression_modes(&arena, value, 32));
+                let encoding = modes.and_then(Modes::singleton);
                 let element = arena.element(value);
                 let shape = crate::arrays::objects::live::shape(&arena, value);
                 let regions = arena.heap_regions(value).cloned();
                 let result = arena.fresh(Expr::HandlerValue {
                     event: self.event, field: self.values.len() as u8, joined_string: false,
-                    shared_heap_read: regions.is_some(), encoding, modes: None, element,
+                    shared_heap_read: regions.is_some(), encoding, modes, element,
                 }, *types);
                 if let Some(shape) = shape { crate::arrays::objects::live::bind(&mut arena, &result, shape); }
                 if let Some(regions) = regions { arena.set_heap_regions(&result, regions); }
@@ -1243,23 +1303,54 @@ mod tests {
     #[test]
     fn a_private_buffer_can_lose_tag_precision_without_changing_type() {
         let mut input = Operand {
-            types: Types::BYTES, encoding: Some(expr::Encoding::Utf8), integer: None,
+            types: Types::BYTES, modes: Modes::one(expr::Encoding::Utf8), integer: None,
             array_items: Types(0), hash_items: Types(0), shape: None,
         };
         let initial = input;
         input.add(initial);
         assert_eq!(input, initial);
-        input.add(Operand { encoding: Some(expr::Encoding::Binary), ..initial });
-        assert_eq!(input.encoding, None);
+        input.add(Operand { modes: Modes::one(expr::Encoding::Binary), ..initial });
+        assert_eq!(input.modes.singleton(), None);
         input.add(initial);
-        assert_eq!(input.encoding, None);
+        assert_eq!(input.modes.singleton(), None);
         assert_eq!(input.types, Types::BYTES);
+    }
+
+    #[test]
+    fn optional_loop_values_carry_string_modes_into_captures() {
+        use expr::Encoding;
+        let mut arena = expr::Expressions::default();
+        let mut domain = Operand {
+            types: Types::NIL, modes: Modes::EMPTY, integer: None,
+            array_items: Types(0), hash_items: Types(0), shape: None,
+        };
+        let text = move |mode| Operand { types: Types::BYTES, modes: Modes::one(mode), ..domain };
+        domain.add(text(Encoding::Utf8));
+        let capture = |arena: &mut expr::Expressions, domain| {
+            let subject = formal(arena, 0, 0, domain, false);
+            arena.fresh(Expr::MatchCapture {
+                subject, spans: Value::Nil, indices: vec![1],
+                allow_whole_negative: false, alphabet: None,
+            }, Types::OPTIONAL_BYTES)
+        };
+        let first = capture(&mut arena, domain);
+        assert_eq!(arena.encoding(&first), Some(Encoding::Utf8));
+        domain.add(text(Encoding::Ascii));
+        let next = capture(&mut arena, domain);
+        assert_eq!(arena.encoding(&next), None);
+        assert!(crate::heap_strings::expression_modes(&arena, &next, 8).only_text());
+        domain.add(text(Encoding::Binary));
+        let mixed = capture(&mut arena, domain);
+        assert_eq!(crate::heap_strings::expression_modes(&arena, &mixed, 8), Modes::ALL);
+        arena.shared_string_retags = true;
+        let shared = capture(&mut arena, text(Encoding::Utf8));
+        assert_eq!(arena.encoding(&shared), None);
     }
 
     #[test]
     fn join_every_latch_before_widening_both_integer_endpoints() {
         let range = |a, b| Operand {
-            types: Types::INT, encoding: None, integer: Some((a, b)), array_items: Types(0), hash_items: Types(0), shape: None,
+            types: Types::INT, modes: Modes::default(), integer: Some((a, b)), array_items: Types(0), hash_items: Types(0), shape: None,
         };
         let start = range(0, 0);
         let mut joined = start;

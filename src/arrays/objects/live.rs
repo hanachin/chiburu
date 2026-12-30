@@ -270,7 +270,7 @@ pub(crate) fn field(m: &mut Machine, receiver: Value, name: &str, write: Option<
         let Some(Field::Column { key, ty, .. }) = field else {
             if field.is_none() && !m.pure_array_callback {
                 if let Some(domain) = expr::types(&value).filter(|ty| ty.subset(tree::hash_domain())) {
-                    tree::Schema::include_write(m, &receiver, reference, &layout, name, domain, None)?;
+                    tree::Schema::include_write(m, &receiver, reference, &layout, name, domain, &value, None)?;
                 }
             }
             return Err("instance write changes the object layout".into());
@@ -303,7 +303,7 @@ pub(crate) fn field(m: &mut Machine, receiver: Value, name: &str, write: Option<
                 && id >= first)
             {
                 if o.data.iter().all(|v| expr::types(&m.resolve(v)).is_some_and(|t| t.subset(Types::OPTIONAL_BYTES))) {
-                    tree::Schema::include_write(m, &receiver, reference, &layout, name, Types::ARRAY, Some(Types::OPTIONAL_BYTES))?;
+                    tree::Schema::include_write(m, &receiver, reference, &layout, name, Types::ARRAY, &value, Some(Types::OPTIONAL_BYTES))?;
                     if ty.contains(Types::ARRAY) && layout.array_fields.get(name) == Some(&Types::OPTIONAL_BYTES) {
                         value = tree::pack_strings(m, id, reference, name, &mut allocations)?;
                     }
@@ -331,19 +331,18 @@ pub(crate) fn field(m: &mut Machine, receiver: Value, name: &str, write: Option<
         {
             return Err("instance write changes the collector field layout".into());
         }
-        if let Some(incoming) = expr::types(&value).filter(|t| !t.subset(*ty) && t.subset(tree::hash_domain())) {
-            tree::Schema::include_write(m, &receiver, reference, &layout, name, incoming, None)?;
+        let incoming = expr::types(&value);
+        let changes_tag = incoming.is_some_and(|t| t.contains(Types::BYTES)) && {
+            let arena = m.expressions.borrow();
+            tree::encoding(&arena, &receiver, key).is_some_and(|mode| arena.encoding(&value) != Some(mode))
+        };
+        if let Some(domain) = incoming.filter(|t| (changes_tag || !t.subset(*ty)) && t.subset(tree::hash_domain())) {
+            tree::Schema::include_write(m, &receiver, reference, &layout, name, domain, &value, None)?;
         }
         if !expr::types(&value).is_some_and(|t| t.subset(*ty) && tree::write_permitted(m, &receiver, &layout, name, t)) {
             return Err("instance write escapes the represented field domain".into());
         }
-        let arena = m.expressions.borrow();
-        if expr::types(&value).is_some_and(|types| types.contains(Types::BYTES))
-            && tree::encoding(&arena, &receiver, key).is_some_and(|mode| arena.encoding(&value) != Some(mode))
-        {
-            return Err("instance write changes the represented field encoding".into());
-        }
-        drop(arena);
+        if changes_tag { return Err("instance write changes the represented field encoding".into()); }
         tree::check_integer(m, reference, *ty, &value)?;
         crate::runtime_hashes::mark_escape(m, &value);
         m.array_facts.fields.store(&m.expressions.borrow(), &receiver, key, &value);
@@ -358,8 +357,9 @@ pub(crate) fn field(m: &mut Machine, receiver: Value, name: &str, write: Option<
             let ty = tree::refine_field(m, &layout, &receiver, name, *ty);
             let ty = m.array_facts.fields.read(reference.rows, &receiver, key, ty);
             let source = m.array_facts.fields.array_source(&receiver, key);
+            let modes = m.array_facts.fields.modes(&m.expressions.borrow(), &receiver, key);
             let item = m.expressions.borrow_mut().fresh(Expr::LoadField {
-                row: receiver, field: key.clone(),
+                row: receiver, field: key.clone(), modes,
             }, ty);
             // Reassignment can change the encoding or the integer range.
             // Do not reuse the initial column's more precise facts here.

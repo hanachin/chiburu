@@ -38,6 +38,102 @@ fn target_mode(m: &Machine, target: &Value) -> Option<Encoding> {
     })
 }
 
+// A byte view can replace a temporary change to a shared String if its
+// only use is a slice and the original tag is restored even on exceptions.
+// Keep the slice, the conversion of its result, and the ensure in the
+// ordinary instruction stream. In particular an out-of-range slice can
+// still return nil, and a frozen receiver must still raise at the first call.
+pub(crate) fn scoped_slice(
+    m: &mut Machine, receiver: &Value, target: &Value, implicit: bool, destination: usize,
+) -> Result<Option<Step>, Failure> {
+    if expr::types(receiver) != Some(Types::BYTES) || m.world.request_dispatch_changed
+        || m.world.request_constants_changed || m.expressions.borrow().shared_string_retags
+    { return Ok(None); }
+    let Some(original) = m.expressions.borrow().encoding(receiver) else { return Ok(None) };
+    if original == Encoding::Binary { return Ok(None); }
+    let literal = m.expressions.borrow().literal_bytes(target);
+    if target_mode(m, target) != Some(Encoding::Binary)
+        && !literal.is_some_and(|s| s.eq_ignore_ascii_case(b"ASCII-8BIT") || s.eq_ignore_ascii_case(b"BINARY"))
+    { return Ok(None); }
+    let Some((resume, getter)) = slice_interval(m, receiver, original, destination) else { return Ok(None) };
+    if let Some(class) = getter {
+        if m.world.lookup(&class, "string", false, true, false, None)?.is_some() { return Ok(None); }
+    }
+    for (class, name, internal) in [
+        ("String", "force_encoding", implicit), ("String", "__core_string_mutable", true),
+        ("String", "__core_string_force_encoding", true), ("String", "downcase", false),
+        ("String", "[]", false),
+    ] {
+        verify(m, class, name, internal)?;
+    }
+    crate::string_mutability::check_frozen(m, receiver)?;
+    let view = m.expressions.borrow_mut().encoded(receiver.clone(), Encoding::Binary, Types::BYTES);
+    m.reload()?;
+    let frame = m.stack.last_mut().unwrap();
+    frame.registers[destination] = view;
+    frame.pc = resume;
+    Ok(Some(Step::Continue))
+}
+
+fn slice_interval(m: &Machine, receiver: &Value, original: Encoding, destination: usize)
+    -> Option<(usize, Option<String>)>
+{
+    use crate::opcode::Opcode::*;
+    let frame = m.stack.last()?;
+    let record = &frame.record;
+    let code = &record.instructions;
+    let local = |n: i64| (n >= 0 && (n as usize) < record.nlocals).then_some(n as usize);
+    let op = |i: usize, kind| code.get(i).filter(|row| row.op == kind).map(|row| row.args.as_ref());
+    let method = |id: i64| record.symbols.get(id as usize).map(|s| s.as_str());
+    let one_arg = |pc, reg, name| matches!(op(pc, Send), Some([r, id, 1]) if *r == reg && method(*id) == Some(name));
+    let top = destination as i64;
+    if destination < record.nlocals || !one_arg(frame.pc, top, "force_encoding") { return None; }
+
+    // Prove both reads refer to the same object. A direct local and the
+    // native scanner getter are side-effect free. A Ruby getter is not.
+    let read = |pc: usize, dest: i64| {
+        let [out, src] = op(pc, Move)? else { return None };
+        if *out != dest { return None; }
+        let value = m.resolve(frame.registers.get(local(*src)?)?);
+        if value == *receiver { return Some((pc + 1, *src, None)); }
+        let [out, id] = op(pc + 1, SendZero)? else { return None };
+        let object = m.state.object(&value).ok()?;
+        if *out != dest || method(*id) != Some("string") || object.kind != "StringScanner"
+            || m.resolve(object.data.get(1)?) != *receiver { return None; }
+        Some((pc + 2, *src, Some(m.world.owner(&value, &m.state).ok()?)))
+    };
+    let (resume, origin, getter) = read(frame.pc + 1, top)?;
+    let [arg, index] = op(resume, Move)? else { return None };
+    if *arg != top + 1 || !one_arg(resume + 1, top, "[]") { return None; }
+    let range = m.state.object(frame.registers.get(local(*index)?)?).ok()?;
+    if range.class != "Range" || range.kind != "Range"
+        || !matches!(range.data.as_slice(), [a, b, Value::Bool(_)] if [a, b].iter().all(|v|
+            **v == Value::Nil || expr::types(v) == Some(Types::INT))) { return None; }
+
+    // The sole remaining send before the handler retags the fresh slice.
+    let [arg, saved] = op(resume + 2, Move)? else { return None };
+    if *arg != top + 1 || !one_arg(resume + 3, top, "force_encoding")
+        || target_mode(m, frame.registers.get(local(*saved)?)?) != Some(original) { return None; }
+    let [out, input] = op(resume + 4, Move)? else { return None };
+    if *out == origin || out == saved || *input != top { return None; }
+    let jump = resume + 5;
+    op(jump, Jump)?;
+    let handler = frame.flow.targets.get(jump).copied()??;
+    let [pending] = op(handler, Exception)? else { return None };
+    let pc = code.get(frame.pc)?.pc;
+    if local(*pending).is_some() || !record.catch_handlers.iter().any(|h|
+        h.kind == 1 && h.begin <= pc && h.end == code[handler].pc && h.target == h.end)
+        || record.catch_handlers.iter().any(|h|
+            h.begin < code[handler].pc && h.end > pc && h.target < code[handler].pc)
+    { return None; }
+    let [dest, _] = op(handler + 1, Move)? else { return None };
+    let (reload, var, get) = read(handler + 1, *dest)?;
+    if *dest <= *pending || var != origin || get != getter
+        || op(reload, Move)? != [dest + 1, *saved] || !one_arg(reload + 1, *dest, "force_encoding")
+        || op(reload + 2, RaiseIf)? != [*pending] { return None; }
+    Some((resume, getter))
+}
+
 pub(crate) fn named_retag(
     m: &mut Machine,
     receiver: &Value,

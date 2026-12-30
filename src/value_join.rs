@@ -516,10 +516,16 @@ fn merge_columns(machines: &[&Machine], edges: &[&Machine], incoming: &[&[Value]
     let event = arena.nodes.len() as u32;
     let mut values = Vec::with_capacity(slots.len());
     for (field, slot) in slots.iter().enumerate() {
+        // The incoming references keep their tags across the join unless a
+        // write through another alias can change them. A nil arm adds no tag.
+        let modes = (slot.shared_string && !arena.shared_string_retags).then(||
+            slot.incoming.iter().fold(crate::heap_strings::Modes::EMPTY, |modes, v|
+                modes.union(crate::heap_strings::expression_modes(&arena, v, 32))));
         let raw = arena.fresh(Expr::HandlerValue {
             event, field: field as u8, joined_string: slot.encoding.is_some() || slot.shared_string,
             shared_heap_read: slot.regions.is_some() || slot.shared_string,
-            encoding: slot.encoding, modes: None, element: slot.element,
+            encoding: slot.encoding.or_else(|| modes.and_then(crate::heap_strings::Modes::singleton)),
+            modes, element: slot.element,
         }, slot.types);
         if let Some(shape) = slot.instance { crate::arrays::objects::live::bind(&mut arena, &raw, shape); }
         if let Some(regions) = &slot.regions {

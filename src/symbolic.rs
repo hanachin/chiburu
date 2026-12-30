@@ -519,8 +519,20 @@ pub(crate) fn analyze_work(
 fn run_queue(
     plan: &mut Plan, root: NodeId, initial: Machine,
     profile: &mut Option<crate::analysis_profile::Profile>, forks: &mut Branches,
-    mut region: Option<&mut Region<'_>>, mut frontier: Option<&mut crate::source_while::Frontier<'_>>,
+    region: Option<&mut Region<'_>>, frontier: Option<&mut crate::source_while::Frontier<'_>>,
 ) -> R<()> {
+    let mut promotions = crate::arrays::objects::tree::Promotions::default();
+    let result = drain_queue(plan, root, initial, profile, forks, region, frontier, &mut promotions);
+    promotions.finish(result)
+}
+
+fn drain_queue(
+    plan: &mut Plan, root: NodeId, initial: Machine,
+    profile: &mut Option<crate::analysis_profile::Profile>, forks: &mut Branches,
+    mut region: Option<&mut Region<'_>>, mut frontier: Option<&mut crate::source_while::Frontier<'_>>,
+    promotions: &mut crate::arrays::objects::tree::Promotions,
+) -> R<()> {
+    let first_expression = initial.expressions.borrow().nodes.len();
     let limits = analysis_limits::QueueLimits::for_machine(&initial);
     let budget = limits.total;
     let native = initial.native_frame.is_some() && initial.array_callback_depth == 1;
@@ -944,6 +956,10 @@ fn run_queue(
                     schedule_array_each(plan, &mut work, slot, root, m, step, forks, &mut region, &unwind)?;
                     break;
                 }
+            } else if crate::source_while::cursor_header(&m) {
+                // Decline this speculative join before unrolling the scanner.
+                // The ordinary call can schedule its backedges together.
+                return Err("cursor loop needs its own return boundary".into());
             }
             let prefix = m.native_frame.as_ref()
                 .and_then(|native| native.assignment.as_ref().map(|(prefix, _)| *prefix))
@@ -1413,12 +1429,19 @@ fn run_queue(
                 Err(Failure::Ruby(v)) => Step::Complete(Completion::Raise(v)),
                 Err(Failure::Refine(value)) => Step::Refine { value, nil_test: false },
                 Err(Failure::Control(v)) => Step::Complete(Completion::Control(v)),
+                Err(Failure::NeedTreePromotion(array, schema)) => {
+                    let nested = m.nested_analysis_visits - nested_before;
+                    plan.instruction_visits += nested;
+                    plan.outlined_visits += nested;
+                    promotions.suspend(first_expression, array, schema)?;
+                    break;
+                }
                 Err(error @ (Failure::NeedEnvironment(_) | Failure::NeedEnvironmentBatch(_))) => {
                     let Some(domains) = &mut domains else { return Err(error) };
                     domains.collect(error)?;
                     break;
                 }
-                Err(error @ (Failure::DiscoveryBranches(_) | Failure::Budget(_) | Failure::SharedArrayDomain | Failure::NeedSharedStringWrites | Failure::NeedSharedStringRetags | Failure::NeedSharedCollectionFreeze | Failure::NeedSharedSavedArray(_) | Failure::NeedSharedSavedHash(..) | Failure::NeedHashCopyDomain | Failure::NeedHashPromotion(_) | Failure::NeedTreePromotion(..) | Failure::NeedArrayPromotion(_) | Failure::NeedCursorPromotion(_) | Failure::NeedNativeBoundary(_) | Failure::NeedProjection(_))) => return Err(error),
+                Err(error @ (Failure::DiscoveryBranches(_) | Failure::Budget(_) | Failure::SharedArrayDomain | Failure::NeedSharedStringWrites | Failure::NeedSharedStringRetags | Failure::NeedSharedCollectionFreeze | Failure::NeedSharedSavedArray(_) | Failure::NeedSharedSavedHash(..) | Failure::NeedHashCopyDomain | Failure::NeedHashPromotion(_) | Failure::NeedArrayPromotion(_) | Failure::NeedCursorPromotion(_) | Failure::NeedNativeBoundary(_) | Failure::NeedProjection(_))) => return Err(error),
                 Err(Failure::Refusal(e)) => {
                     // A completed callback can be rejected by the caller's
                     // projection check. Account for that work on failure too.

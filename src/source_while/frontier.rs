@@ -122,7 +122,7 @@ impl<'a> Frontier<'a> {
             let mut replacements = Vec::new();
             for &(i, r) in &self.inputs {
                 if next[i] == self.domains[i] { continue; }
-                let value = formal(&mut plan.expressions.borrow_mut(), self.parameter.0, i, next[i], None, false);
+                let value = formal(&mut plan.expressions.borrow_mut(), self.parameter.0, i, next[i], false);
                 replacements.push((r, value));
                 self.domains[i] = next[i];
             }
@@ -240,7 +240,7 @@ mod tests {
     fn a_folded_nil_keeps_its_reaching_definition_at_the_first_read() {
         let mut m = fixture(2);
         let mut domains = [Operand::from_value(&m, &Value::Nil).unwrap()];
-        let input = formal(&mut m.expressions.borrow_mut(), 0, 0, domains[0], None, false);
+        let input = formal(&mut m.expressions.borrow_mut(), 0, 0, domains[0], false);
         m.stack[0].registers[2] = input.clone();
         let mut fields = Versions::default();
         let inputs = [input];

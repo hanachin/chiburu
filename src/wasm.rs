@@ -1447,7 +1447,7 @@ impl<'a> Emitter<'a> {
                 format!("(call $bool (i32.and (i32.shr_u (i32.load {}) (i32.const 8)) (i32.const 1)))", self.value(&value)?)
             }
             Expr::InstanceView { row, .. } => self.value(&row)?,
-            Expr::LoadField { row, field } => {
+            Expr::LoadField { row, field, .. } => {
                 let index = self.instances.access(&self.expressions(), &row, &field).ok_or("missing instance read in storage plan")?;
                 self.needs_arrays = true;
                 format!("(call $array_item {} (i32.const {index}))", self.value(&row)?)
