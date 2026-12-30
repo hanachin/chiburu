@@ -3891,6 +3891,29 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_conditional_store_reaches_the_next_read_in_program_order
+    check(<<~'APP', 'count', <<~'JS')
+      require 'strscan'
+      Chiburu.export(:count) do |text|
+        scan = StringScanner.new(text)
+        count = 0
+        active = nil
+        until scan.eos?
+          ch = scan.getch
+          active = ch == "+" unless ch == "."
+          count += 1 if active
+        end
+        count.to_s
+      end
+    APP
+      assert.equal(app.count(""), "0");
+      assert.equal(app.count("..."), "0");
+      assert.equal(app.count("+..-."), "3");
+      assert.equal(app.count(".+.-.+.."), "5");
+      assert.equal(app.count("+.雪.+"), "3");
+    JS
+  end
+
   def test_loop_carries_fields_when_no_local_is_reassigned
     check(<<~'APP', 'measure', <<~'JS')
       class Meter

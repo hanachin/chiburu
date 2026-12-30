@@ -10,6 +10,7 @@ type Job = (NodeId, Machine);
 
 pub(crate) struct Frontier<'a> {
     points: BTreeMap<usize, BigUint>,
+    stores: BTreeMap<usize, usize>,
     pending: Vec<Job>,
     home: Value,
     caller: &'a Machine,
@@ -83,30 +84,54 @@ impl<'a> Frontier<'a> {
         // forced replay. We still verify the whole set at every latch.
         m.recursive_methods.borrow().loop_demands.prioritize(frame.record.id, first, &mut candidates);
         let inputs = end.slots.iter().copied().enumerate()
-            .filter(|(_, r)| candidates.bit(*r as u64)).collect();
+            .filter(|(_, r)| candidates.bit(*r as u64)).collect::<Vec<_>>();
         // Forward: follow just the header definitions until the first
         // consumer. A normal exit can export the old value as well.
         let mut points = BTreeMap::new();
-        let mut reaching = BTreeMap::from([(first, candidates)]);
-        let mut producer = false;
-        while let Some((pc, mut mask)) = reaching.pop_first() {
-            let exit = pc > last;
-            let latch = end.latches.binary_search(&pc).is_ok();
-            if exit || latch || (&mask & &effects[pc - first].0).bits() != 0 {
-                if mask.bits() != 0 { points.insert(pc, mask); }
-                else if latch { producer = true; }
-                continue;
+        let mut stores = BTreeMap::new();
+        let mut stop_at_store = false;
+        'scan: loop {
+            let mut producer = false;
+            let mut reaching = BTreeMap::from([(first, candidates.clone())]);
+            while let Some((pc, mut mask)) = reaching.pop_first() {
+                let exit = pc > last;
+                let latch = end.latches.binary_search(&pc).is_ok();
+                if exit || latch || (&mask & &effects[pc - first].0).bits() != 0 {
+                    if mask.bits() != 0 { points.insert(pc, mask); }
+                    else if latch { producer = true; }
+                    continue;
+                }
+                let killed = &mask & &effects[pc - first].1;
+                if stop_at_store && killed.bits() != 0 {
+                    // All paths still carry the original definition. A
+                    // simple assignment already has its input available.
+                    let op = &frame.record.instructions[pc];
+                    if matches!(op.op, Opcode::Move | Opcode::LoadTrue | Opcode::LoadFalse | Opcode::LoadNil) {
+                        let &(i, _) = inputs.iter().find(|(_, r)| killed.bit(*r as u64))?;
+                        stores.insert(pc, i);
+                        producer = true;
+                    }
+                    points.insert(pc, mask);
+                    continue;
+                }
+                mask ^= killed;
+                for &to in &frame.flow.normal[pc] {
+                    if to <= pc { return None; }
+                    if reaching.entry(to).or_insert_with(|| mask.clone()) != &mask {
+                        // The old and new definitions would merge before
+                        // the first read. Move the boundary to the first
+                        // access on each path, before executing any store.
+                        if stop_at_store { return None; }
+                        stop_at_store = true;
+                        points.clear();
+                        continue 'scan;
+                    }
+                }
             }
-            mask ^= &mask & &effects[pc - first].1;
-            for &to in &frame.flow.normal[pc] {
-                if to <= pc { return None; }
-                // A register at the boundary must either still come from
-                // the header on every edge or be killed on every edge.
-                if reaching.entry(to).or_insert_with(|| mask.clone()) != &mask { return None; }
-            }
+            if !producer || points.is_empty() { return None; }
+            break;
         }
-        if !producer || points.is_empty() { return None; }
-        Some(Self { caller, points, pending: Vec::new(), home: frame.frame.clone(), inputs,
+        Some(Self { caller, points, stores, pending: Vec::new(), home: frame.frame.clone(), inputs,
             domains, fields, parameter, before })
     }
 
@@ -133,6 +158,7 @@ impl<'a> Frontier<'a> {
                 let rid = self.caller.stack.last().unwrap().record.id;
                 trace.source_loop(rid, || serde_json::json!({
                     "irep": rid, "phase": "resume", "waiting": self.pending.len(),
+                    "stores": self.stores.len(),
                     "registers": replacements.iter().map(|(r,_)|r).collect::<Vec<_>>(),
                     "instruction_visits": plan.instruction_visits,
                 }));
@@ -161,6 +187,24 @@ impl<'a> Frontier<'a> {
         // identifies the input. A join may have folded a nil-only
         // parameter to literal nil or pruned a dead register.
         let mut next = self.domains.to_vec();
+        // Widen provisionally from a scalar store. Its instruction still
+        // executes after release, and the actual latches must independently
+        // fit the new domain. Do not predict aliases or heap layouts here.
+        for (_, job) in &self.pending {
+            let frame = job.stack.last()?;
+            let Some(&index) = self.stores.get(&frame.pc) else { continue };
+            let op = &frame.record.instructions[frame.pc];
+            let value = match op.op {
+                Opcode::Move => job.resolve(frame.registers.get(*op.args.get(1)? as usize)?),
+                Opcode::LoadTrue => Value::Bool(true),
+                Opcode::LoadFalse => Value::Bool(false),
+                Opcode::LoadNil => Value::Nil,
+                _ => return None,
+            };
+            let incoming = Operand::from_value(job, &value)?;
+            if !incoming.types.subset(Types::NIL.union(Types::BOOL).union(Types::INT)) { return None; }
+            next[index].add(incoming);
+        }
         for node in &plan.nodes {
             let Node::Exit(exit) = node else { continue };
             let Completion::Return(Value::Record(tag, values)) = &exit.completion else { continue };
@@ -270,10 +314,28 @@ mod tests {
 
     #[test]
     fn a_join_of_a_store_and_the_header_does_not_rebind_the_stored_value() {
-        let m = fixture(1);
+        let mut m = fixture(1);
         let mut domains = [Operand::from_value(&m, &Value::Nil).unwrap()];
         let mut fields = Versions::default();
-        // Both paths reach PC 2, but only one overwrote register 2.
-        assert!(Frontier::new(&m, &m, &[Value::Nil], &mut domains, &mut fields, ExprId(0), &[]).is_none());
+        let inputs = [formal(&mut m.expressions.borrow_mut(), 0, 0, domains[0], false)];
+        m.stack[0].registers[2] = inputs[0].clone();
+        let mut split = Frontier::new(&m, &m, &inputs, &mut domains, &mut fields, ExprId(0), &[]).unwrap();
+        // PC 2 sees the old value on the direct edge. The other
+        // predecessor must pause *before* replacing it with true.
+        assert_eq!(&*split.stops(), &[1, 2]);
+        for pc in [1, 2] {
+            let mut job = m.clone();
+            job.stack[0].pc = pc;
+            split.suspend(NodeId(pc as u32), job);
+        }
+        let plan = Plan { expressions: m.expressions.clone(), ..Default::default() };
+        let mut work = Vec::new();
+        split.release(&plan, &mut work).unwrap();
+        assert_eq!(work.len(), 2);
+        for (id, job) in work {
+            let frame = &job.stack[0];
+            assert_eq!(frame.pc, id.0 as usize);
+            assert_eq!(expr::types(&frame.registers[2]), Some(Types::NIL.union(Types::BOOL)));
+        }
     }
 }
