@@ -2247,7 +2247,15 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
         }
         if saved.is_some() || m.source_loop.is_some() {
             let receiver = m.state.object(&call.receiver)?;
-            for name in crate::projection_reads::callees::helper_fields(m, call) {
+            let (helpers, indirect) = crate::projection_reads::callees::helper_fields(m, call);
+            // A reflective send has no lexical callee to preflight. Seed
+            // cheap receiver edges together, using the current activation
+            // only. No traversal of children, inferred targets or stores.
+            if indirect && saved.is_some() && !inherited {
+                crate::projection_reads::indirect_inputs(&m.state, &call.receiver, &mut paths,
+                    |name| saved.as_ref().is_some_and(|frame| frame.synthetic_read(name)));
+            }
+            for name in helpers {
                 if saved.as_ref().is_some_and(|frame| frame.synthetic_read(&name)) { continue; }
                 let Some(value) = receiver.ivars.get(&name) else { continue };
                 // A delayed sibling may be reached only after every caller

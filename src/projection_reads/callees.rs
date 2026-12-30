@@ -326,9 +326,10 @@ pub(crate) fn plan(m: &Machine, call: &Call) -> Option<Inputs> {
 // need not admit a full provenance walk. Collect lexical block reads
 // and those of one directly called helper. These are only preflight
 // hints: dispatch, field membership and all stores are checked again.
-pub(crate) fn helper_fields(m: &Machine, call: &Call) -> BTreeSet<String> {
+pub(crate) fn helper_fields(m: &Machine, call: &Call) -> (BTreeSet<String>, bool) {
     let mut fields = BTreeSet::new();
-    let Ok(owner) = m.world.owner(&call.receiver, &m.state) else { return fields };
+    let mut indirect = false;
+    let Ok(owner) = m.world.owner(&call.receiver, &m.state) else { return (fields, false) };
     let mut world = m.world.clone();
     let mut seen = BTreeSet::new();
     let mut pending = vec![(call.rid, true)];
@@ -344,6 +345,11 @@ pub(crate) fn helper_fields(m: &Machine, call: &Call) -> BTreeSet<String> {
                         pending.push((*child, direct));
                     }
                 }
+                Opcode::SendSelf | Opcode::SendSelfZero | Opcode::Send | Opcode::SendZero
+                    if matches!(record.symbols[ins.args[1] as usize].as_str(), "send" | "__send__" | "public_send") =>
+                {
+                    indirect = true;
+                }
                 Opcode::SendSelf | Opcode::SendSelfZero if direct => {
                     let name = &record.symbols[ins.args[1] as usize];
                     let Ok(Some((callee, closure, entry))) = world.lookup(&owner, name, true, true, false, None)
@@ -356,7 +362,7 @@ pub(crate) fn helper_fields(m: &Machine, call: &Call) -> BTreeSet<String> {
             }
         }
     }
-    fields
+    (fields, indirect)
 }
 
 #[cfg(test)]

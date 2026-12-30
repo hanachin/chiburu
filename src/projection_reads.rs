@@ -423,7 +423,11 @@ impl Graph {
                         let next = register(state, value, objects[index].argument, &path, &mut objects, &mut indices)?;
                         (Some(Field::Instance(next)), Some((next, value.clone())))
                     }
-                    Some(value @ Value::Saved(_)) if key => (Some(Field::Scalar(value.clone())), None),
+                    // Preserve an initialized reference just like the same
+                    // object in a projected tuple. Its normal read and write
+                    // barriers still decide whether it needs shared storage.
+                    Some(value @ Value::Saved(_)) if key || exact && !state.aliases.contains_key(value) =>
+                        (Some(Field::Scalar(value.clone())), None),
                     Some(value @ (Value::Environment | Value::Nil | Value::Symbol(_) | Value::Class(_))) =>
                         (Some(Field::Scalar(value.clone())), None),
                     Some(value @ (Value::Bool(_) | Value::Integer(_))) if !lift_scalars =>
@@ -613,6 +617,27 @@ pub(crate) fn literal_collection(state: &State, value: &Value) -> bool {
                 && o.pairs.iter().all(|(k, v)| matches!(k, Value::Symbol(_)) && literal(v)),
             _ => false,
         }
+}
+
+pub(crate) fn indirect_inputs(
+    state: &State, receiver: &Value, paths: &mut BTreeSet<Path>, skip: impl Fn(&str) -> bool,
+) {
+    let Ok(root) = state.object(receiver) else { return };
+    if paths.len() + root.ivars.len() >= LIMIT { return; }
+    for (name, value) in &root.ivars {
+        if skip(name) { continue; }
+        let cheap = match value {
+            Value::Symbol(_) | Value::Class(_) | Value::Nil => true,
+            Value::Local(_) if literal_collection(state, value) =>
+                state.object(value).is_ok_and(|o| o.pairs.is_empty() && o.data.is_empty()),
+            Value::Local(_) => state.object(value).is_ok_and(|o| o.kind == "Instance"
+                && !o.class.starts_with("Host::") && o.default == Value::Nil && o.site.is_empty()
+                && o.pairs.is_empty() && o.data.is_empty()
+                && !o.ivars.values().any(|v| matches!(v, Value::Local(_) | Value::Block { .. }))),
+            _ => false,
+        };
+        if cheap { paths.insert(vec![name.clone()]); }
+    }
 }
 
 pub(crate) fn instance(state: &State, value: &Value) -> bool {
@@ -915,6 +940,27 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recursive_preflight_keeps_cheap_edges_and_rejects_rebound_saved_inputs() {
+        let (empty, state) = State::default().allocate("Hash", "Hash", IndexMap::new(), vec![]);
+        let (nested, state) = state.allocate("Child", "Instance",
+            IndexMap::from([("@table".into(), empty.clone())]), vec![]);
+        let (receiver, mut state) = state.allocate("Reader", "Instance", IndexMap::from([
+            ("@tag".into(), Value::Symbol("word".into())), ("@table".into(), empty),
+            ("@nested".into(), nested), ("@skip".into(), Value::Nil),
+            ("@constant".into(), Value::Saved(42)),
+        ]), vec![]);
+        let mut paths = BTreeSet::new();
+        indirect_inputs(&state, &receiver, &mut paths, |k| k == "@skip");
+        assert_eq!(paths, BTreeSet::from([vec!["@tag".to_string()], vec!["@table".to_string()]]));
+        paths.insert(vec!["@constant".to_string()]);
+        let read = |state: &State| Graph::recursive(state, &receiver, &paths, &[],
+            &ArgumentReads::default(), |_| None);
+        assert!(read(&state).unwrap().1.is_empty());
+        state.aliases.insert(Value::Saved(42), Value::text("updated"));
+        assert!(read(&state).is_none());
+    }
 
     #[test]
     fn recursive_symbol_tuple_aliases_the_same_field_and_checks_every_exit() {
