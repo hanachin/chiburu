@@ -799,6 +799,17 @@ fn formal(arena: &mut expr::Expressions, event: u32, field: usize, domain: Opera
     }
 }
 
+// A nil field may acquire an empty Hash on just one edge of a loop.
+// Keep nil on the other edges. Only materialize an unobserved, fresh
+// header at the transfer. The exit projection still checks all aliases.
+fn empty_header(entry: &crate::state::State, state: &crate::state::State, value: &Value) -> Option<u64> {
+    let Value::Local(id) = value else { return None };
+    (*id >= entry.next_id && !state.frozen.contains(id)
+        && !state.aliases.contains_key(value)
+        && crate::runtime_hashes::empty_collector(state, *id)
+        && state.heap[id].data.is_empty()).then_some(*id)
+}
+
 fn iteration(
     m: &mut Machine, contracts: Contracts, header: usize, latches: Rc<[usize]>, slots: &[usize], types: &mut [Operand],
     initial: &[Value], home: &Value, ordinary: usize, fields: &[Location], patterns: &[(usize, usize)],
@@ -857,7 +868,16 @@ fn iteration(
         let operands: Vec<_> = types.iter().enumerate().map(|(field, domain)| {
             let buffer = field >= ordinary && (field < slots.len()
                 || matches!(fields[field - slots.len()], Location::Buffer(_)));
-            formal(&mut arena, event, field, *domain, buffer)
+            let read = formal(&mut arena, event, field, *domain, buffer);
+            // No hash was borrowed at entry. On each edge below this
+            // slot must retain its header, get nil, or get a fresh one.
+            if field >= slots.len() && matches!(fields[field - slots.len()], Location::Ivar(..))
+                && initial[field] == Value::Nil && domain.types.contains(Types::HASH)
+                && domain.types.subset(Types::NIL.union(Types::HASH))
+            {
+                arena.set_heap_regions(&read, crate::heap_regions::Regions::writable_hash(domain.hash_items));
+            }
+            read
         }).collect();
         (ExprId(event), operands)
     };
@@ -1010,9 +1030,28 @@ fn iteration(
                 // Project the rest of the graph unchanged. Account for each
                 // lifted location explicitly on every backedge and exit.
                 let mut field_values = Vec::with_capacity(fields.len());
+                let mut headers = std::collections::BTreeMap::new();
+                let mut allocations = Vec::new();
                 for location in fields {
-                    let value = state.resolve_alias(&location.read(&state)?).clone();
-                    if matches!(location, Location::Buffer(_)) {
+                    let mut value = state.resolve_alias(&location.read(&state)?).clone();
+                    let prior = location.read(&entry)?;
+                    let lazy = matches!(location, Location::Ivar(..))
+                        && expr::types(&prior).is_some_and(|t| t.subset(Types::NIL.union(Types::HASH)));
+                    if let Some(id) = empty_header(&entry, &state, &value).filter(|_| lazy) {
+                        value = headers.entry(id).or_insert_with(|| {
+                            let (event, hash) = crate::runtime_hashes::collection_slot(m, Types::HASH, Some(Types::OPTIONAL_BYTES));
+                            m.expressions.borrow_mut().set_heap_regions(&hash,
+                                crate::heap_regions::Regions::writable_hash(Types::OPTIONAL_BYTES));
+                            allocations.push(crate::runtime_hashes::Allocation::Hash {
+                                event, pairs: vec![], types: Types::HASH, frozen: false,
+                            });
+                            hash
+                        }).clone();
+                    } else if lazy && matches!((&prior, &value),
+                        (Value::Dynamic { id: a, .. }, Value::Dynamic { id: b, types }) if a == b
+                            && types.subset(Types::NIL.union(Types::HASH))) {
+                        // The existing header reaches this edge unchanged.
+                    } else if matches!(location, Location::Buffer(_)) {
                         if expr::types(&value) != Some(Types::BYTES) {
                             return Err("loop replaces a private String with a non-String".into());
                         }
@@ -1031,7 +1070,7 @@ fn iteration(
                         }
                     }
                     field_values.push(value);
-                    location.write(&mut state, location.read(&entry)?)?;
+                    location.write(&mut state, prior)?;
                 }
                 // Promoted row identities are private to this iteration. Forget
                 // only their local names before finding roots. An independent
@@ -1060,6 +1099,21 @@ fn iteration(
                         } }
                 });
                 if projected != baseline {
+                    let mut extra = Vec::new();
+                    for (&id, object) in &projected.heap {
+                        let Some(old) = baseline.heap.get(&id) else { continue };
+                        if object.kind != "Instance" || Rc::ptr_eq(old, object) { continue; }
+                        for (name, value) in &object.ivars {
+                            if old.ivars.get(name) == Some(&Value::Nil)
+                                && empty_header(&entry, &state, value).is_some() {
+                                let field = Location::Ivar(id, name.clone());
+                                if !fields.contains(&field) { extra.push(field); }
+                            }
+                        }
+                    }
+                    if !extra.is_empty() {
+                        return Ok(Attempt::Discover(extra, Default::default(), vec![]));
+                    }
                     let strings: Vec<_> = projected.aliases.keys().filter_map(|key| {
                         let Value::Saved(id) = key else { return None };
                         (!baseline.aliases.contains_key(key) && m.world.objects[id]["kind"] == "String")
@@ -1104,7 +1158,7 @@ fn iteration(
                     return Err(format!("Ruby loop changes caller state: {} (record {}, raise {}); heap {heap:?}; frozen {added_frozen:?}; escaped {escaped:?}{aliases}",
                         changes.join(", "), m.stack.last().unwrap().record.id, matches!(exit.completion, Completion::Raise(_))).into());
                 }
-                match &exit.completion {
+                let transfer = match &exit.completion {
                     Completion::Return(Value::Record(tag, values)) if tag.as_ref() == "while backedge" => {
                         // Never split the identity of a mutable copy across
                         // loop parameters, including on later iterations.
@@ -1219,6 +1273,11 @@ fn iteration(
                         }
                     }
                     _ => return Err("Ruby loop has an unsupported exit".into()),
+                };
+                if allocations.is_empty() { transfer } else {
+                    let next = NodeId(tail_start + transfers.len() as u32);
+                    transfers.push(transfer);
+                    EachNode::Hash { action: Rc::new(Action::Materialize { allocations }), next }
                 }
             }
             Node::IteratorHash { action, .. } => {

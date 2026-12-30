@@ -2458,6 +2458,81 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_lazy_empty_hash_crosses_only_initialized_loop_edges
+    check(<<~'APP', 'read', <<~'JS')
+      require 'strscan'
+      class Entry
+        def initialize
+          @options = nil
+        end
+        def options
+          @options ||= {}
+        end
+        def loaded?
+          !@options.nil?
+        end
+      end
+      Chiburu.export(:read) do |text|
+        entry = Entry.new
+        scan = StringScanner.new(text)
+        out = +""
+        until scan.eos?
+          c = scan.getch
+          if c == "?"
+            out << (entry.options[:marker] || "x")
+          else
+            out << (entry.loaded? ? "1" : "0")
+          end
+        end
+        out + (entry.loaded? ? "!" : ".")
+      end
+    APP
+      assert.equal(app.read(""), ".");
+      assert.equal(app.read("a"), "0.");
+      assert.equal(app.read("a?b"), "0x1!");
+      assert.equal(app.read("?"), "x!");
+      assert.equal(app.read("x??y"), "0xx1!");
+      assert.equal(app.read("雪?あ?😀"), "0x1x1!");
+    JS
+  end
+
+  def test_lazy_hash_transfer_keeps_two_field_aliases
+    check(<<~'APP', 'pair', <<~'JS')
+      require 'strscan'
+      class Pair
+        def initialize
+          @first = nil
+          @second = nil
+        end
+        def ensure_pair
+          unless @first
+            pair = {}
+            @first = pair
+            @second = pair
+          end
+        end
+        def check
+          @first["tag"] = "shared" if @first
+          @second ? (@second["tag"] || "lost") : "absent"
+        end
+      end
+      Chiburu.export(:pair) do |text|
+        obj = Pair.new
+        src = StringScanner.new(text)
+        until src.eos?
+          obj.ensure_pair if src.getch == "+"
+        end
+        obj.check
+      end
+    APP
+      assert.equal(app.pair(""), "absent");
+      assert.equal(app.pair("猫"), "absent");
+      assert.equal(app.pair("+"), "shared");
+      assert.equal(app.pair("a+b+"), "shared");
+      assert.equal(app.pair("++"), "shared");
+    JS
+  end
+
   def test_recursive_row_append_keeps_string_aliases
     check(<<~'APP', 'grow', <<~'JS')
       require 'strscan'

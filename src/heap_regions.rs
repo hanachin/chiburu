@@ -157,6 +157,12 @@ impl Regions {
         Self::writable_array(Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL))
     }
 
+    pub(crate) fn writable_hash(items: Types) -> Self {
+        let mut domains = Domains::default();
+        domains.levels[0] = Layer { hashes: items.0, hash_writes: items.0, ..Layer::default() };
+        Self::wide(domains)
+    }
+
     pub(crate) fn writable_array(items: Types) -> Self {
         let mut domains = Domains::default();
         domains.levels[0] = Layer { arrays: items.0, array_writes: items.0, ..Layer::default() };
