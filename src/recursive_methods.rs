@@ -2016,6 +2016,20 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
 }
 
 
+// Once the first path has exposed a recursive edge, siblings on this
+// receiver can request its normal projection at the outer call too. This
+// is only a scheduling hint. The full signature still has to match.
+fn queued_tree_call(m: &Machine, call: &Call) -> bool {
+    let Some(frame) = &m.native_frame else { return false };
+    if !frame.projection.as_ref().is_some_and(|(formal, _)| formal.is_root(&call.receiver)) {
+        return false;
+    }
+    let registry = m.recursive_methods.borrow();
+    registry.solving && registry.functions.iter().rev().take_while(|f| f.id > frame.function).any(|f|
+        f.rid == call.rid && f.entry == call.entry && f.passes == 0 && f.projection.is_some()
+            && !f.environment && f.kinds.iter().any(|k| matches!(k, Kind::RuntimeInstance(..))))
+}
+
 pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>, Failure> {
     if m.world.request_dispatch_changed {
         return Ok(None);
@@ -2134,7 +2148,7 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
         }
     }
     if projected && (!reads.is_empty() || (call.args.iter().any(|value| expr::types(value) == Some(Types::INSTANCE))
-        && discover(m, call)))
+        && (discover(m, call) || queued_tree_call(m, call))))
     {
         // A recursive group is solved after the calls creating its
         // specializations have returned. A read discovered on a local
