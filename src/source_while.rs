@@ -535,7 +535,7 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
         let first_expression = m.expressions.borrow().nodes.len();
         let seeded = seed.is_some();
         let outcome = if let Some((extra, changes)) = seed.take() {
-            Ok(Attempt::Discover(extra, changes))
+            Ok(Attempt::Discover(extra, changes, vec![]))
         } else {
             iteration(m, contracts.clone(), header, latches.clone(), &slots, &mut assumed, &initial, &home, ordinary,
                 &fields, &patterns, &mut assumed_fields, &before, remaining.saturating_sub(*visits), &mut effort)
@@ -546,7 +546,8 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
             trace.source_loop(rid, || serde_json::json!({
                 "irep": rid, "header": header, "instruction_visits": effort, "total_visits": *visits,
                 "discovery": match &outcome {
-                    Ok(Attempt::Discover(extra, changes)) => Some(serde_json::json!({
+                    Ok(Attempt::Discover(extra, changes, escapes)) => Some(serde_json::json!({
+                        "escaped_inputs": escapes.len(),
                         "from_prior_call": seeded, "locations": extra.len(), "trees": changes.tree_ids().count(),
                         "collections": changes.has_collections(), "frozen_strings": changes.frozen_strings.len(),
                     })),
@@ -674,7 +675,7 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                 state = m.state.clone();
                 continue;
             }
-            Attempt::Discover(extra, changes) => {
+            Attempt::Discover(extra, changes, escapes) => {
                 if !seeded && effort >= 1024 && m.native_frame.is_some() {
                     m.recursive_methods.borrow_mut().loop_demands.observe(m, rid, header, &extra, &changes);
                 }
@@ -684,6 +685,13 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                     return Err("loop carries too many values".into());
                 }
                 m.state = state.clone();
+                // A call can publish an existing String in any iteration.
+                // Include the zero-trip path in this conservative may-escape
+                // fact, and recheck the body before using its plan.
+                for value in escapes {
+                    m.expressions.borrow_mut().note_string_escape(&value);
+                    m.state.escaped_bytes.insert(value);
+                }
                 // Each frozen String has one stable identity, even when
                 // the loop takes zero trips. Bind all first reads together.
                 for &id in &changes.frozen_strings {
@@ -756,7 +764,7 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
 
 enum Attempt {
     SavedStrings(Vec<u64>),
-    Discover(Vec<Location>, crate::host_each::Changes),
+    Discover(Vec<Location>, crate::host_each::Changes, Vec<Value>),
     Complete(EachStep, Vec<Operand>),
 }
 
@@ -883,8 +891,24 @@ fn iteration(
     let mut changes = crate::host_each::Changes::default();
     changes.observe(m, &entry, &plan, Some(parameter));
     let extra = changes.loop_locations(home.local()?).filter(|field| !fields.contains(field)).collect::<Vec<_>>();
-    if !extra.is_empty() || changes.has_collections() || !changes.frozen_strings.is_empty() {
-        return Ok(Attempt::Discover(extra, changes));
+    // Collect newly shared caller inputs at the same boundary as
+    // collection writes and snapshot reads. A new allocation or a private
+    // buffer version still needs the ordinary exit proof below.
+    let mut escapes = indexmap::IndexSet::new();
+    for node in &plan.nodes {
+        let Node::Exit(exit) = node else { continue };
+        if entry.escaped_bytes.ptr_eq(&exit.state.escaped_bytes) { continue; }
+        for value in &exit.state.escaped_bytes {
+            let Value::Dynamic { id, types } = value else { continue };
+            if *id >= parameter || !types.contains(Types::BYTES) || entry.escaped_bytes.contains(value)
+                || fields.contains(&Location::Buffer(*id)) || extra.contains(&Location::Buffer(*id))
+                || initial[ordinary..slots.len()].iter().any(|v| matches!(v, Value::Dynamic { id: old, .. } if old == id))
+            { continue; }
+            escapes.insert(value.clone());
+        }
+    }
+    if !extra.is_empty() || changes.has_collections() || !changes.frozen_strings.is_empty() || !escapes.is_empty() {
+        return Ok(Attempt::Discover(extra, changes, escapes.into_iter().collect()));
     }
     let mut nodes = Vec::with_capacity(plan.nodes.len());
     let mut transfers = Vec::new();

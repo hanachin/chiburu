@@ -1972,6 +1972,56 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_recursive_helper_borrows_complete_symbol_tuples
+    check(<<~'APP', 'shape', <<~'JS')
+      require 'strscan'
+      class Node
+        attr_reader :children
+        def initialize
+          @children = []
+        end
+        def self.shape(node)
+          "(" + node.children.map { |child| shape(child) }.join + ")"
+        end
+      end
+      class Reader
+        def initialize
+          @src = nil
+          @stack = []
+          @node = nil
+          @marks = {open: ">", other: "+"}
+        end
+        def marker(names)
+          names.map { |name| @marks[name] }.join
+        end
+        def read(node, names = nil, text = nil)
+          @stack.push([@node, @src])
+          @src = text ? StringScanner.new(text) : @src
+          @node = node
+          mark = names ? marker(names) : ">"
+          until @src.eos?
+            ch = @src.getch
+            child = Node.new
+            @node.children << child
+            read(child, [:other]) if ch == mark
+          end
+          @node, @src = @stack.pop
+          nil
+        end
+      end
+      Chiburu.export(:shape) do |text|
+        root = Node.new
+        Reader.new.read(root, nil, text)
+        Node.shape(root)
+      end
+    APP
+      assert.equal(app.shape(""), "()");
+      assert.equal(app.shape("++"), "(()())");
+      assert.equal(app.shape(">>猫"), "((()()))");
+      assert.equal(app.shape(">+猫"), "(((())))");
+    JS
+  end
+
   def test_tree_collector_shares_appends_across_recursive_frames
     check(<<~'APP', 'events', <<~'JS')
       require 'strscan'

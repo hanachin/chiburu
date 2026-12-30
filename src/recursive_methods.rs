@@ -2025,7 +2025,7 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
     // as complete values. A recursive edge still needs its own entry.
     if m.native_frame.as_ref().and_then(|frame| frame.projection.as_ref()).is_some_and(|(formal, p)|
         p.graph.saved.as_ref().is_some_and(|s| s.record != call.rid)
-            && formal.is_root(&call.receiver) && call.args.iter().any(|arg| formal.borrowed_instance(arg)))
+            && formal.is_root(&call.receiver) && call.args.iter().any(|arg| formal.borrowed_operand(arg)))
     {
         return Ok(None);
     }

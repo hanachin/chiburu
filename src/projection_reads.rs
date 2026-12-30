@@ -703,12 +703,13 @@ impl Formal {
         *reference == self.receiver()
     }
 
-    pub(crate) fn borrowed_instance(&self, reference: &Value) -> bool {
-        // A cursor is already bound to the actual scanner header and
-        // projected fields. A checked helper on self borrows that same
-        // header. Partial collections must still stay inside their view.
-        self.object(reference).is_some_and(|o| matches!(o.object.kind.as_str(), "Instance" | "StringScanner")
-            && (o.argument.is_some() || !o.path.is_empty()))
+    pub(crate) fn borrowed_operand(&self, reference: &Value) -> bool {
+        // A source helper on self can borrow the same cursor, instance,
+        // or complete literal collection. Its effects are checked by
+        // verify at the enclosing exit. Never lend a partial collection.
+        self.object(reference).is_some_and(|o|
+            (o.exact_collection || matches!(o.object.kind.as_str(), "Instance" | "StringScanner"))
+                && (o.argument.is_some() || !o.path.is_empty()))
     }
 
     pub(crate) fn exact_collection(&self, reference: &Value) -> bool {

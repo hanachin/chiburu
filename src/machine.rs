@@ -1170,7 +1170,7 @@ impl Machine {
                 // missing fields demand their original paths on self or an argument.
                 && (projection.object_inputs || projection.graph.saved.is_some()
                     && implicit && projected.is_root(&receiver)
-                    && args.iter().all(|v| !projected.contains(v) || projected.borrowed_instance(v)))
+                    && args.iter().all(|v| !projected.contains(v) || projected.borrowed_operand(v)))
                 && (projected.contains(&receiver) || crate::projection_reads::instance(&self.state, &receiver)
                     || matches!(receiver, Value::Class(_)));
             if (borrowed && !forward)
