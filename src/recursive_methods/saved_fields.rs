@@ -178,6 +178,29 @@ impl Frame {
 
     pub(crate) fn raises_terminate(&self) -> bool { self.terminal_raise }
 
+    // A nested loop can stop in the middle of a callee's save/pop
+    // pair. Its comparison point is the enclosing activation, whose
+    // own save may still be live, not the top-level formal receiver.
+    pub(crate) fn discard_terminal_frame(
+        &self, formal: &crate::projection_reads::Formal, baseline: &crate::state::State,
+        state: &mut crate::state::State,
+    ) -> Result<(), Failure> {
+        if !self.terminal_raise { return Ok(()); }
+        let receiver = formal.receiver();
+        let prior = baseline.object(&receiver)?;
+        let current = state.object(&receiver)?;
+        if current.ivars.get(ACTIVE) == prior.ivars.get(ACTIVE) { return Ok(()); }
+        *state = state.update(&receiver, |object| {
+            for name in [ACTIVE, self.stack.as_str()].into_iter().chain(self.fields.iter().map(String::as_str)) {
+                match prior.ivars.get(name) {
+                    Some(value) => { object.ivars.insert(name.to_owned(), value.clone()); }
+                    None => { object.ivars.shift_remove(name); }
+                }
+            }
+        })?;
+        Ok(())
+    }
+
     pub(crate) fn terminal_state(&self, state: &crate::state::State, formal: &crate::projection_reads::Formal)
         -> Result<Option<crate::state::State>, Failure>
     {

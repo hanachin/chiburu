@@ -711,6 +711,11 @@ pub(crate) fn discard_terminal_scratch(
             p.graph.saved.as_ref().is_some_and(|s| s.raises_terminate())),
     );
     if !terminal { return Ok(()); }
+    if let Some((formal, projection)) = m.native_frame.as_ref().and_then(|f| f.projection.as_ref()) {
+        if let Some(saved) = &projection.graph.saved {
+            saved.discard_terminal_frame(formal, baseline, state)?;
+        }
+    }
     state.escaped_bytes = baseline.escaped_bytes.clone();
     // Likewise, alias substitutions describe how subsequent reads would
     // resolve. Never reset these on a normal, rescued or ensured exit.
