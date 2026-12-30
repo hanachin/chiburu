@@ -113,7 +113,10 @@ pub(crate) fn send(m: &mut Machine, receiver: &Value, name: &str, args: &[Value]
         let key = token(m, key)?;
         return returning(m, Value::Record(PATH.into(), vec![table, key].into()), destination);
     }
-    if let (Value::Local(id), "[]", [key @ Value::Local(_)]) = (receiver, name, args) {
+    // The first access can use a constant Regexp. Discover the table
+    // at the same enclosing loop as a later computed key, so both go
+    // through the same hash/equality checks and refer to one allocation.
+    if let (Value::Local(id), "[]", [key @ (Value::Local(_) | Value::Saved(_))]) = (receiver, name, args) {
         if plain && candidate(m, &m.state, *id) && m.world.owner(key, &m.state)? == "Regexp" {
             if m.source_loop.as_ref().is_some_and(|stop| *id < stop.first_local) {
                 return Err(Failure::NeedHashPromotion(*id));
@@ -121,8 +124,8 @@ pub(crate) fn send(m: &mut Machine, receiver: &Value, name: &str, args: &[Value]
             // A loop may be discovered at its first backedge. When the
             // first lookup has already run, keep that prefix on the same
             // header instead of reconstructing a second table on replay.
-            if !m.state.object(key)?.ivars.get("@source").is_some_and(|v|
-                matches!(v, Value::Dynamic { .. })) { return Ok(None); }
+            if matches!(key, Value::Local(_)) && !m.state.object(key)?.ivars.get("@source")
+                .is_some_and(|v| matches!(v, Value::Dynamic { .. })) { return Ok(None); }
             let prefix = token(m, key)?;
             let allocation = allocate(m, *id)?;
             let table = m.state.runtime_hashes[id].clone();

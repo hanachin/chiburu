@@ -4631,6 +4631,7 @@ class StringExportTest < Minitest::Test
           until src.eos?
             c = src.getch
             stop = /#{Regexp.escape(c)}/
+            lookup(START, /x/)
             lookup(stop, /x/)
             pat = lookup(stop, START)
             out << "!" if src.check(pat)
@@ -4643,7 +4644,7 @@ class StringExportTest < Minitest::Test
       assert.equal(app.read(""), "0");
       assert.equal(app.read("aaxaax"), "!!!!2");
       assert.equal(app.read("雪雪.bx"), "!!4");
-      assert.equal(app.read("::cc"), "!!2");
+      assert.equal(app.read("::cc"), "!!3");
     JS
   end
 
