@@ -25,6 +25,15 @@ pub(crate) struct TraceLog {
 }
 
 impl TraceLog {
+    pub(crate) fn representation_demand(&self, m: &crate::machine::Machine, reason: &str) {
+        if !m.stack.iter().any(|frame| self.native_records.contains(&frame.record.id)) { return; }
+        self.reporter.event("representation_demand", json!({
+            "reason": reason,
+            "frames": m.stack.iter().rev().take(12).map(|frame|
+                (frame.record.id, frame.pc)).collect::<Vec<_>>(),
+        }));
+    }
+
     pub(crate) fn checkpoint(&self, row: Value) { self.reporter.event("work_checkpoint", row); }
     pub(crate) fn outline_declined(&self, caller: u64, pc: usize, callee: u64, reason: &str, visits: u64, closed: bool) {
         self.reporter.event("costly_outline_declined", json!({

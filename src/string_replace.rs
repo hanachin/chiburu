@@ -128,6 +128,7 @@ pub(crate) fn send(
                 return Err("shared String append requires a tracked encoding".into());
             }
             if !m.expressions.borrow().shared_string_retags {
+                if let Some(trace) = &m.trace_log { trace.representation_demand(m, "shared string replacement"); }
                 return Err(Failure::NeedSharedStringRetags);
             }
             m.expressions.borrow_mut().note_string_escape(receiver);

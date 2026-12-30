@@ -217,6 +217,7 @@ pub(crate) fn change(m: &mut Machine, receiver: &Value, mode: Encoding) -> Resul
             if crate::heap_strings::unchanged_retag(m, receiver, mode)? {
                 return Ok((receiver.clone(), None));
             }
+            if let Some(trace) = &m.trace_log { trace.representation_demand(m, "shared string retag"); }
             return Err(Failure::NeedSharedStringRetags);
         }
         m.expressions.borrow_mut().note_string_escape(receiver);

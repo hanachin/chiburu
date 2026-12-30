@@ -141,7 +141,9 @@ impl Graph<'_> {
             value
         };
         let types = expr::types(&value);
-        let fail = || Failure::from("native collection result needs fresh plain storage and represented elements");
+        let fail = || Failure::from(format!(
+            "native collection result needs fresh plain storage and represented elements (depth {depth}, types {types:?})"
+        ));
         if depth == 64 { return Err(fail()); }
         if types == Some(Types::INT) {
             let Some((low, high)) = self.m.expressions.borrow().integer_interval(&value, 64) else {
@@ -165,7 +167,8 @@ impl Graph<'_> {
             {
                 return Ok(value);
             }
-            return Err(fail());
+            return Err(format!("native collection result needs a borrowable String at depth {depth}, encoding {:?}",
+                arena.encoding(&value)).into());
         }
         if types.is_some_and(|types| types.subset(COLLECTIONS.union(Types::NIL)))
             && crate::runtime_hashes::collection_origin(self.m, &value)
@@ -185,7 +188,8 @@ impl Graph<'_> {
             || object.default != Value::Nil
             || self.m.state.escaped_arrays.contains(&id)
         {
-            return Err(fail());
+            return Err(format!("native collection result needs fresh plain storage at depth {depth} (class {}, fresh {}, escaped {})",
+                object.class, id >= self.first_local, self.m.state.escaped_arrays.contains(&id)).into());
         }
         let frozen = self.m.state.frozen.contains(&id);
         if frozen && !self.m.expressions.borrow().shared_collection_freeze {

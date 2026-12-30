@@ -1187,12 +1187,14 @@ fn argument(m: &mut Machine, value: &Value, projected_slot: Option<(u64, usize)>
             if matches!(m.expressions.borrow().nodes[id.0 as usize], Expr::Parameter { .. }))) {
             // Keep the String's encoding when passing a shared heap read
             // to a native body that can inspect it.
+            if let Some(trace) = &m.trace_log { trace.representation_demand(m, "shared string argument"); }
             return Err(Failure::NeedSharedStringRetags);
         } else if tracked {
             return heap_argument(m, &value);
         } else {
             // A joined String can carry its own encoding tag even when no
             // single encoding describes all incoming values.
+            if let Some(trace) = &m.trace_log { trace.representation_demand(m, "joined string argument"); }
             return Err(Failure::NeedSharedStringRetags);
         }
     } else if types == Types::INT {
@@ -2264,6 +2266,7 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
                 },
             ) else {
                 if needs_tags.get() {
+                    if let Some(trace) = &m.trace_log { trace.representation_demand(m, "projected string field"); }
                     return Err(Failure::NeedSharedStringRetags);
                 }
                 return Err(format!("recursive receiver needs represented fields {paths:?}").into());

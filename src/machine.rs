@@ -1042,6 +1042,12 @@ impl Machine {
             if let Some(step) = self.finite_hash_lookup(&receiver, key, implicit, destination)? {
                 return Ok(step);
             }
+            if let (Some(trace), Value::Saved(id)) = (&self.trace_log, &receiver) {
+                if self.world.objects[id]["kind"] == "Hash" {
+                    trace.representation_demand(self, &format!("saved Hash #{id} lookup with {:?}",
+                        crate::expr::types(&self.resolve(key))));
+                }
+            }
         }
         if let ("include?", [key], Value::Nil, []) = (name, args.as_slice(), &block, keywords.as_slice()) {
             if let Some(value) = self.saved_array_member(&receiver, key, implicit)? {
