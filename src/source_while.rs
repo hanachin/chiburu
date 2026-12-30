@@ -715,6 +715,9 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
         // read. Once assumed, they must hold on *every* later backedge,
         // even when the register types themselves are already stable.
         let registers_stable = incoming == types;
+        if !registers_stable && m.native_frame.is_some() {
+            m.recursive_methods.borrow_mut().loop_demands.widening(rid, header, &slots, &types, &incoming);
+        }
         let mut fields_stable = true;
         if !new_trees.is_empty() && (!registers_stable || !header_fields.is_empty()) {
             let (latch, _) = crate::arrays::objects::field_versions::loop_summary(

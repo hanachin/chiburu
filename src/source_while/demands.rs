@@ -11,6 +11,9 @@ pub(crate) struct Demands(BTreeMap<(u64, usize), Evidence>);
 
 #[derive(Clone, Debug, Default)]
 struct Evidence {
+    // Schedule consumers of previously widened inputs after their
+    // producers. Only register numbers survive, never a row or a type.
+    carried: num_bigint::BigUint,
     strings: BTreeSet<u64>,
     fields: BTreeSet<(Owner, String)>,
     collections: Vec<(Owner, crate::host_each::CollectionHint)>,
@@ -60,6 +63,22 @@ impl Owner {
 }
 
 impl Demands {
+    pub(super) fn prioritize(&self, rid: u64, header: usize, candidates: &mut num_bigint::BigUint) {
+        if let Some(hints) = self.0.get(&(rid, header)) {
+            let relevant = &*candidates & &hints.carried;
+            if relevant.bits() != 0 { *candidates = relevant; }
+        }
+    }
+
+    pub(super) fn widening(&mut self, rid: u64, header: usize, slots: &[usize],
+        prior: &[super::Operand], next: &[super::Operand])
+    {
+        let Some(hints) = self.0.get_mut(&(rid, header)) else { return };
+        for (&register, (a, b)) in slots.iter().zip(prior.iter().zip(next)) {
+            if a != b { hints.carried.set_bit(register as u64, true); }
+        }
+    }
+
     pub(super) fn observe(&mut self, m: &Machine, rid: u64, header: usize, extra: &[Location], changes: &Changes) {
         if self.0.len() >= 256 && !self.0.contains_key(&(rid, header)) { return; }
         let hints = self.0.entry((rid, header)).or_default();
@@ -118,6 +137,21 @@ impl Demands {
 mod tests {
     use super::*;
     use crate::{machine::Call, world::World};
+
+    #[test]
+    fn only_prioritize_replayed_slots_when_the_current_loop_can_suspend_them() {
+        use num_bigint::BigUint;
+        let mut demands = Demands::default();
+        demands.0.entry((4, 3)).or_default().carried = BigUint::from(0b110u32);
+        let mut safe = BigUint::from(0b101u32);
+        demands.prioritize(4, 7, &mut safe);
+        assert_eq!(safe, BigUint::from(0b101u32));
+        demands.prioritize(4, 3, &mut safe);
+        assert_eq!(safe, BigUint::from(0b100u32));
+        let mut other = BigUint::from(1u32);
+        demands.prioritize(4, 3, &mut other);
+        assert_eq!(other, BigUint::from(1u32));
+    }
 
     #[test]
     fn a_loop_hint_follows_the_current_owner_and_rechecks_snapshot_reads() {

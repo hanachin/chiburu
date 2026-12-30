@@ -33,14 +33,13 @@ impl<'a> Frontier<'a> {
         let live = m.register_liveness(frame)?;
         let home = frame.frame.local().ok()?;
         let mut candidates = BigUint::default();
-        let earlier_block = frame.record.instructions[..first].iter()
-            .any(|op| matches!(op.op, Opcode::Block | Opcode::Lambda));
+        let retained = crate::frame_liveness::captured_before(&m.records, &frame.record, first)?;
         for (i, &r) in end.slots.iter().enumerate() {
             // Mutable values may be observed through an alias before
             // the first direct use. Keep those on the ordinary path.
             if domains[i].types.subset(Types::NIL.union(Types::INT).union(Types::BOOL))
                 && !live.assigned_by_child.bit(r as u64)
-                && !(earlier_block && live.captured.bit(r as u64))
+                && !retained.bit(r as u64)
                 && !m.state.capture_slots.contains_key(&(home, r))
                 && frame.registers[r] == values[i]
             { candidates.set_bit(r as u64, true); }
@@ -79,6 +78,10 @@ impl<'a> Frontier<'a> {
         }
         candidates &= produces[0].as_ref()?;
         if candidates.bits() == 0 { return None; }
+        // An unrelated read can block every producer when several
+        // slots are tracked together. Prefer the slots which actually
+        // forced replay. We still verify the whole set at every latch.
+        m.recursive_methods.borrow().loop_demands.prioritize(frame.record.id, first, &mut candidates);
         let inputs = end.slots.iter().copied().enumerate()
             .filter(|(_, r)| candidates.bit(*r as u64)).collect();
         // Forward: follow just the header definitions until the first

@@ -85,9 +85,29 @@ fn capture_slots(
     records: &im_rc::HashMap<u64, Rc<Record>>,
     record: &Record,
 ) -> Option<(BigUint, BigUint)> {
+    captures(records, record, vec![(record, 0)])
+}
+
+// Only closures constructed before a loop can hold a reference to a
+// register before the first read within its body.
+pub(crate) fn captured_before(
+    records: &im_rc::HashMap<u64, Rc<Record>>, record: &Record, pc: usize,
+) -> Option<BigUint> {
+    let mut pending = Vec::new();
+    for ins in &record.instructions[..pc] {
+        if matches!(ins.op, Block | Lambda) {
+            let child = record.children.get(usize::try_from(*ins.args.get(1)?).ok()?)?;
+            pending.push((records.get(child)?.as_ref(), 1));
+        }
+    }
+    Some(captures(records, record, pending)?.0)
+}
+
+fn captures<'a>(
+    records: &'a im_rc::HashMap<u64, Rc<Record>>, record: &Record, mut pending: Vec<(&'a Record, i64)>,
+) -> Option<(BigUint, BigUint)> {
     let mut assigned = BigUint::default();
     let mut keep = mask(record.nregs.min(1));
-    let mut pending = vec![(record, 0)];
     let mut seen = HashSet::new();
     while let Some((body, depth)) = pending.pop() {
         if depth > 255 {
@@ -351,6 +371,31 @@ mod tests {
             record.instructions[1].args = Rc::from([2, 0]);
             assert_eq!(first(&record), None);
         }
+    }
+
+    #[test]
+    fn a_later_capture_does_not_appear_at_an_earlier_loop_header() {
+        let parent: Record = serde_json::from_value(json!({
+            "id": 1, "nregs": 5, "nlocals": 4, "ilen": 3, "children": [2,3],
+            "instructions": [
+                {"pc": 0, "op": "BLOCK", "args": [4, 0]},
+                {"pc": 1, "op": "BLOCK", "args": [4, 1]},
+                {"pc": 2, "op": "RETNIL"}
+            ]
+        })).unwrap();
+        let records = [2,3].into_iter().map(|id| {
+            let block: Record = serde_json::from_value(json!({
+                "id": id, "nregs": 2, "ilen": 2, "instructions": [
+                    {"pc": 0, "op": "GETUPVAR", "args": [1, id, 0]},
+                    {"pc": 1, "op": "RETURN", "args": [1]}
+                ]
+            })).unwrap();
+            (block.id, Rc::new(block))
+        }).collect();
+        let earlier = captured_before(&records, &parent, 1).unwrap();
+        assert!(earlier.bit(2));
+        assert!(!earlier.bit(3));
+        assert!(captured_before(&records, &parent, 2).unwrap().bit(3));
     }
 
     #[test]
