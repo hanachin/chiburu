@@ -2149,6 +2149,70 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_recursive_helper_borrows_a_private_stack_across_a_block
+    check(<<~'APP', 'visit', <<~'JS')
+      require 'strscan'
+      class Tree
+        attr_reader :children
+        def initialize
+          @children = []
+        end
+      end
+      class Walker
+        def initialize
+          @stack = []
+          @current = nil
+          @options = {label: "y"}
+          @prefix = ""
+        end
+        def visit(node, prefix)
+          @stack.push([@current, @prefix])
+          @current, @prefix = node, prefix
+          child = @current.children.last
+          left = child ? visit(child, prefix + ".") : ""
+          right = child ? descend(child) : ""
+          text = left + @prefix + right
+          @current, @prefix = *@stack.pop
+          text
+        end
+        def descend(node)
+          child = node.children.last
+          inner = in_node(node) { child ? descend(child) : "" }
+          @current.children.empty? ? "!" : inner + @options[:label]
+        end
+        def in_node(node)
+          @stack.push(@current)
+          @current = node
+          result = yield
+          @current = @stack.pop
+          result
+        end
+      end
+      Chiburu.export(:visit) do |text|
+        roots = []
+        scan = StringScanner.new(text)
+        until scan.eos?
+          n = Tree.new
+          roots << n
+          if scan.getch == "+"
+            c = Tree.new
+            n.children << c
+            d = Tree.new
+            c.children << d
+            d.children << Tree.new
+          end
+        end
+        node = roots.last
+        node ? Walker.new.visit(node, "x") : ""
+      end
+    APP
+      assert.equal(app.visit(""), "");
+      assert.equal(app.visit("+"), "x...x..yx.yyxyyy");
+      assert.equal(app.visit("++"), "x...x..yx.yyxyyy");
+      assert.equal(app.visit("a++a"), "x");
+    JS
+  end
+
   def test_recursive_row_append_keeps_string_aliases
     check(<<~'APP', 'grow', <<~'JS')
       require 'strscan'

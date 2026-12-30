@@ -2168,13 +2168,13 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
             }
         }
         let mut paths: BTreeSet<_> = m.native_admission.borrow().fields.paths(call.rid).cloned().collect();
-        let saved = saved_fields::Frame::capture(m, call);
+        let saved = saved_fields::Frame::capture(m, call).or_else(|| saved_fields::Frame::inherit(m, call));
         if let Some(record) = m.records.get(&call.rid) {
             for row in record.instructions.iter().filter(|ins| ins.op == crate::opcode::Opcode::GetIvar) {
                 let field = &record.symbols[row.args[1] as usize];
                 // Ignore synthetic reads made by the save itself. Keep
                 // actual reads discovered by the body on an earlier pass.
-                if saved.as_ref().is_some_and(|frame| frame.covers(field)) { continue; }
+                if saved.as_ref().is_some_and(|frame| frame.synthetic_read(field)) { continue; }
                 // Only seed directly representable reads. A closure or other
                 // unprojectable object on a dead branch need not cross the
                 // boundary. A live read still raises NeedProjection below.
@@ -2185,7 +2185,12 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
                 }
             }
         }
-        if saved.is_some() {
+        // A mutually recursive helper can borrow the same projected
+        // receiver without pushing another tuple itself. Carry the known
+        // scalar keys through that edge, including established misses.
+        let inherited = m.native_frame.as_ref().and_then(|f| f.projection.as_ref())
+            .is_some_and(|(formal, _)| formal.is_root(&call.receiver));
+        if saved.is_some() || inherited {
             crate::projection_reads::scalar_keys(&m.state, &call.receiver, &mut paths);
         }
         if saved.is_some() || m.source_loop.is_some() {
@@ -2298,6 +2303,15 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
                     return Ok(Some(invocation));
                 }
                 Ok(None) if !pending.is_empty() => return Err("cursor projection was not admitted".into()),
+                // The solver has rolled back the speculative group. A
+                // demand on a removed sibling belongs to its own record,
+                // not to the receiver that opened the solve. A demand on a
+                // still-live enclosing frame must keep unwinding to it.
+                Err(Failure::NeedProjection(demand)) if demand.record != call.rid && !demand.writable
+                    && demand.function >= m.recursive_methods.borrow().functions.len() =>
+                {
+                    m.native_admission.borrow_mut().learn_binding(&demand)?;
+                }
                 Err(Failure::NeedProjection(demand)) if demand.record == call.rid && !demand.writable
                     && demand.argument.is_some_and(|pos| reads.entry(pos).or_default().insert(demand.path.clone())) =>
                 {

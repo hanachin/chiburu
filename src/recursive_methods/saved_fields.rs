@@ -13,6 +13,7 @@ const ACTIVE: &str = "active projected receiver frame";
 pub(crate) struct Frame {
     pub(super) record: u64,
     terminal_raise: bool,
+    inherited: bool,
     stack: String,
     fields: Vec<String>,
     save: (usize, usize, usize),
@@ -68,7 +69,7 @@ impl Frame {
             { return None; }
         }
         let restore = (end, first + fields.len() * 2, tuple as usize);
-        Some(Self { record: record.id, terminal_raise: false, stack, fields, save, restore })
+        Some(Self { record: record.id, terminal_raise: false, inherited: false, stack, fields, save, restore })
     }
 
     // An inlined callee may use the same private stack to save just one
@@ -106,17 +107,56 @@ impl Frame {
             start < pc && pc < start + 3 || end < pc && pc < end + 3)
         { return None; }
         let receiver = m.state.object(&frame.receiver).ok()?;
-        if !receiver.ivars.contains_key(ACTIVE) || receiver.ivars.get(&self.stack) != Some(&self.saved_stack(&frame.receiver))
-            || m.state.frozen.contains(&frame.receiver.local().ok()?)
-        { return None; }
+        if !self.private_suffix(receiver, &frame.receiver) || m.state.frozen.contains(&frame.receiver.local().ok()?) {
+            return None;
+        }
         Some(Self {
-            record: record.id, terminal_raise: self.terminal_raise, stack: self.stack.clone(),
+            record: record.id, terminal_raise: self.terminal_raise, inherited: false, stack: self.stack.clone(),
             fields: vec![name.clone()], save: (start, start + 3, base as usize), restore: (end, end + 3, tmp as usize),
         })
     }
 
+    fn private_suffix(&self, object: &crate::state::Instance, receiver: &Value) -> bool {
+        if object.ivars.contains_key(ACTIVE) {
+            object.ivars.get(&self.stack) == Some(&self.saved_stack(receiver))
+        } else {
+            self.inherited && !object.ivars.contains_key(&self.stack)
+        }
+    }
+
+    // A separately scheduled helper may run between the push and pop.
+    // Pass the proof of a private stack to its specialization, never its
+    // contents. Direct reads of the missing stack still fail in check().
+    pub(super) fn inherit(m: &mut Machine, call: &Call) -> Option<Self> {
+        let parent = if let Some(native) = &m.native_frame {
+            let (formal, projection) = native.projection.as_ref()?;
+            let parent = projection.graph.saved.as_ref()?;
+            if !formal.is_root(&call.receiver) || call.rid == parent.record
+                || !parent.private_suffix(m.state.object(&call.receiver).ok()?, &call.receiver)
+                || m.state.frozen.contains(&call.receiver.local().ok()?)
+            { return None; }
+            parent.clone()
+        } else {
+            // The first invocation can still be inline. Prove privacy
+            // against the actual Array and the new call's operands here.
+            let record = m.stack.iter().rev().filter(|f|
+                f.receiver == call.receiver && f.record.id != call.rid
+            ).find_map(|f| {
+                let frame = (0..f.pc.min(f.record.instructions.len())).find_map(|pc|
+                    Self::pattern(&f.record, pc))?;
+                (frame.save.1 <= f.pc && f.pc <= frame.restore.0).then_some(f.record.id)
+            })?;
+            Self::capture_for(m, call, record)?
+        };
+        Some(Self { inherited: true, terminal_raise: parent.terminal_raise && !m.may_resume_on_raise(), ..parent })
+    }
+
     pub(super) fn capture(m: &mut Machine, call: &Call) -> Option<Self> {
-        let record = m.records.get(&call.rid)?;
+        Self::capture_for(m, call, call.rid)
+    }
+
+    fn capture_for(m: &mut Machine, call: &Call, rid: u64) -> Option<Self> {
+        let record = m.records.get(&rid)?;
         if !record.catch_handlers.is_empty() { return None; }
         let mut frame = (0..record.instructions.len()).find_map(|pc| Self::pattern(record, pc))?;
         // This flag participates in projection equality. An exception may
@@ -136,9 +176,9 @@ impl Frame {
         if m.state.frozen.contains(&call.receiver.local().ok()?) { return None; }
         // A recursive edge inside the same proof sees the private suffix.
         if let Some((formal, projection)) = m.native_frame.as_ref().and_then(|f| f.projection.as_ref()) {
-            if formal.is_root(&call.receiver) && projection.graph.saved.as_ref().is_some_and(|s| s.record == frame.record)
-                && receiver.ivars.get(&frame.stack) == Some(&frame.saved_stack(&call.receiver))
-                && receiver.ivars.contains_key(ACTIVE) { return Some(frame); }
+            if formal.is_root(&call.receiver) && projection.graph.saved.as_ref().is_some_and(|s|
+                s.record == frame.record && s.private_suffix(receiver, &call.receiver))
+            { return Some(frame); }
         }
         let stack = receiver.ivars.get(&frame.stack)?;
         let id = stack.local().ok()?;
@@ -208,6 +248,10 @@ impl Frame {
         Ok(Some(state.update(&formal.receiver(), |o| self.restore(o, formal))?))
     }
 
+    pub(super) fn synthetic_read(&self, key: &str) -> bool {
+        self.stack == key || !self.inherited && self.temporary(key)
+    }
+
     pub(crate) fn covers(&self, key: &str) -> bool { self.stack == key || self.temporary(key) }
     pub(crate) fn temporary(&self, key: &str) -> bool { self.fields.iter().any(|f| f == key) }
     pub(crate) fn saved_stack(&self, receiver: &Value) -> Value {
@@ -272,6 +316,14 @@ pub(crate) fn step(m: &mut Machine) -> Result<bool, Failure> {
                 values.push(slots.get(name).ok_or("nested save of unknown receiver field")?.clone());
             }
         }
+        // A helper starts without a concrete parent frame. Its first
+        // scalar push must borrow the actual field for the pop result.
+        if nested.is_some() && values.len() == 1 {
+            let field = &saved.fields[0];
+            formal.check(&frame.receiver, field, false)?;
+            values.push(Value::Nil);
+            values.push(slots.get(field).ok_or("missing borrowed receiver field")?.clone());
+        }
         m.state = m.state.update(&frame.receiver, |o| {
             o.ivars.insert(saved.stack.clone(), saved.saved_stack(&frame.receiver));
             o.ivars.insert(ACTIVE.into(), Value::Sequence(values.into()));
@@ -287,7 +339,7 @@ pub(crate) fn step(m: &mut Machine) -> Result<bool, Failure> {
             returned = Some(top.get(2).ok_or("missing inlined receiver field")?.clone());
         }
         m.state = m.state.update(&frame.receiver, |o| {
-            if top.len() == 1 {
+            if top.len() == 1 || top.get(1) == Some(&Value::Nil) {
                 saved.restore(o, formal);
             } else {
                 o.ivars.insert(ACTIVE.into(), top[1].clone());
