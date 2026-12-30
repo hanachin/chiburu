@@ -82,6 +82,11 @@ impl Contracts {
             self.reads.entry(demand.record).or_default()
         };
         let learned_read = paths.insert(demand.path.clone());
+        // A simultaneously discovered tree layout can take priority over
+        // the field miss. Preserve the whole group even on that retry.
+        if demand.argument.is_none() && !demand.writable {
+            paths.extend(demand.following.iter().cloned());
+        }
         let learned_write = demand.writable
             && self.writes.entry(demand.record).or_default().insert(demand.path.clone());
         if !learned_read && !learned_write {
@@ -104,7 +109,46 @@ pub struct Demand {
     pub(crate) token: Rc<()>,
     // A scheduling hint for the owning activation only. It is not
     // part of the field identity or the persistent input contract.
-    pub(crate) reader: Option<(u64, usize)>,
+    pub(crate) following: Vec<Path>,
+}
+
+/// Collect a read group while the inlined reader still has its register
+/// facts. A copied operand keeps its truth value, but no unbound field
+/// has one. Never follow a call, a write, an unknown guard or a backedge.
+pub(crate) fn following(frame: &crate::machine::Activation, pc: usize) -> Vec<String> {
+    use crate::opcode::Opcode::*;
+    let mut values: Vec<_> = frame.registers.iter().map(Some).collect();
+    let mut fields = Vec::new();
+    let mut i = pc;
+    while let Some(op) = frame.record.instructions.get(i) {
+        let Some(&dest) = op.args.first() else { break };
+        let dest = dest as usize;
+        match op.op {
+            GetIvar => {
+                let Some(value) = values.get_mut(dest) else { break };
+                *value = None;
+                if i != pc { fields.push(frame.record.symbols[op.args[1] as usize].clone()); }
+            }
+            Move => {
+                let value = values.get(op.args[1] as usize).copied().flatten();
+                let Some(slot) = values.get_mut(dest) else { break };
+                *slot = value;
+            }
+            JumpIf | JumpNot | JumpNil => {
+                let Some(&Some(value)) = values.get(dest) else { break };
+                let condition = if op.op == JumpNil { value.nil_known() } else { value.truth_known() };
+                let Some(test) = condition else { break };
+                if test != (op.op == JumpNot) {
+                    let Some(target) = frame.flow.targets[i].filter(|&target| target > i) else { break };
+                    i = target;
+                    continue;
+                }
+            }
+            _ => break,
+        }
+        i += 1;
+    }
+    fields
 }
 
 impl PartialEq for Demand {
@@ -750,7 +794,7 @@ impl Formal {
         let mut path = object.path.clone();
         path.push(field.into());
         Failure::NeedProjection(Demand {
-            record: self.record, function: self.function, argument: object.argument, path, writable, domain, token: self.token.clone(), reader: None,
+            record: self.record, function: self.function, argument: object.argument, path, writable, domain, token: self.token.clone(), following: Vec::new(),
         })
     }
 

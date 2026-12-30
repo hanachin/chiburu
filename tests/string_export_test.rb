@@ -2400,8 +2400,10 @@ class StringExportTest < Minitest::Test
           @current, @prefix = *@stack.pop
           text
         end
-        def read_fields
-          a, b, c = @a, @b, @c
+        def read_fields(suffix = nil)
+          a, b = @a, @b
+          suffix = @diagnostic.call(suffix) if suffix
+          c = suffix || @c
           a + b + c
         end
       end

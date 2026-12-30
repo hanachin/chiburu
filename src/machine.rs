@@ -3801,10 +3801,11 @@ impl Machine {
             GetIvar => {
                 let receiver = a.receiver.clone();
                 let field = symbols[q[1] as usize].clone();
-                let reader = a.record.id;
                 let binding = self.ivar_binding(&receiver, &field).map_err(|mut error| {
                     if let Failure::NeedProjection(demand) = &mut error {
-                        demand.reader = Some((reader, pc));
+                        if let Some(owner) = &self.native_frame {
+                            owner.batch_reads(self.stack.last().unwrap(), pc, demand);
+                        }
                     }
                     error
                 })?;
