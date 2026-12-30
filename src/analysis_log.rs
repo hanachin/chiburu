@@ -21,10 +21,25 @@ pub(crate) struct TraceLog {
     reporter: Reporter,
     origins: Rc<RefCell<HashSet<(Rc<str>, u64, u32)>>>,
     native_records: Rc<BTreeSet<u64>>,
+    samples: Rc<std::cell::Cell<u64>>,
     native_calls: Rc<RefCell<HashSet<(u64, usize, u64, &'static str)>>>,
 }
 
 impl TraceLog {
+    // A single inlined callback can contain a large number of child
+    // queues. Sample across them, including work before their first exit.
+    pub(crate) fn sample(&self, m: &crate::machine::Machine) {
+        if self.native_records.is_empty() { return; }
+        let visits = self.samples.get() + 1;
+        self.samples.set(visits);
+        if visits % 8192 != 0 || !m.stack.iter().any(|f| self.native_records.contains(&f.record.id)) { return; }
+        self.reporter.event("source_sample", json!({
+            "visits": visits, "frames": m.stack.iter().rev().take(14)
+                .map(|frame| (frame.record.id, frame.pc)).collect::<Vec<_>>(),
+            "expressions": m.expressions.borrow().nodes.len(),
+        }));
+    }
+
     pub(crate) fn representation_demand(&self, m: &crate::machine::Machine, reason: &str) {
         if !m.stack.iter().any(|frame| self.native_records.contains(&frame.record.id)) { return; }
         self.reporter.event("representation_demand", json!({
@@ -186,7 +201,7 @@ impl Pass {
         let native_records = std::env::var("CHIBURU_NATIVE_TRACE_IREPS").unwrap_or_default()
             .split(',').filter_map(|item| item.trim().parse().ok()).collect();
         TraceLog {
-            reporter: self.reporter, origins: Default::default(), native_records: Rc::new(native_records),
+            reporter: self.reporter, origins: Default::default(), native_records: Rc::new(native_records), samples: Default::default(),
             native_calls: Default::default(),
         }
     }

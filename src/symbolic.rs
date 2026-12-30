@@ -1417,6 +1417,7 @@ fn drain_queue(
             let nested_before = m.nested_analysis_visits;
             let getters_before = m.inlined_getters;
             let depth = m.stack.len();
+            if let Some(trace) = &m.trace_log { trace.sample(&m); }
             let step = match m.step() {
                 Ok(Step::Call(call)) => {
                     match crate::recursive_methods::exception_argument_case(&m, &call)
