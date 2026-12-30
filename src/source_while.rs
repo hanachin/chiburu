@@ -505,6 +505,10 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
         if let Some(trace) = &m.trace_log {
             trace.source_loop(rid, || serde_json::json!({
                 "irep": rid, "header": header, "instruction_visits": effort, "total_visits": *visits,
+                "reason": outcome.as_ref().err().map(|error| match error {
+                    Failure::NeedTreePromotion(root, _) => format!("NeedTreePromotion({root:?})"),
+                    _ => format!("{error:?}"),
+                }),
                 "phase": match &outcome {
                     Ok(Attempt::Discover(..) | Attempt::SavedStrings(_)) => "discover",
                     Ok(Attempt::Complete(..)) => "verify",

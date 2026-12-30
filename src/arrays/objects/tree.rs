@@ -145,8 +145,48 @@ pub struct Schema {
 // A suspended store has no successor under the old layout. Other
 // pending branches can still contribute constraints for the same array.
 // Discard the entire provisional body and recheck it after widening.
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub(crate) struct Promotions(Option<(Value, Box<Schema>)>);
+
+// A recursive body can discover a wider caller-owned layout in a nested
+// loop. Keep that demand at the owning call boundary while the scheduler
+// explores later producers. No intermediate layout is published in the
+// arena: a proposed contract only describes the current constructor.
+// Every path, including a speculative success, must re-enter the caller
+// with the merged demand before any plan can be installed.
+#[derive(Default, Clone, Debug)]
+pub(crate) struct Discovery(Rc<std::cell::RefCell<Promotions>>);
+
+impl PartialEq for Discovery {
+    fn eq(&self, other: &Self) -> bool { Rc::ptr_eq(&self.0, &other.0) }
+}
+impl Eq for Discovery {}
+
+impl Discovery {
+    fn propose(m: &Machine, root: Value, schema: Schema) -> R<()> {
+        let Some((first, batch)) = m.native_frame.as_ref().and_then(|f|
+            Some((f.first_expression, f.tree_learning.as_ref()?))) else {
+            return Err(Failure::NeedTreePromotion(root, Box::new(schema)));
+        };
+        batch.0.borrow_mut().suspend(first, root, Box::new(schema))
+    }
+
+    pub(crate) fn pending(&self) -> bool { self.0.borrow().0.is_some() }
+
+    pub(crate) fn finish<T>(&self, result: R<T>) -> R<T> {
+        let mut proposals = self.0.take();
+        if proposals.0.is_none() { return result; }
+        // An unrelated owner's demand will be rediscovered after
+        // checking our own. Budget failures always have priority.
+        if let Err(Failure::NeedTreePromotion(root, schema)) = result {
+            let _ = proposals.suspend(usize::MAX, root, schema);
+        } else if matches!(result, Err(Failure::Budget(_))) {
+            return result;
+        }
+        let (root, schema) = proposals.0.unwrap();
+        Err(Failure::NeedTreePromotion(root, schema))
+    }
+}
 
 impl Promotions {
     pub(crate) fn suspend(&mut self, first: usize, array: Value, schema: Box<Schema>) -> R<()> {
@@ -476,7 +516,7 @@ impl Schema {
         let mut proposal = Self::from_layout(from)?;
         if proposal.include(to)? {
             let root = Value::Dynamic { id: parent.rows, types: Types::ARRAY };
-            return Err(Failure::NeedTreePromotion(root, Box::new(proposal)));
+            return Discovery::propose(m, root, proposal);
         }
         if from != to {
             return Err("child and parent have different write contracts".into());
@@ -487,17 +527,17 @@ impl Schema {
     // The first recursive call can suspend discovery before all the other
     // constructor paths have reached their stores. Grow only the affected
     // columns, then recheck the entire loop, including earlier reads.
-    fn broaden(m: &Machine, reference: live::Shape, node: &Value, first: u64, object: &Object) -> R<()> {
+    fn broaden(m: &Machine, reference: live::Shape, node: &Value, first: u64, object: &Object) -> R<Option<Rc<Layout>>> {
         // The Local id of the root belongs to the caller and may not
         // exist here. Revisit the producer before widening its schema.
         let root = Value::Dynamic { id: reference.rows, types: Types::ARRAY };
         let mut next = Self::default();
         next.observe(m, &m.state, first, node);
-        if next.invalid || next.class.as_ref() != Some(&object.class) { return Ok(()); }
+        if next.invalid || next.class.as_ref() != Some(&object.class) { return Ok(None); }
         let layout = m.expressions.borrow().object_rows[&reference.rows].clone();
-        let changed = next.include(&layout)?;
-        if changed { return Err(Failure::NeedTreePromotion(root, Box::new(next))); }
-        Ok(())
+        if !next.include(&layout)? { return Ok(None); }
+        Discovery::propose(m, root, next.clone())?;
+        Ok(Some(next.into_contract()?))
     }
 
     // A reference to a record can outlive the constructor that supplied
@@ -843,7 +883,7 @@ pub(crate) fn pack(m: &mut Machine, array: &Value, item: &Value, allocations: &m
         return Ok(item);
     }
     let Value::Local(id) = item else { return Err("collector instance has a different layout".into()); };
-    let layout = m.expressions.borrow().object_rows[&reference.rows].clone();
+    let mut layout = m.expressions.borrow().object_rows[&reference.rows].clone();
     let object = &layout.objects[reference.member];
     let node = m.state.heap[&id].clone();
     if id < first || node.kind != "Instance" || node.class != object.class || !node.site.is_empty()
@@ -854,9 +894,11 @@ pub(crate) fn pack(m: &mut Machine, array: &Value, item: &Value, allocations: &m
     if m.source_loop.is_some() || extra || node.ivars.values().any(|v|
         matches!(v, Value::Local(id) if m.state.runtime_hashes.contains_key(id)))
     {
-        Schema::broaden(m, reference, &item, first, object)?;
+        if let Some(proposal) = Schema::broaden(m, reference, &item, first, object)? {
+            layout = proposal;
+        } else if extra { return Err("collector has an unverified instance variable".into()); }
     }
-    if extra { return Err("collector has an unverified instance variable".into()); }
+    let object = &layout.objects[reference.member];
     let (event, result) = collection_slot(m, Types::INSTANCE, None);
     live::bind(&mut m.expressions.borrow_mut(), &result, reference);
     m.state = m.state.put_alias(item, result.clone())?;
@@ -911,7 +953,10 @@ pub(crate) fn pack(m: &mut Machine, array: &Value, item: &Value, allocations: &m
                 "Hash" if ty.contains(Types::HASH) => {
                     let domain = field_hash_domain(&layout, name);
                     let (e, hash) = collection_slot(m, Types::HASH, Some(domain));
-                    annotate(m, &hash, reference, Types::HASH, name);
+                    // The constructor may be contributing a wider proposal.
+                    // Check the new private child against that proposal; the
+                    // owner's installed schema is unchanged until replay.
+                    m.expressions.borrow_mut().set_heap_regions(&hash, hash_regions(&layout, name));
                     let mut pairs = Vec::new();
                     for (key, v) in &o.pairs {
                         let value = match m.resolve(v) {
@@ -989,6 +1034,30 @@ pub(crate) fn pack(m: &mut Machine, array: &Value, item: &Value, allocations: &m
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_queues_share_only_the_discovery_of_an_existing_root() {
+        let root = Value::Dynamic { id: ExprId(3), types: Types::ARRAY };
+        let schema = |field: &str| Box::new(Schema {
+            class: Some("Piece".into()),
+            fields: BTreeMap::from([(field.to_string(), Types::INT)]),
+            ..Schema::default()
+        });
+        let parent = Discovery::default();
+        let nested = parent.clone();
+        nested.0.borrow_mut().suspend(4, root.clone(), schema("@left")).unwrap();
+        let result = parent.finish::<()>(Err(Failure::NeedTreePromotion(root.clone(), schema("@right"))));
+        let Err(Failure::NeedTreePromotion(array, combined)) = result else { panic!() };
+        assert_eq!(array, root);
+        assert_eq!(combined.fields["@left"], Types::INT.union(Types::NIL));
+        assert_eq!(combined.fields["@right"], Types::INT.union(Types::NIL));
+        assert_eq!(parent.finish(Ok(3)), Ok(3));
+
+        nested.0.borrow_mut().suspend(4, root.clone(), schema("@a")).unwrap();
+        assert!(matches!(parent.finish(Ok(())), Err(Failure::NeedTreePromotion(..))));
+        nested.0.borrow_mut().suspend(4, root, schema("@a")).unwrap();
+        assert!(matches!(parent.finish::<()>(Err(Failure::Budget("halt".into()))), Err(Failure::Budget(_))));
+    }
 
     #[test]
     fn sibling_stores_widen_once_and_never_publish_the_incomplete_body() {

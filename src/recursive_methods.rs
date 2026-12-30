@@ -787,6 +787,7 @@ pub(crate) struct Frame {
     exception_arrays: Vec<(Value, Value)>,
     pub(crate) projection: Option<(crate::projection_reads::Formal, Projection)>,
     pub(crate) environment: bool,
+    pub(crate) tree_learning: Option<crate::arrays::objects::tree::Discovery>,
     pub(crate) environment_learning: Option<Rc<RefCell<request_environment::DemandBatch>>>,
     pub(crate) string_producer: bool,
     pub(crate) value_producer: bool,
@@ -3897,6 +3898,8 @@ fn analyze_body(
         exception_arrays,
         projection: projection_formal.clone().zip(f.projection.clone()),
         environment: f.environment,
+        tree_learning: (!f.environment && f.projection.is_some() && f.kinds.iter().any(|k|
+            matches!(k, Kind::TreeArray(..) | Kind::RuntimeInstance(..)))).then(Default::default),
         environment_learning: environment_learning.clone(),
         string_producer: f.string_producer,
         value_producer: f.value_producer,
@@ -3930,7 +3933,19 @@ fn analyze_body(
         crate::native_ambient::require_independent(frame);
     }
     let entry_expression = child.stack.last().ok_or("native entry activation")?.entry_expression;
+    let tree_learning = child.native_frame.as_ref().and_then(|frame| frame.tree_learning.clone());
     let result = crate::symbolic::analyze(child);
+    if tree_learning.as_ref().is_some_and(|batch| batch.pending()) {
+        // A field read is a hint, not a proof about the next body.
+        // Record it before replaying for a concurrently discovered
+        // layout so the next activation can check both obligations.
+        if let Err(Failure::NeedProjection(demand)) = &result {
+            if !demand.writable && projection_formal.as_ref().is_some_and(|formal| formal.owns(demand)) {
+                let _ = caller.native_admission.borrow_mut().learn_binding(demand);
+            }
+        }
+    }
+    let result = if let Some(batch) = tree_learning { batch.finish(result) } else { result };
     if let Some(mut learned) = environment_learning.map(|learning| learning.borrow().clone())
         .filter(|learned| !learned.keys.is_empty())
     {
@@ -4697,7 +4712,7 @@ mod tests {
             distinct_exception_roots: false, trace: Value::Nil, first_local: 0,
             first_expression: m.expressions.borrow().nodes.len(),
             exception_arrays: vec![], projection: None, environment: false,
-            environment_learning: None, string_producer: false, value_producer: false,
+            tree_learning: None, environment_learning: None, string_producer: false, value_producer: false,
             throw_targets: Default::default(), assignment: None,
         });
         assert!(native_write_target(&m, &receiver).is_ok());
@@ -4725,7 +4740,7 @@ mod tests {
             function: 0, cell_demands: Default::default(), receiver: None, arguments: args,
             distinct_exception_roots: false, trace: Value::Nil, first_local: 0, first_expression: 0,
             exception_arrays: vec![], projection: Some((formal, projection)), environment: false,
-            environment_learning: None, string_producer: false, value_producer: false,
+            tree_learning: None, environment_learning: None, string_producer: false, value_producer: false,
             throw_targets: Default::default(), assignment: None,
         });
 
