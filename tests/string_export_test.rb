@@ -2428,6 +2428,34 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_count_observes_shared_rows_at_the_send
+    check(<<~'APP', 'count_items', <<~'JS')
+      require 'strscan'
+      class Item
+        attr_reader :label
+        def initialize(label)
+          @label = label
+        end
+      end
+      Chiburu.export(:count_items) do |text|
+        items = []
+        src = StringScanner.new(text)
+        until src.eos?
+          items << Item.new(src.getch)
+        end
+        n = items.count { |item| item.label == "雪" }
+        items << Item.new("雪")
+        m = items.count { |item| item.label == "雪" }
+        n.to_s + ":" + m.to_s
+      end
+    APP
+      assert.equal(app.count_items(""), "0:1");
+      assert.equal(app.count_items("雪a雪"), "2:3");
+      assert.equal(app.count_items("abc"), "0:1");
+      assert.equal(app.count_items("雪雪雪"), "3:4");
+    JS
+  end
+
   def test_recursive_row_append_keeps_string_aliases
     check(<<~'APP', 'grow', <<~'JS')
       require 'strscan'

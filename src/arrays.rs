@@ -1049,7 +1049,8 @@ pub(crate) fn scan_shared(
         ("reject", [], Value::Block { .. }) => Some(Iteration::Reject),
         ("any?", [], Value::Block { .. } | Value::Nil) => Some(Iteration::Any),
         ("all?", [], Value::Block { .. } | Value::Nil) => Some(Iteration::All),
-        ("include?", [_], Value::Nil) | ("reduce" | "inject", [_], Value::Block { .. }) => None,
+        ("count", [], Value::Block { .. }) | ("include?", [_], Value::Nil)
+            | ("reduce" | "inject", [_], Value::Block { .. }) => None,
         _ => return Ok(None),
     };
     let element = crate::runtime_hashes::array_domain(m, &array);
@@ -1083,6 +1084,9 @@ pub(crate) fn scan_shared(
                 verify(m, class, "==", false)?;
             }
         }
+    } else if name == "count" {
+        verify(m, "Integer", "+", false)?;
+        verify(m, "Proc", "call", false)?;
     } else if mode.is_none() {
         let scalar = Types::OPTIONAL_BYTES.union(Types::BOOL).union(Types::INT);
         if !expr::types(&args[0]).is_some_and(|types| types.subset(scalar)) {
@@ -1126,6 +1130,27 @@ pub(crate) fn scan_shared(
                 return checked_map_result(m, result, failure, name, destination, true);
             }
             result
+        }
+        None if name == "count" => {
+            // Only a total predicate can be folded without a callback
+            // effect plan. Count at the send, before later mutations.
+            let (parameter, item) = formal(m, element, None, false);
+            if element == Types::INSTANCE { objects::live::root(m, &array, &item); }
+            crate::heap_strings::annotate(&mut m.expressions.borrow_mut(), &item,
+                crate::heap_strings::Slot::Array);
+            let predicate = summarize(m, block, vec![item], parameter, None, CallbackMode::Total)?;
+            let (accumulator, carried) = formal(m, Types::INT, None, false);
+            let mut arena = m.expressions.borrow_mut();
+            // At most one increment per element of a u32-length array.
+            let bound = PureOp::BoundedInteger { low: 0, high: i64::from(u32::MAX) };
+            let carried = arena.apply(bound.clone(), vec![carried], Types::INT);
+            let step = arena.select(predicate.value, Value::int(1), Value::int(0))?;
+            let body = arena.apply(PureOp::Add, vec![carried, step], Types::INT);
+            let result = arena.fresh(Expr::Fold {
+                array: contents, initial: Value::int(0), parameter, accumulator, body: body.into(),
+                halt_on_false: false, halt_on_nil: false,
+            }, Types::INT);
+            arena.apply(bound, vec![result], Types::INT)
         }
         None if include => operation(m, PureOp::ArrayInclude, vec![contents, args[0].clone()], Types::BOOL),
         None => {
