@@ -31,12 +31,14 @@ pub enum Input {
     Cursor(u64),
     NestedHash(u64),
     Dictionary(u64),
+    PartitionedDictionary(ExprId),
 }
 
 impl Input {
-    fn id(self) -> u64 {
+    fn id(self) -> Option<u64> {
         match self {
-            Self::Array(id) | Self::Cursor(id) | Self::NestedHash(id) | Self::Dictionary(id) => id,
+            Self::Array(id) | Self::Cursor(id) | Self::NestedHash(id) | Self::Dictionary(id) => Some(id),
+            Self::PartitionedDictionary(_) => None,
         }
     }
 }
@@ -526,6 +528,7 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
     let mut before = Vec::new();
     let mut header_fields = crate::arrays::objects::field_versions::Versions::default();
     let mut new_trees = std::collections::BTreeSet::new();
+    let mut dictionaries = std::collections::BTreeMap::new();
     let mut contracts = m.source_loop.as_ref().map(|stop| stop.contracts.clone()).unwrap_or_default();
     let rid = frame.record.id;
     let mut cursors = if m.native_frame.is_some() {
@@ -584,6 +587,19 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
         // during the discovery pass. Allocate the empty target once, then
         // replay the entire body, including reads before the first store.
         let outcome = match outcome {
+            Err(Failure::NeedTreePromotion(Value::Dynamic { id, types: Types::HASH }, schema))
+                if dictionaries.contains_key(&id) =>
+            {
+                m.state = state.clone();
+                let hash = &dictionaries[&id];
+                let previous = m.expressions.borrow().object_rows.get(&id).cloned();
+                schema.install(m, hash)?;
+                if previous.as_ref() == m.expressions.borrow().object_rows.get(&id) {
+                    return Err("dictionary object constraints did not converge".into());
+                }
+                m.expressions.borrow_mut().set_heap_regions(hash, crate::heap_regions::Regions::object_dictionary());
+                continue;
+            }
             Err(Failure::NeedTreePromotion(array @ Value::Dynamic { .. }, schema))
                 if new_trees.iter().any(|id| state.runtime_arrays.get(id) == Some(&array)) =>
             {
@@ -617,10 +633,11 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                 // If a cursor or other input predates this loop, its owner
                 // must allocate it first. Rediscover younger inputs on replay
                 // rather than leaking child-local IDs to the parent.
-                let outer = inputs.iter().copied().filter(|input|
-                    m.source_loop.as_ref().map(|p| p.first_local).or(m.suspended_loop)
-                        .is_some_and(|first| input.id() < first)
-                ).collect::<Vec<_>>();
+                let outer = inputs.iter().copied().filter(|input| match input {
+                    Input::PartitionedDictionary(root) => !dictionaries.contains_key(root),
+                    _ => m.source_loop.as_ref().map(|p| p.first_local).or(m.suspended_loop)
+                        .zip(input.id()).is_some_and(|(first, id)| id < first),
+                }).collect::<Vec<_>>();
                 if !outer.is_empty() { return Err(Failure::NeedLoopInputs(outer)); }
                 m.state = state.clone();
                 for input in inputs {
@@ -642,8 +659,24 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                                 }
                             }
                         }
+                        Input::PartitionedDictionary(root) => {
+                            use crate::heap_regions::Regions;
+                            let owner = &dictionaries[&root];
+                            let mut arena = m.expressions.borrow_mut();
+                            if arena.heap_regions(owner) != Some(&Regions::dictionary()) {
+                                return Err("incompatible nested Hash write contracts".into());
+                            }
+                            arena.set_heap_regions(owner, Regions::partitioned_dictionary());
+                        }
                         Input::Dictionary(id) => {
+                            if let Some(demand) = m.native_frame.as_ref()
+                                .and_then(|f| f.projection.as_ref()?.0.dictionary(id)) {
+                                return Err(demand);
+                            }
                             before.push(crate::runtime_hashes::dictionary(m, id)?);
+                            let hash = &m.state.runtime_hashes[&id];
+                            let Value::Dynamic { id, .. } = hash else { unreachable!() };
+                            dictionaries.insert(*id, hash.clone());
                         }
                         Input::NestedHash(id) => {
                             if !crate::runtime_hashes::nested::candidate(m, &m.state, id) {
@@ -1026,6 +1059,8 @@ fn iteration(
                     // String is already shared through the row.
                     match &arena.nodes[id.0 as usize] {
                         Expr::HashLookup { .. } | Expr::HashReadSlot { .. } => false,
+                        Expr::Apply { op: PureOp::ArrayAt, .. } if !sources.contains(id)
+                            && (arena.shared_string(value, 64) || crate::heap_strings::collection_value(&arena, value)) => false,
                         // A join marks the original incoming aliases as
                         // escaped. The slot itself is local to this visit.
                         Expr::HandlerValue { joined_string: true, shared_heap_read: true, .. }
@@ -1399,15 +1434,19 @@ fn replayable(m: &Machine, entry: &crate::state::State, action: &Action) -> bool
         Action::Write { hash: Value::Dynamic { id, .. }, .. }
             if matches!(m.expressions.borrow().nodes[id.0 as usize], Expr::SavedHash(_)) => return true,
         Action::StoreField { .. } | Action::ReplaceString { .. } | Action::ReadBinding { .. } => return true,
+        // Retagging writes the same shared header as String#replace.
+        // The loop invalidates string facts on exit for both operations.
+        Action::RetagString { .. } => return m.expressions.borrow().shared_string_retags,
         // The cell has a stable header across iterations. Ordered scalar
         // writes go directly to it, including on the exceptional edges.
         Action::WriteBinding { value, tag: None, allocations, .. } if allocations.is_empty() =>
             return expr::types(value).is_some_and(|ty| ty.subset(Types::INT.union(Types::BOOL).union(Types::NIL))),
         // This call takes a row reference and has no hidden receiver
         // writeback. Its own projection has checked all receiver fields.
-        Action::NativeCall { receiver: None, writes_receiver: false, args, allocations, .. }
-            if allocations.is_empty() && args.iter().any(|arg| expr::types(arg) == Some(Types::INSTANCE))
-            => return true,
+        Action::NativeCall { function, receiver: None, writes_receiver: false, args, allocations, .. } =>
+            return (allocations.is_empty() && args.iter().any(|arg| expr::types(arg) == Some(Types::INSTANCE)))
+                || m.recursive_methods.borrow().functions.get(*function)
+                    .is_some_and(|f| f.projected_tree_inputs(args, allocations)),
         Action::ConcatArray { .. } => return true,
         Action::PushArray { array, allocations, .. } if allocations.is_empty() =>
             return entry.runtime_arrays.values().any(|v| v == array)
@@ -1415,9 +1454,16 @@ fn replayable(m: &Machine, entry: &crate::state::State, action: &Action) -> bool
                     region.whole.writes(Types::ARRAY) != Types(0)),
         Action::Write { hash, allocations, .. } if crate::runtime_hashes::nested::table(m, hash) =>
             return matches!(allocations.as_slice(), [] | [crate::runtime_hashes::Allocation::Instance { .. }]),
+        Action::Write { hash, allocations, .. } if crate::runtime_hashes::value_domain(&m.expressions.borrow(), hash)
+            == Types::INSTANCE.union(Types::NIL) && writable_hash(hash) =>
+            return allocations.iter().all(|v| matches!(v,
+                crate::runtime_hashes::Allocation::Array { .. }
+                | crate::runtime_hashes::Allocation::Hash { types: Types::HASH, .. }
+                | crate::runtime_hashes::Allocation::Instance { .. })),
         Action::Write { hash, allocations, .. } if allocations.is_empty() || matches!(
             allocations.as_slice(), [crate::runtime_hashes::Allocation::Hash { types: Types::HASH, frozen: false, .. }]
-        ) =>
+        ) || matches!(allocations.as_slice(), [crate::runtime_hashes::Allocation::Array { frozen: false, .. }])
+            && m.expressions.borrow().heap_regions(hash).is_some_and(|r| r.keyed_domain(Types::SYMBOL).is_some()) =>
             return writable_hash(hash),
         // Deletion reads the prior value and updates the same header in
         // program order, even if the previous iteration used another alias.

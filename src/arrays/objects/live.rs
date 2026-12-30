@@ -10,6 +10,24 @@ pub(crate) struct Shape {
     pub member: usize,
 }
 
+impl Shape {
+    // Sequence elements and objects published through a dictionary
+    // use the same field constraints. Retain the actual owner so a
+    // wider write can interrupt the loop that allocated it.
+    pub(crate) fn collector(self, arena: &expr::Expressions) -> Option<Value> {
+        let id = self.rows;
+        match arena.nodes.get(id.0 as usize)? {
+            Expr::CollectionSlot { values: Some(Types::INSTANCE), .. } =>
+                Some(Value::Dynamic { id, types: Types::ARRAY }),
+            Expr::CollectionSlot { .. } => {
+                let hash = Value::Dynamic { id, types: Types::HASH };
+                arena.heap_regions(&hash).is_some_and(|r| r.is_dictionary()).then_some(hash)
+            }
+            _ => None,
+        }
+    }
+}
+
 pub(crate) fn shape(arena: &expr::Expressions, value: &Value) -> Option<Shape> {
     let Value::Dynamic { id, types } = value else { return None };
     if !types.contains(Types::INSTANCE) { return None; }
@@ -348,8 +366,7 @@ pub(crate) fn field(m: &mut Machine, receiver: Value, name: &str, write: Option<
             }
         }
         if !child_list && allocations.is_empty() && expr::types(&value).is_some_and(|t| t.contains(Types::ARRAY.union(Types::HASH)))
-            && matches!(m.expressions.borrow().nodes.get(reference.rows.0 as usize),
-                Some(Expr::CollectionSlot { values: Some(Types::INSTANCE), .. }))
+            && reference.collector(&m.expressions.borrow()).is_some()
         {
             return Err("instance write changes the collector field layout".into());
         }

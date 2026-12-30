@@ -506,11 +506,29 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
     let fresh = match (value, m.source_loop.as_ref()) {
         (Value::Local(id), Some(end)) if *id >= end.first_local && empty_collector(&m.state, *id) =>
             m.expressions.borrow().heap_regions(&hash)
-                .filter(|r| **r == crate::heap_regions::Regions::dictionary()).map(|r| (*id, r.tail())),
+                .filter(|r| r.is_dictionary()).map(|r| (*id, r.tail())),
         _ => None,
     };
+    let row = if let (Value::Dynamic { id, .. }, Some(stop)) = (&hash, &m.source_loop) {
+        let arena = m.expressions.borrow();
+        arena.instance_refs.get(id).copied().filter(|_| {
+            arena.heap_regions(&hash).is_some_and(|r| !r.is_dictionary())
+                && (expr::types(value).is_some_and(|t| t.contains(Types::INSTANCE))
+                    || m.state.object(value).is_ok_and(|o| o.kind == "Instance"))
+        }).map(|reference| (reference, stop.first_local))
+    } else { None };
     let stored = if let Some((id, regions)) = fresh {
-        allocate_dictionary(m, id, regions, &mut promotion.allocations)?
+        let child = allocate_dictionary(m, id, regions, &mut promotion.allocations)?;
+        crate::arrays::objects::live::root(m, &hash, &child);
+        child
+    } else if let Some((reference, first)) = row {
+        use crate::arrays::objects::tree;
+        if !m.expressions.borrow().object_rows.contains_key(&reference.rows) {
+            let schema = tree::Schema::for_store(m, value, first)?;
+            let owner = Value::Dynamic { id: reference.rows, types: Types::HASH };
+            return Err(Failure::NeedTreePromotion(owner, Box::new(schema)));
+        }
+        tree::pack(m, &hash, value, &mut promotion.allocations, first)?
     } else if let Some((id, first, regions)) = child {
         crate::arrays::objects::tree::pack_dictionary(m, id, first, regions, &mut promotion.allocations)?
     } else if scalar(value) {
@@ -524,6 +542,23 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
     };
     let types = type_with_symbol(&stored).ok_or("shared Hash write needs a represented value")?;
     if !types.subset(value_domain(&m.expressions.borrow(), &hash)) {
+        // A Symbol entry can collect Strings while dynamic String keys
+        // store text. Replay from the owner so preceding reads see that
+        // distinction too, even when this store is inside an iterator.
+        if types == Types::ARRAY && type_with_symbol(key) == Some(Types::SYMBOL) {
+            if let Value::Dynamic { id, .. } = &hash {
+                let arena = m.expressions.borrow();
+                if let Some(shape) = arena.instance_refs.get(id) {
+                    if let Some(root) = shape.collector(&arena) {
+                        if arena.heap_regions(&root) == Some(&crate::heap_regions::Regions::dictionary()) {
+                            return Err(Failure::NeedLoopInputs(vec![
+                                crate::source_while::Input::PartitionedDictionary(shape.rows)
+                            ]));
+                        }
+                    }
+                }
+            }
+        }
         return Err(store_error(m, &stored, "runtime Hash store exceeds its value domain"));
     }
     let partition = m.expressions.borrow().heap_regions(&hash)
@@ -1123,7 +1158,8 @@ impl<'a> Promotion<'a> {
         let object = m.state.object(value)?.clone();
         let frozen = m.state.frozen.contains(id);
         if !object.ivars.is_empty() || object.site.contains_key(crate::class_objects::SINGLETON_SLOT)
-            || m.iterator_local_start.is_none_or(|first| *id < first)
+            || m.source_loop.as_ref().map(|stop| stop.first_local).or(m.iterator_local_start)
+                .is_none_or(|first| *id < first)
                 && !(m.world.runtime_classes.represented_hash(&object.class) && object.pairs.is_empty())
         {
             return Err("iterator Hash values need shared collection lowering".into());
@@ -2164,7 +2200,10 @@ fn load_entry(
             arena.inherit_heap_regions(&hash, &result);
         }
     }
+    let rows = !contains && (types.contains(Types::INSTANCE)
+        || arena.heap_regions(&hash).is_some_and(|r| r.is_dictionary()));
     drop(arena);
+    if rows { crate::arrays::objects::live::root(m, &hash, &result); }
     mark_escape(m, &result);
     m.iterator_hash_reads.observe(hash.clone(), cache_key, contains, result.clone());
     (result, Some(Action::Read { event, hash, key: key.clone(), contains }))

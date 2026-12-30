@@ -15,6 +15,8 @@ const LIMIT: usize = 128;
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Contracts {
     reads: BTreeMap<u64, BTreeSet<Path>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    dictionaries: BTreeMap<u64, BTreeSet<String>>,
     arguments: BTreeMap<u64, ArgumentReads>,
     writes: BTreeMap<u64, BTreeSet<Path>>,
 }
@@ -23,14 +25,20 @@ impl Contracts {
     pub(crate) fn rekey(&mut self, ids: &BTreeMap<u64, u64>) {
         use crate::load_hints::links::rekey;
         rekey(&mut self.reads, ids);
+        rekey(&mut self.dictionaries, ids);
         rekey(&mut self.arguments, ids);
         rekey(&mut self.writes, ids);
     }
 
     pub(crate) fn same_record(&self, other: &Self, record: u64) -> bool {
         self.reads.get(&record) == other.reads.get(&record)
+            && self.dictionaries.get(&record) == other.dictionaries.get(&record)
             && self.arguments.get(&record) == other.arguments.get(&record)
             && self.writes.get(&record) == other.writes.get(&record)
+    }
+
+    pub(crate) fn dictionary(&self, record: u64, field: &str) -> bool {
+        self.dictionaries.get(&record).is_some_and(|names| names.contains(field))
     }
 
     pub(crate) fn paths(&self, record: u64) -> impl Iterator<Item = &Path> {
@@ -89,7 +97,9 @@ impl Contracts {
         }
         let learned_write = demand.writable
             && self.writes.entry(demand.record).or_default().insert(demand.path.clone());
-        if !learned_read && !learned_write {
+        let dictionary = demand.dictionary && demand.argument.is_none() && demand.path.len() == 1
+            && self.dictionaries.entry(demand.record).or_default().insert(demand.path[0].clone());
+        if !learned_read && !learned_write && !dictionary {
             return Err("missing formal field did not advance its source contract".into());
         }
         Ok(())
@@ -105,6 +115,7 @@ pub struct Demand {
     pub(crate) argument: Option<usize>,
     pub(crate) path: Path,
     pub(crate) writable: bool,
+    pub(crate) dictionary: bool,
     pub(crate) domain: Option<crate::request_environment::Domain>,
     pub(crate) token: Rc<()>,
     // A scheduling hint for the owning activation only. It is not
@@ -154,7 +165,7 @@ pub(crate) fn following(frame: &crate::machine::Activation, pc: usize) -> Vec<St
 impl PartialEq for Demand {
     fn eq(&self, other: &Self) -> bool {
         self.record == other.record && self.function == other.function
-            && self.argument == other.argument && self.path == other.path && self.writable == other.writable && self.domain == other.domain
+            && self.argument == other.argument && self.path == other.path && self.writable == other.writable && self.dictionary == other.dictionary && self.domain == other.domain
             && Rc::ptr_eq(&self.token, &other.token)
     }
 }
@@ -725,6 +736,18 @@ impl Formal {
         self.objects.iter().find(|object| object.id == id)
     }
 
+    // A read-only empty Hash in the projected graph is a *copy* of an
+    // input, not the owner. Request a shared argument before allowing
+    // stores or recursive calls to observe a private allocation.
+    pub(crate) fn dictionary(&self, id: u64) -> Option<Failure> {
+        let object = self.object(&Value::Local(id))?;
+        if !object.exact_collection || object.argument.is_some() || object.path.len() != 1 { return None; }
+        Some(Failure::NeedProjection(Demand {
+            record: self.record, function: self.function, argument: None, path: object.path.clone(),
+            dictionary: true, writable: false, domain: None, token: self.token.clone(), following: Vec::new(),
+        }))
+    }
+
     pub(crate) fn owns(&self, demand: &Demand) -> bool {
         Rc::ptr_eq(&self.token, &demand.token)
     }
@@ -794,7 +817,7 @@ impl Formal {
         let mut path = object.path.clone();
         path.push(field.into());
         Failure::NeedProjection(Demand {
-            record: self.record, function: self.function, argument: object.argument, path, writable, domain, token: self.token.clone(), following: Vec::new(),
+            record: self.record, function: self.function, argument: object.argument, path, writable, dictionary: false, domain, token: self.token.clone(), following: Vec::new(),
         })
     }
 

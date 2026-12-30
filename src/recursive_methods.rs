@@ -30,7 +30,7 @@ mod retry;
 pub(crate) enum Kind {
     // The owning loop may widen a row after an earlier recursive body
     // was analyzed. The row id alone cannot certify that body's reads.
-    TreeArray(crate::arrays::objects::live::Shape, Rc<crate::arrays::objects::Layout>),
+    TreeCollection(Types, crate::arrays::objects::live::Shape, Option<Rc<crate::arrays::objects::Layout>>),
     RuntimeInstance(crate::arrays::objects::live::Shape, Rc<crate::arrays::objects::Layout>),
     Bytes { types: Types, encoding: Encoding },
     ProjectedBytes { types: Types, encoding: Encoding, valid: bool },
@@ -59,7 +59,7 @@ pub(crate) enum Kind {
 
 impl Kind {
     pub(crate) fn collection(&self) -> bool {
-        matches!(self, Self::Params | Self::Heap(..) | Self::FreshHeap(..) | Self::TreeArray(..))
+        matches!(self, Self::Params | Self::Heap(..) | Self::FreshHeap(..) | Self::TreeCollection(..))
     }
 
     pub(crate) fn bytes(&self) -> Option<Types> {
@@ -662,6 +662,24 @@ pub(crate) struct RejectedProjection {
 }
 
 impl Function {
+    // The projected receiver has no implicit writeback. Any new storage
+    // required at the call must be visible as a checked argument.
+    pub(crate) fn projected_tree_inputs(&self, args: &[Value], allocations: &[Allocation]) -> bool {
+        if self.projection.is_none() || self.kinds.len() != args.len()
+            || !self.kinds.iter().any(|kind| matches!(kind, Kind::TreeCollection(..))) { return false; }
+        allocations.iter().all(|allocation| {
+            let (event, tree) = match allocation {
+                Allocation::Array { event, items, frozen: false } if items.is_empty() => (*event, true),
+                Allocation::Binding { event, .. } => (*event, false),
+                _ => return false,
+            };
+            self.kinds.iter().zip(args).any(|(kind, value)| {
+                matches!(value, Value::Dynamic { id, .. } if id.0 == event)
+                    && (!tree || matches!(kind, Kind::TreeCollection(Types::ARRAY, ..)))
+            })
+        })
+    }
+
     // Projected recursion cannot assume one exact object on every
     // return. A Symbol has a runtime value and can share the result
     // channel with nil, including a status returned by catch.
@@ -708,7 +726,7 @@ impl Function {
                 Kind::RuntimeInstance(..) => "runtime_instance",
                 Kind::InstanceArgument(_) => "instance_argument",
                 Kind::ExceptionClass(_) => "exception_class",
-                Kind::Heap(..) | Kind::FreshHeap(..) | Kind::TreeArray(..) => "shared_heap",
+                Kind::Heap(..) | Kind::FreshHeap(..) | Kind::TreeCollection(..) => "shared_heap",
                 Kind::Exception(_) => "shared_exception",
                 Kind::ExceptionArray(_) => "exception_array",
             }).collect::<Vec<_>>(),
@@ -1319,7 +1337,17 @@ pub(crate) fn projected_field(m: &Machine, input: &Value) -> Option<(Kind, Value
         if let Some(shape) = arena.instance_refs.get(id) {
             let layout = arena.object_rows.get(&shape.rows)?.clone();
             if arena.heap_regions(&value)?.whole.writes(Types::ARRAY) != Types::INSTANCE { return None; }
-            return Some((Kind::TreeArray(*shape, layout), value));
+            return Some((Kind::TreeCollection(Types::ARRAY, *shape, Some(layout)), value));
+        }
+    }
+    if let Value::Dynamic { id, types: Types::HASH } = &value {
+        let arena = m.expressions.borrow();
+        if arena.heap_regions(&value).is_some_and(|r| r.is_dictionary()
+            && r != &crate::heap_regions::Regions::partitioned_dictionary()) {
+            let owner = arena.instance_refs.get(id).copied().unwrap_or(
+                crate::arrays::objects::live::Shape { rows: *id, member: 0 });
+            let layout = arena.object_rows.get(&owner.rows).cloned();
+            return Some((Kind::TreeCollection(Types::HASH, owner, layout), value));
         }
     }
     if let Some(domains) = m.expressions.borrow().heap_regions(&value) {
@@ -1395,7 +1423,7 @@ fn formal(m: &Machine, kind: &Kind) -> (ExprId, Value) {
         Kind::Bool | Kind::LiteralBool(_) => Types::BOOL,
         Kind::LiteralSymbol(_) | Kind::LiteralClass(_) | Kind::ExceptionClass(_) | Kind::SavedArgument(_) | Kind::InstanceArgument(_) => Types::NIL,
         Kind::RuntimeInstance(..) => Types::INSTANCE,
-        Kind::TreeArray(..) => Types::ARRAY,
+        Kind::TreeCollection(types, ..) => *types,
         Kind::Params => Types::QUERY_PARAMS,
         Kind::Heap(types, _) | Kind::FreshHeap(types, _) => *types,
         Kind::Exception(_) | Kind::ExceptionArray(_) => Types(0),
@@ -1406,9 +1434,15 @@ fn formal(m: &Machine, kind: &Kind) -> (ExprId, Value) {
         _ => Expr::Parameter { encoding, valid, pair: None, private_pair: false },
     };
     let value = arena.fresh(parameter, types);
-    if let Kind::TreeArray(shape, _) = kind {
+    if let Kind::TreeCollection(types, shape, layout) = kind {
+        use crate::heap_regions::Regions;
         crate::arrays::objects::live::bind(&mut arena, &value, *shape);
-        arena.set_heap_regions(&value, crate::heap_regions::Regions::writable_array(Types::INSTANCE));
+        arena.set_heap_regions(&value, match *types {
+            Types::ARRAY => Regions::writable_array(Types::INSTANCE),
+            Types::HASH if layout.is_some() => Regions::object_dictionary(),
+            Types::HASH => Regions::dictionary(),
+            _ => unreachable!(),
+        });
     }
     if let Kind::RuntimeInstance(shape, _) = kind {
         crate::arrays::objects::live::bind(&mut arena, &value, *shape);
@@ -2151,13 +2185,9 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
     ) && saved_fields::Frame::capture(m, call).is_some() {
         use crate::arrays::objects::tree::Schema;
         for (pos, arg) in call.args.iter().enumerate() {
-            // A temporary passed directly as a constructor expression
-            // stays inline. Only share an inline block's argument if a
-            // captured local actually keeps the node between invocations.
-            if m.suspended_methods.is_empty() && !m.stack.iter().any(|frame|
-                m.register_liveness(frame).is_some_and(|live|
-                    frame.registers.iter().enumerate().any(|(i, v)| v == arg && live.captured.bit(i as u64))))
-            { continue; }
+            // A caller can retain the node in a live register as well
+            // as a capture. Ignore temporaries that die at this call.
+            if m.suspended_methods.is_empty() && !Schema::retained_argument(m, arg) { continue; }
             let Some((field, id, shape)) = Schema::local_children(m, &call.receiver, arg) else { continue };
             if !m.state.runtime_arrays.contains_key(&id) {
                 let schema = Schema::same_layout(shape);
@@ -2301,6 +2331,12 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
                         && crate::runtime_hashes::nested::candidate(m, &m.state, *id)
                     {
                         inputs.insert(Input::NestedHash(*id));
+                    } else if m.source_loop.as_ref().is_some_and(|stop| *id < stop.first_local)
+                        && m.native_admission.borrow().fields.dictionary(call.rid, field)
+                        && crate::runtime_hashes::empty_collector(&m.state, *id)
+                        && !m.state.frozen.contains(id)
+                    {
+                        inputs.insert(Input::Dictionary(*id));
                     }
                 }
             }
@@ -2360,7 +2396,10 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
                     m.native_admission.borrow_mut().learn_binding(&demand)?;
                 }
                 Err(Failure::NeedProjection(demand)) if demand.record == call.rid && !demand.writable
-                    && demand.argument.is_none() && paths.insert(demand.path.clone()) =>
+                    && demand.argument.is_none() && (paths.insert(demand.path.clone()) || demand.dictionary
+                        // A speculative edge in this activation does not
+                        // establish the read for a recursive sibling.
+                        || !m.native_admission.borrow().fields.paths(call.rid).any(|path| path == &demand.path)) =>
                 {
                     m.native_admission.borrow_mut().learn_binding(&demand)?;
                     paths.extend(demand.following);
@@ -2781,7 +2820,7 @@ fn invoke_with_encoding(
         // During a solve also coalesce sibling jobs before they start.
         // Never redirect a backedge into an active or provisional body.
         let found = found.or_else(|| {
-            if !recursive_projection || kinds.iter().any(|k| matches!(k, Kind::TreeArray(..))) { return None; }
+            if !recursive_projection || kinds.iter().any(|k| matches!(k, Kind::TreeCollection(..))) { return None; }
             let mut rows = kinds.iter().enumerate().filter_map(|(i, kind)| match kind {
                 Kind::RuntimeInstance(shape, layout) => Some((i, shape, layout)),
                 _ => None,
@@ -4044,7 +4083,7 @@ fn analyze_body(
         projection: projection_formal.clone().zip(f.projection.clone()),
         environment: f.environment,
         tree_learning: (!f.environment && f.projection.is_some() && f.kinds.iter().any(|k|
-            matches!(k, Kind::TreeArray(..) | Kind::RuntimeInstance(..)))).then(Default::default),
+            matches!(k, Kind::TreeCollection(..) | Kind::RuntimeInstance(..)))).then(Default::default),
         environment_learning: environment_learning.clone(),
         string_producer: f.string_producer,
         value_producer: f.value_producer,
@@ -4121,7 +4160,7 @@ fn analyze_body(
             (projection.graph.saved.is_some() || projection.graph.parameters.iter().enumerate()
                 .any(|(index, k)| matches!(k, Kind::RuntimeInstance(..)) || projection.graph.cursor_parameter(index)))
             && projection.graph.parameters.iter().enumerate().all(|(index, k)| projection.graph.cursor_parameter(index)
-                || matches!(k, Kind::TreeArray(..) | Kind::RuntimeInstance(..) | Kind::ProjectedInt { .. } | Kind::Bool
+                || matches!(k, Kind::TreeCollection(..) | Kind::RuntimeInstance(..) | Kind::ProjectedInt { .. } | Kind::Bool
                     | Kind::Heap(Types::HASH, Some(Types::INSTANCE))
                     | Kind::ProjectedBytes { .. } | Kind::BytesWithRuntimeEncoding { .. })
                 || matches!(k, Kind::FreshHeap(Types::ARRAY, region)

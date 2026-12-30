@@ -366,10 +366,13 @@ impl Schema {
             .filter(|o| o.kind == "Instance" && o.class == node.class)
             .flat_map(|o| o.ivars.values()).filter_map(|v| m.state.runtime_arrays.get(&v.local().ok()?));
         for root in roots.chain(fields.values()).chain(children) {
-            let Value::Dynamic { id, .. } = root else { continue };
+            // Only a node or its child list anchors a recursive descent.
+            // An independent index may refer to the same class, but its
+            // values can also have a wider or still unknown layout.
+            let Value::Dynamic { id, types: Types::INSTANCE | Types::ARRAY } = root else { continue };
             let Some(shape) = arena.instance_refs.get(id).copied() else { continue };
             let layout = arena.object_rows.get(&shape.rows)?;
-            if !matches!(arena.nodes[shape.rows.0 as usize], Expr::CollectionSlot { values: Some(Types::INSTANCE), .. }) ||
+            if shape.collector(&arena).is_none() ||
                 layout.objects.get(shape.member)?.class != node.class { continue; }
             for (field, column) in &layout.objects[shape.member].fields {
                 if !matches!(column, Field::Column { ty, .. } if *ty == Types::ARRAY)
@@ -406,6 +409,14 @@ impl Schema {
         })
     }
 
+    pub(crate) fn retained_argument(m: &Machine, arg: &Value) -> bool {
+        m.stack.iter().any(|frame| m.register_liveness(frame).is_some_and(|live| {
+            frame.registers.iter().enumerate().any(|(i, v)| v == arg &&
+                (live.captured.bit(i as u64) || (i < frame.record.nlocals
+                    && live.after.get(frame.pc).is_some_and(|after| after.bit(i as u64)))))
+        }))
+    }
+
     pub(crate) fn recursive_input(m: &Machine, call: &Call) -> Option<Failure> {
         let first = if m.stack.iter().any(|frame| frame.record.id == call.rid && frame.receiver == call.receiver) {
             m.source_loop.as_ref()?.first_local
@@ -427,6 +438,37 @@ impl Schema {
             for item in &array.data { schema.observe(m, &m.state, 0, item); }
             if !schema.invalid {
                 return Some(Failure::NeedTreePromotion(Value::Local(*id), Box::new(schema)));
+            }
+        }
+        // A recursive call can precede publication of its result. When
+        // both instances have a single corresponding empty child list,
+        // try that constructor as an initial contract. Every actual push
+        // and every retained alias must still pass the ordinary checks.
+        let parent = m.state.object(&call.receiver).ok()?;
+        let candidate = |id: &u64| {
+            m.state.heap.get(id).is_some_and(|o| o.kind == "Array" && o.class == "Array"
+                && o.ivars.is_empty() && o.data.is_empty() && o.site.is_empty())
+                && !m.state.runtime_arrays.contains_key(id) && !m.state.escaped_arrays.contains(id)
+                && !m.state.frozen.contains(id)
+        };
+        for arg in &call.args {
+            if !matches!(arg, Value::Local(id) if *id >= first) || !Self::retained_argument(m, arg) { continue; }
+            let Ok(node) = m.state.object(arg) else { continue };
+            if node.kind != "Instance" { continue; }
+            let mut owner = None;
+            for outer in parent.ivars.values().filter_map(|v| m.state.object(v).ok()).filter(|o| o.class == node.class) {
+                for (name, value) in &outer.ivars {
+                    let Value::Local(id) = value else { continue };
+                    if *id >= first || !candidate(id)
+                        || !matches!(node.ivars.get(name), Some(Value::Local(child)) if *child >= first && candidate(child))
+                    { continue; }
+                    if owner.replace(*id).is_some_and(|prior| prior != *id) { return None; }
+                }
+            }
+            if let Some(id) = owner {
+                let mut schema = Self::default();
+                schema.observe(m, &m.state, first, arg);
+                if !schema.invalid { return Some(Failure::NeedTreePromotion(Value::Local(id), Box::new(schema))); }
             }
         }
         None
@@ -487,6 +529,17 @@ impl Schema {
         Ok(changed)
     }
 
+    pub(crate) fn for_store(m: &Machine, item: &Value, first: u64) -> R<Self> {
+        let arena = m.expressions.borrow();
+        if let Some(reference) = live::shape(&arena, item) {
+            return Self::from_layout(arena.object_rows.get(&reference.rows).ok_or("missing row contract")?);
+        }
+        drop(arena);
+        let mut schema = Self::default();
+        schema.observe(m, &m.state, first, item);
+        Ok(schema)
+    }
+
     fn from_layout(layout: &Layout) -> R<Self> {
         let [object] = layout.objects.as_slice() else { return Err("collector needs one object root".into()) };
         let mut proposal = Self { class: Some(object.class.clone()), ..Self::default() };
@@ -533,13 +586,19 @@ impl Schema {
         if from.same_contract(to) { return Ok(()); }
         let mut proposal = Self::from_layout(from)?;
         if proposal.include(to)? {
-            let root = Value::Dynamic { id: parent.rows, types: Types::ARRAY };
+            let root = parent.collector(&arena).ok_or("missing parent collector")?;
             return Discovery::propose(m, root, proposal);
         }
-        if from != to {
-            return Err("child and parent have different write contracts".into());
+        // An alias is writable in both directions. If the destination
+        // already covers the source, widen the source's owner as well.
+        // A non-replayable row still needs an identical contract.
+        let mut source = Self::from_layout(to)?;
+        if source.include(from)? {
+            if let Some(root) = child.collector(&arena) {
+                return Discovery::propose(m, root, source);
+            }
         }
-        Ok(())
+        Err("child and parent have different write contracts".into())
     }
 
     // The first recursive call can suspend discovery before all the other
@@ -548,12 +607,14 @@ impl Schema {
     fn broaden(m: &Machine, reference: live::Shape, node: &Value, first: u64, object: &Object) -> R<Option<Rc<Layout>>> {
         // The Local id of the root belongs to the caller and may not
         // exist here. Revisit the producer before widening its schema.
-        let root = Value::Dynamic { id: reference.rows, types: Types::ARRAY };
         let mut next = Self::default();
         next.observe(m, &m.state, first, node);
         if next.invalid || next.class.as_ref() != Some(&object.class) { return Ok(None); }
         let layout = m.expressions.borrow().object_rows[&reference.rows].clone();
         if !next.include(&layout)? { return Ok(None); }
+        // An exact tuple restored from a saved Hash can also use this
+        // layout. Only widening needs an owning loop to replay.
+        let root = reference.collector(&m.expressions.borrow()).ok_or("missing instance collector")?;
         Discovery::propose(m, root, next.clone())?;
         Ok(Some(next.into_contract()?))
     }
@@ -581,7 +642,7 @@ impl Schema {
                     }
                     let mut next = Self::from_layout(layout)?;
                     merge_keys(&mut next.hash_fields, name, &Some(BTreeMap::from([(key, incoming)])));
-                    let root = Value::Dynamic { id: shape.rows, types: Types::ARRAY };
+                    let Some(root) = shape.collector(&arena) else { return Ok(false) };
                     // Continue only in a disposable discovery body. Every
                     // successor is discarded and checked again under the
                     // combined contract, including reads after this store.
@@ -600,8 +661,7 @@ impl Schema {
         name: &str, incoming: Types, value: &Value, element: Option<Types>,
     ) -> R<()> {
         if reference.member != 0
-            || !matches!(m.expressions.borrow().nodes.get(reference.rows.0 as usize),
-                Some(Expr::CollectionSlot { values: Some(Types::INSTANCE), .. }))
+            || reference.collector(&m.expressions.borrow()).is_none()
         { return Ok(()); }
         let object = &layout.objects[0];
         let mut next = Self {
@@ -648,7 +708,7 @@ impl Schema {
             }
         }
         if changed {
-            let array = Value::Dynamic { id: reference.rows, types: Types::ARRAY };
+            let array = reference.collector(&m.expressions.borrow()).ok_or("missing field collector")?;
             return Err(Failure::NeedTreePromotion(array, Box::new(next)));
         }
         Ok(())
@@ -716,9 +776,7 @@ pub(super) fn check_integer(m: &Machine, reference: live::Shape, ty: Types, valu
 // Only a collector with a verified store contract keeps a column mode.
 pub(crate) fn encoding(arena: &expr::Expressions, row: &Value, field: &FieldKey) -> Option<Encoding> {
     let reference = live::shape(arena, row)?;
-    let rows = arena.nodes.get(reference.rows.0 as usize)?;
-    if !arena.tuple_layouts.contains_key(&reference.rows)
-        && !matches!(rows, Expr::CollectionSlot { values: Some(Types::INSTANCE), .. }) { return None; }
+    if !arena.tuple_layouts.contains_key(&reference.rows) && reference.collector(arena).is_none() { return None; }
     let layout = arena.object_rows.get(&reference.rows)?;
     layout.objects[reference.member].fields.iter().find_map(|(_, entry)| match entry {
         Field::Column { key, encoding, .. } if key == field => *encoding,
@@ -758,8 +816,7 @@ pub(super) fn field_hash_domain(layout: &Layout, name: &str) -> Types {
 
 pub(super) fn annotate(m: &Machine, value: &Value, reference: live::Shape, ty: Types, name: &str) {
     let mut arena = m.expressions.borrow_mut();
-    if !matches!(arena.nodes.get(reference.rows.0 as usize),
-        Some(Expr::CollectionSlot { values: Some(Types::INSTANCE), .. })) { return; }
+    if reference.collector(&arena).is_none() { return; }
     if ty.contains(Types::ARRAY) {
         let items = arena.object_rows[&reference.rows].array_fields.get(name).copied().unwrap_or(Types::INSTANCE);
         if items == Types::INSTANCE { live::bind(&mut arena, value, reference); }
@@ -899,7 +956,10 @@ pub(crate) fn pack(m: &mut Machine, array: &Value, item: &Value, allocations: &m
     let Value::Dynamic { id, .. } = array else { unreachable!() };
     let reference = *m.expressions.borrow().instance_refs.get(id).ok_or("missing collector reference")?;
     let item = m.resolve(item);
-    if expr::types(&item) == Some(Types::INSTANCE) {
+    if expr::types(&item) == Some(Types::INSTANCE)
+        || (expr::types(array) == Some(Types::HASH)
+            && expr::types(&item) == Some(Types::INSTANCE.union(Types::NIL)))
+    {
         let source = live::shape(&m.expressions.borrow(), &item).ok_or("missing instance contract")?;
         Schema::connect(m, reference, source)?;
         return Ok(item);

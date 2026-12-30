@@ -53,6 +53,73 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_nested_dictionary_distinguishes_symbol_lists_from_string_entries
+    check(<<~'APP', 'pick', <<~'JS')
+      require 'strscan'
+      class Registry
+        def run(text)
+          scan = StringScanner.new(text)
+          table = {}
+          until scan.eos?
+            key = scan.getch
+            row = table[key] ||= {}
+            (row[:items] ||= []) << key
+            row["items"] = key
+          end
+          entry = table["a"]
+          return "-" unless entry
+          list = entry[:items]
+          list ? list.join + ":" + entry["items"].to_s : "?"
+        end
+      end
+      Chiburu.export(:pick) { |text| Registry.new.run(text) }
+    APP
+      assert.equal(app.pick(""), "-");
+      assert.equal(app.pick("猫"), "-");
+      assert.equal(app.pick("aba"), "aa:a");
+      assert.equal(app.pick("aaa雪a"), "aaaa:a");
+    JS
+  end
+
+  def test_loop_dictionary_and_array_share_one_ruby_object
+    check(<<~'APP', 'pick', <<~'JS')
+      require 'strscan'
+      class Node
+        attr_accessor :text
+        def initialize(text)
+          @text = text
+        end
+      end
+      class Collection
+        def run(text)
+          @src = StringScanner.new(text)
+          @table = {}
+          items = []
+          until @src.eos?
+            key = @src.getch
+            node = Node.new(key || "")
+            items << node
+            (@table[key] = {})[:content] = node
+            @table[key][:other] = items.last
+          end
+          value = @table["a"]
+          return "-" unless value
+          first = value[:content]
+          last = value[:other]
+          return "?" unless first && last
+          first.text = "ok"
+          last.text
+        end
+      end
+      Chiburu.export(:pick) { |text| Collection.new.run(text) }
+    APP
+      assert.equal(app.pick(""), "-");
+      assert.equal(app.pick("雪"), "-");
+      assert.equal(app.pick("a"), "ok");
+      assert.equal(app.pick("a雪a"), "ok");
+    JS
+  end
+
   def test_tree_collector_symbol_guard_distinguishes_symbol_and_string_payloads
     check(<<~'APP', 'pick', <<~'JS')
       require 'strscan'
@@ -115,6 +182,61 @@ class StringExportTest < Minitest::Test
       assert.equal(app.pick(""), "");
       assert.equal(app.pick("雪-猫-"), "雪separator猫separator");
       assert.equal(app.pick("--"), "separatorseparator");
+    JS
+  end
+
+  def test_recursive_deferred_publication_shares_one_dictionary_with_its_caller
+    check(<<~'APP', 'pick', <<~'JS')
+      require 'strscan'
+      class Branch
+        attr_reader :children
+        def initialize
+          @children = []
+        end
+      end
+      class Reader
+        def initialize
+          @index = {}
+          @stack = []
+          @tree = @src = nil
+        end
+        def parse(parent, text)
+          @stack.push([@tree, @src])
+          @tree, @src = parent, StringScanner.new(text)
+          until @src.eos?
+            key = @src.getch
+            item = Branch.new
+            if key == ">"
+              parse(item, @src.rest)
+              @src.terminate
+            end
+            @tree.children << item
+            (@index[key] = {})[:item] = item
+            @index[key][:last] = @tree.children.last
+          end
+          @tree, @src = *@stack.pop
+          nil
+        end
+        def describe(text)
+          parse(Branch.new, text)
+          a = @index["a"]
+          saved = @index[">"]
+          return "-" unless a && saved
+          item = saved[:item]
+          last = saved[:last]
+          return "?" unless item && last
+          item.children << Branch.new
+          last.children.length.to_s
+        end
+      end
+      Chiburu.export(:pick) { |text| Reader.new.describe(text) }
+    APP
+      assert.equal(app.pick(""), "-");
+      assert.equal(app.pick(">x"), "-");
+      assert.equal(app.pick(">a"), "2");
+      assert.equal(app.pick(">a雪"), "3");
+      assert.equal(app.pick(">>>a雪"), "2");
+      assert.equal(app.pick("a>"), "1");
     JS
   end
 

@@ -92,7 +92,9 @@ pub(crate) struct Regions {
     keys: Option<Rc<BTreeMap<Vec<u8>, Indexed>>>,
     // Disjoint read domains for Symbol and String/nil keys. The whole
     // layer allows only nil stores if this refinement is lost on a join.
-    key_kinds: Option<(Types, Types)>,
+    // The depth is relative to this reference, including when a
+    // partitioned child is stored under a runtime key in another Hash.
+    key_kinds: Option<(u8, Types, Types)>,
     // Capture strings share the subject's encoding. At depth one this
     // describes a list of rows, at depth zero the destructured row.
     string_elements: Option<(u8, crate::expr::Encoding)>,
@@ -199,8 +201,29 @@ impl Regions {
     // mutable Hash. A lookup carries the same write bounds as the original
     // reference, even if the outer key is later replaced.
     pub(crate) fn dictionary() -> Self {
+        Self::record_table(Types::OPTIONAL_BYTES)
+    }
+
+    pub(crate) fn object_dictionary() -> Self {
+        Self::record_table(Types::INSTANCE.union(Types::NIL))
+    }
+
+    pub(crate) fn partitioned_dictionary() -> Self {
+        let child = Self::partitioned_collector();
+        let mut table = Self::dictionary();
+        table.whole.levels[1..].copy_from_slice(&child.whole.levels[..TRACKED_DEPTH - 1]);
+        table.key_kinds = child.key_kinds.map(|(depth, a, b)| (depth + 1, a, b));
+        table
+    }
+
+    pub(crate) fn is_dictionary(&self) -> bool {
+        self.whole.levels[0].hashes == Types::HASH.union(Types::NIL).0
+            && (*self == Self::dictionary() || *self == Self::object_dictionary()
+                || *self == Self::partitioned_dictionary())
+    }
+
+    fn record_table(values: Types) -> Self {
         let mut table = Self::writable_hash(Types::HASH.union(Types::NIL));
-        let values = Types::OPTIONAL_BYTES;
         table.whole.levels[1] = Layer {
             hashes: values.0, hash_writes: values.0,
             hash_keys: Types::SYMBOL.union(Types::OPTIONAL_BYTES).0, ..Layer::default()
@@ -222,12 +245,12 @@ impl Regions {
         let mut region = Self::scalar_array_hash();
         region.whole.levels[0].hash_keys = Types::SYMBOL.union(Types::OPTIONAL_BYTES).0;
         region.whole.levels[0].hash_writes = Types::NIL.0;
-        region.key_kinds = Some((Types::ARRAY.union(Types::NIL), Types::OPTIONAL_BYTES));
+        region.key_kinds = Some((0, Types::ARRAY.union(Types::NIL), Types::OPTIONAL_BYTES));
         region
     }
 
     pub(crate) fn keyed_domain(&self, keys: Types) -> Option<Types> {
-        let (symbols, strings) = self.key_kinds?;
+        let (0, symbols, strings) = self.key_kinds? else { return None };
         Some(if keys == Types::SYMBOL { symbols }
             else if keys.subset(Types::OPTIONAL_BYTES) { strings }
             else { symbols.union(strings) })
@@ -267,6 +290,7 @@ impl Regions {
 
     pub(crate) fn tail(&self) -> Self {
         let mut child = Self::wide(self.whole.next());
+        child.key_kinds = self.key_kinds.and_then(|(depth, a, b)| Some((depth.checked_sub(1)?, a, b)));
         child.string_elements = self.string_elements.and_then(|(depth, mode)| Some((depth.checked_sub(1)?, mode)));
         child
     }
@@ -351,7 +375,7 @@ impl Regions {
                 |entry| entry.permits(types, children),
             );
         }
-        if types == Types::HASH && *self == Self::dictionary() {
+        if types == Types::HASH && self.is_dictionary() {
             return children == Some(&self.tail());
         }
         // A write with an unknown key can add an entry absent from the key
@@ -469,6 +493,20 @@ mod tests {
         assert!(!a.join(&b).accepts_string_row(ExprId(6), None));
         assert_eq!(a.join(&b).capture_floor(), None);
         assert_eq!(a.tail().capture_floor(), None);
+    }
+
+    #[test]
+    fn dictionary_partitions_apply_to_the_child_only() {
+        let parent = Regions::partitioned_dictionary();
+        let child = parent.tail();
+        assert_eq!(parent.keyed_domain(Types::SYMBOL), None);
+        assert_eq!(child, Regions::partitioned_collector());
+        assert_eq!(child.keyed_domain(Types::SYMBOL), Some(Types::ARRAY.union(Types::NIL)));
+        assert_eq!(child.keyed_domain(Types::BYTES), Some(Types::OPTIONAL_BYTES));
+        assert_eq!(child.tail().keyed_domain(Types::SYMBOL), None);
+        assert!(parent.accepts_hash_store(None, Types::HASH, Some(&child)));
+        assert!(!parent.accepts_hash_store(None, Types::HASH, Some(&Regions::dictionary().tail())));
+        assert_eq!(parent.join(&Regions::dictionary()).tail().keyed_domain(Types::SYMBOL), None);
     }
 
     #[test]
