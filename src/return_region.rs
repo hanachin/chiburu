@@ -1271,19 +1271,17 @@ pub(crate) fn private_string(
         // Other arms can return the input or a shared frozen constant.
         Expr::Apply { op: PureOp::ToString, args } =>
             matches!(args.as_slice(), [value] if expr::types(value) == Some(Types::INT)),
+        Expr::Apply { op: PureOp::ArrayAt, args } if args[1] == Value::int(0) =>
+            substitution_subject(arena, &args[0]).is_some_and(private),
         Expr::WireField { value, index, .. } => {
+            if *index == 0 {
+                if let Some(subject) = substitution_subject(arena, value) {
+                    return private(subject);
+                }
+            }
             let Value::Dynamic { id, .. } = value else {
                 return false;
             };
-            if *index == 0 {
-                match &arena.nodes[id.0 as usize] {
-                    // The result may retain the subject's identity on a miss.
-                    Expr::TableSubstitute { value, .. }
-                    | Expr::FirstSubstitute { value, .. }
-                    | Expr::HexSubstitute { value } => return private(value),
-                    _ => {}
-                }
-            }
             matches!(
                 arena.nodes[id.0 as usize],
                 Expr::HostSlot { .. } | Expr::WireField { .. }
@@ -1293,6 +1291,18 @@ pub(crate) fn private_string(
         | Expr::Snapshot { value, .. } => private(value),
         Expr::Select { yes, no, .. } => private(yes) && private(no),
         _ => false,
+    }
+}
+
+// Both the aggregate read and the lowered wire field may retain
+// the subject's identity when the substitution has no match.
+fn substitution_subject<'a>(arena: &'a Expressions, value: &Value) -> Option<&'a Value> {
+    let Value::Dynamic { id, .. } = value else { return None };
+    match &arena.nodes[id.0 as usize] {
+        Expr::TableSubstitute { value, .. }
+        | Expr::FirstSubstitute { value, .. }
+        | Expr::HexSubstitute { value } => Some(value),
+        _ => None,
     }
 }
 
@@ -1307,16 +1317,10 @@ pub(crate) fn frozen_result(arena: &Expressions, value: &Value, state: &State) -
         Expr::Snapshot { frozen: true, .. } | Expr::FiniteStringLookup { .. } => true,
         Expr::Encoded { value, .. } | Expr::KnownBytes { value, .. }
         | Expr::Snapshot { value, .. } => frozen_result(arena, value, state),
-        Expr::WireField {
-            value: Value::Dynamic { id, .. },
-            index: 0,
-            ..
-        } => match &arena.nodes[id.0 as usize] {
-            Expr::TableSubstitute { value, .. }
-            | Expr::FirstSubstitute { value, .. }
-            | Expr::HexSubstitute { value } => frozen_result(arena, value, state),
-            _ => false,
-        },
+        Expr::Apply { op: PureOp::ArrayAt, args } if args[1] == Value::int(0) =>
+            substitution_subject(arena, &args[0]).is_some_and(|v| frozen_result(arena, v, state)),
+        Expr::WireField { value, index: 0, .. } =>
+            substitution_subject(arena, value).is_some_and(|v| frozen_result(arena, v, state)),
         Expr::Select { yes, no, .. } => {
             frozen_result(arena, yes, state) || frozen_result(arena, no, state)
         }
@@ -1328,6 +1332,28 @@ pub(crate) fn frozen_result(arena: &Expressions, value: &Value, state: &State) -
 mod encoding_tests {
     use super::*;
     use crate::expr::Encoding;
+
+    #[test]
+    fn substitution_aggregate_preserves_borrowed_and_frozen_subjects_on_a_miss() {
+        let mut arena = Expressions::default();
+        let subject = arena.fresh_copy(Value::text("x"));
+        let pair = arena.intern(Expr::TableSubstitute {
+            value: subject.clone(), table: Value::text(""), line_start: false,
+        }, Types::ARRAY);
+        let result = arena.intern(Expr::Apply {
+            op: PureOp::ArrayAt, args: vec![pair.clone(), Value::int(0)],
+        }, Types::BYTES);
+        let other = arena.intern(Expr::Apply {
+            op: PureOp::ArrayAt, args: vec![pair, Value::int(1)],
+        }, Types::INT);
+        assert!(private_string(&arena, &result, 0, &[], 0));
+        assert!(!private_string(&arena, &result, 0, std::slice::from_ref(&subject), 0));
+        assert!(!private_string(&arena, &other, 0, &[], 0));
+        let mut state = State::default();
+        state.frozen_bytes.insert(subject);
+        assert!(frozen_result(&arena, &result, &state));
+        assert!(!frozen_result(&arena, &other, &state));
+    }
 
     #[test]
     fn returned_string_keeps_only_the_possible_encodings() {
