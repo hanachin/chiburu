@@ -240,6 +240,21 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_symbol_conversion_observes_the_spelling_before_mutation
+    check(<<~'APP', 'pick', <<~'JS')
+      Chiburu.export(:pick) do |input|
+        text = input.dup
+        name = text.to_sym
+        text << "!"
+        (name == :word ? "+" : "-") + name.to_s + ":" + text
+      end
+    APP
+      assert.equal(app.pick("word"), "+word:word!");
+      assert.equal(app.pick(""), "-:!");
+      assert.equal(app.pick("雪"), "-雪:雪!");
+    JS
+  end
+
   def test_tree_collector_recurses_into_the_just_appended_node
     check(<<~'APP', 'parse', <<~'JS')
       require 'strscan'

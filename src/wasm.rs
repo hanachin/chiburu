@@ -2070,6 +2070,7 @@ impl<'a> Emitter<'a> {
                     }
                     PureOp::ToString => format!("(call $to_s {a})"),
                     PureOp::SymbolText => { self.needs_symbol_text = true; format!("(call $symbol_text {a})") },
+                    PureOp::StringSymbol => { self.needs_symbol_text = true; format!("(call $string_symbol {a})") },
                     PureOp::Concat => format!("(call $concat {a} {b})"),
                     PureOp::PathJoin => format!("(call $path_join {a} {b})"),
                     PureOp::Add | PureOp::Subtract | PureOp::Multiply | PureOp::GuardedMultiply | PureOp::BitXor => format!(
@@ -4735,6 +4736,12 @@ fn lower_with_facts<'a>(
         symbol_text = if e.needs_symbol_text {
             "(func $symbol_text (param $symbol i32)(result i32)
                 (call $string (call $string_data (local.get $symbol))(i32.load offset=4 (local.get $symbol))))
+             (func $string_symbol (param $v i32)(result i32)(local $copy i32)
+                (if (i32.eq (i32.load8_u (local.get $v))(i32.const 11))
+                  (then (return (local.get $v))))
+                (local.set $copy (call $symbol_text (local.get $v)))
+                (i32.store8 (local.get $copy)(i32.const 11))
+                (local.get $copy))
              (func $scalar_or_symbol_text (param $v i32)(result i32)
                 (if (local.get $v)
                   (then (if (i32.eq (i32.load8_u (local.get $v))(i32.const 11))

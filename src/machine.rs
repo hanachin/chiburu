@@ -1374,6 +1374,32 @@ impl Machine {
                     .ok_or("comparison continuation".into());
             }
         }
+        if matches!(name, "to_sym" | "intern") && args.is_empty() && keywords.is_empty() && block == Value::Nil
+            && matches!(&receiver, Value::Dynamic { types, .. }
+                if *types == crate::expr::Types::BYTES || name == "to_sym"
+                    && *types == crate::expr::Types::BYTES.union(crate::expr::Types::SYMBOL))
+            && self.expressions.borrow().literal_bytes(&receiver).is_none()
+            && crate::dynamic::verify(self, "String", name, implicit).is_ok()
+            && crate::dynamic::verify(self, "String", "__string_intern", true).is_ok()
+            && (crate::expr::types(&receiver) == Some(crate::expr::Types::BYTES)
+                || crate::dynamic::verify(self, "Symbol", name, implicit).is_ok())
+        {
+            if let Some(step) = crate::string_encoding::validate_bytes(self, &receiver)? {
+                return Ok(step);
+            }
+            if !crate::branch_facts::ascii_content(self, &receiver)
+                && self.expressions.borrow().non_ascii_encoding(&receiver) == Some(crate::expr::Encoding::Binary)
+            {
+                return Err("non-ASCII binary Symbol needs an encoding-aware representation".into());
+            }
+            // A Symbol owns the spelling at the time of conversion.
+            // Never retag the caller's mutable String in place.
+            let symbol = self.expressions.borrow_mut().fresh(crate::expr::Expr::Apply {
+                op: crate::expr::PureOp::StringSymbol, args: vec![receiver.clone()],
+            }, crate::expr::Types::SYMBOL);
+            return crate::arrays::returning(self, symbol, destination)?
+                .ok_or("missing Symbol conversion continuation".into());
+        }
         if name == "index" && keywords.is_empty() {
             if let Some(step) =
                 crate::regexp_index::send(self, &receiver, &args, implicit, destination)?

@@ -93,6 +93,7 @@ pub enum PureOp {
     GreaterEqual,
     ToString,
     SymbolText,
+    StringSymbol,
     Concat,
     PathJoin,
     ByteSize,
