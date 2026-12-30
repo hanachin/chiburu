@@ -681,6 +681,13 @@ pub(crate) fn read_backref(m: &mut Machine, home: &Value) -> Result<BackrefRead,
     Ok(BackrefRead::Ready(result))
 }
 
+pub(crate) fn substitution_loop(m: &Machine) -> bool {
+    let [.., _, outer, inner] = m.stack.as_slice() else { return false };
+    [("String#gsub", outer), ("String#__string_sub", inner)].into_iter().all(|(name, frame)|
+        frame.entry.as_deref() == Some(name)
+            && m.world.snapshot["core_methods"][name].as_u64() == Some(frame.record.id))
+}
+
 pub(crate) fn backref(
     m: &mut Machine,
     owner: &str,
@@ -689,6 +696,20 @@ pub(crate) fn backref(
     implicit: bool,
     destination: usize,
 ) -> Result<Option<Step>, Failure> {
+    // The core substitution loop mirrors the last MatchData to its
+    // caller. If we cannot retain that object, invalidate the caller's
+    // match before each yield and on completion, including a miss.
+    if implicit && name == "__chiburu_backref_substitution_set" && owner == "String"
+        && args.len() == 1 && substitution_loop(m)
+    {
+        verify(m, owner, name, true)?;
+        verify(m, owner, "__chiburu_backref_set", true)?;
+        let caller = &m.stack[m.stack.len() - 3];
+        let home = m.state.object(&caller.frame)?.ivars.get("backref_owner")
+            .ok_or("missing substitution owner")?.clone();
+        m.state = m.state.write(&home, "backref", crate::loop_backref::unknown())?;
+        return returning(m, Value::Nil, destination);
+    }
     if !implicit || !matches!(name, "__chiburu_backref_set" | "__chiburu_backref_get") {
         return Ok(None);
     }

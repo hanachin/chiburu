@@ -2760,6 +2760,48 @@ class StringExportTest < Minitest::Test
     end
   end
 
+  def test_regexp_block_maps_saved_strings_and_preserves_unmapped_matches
+    check(<<~'APP', 'edit', <<~'JS')
+      class Lookup
+        MAP = {'&' => '&amp;', 'x' => '雪'}.freeze
+        def self.subst(text)
+          text.gsub(/&amp;|&|x/) { |key| MAP[key] || key }
+        end
+      end
+      Chiburu.export(:edit) { |text| Lookup.subst(text) }
+    APP
+      for (const [input, output] of [
+        ["日&x&amp;", "日&amp;雪&amp;"], ["", ""], ["猫", "猫"], ["xx&&", "雪雪&amp;&amp;"]
+      ]) assert.equal(app.edit(input), output, input);
+    JS
+  end
+
+  def test_a_loop_carried_match_does_not_expose_stale_captures_after_gsub
+    error = assert_raises(RackRelease::BuildFailed) do
+      build(<<~'APP') { flunk 'read a stale match after repeated substitution' }
+        Chiburu.export(:edit) do |text|
+          text.gsub(/(.)/) { |part| part }
+          $1 || ""
+        end
+      APP
+    end
+    assert_includes error.message, 'reading loop-carried $~ needs MatchData storage'
+  end
+
+  def test_gsub_block_cannot_silently_overwrite_its_subject
+    error = assert_raises(RackRelease::BuildFailed) do
+      build(<<~'APP') { flunk 'ignored mutation of the matched input' }
+        Chiburu.export(:edit) do |text|
+          text.gsub(/./) do |part|
+            text.replace("!")
+            part
+          end
+        end
+      APP
+    end
+    assert_includes error.message, 'loop may retain an alias of a mutable string'
+  end
+
   def test_total_character_mapping_and_capture
     check(<<~'APP', 'quote', <<~'JS')
       module Formatter

@@ -2704,8 +2704,18 @@ impl Machine {
                 return Ok(step);
             }
         }
-        if let Some((rid, entry)) = crate::reflection::core_extension_body(self, &class, name, implicit)? {
-            if entry == "String#scan" {
+        let core = match (class.as_str(), name) {
+            ("String", "gsub") if !matches!(block, Value::Block { .. }) || args.len() != 1
+                || self.world.owner(&args[0], &self.state).as_deref() != Ok("Regexp") => None,
+            ("String", "__string_sub") if !implicit
+                || self.stack.last().and_then(|f| f.entry.as_deref()) != Some("String#gsub") => None,
+            _ => crate::reflection::core_extension_body(self, &class, name, implicit)?,
+        };
+        if let Some((rid, entry)) = core {
+            if entry == "String#gsub" {
+                crate::regexp::verify_table_substitution(self, name, implicit)?;
+            }
+            if matches!(entry.as_str(), "String#scan" | "String#gsub") {
                 // The core loop has its own lexical match state. Do not let
                 // the caller observe a stale match through $~ or $1.
                 crate::regexp::mark_backref(self)?;

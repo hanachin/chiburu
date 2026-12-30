@@ -383,8 +383,24 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
     ).into()).clone();
     // A send such as setbyte changes a String without assigning the
     // register. Carry an unaliased local duplicate as another loop value.
-    let ordinary = slots.len();
     let mut slots = slots.to_vec();
+    // An unread match retained solely for the internal backref update
+    // has no physical operand. The setter invalidates the lexical match.
+    if crate::regexp::substitution_loop(m) {
+        let code = &frame.record.instructions;
+        slots.retain(|&slot| {
+            if live.captured.bit(slot as u64) { return true; }
+            !code.iter().enumerate().skip(header).all(|(pc, ins)| {
+                if !crate::frame_liveness::operands(ins, frame.record.nregs).0.bit(slot as u64) { return true; }
+                let [out, input] = ins.args.as_ref() else { return false };
+                ins.op == Opcode::Move && *input == slot as i64
+                    && code.get(pc + 1).is_some_and(|send| send.op == Opcode::SendSelf
+                        && matches!(send.args.as_ref(), [dest, name, 1] if *dest + 1 == *out
+                            && frame.record.symbols[*name as usize] == "__chiburu_backref_substitution_set"))
+            })
+        });
+    }
+    let ordinary = slots.len();
     let prefix = &frame.record.instructions[..header];
     let scalar = Types::INT.union(Types::BOOL).union(Types::NIL);
     if frame.record.symbols.iter().any(|name| name == "setbyte")
