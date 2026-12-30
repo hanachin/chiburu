@@ -26,7 +26,13 @@ const COPY_SCALAR_VALUES: Types = Types(Types::OPTIONAL_BYTES.0 | Types::INT.0 |
 pub(crate) struct CopySite {
     record: u64,
     pc: usize,
-    kind: u16,
+    kind: CopyDomain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CopyDomain {
+    Values(u16),
+    DecodedKeys,
 }
 
 impl CopySite {
@@ -35,13 +41,43 @@ impl CopySite {
     }
 }
 
+// Only the fresh root can change its key set. Nested Hashes retain the
+// decoder's original key domain, including through a shallow copy.
+pub(crate) fn decoded_tree(m: &Machine, value: &Value, keys: Types) {
+    let mut regions = crate::heap_regions::Regions::decoded_tree(crate::json_host::VALUES, keys);
+    let mut arena = m.expressions.borrow_mut();
+    if let (Some(frame), Value::Dynamic { id, .. }) = (m.stack.last(), value) {
+        let site = CopySite { record: frame.record.id, pc: frame.pc, kind: CopyDomain::DecodedKeys };
+        if let Some(extra) = m.native_admission.borrow().hash_copy_domains.get(&site) {
+            regions.whole.levels[0].hash_keys |= extra.0;
+        }
+        arena.hash_copy_sites.insert(*id, site);
+    }
+    arena.set_heap_regions(value, regions);
+}
+
+fn check_key_store(m: &Machine, hash: &Value, keys: Types) -> Result<(), Failure> {
+    let arena = m.expressions.borrow();
+    if keys.subset(key_domain(&arena, hash)) { return Ok(()); }
+    if let Value::Dynamic { id, .. } = hash {
+        if let Some(&site) = arena.hash_copy_sites.get(id).filter(|s| s.kind == CopyDomain::DecodedKeys) {
+            // Replay the producer. An alias or loop backedge may have
+            // observed the older key set before this store was reached.
+            if m.native_admission.borrow_mut().widen_hash_copy(site, keys) {
+                return Err(Failure::NeedHashCopyDomain);
+            }
+        }
+    }
+    Err("runtime Hash write changes the key type domain".into())
+}
+
 fn copy_domain_failure(m: &Machine, hash: &Value, incoming: Types, reason: &str) -> Failure {
     let Value::Dynamic { id, .. } = hash else { return reason.into() };
     let arena = m.expressions.borrow();
     if !value_domain(&arena, hash).union(incoming).subset(COPY_SCALAR_VALUES) {
         return reason.into();
     }
-    let site = arena.hash_copy_sites.get(id).copied();
+    let site = arena.hash_copy_sites.get(id).copied().filter(|s| matches!(s.kind, CopyDomain::Values(_)));
     drop(arena);
     if site.is_some_and(|site| m.native_admission.borrow_mut().widen_hash_copy(site, incoming)) {
         return Failure::NeedHashCopyDomain;
@@ -509,9 +545,7 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
     check_frozen(m, &hash, "Hash")?;
     native_write_target(m, &hash)?;
     verify_key(m, key)?;
-    if !type_with_symbol(key).unwrap().subset(key_domain(&m.expressions.borrow(), &hash)) {
-        return Err("runtime Hash write changes the key type domain".into());
-    }
+    check_key_store(m, &hash, type_with_symbol(key).unwrap())?;
     let current_key = if let Some((source, parameter)) = &m.iterator_hash_source {
         let arena = m.expressions.borrow();
         let is_current = |value: &Value| arena.hash_pair_origin(value, 0) == Some(*parameter);
@@ -1282,7 +1316,7 @@ fn copy(
         _ => Types::HASH,
     };
     let site = m.stack.last().filter(|_| domain != Types::QUERY_PARAMS).map(|activation| CopySite {
-        record: activation.record.id, pc: activation.pc, kind: domain.0,
+        record: activation.record.id, pc: activation.pc, kind: CopyDomain::Values(domain.0),
     });
     let original = value_domain(&m.expressions.borrow(), &hash);
     let widened = site.and_then(|site| m.native_admission.borrow().hash_copy_domains.get(&site).copied())

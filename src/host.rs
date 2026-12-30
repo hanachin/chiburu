@@ -367,9 +367,7 @@ fn output(
         );
         if matches!(kind, Scalar::JsonValue(_) | Scalar::JsonSymbolized) {
             let keys = if kind == Scalar::JsonSymbolized { Types::SYMBOL } else { Types::BYTES };
-            m.expressions.borrow_mut().set_heap_regions(
-                &value, crate::heap_regions::Regions::decoded_tree(crate::json_host::VALUES, keys),
-            );
+            crate::runtime_hashes::decoded_tree(m, &value, keys);
         }
         out.push(Slot {
             kind,

@@ -5,6 +5,29 @@ require 'tmpdir'
 require_relative '../validation/rack_release'
 
 class StringExportTest < Minitest::Test
+  def test_decoded_hash_key_changes_preserve_aliases_and_prior_key_snapshots
+    check(<<~'APP', 'rename', <<~'JS')
+      require 'json'
+      Chiburu.export(:rename) do |text|
+        root = JSON.parse(text)
+        if Hash === root
+          other = root
+          original = root.keys
+          other[:key] = "symbol"
+          other[nil] = "none"
+          original.length.to_s + "/" + root.keys.length.to_s + "/" +
+            root["key"].to_s + "/" + root[:key].to_s + "/" + root[nil].to_s
+        else
+          "-"
+        end
+      end
+    APP
+      assert.equal(app.rename('{"key":"text"}'), '1/3/text/symbol/none');
+      assert.equal(app.rename('{}'), '0/2//symbol/none');
+      assert.equal(app.rename('null'), '-');
+    JS
+  end
+
   def test_boolean_reflection_uses_the_concrete_class
     check(<<~'APP', 'identify', <<~'JS')
       require 'json'
