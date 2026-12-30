@@ -690,6 +690,7 @@ impl Schema {
             }
         }
         *ty = ty.union(incoming);
+        if incoming == Types::HASH { next.hash_fields.entry(name.to_owned()).or_insert_with(|| Some(BTreeMap::new())); }
         if let Some(items) = element {
             match next.array_fields.insert(name.to_owned(), items) {
                 Some(prior) if prior != items => return Err("collector changes array element layout".into()),

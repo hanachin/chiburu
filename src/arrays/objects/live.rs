@@ -322,10 +322,12 @@ pub(crate) fn field(m: &mut Machine, receiver: Value, name: &str, write: Option<
             .or_else(|| m.native_frame.as_ref().map(|f| f.first_local))
             .or_else(|| m.stack.last()?.frame.local().ok()).unwrap_or(m.state.next_id);
         if let Value::Local(id) = value {
-            if ty.contains(Types::HASH) && crate::runtime_hashes::empty_collector(&m.state, id)
-                && !m.state.frozen.contains(&id)
-                && id >= first
+            if crate::runtime_hashes::empty_collector(&m.state, id) && !m.state.frozen.contains(&id)
+                && id >= first && (ty.contains(Types::HASH) || *ty == Types::NIL)
             {
+                if *ty == Types::NIL {
+                    tree::Schema::include_write(m, &receiver, reference, &layout, name, Types::HASH, &value, None)?;
+                }
                 let (event, hash) = crate::runtime_hashes::collection_slot(m, Types::HASH, Some(tree::field_hash_domain(&layout, name)));
                 tree::annotate(m, &hash, reference, Types::HASH, name);
                 m.state.runtime_hashes.insert(id, hash.clone());

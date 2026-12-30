@@ -438,6 +438,36 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_lazy_dictionary_on_a_loop_object_starts_as_nil
+    check(<<~'APP', 'pick', <<~'JS')
+      require 'strscan'
+      class Part
+        def initialize
+          @options = nil
+        end
+        def options
+          @options ||= {}
+        end
+      end
+      Chiburu.export(:pick) do |text|
+        rows = []
+        scan = StringScanner.new(text)
+        until scan.eos?
+          previous = rows.last
+          previous.options[:tail] = "!" if previous
+          rows << Part.new
+          scan.getch
+        end
+        first = rows.first
+        first ? first.options[:tail].to_s : "-"
+      end
+    APP
+      assert.equal(app.pick(""), "-");
+      assert.equal(app.pick("a"), "");
+      assert.equal(app.pick("a雪"), "!");
+    JS
+  end
+
   def test_tree_collector_recurses_into_the_just_appended_node
     check(<<~'APP', 'parse', <<~'JS')
       require 'strscan'
