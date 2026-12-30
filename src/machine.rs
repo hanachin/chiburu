@@ -1452,7 +1452,10 @@ impl Machine {
             });
         }
         if matches!(&receiver, Value::Dynamic { types: crate::expr::Types::BOOL, .. }) {
-            let mut concrete = name == "respond_to?" && keywords.is_empty();
+            // Both singleton classes share a Boolean representation. A
+            // class object or an exact-class comparison needs the actual
+            // singleton, even when neither class overrides the method.
+            let mut concrete = matches!(name, "respond_to?" | "class" | "instance_of?") && keywords.is_empty();
             concrete |= ["TrueClass", "FalseClass"].iter().any(|owner| {
                 match self.world.lookup(owner, name, implicit, true, false, None) {
                     Ok(Some((rid, _, entry))) => self.world.snapshot["core_methods"][&entry].as_u64() != Some(rid),

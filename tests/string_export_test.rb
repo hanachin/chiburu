@@ -5,6 +5,22 @@ require 'tmpdir'
 require_relative '../validation/rack_release'
 
 class StringExportTest < Minitest::Test
+  def test_boolean_reflection_uses_the_concrete_class
+    check(<<~'APP', 'identify', <<~'JS')
+      require 'json'
+      Chiburu.export(:identify) do |text|
+        item = JSON.parse(text)
+        "#{item.class}:#{item.instance_of?(TrueClass)}"
+      end
+    APP
+      assert.equal(app.identify("false"), "FalseClass:false");
+      assert.equal(app.identify("true"), "TrueClass:true");
+      assert.equal(app.identify("null"), "NilClass:false");
+      assert.equal(app.identify("1"), "Integer:false");
+      assert.equal(app.identify("[]"), "Array:false");
+    JS
+  end
+
   def test_custom_exception_initializer_preserves_identity_fields_and_message
     check(<<~'APP', 'explain', <<~'JS')
       class Problem < StandardError
