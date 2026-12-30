@@ -3971,6 +3971,27 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_loop_preserves_fresh_string_keys_created_inside_a_nested_block
+    check(<<~'APP', 'fold_keys', <<~'JS')
+      require 'strscan'
+      Chiburu.export(:fold_keys) do |text|
+        s = StringScanner.new(text)
+        output = ""
+        until s.eos?
+          line = s.scan(/[^;]+;?/) || s.getch
+          keys = {}
+          line.scan(/(.)([0-9])/).each { |key, value| keys[key.downcase] = value }
+          output = output + (keys.delete("a") || "-")
+        end
+        output
+      end
+    APP
+      assert.equal(app.fold_keys(""), "");
+      assert.equal(app.fold_keys("A1;b2;A3a4"), "1-4");
+      assert.equal(app.fold_keys("雪1A5;A8;"), "58");
+    JS
+  end
+
   def test_delete_uses_the_live_hash_across_scanner_iterations
     check(<<~'APP', 'consume', <<~'JS')
       require 'strscan'

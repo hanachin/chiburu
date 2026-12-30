@@ -935,7 +935,14 @@ fn iteration(
                     if matches!(&arena.nodes[id.0 as usize], Expr::Apply { op: PureOp::ToString, args }
                         if expr::types(&args[0]).is_some_and(|ty| ty.subset(Types::NIL.union(Types::BOOL))))
                     { return false; }
-                    if arena.scopes.get(id) != Some(&parameter) { return true; }
+                    // An inner callback may have a separate parameter or
+                    // none at all. A new owned result whose expression is
+                    // absent from every edge is private to this iteration.
+                    // Keep borrowed values and pre-existing aliases.
+                    if arena.scopes.get(id) != Some(&parameter) {
+                        return sources.contains(id)
+                            || !crate::return_region::private_string(&arena, value, parameter.0 as usize, &[], 0);
+                    }
                     // A saved read has a local name, like a Hash slot. Its
                     // String is already shared through the row.
                     match &arena.nodes[id.0 as usize] {
