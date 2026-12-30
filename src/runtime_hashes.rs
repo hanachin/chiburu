@@ -407,16 +407,25 @@ fn read_type(
     })
 }
 
+// $to_s returns an immutable singleton for nil and both Boolean
+// values. They have no mutable caller state to carry across an iterator.
+fn singleton_text(arena: &Expressions, id: crate::ids::ExprId) -> bool {
+    matches!(&arena.nodes[id.0 as usize], Expr::Apply { op: PureOp::ToString, args }
+        if matches!(args.as_slice(), [arg] if expr::types(arg)
+            .is_some_and(|types| types.subset(Types::NIL.union(Types::BOOL)))))
+}
+
 pub(crate) fn mark_escape(m: &mut Machine, value: &Value) {
     if let Value::Dynamic { id, types } = value {
         if !types.contains(Types::BYTES) {
             return;
         }
         m.expressions.borrow_mut().note_string_escape(value);
-        // A frozen saved literal is already reachable from the image and
-        // cannot acquire a new mutable version on this path.
-        if m.expressions.borrow().saved_strings.contains(id)
-            && crate::string_mutability::definitely_frozen(&m.expressions.borrow(), value, &m.state, 64)
+        // These headers are already reachable and cannot acquire a new
+        // mutable version. Preserve the arena escape fact for aliases.
+        let arena = m.expressions.borrow();
+        if singleton_text(&arena, *id) || arena.saved_strings.contains(id)
+            && crate::string_mutability::definitely_frozen(&arena, value, &m.state, 64)
         {
             return;
         }
@@ -1376,6 +1385,7 @@ fn check_string_value(m: &Machine, hash: &Value, value: &Value) -> Result<(), Fa
         let Value::Dynamic { id, .. } = source else { break };
         match &arena.nodes[id.0 as usize] {
             Expr::KnownBytes { value, .. } | Expr::Snapshot { value, .. } => source = value,
+            _ if source == value && singleton_text(&arena, *id) => return Ok(()),
             Expr::HashReadSlot { .. } | Expr::HandlerValue { shared_heap_read: true, .. } => {
                 carried = true;
                 break;

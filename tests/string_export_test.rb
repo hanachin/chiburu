@@ -5,6 +5,32 @@ require 'tmpdir'
 require_relative '../validation/rack_release'
 
 class StringExportTest < Minitest::Test
+  def test_store_singleton_texts_while_rewriting_a_runtime_dictionary
+    check(<<~'APP', 'normalize', <<~'JS')
+      require 'json'
+      Chiburu.export(:normalize) do |text|
+        table = JSON.parse(text)
+        if Hash === table
+          table.keys.each do |key|
+            item = table.delete(key)
+            table[key.to_sym] = item.to_s if String === key
+          end
+          value = table[:x]
+          String === value ? value + (value.frozen? ? " frozen" : " mutable") : "-"
+        else
+          "-"
+        end
+      end
+    APP
+      assert.equal(app.normalize('{"x":true}'), 'true frozen');
+      assert.equal(app.normalize('{"x":false}'), 'false frozen');
+      assert.equal(app.normalize('{"x":null}'), ' frozen');
+      assert.equal(app.normalize('{"x":123}'), '123 mutable');
+      assert.equal(app.normalize('{"x":"雪"}'), '雪 mutable');
+      assert.equal(app.normalize('{}'), '-');
+    JS
+  end
+
   def test_decoded_hash_key_changes_preserve_aliases_and_prior_key_snapshots
     check(<<~'APP', 'rename', <<~'JS')
       require 'json'
