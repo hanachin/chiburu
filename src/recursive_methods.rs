@@ -2029,12 +2029,18 @@ fn learned_environment(m: &mut Machine, call: &Call) -> Result<Option<Invocation
 // is only a scheduling hint. The full signature still has to match.
 fn queued_tree_call(m: &Machine, call: &Call) -> bool {
     let Some(frame) = &m.native_frame else { return false };
-    if !frame.projection.as_ref().is_some_and(|(formal, _)| formal.is_root(&call.receiver)) {
-        return false;
-    }
+    let Some((formal, projection)) = &frame.projection else { return false };
+    if !formal.is_root(&call.receiver) { return false; }
     let registry = m.recursive_methods.borrow();
-    registry.solving && registry.functions.iter().rev().take_while(|f| f.id > frame.function).any(|f|
-        f.rid == call.rid && f.entry == call.entry && f.passes == 0 && f.projection.is_some()
+    if !registry.solving { return false; }
+    // An outlined helper has no suspended Ruby caller on its own stack.
+    // A call back to the owner of its borrowed frame closes the same
+    // cycle even after that owner has completed a provisional round.
+    let owner = projection.graph.saved.as_ref().is_some_and(|s| s.record == call.rid)
+        && registry.functions[frame.function].rid != call.rid;
+    registry.functions.iter().rev().take_while(|f| owner || f.id > frame.function).any(|f|
+        f.rid == call.rid && f.entry == call.entry && f.projection.is_some()
+            && (f.passes == 0 || owner && f.body.is_none())
             && !f.environment && f.kinds.iter().any(|k| matches!(k, Kind::RuntimeInstance(..))))
 }
 

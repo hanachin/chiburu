@@ -2252,7 +2252,8 @@ class StringExportTest < Minitest::Test
         def descend(node)
           child = node.children.last
           inner = in_node(node) { child ? descend(child) : "" }
-          @current.children.empty? ? "!" : inner + @options[:label]
+          more = child ? visit(child, "p") : ""
+          @current.children.empty? ? "!" : inner + @options[:label] + more
         end
         def in_node(node)
           @stack.push(@current)
@@ -2281,8 +2282,8 @@ class StringExportTest < Minitest::Test
       end
     APP
       assert.equal(app.visit(""), "");
-      assert.equal(app.visit("+"), "x...x..yx.yyxyyy");
-      assert.equal(app.visit("++"), "x...x..yx.yyxyyy");
+      assert.equal(app.visit("+"), "x...x..yx.yypxyypyp.py");
+      assert.equal(app.visit("++"), "x...x..yx.yypxyypyp.py");
       assert.equal(app.visit("a++a"), "x");
     JS
   end
