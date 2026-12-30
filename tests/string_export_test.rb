@@ -2047,6 +2047,55 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_recursive_projection_returns_a_symbol_or_nil
+    check(<<~'APP', 'visit', <<~'JS')
+      require 'strscan'
+      class Tree
+        attr_reader :children
+        def initialize
+          @children = []
+        end
+      end
+      class Walker
+        def initialize
+          @stack = []
+          @current = nil
+          @prefix = ""
+        end
+        def visit(node, prefix)
+          @stack.push([@current, @prefix])
+          @current, @prefix = node, prefix
+          child = @current.children.last
+          text = child ? visit(child, prefix + ".") : (@prefix == "x" ? nil : :found)
+          @current, @prefix = *@stack.pop
+          text
+        end
+      end
+      Chiburu.export(:visit) do |text|
+        roots = []
+        scan = StringScanner.new(text)
+        until scan.eos?
+          n = Tree.new
+          roots << n
+          if scan.getch == "+"
+            c = Tree.new
+            n.children << c
+            c.children << Tree.new
+          end
+        end
+        node = roots.last
+        result = node && Walker.new.visit(node, "x")
+        result == :found ? "ok" : "none"
+      end
+    APP
+      assert.equal(app.visit(""), "none");
+      assert.equal(app.visit("-"), "none");
+      assert.equal(app.visit("+"), "ok");
+      assert.equal(app.visit("+-"), "none");
+      assert.equal(app.visit("++"), "ok");
+    JS
+  end
+
   def test_recursive_row_append_keeps_string_aliases
     check(<<~'APP', 'grow', <<~'JS')
       require 'strscan'

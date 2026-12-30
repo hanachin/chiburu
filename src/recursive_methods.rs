@@ -662,6 +662,14 @@ pub(crate) struct RejectedProjection {
 }
 
 impl Function {
+    // Projected recursion cannot assume one exact object on every
+    // return. A Symbol has a runtime value and can share the result
+    // channel with nil, including a status returned by catch.
+    pub(crate) fn opaque_return(&self, value: &Value) -> bool {
+        crate::native_results::opaque(value)
+            && !(self.projection.is_some() && !self.environment && matches!(value, Value::Symbol(_)))
+    }
+
     pub(crate) fn whole_source(&self, record: u64) -> bool {
         self.rid == record && self.assignment.is_none()
     }
@@ -4123,7 +4131,7 @@ fn analyze_body(
                     if !summary.normal_causes.contains(&cause_writes) {
                         summary.normal_causes.push(cause_writes);
                     }
-                    let opaque = crate::native_results::opaque(value);
+                    let opaque = f.opaque_return(value);
                     let projected_array = crate::native_results::is_projected_array(value);
                     let exact = if projected_array || crate::native_results::is_projected_object(value) {
                         Some(crate::native_results::Exact::Constant(value.clone()))
@@ -4139,7 +4147,9 @@ fn analyze_body(
                     }
                     summary.exact.observe(exact);
                     summary.exact.validate()?;
-                    let types = if opaque { Types::NIL } else {
+                    let types = if opaque { Types::NIL } else if matches!(value, Value::Symbol(_)) {
+                        Types::SYMBOL
+                    } else {
                         expr::types(value).ok_or("recursive result needs a native representation")?
                     };
                     if summary.types == 0 && matches!(value, Value::Nil | Value::Bool(_) | Value::Integer(_)) {
