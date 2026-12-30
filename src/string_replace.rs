@@ -283,6 +283,11 @@ pub(crate) enum ProjectedWrites {
 fn ordered_row_string(arena: &expr::Expressions, target: &Value, first: usize) -> bool {
     let Value::Dynamic { id, types } = target else { return false };
     if *types != Types::BYTES || !arena.mutable_string_content(target) { return false; }
+    // A Hash iterator binds the original value once per yield. A key
+    // may be a frozen copy and never authorizes this write.
+    if let Some(pair) = arena.hash_pair_origin(target, 1) {
+        return pair.0 as usize >= first;
+    }
     let Some(expr::Expr::Snapshot { value: Value::Dynamic { id: read, .. }, frozen: false, .. })
         = arena.nodes.get(id.0 as usize) else { return false };
     (read.0 as usize) >= first && matches!(arena.nodes.get(read.0 as usize),
@@ -466,6 +471,21 @@ mod tests {
             let refusal = projected_field_write(&plan, 2, std::slice::from_ref(&argument), &[], policy, |_| None);
             assert_eq!(refusal.is_none(), allowed);
         }
+    }
+
+    #[test]
+    fn a_recursive_hash_iteration_can_append_to_its_value_but_not_its_key() {
+        let mut arena = expr::Expressions::default();
+        let pair = arena.fresh(expr::Expr::HashPairParameter {
+            values: Types::OPTIONAL_BYTES, keys: Types::BYTES, ascii_keys: None,
+        }, Types::ARRAY);
+        let key = arena.apply(expr::PureOp::ArrayAt, vec![pair.clone(), Value::int(0)], Types::BYTES);
+        let value = arena.apply(expr::PureOp::ArrayAt, vec![pair, Value::int(1)], Types::BYTES);
+        assert!(!ordered_row_string(&arena, &value, 0));
+        arena.shared_string_writes = true;
+        assert!(!ordered_row_string(&arena, &key, 0));
+        assert!(ordered_row_string(&arena, &value, 0));
+        assert!(!ordered_row_string(&arena, &value, 1));
     }
 
     #[test]
