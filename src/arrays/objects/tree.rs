@@ -53,7 +53,7 @@ impl Variants {
 // Use correlations only for heterogeneous payload columns. A constructor
 // or later write must establish the same correlation on every alias.
 fn mixed(ty: Types) -> bool {
-    ty.contains(Types::ARRAY) && ty.contains(Types::BYTES)
+    ty.contains(Types::ARRAY.union(Types::SYMBOL)) && ty.contains(Types::BYTES)
 }
 
 // A mixed payload is guarded by its constructor tag. write_permitted
@@ -691,7 +691,7 @@ impl Schema {
             // its row. Keep nil in the write contract even if no producer
             // exits with nil. Reaching definitions describe the actual
             // value before the clear, including on early exits.
-            let ty = if mixed(ty) { ty.union(Types::NIL) } else { ty };
+            let ty = if mixed(ty) && ty.contains(Types::ARRAY) { ty.union(Types::NIL) } else { ty };
             let key = FieldKey::ivar(&class, &name);
             let encoding = self.encodings.get(&name).copied().flatten();
             (name, Field::Column { key, source: None, ty, encoding, bound: None })
@@ -913,7 +913,10 @@ pub(crate) fn pack(m: &mut Machine, array: &Value, item: &Value, allocations: &m
         return Err("collector instance changes layout".into());
     }
     let extra = node.ivars.keys().any(|name| !object.fields.iter().any(|(key, _)| key == name));
-    if m.source_loop.is_some() || extra || node.ivars.values().any(|v|
+    let new_symbol = layout.symbol_fields.iter().any(|(name, known)| matches!(
+        (known, node.ivars.get(name)), (Some(symbols), Some(Value::Symbol(value))) if !symbols.contains(value)
+    ));
+    if m.source_loop.is_some() || extra || new_symbol || node.ivars.values().any(|v|
         matches!(v, Value::Local(id) if m.state.runtime_hashes.contains_key(id)))
     {
         if let Some(proposal) = Schema::broaden(m, reference, &item, first, object)? {
@@ -1020,7 +1023,9 @@ pub(crate) fn pack(m: &mut Machine, array: &Value, item: &Value, allocations: &m
             };
         }
         if let Some(Some(symbols)) = layout.symbol_fields.get(name) {
-            if !matches!(&value, Value::Symbol(key) if symbols.contains(key)) && value != Value::Nil {
+            if scalar(&value).is_some_and(|ty| ty.contains(Types::SYMBOL))
+                && !matches!(&value, Value::Symbol(key) if symbols.contains(key))
+            {
                 return Err("collector changes its Symbol domain".into());
             }
         }

@@ -53,6 +53,42 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_tree_collector_symbol_guard_distinguishes_symbol_and_string_payloads
+    check(<<~'APP', 'pick', <<~'JS')
+      require 'strscan'
+      class Entry
+        attr_reader :kind, :payload
+        def initialize(kind, payload)
+          @kind = kind
+          @payload = payload
+        end
+      end
+      Chiburu.export(:pick) do |text|
+        items = []
+        scan = StringScanner.new(text)
+        until scan.eos?
+          item = items.last
+          if item && item.kind == :word
+            item.payload << "!"
+          end
+          ch = scan.getch || ""
+          if ch == "-"
+            items << Entry.new(:separator, :dash)
+          else
+            items << Entry.new(:word, ch)
+          end
+        end
+        first = items.first
+        first && first.kind == :word ? first.payload.to_s : "-"
+      end
+    APP
+      assert.equal(app.pick(""), "-");
+      assert.equal(app.pick("-a"), "-");
+      assert.equal(app.pick("a-"), "a!");
+      assert.equal(app.pick("雪猫"), "雪!");
+    JS
+  end
+
   def test_tree_collector_recurses_into_the_just_appended_node
     check(<<~'APP', 'parse', <<~'JS')
       require 'strscan'
