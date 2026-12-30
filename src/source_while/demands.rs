@@ -17,7 +17,35 @@ struct Evidence {
     cursors: BTreeSet<Owner>,
     strings: BTreeSet<u64>,
     fields: BTreeSet<(Owner, String)>,
+    // Only integer widening thresholds, never a caller's concrete value.
+    ranges: BTreeMap<(Owner, String), Thresholds>,
     collections: Vec<(Owner, crate::host_each::CollectionHint)>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Thresholds {
+    lower: Option<i64>,
+    upper: Option<i64>,
+}
+
+impl Thresholds {
+    fn observe(&mut self, prior: (i64, i64), next: (i64, i64)) {
+        if next.0 < prior.0 {
+            let bound = if next.0 < i64::from(i32::MIN) { crate::integer_limits::MINIMUM as i64 }
+                else { i64::from(i32::MIN) };
+            self.lower = Some(self.lower.map_or(bound, |x| x.min(bound)));
+        }
+        if next.1 > prior.1 {
+            let bound = if next.1 > i64::from(i32::MAX) { crate::integer_limits::MAXIMUM as i64 }
+                else { i64::from(i32::MAX) };
+            self.upper = Some(self.upper.map_or(bound, |x| x.max(bound)));
+        }
+    }
+
+    fn extend(self, current: &mut (i64, i64)) {
+        if let Some(lo) = self.lower { current.0 = current.0.min(lo); }
+        if let Some(hi) = self.upper { current.1 = current.1.max(hi); }
+    }
 }
 
 // No Local, expression, row or frame identifier survives the activation.
@@ -71,12 +99,31 @@ impl Demands {
         }
     }
 
-    pub(super) fn widening(&mut self, rid: u64, header: usize, slots: &[usize],
-        prior: &[super::Operand], next: &[super::Operand])
+    pub(super) fn widening(&mut self, m: &Machine, rid: u64, header: usize, slots: &[usize],
+        fields: &[Location], prior: &[super::Operand], next: &[super::Operand])
     {
         let Some(hints) = self.0.get_mut(&(rid, header)) else { return };
         for (&register, (a, b)) in slots.iter().zip(prior.iter().zip(next)) {
             if a != b { hints.carried.set_bit(register as u64, true); }
+        }
+        for (field, (a, b)) in fields.iter().zip(prior.iter().zip(next).skip(slots.len())) {
+            if a.types != Types::INT || b.types != Types::INT || a.integer == b.integer { continue; }
+            if let (Location::Ivar(id, key), Some(from), Some(to)) = (field, a.integer, b.integer) {
+                if let Some(owner) = Owner::locate(m, *id) {
+                    hints.ranges.entry((owner, key.clone())).or_default().observe(from, to);
+                }
+            }
+        }
+    }
+
+    pub(super) fn extend_integer(&self, m: &Machine, rid: u64, header: usize, field: &Location,
+        current: &mut super::Operand)
+    {
+        if current.types != Types::INT { return; }
+        let Some(hints) = self.0.get(&(rid, header)) else { return };
+        let (Location::Ivar(id, key), Some(bounds)) = (field, current.integer.as_mut()) else { return };
+        if let Some(owner) = Owner::locate(m, *id) {
+            if let Some(hint) = hints.ranges.get(&(owner, key.clone())) { hint.extend(bounds); }
         }
     }
 
@@ -165,6 +212,21 @@ impl Demands {
 mod tests {
     use super::*;
     use crate::{machine::Call, world::World};
+
+    #[test]
+    fn replay_widens_only_moving_endpoints_and_never_narrows_a_new_input() {
+        let mut range = Thresholds::default();
+        range.observe((0, 0), (0, 42));
+        let mut incoming = (-6, 3);
+        range.extend(&mut incoming);
+        assert_eq!(incoming, (-6, i64::from(i32::MAX)));
+        let mut wide = (1, crate::integer_limits::MAXIMUM as i64);
+        range.extend(&mut wide);
+        assert_eq!(wide, (1, crate::integer_limits::MAXIMUM as i64));
+        range.observe((0, 0), (-1, crate::integer_limits::MAXIMUM as i64));
+        range.extend(&mut incoming);
+        assert_eq!(incoming, (i64::from(i32::MIN), crate::integer_limits::MAXIMUM as i64));
+    }
 
     #[test]
     fn only_prioritize_replayed_slots_when_the_current_loop_can_suspend_them() {

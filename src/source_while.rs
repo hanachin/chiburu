@@ -773,7 +773,7 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                 continue;
             }
             Attempt::Discover(extra, changes, escapes) => {
-                if !seeded && effort >= 1024 && m.native_frame.is_some() {
+                if !seeded && m.native_frame.is_some() {
                     m.recursive_methods.borrow_mut().loop_demands.observe(m, rid, header, &extra, &changes);
                 }
                 // Re-run with all newly observed locations at once, including
@@ -805,7 +805,13 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                 state = m.state.clone();
                 for location in extra {
                     let value = m.resolve(&location.read(&state)?);
-                    types.push(Operand::from_value(m, &value).ok_or("loop location domain")?);
+                    let mut domain = Operand::from_value(m, &value).ok_or("loop location domain")?;
+                    if seeded {
+                        // Start from a superset of this call's actual entry
+                        // domain. Every backedge is still checked below.
+                        m.recursive_methods.borrow().loop_demands.extend_integer(m, rid, header, &location, &mut domain);
+                    }
+                    types.push(domain);
                     initial.push(value);
                     fields.push(location);
                 }
@@ -821,7 +827,7 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
         // even when the register types themselves are already stable.
         let registers_stable = incoming == types;
         if !registers_stable && m.native_frame.is_some() {
-            m.recursive_methods.borrow_mut().loop_demands.widening(rid, header, &slots, &types, &incoming);
+            m.recursive_methods.borrow_mut().loop_demands.widening(m, rid, header, &slots, &fields, &types, &incoming);
         }
         let mut fields_stable = true;
         if !new_trees.is_empty() && (!registers_stable || !header_fields.is_empty()) {
