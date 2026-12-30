@@ -328,6 +328,8 @@ impl Regions {
         self.keys = Some(Rc::new(keys.iter().map(|(key, types)| {
             let children = if collectors.is_some_and(|set| set.contains(key)) {
                 Self::partitioned_collector()
+            } else if types.contains(Types::ARRAY) && !types.contains(Types::HASH) {
+                Self::writable_array(Types::OPTIONAL_BYTES)
             } else { self.tail() };
             (key.clone(), Indexed { types: *types, children })
         }).collect()));

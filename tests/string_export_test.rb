@@ -255,6 +255,30 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_tree_options_contain_lists_of_strings
+    check(<<~'APP', 'pick', <<~'JS')
+      require 'strscan'
+      class Row
+        attr_reader :options
+        def initialize(key)
+          @options = {parts: [key], name: key}
+        end
+      end
+      Chiburu.export(:pick) do |text|
+        scan = StringScanner.new(text)
+        items = []
+        until scan.eos?
+          items << Row.new(scan.getch || "")
+        end
+        row = items.last
+        row ? row.options[:parts].join + row.options[:name].to_s : "-"
+      end
+    APP
+      assert.equal(app.pick(""), "-");
+      assert.equal(app.pick("a雪"), "雪雪");
+    JS
+  end
+
   def test_tree_collector_recurses_into_the_just_appended_node
     check(<<~'APP', 'parse', <<~'JS')
       require 'strscan'

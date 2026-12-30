@@ -305,6 +305,7 @@ impl Schema {
                                 runtime_hashes::indexed_key(&m.expressions.borrow(), key)?,
                                 match state.resolve_alias(val) {
                                     Value::Local(child) if state.heap.get(child)?.kind == "Hash" => Types::HASH,
+                                    Value::Local(child) if state.heap.get(child)?.kind == "Array" => Types::ARRAY,
                                     value => scalar(value)?,
                                 },
                             ))).collect::<Option<BTreeMap<_, _>>>();
@@ -803,15 +804,19 @@ pub(crate) fn iterator_string_map(arena: &expr::Expressions, hash: &Value) -> bo
 }
 
 // Only a closed record whose constructors explicitly include a nested
-// Hash may load one. Ordinary scalar dictionaries retain their old domain.
+// collection may load one. Ordinary scalar dictionaries retain their old domain.
 pub(super) fn field_hash_domain(layout: &Layout, name: &str) -> Types {
     if layout.string_maps.contains(name) { return Types::OPTIONAL_BYTES; }
-    if matches!(layout.hash_fields.get(name), Some(Some(entries))
-        if indexed(entries) && entries.values().any(|ty| ty.contains(Types::HASH))) {
-        hash_domain().union(Types::HASH)
-    } else {
-        hash_domain()
+    let mut domain = hash_domain();
+    if let Some(Some(entries)) = layout.hash_fields.get(name) {
+        if indexed(entries) {
+            for ty in entries.values() {
+                if ty.contains(Types::HASH) { domain = domain.union(Types::HASH); }
+                if ty.contains(Types::ARRAY) { domain = domain.union(Types::ARRAY); }
+            }
+        }
     }
+    domain
 }
 
 pub(super) fn annotate(m: &Machine, value: &Value, reference: live::Shape, ty: Types, name: &str) {
@@ -931,12 +936,18 @@ pub(crate) fn pack_dictionary(m: &mut Machine, id: u64, first: u64,
 pub(super) fn pack_strings(m: &mut Machine, child: u64, reference: live::Shape,
     name: &str, allocations: &mut Vec<Allocation>,
 ) -> R<Value> {
+    let array = pack_string_items(m, child, allocations)?;
+    annotate(m, &array, reference, Types::ARRAY, name);
+    Ok(array)
+}
+
+fn pack_string_items(m: &mut Machine, child: u64, allocations: &mut Vec<Allocation>) -> R<Value> {
     let o = m.state.heap[&child].clone();
     if m.state.runtime_arrays.contains_key(&child) {
         return Err("collector requires an unshared String array".into());
     }
     let (event, array) = collection_slot(m, Types::ARRAY, Some(Types::OPTIONAL_BYTES));
-    annotate(m, &array, reference, Types::ARRAY, name);
+    m.expressions.borrow_mut().set_heap_regions(&array, Regions::writable_array(Types::OPTIONAL_BYTES));
     let mut items = Vec::with_capacity(o.data.len());
     for raw in &o.data {
         let item = m.resolve(raw);
@@ -1045,6 +1056,19 @@ pub(crate) fn pack(m: &mut Machine, array: &Value, item: &Value, allocations: &m
                     let mut pairs = Vec::new();
                     for (key, v) in &o.pairs {
                         let value = match m.resolve(v) {
+                            Value::Local(id) if domain.contains(Types::ARRAY)
+                                && m.state.heap.get(&id).is_some_and(|o| o.kind == "Array" && o.class == "Array"
+                                    && o.ivars.is_empty() && o.site.is_empty()) =>
+                            {
+                                if let Some(array) = m.state.runtime_arrays.get(&id) {
+                                    array.clone()
+                                } else {
+                                    if id < first || m.state.frozen.contains(&id) || m.state.escaped_arrays.contains(&id) {
+                                        return Err("record needs a fresh list".into());
+                                    }
+                                    pack_string_items(m, id, allocations)?
+                                }
+                            }
                             Value::Local(id) if domain.contains(Types::HASH) => {
                                 let (_, regions) = runtime_hashes::hash_indexed(m, &hash, key)
                                     .ok_or("nested dictionary requires a known key")?;
