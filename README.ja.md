@@ -101,8 +101,11 @@ ruby examples/wani/check_attributes.rb /path/to/kramdown/lib /path/to/rexml/lib
 
 [再帰するブロックの差分テスト](examples/wani/check_blockquotes.rb)では、CRuby と Wasm の両方で Kramdown の空行・引用・インデント付きコードブロックのパーサーを使います。既定では構文木を、`--html` を付けるとその木から WANI の `SafeHTML#render` が生成した HTML を比較します。どちらもインライン構文の解析は省きます。
 
+[定義の差分テスト](examples/wani/check_definitions.rb)では、脚注・リンク・略語の定義と段落を組み合わせ、インライン解析前のブロックの種類、値、子の並びを CRuby と比較します。脚注内に別の定義がある場合も含みます。
+
 ```sh
 ruby examples/wani/check_blockquotes.rb --html /path/to/wani/lib /path/to/kramdown/lib /path/to/kramdown-parser-gfm/lib /path/to/rexml/lib /path/to/rouge/lib
+ruby examples/wani/check_definitions.rb /path/to/kramdown/lib /path/to/rexml/lib
 ```
 
 `examples/wani/build/app/static/release/` の `app.mjs` と `app.wasm` を同じディレクトリで配信します。ブラウザーの ES モジュールから次のように呼べます。

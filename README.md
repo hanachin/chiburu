@@ -100,8 +100,11 @@ ruby examples/wani/check_attributes.rb /path/to/kramdown/lib /path/to/rexml/lib
 
 The [recursive block check](examples/wani/check_blockquotes.rb) runs Kramdown’s blank line, blockquote and indented code block parsers on both CRuby and Wasm. It compares the block trees by default. With `--html` it compares the HTML that WANI’s `SafeHTML#render` produces from those trees. Both checks skip inline parsing.
 
+The [definition check](examples/wani/check_definitions.rb) combines footnotes, links, abbreviations and paragraphs. It compares block types, values and children before inline parsing, including definitions nested inside footnotes.
+
 ```sh
 ruby examples/wani/check_blockquotes.rb --html /path/to/wani/lib /path/to/kramdown/lib /path/to/kramdown-parser-gfm/lib /path/to/rexml/lib /path/to/rouge/lib
+ruby examples/wani/check_definitions.rb /path/to/kramdown/lib /path/to/rexml/lib
 ```
 
 Serve `app.mjs` and `app.wasm` from `examples/wani/build/app/static/release/` together. Call the function from a browser ES module.
