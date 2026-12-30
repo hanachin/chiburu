@@ -543,33 +543,37 @@ impl Schema {
     // A reference to a record can outlive the constructor that supplied
     // its first keys. Replay the owning allocation with the new key and
     // value domain, just as for an ivar first written through a row.
-    pub(crate) fn include_record_store(m: &Machine, hash: &Value, key: &Value, incoming: Types) -> R<()> {
-        if !incoming.subset(hash_domain()) { return Ok(()); }
+    pub(crate) fn include_record_store(m: &Machine, hash: &Value, key: &Value, incoming: Types) -> R<bool> {
+        if !incoming.subset(hash_domain()) { return Ok(false); }
         let arena = m.expressions.borrow();
-        let Some(key) = runtime_hashes::indexed_key(&arena, key) else { return Ok(()) };
+        let Some(key) = runtime_hashes::indexed_key(&arena, key) else { return Ok(false) };
         let mut current = hash;
         while let Value::Dynamic { id, .. } = current {
             match &arena.nodes[id.0 as usize] {
                 Expr::Snapshot { value, .. } => current = value,
                 Expr::LoadField { row, field: FieldKey::Ivar { name, .. }, .. } => {
-                    let Some(shape) = live::shape(&arena, row) else { return Ok(()) };
+                    let Some(shape) = live::shape(&arena, row) else { return Ok(false) };
                     let layout = &arena.object_rows[&shape.rows];
                     if shape.member != 0 || layout.objects.len() != 1 || layout.string_maps.contains(name.as_ref()) {
-                        return Ok(());
+                        return Ok(false);
                     }
-                    let Some(Some(entries)) = layout.hash_fields.get(name.as_ref()) else { return Ok(()) };
+                    let Some(Some(entries)) = layout.hash_fields.get(name.as_ref()) else { return Ok(false) };
                     if !indexed(entries) || entries.get(&key).is_some_and(|ty| incoming.subset(*ty)) {
-                        return Ok(());
+                        return Ok(false);
                     }
                     let mut next = Self::from_layout(layout)?;
                     merge_keys(&mut next.hash_fields, name, &Some(BTreeMap::from([(key, incoming)])));
                     let root = Value::Dynamic { id: shape.rows, types: Types::ARRAY };
-                    return Err(Failure::NeedTreePromotion(root, Box::new(next)));
+                    // Continue only in a disposable discovery body. Every
+                    // successor is discarded and checked again under the
+                    // combined contract, including reads after this store.
+                    Discovery::propose(m, root, next)?;
+                    return Ok(true);
                 }
                 _ => break,
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     // The first pass observes loop exits. An intermediate assignment may
@@ -1057,6 +1061,26 @@ mod tests {
         assert!(matches!(parent.finish(Ok(())), Err(Failure::NeedTreePromotion(..))));
         nested.0.borrow_mut().suspend(4, root, schema("@a")).unwrap();
         assert!(matches!(parent.finish::<()>(Err(Failure::Budget("halt".into()))), Err(Failure::Budget(_))));
+    }
+
+    #[test]
+    fn record_stores_merge_keys_and_values_before_replaying_the_owner() {
+        let root = Value::Dynamic { id: ExprId(3), types: Types::ARRAY };
+        let batch = Discovery::default();
+        for (key, domain) in [(b'a', Types::INT), (b'b', Types::SYMBOL), (b'a', Types::BOOL)] {
+            let mut schema = Schema {
+                class: Some("Node".into()),
+                fields: BTreeMap::from([("@record".into(), Types::HASH)]),
+                ..Schema::default()
+            };
+            merge_keys(&mut schema.hash_fields, "@record", &Some(BTreeMap::from([(vec![255, key], domain)])));
+            batch.0.borrow_mut().suspend(4, root.clone(), Box::new(schema)).unwrap();
+        }
+        let Err(Failure::NeedTreePromotion(owner, combined)) = batch.finish(Ok(())) else { panic!() };
+        assert_eq!(owner, root);
+        let entries = combined.hash_fields["@record"].as_ref().unwrap();
+        assert_eq!(entries[&vec![255, b'a']], Types::NIL.union(Types::INT).union(Types::BOOL));
+        assert_eq!(entries[&vec![255, b'b']], Types::NIL.union(Types::SYMBOL));
     }
 
     #[test]

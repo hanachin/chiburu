@@ -522,8 +522,7 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
             !regions.accepts_hash_store(literal.as_deref(), types, arena.heap_regions(&stored))
         })
     };
-    if invalid_region {
-        crate::arrays::objects::tree::Schema::include_record_store(m, &hash, key, types)?;
+    if invalid_region && !crate::arrays::objects::tree::Schema::include_record_store(m, &hash, key, types)? {
         return Err(store_error(m, &stored, "fresh Hash write exceeds its allocation bounds"));
     }
     let slot = heap_strings::hash_class(&m.world, &m.world.owner(receiver, &m.state)?);
