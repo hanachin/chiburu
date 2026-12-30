@@ -2066,7 +2066,8 @@ class StringExportTest < Minitest::Test
           @stack.push([@current, @prefix])
           @current, @prefix = node, prefix
           child = @current.children.last
-          text = child ? visit(child, prefix + ".") : (@prefix == "x" ? nil : :found)
+          choose = lambda { |value| value == "x" ? nil : :found }
+          text = child ? visit(child, prefix + ".") : choose.call(@prefix)
           @current, @prefix = *@stack.pop
           text
         end

@@ -1273,7 +1273,12 @@ impl Machine {
                         // and a borrowed operand cannot cross this boundary.
                         let conversion = !forward && implicit && block == Value::Nil && keywords.is_empty()
                             && crate::conversions::kernel_conversion(name);
-                        let target = self.world.lookup(&owner, name, implicit, conversion, false, None)?;
+                        // A literal block already captures its lexical self. Constructing
+                        // a Proc does not inspect the receiver or bypass checks on calls
+                        // made from the block.
+                        let constructor = !forward && implicit && local_block && keywords.is_empty()
+                            && matches!(name, "proc" | "lambda");
+                        let target = self.world.lookup(&owner, name, implicit, conversion || constructor, false, None)?;
                         if target.is_none() && !forward && block == Value::Nil && !matches!(name, "string=" | "concat" | "<<")
                             && self.state.object(&receiver).is_ok_and(|obj| obj.kind == "StringScanner")
                         {
@@ -1287,6 +1292,10 @@ impl Machine {
                                     rid, receiver, args, closure: Value::Nil, block, entry: Some(entry), keywords, destination,
                                 }));
                             }
+                        } else if constructor {
+                            if let Some(step) = crate::proc_support::send(
+                                self, &receiver, &owner, name, &args, &block, implicit, destination,
+                            )? { return Ok(step); }
                         } else if conversion {
                             if let Some(step) = crate::conversions::send(
                                 self, &owner, name, &args, &keywords, implicit, destination,
