@@ -97,6 +97,38 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_yaml_safe_load_returns_bounded_ruby_values
+    check(<<~'APP', 'loadYaml', <<~'JS')
+      require 'chiburu/yaml'
+      require 'json'
+      Chiburu.export(:loadYaml) do |text|
+        JSON.generate(YAML.safe_load(text))
+      rescue Psych::AliasesNotEnabled
+        "alias"
+      rescue Psych::DisallowedClass
+        "disallowed"
+      rescue Psych::SyntaxError
+        "invalid"
+      end
+    APP
+      assert.equal(app.loadYaml(""), "null");
+      assert.equal(app.loadYaml("hellip: ..."), '{"hellip":"..."}');
+      assert.equal(app.loadYaml('{"9": 1, "2": 2, __proto__: 3}'), '{"9":1,"2":2,"__proto__":3}');
+      assert.equal(app.loadYaml("猫: [ON, off, 'yes', 010, -2, null, 雪]"), '{"猫":[true,false,"yes",8,-2,null,"雪"]}');
+      assert.equal(app.loadYaml("a: 1\na: 2"), '{"a":2}');
+      assert.equal(app.loadYaml("title: |\n  A\n  B\n"), JSON.stringify({title: "A\nB\n"}));
+      assert.equal(app.loadYaml("a: &x [1]\nb: *x"), "alias");
+      assert.equal(app.loadYaml("[12:30, !!str true]"), '[45000,"true"]');
+      for (const text of ["!ruby/object:X {}", "x: :name", "2026-12-30", "2026-12-30T00:00:00Z"]) {
+        assert.equal(app.loadYaml(text), "disallowed", text);
+      }
+      for (const text of ["a: [", "1: 2", "1.25", "1152921504606846976", "[".repeat(34) + "]".repeat(34)]) {
+        assert.equal(app.loadYaml(text), "invalid", text);
+      }
+      assert.equal(app.loadYaml("after: yes"), '{"after":true}');
+    JS
+  end
+
   def test_loop_header_after_scanner_initialization_owns_the_first_store
     check(<<~'APP', 'pick', <<~'JS')
       require 'strscan'

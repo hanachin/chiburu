@@ -679,6 +679,7 @@ if (Buffer.byteLength(compact) < Buffer.byteLength(source)) {
   jsFormatter = "babel-lexical";
 }
 fs.mkdirSync(destination, {recursive: true});
+source = adapters.precompiled + source;
 fs.writeFileSync(path.join(destination, "app.mjs"), source);
 fs.writeFileSync(path.join(destination, "app.wasm"), wasm);
 if (fs.existsSync(path.join(root, "THIRD_PARTY_LICENSE"))) {

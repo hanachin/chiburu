@@ -2,6 +2,39 @@
   "operations": [
     {
       "params": {
+        "text": {
+          "kind": "string"
+        }
+      },
+      "result": {
+        "kind": "result",
+        "args": [
+          {
+            "kind": "list",
+            "args": [
+              {
+                "kind": "u8"
+              }
+            ]
+          },
+          {
+            "kind": "string"
+          }
+        ]
+      },
+      "interface": "yaml",
+      "name": "safe-load",
+      "class": "Psych",
+      "ruby_name": "safe_load",
+      "module": "chiburu:yaml/yaml@0.1.0+typed-buffer-core-v2+59f4dd47a292d9fb5e4fcfda",
+      "adapter": "yaml.mjs",
+      "factory": "createYAMLService",
+      "binding": "yaml",
+      "async": false,
+      "codec": "value-tree"
+    },
+    {
+      "params": {
         "input": {
           "kind": "list",
           "args": [

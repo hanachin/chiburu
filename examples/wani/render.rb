@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'chiburu/yaml'
 require 'wani/core/parser'
 require 'kramdown/utils/string_scanner'
 require 'rouge'

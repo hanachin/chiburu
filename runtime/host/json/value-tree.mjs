@@ -68,7 +68,7 @@ export function encodeTree(value, storage) {
       for (const child of item) write(child, depth + 1);
     } else {
       if (typeof item !== 'object') throw Error('unsupported Host value');
-      const entries = Object.entries(item);
+      const entries = item instanceof Map ? [...item] : Object.entries(item);
       buffer[tag] = 7;
       writeLength(entries.length);
       for (const [key, child] of entries) {

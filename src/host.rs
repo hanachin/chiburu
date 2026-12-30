@@ -81,6 +81,7 @@ pub(crate) enum ReplyCodec {
     #[default]
     Wit,
     OptionalObject,
+    ValueTree,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -337,7 +338,7 @@ fn output(
         let optional_object = codec == ReplyCodec::OptionalObject;
         let mut kind = if owner == "Host::JSON" && operation == "parse-symbolized-value" {
             Scalar::JsonSymbolized
-        } else if optional_object || owner == "Host::JSON" && operation == "parse-value" {
+        } else if optional_object || codec == ReplyCodec::ValueTree || owner == "Host::JSON" && operation == "parse-value" {
             Scalar::JsonValue(0)
         } else if let Some(layout) = schema.get("row_map") {
             let mut map = crate::row_map::RowMap::parse(layout)?;

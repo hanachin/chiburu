@@ -1,5 +1,14 @@
 [
   {
+    "wit": "yaml.wit",
+    "class": "Psych",
+    "adapter": "yaml.mjs",
+    "factory": "createYAMLService",
+    "binding": "yaml",
+    "async": false,
+    "codec": "value-tree"
+  },
+  {
     "wit": "character-class.wit",
     "class": "Regexp",
     "adapter": "character-class.mjs",

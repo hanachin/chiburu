@@ -133,6 +133,14 @@ does not change the environment or the allowed hosts automatically.
 The default development stack and its source-level exception page
 are outside the supported configuration.
 
+## Reading YAML
+
+`require 'chiburu/yaml'` enables the single-string form of `YAML.safe_load` in static AOT. The release embeds the js-yaml browser parser only when the Wasm imports this operation. The host reads the syntax tree without constructing tagged objects. Chiburu decodes the result into ordinary Ruby values owned by the current RubyState.
+
+Use a single document with string keys, sequences, strings, booleans, nil and signed 61-bit integers. Plain `yes` and `off` become booleans. Quote them to keep them as strings. The value tree allows up to 32 nested containers and 4,096 items including keys. The encoded tree must fit within 1,048,572 bytes.
+
+This is a subset of Psych. Aliases raise `Psych::AliasesNotEnabled`. Ruby object tags, symbols and date or time scalars are rejected. Floats, merge keys, multiple documents and unsupported tags are outside this subset. Parser errors use `Psych::SyntaxError` without source positions. The JS parser can accept different YAML syntax from libyaml. The adapter offers no keyword options, object loading or YAML writer.
+
 ## Web Crypto and OpenSSL
 
 Use `require "chiburu/openssl"` during initialization to enable the [OpenSSL compatibility API](../lib/chiburu/openssl.rb) for requests. The Cookie store loads it automatically. The RubyState holds cipher settings and input. [Web Crypto](../runtime/host/crypto.mjs) performs encryption, decryption and HMAC.

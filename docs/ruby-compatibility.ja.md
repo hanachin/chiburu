@@ -129,6 +129,14 @@ Sinatra の production 環境の既定設定で動作します。アクセスロ
 ホストの許可条件を自動で変更しません。development の既定構成と、ソースコードを
 表示する開発用の例外画面はサポート対象外です。
 
+## YAML の読み込み
+
+静的 AOT で `require 'chiburu/yaml'` を指定すると、文字列を一つ受け取る `YAML.safe_load` が使えます。この操作を Wasm がインポートする場合に限り、js-yaml のブラウザー版を配布物に含めます。ホストはタグからオブジェクトを生成せずに構文木を読み、Chiburu は結果を現在の RubyState に属する Ruby の値に復元します。
+
+対象は単一の文書で、キーが文字列のマッピング、配列、文字列、真偽値、nil、符号付き 61 ビット整数を扱えます。`yes` や `off` は真偽値になるため、文字列として使う場合は引用符で囲みます。値の木は入れ子が 32 段まで、キーを含めて 4,096 項目までで、転送時の上限は 1,048,572 バイトです。
+
+Psych の機能の一部に対応しています。エイリアスは `Psych::AliasesNotEnabled` になり、Ruby のオブジェクトタグ、シンボル、日付、日時も拒否します。浮動小数点数、マージキー、複数文書、未対応のタグは扱えません。構文エラーは位置情報のない `Psych::SyntaxError` になります。受理する構文には libyaml との差があります。キーワード引数、オブジェクトの復元、YAML の出力は提供しません。
+
 ## Web Crypto と OpenSSL
 
 初期化時に `require "chiburu/openssl"` を指定すると、リクエスト処理で [OpenSSL 互換 API](../lib/chiburu/openssl.rb) を使えます。Cookie ストアを使う場合は自動的に読み込みます。RubyState が暗号処理の設定と入力を保持し、[Web Crypto](../runtime/host/crypto.mjs) が暗号化、復号、HMAC を実行します。

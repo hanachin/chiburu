@@ -1,0 +1,10 @@
+package chiburu:yaml@0.1.0;
+
+interface yaml {
+  // The bounded value tree uses string keys and integer numbers.
+  safe-load: func(text: string) -> result<list<u8>, string>;
+}
+
+world host {
+  import yaml;
+}

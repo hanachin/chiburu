@@ -183,7 +183,11 @@ settings:
 
 importers:
 
-  .: {}
+  .:
+    dependencies:
+      js-yaml:
+        specifier: 5.6.2
+        version: 5.6.2
 
   compiler/ruby/host:
     dependencies:
@@ -685,6 +689,9 @@ packages:
   '@tybys/wasm-util@0.10.5':
     resolution: {integrity: sha512-dOGOPxlaNV+G046mZzN+9C0dAcQZeSKcXiVaM0TYy/LM4ttTmgSBDxYfovcYI8Em3+eAbiAYpvWLOv8+ZVRJKA==}
 
+  argparse@3.0.5:
+    resolution: {integrity: sha512-U1dXhyJkpza1NJXMyVfCTWtELao3TFxb8BW060AdsHFNCOtfRxPCCB9vQTthvAJJv7WdSX1wFBc6r4/y/zeiyw==}
+
   baseline-browser-mapping@2.11.42:
     resolution: {integrity: sha512-zZavzWoNo65+3gcv5AQetEgQ86Rbsge3QPe3wjQFjl1D4/mYzqreOR6DkE0SMMBqYr95w0mLi+69+V0SSeOStQ==}
     engines: {node: '>=6.0.0'}
@@ -756,6 +763,10 @@ packages:
 
   js-tokens@4.0.0:
     resolution: {integrity: sha512-RdJUflcE3cUzKiMqQgsCu06FPu9UdIJO0beYbPhHN4k6apgJtifcoCtT9bcxOpYBtpD2kCM6Sbzg4CausW/PKQ==}
+
+  js-yaml@5.6.2:
+    resolution: {integrity: sha512-sdRI1lX9CcF2TGbGBgpzy7A4+IBwOKVtasPmXuU/L/vrW2IJABgSUpsZu0+N1OoSSsIgarWLaFCR7VvqQv2/5w==}
+    hasBin: true
 
   jsesc@3.1.0:
     resolution: {integrity: sha512-/sM3dO2FOzXjKQhJuo0Q173wf2KOo8t4I8vHy6lF9poUp7bKT0/NHE8fPX23PwfhnykfqnC2xRxOnVw5XuGIaA==}
@@ -1418,6 +1429,8 @@ snapshots:
       tslib: 2.9.1
     optional: true
 
+  argparse@3.0.5: {}
+
   baseline-browser-mapping@2.11.42: {}
 
   blake3-wasm@2.1.5: {}
@@ -1471,6 +1484,10 @@ snapshots:
   gensync@1.0.0-beta.2: {}
 
   js-tokens@4.0.0: {}
+
+  js-yaml@5.6.2:
+    dependencies:
+      argparse: 3.0.5
 
   jsesc@3.1.0: {}
 
