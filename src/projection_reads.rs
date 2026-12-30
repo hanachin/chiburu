@@ -277,6 +277,14 @@ impl Graph {
             if instance(state, value) {
                 let index = register(state, value, Some(position), &[], &mut objects, &mut indices)?;
                 argument_roots.push((position, index));
+            } else if exact && literal_collection(state, value)
+                && state.object(value).ok().is_some_and(|o|
+                    o.kind == "Array" && o.data.iter().any(|v| matches!(v, Value::Symbol(_))))
+            {
+                // A Symbol tuple has no scalar heap ABI. Bind its original
+                // storage through the same alias graph as an exact field.
+                let index = register_literal(state, value, Some(position), vec![], &mut objects, &mut indices)?;
+                argument_roots.push((position, index));
             }
         }
         let selected = argument_roots.iter().flat_map(|&(position, index)| {
@@ -307,21 +315,11 @@ impl Graph {
                     object.ivars.get(field)
                 };
                 let (represented, child) = match input {
-                    Some(value @ Value::Local(id)) if exact && literal_collection(state, value) => {
-                        let next = if let Some(index) = indices.get(id) { *index } else {
-                            if objects.len() >= LIMIT { return None; }
-                            let mut path = objects[index].path.clone();
-                            path.push(field.clone());
-                            let next = objects.len();
-                            let original = state.object_ref(value).ok()?.clone();
-                            indices.insert(*id, next);
-                            objects.push(Object {
-                                argument: objects[index].argument, class: original.class.clone(), path,
-                                frozen: state.frozen.contains(id), fields: BTreeMap::new(),
-                                entries: Some(Storage::Exact(original)),
-                            });
-                            next
-                        };
+                    Some(value @ Value::Local(_)) if exact && literal_collection(state, value) => {
+                        let mut path = objects[index].path.clone();
+                        path.push(field.clone());
+                        let next = register_literal(state, value, objects[index].argument, path,
+                            &mut objects, &mut indices)?;
                         (Some(Field::Instance(next)), None)
                     }
                     Some(value @ Value::Local(id)) if partial_hash(value) || (!select_keys && symbol_hash(state, value)) => {
@@ -525,7 +523,27 @@ impl Graph {
 // Exact, bounded inputs carry no caller-local IDs or expression numbers.
 // Preserve the original index and order. Formal::verify rejects a change
 // to any projected object, even when mutated through a second field.
+fn register_literal(
+    state: &State, value: &Value, argument: Option<usize>, path: Path,
+    objects: &mut Vec<Object>, indices: &mut HashMap<u64, usize>,
+) -> Option<usize> {
+    let id = value.local().ok()?;
+    if let Some(&index) = indices.get(&id) { return Some(index); }
+    if objects.len() >= LIMIT { return None; }
+    let index = objects.len();
+    let original = state.object_ref(value).ok()?.clone();
+    indices.insert(id, index);
+    objects.push(Object {
+        argument, class: original.class.clone(), path, frozen: state.frozen.contains(&id),
+        fields: BTreeMap::new(), entries: Some(Storage::Exact(original)),
+    });
+    Some(index)
+}
+
 pub(crate) fn literal_collection(state: &State, value: &Value) -> bool {
+    let Value::Local(id) = value else { return false };
+    if state.runtime_arrays.contains_key(id) || state.runtime_hashes.contains_key(id)
+        || state.escaped_arrays.contains(id) || state.aliases.contains_key(value) { return false; }
     let Ok(o) = state.object(value) else { return false };
     let literal = |v: &Value| matches!(v, Value::Symbol(_) | Value::Bool(_) | Value::Integer(_)
         | Value::Nil | Value::Class(_) | Value::Saved(_));
@@ -723,6 +741,9 @@ impl Formal {
         for (index, formal) in self.objects.iter().enumerate() {
             let reference = Value::Local(formal.id);
             let actual = state.object(&reference)?;
+            if formal.object.kind == "Array" && state.runtime_arrays.contains_key(&formal.id) {
+                return Err("native body promotes a read-only projected Array".into());
+            }
             if formal.object.kind == "Hash" && state.runtime_hashes.contains_key(&formal.id) {
                 return Err("native body promotes a read-only projected Hash".into());
             }
@@ -810,6 +831,33 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recursive_symbol_tuple_aliases_the_same_field_and_checks_every_exit() {
+        let (tuple, state) = State::default().allocate("Array", "Array", IndexMap::new(),
+            vec![Value::Symbol("one".into()), Value::Symbol("two".into())]);
+        let (receiver, mut state) = state.allocate("Reader", "Instance",
+            IndexMap::from([("@names".into(), tuple.clone())]), vec![]);
+        let paths = [vec!["@names".to_string()]];
+        let (graph, inputs) = Graph::recursive(&state, &receiver, &paths, &[tuple.clone(), tuple.clone()],
+            &ArgumentReads::default(), |_| None).unwrap();
+        assert!(inputs.is_empty());
+        let root = graph.argument_root(0).unwrap();
+        assert_eq!(graph.argument_root(1), Some(root));
+        let mut child = State::default();
+        let (owner, proof) = graph.bind(&mut child, 1, 0, &[]);
+        let field = &child.object(&owner).unwrap().ivars["@names"];
+        assert_eq!(*field, proof.reference(root));
+        assert_eq!(child.object(field).unwrap().data, state.object(&tuple).unwrap().data);
+        assert!(proof.verify(&child, None, false).is_ok());
+        let edited = child.update(field, |o| o.data.reverse()).unwrap();
+        assert!(proof.verify(&edited, None, false).is_err());
+        let mut promoted = child.clone();
+        promoted.runtime_arrays.insert(field.local().unwrap(), Value::Nil);
+        assert!(proof.verify(&promoted, None, false).is_err());
+        state.runtime_arrays.insert(tuple.local().unwrap(), Value::Nil);
+        assert!(!literal_collection(&state, &tuple));
+    }
 
     #[test]
     fn projected_symbol_hash_preserves_order_and_aliases_and_rejects_mutation() {

@@ -1329,15 +1329,10 @@ pub(crate) fn projected_field(m: &Machine, input: &Value) -> Option<(Kind, Value
         // join. Pass its runtime tag just as for a direct argument.
         match arena.encoding(&value) {
             Some(encoding) => Kind::ProjectedBytes { types, encoding, valid: arena.known_valid(&value) },
-            // An earlier call may have exposed a String that started as a
-            // private expression. Its header now carries the current encoding,
-            // just as for a direct argument or an existing heap slot.
-            // An immutable copy can have a data-dependent encoding
-            // without requiring a mutable-header replay of the whole
-            // application. Preserve its tag on the same String reference.
-            None if arena.shared_string_retags || crate::return_region::frozen_result(&arena, &value, &m.state) =>
-                Kind::BytesWithRuntimeEncoding { types, valid: arena.known_valid(&value), non_binary: false },
-            None => return None,
+            // A join can lose the static encoding without changing any
+            // String. Borrow its header, just as for a runtime-encoded
+            // argument. Only a retagging write needs a policy restart.
+            None => Kind::BytesWithRuntimeEncoding { types, valid: arena.known_valid(&value), non_binary: false },
         }
     } else if types.subset(Types::INT.union(Types::NIL)) {
         // Unlike the general integer helper this probe must not allocate an expression.
@@ -2253,22 +2248,13 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
                 return Err(Failure::NeedLoopInputs(inputs.into_iter().collect()));
             }
             let ordinary = paths.iter().filter(|p| !p.first().is_some_and(|name| cursors.contains_key(name)));
-            let needs_tags = std::cell::Cell::new(false);
             let Some((mut graph, mut fields)) = crate::projection_reads::Graph::recursive(
                 &m.state, &call.receiver, ordinary, &call.args, &reads, |value| {
                     let actual = m.resolve(value);
-                    let field = runtime_instance(m, &actual).map(|kind| (kind, actual.clone()))
-                        .or_else(|| projected_field(m, value));
-                    if field.is_none() && expr::types(&actual).is_some_and(|t| t.subset(Types::OPTIONAL_BYTES)) {
-                        needs_tags.set(!m.expressions.borrow().shared_string_retags);
-                    }
-                    field
+                    runtime_instance(m, &actual).map(|kind| (kind, actual))
+                        .or_else(|| projected_field(m, value))
                 },
             ) else {
-                if needs_tags.get() {
-                    if let Some(trace) = &m.trace_log { trace.representation_demand(m, "projected string field"); }
-                    return Err(Failure::NeedSharedStringRetags);
-                }
                 return Err(format!("recursive receiver needs represented fields {paths:?}").into());
             };
             graph.saved = saved.clone();
