@@ -2021,6 +2021,41 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_recursive_scanner_call_with_a_block_gets_a_separate_loop
+    check(<<~'APP', 'convert', <<~'JS')
+      require 'strscan'
+      class Walk
+        def initialize(text)
+          @src = StringScanner.new(text)
+        end
+        def scan
+          out = +""
+          until @src.eos?
+            c = @src.getch
+            if block_given?
+              break if yield(c)
+              out << c
+            elsif c == "["
+              out << scan { |x| x == "]" }
+            else
+              out << c
+            end
+          end
+          out
+        end
+      end
+      Chiburu.export(:convert) { |text| Walk.new(text).scan }
+    APP
+      assert.equal(app.convert(""), "");
+      assert.equal(app.convert("plain"), "plain");
+      assert.equal(app.convert("前[雪]後[😀]"), "前雪後😀");
+      assert.equal(app.convert("[[x]]"), "[x]");
+      assert.equal(app.convert("[unfinished"), "unfinished");
+      const long = "ab雪".repeat(500);
+      assert.equal(app.convert("[" + long + "]!"), long + "!");
+    JS
+  end
+
   def test_loop_short_circuit_sends_execute_once_before_the_common_tail
     check(<<~'APP', 'emit', <<~'JS')
       require 'strscan'

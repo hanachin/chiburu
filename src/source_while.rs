@@ -255,7 +255,13 @@ fn outline_shape<'a>(m: &Machine, frame: &'a crate::machine::Activation) -> Opti
         if parent.frame == frame.frame {
             if shape.header <= parent.header || shape.latches.last() >= parent.latches.last() { return None; }
         } else if m.stack.len() <= parent.boundary + 1
-            || m.stack[parent.boundary..m.stack.len()-1].iter().any(|outer| outer.record.id == frame.record.id)
+            // A call that adds a block has a different body at yield.
+            // Give that activation its own loop boundary. Never key this
+            // on a closure's identity: each recursive call can make a
+            // fresh closure. A second block-taking activation must stop.
+            || m.stack[parent.boundary..m.stack.len()-1].iter().any(|outer|
+                outer.record.id == frame.record.id
+                    && (outer.block != Value::Nil || !matches!(frame.block, Value::Block { .. })))
         {
             return None;
         }
