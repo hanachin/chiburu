@@ -389,6 +389,55 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_loop_hash_invokes_the_default_only_for_missing_keys
+    check(<<~'APP', 'pick', <<~'JS')
+      require 'strscan'
+      Chiburu.export(:pick) do |text|
+        table = Hash.new { |_, key| key == "a" ? "missing" : "absent" }
+        scan = StringScanner.new(text)
+        until scan.eos?
+          key = scan.getch || ""
+          table[key] = key == "b" ? nil : key
+        end
+        table["a"].to_s + ":" + table["b"].to_s
+      end
+    APP
+      assert.equal(app.pick(""), "missing:absent");
+      assert.equal(app.pick("abb"), "a:");
+      assert.equal(app.pick("b"), "missing:");
+    JS
+  end
+
+  def test_index_preserves_the_original_node_and_its_lexical_default
+    check(<<~'APP', 'pick', <<~'JS')
+      require 'strscan'
+      class Part
+        attr_accessor :value
+        def initialize(value)
+          @value = value
+        end
+      end
+      Chiburu.export(:pick) do |text|
+        rows = []
+        table = Hash.new { |_, _| nil }
+        scan = StringScanner.new(text)
+        until scan.eos?
+          key = scan.getch || ""
+          rows << Part.new(key)
+          table[key] = rows.last
+        end
+        entry = table["a"]
+        entry.value = "changed" if entry
+        last = rows.last
+        last ? last.value : "-"
+      end
+    APP
+      assert.equal(app.pick(""), "-");
+      assert.equal(app.pick("a"), "changed");
+      assert.equal(app.pick("a雪"), "雪");
+    JS
+  end
+
   def test_tree_collector_recurses_into_the_just_appended_node
     check(<<~'APP', 'parse', <<~'JS')
       require 'strscan'

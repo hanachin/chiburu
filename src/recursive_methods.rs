@@ -1326,7 +1326,7 @@ pub(crate) fn projected_field(m: &Machine, input: &Value) -> Option<(Kind, Value
     let value = m.resolve(input);
     let value = match &value {
         Value::Local(id) => {
-            if m.state.frozen.contains(id) {
+            if m.state.frozen.contains(id) || m.state.heap.get(id).is_some_and(|o| o.default != Value::Nil) {
                 return None;
             }
             m.state.runtime_arrays.get(id).or_else(|| m.state.runtime_hashes.get(id))?.clone()
@@ -1343,7 +1343,9 @@ pub(crate) fn projected_field(m: &Machine, input: &Value) -> Option<(Kind, Value
     }
     if let Value::Dynamic { id, types: Types::HASH } = &value {
         let arena = m.expressions.borrow();
-        if arena.heap_regions(&value).is_some_and(|r| r.is_dictionary() || r.columns().is_some()) {
+        if arena.heap_regions(&value).is_some_and(|r| r.is_dictionary() || r.columns().is_some()
+            || r.whole.values(Types::HASH) == Some(Types::INSTANCE.union(Types::NIL))
+                && arena.instance_refs.contains_key(id)) {
             let owner = arena.instance_refs.get(id).copied().unwrap_or(
                 crate::arrays::objects::live::Shape { rows: *id, member: 0 });
             let layout = arena.object_rows.get(&owner.rows).cloned();

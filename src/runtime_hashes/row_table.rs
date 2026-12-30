@@ -14,6 +14,30 @@ pub(super) fn candidate(m: &Machine, id: u64) -> bool {
         && !m.state.runtime_arrays.contains_key(&id)
 }
 
+// Find the existing producer of a node, if the loop has not yet
+// promoted that producer. The request replays all earlier reads too.
+fn promote_source(m: &Machine, item: &Value, first: u64) -> Result<(), Failure> {
+    if matches!(item, Value::Local(_)) && m.state.object(item).is_ok_and(|o| o.kind == "Instance") {
+        if let Some((&parent, _)) = m.state.heap.iter().find(|(p, a)| **p < first
+            && a.kind == "Array" && a.class == "Array" && a.data.contains(item)
+            && !m.state.runtime_arrays.contains_key(*p))
+        {
+            let schema = tree::Schema::for_store(m, item, first)?;
+            return Err(Failure::NeedTreePromotion(Value::Local(parent), Box::new(schema)));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn index_source(m: &Machine, id: u64, value: &Value, first: u64) -> Result<(), Failure> {
+    let item = m.resolve(value);
+    promote_source(m, &item, first)?;
+    if let Some(shape) = live::shape(&m.expressions.borrow(), &item).filter(|s| s.member == 0) {
+        return Err(Failure::NeedLoopInputs(vec![Input::ObjectIndex { id, rows: shape.rows }]));
+    }
+    Ok(())
+}
+
 pub(super) fn publish(
     m: &mut Machine, hash: &Value, raw: &Value, allocations: &mut Vec<Allocation>,
 ) -> Result<Option<Value>, Failure> {
@@ -34,15 +58,7 @@ pub(super) fn publish(
         let item = m.resolve(field);
         // The list which already contains a local instance must publish
         // that instance first. Never allocate a second copy for this row.
-        if matches!(item, Value::Local(_)) && m.state.object(&item).is_ok_and(|o| o.kind == "Instance") {
-            if let Some((&parent, _)) = m.state.heap.iter().find(|(p, a)| **p < first
-                && a.kind == "Array" && a.class == "Array" && a.data.contains(&item)
-                && !m.state.runtime_arrays.contains_key(*p))
-            {
-                let schema = tree::Schema::for_store(m, &item, first)?;
-                return Err(Failure::NeedTreePromotion(Value::Local(parent), Box::new(schema)));
-            }
-        }
+        promote_source(m, &item, first)?;
         let ty = type_with_symbol(&item).ok_or("Hash row needs a represented item")?;
         if ty.contains(Types::INSTANCE) {
             let shape = live::shape(&m.expressions.borrow(), &item).ok_or("Hash row lost its layout")?;

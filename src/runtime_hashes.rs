@@ -188,10 +188,43 @@ pub(crate) fn empty_collector(state: &crate::state::State, id: u64) -> bool {
         && obj.site.is_empty()) && !state.runtime_hashes.contains_key(&id)
 }
 
+// The default lives in the lexical activation. Publish only the entries
+// and retain the local receiver for dispatch on a miss.
+pub(crate) fn callback_collector(state: &crate::state::State, id: u64) -> bool {
+    state.heap.get(&id).is_some_and(|obj| obj.kind == "Hash" && obj.class == "Hash"
+        && obj.pairs.is_empty() && crate::hash_defaults::callback(&obj.default).is_some()
+        && obj.ivars.is_empty() && obj.site.is_empty()) && !state.runtime_hashes.contains_key(&id)
+}
+
+fn local_default(m: &Machine, receiver: &Value) -> Option<Value> {
+    // Runtime entries are no longer readable through State::object.
+    // The default slot alone is still owned by the lexical receiver.
+    let Value::Local(id) = receiver else { return None };
+    let hash = m.state.heap.get(id)?;
+    (hash.kind == "Hash" && hash.class == "Hash" && hash.default != Value::Nil)
+        .then(|| hash.default.clone())
+}
+
 pub(crate) fn dictionary(m: &mut Machine, id: u64) -> Result<Action, Failure> {
     let mut allocations = Vec::new();
     allocate_dictionary(m, id, crate::heap_regions::Regions::dictionary(), &mut allocations)?;
     Ok(Action::Materialize { allocations })
+}
+
+pub(crate) fn object_index(m: &mut Machine, id: u64, rows: crate::ids::ExprId) -> Result<Action, Failure> {
+    use crate::arrays::objects::live;
+    if !(empty_collector(&m.state, id) || callback_collector(&m.state, id)) || m.state.frozen.contains(&id) {
+        return Err("object index requires an empty Hash".into());
+    }
+    let domain = Types::INSTANCE.union(Types::NIL);
+    let (event, hash) = collection_slot(m, Types::HASH, Some(domain));
+    let mut arena = m.expressions.borrow_mut();
+    live::bind(&mut arena, &hash, live::Shape { rows, member: 0 });
+    arena.set_heap_regions(&hash, crate::heap_regions::Regions::writable_hash(domain));
+    m.state.runtime_hashes.insert(id, hash);
+    Ok(Action::Materialize { allocations: vec![Allocation::Hash {
+        event, pairs: vec![], types: Types::HASH, frozen: false,
+    }] })
 }
 
 fn allocate_dictionary(m: &mut Machine, id: u64, regions: crate::heap_regions::Regions,
@@ -390,8 +423,9 @@ fn write_to(
         let actual_class = m.world.owner(receiver, &m.state)?;
         let cache_key = Key::new(&m.expressions.borrow(), key);
         let contains = name != "[]";
-        let custom_default = !contains && m.world.lookup(&actual_class, "default", false, true, false, None)?
-            .is_some_and(|(rid, _, entry)| m.world.snapshot["core_methods"][entry].as_u64() != Some(rid));
+        let custom_default = !contains && (local_default(m, receiver).is_some()
+            || m.world.lookup(&actual_class, "default", false, true, false, None)?
+                .is_some_and(|(rid, _, entry)| m.world.snapshot["core_methods"][entry].as_u64() != Some(rid)));
         let types = if custom_default {
             verify_key(m, key)?;
             let Some(present) = m.iterator_hash_reads.get(&hash, &cache_key, true).cloned() else {
@@ -405,9 +439,14 @@ fn write_to(
             };
             match crate::branch_facts::known(m, &present) {
                 Some(true) => value_domain(&m.expressions.borrow(), &hash),
-                Some(false) => return m.call(
-                    receiver.clone(), "default", vec![key.clone()], Value::Nil, false, vec![], destination,
-                ),
+                Some(false) => {
+                    if let Some(default) = local_default(m, receiver) {
+                        verify(m, &actual_class, "default", false)?;
+                        return crate::hash_defaults::return_default(m, receiver, args, default, destination)?
+                            .ok_or("missing Hash default continuation".into());
+                    }
+                    return m.call(receiver.clone(), "default", vec![key.clone()], Value::Nil, false, vec![], destination);
+                }
                 None => return Ok(Step::Refine { value: present, nil_test: false }),
             }
         } else {
@@ -2096,6 +2135,9 @@ pub(crate) fn super_access(
     discover_iterator_target(m, receiver, name, args)?;
     let storage = identity(m, receiver);
     if name == "default" {
+        if let Some(default) = local_default(m, receiver) {
+            return crate::hash_defaults::return_default(m, receiver, args, default, destination);
+        }
         if storage.is_some() {
             if args.len() > 1 {
                 return Err(Failure::Ruby(Value::error("ArgumentError")));
@@ -2284,7 +2326,12 @@ pub(crate) fn send(
             let runtime_key = m.expressions.borrow().literal_content(key).is_none();
             if runtime_key && scalar(key) {
                 if let (Some(stop), Value::Local(id)) = (&m.source_loop, receiver) {
-                    if *id < stop.first_local && empty_collector(&m.state, *id) {
+                    if *id < stop.first_local && (empty_collector(&m.state, *id) || callback_collector(&m.state, *id)) {
+                        row_table::index_source(m, *id, &args[1], stop.first_local)?;
+                    }
+                    if *id < stop.first_local && (empty_collector(&m.state, *id)
+                        || callback_collector(&m.state, *id) && scalar(&args[1]))
+                    {
                         mutable(m, receiver)?;
                         return Err(Failure::NeedHashPromotion(*id));
                     }
@@ -2313,6 +2360,25 @@ pub(crate) fn send(
         }
         return Ok(None);
     };
+    if let Some(default) = local_default(m, receiver) {
+        match name {
+            "default" => {
+                verify(m, &class, name, implicit)?;
+                return crate::hash_defaults::return_default(m, receiver, args, default, destination);
+            }
+            "default_proc" if args.is_empty() => {
+                verify(m, &class, name, implicit)?;
+                let proc = crate::hash_defaults::callback(&default).cloned().unwrap_or(Value::Nil);
+                return returning(m, proc, destination);
+            }
+            "default=" | "default_proc=" =>
+                return Err("changing a promoted Hash default needs a shared slot".into()),
+            "[]" if m.pure_array_callback => return Err("Hash default requires ordered dispatch".into()),
+            "dup" | "merge" | "__merge" | "clone" =>
+                return Err("copying this Hash needs its lexical default".into()),
+            _ => {}
+        }
+    }
     if let ("equal?", [other], Value::Nil) = (name, args, block) {
         if let Some((_, right)) = identity(m, other) {
             // Compare the actual promoted Hash objects. Two handles can

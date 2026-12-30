@@ -32,6 +32,7 @@ pub enum Input {
     NestedHash(u64),
     Dictionary(u64),
     PartitionedDictionary(ExprId),
+    ObjectIndex { id: u64, rows: ExprId },
     RowTable { root: ExprId, columns: Rc<[u16]>, rows: Option<ExprId> },
 }
 
@@ -39,6 +40,7 @@ impl Input {
     fn id(&self) -> Option<u64> {
         match self {
             Self::Array(id) | Self::Cursor(id) | Self::NestedHash(id) | Self::Dictionary(id) => Some(*id),
+            Self::ObjectIndex { id, .. } => Some(*id),
             Self::PartitionedDictionary(_) | Self::RowTable { .. } => None,
         }
     }
@@ -660,6 +662,12 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                                 }
                             }
                         }
+                        Input::ObjectIndex { id, rows } => {
+                            if rows.0 as usize >= first_expression || !m.expressions.borrow().object_rows.contains_key(&rows) {
+                                return Err("Hash index needs an object layout at loop entry".into());
+                            }
+                            before.push(crate::runtime_hashes::object_index(m, id, rows)?);
+                        }
                         Input::RowTable { root, columns, rows } => {
                             use crate::{arrays::objects::live, heap_regions::Regions};
                             let hash = &dictionaries[&root];
@@ -719,8 +727,8 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                 state = m.state.clone();
                 continue;
             }
-            Err(Failure::NeedHashPromotion(id)) if crate::runtime_hashes::empty_collector(&state, id)
-                && !state.frozen.contains(&id) =>
+            Err(Failure::NeedHashPromotion(id)) if (crate::runtime_hashes::empty_collector(&state, id)
+                || crate::runtime_hashes::callback_collector(&state, id)) && !state.frozen.contains(&id) =>
             {
                 m.state = state.clone();
                 let changes = crate::host_each::Changes::empty_hash(id);
