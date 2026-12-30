@@ -279,6 +279,37 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_normalizing_hash_default_rechecks_the_normalized_key
+    check(<<~'APP', 'pick', <<~'JS')
+      Chiburu.export(:pick) do |input|
+        table = Hash.new do |hash, key|
+          normalized = key.gsub(/[\s\p{Z}]+/, " ")
+          key != normalized ? ">" + hash[normalized] : key
+        end
+        table[input]
+      end
+    APP
+      assert.equal(app.pick(""), "");
+      assert.equal(app.pick("ab"), "ab");
+      assert.equal(app.pick("b   ab"), ">b ab");
+      assert.equal(app.pick("雪　猫"), ">雪 猫");
+    JS
+  end
+
+  def test_gsub_comparison_keeps_effects_and_distinct_replacements
+    check(<<~'APP', 'pick', <<~'JS')
+      Chiburu.export(:pick) do |text|
+        same = text.gsub(/[a]+/, "a")
+        again = same.gsub(/[a]+/, "a")
+        different = same.gsub(/[a]+/, "b")
+        (same != again ? "!" : $&.to_s) + (same == different ? "=" : "-")
+      end
+    APP
+      assert.equal(app.pick("雪"), "=");
+      assert.equal(app.pick("aa"), "a-");
+    JS
+  end
+
   def test_tree_collector_recurses_into_the_just_appended_node
     check(<<~'APP', 'parse', <<~'JS')
       require 'strscan'

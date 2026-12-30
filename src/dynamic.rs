@@ -173,6 +173,9 @@ fn known_text_test(m: &Machine, op: &PureOp, values: &[Value]) -> Option<Value> 
     {
         return None;
     }
+    if *op == PureOp::Equal && crate::regexp::same_normalized_text(m, left, right) {
+        return Some(Value::Bool(true));
+    }
     let a = crate::request_environment::text_bytes(m, left);
     let b = crate::request_environment::text_bytes(m, right);
     if a.is_none() && b.is_none() { return None; }
@@ -1537,6 +1540,9 @@ pub fn send(
             arity(args, 1)?;
             verify(m, "String", "==", false)?;
             if rt.contains(Types::INT) { verify(m, "Integer", "==", false)?; }
+            if let Some(Value::Bool(same)) = known_text_test(m, &PureOp::Equal, &values) {
+                return Ok(Some(Value::Bool(!same)));
+            }
             let mut arena = m.expressions.borrow_mut();
             let equal = arena.apply(PureOp::Equal, values, Types::BOOL);
             return Ok(Some(arena.apply(PureOp::Not, vec![equal], Types::BOOL)));

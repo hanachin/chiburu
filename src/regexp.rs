@@ -2183,6 +2183,9 @@ pub(crate) fn replace_text(
     let result = if encoding == Encoding::Ascii {
         m.expressions.borrow_mut().encoded(output.value.clone(), encoding, Types::BYTES)
     } else { output.value.clone() };
+    if !bang && !first && encoding == Encoding::Utf8 {
+        remember_normalization(m, &arguments, &result);
+    }
     call.result = result.clone();
     call.substitution = Some(Box::new(HostSubstitution {
         test: spans.clone(), receiver: receiver.clone(), regexp: regexp.clone(), bang,
@@ -2190,6 +2193,43 @@ pub(crate) fn replace_text(
         encoding, first_match: false,
     }));
     Ok(Some(Step::Host(call)))
+}
+
+// Replacing a maximal run of a character class with one literal
+// character is idempotent. If the replacement belongs to the class
+// each remaining run is that one character. Otherwise no match remains.
+// Keep both calls and their backrefs, proving only content equality.
+pub(crate) const NORMALIZED: &str = "normalized-character-runs";
+
+fn normalization_key(value: &Value) -> Value {
+    Value::Record(NORMALIZED.into(), Rc::new(vec![value.clone()]))
+}
+
+fn remember_normalization(m: &mut Machine, args: &[Value], result: &Value) {
+    let [pattern, flags, subject, replacement] = args else { return };
+    if !matches!(flags.small(), Ok(0 | 16)) { return; }
+    let arena = m.expressions.borrow();
+    let Some(source) = arena.literal_bytes(pattern) else { return };
+    let [b'[', class @ .., b']', b'+'] = source.as_slice() else { return };
+    if class.is_empty() || class.contains(&b'[') || class.contains(&b']') { return; }
+    let Some(text) = arena.literal_bytes(replacement) else { return };
+    if text.len() != 1 || !text.is_ascii() || text == b"\\" { return; }
+    let proof = Value::Record(NORMALIZED.into(), Rc::new(vec![
+        subject.clone(), Value::Bytes(source.into()), Value::Bytes(text.into()),
+    ]));
+    m.state.assumptions.insert(normalization_key(result), proof);
+}
+
+pub(crate) fn same_normalized_text(m: &Machine, a: &Value, b: &Value) -> bool {
+    let arena = m.expressions.borrow();
+    let lookup = |v: &Value| {
+        let Value::Dynamic { id, .. } = v else { return None };
+        let Expr::Copy { value } = &arena.nodes[id.0 as usize] else { return None };
+        let Value::Record(tag, fields) = m.state.assumptions.get(&normalization_key(value))? else { return None };
+        (tag.as_ref() == NORMALIZED).then_some(fields.as_slice())
+    };
+    let (Some(left), Some(right)) = (lookup(a), lookup(b)) else { return false };
+    (left[0] == *b || right[0] == *a) && left[1..] == right[1..]
 }
 
 /// Finite binary patterns with source-known String or Hash replacements.
