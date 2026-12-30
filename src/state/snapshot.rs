@@ -53,6 +53,30 @@ impl Exclusions {
         Self { objects, reads: Some(reads) }
     }
 
+    // Keep the whole-object exclusion for operations which observe the
+    // class itself. Direct ivar reads can consult the precise overlay.
+    // Markers are part of the call contract: Reads::permits never silently
+    // accepts a newly excluded class field, even if the read folded away.
+    fn class_field(owner: &Value, field: &str) -> Value {
+        Value::Record("excluded-class-ivar".into(), Rc::new(vec![owner.clone(), Value::text(field)]))
+    }
+
+    pub(crate) fn exclude_overlay<'a>(
+        objects: &mut im_rc::HashSet<Value>, owner: &Value, fields: impl Iterator<Item = &'a String>,
+    ) {
+        objects.insert(owner.clone());
+        if matches!(owner, Value::Class(_)) {
+            objects.insert(Self::class_field(owner, ""));
+            objects.extend(fields.map(|name| Self::class_field(owner, name)));
+        }
+    }
+
+    pub(crate) fn forbids_ivar(&self, owner: &Value, field: &str) -> bool {
+        self.contains(owner) && (!matches!(owner, Value::Class(_))
+            || !self.objects.contains(&Self::class_field(owner, ""))
+            || self.objects.contains(&Self::class_field(owner, field)))
+    }
+
     pub(crate) fn contains(&self, owner: &Value) -> bool {
         if self.objects.contains(owner) { return true; }
         if let (Some(reads), Value::Saved(id)) = (&self.reads, owner) {
@@ -83,6 +107,23 @@ impl Exclusions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn class_overlay_excludes_the_changed_slot_and_guards_reuse() {
+        let class = Value::Class("Registry".into());
+        let mut excluded = im_rc::HashSet::new();
+        Exclusions::exclude_overlay(&mut excluded, &class, ["@cache".into()].iter());
+        let reads = Reads::default();
+        let contract = Exclusions::tracking(excluded.clone(), reads.clone());
+        assert!(contract.contains(&class));
+        assert!(contract.forbids_ivar(&class, "@cache"));
+        assert!(!contract.forbids_ivar(&class, "@entries"));
+        let mut changed = excluded.clone();
+        Exclusions::exclude_overlay(&mut changed, &class, ["@entries".into()].iter());
+        assert!(!reads.permits(&excluded, &changed));
+        let unknown = Exclusions::tracking(im_rc::hashset![class.clone()], reads);
+        assert!(unknown.forbids_ivar(&class, "@entries"));
+    }
 
     #[test]
     fn folded_checks_on_either_branch_reach_transitive_callers() {

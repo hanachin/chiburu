@@ -186,9 +186,12 @@ impl Machine {
     /// Keep the initialized values (which may include Ruby blocks or
     /// classes), and branch only on the finite set of Integer or Symbol keys.
     pub(crate) fn finite_hash_lookup(
-        &mut self, receiver: &Value, key: &Value, implicit: bool, destination: usize,
+        &mut self, receiver: &Value, name: &str, key: &Value, implicit: bool, destination: usize,
     ) -> Result<Option<Step>, Failure> {
+        let membership = name != "[]";
         let key = self.resolve(key);
+        if membership && (!matches!(receiver, Value::Saved(_))
+            || expr::types(&key) != Some(Types::SYMBOL)) { return Ok(None); }
         let Value::Dynamic { types, .. } = key else { return Ok(None) };
         if types == Types::BYTES {
             return self.saved_string_dispatch(receiver, &key, implicit, destination);
@@ -200,14 +203,20 @@ impl Machine {
         let receiver = self.resolve(receiver);
         if let Value::Saved(id) = receiver {
             let saved = &self.world.objects[&id];
-            if !saved["singleton_class"].is_null()
+            if saved["kind"] != "Hash" || !saved["singleton_class"].is_null()
                 || saved.get("default_mode").is_some_and(|mode| mode != "value")
                 || self.state.world_ivars.contains_key(&Value::Saved(id))
             {
                 return Ok(None);
             }
         }
-        let mutable_saved = self.native_frame.as_ref().is_none_or(|frame| frame.environment);
+        if let Value::Saved(id) = receiver {
+            self.generated_code.borrow_mut().staging.observe(id)?;
+        }
+        // A finite Symbol probe never materializes the table. The
+        // snapshot exclusion check in activation_collection still runs,
+        // and the selected value keeps its own read/write barriers.
+        let mutable_saved = symbols || self.native_frame.as_ref().is_none_or(|frame| frame.environment);
         let Ok(table) = activation_collection(&self.state, &self.world, &receiver, "Hash", mutable_saved) else {
             return Ok(None);
         };
@@ -232,7 +241,7 @@ impl Machine {
                 }
             }
         }
-        let default = table.default.clone();
+        let default = if membership { Value::Bool(false) } else { table.default.clone() };
         let owners = table.pairs.iter().map(|(candidate, _)| self.world.owner(candidate, &self.state))
             .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
         let owner = if symbols { "Symbol" } else { "Integer" };
@@ -241,7 +250,7 @@ impl Machine {
         } else { expr::types(candidate) == Some(Types::INT) })
             .cloned().collect::<Vec<_>>();
         for (owner, selector, internal) in [
-            ("Hash", "[]", implicit), ("Hash", "default", false),
+            ("Hash", name, implicit), ("Hash", "default", false),
             (owner, "hash", false), (owner, "eql?", false),
         ] {
             if crate::dynamic::verify(self, owner, selector, internal).is_err() {
@@ -257,6 +266,7 @@ impl Machine {
             return Ok(Some(Step::Refine { value: key, nil_test: true }));
         }
         for (candidate, value) in pairs {
+            let value = if membership { Value::Bool(true) } else { value };
             let test = self.expressions.borrow_mut().apply(
                 PureOp::Equal, vec![key.clone(), candidate], Types::BOOL,
             );

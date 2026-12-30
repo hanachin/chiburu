@@ -310,6 +310,50 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_recursive_format_reads_a_registry_after_an_unrelated_cache_write
+    check(<<~'APP', 'pick', <<~'JS')
+      require 'strscan'
+      class Part
+        attr_reader :word, :children
+        def initialize(word)
+          @word, @children = word, []
+        end
+      end
+      class Registry
+        TEMPLATE = "<%s>"
+        @entries = {a: false, b: nil, c: :yes}
+        def self.warm
+          @cache = {}
+        end
+        def self.describe(part)
+          key = part.word.to_sym
+          text = @entries.key?(key) ? @entries[key].to_s : "-"
+          head = TEMPLATE % text
+          child = part.children.last
+          child ? head + describe(child) : head
+        end
+      end
+      Chiburu.export(:pick) do |text|
+        Registry.warm
+        rows = []
+        scan = StringScanner.new(text)
+        until scan.eos?
+          word = scan.getch || ""
+          part = Part.new(word)
+          rows << part
+          part.children << Part.new(word)
+        end
+        last = rows.last
+        last ? Registry.describe(last) : ""
+      end
+    APP
+      assert.equal(app.pick("xy"), "<-><->");
+      assert.equal(app.pick("a"), "<false><false>");
+      assert.equal(app.pick("ab"), "<><>");
+      assert.equal(app.pick("xxc"), "<yes><yes>");
+    JS
+  end
+
   def test_tree_collector_recurses_into_the_just_appended_node
     check(<<~'APP', 'parse', <<~'JS')
       require 'strscan'

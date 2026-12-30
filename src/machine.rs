@@ -1030,6 +1030,13 @@ impl Machine {
                 return Ok(step);
             }
         }
+        if let ("key?" | "has_key?" | "include?" | "member?", [key], Value::Nil, []) =
+            (name, args.as_slice(), &block, keywords.as_slice())
+        {
+            if let Some(step) = self.finite_hash_lookup(&receiver, name, key, implicit, destination)? {
+                return Ok(step);
+            }
+        }
         if let ("[]", [key], Value::Nil, []) = (name, args.as_slice(), &block, keywords.as_slice())
         {
             if let Some(value) = self.saved_hash_lookup(&receiver, key, implicit)? {
@@ -1048,7 +1055,7 @@ impl Machine {
                 caller.pc += 1;
                 return Ok(Step::Continue);
             }
-            if let Some(step) = self.finite_hash_lookup(&receiver, key, implicit, destination)? {
+            if let Some(step) = self.finite_hash_lookup(&receiver, name, key, implicit, destination)? {
                 return Ok(step);
             }
             if let (Some(trace), Value::Saved(id)) = (&self.trace_log, &receiver) {
@@ -1061,6 +1068,23 @@ impl Machine {
         if let ("include?", [key], Value::Nil, []) = (name, args.as_slice(), &block, keywords.as_slice()) {
             if let Some(value) = self.saved_array_member(&receiver, key, implicit)? {
                 return crate::arrays::returning(self, value, destination)?.ok_or("saved Array continuation".into());
+            }
+        }
+        // String#% reads the format once. A constant format can use the
+        // same checked positional lowering as sprintf without publishing
+        // a private copy of a mutable saved String to a recursive body.
+        if name == "%" && block == Value::Nil && keywords.is_empty() && self.native_frame.is_some()
+            && matches!(&receiver, Value::Saved(id) if self.world.objects[id]["kind"] == "String"
+                && self.world.objects[id]["singleton_class"].is_null()
+                && self.world.objects[id].get("class").is_none_or(|c| c == "String"))
+            && matches!(args.as_slice(), [arg] if crate::expr::types(arg)
+                .is_some_and(|t| t.subset(crate::expr::Types::OPTIONAL_BYTES)))
+        {
+            let format = self.clone().materialize_readonly_string(&receiver)?;
+            if let Some(step) = crate::decimal_format::positional(
+                self, "String", &format, name, &[format.clone(), args[0].clone()], implicit, destination,
+            )? {
+                return Ok(step);
             }
         }
         // A class predicate observes neither the String's identity nor
@@ -2933,7 +2957,7 @@ impl Machine {
         key: &str,
     ) -> Result<Value, String> {
         crate::struct_values::check_capture_field(world, receiver, key)?;
-        if state.forbidden_saved_reads.contains(receiver) {
+        if state.forbidden_saved_reads.forbids_ivar(receiver, key) {
             return Err("recursive saved-object read needs an argument or state contract".into());
         }
         if let Some(value) = state

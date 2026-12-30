@@ -2762,7 +2762,9 @@ fn invoke_with_encoding(
     {
         excluded_objects.extend(m.state.forbidden_saved_reads.iter()
             .filter(|value| !matches!(value, Value::Local(_))).cloned());
-        excluded_objects.extend(m.state.world_ivars.keys().cloned());
+        for (owner, fields) in &m.state.world_ivars {
+            crate::state::snapshot::Exclusions::exclude_overlay(&mut excluded_objects, owner, fields.keys());
+        }
         excluded_objects.extend(
             m.state.aliases.keys()
                 .filter(|key| matches!(key, Value::Saved(id) if m.world.objects[id]["frozen"] != true

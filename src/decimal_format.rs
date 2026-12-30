@@ -239,7 +239,10 @@ pub(crate) fn positional(
     implicit: bool,
     destination: usize,
 ) -> Result<Option<Step>, Failure> {
-    if !matches!(name, "format" | "sprintf") || args.len() < 3 || args.len() > 32 || !m.building_graph() {
+    let percent = owner == "String" && name == "%" && args.len() == 2;
+    if !percent && (!matches!(name, "format" | "sprintf") || args.len() < 3)
+        || args.len() > 32 || !m.building_graph()
+    {
         return Ok(None);
     }
     let format = m.materialize(&args[0])?;
