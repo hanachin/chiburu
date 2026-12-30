@@ -49,6 +49,9 @@ pub(crate) fn bind_shared_arrays(m: &mut Machine, ids: &BTreeSet<u64>) {
 
 #[derive(Debug, Eq, Hash, PartialEq)]
 enum Key {
+    // No HashIndex is built for a table containing nil. A nil probe
+    // can therefore only miss, after checking the default contract.
+    Nil,
     Symbol(Rc<str>),
     Ascii(Vec<u8>),
 }
@@ -138,6 +141,48 @@ impl Machine {
         index.symbol_lookup(self, key)
     }
 
+    // When a value has a Ruby identity, a finite selection must return
+    // the original object. Branch on the key, leaving materialization and
+    // the caller's exclusions to the consumer of the selected value.
+    fn saved_string_dispatch(&mut self, receiver: &Value, key: &Value, implicit: bool, destination: usize)
+        -> Result<Option<Step>, Failure>
+    {
+        let Value::Saved(id) = self.resolve(receiver) else { return Ok(None) };
+        if !self.native_frame.as_ref().is_some_and(|f| f.projection.is_some())
+            || self.contracts.is_none() || self.state.forbidden_saved_reads.contains(&Value::Saved(id))
+            || self.state.world_ivars.contains_key(&Value::Saved(id)) { return Ok(None); }
+        let hash = &self.world.objects[&id];
+        if hash["kind"] != "Hash" || hash.get("class").is_some_and(|c| c != "Hash")
+            || !hash["singleton_class"].is_null() || !hash["default_proc"].is_null()
+            || hash.get("default_mode").is_some_and(|mode| mode != "value")
+            || hash["compare_by_identity"] == true || !hash["default"].is_null()
+            || !hash["entries"].as_array().is_some_and(|a| (1..=8).contains(&a.len()))
+        { return Ok(None); }
+        let Some(index) = HashIndex::from_snapshot(&self.world, hash) else { return Ok(None) };
+        if !index.valid_keys(self) { return Ok(None); }
+        let mut entries = Vec::new();
+        for (k, value) in index.entries {
+            let (Key::Ascii(bytes), Value::Saved(saved)) = (k, value) else { return Ok(None) };
+            entries.push((bytes, saved));
+        }
+        self.generated_code.borrow_mut().staging.observe(id)?;
+        for (class, method, internal) in [("Hash", "[]", implicit), ("Hash", "default", false),
+            ("String", "hash", false), ("String", "eql?", false)]
+        { crate::dynamic::verify(self, class, method, internal)?; }
+        entries.sort_unstable();
+        for (bytes, saved) in entries {
+            let test = self.expressions.borrow_mut().apply(
+                PureOp::Equal, vec![key.clone(), Value::Bytes(Rc::new(bytes))], Types::BOOL,
+            );
+            match crate::branch_facts::known(self, &test) {
+                Some(true) => return crate::arrays::returning(self, Value::Saved(saved), destination),
+                Some(false) => {}
+                None => return Ok(Some(Step::Refine { value: test, nil_test: false })),
+            }
+        }
+        crate::arrays::returning(self, Value::Nil, destination)
+    }
+
     /// Keep the initialized values (which may include Ruby blocks or
     /// classes), and branch only on the finite set of Integer or Symbol keys.
     pub(crate) fn finite_hash_lookup(
@@ -145,6 +190,9 @@ impl Machine {
     ) -> Result<Option<Step>, Failure> {
         let key = self.resolve(key);
         let Value::Dynamic { types, .. } = key else { return Ok(None) };
+        if types == Types::BYTES {
+            return self.saved_string_dispatch(receiver, &key, implicit, destination);
+        }
         let symbols = types == Types::SYMBOL;
         if !symbols && (!types.contains(Types::INT) || !types.subset(Types::INT.union(Types::NIL))) {
             return Ok(None);
@@ -250,14 +298,18 @@ impl Machine {
             || !hash["singleton_class"].is_null() || !hash["default_proc"].is_null()
             || hash.get("default_mode").is_some_and(|mode| mode != "value")
             || hash["compare_by_identity"] == true
+            // A projected activation records the permission check on
+            // the original table above. Reuse must still exclude callers
+            // with a changed table, including when the read folds away.
             || !dynamic_table && hash["frozen"] != true && self.native_frame.as_ref().is_some_and(|frame| {
-                !frame.environment && !frame.string_producer && !frame.value_producer
+                frame.projection.is_none() && !frame.environment && !frame.string_producer && !frame.value_producer
             })
         {
             return Ok(None);
         }
         let key = match key {
             _ if dynamic_table => None,
+            _ if probe == Value::Nil => Some(Key::Nil),
             Value::Symbol(name) => Some(Key::Symbol(name.clone())),
             _ => {
                 let Some(bytes) = self.expressions.borrow().literal_bytes(&probe)
@@ -297,7 +349,7 @@ impl Machine {
         let contracts = self.contracts.as_mut().unwrap();
         if contracts.intrinsic(&mut self.world, "Hash", "[]", implicit).is_err()
             || miss && contracts.intrinsic(&mut self.world, "Hash", "default", false).is_err()
-            || dynamic_table && expr::types(&probe).is_some_and(|t| t.contains(Types::NIL))
+            || (dynamic_table || probe == Value::Nil) && expr::types(&probe).is_some_and(|t| t.contains(Types::NIL))
                 && (contracts.intrinsic(&mut self.world, "NilClass", "hash", false).is_err()
                     || contracts.intrinsic(&mut self.world, "NilClass", "eql?", false).is_err())
             || string_key && (contracts.intrinsic(&mut self.world, "String", "hash", false).is_err()
@@ -411,7 +463,7 @@ impl Machine {
         if self.native_frame.as_ref().is_some_and(|frame| !frame.environment && !frame.string_producer && !frame.value_producer)
             && object["frozen"] != true && !(readonly_string && kind == "String")
         {
-            return Err("recursive mutable saved collection needs a shared state contract".into());
+            return Err(format!("recursive mutable saved {kind} #{id} needs a shared state contract"));
         }
         if object.get("singleton_class").is_some_and(|x| !x.is_null()) {
             return Ok(value);

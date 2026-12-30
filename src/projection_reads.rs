@@ -673,7 +673,10 @@ impl Formal {
     }
 
     pub(crate) fn borrowed_instance(&self, reference: &Value) -> bool {
-        self.object(reference).is_some_and(|o| o.object.kind == "Instance"
+        // A cursor is already bound to the actual scanner header and
+        // projected fields. A checked helper on self borrows that same
+        // header. Partial collections must still stay inside their view.
+        self.object(reference).is_some_and(|o| matches!(o.object.kind.as_str(), "Instance" | "StringScanner")
             && (o.argument.is_some() || !o.path.is_empty()))
     }
 

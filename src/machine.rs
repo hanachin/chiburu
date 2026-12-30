@@ -1045,7 +1045,19 @@ impl Machine {
                 return crate::arrays::returning(self, value, destination)?.ok_or("saved Array continuation".into());
             }
         }
-        let receiver = if self.fresh_strings {
+        // A class predicate observes neither the String's identity nor
+        // its contents. Keep the snapshot alias private to this operation.
+        let receiver = if self.fresh_strings && self.native_frame.is_some()
+            && matches!(name, "is_a?" | "kind_of?" | "instance_of?") && block == Value::Nil
+            && keywords.is_empty() && matches!(args.as_slice(), [Value::Class(_)])
+            && matches!(&receiver, Value::Saved(id) if self.world.objects[id]["kind"] == "String"
+                && self.world.objects[id]["singleton_class"].is_null()
+                && self.world.objects[id].get("class").is_none_or(|c| c == "String"))
+            && crate::exception_union::intrinsic(self, "String", name, implicit)?
+        {
+            let mut probe = self.clone();
+            probe.materialize_readonly_string(&receiver)?
+        } else if self.fresh_strings {
             self.materialize(&receiver)?
         } else {
             receiver
@@ -1091,8 +1103,17 @@ impl Machine {
             {
                 crate::hash_keys::snapshot_string_key(self, &receiver, name, &args, implicit)
             } else { None };
+            let borrowed_text = name == "+" && self.native_frame.is_some()
+                && block == Value::Nil && keywords.is_empty()
+                && crate::expr::types(&receiver) == Some(crate::expr::Types::BYTES)
+                && matches!(args.as_slice(), [Value::Saved(id)] if self.world.objects[id]["kind"] == "String"
+                    && self.world.objects[id]["singleton_class"].is_null()
+                    && self.world.objects[id].get("class").is_none_or(|c| c == "String"))
+                && crate::exception_union::intrinsic(self, "String", name, implicit)?;
             args.iter().enumerate()
-                .map(|(index, value)| if index == 0 && text_argument.is_some() {
+                .map(|(index, value)| if borrowed_text {
+                    self.clone().materialize_readonly_string(value)
+                } else if index == 0 && text_argument.is_some() {
                     Ok(text_argument.clone().unwrap())
                 } else if known_encoding_name {
                     self.materialize_readonly_string(value)

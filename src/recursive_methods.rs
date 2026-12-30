@@ -4730,6 +4730,42 @@ mod tests {
     }
 
     #[test]
+    fn recursive_lookups_depend_on_the_unchanged_table_even_for_a_miss() {
+        use crate::projection_reads::Graph;
+        let world = crate::world::World::new(serde_json::json!({
+            "classes": {"String": {"id": 1}, "Hash": {"id": 2}, "NilClass": {"id": 3}},
+            "methods": {}, "ireps": [],
+            "objects": [
+                {"id": 10, "kind": "Hash", "entries": [[{"ref": 11}, true]], "default": false},
+                {"id": 11, "kind": "String", "frozen": true, "bytes": "6162"}
+            ]
+        })).unwrap();
+        let mut m = Machine::new(world.clone()).unwrap();
+        m.contracts = Some(crate::admission::Contracts::new(world));
+        let (root, state) = m.state.allocate("Node", "Instance", Default::default(), vec![]);
+        let (graph, args) = Graph::capture(&state, &root, &[vec!["@absent".into()]], |_| None).unwrap();
+        let (_, formal) = graph.bind(&mut m.state, 1, 0, &args);
+        let projection = Projection { keywords: vec![], class: "Node".into(), graph,
+            object_inputs: false, environment_argument: false, field: None };
+        m.native_frame = Some(Frame {
+            function: 0, cell_demands: Default::default(), receiver: None, arguments: args,
+            distinct_exception_roots: false, trace: Value::Nil, first_local: 0, first_expression: 0,
+            exception_arrays: vec![], projection: Some((formal, projection)), environment: false,
+            tree_learning: None, environment_learning: None, string_producer: false, value_producer: false,
+            throw_targets: Default::default(), assignment: None,
+        });
+        for (key, expected) in [(Value::text("ab"), true), (Value::Nil, false)] {
+            let reads = crate::state::snapshot::Reads::default();
+            m.state.forbidden_saved_reads = crate::state::snapshot::Exclusions::tracking(Default::default(), reads.clone());
+            let lookup = |m: &mut Machine| m.saved_hash_lookup(&Value::Saved(10), &key, false).unwrap();
+            assert_eq!(lookup(&mut m), Some(Value::Bool(expected)));
+            assert!(!reads.permits(&Default::default(), &im_rc::hashset![Value::Saved(10)]));
+            m.state.forbidden_saved_reads.insert(Value::Saved(10));
+            assert_eq!(lookup(&mut m), None);
+        }
+    }
+
+    #[test]
     fn residual_inputs_recheck_the_current_projection_even_when_both_rows_are_empty() {
         use crate::projection_reads::{Capture, Graph};
         let world = crate::world::World::new(serde_json::json!({
