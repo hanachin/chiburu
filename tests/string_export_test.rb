@@ -2533,6 +2533,35 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_scanner_loop_exports_inclusive_and_exclusive_ranges
+    check(<<~'APP', 'bounds', <<~'JS')
+      require 'strscan'
+      class Finder
+        def range(text)
+          src = StringScanner.new(text)
+          until src.eos?
+            start = src.pos
+            c = src.getch
+            return start...src.pos if c == "雪"
+            return start..src.pos if c == "!"
+          end
+          nil
+        end
+      end
+      Chiburu.export(:bounds) do |text|
+        r = Finder.new.range(text)
+        r ? r.begin.to_s + (r.exclude_end? ? "..." : "..") + r.end.to_s : "-"
+      end
+    APP
+      assert.equal(app.bounds(""), "-");
+      assert.equal(app.bounds("abc"), "-");
+      assert.equal(app.bounds("a雪"), "1...4");
+      assert.equal(app.bounds("雪!"), "0...3");
+      assert.equal(app.bounds("🐈!"), "4..5");
+      assert.equal(app.bounds("!!"), "0..1");
+    JS
+  end
+
   def test_recursive_row_append_keeps_string_aliases
     check(<<~'APP', 'grow', <<~'JS')
       require 'strscan'

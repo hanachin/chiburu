@@ -1483,7 +1483,11 @@ impl Export<'_> {
                 // joins cannot discard the identity or its payload.
                 let iterator_error = object.kind == "ExceptionIdentity" && object.site.len() == 1
                     && object.site.get(crate::exceptions::ITERATOR_FIELDS) == Some(&Value::Bool(true));
-                if !matches!(object.kind.as_str(), "Array" | "ExceptionIdentity" | "Instance")
+                // A plain Range has no separate cursor. Transfer its
+                // endpoints and exclusion flag with the other exit values.
+                let range = object.class == "Range" && object.kind == "Range"
+                    && matches!(object.data.as_slice(), [_, _, Value::Bool(_)]);
+                if !range && !matches!(object.kind.as_str(), "Array" | "ExceptionIdentity" | "Instance")
                     || !object.pairs.is_empty() || object.default != Value::Nil
                     || !object.site.is_empty() && !iterator_error
                 {
