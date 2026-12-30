@@ -56,6 +56,17 @@ fn mixed(ty: Types) -> bool {
     ty.contains(Types::ARRAY) && ty.contains(Types::BYTES)
 }
 
+// A mixed payload is guarded by its constructor tag. write_permitted
+// rejects changing that tag, except for nil on an optional column. Only
+// the non-null case remains invariant when a loop visits another alias.
+pub(super) fn invariant_tag(layout: &Layout, tag: &str) -> bool {
+    let [object] = layout.objects.as_slice() else { return false };
+    matches!(layout.symbol_fields.get(tag), Some(Some(_))) && layout.variants.0.contains_key(tag)
+        && object.fields.iter().any(|(name, field)| name == tag
+            && matches!(field, Field::Column { ty: Types::SYMBOL, .. }))
+        && object.fields.iter().any(|(_, field)| matches!(field, Field::Column { ty, .. } if mixed(*ty)))
+}
+
 pub(super) fn write_permitted(m: &Machine, row: &Value, layout: &Layout, name: &str, ty: Types) -> bool {
     if ty == Types::NIL { return true; }
     for (tag, cases) in &layout.variants.0 {
@@ -73,6 +84,13 @@ pub(super) fn write_permitted(m: &Machine, row: &Value, layout: &Layout, name: &
 
 pub(super) fn refine_field(m: &Machine, layout: &Layout, row: &Value, name: &str, ty: Types) -> Types {
     if !mixed(ty) { return ty; }
+    for (tag, cases) in &layout.variants.0 {
+        let Some(symbol) = m.array_facts.fields.tag(row, &layout.objects[0].class, tag) else { continue };
+        if !invariant_tag(layout, tag) { continue; }
+        if let Some(domain) = cases.get(symbol).and_then(|fields| fields.get(name)) {
+            return if ty.contains(Types::NIL) { domain.union(Types::NIL) } else { *domain };
+        }
+    }
     let arena = m.expressions.borrow();
     for (test, truth) in m.state.assumptions.iter() {
         let (Value::Dynamic { id, .. }, Value::Bool(result)) = (test, truth) else { continue };
@@ -1038,6 +1056,39 @@ pub(crate) fn pack(m: &mut Machine, array: &Value, item: &Value, allocations: &m
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_loop_can_keep_a_constructor_tag_only_when_aliases_cannot_change_it() {
+        let mut m = Machine::new(crate::world::World::new(serde_json::json!({
+            "classes": {}, "objects": [], "methods": {}, "ireps": []
+        })).unwrap()).unwrap();
+        let mixed = Types::ARRAY.union(Types::OPTIONAL_BYTES);
+        let (event, _) = collection_slot(&mut m, Types::ARRAY, Some(Types::INSTANCE));
+        let rows = ExprId(event);
+        let (_, row) = collection_slot(&mut m, Types::INSTANCE, None);
+        live::bind(&mut m.expressions.borrow_mut(), &row, live::Shape { rows, member: 0 });
+        let mut entry = super::super::field_versions::Versions::default();
+        let key = FieldKey::ivar("Node", "@kind");
+        entry.define(&m.expressions.borrow(), rows, &row, &key, &Value::Symbol("word".into()));
+        for nullable in [false, true] {
+            let tag = if nullable { Types::SYMBOL.union(Types::NIL) } else { Types::SYMBOL };
+            let mut schema = Schema {
+                class: Some("Node".into()),
+                fields: BTreeMap::from([("@kind".into(), tag), ("@body".into(), mixed)]),
+                symbol_fields: BTreeMap::from([("@kind".into(), Some(BTreeSet::from(["word".into(), "list".into()])))]),
+                ..Schema::default()
+            };
+            schema.variants.observe("@kind", &"word".into(), "@body", Types::BYTES);
+            schema.variants.observe("@kind", &"list".into(), "@body", Types::ARRAY);
+            let layout = schema.into_contract().unwrap();
+            m.expressions.borrow_mut().object_rows.insert(rows, layout.clone());
+            m.array_facts.fields = Default::default();
+            m.array_facts.fields.inherit_invariant_tags(&m.expressions.borrow(), &entry);
+            assert_eq!(refine_field(&m, &layout, &row, "@body", mixed),
+                if nullable { mixed } else { Types::OPTIONAL_BYTES });
+            assert!(!write_permitted(&m, &row, &layout, "@kind", Types::SYMBOL));
+        }
+    }
 
     #[test]
     fn nested_queues_share_only_the_discovery_of_an_existing_root() {

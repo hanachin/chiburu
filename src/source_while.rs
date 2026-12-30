@@ -873,6 +873,7 @@ fn iteration(
     child.iterator_hash_reads.clear();
     child.forget_array_reads();
     child.array_facts.fields = header_fields.clone();
+    child.array_facts.fields.inherit_invariant_tags(&m.expressions.borrow(), &m.array_facts.fields);
     child.flush()?;
     let mut frontier = Frontier::new(m, &child, &operands, types, header_fields, parameter, before);
     if let Some(split) = &frontier { child.source_loop.as_mut().unwrap().wait = split.stops(); }

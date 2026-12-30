@@ -45,6 +45,19 @@ impl Versions {
         self.tags.get(&(row_id(row)?, FieldKey::ivar(class, name))).map(AsRef::as_ref)
     }
 
+    pub(crate) fn inherit_invariant_tags(&mut self, arena: &Expressions, entry: &Self) {
+        for ((id, field), symbol) in &entry.tags {
+            let FieldKey::Ivar { class, name } = field else { continue };
+            let Some(shape) = arena.instance_refs.get(id) else { continue };
+            let Some(layout) = arena.object_rows.get(&shape.rows) else { continue };
+            if shape.member == 0 && fresh(arena, *id) && super::tree::invariant_tag(layout, name)
+                && layout.objects[0].class.as_str() == class.as_ref()
+            {
+                self.tags.insert((*id, field.clone()), symbol.clone());
+            }
+        }
+    }
+
     pub(crate) fn define(&mut self, arena: &Expressions, owner: ExprId, row: &Value, key: &FieldKey, value: &Value) {
         if let (Some(id), Value::Symbol(symbol)) = (row_id(row), value) {
             self.tags.insert((id, key.clone()), symbol.clone());
