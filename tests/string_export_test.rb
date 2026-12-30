@@ -24,6 +24,35 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_loop_replaces_a_dictionary_without_rebinding_existing_references
+    check(<<~'APP', 'pick', <<~'JS')
+      require 'strscan'
+      class Collector
+        def run(text)
+          @src = StringScanner.new(text)
+          @table = {}
+          until @src.eos?
+            key = @src.getch
+            old = @table[key]
+            (@table[key] = {})[:content] = key
+            if old
+              old[:content] = "changed"
+              @table[key][:previous] = "again"
+            end
+          end
+          value = @table["a"]
+          value ? value[:content].to_s + value[:previous].to_s : "-"
+        end
+      end
+      Chiburu.export(:pick) { |text| Collector.new.run(text) }
+    APP
+      assert.equal(app.pick(""), "-");
+      assert.equal(app.pick("雪"), "-");
+      assert.equal(app.pick("aba"), "aagain");
+      assert.equal(app.pick("a雪"), "a");
+    JS
+  end
+
   def test_tree_collector_recurses_into_the_just_appended_node
     check(<<~'APP', 'parse', <<~'JS')
       require 'strscan'

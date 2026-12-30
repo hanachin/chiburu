@@ -195,6 +195,19 @@ impl Regions {
         Self { whole, prefix: None, keys: None, key_kinds: None, string_elements: None, capture_floor: None }
     }
 
+    // Each store into the outer table publishes a new, independently
+    // mutable Hash. A lookup carries the same write bounds as the original
+    // reference, even if the outer key is later replaced.
+    pub(crate) fn dictionary() -> Self {
+        let mut table = Self::writable_hash(Types::HASH.union(Types::NIL));
+        let values = Types::OPTIONAL_BYTES;
+        table.whole.levels[1] = Layer {
+            hashes: values.0, hash_writes: values.0,
+            hash_keys: Types::SYMBOL.union(Types::OPTIONAL_BYTES).0, ..Layer::default()
+        };
+        table
+    }
+
     pub(crate) fn scalar_array_hash() -> Self {
         let mut whole = Domains::default();
         let values = Types::OPTIONAL_BYTES;
@@ -337,6 +350,9 @@ impl Regions {
                 || types.subset(Types::NIL),
                 |entry| entry.permits(types, children),
             );
+        }
+        if types == Types::HASH && *self == Self::dictionary() {
+            return children == Some(&self.tail());
         }
         // A write with an unknown key can add an entry absent from the key
         // schema. Preserve its completeness so shallow merge can reuse it.

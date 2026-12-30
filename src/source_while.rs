@@ -30,12 +30,13 @@ pub enum Input {
     Array(u64),
     Cursor(u64),
     NestedHash(u64),
+    Dictionary(u64),
 }
 
 impl Input {
     fn id(self) -> u64 {
         match self {
-            Self::Array(id) | Self::Cursor(id) | Self::NestedHash(id) => id,
+            Self::Array(id) | Self::Cursor(id) | Self::NestedHash(id) | Self::Dictionary(id) => id,
         }
     }
 }
@@ -628,6 +629,9 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                                     types.remove(slots.len() + i);
                                 }
                             }
+                        }
+                        Input::Dictionary(id) => {
+                            before.push(crate::runtime_hashes::dictionary(m, id)?);
                         }
                         Input::NestedHash(id) => {
                             if !crate::runtime_hashes::nested::candidate(m, &m.state, id) {

@@ -185,6 +185,25 @@ pub(crate) fn empty_collector(state: &crate::state::State, id: u64) -> bool {
         && obj.site.is_empty()) && !state.runtime_hashes.contains_key(&id)
 }
 
+pub(crate) fn dictionary(m: &mut Machine, id: u64) -> Result<Action, Failure> {
+    let mut allocations = Vec::new();
+    allocate_dictionary(m, id, crate::heap_regions::Regions::dictionary(), &mut allocations)?;
+    Ok(Action::Materialize { allocations })
+}
+
+fn allocate_dictionary(m: &mut Machine, id: u64, regions: crate::heap_regions::Regions,
+    allocations: &mut Vec<Allocation>) -> Result<Value, Failure>
+{
+    if !empty_collector(&m.state, id) || m.state.frozen.contains(&id) {
+        return Err("dictionary needs a fresh empty Hash".into());
+    }
+    let (event, hash) = collection_slot(m, Types::HASH, regions.whole.values(Types::HASH));
+    m.expressions.borrow_mut().set_heap_regions(&hash, regions);
+    m.state.runtime_hashes.insert(id, hash.clone());
+    allocations.push(Allocation::Hash { event, pairs: vec![], types: Types::HASH, frozen: false });
+    Ok(hash)
+}
+
 pub(crate) fn mutable(m: &Machine, receiver: &Value) -> Result<(), Failure> {
     if matches!(receiver, Value::Local(id) if m.state.frozen.contains(id)) {
         return Err(Failure::Ruby(Value::error_with_message(
@@ -484,7 +503,15 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
             && m.state.heap.get(id).is_some_and(|o| o.class == "Hash" && o.kind == "Hash"))
             .map(|(_, regions)| (*id, end.first_local, regions))
     } else { None };
-    let stored = if let Some((id, first, regions)) = child {
+    let fresh = match (value, m.source_loop.as_ref()) {
+        (Value::Local(id), Some(end)) if *id >= end.first_local && empty_collector(&m.state, *id) =>
+            m.expressions.borrow().heap_regions(&hash)
+                .filter(|r| **r == crate::heap_regions::Regions::dictionary()).map(|r| (*id, r.tail())),
+        _ => None,
+    };
+    let stored = if let Some((id, regions)) = fresh {
+        allocate_dictionary(m, id, regions, &mut promotion.allocations)?
+    } else if let Some((id, first, regions)) = child {
         crate::arrays::objects::tree::pack_dictionary(m, id, first, regions, &mut promotion.allocations)?
     } else if scalar(value) {
         promotion.scalar(m, value)?
@@ -2193,6 +2220,18 @@ pub(crate) fn send(
     destination: usize,
 ) -> Result<Option<Step>, Failure> {
     if *block == Value::Nil {
+        if let ("[]=" | "store", Value::Local(id), [key @ Value::Dynamic { .. }, Value::Local(item)], Some(stop))
+            = (name, receiver, args, &m.source_loop)
+        {
+            // Suspend only at a store that publishes a fresh record. An
+            // earlier membership test must see previous iterations' writes.
+            if *id < stop.first_local && *item >= stop.first_local && scalar(key)
+                && empty_collector(&m.state, *id) && empty_collector(&m.state, *item)
+                && !m.state.frozen.contains(id) && m.expressions.borrow().literal_content(key).is_none()
+            {
+                return Err(Failure::NeedLoopInputs(vec![crate::source_while::Input::Dictionary(*id)]));
+            }
+        }
         discover_iterator_target(m, receiver, name, args)?;
     }
     let Some((class, hash)) = identity(m, receiver) else {
