@@ -1284,6 +1284,9 @@ impl Expressions {
             self.index.interned.pop();
         }
     }
+    pub(crate) fn shared_regions(&self, id: ExprId) -> Option<Rc<crate::heap_regions::Regions>> {
+        self.heap_regions.get(&id).cloned()
+    }
     pub(crate) fn heap_regions(&self, value: &Value) -> Option<&crate::heap_regions::Regions> {
         let Value::Dynamic { id, .. } = value else { return None };
         self.heap_regions.get(id).map(Rc::as_ref)

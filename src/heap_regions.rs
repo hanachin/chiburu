@@ -89,6 +89,9 @@ pub(crate) const INDEX_LIMIT: usize = 16;
 pub(crate) struct Regions {
     pub(crate) whole: Domains,
     prefix: Option<Rc<[Indexed]>>,
+    // A String-key table can retain the same positional proof for
+    // every Array it contains. Dropping the proof also closes writes.
+    columns: Option<Rc<[u16]>>,
     keys: Option<Rc<BTreeMap<Vec<u8>, Indexed>>>,
     // Disjoint read domains for Symbol and String/nil keys. The whole
     // layer allows only nil stores if this refinement is lost on a join.
@@ -190,11 +193,12 @@ impl Regions {
         let key_kinds = self.key_kinds.filter(|_| self.key_kinds == other.key_kinds);
         let string_elements = self.string_elements.filter(|_| self.string_elements == other.string_elements);
         let capture_floor = self.capture_floor.filter(|_| self.capture_floor == other.capture_floor);
-        Self { whole: self.whole.union(other.whole), prefix, keys, key_kinds, string_elements, capture_floor }
+        let columns = self.columns.clone().filter(|_| self.columns == other.columns);
+        Self { whole: self.whole.union(other.whole), prefix, columns, keys, key_kinds, string_elements, capture_floor }
     }
 
     pub(crate) fn wide(whole: Domains) -> Self {
-        Self { whole, prefix: None, keys: None, key_kinds: None, string_elements: None, capture_floor: None }
+        Self { whole, prefix: None, columns: None, keys: None, key_kinds: None, string_elements: None, capture_floor: None }
     }
 
     // Each store into the outer table publishes a new, independently
@@ -206,6 +210,18 @@ impl Regions {
 
     pub(crate) fn object_dictionary() -> Self {
         Self::record_table(Types::INSTANCE.union(Types::NIL))
+    }
+
+    pub(crate) fn row_table(columns: Rc<[u16]>) -> Self {
+        let mut table = Self::writable_hash(Types::NIL);
+        table.whole.levels[0].hashes = Types::ARRAY.union(Types::NIL).0;
+        table.whole.levels[1].arrays = columns.iter().fold(Types::NIL.0, |all, t| all | t);
+        table.columns = Some(columns);
+        table
+    }
+
+    pub(crate) fn columns(&self) -> Option<&[u16]> {
+        self.columns.as_deref()
     }
 
     pub(crate) fn partitioned_dictionary() -> Self {
@@ -290,6 +306,11 @@ impl Regions {
 
     pub(crate) fn tail(&self) -> Self {
         let mut child = Self::wide(self.whole.next());
+        if let Some(columns) = &self.columns {
+            child.prefix = Some(columns.iter().map(|&t| Indexed {
+                types: Types(t), children: Self::wide(Domains::default()),
+            }).collect::<Vec<_>>().into());
+        }
         child.key_kinds = self.key_kinds.and_then(|(depth, a, b)| Some((depth.checked_sub(1)?, a, b)));
         child.string_elements = self.string_elements.and_then(|(depth, mode)| Some((depth.checked_sub(1)?, mode)));
         child
@@ -377,7 +398,7 @@ impl Regions {
                 |entry| entry.permits(types, children),
             );
         }
-        if types == Types::HASH && self.is_dictionary() {
+        if types == Types::HASH && self.is_dictionary() || types == Types::ARRAY && self.columns.is_some() {
             return children == Some(&self.tail());
         }
         // A write with an unknown key can add an entry absent from the key

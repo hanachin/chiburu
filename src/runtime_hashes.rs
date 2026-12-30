@@ -1,6 +1,7 @@
 //! Ordered reads and writes of a request-local, nil-default String-key Hash.
 pub(crate) mod snapshot;
 pub(crate) mod nested;
+mod row_table;
 
 use crate::{
     arrays::returning,
@@ -158,7 +159,9 @@ pub enum Action {
 
 pub(crate) fn value_domain(arena: &Expressions, hash: &Value) -> Types {
     let Value::Dynamic { id, types } = hash else { return Types::OPTIONAL_BYTES };
-    if matches!(arena.nodes[id.0 as usize], Expr::EachHash { .. }) {
+    if matches!(arena.nodes[id.0 as usize], Expr::EachHash { .. })
+        || arena.heap_regions(hash).is_some_and(|r| r.columns().is_some())
+    {
         if let Some(values) = arena.heap_regions(hash).and_then(|regions| regions.whole.values(Types::HASH)) {
             return values;
         }
@@ -517,7 +520,9 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
                     || m.state.object(value).is_ok_and(|o| o.kind == "Instance"))
         }).map(|reference| (reference, stop.first_local))
     } else { None };
-    let stored = if let Some((id, regions)) = fresh {
+    let stored = if let Some(row) = row_table::publish(m, &hash, value, &mut promotion.allocations)? {
+        row
+    } else if let Some((id, regions)) = fresh {
         let child = allocate_dictionary(m, id, regions, &mut promotion.allocations)?;
         crate::arrays::objects::live::root(m, &hash, &child);
         child
@@ -2201,7 +2206,7 @@ fn load_entry(
         }
     }
     let rows = !contains && (types.contains(Types::INSTANCE)
-        || arena.heap_regions(&hash).is_some_and(|r| r.is_dictionary()));
+        || arena.heap_regions(&hash).is_some_and(|r| r.is_dictionary() || r.columns().is_some()));
     drop(arena);
     if rows { crate::arrays::objects::live::root(m, &hash, &result); }
     mark_escape(m, &result);
@@ -2265,7 +2270,8 @@ pub(crate) fn send(
             // Suspend only at a store that publishes a fresh record. An
             // earlier membership test must see previous iterations' writes.
             if *id < stop.first_local && *item >= stop.first_local && scalar(key)
-                && empty_collector(&m.state, *id) && empty_collector(&m.state, *item)
+                && empty_collector(&m.state, *id)
+                && (empty_collector(&m.state, *item) || row_table::candidate(m, *item))
                 && !m.state.frozen.contains(id) && m.expressions.borrow().literal_content(key).is_none()
             {
                 return Err(Failure::NeedLoopInputs(vec![crate::source_while::Input::Dictionary(*id)]));

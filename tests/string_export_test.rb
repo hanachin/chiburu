@@ -354,6 +354,41 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_rows_in_a_table_retain_the_array_element_identity
+    check(<<~'APP', 'pick', <<~'JS')
+      require 'strscan'
+      class Entry
+        attr_accessor :name
+        def initialize(name)
+          @name = name
+        end
+      end
+      def lookup(text)
+        table = {}
+        entries = []
+        scan = StringScanner.new(text)
+        until scan.eos?
+          name = scan.getch || ""
+          entry = Entry.new(name)
+          entries << entry
+          table[name] = [name, nil, entries.last]
+        end
+        row = table["a"]
+        return "-" unless row
+        node = row[2]
+        return "?" unless node
+        node.name = "changed"
+        last = entries.last
+        last ? row[0].to_s + ":" + last.name : "-"
+      end
+      Chiburu.export(:pick) { |text| lookup(text) }
+    APP
+      assert.equal(app.pick(""), "-");
+      assert.equal(app.pick("a雪"), "a:雪");
+      assert.equal(app.pick("aa"), "a:changed");
+    JS
+  end
+
   def test_tree_collector_recurses_into_the_just_appended_node
     check(<<~'APP', 'parse', <<~'JS')
       require 'strscan'

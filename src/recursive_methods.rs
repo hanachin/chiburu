@@ -30,7 +30,8 @@ mod retry;
 pub(crate) enum Kind {
     // The owning loop may widen a row after an earlier recursive body
     // was analyzed. The row id alone cannot certify that body's reads.
-    TreeCollection(Types, crate::arrays::objects::live::Shape, Option<Rc<crate::arrays::objects::Layout>>),
+    TreeCollection(Types, crate::arrays::objects::live::Shape, Option<Rc<crate::arrays::objects::Layout>>,
+        Rc<crate::heap_regions::Regions>),
     RuntimeInstance(crate::arrays::objects::live::Shape, Rc<crate::arrays::objects::Layout>),
     Bytes { types: Types, encoding: Encoding },
     ProjectedBytes { types: Types, encoding: Encoding, valid: bool },
@@ -1337,17 +1338,16 @@ pub(crate) fn projected_field(m: &Machine, input: &Value) -> Option<(Kind, Value
         if let Some(shape) = arena.instance_refs.get(id) {
             let layout = arena.object_rows.get(&shape.rows)?.clone();
             if arena.heap_regions(&value)?.whole.writes(Types::ARRAY) != Types::INSTANCE { return None; }
-            return Some((Kind::TreeCollection(Types::ARRAY, *shape, Some(layout)), value));
+            return Some((Kind::TreeCollection(Types::ARRAY, *shape, Some(layout), arena.shared_regions(*id)?), value));
         }
     }
     if let Value::Dynamic { id, types: Types::HASH } = &value {
         let arena = m.expressions.borrow();
-        if arena.heap_regions(&value).is_some_and(|r| r.is_dictionary()
-            && r != &crate::heap_regions::Regions::partitioned_dictionary()) {
+        if arena.heap_regions(&value).is_some_and(|r| r.is_dictionary() || r.columns().is_some()) {
             let owner = arena.instance_refs.get(id).copied().unwrap_or(
                 crate::arrays::objects::live::Shape { rows: *id, member: 0 });
             let layout = arena.object_rows.get(&owner.rows).cloned();
-            return Some((Kind::TreeCollection(Types::HASH, owner, layout), value));
+            return Some((Kind::TreeCollection(Types::HASH, owner, layout, arena.shared_regions(*id)?), value));
         }
     }
     if let Some(domains) = m.expressions.borrow().heap_regions(&value) {
@@ -1434,15 +1434,9 @@ fn formal(m: &Machine, kind: &Kind) -> (ExprId, Value) {
         _ => Expr::Parameter { encoding, valid, pair: None, private_pair: false },
     };
     let value = arena.fresh(parameter, types);
-    if let Kind::TreeCollection(types, shape, layout) = kind {
-        use crate::heap_regions::Regions;
+    if let Kind::TreeCollection(_, shape, _, regions) = kind {
         crate::arrays::objects::live::bind(&mut arena, &value, *shape);
-        arena.set_heap_regions(&value, match *types {
-            Types::ARRAY => Regions::writable_array(Types::INSTANCE),
-            Types::HASH if layout.is_some() => Regions::object_dictionary(),
-            Types::HASH => Regions::dictionary(),
-            _ => unreachable!(),
-        });
+        arena.set_heap_regions(&value, (**regions).clone());
     }
     if let Kind::RuntimeInstance(shape, _) = kind {
         crate::arrays::objects::live::bind(&mut arena, &value, *shape);

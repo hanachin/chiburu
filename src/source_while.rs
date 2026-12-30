@@ -25,20 +25,21 @@ pub(crate) const BODY_LIMIT: u64 = 65_536;
 // A recursive call needs a coherent view of its entire input graph.
 // Report all known demands to the loop that owns the objects in one
 // suspension. IDs are valid only in the enclosing activation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Input {
     Array(u64),
     Cursor(u64),
     NestedHash(u64),
     Dictionary(u64),
     PartitionedDictionary(ExprId),
+    RowTable { root: ExprId, columns: Rc<[u16]>, rows: Option<ExprId> },
 }
 
 impl Input {
-    fn id(self) -> Option<u64> {
+    fn id(&self) -> Option<u64> {
         match self {
-            Self::Array(id) | Self::Cursor(id) | Self::NestedHash(id) | Self::Dictionary(id) => Some(id),
-            Self::PartitionedDictionary(_) => None,
+            Self::Array(id) | Self::Cursor(id) | Self::NestedHash(id) | Self::Dictionary(id) => Some(*id),
+            Self::PartitionedDictionary(_) | Self::RowTable { .. } => None,
         }
     }
 }
@@ -633,8 +634,8 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                 // If a cursor or other input predates this loop, its owner
                 // must allocate it first. Rediscover younger inputs on replay
                 // rather than leaking child-local IDs to the parent.
-                let outer = inputs.iter().copied().filter(|input| match input {
-                    Input::PartitionedDictionary(root) => !dictionaries.contains_key(root),
+                let outer = inputs.iter().cloned().filter(|input| match input {
+                    Input::PartitionedDictionary(root) | Input::RowTable { root, .. } => !dictionaries.contains_key(root),
                     _ => m.source_loop.as_ref().map(|p| p.first_local).or(m.suspended_loop)
                         .zip(input.id()).is_some_and(|(first, id)| id < first),
                 }).collect::<Vec<_>>();
@@ -658,6 +659,21 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                                     types.remove(slots.len() + i);
                                 }
                             }
+                        }
+                        Input::RowTable { root, columns, rows } => {
+                            use crate::{arrays::objects::live, heap_regions::Regions};
+                            let hash = &dictionaries[&root];
+                            let mut arena = m.expressions.borrow_mut();
+                            if arena.heap_regions(hash) != Some(&Regions::dictionary()) {
+                                return Err("incompatible Hash row contracts".into());
+                            }
+                            if let Some(rows) = rows {
+                                if rows.0 as usize >= first_expression || !arena.object_rows.contains_key(&rows) {
+                                    return Err("Hash row needs an object layout at loop entry".into());
+                                }
+                                live::bind(&mut arena, hash, live::Shape { rows, member: 0 });
+                            }
+                            arena.set_heap_regions(hash, Regions::row_table(columns));
                         }
                         Input::PartitionedDictionary(root) => {
                             use crate::heap_regions::Regions;
@@ -1463,7 +1479,7 @@ fn replayable(m: &Machine, entry: &crate::state::State, action: &Action) -> bool
         Action::Write { hash, allocations, .. } if allocations.is_empty() || matches!(
             allocations.as_slice(), [crate::runtime_hashes::Allocation::Hash { types: Types::HASH, frozen: false, .. }]
         ) || matches!(allocations.as_slice(), [crate::runtime_hashes::Allocation::Array { frozen: false, .. }])
-            && m.expressions.borrow().heap_regions(hash).is_some_and(|r| r.keyed_domain(Types::SYMBOL).is_some()) =>
+            && m.expressions.borrow().heap_regions(hash).is_some_and(|r| r.keyed_domain(Types::SYMBOL).is_some() || r.columns().is_some()) =>
             return writable_hash(hash),
         // Deletion reads the prior value and updates the same header in
         // program order, even if the previous iteration used another alias.
