@@ -4386,6 +4386,8 @@ class StringExportTest < Minitest::Test
     check(<<~'APP', 'read', <<~'JS')
       require 'strscan'
       class Reader
+        START = /x/
+
         def initialize
           @built = 0
           @table = Hash.new { |h, k| h[k] = {} }
@@ -4401,7 +4403,9 @@ class StringExportTest < Minitest::Test
           out = +""
           until src.eos?
             c = src.getch
-            pat = lookup(/#{Regexp.escape(c)}/, /x/)
+            stop = /#{Regexp.escape(c)}/
+            lookup(stop, /x/)
+            pat = lookup(stop, START)
             out << "!" if src.check(pat)
           end
           out + @built.to_s

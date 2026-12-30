@@ -47,6 +47,11 @@ pub(crate) fn allocate(m: &mut Machine, id: u64) -> Result<Action, Failure> {
 
 fn pattern(m: &mut Machine, v: &Value) -> Result<(Value, Value), Failure> {
     let fields = match v {
+        Value::Saved(_) if m.world.owner(v, &m.state)? == "Regexp" => {
+            let (source, flags) = crate::regexp::substitution_regexp(m, v)?
+                .ok_or("nested Hash needs an exact saved Regexp")?;
+            (Value::Bytes(source.into()), Value::int(flags))
+        }
         Value::Local(_) if m.world.owner(v, &m.state)? == "Regexp"
             && m.state.object(v).is_ok_and(|o| o.kind == "Instance" && o.site.is_empty()) => {
             (m.read_ivar(v, "@source")?, m.read_ivar(v, "@options")?)
