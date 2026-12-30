@@ -1037,8 +1037,14 @@ fn iteration(
                 projected.next_id = baseline.next_id;
                 projected.aliases.retain(|key, value| {
                     baseline.aliases.contains_key(key)
-                        || if owned.contains(key) || private_copy(&m.expressions.borrow(), key, parameter)
-                            && !matches!(key, Value::Dynamic { id, .. } if sources.contains(id))
+                        || if owned.contains(key) || matches!(key, Value::Dynamic { id, .. } if
+                            !sources.contains(id) && {
+                                let arena = m.expressions.borrow();
+                                private_copy(&arena, key, parameter)
+                                    || crate::return_region::private_string(&arena, key, parameter.0 as usize, &[], 0)
+                                    || arena.scopes.get(id) == Some(&parameter)
+                                        && crate::string_mutability::freeze_snapshot(&arena, key, value)
+                            })
                         {
                             false
                         } else { match (key, value) {
@@ -1083,7 +1089,13 @@ fn iteration(
                         .take(4).map(describe).collect::<Vec<_>>();
                     let escaped = projected.escaped_bytes.iter().filter(|value| !baseline.escaped_bytes.contains(*value))
                         .take(4).map(describe).collect::<Vec<_>>();
-                    return Err(format!("Ruby loop changes caller state: {} (record {}, raise {}); heap {heap:?}; frozen {added_frozen:?}; escaped {escaped:?}",
+                    let aliases = if projected.aliases != baseline.aliases {
+                        let differences = |left: &crate::state::State, right: &crate::state::State|
+                            left.aliases.iter().filter(|(k, v)| right.aliases.get(*k) != Some(*v))
+                                .take(3).map(|(k, v)| format!("{} -> {}", describe(k), describe(v))).collect::<Vec<_>>();
+                        format!("; changed aliases {:?}; previous {:?}", differences(&projected, &baseline), differences(&baseline, &projected))
+                    } else { String::new() };
+                    return Err(format!("Ruby loop changes caller state: {} (record {}, raise {}); heap {heap:?}; frozen {added_frozen:?}; escaped {escaped:?}{aliases}",
                         changes.join(", "), m.stack.last().unwrap().record.id, matches!(exit.completion, Completion::Raise(_))).into());
                 }
                 match &exit.completion {
