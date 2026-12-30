@@ -5,6 +5,25 @@ require 'tmpdir'
 require_relative '../validation/rack_release'
 
 class StringExportTest < Minitest::Test
+  def test_loop_header_after_scanner_initialization_owns_the_first_store
+    check(<<~'APP', 'pick', <<~'JS')
+      require 'strscan'
+      Chiburu.export(:pick) do |text|
+        table = {}
+        scan = StringScanner.new(text)
+        until scan.eos?
+          key = scan.getch
+          table[key] = key
+        end
+        table["a"] ? "yes" : "no"
+      end
+    APP
+      assert.equal(app.pick(""), "no");
+      assert.equal(app.pick("雪"), "no");
+      assert.equal(app.pick("ab"), "yes");
+    JS
+  end
+
   def test_tree_collector_recurses_into_the_just_appended_node
     check(<<~'APP', 'parse', <<~'JS')
       require 'strscan'

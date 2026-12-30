@@ -879,7 +879,13 @@ fn drain_queue(
     // Only a committed successor can supply inputs to another proof.
     // Keep pending control joins and the effect's exceptional edges intact.
     let resume_effect = |m: &mut Machine, plan: &mut Plan, cuts: &[crate::effect_join::Boundary]| {
-        let stop = cuts.iter().filter_map(|b| b.stop(m)).min();
+        // The continuation can start on the header itself. Give the loop
+        // its input before a memoized MOVE sequence consumes the guard.
+        let header = m.stack.last().and_then(|frame| {
+            let headers = &frame.flow.loop_headers;
+            headers.get(headers.partition_point(|&pc| pc < frame.pc)).copied()
+        });
+        let stop = cuts.iter().filter_map(|b| b.stop(m)).chain(header).min();
         crate::memo_summaries::after_effect(m, stop, &mut plan.instruction_visits);
     };
     loop {
