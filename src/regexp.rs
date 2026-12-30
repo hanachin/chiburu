@@ -1000,6 +1000,28 @@ fn capture_metadata(
     Ok(Some((source, flags, shape)))
 }
 
+// These two sealed core consumers only inspect the three syntax bits.
+// The host may infer FIXEDENCODING, but cannot change i/m/x. Keep the
+// actual metadata query for Ruby callers observing the complete word.
+pub(crate) fn syntax_options(m: &mut Machine, receiver: &Value, implicit: bool, destination: usize)
+    -> Result<Option<Step>, Failure>
+{
+    let Some(frame) = m.stack.last() else { return Ok(None) };
+    let methods = &m.world.snapshot["core_methods"];
+    let scoped = methods["Regexp#to_s"].as_u64() == Some(frame.record.id);
+    let union = methods["SingletonClass:Regexp#union"].as_u64().and_then(|rid| m.records.get(&rid))
+        .is_some_and(|r| r.children.contains(&frame.record.id));
+    if !(scoped || union) || !matches!(receiver, Value::Local(_) | Value::Saved(_))
+        || m.world.request_constants_changed || m.world.request_dispatch_changed
+    { return Ok(None); }
+    let flags = m.read_ivar(receiver, "@options")?;
+    if expr::types(&flags) != Some(Types::INT) { return Ok(None); }
+    verify(m, "Regexp", "options", implicit)?;
+    verify(m, "Regexp", "__host_metadata", true)?;
+    verify_metadata(m)?;
+    crate::arrays::returning(m, flags, destination)
+}
+
 pub(crate) fn metadata_tuple(
     m: &mut Machine,
     args: &[Value],

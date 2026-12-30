@@ -2400,6 +2400,11 @@ impl Machine {
                 return Ok(step);
             }
         }
+        if class == "Regexp" && name == "options" && block == Value::Nil && args.is_empty() && keywords.is_empty() {
+            if let Some(step) = crate::regexp::syntax_options(self, &receiver, implicit, destination)? {
+                return Ok(step);
+            }
+        }
         let string_regexp = class == "String"
             && matches!(name, "[]" | "slice" | "=~" | "match" | "match?")
             && matches!(args.first(), Some(Value::Local(_) | Value::Saved(_)))
@@ -2415,7 +2420,7 @@ impl Machine {
         if string_regexp
             || matches!(
                 (class.as_str(), name),
-                ("SingletonClass:Regexp", "compile") | (
+                ("SingletonClass:Regexp", "compile" | "union") | (
                     "Regexp",
                     "match"
                         | "match?"

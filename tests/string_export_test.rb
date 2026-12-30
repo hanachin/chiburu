@@ -3959,6 +3959,18 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_dynamic_regexp_union_preserves_scoped_syntax_flags
+    check(<<~'APP', 'probe', <<~'JS')
+      Chiburu.export(:probe) do |text|
+        union = Regexp.union(/#{Regexp.escape(text)}/i, /a.b/m)
+        /\A#{union}\z/.match?("a\nb") && /\A#{union}\z/.match?("A+B") ? "both" : "other"
+      end
+    APP
+      assert.equal(app.probe("a+b"), "both");
+      assert.equal(app.probe("a.b"), "other");
+    JS
+  end
+
   def test_constant_lookup_and_nested_regexp_with_literal_options
     check(<<~'APP', 'lookup', <<~'JS')
       module Grammars
