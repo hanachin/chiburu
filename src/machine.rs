@@ -1181,8 +1181,14 @@ impl Machine {
             // ordinary proof checks its field accesses in the same activation
             // or rebases them at the next projected boundary.
             let pattern_input = shared_projection && block == Value::Nil && keywords.is_empty()
-                && !args.is_empty() && args.iter().all(|v| self.state.object(v).is_ok_and(|o|
-                    o.kind == "Instance" && o.class == "Regexp" && o.site.is_empty()))
+                && !args.is_empty() && args.iter().all(|v| match v {
+                    // A union can mix a caller's projected pattern with
+                    // a literal captured during initialization.
+                    Value::Saved(id) => self.world.objects.get(id).is_some_and(|o|
+                        o["kind"] == "Instance" && o["class"] == "Regexp" && o["singleton_class"].is_null()),
+                    _ => self.state.object(v).is_ok_and(|o|
+                        o.kind == "Instance" && o.class == "Regexp" && o.site.is_empty()),
+                })
                 && (matches!(&receiver, Value::Class(owner) if owner.as_ref() == "Regexp" && name == "union" && args.len() >= 2)
                     || args.len() == 1 && matches!(name, "scan" | "check" | "skip" | "scan_until" | "match?")
                         && self.state.object(&receiver).is_ok_and(|o| o.kind == "StringScanner"))
