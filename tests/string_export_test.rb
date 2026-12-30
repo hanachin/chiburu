@@ -547,6 +547,23 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_initialized_symbol_table_revises_a_different_default_write_type
+    check(<<~'APP', 'check', <<~'JS')
+      class Memo
+        TABLE = Hash.new { |cache, key| cache[key] = 42 }
+        TABLE["known"] = :initial
+        def self.read(key)
+          TABLE[key].to_s + ":" + TABLE[key].to_s
+        end
+      end
+      Chiburu.export(:check) { |key| Memo.read(key) }
+    APP
+      assert.equal(app.check("known"), "initial:initial");
+      assert.equal(app.check("雪"), "42:42");
+      assert.equal(app.check("known"), "initial:initial");
+    JS
+  end
+
   def test_saved_hash_default_keeps_writes_within_one_request
     check(<<~'APP', 'check', <<~'JS')
       class Memo

@@ -1,6 +1,7 @@
 //! Initialized Hashes whose default is a captured Ruby block.
-//! The first reachable store proposes a layout and restarts analysis. Every
-//! store in the publishing pass must fit it, even inside a recursive call.
+//! A verified initial symbol table supplies a candidate write domain.
+//! Otherwise the first reachable store proposes a layout and restarts
+//! analysis. Every store must fit, including stores in recursive calls.
 //! The RubyState owns the table. A miss enters the original block, so its
 //! writes, return value and exceptions have the usual Ruby control flow.
 use super::*;
@@ -158,7 +159,15 @@ pub(crate) fn send(m: &mut Machine, id: u64, name: &str, args: &[Value], implici
         return Err("saved Hash needs String or Integer keys".into());
     };
     let key_type = if key_type == Types::INT { Types::INT } else { Types::OPTIONAL_BYTES };
-    let layout = m.native_admission.borrow().shared_saved_hashes.get(&id).cloned();
+    let learned = m.native_admission.borrow().shared_saved_hashes.get(&id).cloned();
+    // saved_symbol_entries checked every initial key and value. Use
+    // the same domain on *all* reads, including those before a default
+    // block is first reached. A different first write discards the
+    // provisional plan and supplies the usual independently checked layout.
+    let inferred = learned.is_none() && seeded;
+    let layout = learned.or_else(|| seeded.then_some(Layout {
+        key: key_type, value: Types::SYMBOL, rows: None,
+    }));
     if layout.as_ref().is_some_and(|layout| layout.key != key_type) {
         return Err("saved Hash key changed its layout".into());
     }
@@ -166,7 +175,7 @@ pub(crate) fn send(m: &mut Machine, id: u64, name: &str, args: &[Value], implici
     let cache_key = Key::new(&m.expressions.borrow(), &key);
     if let [_, value] = args {
         let value = m.resolve(value);
-        let Some(layout) = layout else {
+        let Some(layout) = layout.filter(|_| !inferred || type_with_symbol(&value) == Some(Types::SYMBOL)) else {
             return Err(Failure::NeedSharedSavedHash(id, Box::new(Layout::observe(m, key_type, &value)?)));
         };
         let mut allocations = vec![];
