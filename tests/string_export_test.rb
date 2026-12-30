@@ -2149,6 +2149,80 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_recursive_activation_can_temporarily_swap_its_stack
+    source = <<~'APP'
+      require 'strscan'
+      class Tree
+        attr_reader :children
+        def initialize
+          @children = []
+        end
+      end
+      class Walker
+        def initialize
+          @stack = []
+          @current = nil
+          @prefix = ""
+          @mode = :outer
+        end
+        def visit(node, prefix)
+          @stack.push([@current, @prefix])
+          @current, @prefix = node, prefix
+          child = @current.children.last
+          before = child ? visit(child, prefix + ".") : ""
+          env = save
+          @stack = []
+          @mode = :inner
+          token = token_for(@prefix)
+          inside = @mode == :inner ? "I" : "!"
+          restore(env)
+          text = before + token + inside + (@mode == :outer ? "O" : "!")
+          @current, @prefix = *@stack.pop
+          text
+        end
+        def token_for(value)
+          @stack.push(value)
+          @stack.pop
+        end
+        def save
+          [@stack, @mode]
+        end
+        def restore(env)
+          @stack, @mode = *env
+        end
+      end
+      Chiburu.export(:visit) do |text|
+        roots = []
+        scan = StringScanner.new(text)
+        until scan.eos?
+          n = Tree.new
+          roots << n
+          if scan.getch == "+"
+            c = Tree.new
+            n.children << c
+            c.children << Tree.new
+          end
+        end
+        node = roots.last
+        node ? Walker.new.visit(node, "x") : ""
+      end
+    APP
+    check(source, 'visit', <<~'JS')
+      assert.equal(app.visit(""), "");
+      assert.equal(app.visit("a"), "xIO");
+      assert.equal(app.visit("+"), "x..IOx.IOxIO");
+      assert.equal(app.visit("+a"), "xIO");
+    JS
+    error = assert_raises(RackRelease::BuildFailed) do
+      build(source.sub("    restore(env)", "    @mode = :outer")) { flunk "unrestored stack" }
+    end
+    assert_includes error.message, "did not restore its saved stack"
+    error = assert_raises(RackRelease::BuildFailed) do
+      build(source.sub("    restore(env)", "    restore(env)\n    @mode = :inner")) { flunk "unrestored field" }
+    end
+    assert_includes error.message, "changes a projected receiver input"
+  end
+
   def test_recursive_helper_borrows_a_private_stack_across_a_block
     check(<<~'APP', 'visit', <<~'JS')
       require 'strscan'

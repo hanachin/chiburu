@@ -258,6 +258,28 @@ impl Frame {
         Value::Record(ACTIVE.into(), vec![receiver.clone()].into())
     }
 
+    // An activation may temporarily install a fresh stack, then
+    // restore the original reference. The synthetic pop below checks
+    // the identity of that stack. Other scalar bindings still have
+    // to compare equal to their incoming values at every normal exit.
+    pub(crate) fn permits_rebinding(
+        &self, m: &Machine, formal: &crate::projection_reads::Formal,
+        key: &str, value: &Value, first_local: u64,
+    ) -> bool {
+        let receiver = formal.receiver();
+        let Ok(object) = m.state.object(&receiver) else { return false };
+        if !object.ivars.contains_key(ACTIVE) { return false; }
+        if self.stack == key {
+            return *value == self.saved_stack(&receiver) || matches!(value, Value::Local(id) if *id >= first_local
+                && !m.state.escaped_arrays.contains(id) && !m.state.frozen.contains(id)
+                && !m.state.runtime_arrays.contains_key(id)
+                && m.state.heap.get(id).is_some_and(|o| o.class == "Array" && o.kind == "Array"
+                    && o.site.is_empty() && o.ivars.is_empty() && o.data.is_empty()));
+        }
+        let immediate = |v: &Value| matches!(v, Value::Nil | Value::Bool(_) | Value::Integer(_) | Value::Symbol(_));
+        formal.root_field(key).is_some_and(immediate) && immediate(value)
+    }
+
     pub(crate) fn check_write(&self, state: &crate::state::State, receiver: &Value, key: &str) -> Result<(), Failure> {
         if self.stack == key || self.temporary(key) && !state.object(receiver)?.ivars.contains_key(ACTIVE) {
             return Err("recursive call writes outside its private receiver frame".into());
@@ -266,8 +288,13 @@ impl Frame {
     }
 
     pub(crate) fn check(&self, formal: &crate::projection_reads::Formal, state: &crate::state::State, receiver: &Value, key: &str) -> Result<(), Failure> {
-        if self.stack == key && state.object(receiver)?.ivars.get(key) != Some(&self.saved_stack(receiver)) {
-            return Err("recursive call observes an unknown saved stack".into());
+        if self.stack == key {
+            let slots = &state.object(receiver)?.ivars;
+            if slots.get(key) != Some(&self.saved_stack(receiver))
+                && !(slots.contains_key(ACTIVE) && matches!(slots.get(key), Some(Value::Local(_))))
+            {
+                return Err("recursive call observes an unknown saved stack".into());
+            }
         }
         if self.temporary(key) && !state.object(receiver)?.ivars.contains_key(key) {
             // Only the save itself is synthetic. A real read before the
@@ -302,6 +329,14 @@ pub(crate) fn step(m: &mut Machine) -> Result<bool, Failure> {
     // unknown incoming slots of the outer projection. Keep those values
     // reachable (including mutable aliases) until the matching pop.
     let slots = &m.state.object(&frame.receiver)?.ivars;
+    if slots.contains_key(ACTIVE) && slots.get(&saved.stack) != Some(&saved.saved_stack(&frame.receiver)) {
+        // A nested pair on the newly installed Array is ordinary Ruby.
+        // The activation owning the hidden suffix must restore it first.
+        if !save && matches!(slots.get(ACTIVE), Some(Value::Sequence(top)) if top.first() == Some(&frame.frame)) {
+            return Err("recursive receiver did not restore its saved stack".into());
+        }
+        return Ok(false);
+    }
     // Iterator callbacks suspend their caller's execution stack. Match the
     // activation by its symbolic frame, independent of that stack's depth.
     let mut values = vec![frame.frame.clone()];

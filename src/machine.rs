@@ -2971,11 +2971,15 @@ impl Machine {
     }
 
     fn check_projected_store(&self, receiver: &Value, key: &str, value: &Value) -> Result<(), Failure> {
-        if let Some((formal, projection)) = self.native_frame.as_ref().and_then(|f| f.projection.as_ref()) {
-            if formal.is_root(receiver) && projection.graph.saved.is_some()
-                && self.state.object(receiver)?.ivars.get(key) == Some(value)
-                && !self.state.frozen.contains(&receiver.local()?)
-            { return Ok(()); }
+        if let Some((native, (formal, projection))) = self.native_frame.as_ref()
+            .and_then(|f| f.projection.as_ref().map(|pair| (f, pair))) {
+            if formal.is_root(receiver) && !self.state.frozen.contains(&receiver.local()?) {
+                if let Some(saved) = &projection.graph.saved {
+                    if self.state.object(receiver)?.ivars.get(key) == Some(value)
+                        || saved.permits_rebinding(self, formal, key, value, native.first_local)
+                    { return Ok(()); }
+                }
+            }
         }
         match self.check_projected_field(receiver, key, true) {
             Err(Failure::NeedProjection(mut demand)) if self.native_frame.as_ref().is_some_and(|frame| frame.environment) => {
