@@ -291,7 +291,13 @@ impl Machine {
         // A table of immediate results can be read without creating an
         // activation-local copy. Mutable tables still need the saved-read
         // guards above and a representation proof for every key.
-        let dynamic_table = matches!(probe, Value::Dynamic { types, .. } if types.subset(Types::OPTIONAL_BYTES))
+        // Both finite lookup implementations reject non-String tags
+        // before reading any bytes. A scalar union therefore needs no
+        // branch expansion when the entire index consists of ASCII keys.
+        // Check the key methods on all possible probes below.
+        let scalar = Types::OPTIONAL_BYTES.union(Types::BOOL).union(Types::INT).union(Types::SYMBOL);
+        let dynamic_table = matches!(probe, Value::Dynamic { types, .. }
+            if types.subset(Types::OPTIONAL_BYTES) || types.contains(Types::BYTES) && types.subset(scalar))
             && (hash["default"].is_boolean() || hash["default"].is_null());
         if hash["kind"] != "Hash"
             || hash.get("class").is_some_and(|class| class != "Hash")
@@ -349,9 +355,11 @@ impl Machine {
         let contracts = self.contracts.as_mut().unwrap();
         if contracts.intrinsic(&mut self.world, "Hash", "[]", implicit).is_err()
             || miss && contracts.intrinsic(&mut self.world, "Hash", "default", false).is_err()
-            || (dynamic_table || probe == Value::Nil) && expr::types(&probe).is_some_and(|t| t.contains(Types::NIL))
-                && (contracts.intrinsic(&mut self.world, "NilClass", "hash", false).is_err()
-                    || contracts.intrinsic(&mut self.world, "NilClass", "eql?", false).is_err())
+            || (dynamic_table || probe == Value::Nil) && expr::types(&probe).is_some_and(|types|
+                expr::CLASS_DOMAINS.into_iter().any(|(kind, _, owner)|
+                    kind != Types::BYTES && types.contains(kind)
+                        && (contracts.intrinsic(&mut self.world, owner, "hash", false).is_err()
+                            || contracts.intrinsic(&mut self.world, owner, "eql?", false).is_err())))
             || string_key && (contracts.intrinsic(&mut self.world, "String", "hash", false).is_err()
                 || contracts.intrinsic(&mut self.world, "String", "eql?", false).is_err())
         {
@@ -662,6 +670,29 @@ mod tests {
         }
         m.materialize(&Value::Saved(10)).unwrap();
         assert_eq!(lookup(&mut m), None);
+    }
+
+    #[test]
+    fn a_string_index_can_reject_other_scalar_tags_without_loading_the_hash() {
+        let world = crate::world::World::new(serde_json::json!({
+            "classes": {"String":{"id":1},"Hash":{"id":2},"Integer":{"id":3},"Symbol":{"id":4},
+                "TrueClass":{"id":5},"FalseClass":{"id":6},"NilClass":{"id":7}},
+            "methods": {}, "ireps": [], "objects": [
+                {"id":10,"kind":"Hash","entries":[[{"ref":11},true]],"default":false},
+                {"id":11,"kind":"String","frozen":true,"bytes":"6162"}
+            ]
+        })).unwrap();
+        let mut m = Machine::new(world.clone()).unwrap();
+        m.contracts = Some(crate::admission::Contracts::new(world));
+        let types = Types::OPTIONAL_BYTES.union(Types::BOOL).union(Types::INT).union(Types::SYMBOL);
+        let key = m.expressions.borrow_mut().fresh(expr::Expr::HashReadSlot {
+            event: 0, types, encoding: None, environment_string: false, owned_string: false,
+        }, types);
+        let hit = m.saved_hash_lookup(&Value::Saved(10), &key, false).unwrap().unwrap();
+        assert_eq!(expr::types(&hit), Some(Types::BOOL));
+        assert!(!m.state.aliases.contains_key(&Value::Saved(10)));
+        m.state.forbidden_saved_reads.insert(Value::Saved(11));
+        assert_eq!(m.saved_hash_lookup(&Value::Saved(10), &key, false).unwrap(), None);
     }
 
     #[test]
