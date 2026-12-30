@@ -295,6 +295,50 @@ fn ordered_row_string(arena: &expr::Expressions, target: &Value, first: usize) -
             if crate::arrays::objects::live::shape(arena, row).is_some())
 }
 
+// Destructuring saves an ArrayAt result before running the block.
+// Preserve a local capture's provenance only if every incoming store
+// reads a row of captures allocated in this activation.
+fn capture_slots(arena: &expr::Expressions, nodes: &[crate::plan::Node], first: usize)
+    -> std::collections::HashSet<(u32, usize)>
+{
+    use crate::plan::{EachNode, Node};
+    let mut parameters = std::collections::HashSet::new();
+    let mut observe = |iteration: &crate::plan::ArrayEach| {
+        if arena.heap_regions(&iteration.array).and_then(|r| r.capture_floor())
+            .is_some_and(|floor| floor.0 != 0 && floor.0 as usize >= first)
+        {
+            parameters.insert(iteration.parameter);
+        }
+    };
+    for node in nodes {
+        if let Node::ArrayEach { iteration, .. } = node {
+            observe(iteration);
+            iteration.walk_nodes(&mut |inner| {
+                if let EachNode::Loop { iteration, .. } = inner { observe(iteration); }
+            });
+        }
+    }
+    if parameters.is_empty() { return Default::default(); }
+    let mut slots = std::collections::HashMap::new();
+    nodes_have_effect(nodes, |action| {
+        if let Action::HandlerValues { event, values } = action {
+            for (field, value) in values.iter().enumerate() {
+                let local = row_source(arena, value).is_some_and(|id| parameters.contains(&id));
+                *slots.entry((*event, field)).or_insert(true) &= local;
+            }
+        }
+        false
+    });
+    slots.into_iter().filter_map(|(slot, local)| local.then_some(slot)).collect()
+}
+
+fn row_source(arena: &expr::Expressions, value: &Value) -> Option<crate::ids::ExprId> {
+    let Value::Dynamic { id, .. } = value else { return None };
+    let expr::Expr::Apply { op: expr::PureOp::ArrayAt, args } = &arena.nodes[id.0 as usize] else { return None };
+    let Value::Dynamic { id, .. } = args.first()? else { return None };
+    Some(*id)
+}
+
 /// Preserve the caller's String facts. The emitted effects still run for
 /// fresh Strings owned by this activation or by a callee in the checked group.
 pub(crate) fn projected_field_write<'a>(
@@ -312,6 +356,7 @@ pub(crate) fn projected_field_write<'a>(
         let arena = body.expressions.borrow();
         let mut callees = Vec::new();
         let mut write = None;
+        let captures = std::cell::OnceCell::new();
         nodes_have_effect(&body.nodes, |action| {
             let (operation, target) = match action {
                 Action::NativeCall { function, .. } => {
@@ -334,6 +379,13 @@ pub(crate) fn projected_field_write<'a>(
                 Action::FreezeString { value, .. } => ("freeze", value),
                 _ => return false,
             };
+            if let Value::Dynamic { id, .. } = target {
+                if let expr::Expr::HandlerValue { event, field, shared_heap_read: true, .. } = &arena.nodes[id.0 as usize] {
+                    if captures.get_or_init(|| capture_slots(&arena, &body.nodes, first)).contains(&(*event, *field as usize)) {
+                        return false;
+                    }
+                }
+            }
             if owned_string(&arena, target, first, arguments, 0) {
                 return false;
             }
@@ -433,6 +485,36 @@ fn owned_string(
 mod tests {
     use super::*;
     use crate::{expr::Encoding, ids::NodeId, plan::{Node, Plan}};
+
+    #[test]
+    fn projected_capture_slots_require_a_fresh_row_on_every_path() {
+        use crate::{expr::{Expr, PureOp}, heap_regions::Regions, ids::ExprId, plan::ArrayEach};
+        let mut arena = expr::Expressions::default();
+        let array = arena.fresh(Expr::CollectionSlot { event: 1, values: Some(Types::ARRAY) }, Types::ARRAY);
+        let row = arena.fresh(Expr::Parameter {
+            encoding: None, valid: false, pair: None, private_pair: false,
+        }, Types::ARRAY);
+        let Value::Dynamic { id: parameter, .. } = &row else { unreachable!() };
+        let field = arena.fresh(Expr::Apply {
+            op: PureOp::ArrayAt, args: vec![row.clone(), Value::Integer(0.into())],
+        }, Types::BYTES);
+        let assign = |value| Node::IteratorHash {
+            action: Action::HandlerValues { event: 2, values: vec![value] }.into(), next: NodeId(0),
+        };
+        let mut nodes = vec![Node::ArrayEach {
+            iteration: ArrayEach {
+                array: array.clone(), hash_input: false, shared_array_input: false, reverse: false,
+                map_in_place: false, indexed: false, input_start: None, hash: None, collect: false,
+                shared_output: false, parameter: *parameter, root: NodeId(0), nodes: vec![],
+            }.into(),
+            next: NodeId(0), failures: vec![],
+        }, assign(field)];
+        arena.set_heap_regions(&array, Regions::string_rows(Some(Encoding::Utf8), ExprId(1)));
+        assert!(capture_slots(&arena, &nodes, 1).contains(&(2, 0)));
+        assert!(capture_slots(&arena, &nodes, 2).is_empty());
+        nodes.push(assign(Value::text("borrowed")));
+        assert!(capture_slots(&arena, &nodes, 1).is_empty());
+    }
 
     #[test]
     fn only_ordered_same_encoding_row_writes_can_cross_the_borrow_check() {
@@ -556,14 +638,10 @@ fn nodes_have_effect(nodes: &[crate::plan::Node], mut check: impl FnMut(&Action)
 pub(crate) fn capture_writes(
     arena: &expr::Expressions, array: &Value, parameter: crate::ids::ExprId, nodes: &[crate::plan::Node],
 ) -> Option<crate::ids::ExprId> {
-    use expr::{Expr, PureOp};
+    use expr::Expr;
     let first = arena.heap_regions(array)?.capture_floor()?;
     if first.0 == 0 { return None; }
-    let from_row = |v: &Value| {
-        let Value::Dynamic { id, .. } = v else { return false };
-        matches!(&arena.nodes[id.0 as usize], Expr::Apply { op: PureOp::ArrayAt, args }
-            if matches!(args.first(), Some(Value::Dynamic { id, .. }) if *id == parameter))
-    };
+    let from_row = |v: &Value| row_source(arena, v) == Some(parameter);
     let unknown = nodes_have_effect(nodes, |action| {
         let target = match action {
             Action::ReplaceString { target, .. } | Action::RetagString { target, .. } => target,

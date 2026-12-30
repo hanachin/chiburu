@@ -415,7 +415,14 @@ impl Changes {
                         _ => None,
                     }).filter(|saved| prefix.iter().all(|row|
                         matches!(row, Value::Dynamic { id, .. } if id > saved)))
-                        .map_or(crate::ids::ExprId(0), |saved| crate::ids::ExprId(saved.0 + 1));
+                        .map(|saved| crate::ids::ExprId(saved.0 + 1))
+                        // Outside a substitution, retain the allocation bound
+                        // of this activation for the projected write check.
+                        .or_else(|| m.native_frame.as_ref()
+                            .map(|frame| crate::ids::ExprId(frame.first_expression as u32))
+                            .filter(|first| prefix.iter().all(|row|
+                                matches!(row, Value::Dynamic { id, .. } if id >= first))))
+                        .unwrap_or(crate::ids::ExprId(0));
                     crate::heap_regions::Regions::string_rows(row_mode, first)
                 } else { crate::heap_regions::Regions::writable_array(items) };
                 allocations.push(Allocation::Array { event, items: prefix, frozen: false });

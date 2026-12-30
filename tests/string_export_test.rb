@@ -2097,6 +2097,58 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_destructured_capture_write_in_a_recursive_method_preserves_the_input
+    check(<<~'APP', 'visit', <<~'JS')
+      require 'strscan'
+      class Tree
+        attr_reader :children
+        def initialize
+          @children = []
+        end
+      end
+      class Walker
+        def initialize(input)
+          @stack = []
+          @current = nil
+          @prefix = ""
+          @input = input
+        end
+        def visit(node, prefix)
+          @stack.push([@current, @prefix])
+          @current, @prefix = node, prefix
+          child = @current.children.last
+          text = child ? visit(child, prefix) : +""
+          @input.scan(/([A-Z]+):([a-z]+)/).each do |key, value|
+            key.downcase!
+            text = text + key + value
+          end
+          @current, @prefix = *@stack.pop
+          text
+        end
+      end
+      Chiburu.export(:visit) do |text|
+        roots = []
+        scan = StringScanner.new(text)
+        until scan.eos?
+          n = Tree.new
+          roots << n
+          if scan.getch == "+"
+            c = Tree.new
+            n.children << c
+            c.children << Tree.new
+          end
+        end
+        node = roots.last
+        node ? Walker.new(text).visit(node, ".") + "/" + text : ""
+      end
+    APP
+      assert.equal(app.visit(""), "");
+      assert.equal(app.visit("A:foo B:bar"), "afoobbar/A:foo B:bar");
+      assert.equal(app.visit("X:snow+"), "xsnowxsnowxsnow/X:snow+");
+      assert.equal(app.visit("雪"), "/雪");
+    JS
+  end
+
   def test_recursive_row_append_keeps_string_aliases
     check(<<~'APP', 'grow', <<~'JS')
       require 'strscan'
