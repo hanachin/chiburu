@@ -289,7 +289,7 @@ impl Boundary {
         let mut pending = vec![value.clone()];
         let mut seen = std::collections::HashSet::new();
         while let Some(v) = pending.pop() {
-            if Self::materialized_scalar(arena, &v) { continue; }
+            if Self::materialized_scalar(arena, &v) || crate::value_join::stored_symbol(arena, &v) { continue; }
             let Value::Dynamic { id, types: Types::INT } = v else {
                 if !matches!(v, Value::Integer(_)) { return false; }
                 continue;
@@ -310,7 +310,7 @@ impl Boundary {
     // needs a new evaluation at the cut; it must not repeat a mutable read.
     fn can_carry_changes(&self, a: &Machine, b: &Machine) -> bool {
         let arena = a.expressions.borrow();
-        let scalar = |v: &Value| Self::joinable_scalar(v)
+        let scalar = |v: &Value| crate::value_join::stored_symbol(&arena, v) || Self::joinable_scalar(v)
             && (self.edge_scalar(&arena, v) || self.stable(&arena, v));
         let reference = |v: &Value| *v == Value::Nil || crate::value_join::stored_reference(&arena, v);
         let compatible = |(x, y): (&Value, &Value)| x == y || scalar(x) && scalar(y) || reference(x) && reference(y);

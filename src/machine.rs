@@ -1033,6 +1033,15 @@ impl Machine {
         if let ("[]", [key], Value::Nil, []) = (name, args.as_slice(), &block, keywords.as_slice())
         {
             if let Some(value) = self.saved_hash_lookup(&receiver, key, implicit)? {
+                // Evaluate a finite Symbol lookup once at the Ruby read. Its
+                // String input can be modified before the result is used.
+                if self.source_loop.is_some() && !self.pure_array_callback
+                    && matches!(&value, Value::Dynamic { types, .. } if types.contains(crate::expr::Types::SYMBOL))
+                {
+                    let (symbol, action) = crate::predicate_values::snapshot(self, value)?;
+                    return crate::arrays::returning_with_action(self, symbol, destination, Some(action))?
+                        .ok_or("saved Symbol lookup continuation".into());
+                }
                 self.reload()?;
                 let caller = self.stack.last_mut().ok_or("saved Hash continuation")?;
                 caller.registers[destination] = value;

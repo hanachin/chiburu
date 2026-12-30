@@ -84,8 +84,21 @@ pub(crate) fn same_shape(left: &Machine, right: &Machine, allow_mixed: bool) -> 
         && same_store(&left.state, &right.state, Some(&left.expressions.borrow()))
 }
 
+pub(crate) fn stored_symbol(arena: &expr::Expressions, value: &Value) -> bool {
+    matches!(value, Value::Symbol(_))
+        || matches!(value, Value::Dynamic { id, types: Types::SYMBOL }
+            if matches!(&arena.nodes[id.0 as usize], Expr::Snapshot { .. } | Expr::HandlerValue { .. }))
+}
+
+fn slot_type(value: &Value) -> Option<Types> {
+    if matches!(value, Value::Symbol(_)) { Some(Types::SYMBOL) } else { expr::types(value) }
+}
+
 fn compatible_value(a: &Value, b: &Value, register: bool, allow_mixed: bool) -> bool {
     if a == b {
+        return true;
+    }
+    if register && slot_type(a) == Some(Types::SYMBOL) && slot_type(b) == Some(Types::SYMBOL) {
         return true;
     }
     let (Some(a), Some(b)) = (expr::types(a), expr::types(b)) else { return false };
@@ -146,11 +159,18 @@ fn same_store(base: &State, end: &State, arena: Option<&expr::Expressions>) -> b
 impl Slot {
     fn new(incoming: Vec<Value>, machines: &[&Machine], first_expression: usize, allow_mixed: bool) -> Option<Self> {
         let types = incoming.iter().try_fold(Types(0), |set, value| {
-            Some(set.union(expr::types(value)?))
+            Some(set.union(slot_type(value)?))
         })?;
+        if types == Types::SYMBOL {
+            // Keep separate literal paths when the whole column is known.
+            // A stored runtime Symbol already needs dynamic dispatch.
+            let arena = machines[0].expressions.borrow();
+            if machines[0].source_loop.is_none() || !incoming.iter().any(|v| matches!(v, Value::Dynamic { .. }))
+                || !incoming.iter().all(|v| stored_symbol(&arena, v)) { return None; }
+        }
         let non_nil = Types(types.0 & !Types::NIL.0);
         if !matches!(non_nil, Types::BOOL | Types::BYTES | Types::INT | Types::ARRAY | Types::HASH)
-            && types != Types::INSTANCE && !(allow_mixed && non_nil == MIXED_COLLECTION) {
+            && !matches!(types, Types::INSTANCE | Types::SYMBOL) && !(allow_mixed && non_nil == MIXED_COLLECTION) {
             return None;
         }
         let shared_string = non_nil == Types::BYTES && incoming.iter().zip(machines).all(|(value, m)|

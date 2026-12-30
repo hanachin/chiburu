@@ -1995,6 +1995,32 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_loop_preserves_a_symbol_lookup_across_key_mutation
+    check(<<~'APP', 'render', <<~'JS')
+      require 'strscan'
+      class Reader
+        TAGS = { "a" => :first, "b" => :second }.freeze
+        def render(text)
+          src = StringScanner.new(text)
+          out = +""
+          until src.eos?
+            key = src.getch.to_s
+            tag = TAGS[key] || :unknown
+            key.replace("b")
+            out << (tag == :first ? "A" : tag == :second ? "B" : "_")
+          end
+          out
+        end
+      end
+      Chiburu.export(:render) { |text| Reader.new.render(text) }
+    APP
+      assert.equal(app.render(""), "");
+      assert.equal(app.render("ab"), "AB");
+      assert.equal(app.render("ba猫"), "BA_");
+      assert.equal(app.render("bbbba"), "BBBBA");
+    JS
+  end
+
   def test_recursive_row_append_keeps_string_aliases
     check(<<~'APP', 'grow', <<~'JS')
       require 'strscan'
