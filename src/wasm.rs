@@ -2064,6 +2064,10 @@ impl<'a> Emitter<'a> {
                         }
                     }
                     PureOp::IsNil => format!("(call $bool (i32.eqz {a}))"),
+                    PureOp::ToString if expr::types(&args[0]).is_some_and(|ty| ty.contains(Types::SYMBOL)) => {
+                        self.needs_symbol_text = true;
+                        format!("(call $scalar_or_symbol_text {a})")
+                    }
                     PureOp::ToString => format!("(call $to_s {a})"),
                     PureOp::SymbolText => { self.needs_symbol_text = true; format!("(call $symbol_text {a})") },
                     PureOp::Concat => format!("(call $concat {a} {b})"),
@@ -4730,7 +4734,12 @@ fn lower_with_facts<'a>(
         },
         symbol_text = if e.needs_symbol_text {
             "(func $symbol_text (param $symbol i32)(result i32)
-                (call $string (call $string_data (local.get $symbol))(i32.load offset=4 (local.get $symbol))))"
+                (call $string (call $string_data (local.get $symbol))(i32.load offset=4 (local.get $symbol))))
+             (func $scalar_or_symbol_text (param $v i32)(result i32)
+                (if (local.get $v)
+                  (then (if (i32.eq (i32.load8_u (local.get $v))(i32.const 11))
+                    (then (return (call $symbol_text (local.get $v)))))))
+                (call $to_s (local.get $v)))"
         } else { Code::new() },
         json_values = if e.needs_json_values {
             let reader = include_str!("json_value_decode.wat");

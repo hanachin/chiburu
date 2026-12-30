@@ -89,6 +89,35 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_tree_payload_converts_symbols_and_strings_through_the_same_reader
+    check(<<~'APP', 'pick', <<~'JS')
+      require 'strscan'
+      class Token
+        attr_reader :value
+        def initialize(value)
+          @value = value
+        end
+      end
+      Chiburu.export(:pick) do |text|
+        tokens = []
+        scan = StringScanner.new(text)
+        until scan.eos?
+          ch = scan.getch || ""
+          if ch == "-"
+            tokens << Token.new(:separator)
+          else
+            tokens << Token.new(ch)
+          end
+        end
+        tokens.map { |item| item.value.to_s }.join
+      end
+    APP
+      assert.equal(app.pick(""), "");
+      assert.equal(app.pick("雪-猫-"), "雪separator猫separator");
+      assert.equal(app.pick("--"), "separatorseparator");
+    JS
+  end
+
   def test_tree_collector_recurses_into_the_just_appended_node
     check(<<~'APP', 'parse', <<~'JS')
       require 'strscan'
