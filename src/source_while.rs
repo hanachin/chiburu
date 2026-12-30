@@ -618,7 +618,8 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                 // must allocate it first. Rediscover younger inputs on replay
                 // rather than leaking child-local IDs to the parent.
                 let outer = inputs.iter().copied().filter(|input|
-                    m.source_loop.as_ref().is_some_and(|parent| input.id() < parent.first_local)
+                    m.source_loop.as_ref().map(|p| p.first_local).or(m.suspended_loop)
+                        .is_some_and(|first| input.id() < first)
                 ).collect::<Vec<_>>();
                 if !outer.is_empty() { return Err(Failure::NeedLoopInputs(outer)); }
                 m.state = state.clone();
@@ -1076,6 +1077,16 @@ fn iteration(
                             return Err("loop exposes a private String version".into());
                         }
                     } else if !expr::types(&value).is_some_and(|t| t.subset(Types::INT.union(Types::OPTIONAL_BYTES).union(Types::BOOL))) {
+                        // A callback may have borrowed the counter after
+                        // this loop had already lifted it as an integer.
+                        // Allocate the cell once on the owning preheader.
+                        if let Location::Ivar(id, _) = location {
+                            if entry.heap.get(id).is_some_and(|o| o.kind == "StringScanner")
+                                && crate::request_environment::shared(&value).is_some()
+                            {
+                                return Err(Failure::NeedLoopInputs(vec![Input::Cursor(*id)]));
+                            }
+                        }
                         return Err("loop location requires a scalar".into());
                     } else if expr::types(&value).is_some_and(|ty| ty.contains(Types::BYTES)) {
                         // The slot carries the actual String reference. It must

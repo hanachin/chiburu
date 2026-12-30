@@ -209,7 +209,7 @@ impl Frame {
         let mut candidates = self.fields.iter().filter_map(|key| {
             let value = receiver.ivars.get(key)?;
             let id = value.local().ok()?;
-            (id >= m.iterator_local_start.or_else(|| m.source_loop.as_ref().map(|s| s.first_local))? && m.state.heap.get(&id)?.kind == "StringScanner")
+            (id >= m.source_loop.as_ref().map(|s| s.first_local).or(m.iterator_local_start)? && m.state.heap.get(&id)?.kind == "StringScanner")
                 .then(|| (key.clone(), value.clone()))
         });
         let candidate = candidates.next()?;

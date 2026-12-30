@@ -94,7 +94,8 @@ impl Demands {
         let mut inputs = BTreeSet::new();
         for owner in &hints.cursors {
             let Some(id) = owner.bind(m) else { continue };
-            if m.source_loop.as_ref().is_some_and(|parent| id < parent.first_local) { continue; }
+            if m.source_loop.as_ref().map(|p| p.first_local).or(m.suspended_loop)
+                .is_some_and(|first| id < first) { continue; }
             let object = &m.state.heap[&id];
             let mut fields = object.ivars.values().filter(|v| crate::request_environment::shared(v).is_none()).peekable();
             if object.kind == "StringScanner" && object.site.is_empty() && fields.peek().is_some()
@@ -201,6 +202,9 @@ mod tests {
         m.state = m.state.write(&root, "@input", b.clone()).unwrap();
         assert_eq!(cache.cursors(&m, 1, 0).unwrap(), [super::super::Input::Cursor(b.local().unwrap())]);
         assert!(cache.cursors(&m, 1, 1).is_none());
+        m.suspended_loop = Some(m.state.next_id);
+        assert!(cache.cursors(&m, 1, 0).is_none());
+        m.suspended_loop = None;
         m.state = m.state.write(&b, "@count", Value::text("unknown")).unwrap();
         assert!(cache.cursors(&m, 1, 0).is_none());
     }
