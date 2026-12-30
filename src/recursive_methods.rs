@@ -2196,8 +2196,18 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
         if saved.is_some() || m.source_loop.is_some() {
             let receiver = m.state.object(&call.receiver)?;
             for name in crate::projection_reads::callees::helper_fields(m, call) {
-                if saved.as_ref().is_some_and(|frame| frame.covers(&name)) { continue; }
-                let Some(value @ Value::Local(id)) = receiver.ivars.get(&name) else { continue };
+                if saved.as_ref().is_some_and(|frame| frame.synthetic_read(&name)) { continue; }
+                let Some(value) = receiver.ivars.get(&name) else { continue };
+                // A delayed sibling may be reached only after every caller
+                // has been analyzed. Pull its helpers' immediate operands
+                // and already represented collectors into that first solve.
+                if inherited && (matches!(value, Value::Symbol(_) | Value::Bool(_) | Value::Nil | Value::Integer(_))
+                    || projected_field(m, value).is_some_and(|(kind, _)| kind.collection()))
+                {
+                    paths.insert(vec![name]);
+                    continue;
+                }
+                let Value::Local(id) = value else { continue };
                 // Hints for literal inputs add no dynamic parameters.
                 // An auto-vivifying table must reach the same preheader
                 // as other borrowed resources on this activation.
@@ -2274,6 +2284,16 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
             }
             if !inputs.is_empty() {
                 return Err(Failure::NeedLoopInputs(inputs.into_iter().collect()));
+            }
+            // An omitted input on a partial receiver is not evidence
+            // of an absent ivar. Ask its owner before binding the child.
+            if inherited {
+                let receiver = m.state.object(&call.receiver)?;
+                for name in paths.iter().filter_map(|p| p.first()) {
+                    if !receiver.ivars.contains_key(name) {
+                        m.check_projected_field(&call.receiver, name, false)?;
+                    }
+                }
             }
             let ordinary = paths.iter().filter(|p| !p.first().is_some_and(|name| cursors.contains_key(name)));
             let Some((mut graph, mut fields)) = crate::projection_reads::Graph::recursive(
