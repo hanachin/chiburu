@@ -703,7 +703,10 @@ impl Boundary {
     pub(crate) fn guard_arm(&self, paths: &[(NodeId, Machine)]) -> Option<Self> {
         let &origin = self.meetings.last()?;
         let first = &paths.first()?.1;
-        if first.source_loop.is_none() || self.passive || self.kind != Kind::Graph { return None; }
+        if self.passive || self.kind != Kind::Graph { return None; }
+        if first.source_loop.is_none() && !first.native_frame.as_ref().is_some_and(|native|
+            native.projection.as_ref().is_some_and(|(_, p)| p.graph.saved.is_some()))
+        { return None; }
         let frame = first.stack.last()?;
         if !crate::flow::conditional(&frame.record.instructions[origin].op) { return None; }
         let mut pcs = paths.iter().map(|(_, arm)| arm.stack.last().unwrap().pc);
