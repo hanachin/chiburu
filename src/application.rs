@@ -967,6 +967,26 @@ fn analyze_passes(
                 shared_collection_freeze = true;
                 true
             }
+            Err(Failure::NeedTreePromotion(crate::value::Value::Dynamic { .. }, schema)) => {
+                // No outlined region owned every producer. Recheck the
+                // entry with the widened fields, including earlier reads.
+                let proposal = (**schema).clone().into_contract()?;
+                let mut pass = admission.borrow_mut();
+                if pass.instance_contracts.contains(&proposal) { false } else {
+                    std::rc::Rc::make_mut(&mut pass.instance_contracts).push(proposal);
+                    pass.revision += 1;
+                    *reuse.borrow_mut() = Default::default();
+                    true
+                }
+            }
+            Err(Failure::NeedSharedSavedHash(id, layout)) => {
+                let mut pass = admission.borrow_mut();
+                if pass.shared_saved_hashes.get(id) == Some(layout.as_ref()) { false } else {
+                    pass.shared_saved_hashes.insert(*id, (**layout).clone());
+                    pass.revision += 1;
+                    true
+                }
+            }
             Err(Failure::NeedSharedSavedArray(id)) => admission.borrow_mut().shared_saved_arrays.insert(*id),
             Err(Failure::NeedNativeBoundary(rid)) => {
                 let first = native_methods.is_empty();

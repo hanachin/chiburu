@@ -483,6 +483,7 @@ pub fn resume(base: &Application, command: &Value) -> Result<Revision, String> {
     crate::backtrace_values::relink(&mut app.plan.expressions.borrow_mut(), &moved);
     if changed.is_empty() {
         app.plan.instruction_visits = 0;
+        app.plan.outlined_visits = 0;
         bind_expressions(&mut app.plan, base);
         return Ok(Revision::Changed(app));
     }
@@ -540,6 +541,7 @@ pub fn resume(base: &Application, command: &Value) -> Result<Revision, String> {
     plan.rack_responses = std::mem::take(&mut app.responses);
     let old_root = plan.root;
     plan.instruction_visits = 0;
+    plan.outlined_visits = 0;
     let mut branches = crate::analysis_limits::Branches::default();
     let mut verified = None;
     let mut program = None;

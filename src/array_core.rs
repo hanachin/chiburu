@@ -371,6 +371,7 @@ pub(crate) fn error(class: &str, message: &str) -> Failure {
 
 pub(crate) fn splat(m: &mut Machine, value: &Value, accepts_mutable_saved: bool) -> Result<Vec<Value>, Failure> {
     let value = &m.resolve(value);
+    if let Some(items) = crate::runtime_hashes::snapshot::splat(m, value) { return Ok(items); }
     let represented_array = match value {
         Value::Local(id) if m.state.runtime_arrays.contains_key(id) =>
             return Err("splat needs known array elements".into()),

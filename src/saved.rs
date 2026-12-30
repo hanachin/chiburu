@@ -103,17 +103,50 @@ impl HashIndex {
         }
         Some(Self { entries: index, default: world.decode(&hash["default"]).ok()?, string_keys })
     }
+
+    fn valid_keys(&self, m: &Machine) -> bool {
+        for &id in &self.string_keys { crate::load_hints::inputs::object(id); }
+        !self.string_keys.iter().any(|&id| {
+            let key = Value::Saved(id);
+            m.state.forbidden_saved_reads.contains(&key)
+                || m.state.world_ivars.contains_key(&key)
+                // A frozen key may also be a value returned by the table.
+                // Reading that value materializes it without changing its hash.
+                || (m.resolve(&key) != key && !m.saved_unchanged(id))
+        })
+    }
+
+    fn symbol_lookup(&self, m: &Machine, probe: &Value) -> Option<Value> {
+        let mut entries = Vec::with_capacity(self.entries.len());
+        for (key, value) in &self.entries {
+            let (Key::Ascii(bytes), Value::Symbol(_)) = (key, value) else { return None };
+            entries.push((bytes.clone(), value.clone()));
+        }
+        if entries.is_empty() { return Some(Value::Nil); }
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Some(m.expressions.borrow_mut().intern(expr::Expr::FiniteStringLookup {
+            key: probe.clone(), entries: Rc::new(entries), encoding: None,
+        }, Types::SYMBOL.union(Types::NIL)))
+    }
+
 }
 
 impl Machine {
+    pub(crate) fn saved_symbol_entries(&self, id: u64, key: &Value) -> Option<Value> {
+        let index = HashIndex::from_snapshot(&self.world, &self.world.objects[&id])?;
+        if !index.valid_keys(self) { return None; }
+        index.symbol_lookup(self, key)
+    }
+
     /// Keep the initialized values (which may include Ruby blocks or
-    /// classes), and branch only on the finite set of Integer keys.
-    pub(crate) fn finite_integer_hash_lookup(
+    /// classes), and branch only on the finite set of Integer or Symbol keys.
+    pub(crate) fn finite_hash_lookup(
         &mut self, receiver: &Value, key: &Value, implicit: bool, destination: usize,
     ) -> Result<Option<Step>, Failure> {
         let key = self.resolve(key);
         let Value::Dynamic { types, .. } = key else { return Ok(None) };
-        if !types.contains(Types::INT) || !types.subset(Types::INT.union(Types::NIL)) {
+        let symbols = types == Types::SYMBOL;
+        if !symbols && (!types.contains(Types::INT) || !types.subset(Types::INT.union(Types::NIL))) {
             return Ok(None);
         }
         let receiver = self.resolve(receiver);
@@ -154,11 +187,14 @@ impl Machine {
         let default = table.default.clone();
         let owners = table.pairs.iter().map(|(candidate, _)| self.world.owner(candidate, &self.state))
             .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
-        let pairs = table.pairs.iter().filter(|(candidate, _)| expr::types(candidate) == Some(Types::INT))
+        let owner = if symbols { "Symbol" } else { "Integer" };
+        let pairs = table.pairs.iter().filter(|(candidate, _)| if symbols {
+            matches!(candidate, Value::Symbol(_))
+        } else { expr::types(candidate) == Some(Types::INT) })
             .cloned().collect::<Vec<_>>();
         for (owner, selector, internal) in [
             ("Hash", "[]", implicit), ("Hash", "default", false),
-            ("Integer", "hash", false), ("Integer", "eql?", false),
+            (owner, "hash", false), (owner, "eql?", false),
         ] {
             if crate::dynamic::verify(self, owner, selector, internal).is_err() {
                 return Ok(None);
@@ -203,24 +239,30 @@ impl Machine {
         if hash["kind"] == "Hash" {
             self.generated_code.borrow_mut().staging.observe(id)?;
         }
+        let probe = self.resolve(key);
+        // A table of immediate results can be read without creating an
+        // activation-local copy. Mutable tables still need the saved-read
+        // guards above and a representation proof for every key.
+        let dynamic_table = matches!(probe, Value::Dynamic { types, .. } if types.subset(Types::OPTIONAL_BYTES))
+            && (hash["default"].is_boolean() || hash["default"].is_null());
         if hash["kind"] != "Hash"
             || hash.get("class").is_some_and(|class| class != "Hash")
             || !hash["singleton_class"].is_null() || !hash["default_proc"].is_null()
             || hash.get("default_mode").is_some_and(|mode| mode != "value")
             || hash["compare_by_identity"] == true
-            || hash["frozen"] != true && self.native_frame.as_ref().is_some_and(|frame| {
+            || !dynamic_table && hash["frozen"] != true && self.native_frame.as_ref().is_some_and(|frame| {
                 !frame.environment && !frame.string_producer && !frame.value_producer
             })
         {
             return Ok(None);
         }
         let key = match key {
-            Value::Symbol(name) => Key::Symbol(name.clone()),
+            _ if dynamic_table => None,
+            Value::Symbol(name) => Some(Key::Symbol(name.clone())),
             _ => {
-                let value = self.resolve(key);
-                let Some(bytes) = self.expressions.borrow().literal_bytes(&value)
+                let Some(bytes) = self.expressions.borrow().literal_bytes(&probe)
                     .filter(|bytes| bytes.len() <= 256 && bytes.is_ascii()) else { return Ok(None) };
-                Key::Ascii(bytes)
+                Some(Key::Ascii(bytes))
             }
         };
         let (value, miss, string_key) = {
@@ -230,26 +272,34 @@ impl Machine {
             }
             let Some(index) = cache.saved_hashes.entry(id)
                 .or_insert_with(|| HashIndex::from_snapshot(&self.world, hash)) else { return Ok(None) };
-            for &id in &index.string_keys { crate::load_hints::inputs::object(id); }
-            if index.string_keys.iter().any(|&id| {
-                let key = Value::Saved(id);
-                self.state.forbidden_saved_reads.contains(&key)
-                    || self.state.world_ivars.contains_key(&key)
-                    // A frozen key may also be a value returned by the table.
-                    // Reading that value materializes it without changing its hash.
-                    || (self.resolve(&key) != key && !self.saved_unchanged(id))
-            }) {
-                return Ok(None);
+            if !index.valid_keys(self) { return Ok(None); }
+            if let Some(key) = key {
+                let (value, miss) = match index.entries.get(&key) {
+                    Some(value) => (value.clone(), false),
+                    None => (index.default.clone(), true),
+                };
+                (value, miss, matches!(key, Key::Ascii(_)))
+            } else if index.default == Value::Nil {
+                let Some(value) = index.symbol_lookup(self, &probe) else { return Ok(None) };
+                (value, true, true)
+            } else {
+                // Only keys whose value differs from the default affect
+                // this predicate. Neither the table nor a key can escape.
+                let Value::Bool(default) = index.default else { return Ok(None) };
+                let mut keys = BTreeSet::new();
+                for (key, value) in &index.entries {
+                    let (Key::Ascii(bytes), Value::Bool(flag)) = (key, value) else { return Ok(None) };
+                    if *flag != default { keys.insert(bytes.clone()); }
+                }
+                (self.string_membership(&probe, keys, default), true, true)
             }
-            let (value, miss) = match index.entries.get(&key) {
-                Some(value) => (value.clone(), false),
-                None => (index.default.clone(), true),
-            };
-            (value, miss, matches!(key, Key::Ascii(_)))
         };
         let contracts = self.contracts.as_mut().unwrap();
         if contracts.intrinsic(&mut self.world, "Hash", "[]", implicit).is_err()
             || miss && contracts.intrinsic(&mut self.world, "Hash", "default", false).is_err()
+            || dynamic_table && expr::types(&probe).is_some_and(|t| t.contains(Types::NIL))
+                && (contracts.intrinsic(&mut self.world, "NilClass", "hash", false).is_err()
+                    || contracts.intrinsic(&mut self.world, "NilClass", "eql?", false).is_err())
             || string_key && (contracts.intrinsic(&mut self.world, "String", "hash", false).is_err()
                 || contracts.intrinsic(&mut self.world, "String", "eql?", false).is_err())
         {
@@ -258,15 +308,86 @@ impl Machine {
         Ok(Some(value))
     }
 
+    fn string_membership(&self, key: &Value, keys: BTreeSet<Vec<u8>>, default: bool) -> Value {
+        if keys.is_empty() { return Value::Bool(default); }
+        // A private, truthy hit value and a nil miss reuse the existing
+        // string index. No entry needs a new Ruby identity.
+        let hit = Value::Bytes(Rc::new(Vec::new()));
+        let entries = keys.into_iter().map(|bytes| (bytes, hit.clone())).collect();
+        let mut arena = self.expressions.borrow_mut();
+        let found = arena.intern(expr::Expr::FiniteStringLookup {
+            key: key.clone(), entries: Rc::new(entries), encoding: Some(Encoding::Utf8),
+        }, Types::OPTIONAL_BYTES);
+        arena.apply(if default { PureOp::Not } else { PureOp::Truth }, vec![found], Types::BOOL)
+    }
+
+    // A membership predicate exposes neither the array nor its entries.
+    // Check every snapshot owner (including the strings) so a later call
+    // with a changed alias cannot reuse a folded read from this body.
+    pub(crate) fn saved_array_member(&mut self, receiver: &Value, key: &Value, implicit: bool)
+        -> Result<Option<Value>, Failure>
+    {
+        let Value::Saved(id) = receiver else { return Ok(None) };
+        let strings = expr::types(key).is_some_and(|t| t.subset(Types::OPTIONAL_BYTES))
+            && self.native_frame.is_some();
+        if !strings && expr::types(key) != Some(Types::SYMBOL) { return Ok(None); }
+        let untouched = |value: &Value| self.resolve(value) == *value
+            && !self.state.forbidden_saved_reads.contains(value) && !self.state.world_ivars.contains_key(value);
+        if !untouched(receiver) { return Ok(None); }
+        let Some(object) = self.world.objects.get(id) else { return Ok(None) };
+        if object["kind"] != "Array" || !object["singleton_class"].is_null()
+            || object.get("class").is_some_and(|c| c != "Array")
+            || !strings && object["frozen"] != true
+        { return Ok(None); }
+        let items = saved_contents(&self.world, object, "Array")?.data;
+        if strings {
+            if items.is_empty() || items.len() > 1024 { return Ok(None); }
+            let mut keys = BTreeSet::new();
+            for item in &items {
+                let Value::Saved(child) = item else { return Ok(None) };
+                if !untouched(item) { return Ok(None); }
+                let Some(entry) = self.world.objects.get(child) else { return Ok(None) };
+                if entry["kind"] != "String" || !entry["singleton_class"].is_null()
+                    || entry.get("class").is_some_and(|c| c != "String")
+                { return Ok(None); }
+                let (bytes, _) = string_content(entry)?;
+                if !bytes.is_ascii() { return Ok(None); }
+                keys.insert(bytes);
+            }
+            crate::dynamic::verify(self, "Array", "include?", implicit)?;
+            crate::dynamic::verify(self, "String", "==", false)?;
+            if *key == Value::Nil { return Ok(Some(Value::Bool(false))); }
+            if expr::types(key).is_some_and(|t| t.contains(Types::NIL)) {
+                let test = self.expressions.borrow_mut().apply(PureOp::IsNil, vec![key.clone()], Types::BOOL);
+                match crate::branch_facts::known(self, &test) {
+                    Some(true) => return Ok(Some(Value::Bool(false))),
+                    Some(false) => {}
+                    None => return Err(Failure::Refine(test)),
+                }
+            }
+            return Ok(Some(self.string_membership(key, keys, false)));
+        }
+        if !items.iter().all(|v| matches!(v, Value::Symbol(_))) { return Ok(None); }
+        crate::dynamic::verify(self, "Array", "include?", implicit)?;
+        crate::dynamic::verify(self, "Symbol", "==", false)?;
+        let mut arena = self.expressions.borrow_mut();
+        let mut result = Value::Bool(false);
+        for item in items.into_iter().rev() {
+            let test = arena.apply(PureOp::Equal, vec![item, key.clone()], Types::BOOL);
+            result = arena.select(test, Value::Bool(true), result)?;
+        }
+        Ok(Some(result))
+    }
+
     pub(crate) fn materialize(&mut self, value: &Value) -> Result<Value, String> {
         self.materialize_value(value, false)
     }
 
-    pub(crate) fn materialize_encoding_name(&mut self, value: &Value) -> Result<Value, String> {
+    pub(crate) fn materialize_readonly_string(&mut self, value: &Value) -> Result<Value, String> {
         self.materialize_value(value, true)
     }
 
-    fn materialize_value(&mut self, value: &Value, encoding_name: bool) -> Result<Value, String> {
+    fn materialize_value(&mut self, value: &Value, readonly_string: bool) -> Result<Value, String> {
         let value = self.resolve(value);
         let Value::Saved(id) = value else {
             return Ok(value);
@@ -288,7 +409,7 @@ impl Machine {
             return Ok(value);
         }
         if self.native_frame.as_ref().is_some_and(|frame| !frame.environment && !frame.string_producer && !frame.value_producer)
-            && object["frozen"] != true && !(encoding_name && kind == "String")
+            && object["frozen"] != true && !(readonly_string && kind == "String")
         {
             return Err("recursive mutable saved collection needs a shared state contract".into());
         }
@@ -463,6 +584,32 @@ mod tests {
         let (represented, allocations) = crate::request_environment::represented(&mut callee, &callee_array).unwrap();
         assert_eq!(represented, caller_array);
         assert!(allocations.is_empty());
+    }
+
+    #[test]
+    fn membership_observes_both_the_original_table_and_its_keys() {
+        let world = crate::world::World::new(serde_json::json!({
+            "classes": {"String": {"id": 1}, "Hash": {"id": 2}}, "methods": {}, "ireps": [],
+            "objects": [
+                {"id": 10, "kind": "Hash", "entries": [[{"ref": 11}, true]], "default": false},
+                {"id": 11, "kind": "String", "frozen": true, "bytes": "6162"}
+            ]
+        })).unwrap();
+        let mut m = Machine::new(world.clone()).unwrap();
+        m.contracts = Some(crate::admission::Contracts::new(world));
+        let query = m.expressions.borrow_mut().fresh(expr::Expr::TextParameter(0), Types::BYTES);
+        let lookup = |m: &mut Machine| m.saved_hash_lookup(&Value::Saved(10), &query, false).unwrap();
+        let reads = crate::state::snapshot::Reads::default();
+        m.state.forbidden_saved_reads = crate::state::snapshot::Exclusions::tracking(Default::default(), reads.clone());
+        assert_eq!(expr::types(&lookup(&mut m).unwrap()), Some(Types::BOOL));
+        for id in [10, 11] {
+            assert!(!reads.permits(&Default::default(), &im_rc::hashset![Value::Saved(id)]));
+            let mut excluded = m.clone();
+            excluded.state.forbidden_saved_reads.insert(Value::Saved(id));
+            assert_eq!(lookup(&mut excluded), None);
+        }
+        m.materialize(&Value::Saved(10)).unwrap();
+        assert_eq!(lookup(&mut m), None);
     }
 
     #[test]

@@ -251,8 +251,40 @@ In the fourth validation report, `evidence/mruby-4.0.0/official-core-after.json`
 
 The earlier public release runs RITE using a Rust VM and reports its own selected cases. Check both the execution mode and the cases before comparing counts. See the [earlier compatibility report](https://github.com/hanachin/chiburu/blob/7a42405a191e164747a5310eaa7d28652dda73dd/docs/whole-coverage.md).
 
+## Hashes with a default block
+
+A mutable Hash created during initialization can retain its Ruby default block. Each RubyState starts with the original entries. A lookup reads the most recent write, then the initial entry. On a miss, the block runs with the Hash and key as arguments. The lookup returns the block result. Only an explicit write, such as `table[key] = value`, changes the table.
+
+The initial table can be empty or contain frozen ASCII String keys and Symbol values. The compiler checks the original keys and their insertion hashes. The supported operations are lookup, membership tests and assignment. Keys share one representation, either Integers or Strings (including `nil` in the latter case). All writes must have a common representation. Values can include scalars and fixed-length arrays of objects with the same fields when the array is unpacked by splat.
+
+## Regular expression replacement
+
+For a UTF-8 subject, a known regular expression and a literal replacement without backslashes, `sub` and `sub!` can use a host search for the first match and splice the result in Wasm. After a successful match, `$1` and other captures refer to the original text.
+
+The pattern can also be a `Regexp` selected at run time from a collection when the compiler can read its source as text and its options as an Integer. The host checks the option bits during the search. If the selected pattern is `nil`, the ordinary conversion raises `TypeError`.
+
+The block forms of `sub` and `sub!` can run a Ruby block on the first match. The block receives the matched text and can read the original captures. The replacement must have the subject’s encoding or contain only ASCII bytes. With an ASCII-8BIT subject, the pattern must match byte by byte. A miss skips the block.
+
+When another variable or object refers to the subject of `sub!`, the compiler can preserve that reference and update the contents on normal return from the block. A `break` or exception skips the replacement. Compilation fails if the block might change the contents of the subject itself. For example, edits confined to fresh captures from a `scan` inside the block leave the subject intact.
+
+For a UTF-8 string, a known regular expression and a literal replacement, `gsub` and `gsub!` can expand numbered captures such as `'\1'`, the entire match (`'\&'`), and named captures such as `'\k<word>'` when the compiler can verify the name. A pattern assembled at run time can also use numbered captures when the options are known and the source is proven to be text. Named replacements require a known capture table. The host matches the original text and returns the replacement and the last match's byte ranges. Ruby code can read the captures after the call. On a private mutable string, `gsub!` updates local aliases and returns `nil` when there is no match. This path requires a pattern supported by the host and a result that fits the host transfer limit.
+
+On an ASCII-8BIT subject, a known ASCII pattern can use the host for byte-oriented searches and substitutions with an ASCII replacement template. For example, `"猫".b.gsub(/(.)/, '<\1>')` wraps each of the three bytes separately. The host represents each high byte with one private-use character during the match and returns byte offsets. This path excludes case folding, Unicode properties, POSIX classes and non-ASCII pattern literals. For an interpolated replacement pattern, the host checks the source and options at run time. A pattern outside this subset fails before the host applies the replacement.
+
+For a finite set of nonempty ASCII prefixes, a call such as `text.gsub!(/^ {0,2}(?:xx|x) ?/, '-')` can use the string’s runtime encoding. This requires a literal ASCII replacement and excludes captures, newlines and case folding. The substitution keeps the original encoding, match priority and last match.
+
+When a search such as `scan` uses a fixed UTF-8 pattern on a binary string, ASCII input can match. A non-ASCII byte raises `Encoding::CompatibilityError`. General regular expression searches on binary strings are unsupported.
+
+When the compiler can track encoding changes through aliases, `<<` can check compatibility at runtime even if a `StringScanner` holds the same string. For example, `"a".b << "猫"` produces a UTF-8 string. If the encodings are incompatible, the operation raises and leaves the original bytes and encoding intact.
+
+With a known capturing pattern, `String#scan` can produce an array of rows for `each`. For example, `text.scan(/([a-z]+)([0-9]+)?/).each { |key, number| ... }` passes `nil` for an unmatched second group. The loop can accumulate results in an initially empty ordinary Hash when its key comparisons and the types of every stored value are known. A default block that can observe a missing key still needs its own analysis.
+
+When interpolating a regular expression into another pattern, Chiburu can retain a literal `/` where CRuby writes `\/`. Both forms match a slash. Code that compares `Regexp#source` byte for byte can observe the difference.
+
 ## StringScanner in static AOT
 
 After `require 'strscan'`, a `StringScanner` created during a request keeps the original string reference, byte position, and capture ranges in Wasm. `scan` and `skip` advance the position on a successful match. `check` and `match?` preserve it. All four update the last match. The implementation also supports `scan_until`, numbered captures via `[]`, `pos`, `pos=`, `peek`, `getch`, `get_byte`, `reset`, and `string=`. A subclass can call `super(text)` from `initialize` and keep its own Ruby instance variables alongside the scanner state.
 
-String patterns match bytes. Wasm handles regular expression literals with character classes, alternatives selectable by the first byte, repetitions and up to eight numbered capture groups using a table. For patterns outside this subset, including atomic groups, the host can search supported text subjects and return byte ranges to Wasm. The search uses the suffix at the scanner position by default. With `fixed_anchor: true` it keeps the original subject and starts at the current offset. Captures are accessed by number. For non-ASCII bytes or case-insensitive byte matching, the compiler checks that the input is binary or ASCII-only.
+In a recursive parser, a block can create a scanner, pass control to another method on the same receiver, and read the updated position and integer counters on return. A temporary node can collect children across iterations and transfer its child array to the parent when the two arrays have the same element layout. If the compiler omits storage for a temporary scanner field, every read must follow an assignment on that path. This includes the path where the block runs zero times. A rescue or ensure that can observe the field also needs a representable value.
+
+A string returned by `scan` or `[]` can be modified independently of the original subject. String patterns match bytes. Wasm handles regular expression literals with character classes, alternatives selectable by the first byte, repetitions and up to eight numbered capture groups using a table. For patterns outside this subset, including atomic groups, the host can search supported text subjects and return byte ranges to Wasm. The search uses the suffix at the scanner position by default. With `fixed_anchor: true` it keeps the original subject and starts at the current offset. Captures can be accessed by number. When the last pattern is known and a name identifies one group, `s["word"]` and `s[:word]` also read that capture. After a failed match both return `nil`. For non-ASCII bytes or case-insensitive byte matching, the compiler checks that the input is binary or ASCII-only.

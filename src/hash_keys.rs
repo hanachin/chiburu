@@ -67,10 +67,13 @@ const REHASHING: &str = "$hash_rehash_active";
 pub(crate) const REBUILDING: &str = "$hash_index_rebuilding";
 
 // These numeric slots describe the physical Hash table, without Ruby references.
+fn table_counter(name: &str, value: &Value) -> bool {
+    matches!(name, ENTRY_CAPACITY | USED_ENTRIES | CLEAR_EPOCH | REPLACE_EPOCH)
+        && matches!(value, Value::Integer(_))
+}
+
 pub(crate) fn stable_table_metadata(object: &crate::state::Instance) -> bool {
-    object.site.iter().all(|(name, value)| matches!(name.as_str(),
-        ENTRY_CAPACITY | USED_ENTRIES | CLEAR_EPOCH | REPLACE_EPOCH
-    ) && matches!(value, Value::Integer(_)))
+    object.site.iter().all(|(name, value)| table_counter(name, value))
 }
 
 pub(crate) fn rebuilding(m: &Machine, receiver: &Value) -> bool {
@@ -151,6 +154,54 @@ pub(crate) fn literal_key(m: &Machine, value: &Value) -> Option<Vec<u8>> {
         return crate::value::unhex(object["bytes"].as_str()?).ok();
     }
     m.expressions.borrow().literal_bytes(&value)
+}
+
+/// A plain Hash compares String contents and copies an unfrozen String on
+/// insertion. Neither operation can expose the caller's key when comparison
+/// and default callbacks are absent. Record the snapshot read so a caller
+/// that already changed the key cannot reuse this recursive specialization.
+pub(crate) fn snapshot_string_key(
+    m: &mut Machine, receiver: &Value, name: &str, args: &[Value], implicit: bool,
+) -> Option<Value> {
+    let key @ Value::Saved(id) = (match (name, args) {
+        ("[]", [key]) | ("[]=", [key, _]) => key,
+        _ => return None,
+    }) else { return None };
+    let string = m.world.objects.get(id)?;
+    if string["kind"] != "String" || string["frozen"] != false
+        || string.get("class").is_some_and(|class| class != "String")
+        || !string["singleton_class"].is_null()
+        || !string["ivars"].is_null() && !string["ivars"].as_object().is_some_and(|a| a.is_empty())
+        || m.state.world_ivars.contains_key(key) || m.state.aliases.contains_key(key)
+        || m.state.forbidden_saved_reads.contains(key)
+    {
+        return None;
+    }
+    let (bytes, mode) = crate::saved::string_content(string).ok()?;
+    if mode != expr::Encoding::Utf8 { return None; }
+    if let Value::Local(id) = receiver {
+        // A promoted Hash retains its original dispatch and default metadata,
+        // while its entries can only be accessed through runtime operations.
+        let table = if m.state.runtime_hashes.contains_key(id) {
+            m.state.heap.get(id)?
+        } else {
+            m.state.object_ref(receiver).ok()?
+        };
+        if table.kind != "Hash" || table.class != "Hash" || table.default != Value::Nil
+            || table.site.contains_key(crate::class_objects::SINGLETON_SLOT) || custom(table) {
+            return None;
+        }
+    } else if crate::runtime_hashes::identity(m, receiver)?.0 != "Hash" {
+        return None;
+    }
+    if m.world.owner(receiver, &m.state).ok()? != "Hash" { return None; }
+    for (class, method, visibility) in [
+        ("Hash", name, implicit), ("Hash", "default", false),
+        ("String", "hash", false), ("String", "eql?", false),
+    ] {
+        if !crate::exception_union::intrinsic(m, class, method, visibility).ok()? { return None; }
+    }
+    Some(Value::Bytes(bytes.into()))
 }
 
 /// Reduce a checked source accessor to the key passed to Hash itself.
@@ -619,6 +670,31 @@ fn mix_code(code: u32) -> u32 {
     code ^ (code << 2) ^ (code >> 2)
 }
 
+// mruby 4 stores the symbol id at bit 32. After conversion and mixing
+// it can affect only bits 29 and 31. Every supported index uses at most
+// the low 12 bits. This is a bucket projection, never a Ruby hash.
+pub(crate) fn symbol_bucket() -> u32 { mix_code(0x1c >> 1) }
+
+/// A projection by name is valid only if probing really sees every key
+/// before the first empty bucket. Deleted buckets do not stop the walk.
+pub(crate) fn covers_symbol_entries(object: &crate::state::Instance) -> bool {
+    let Some(index) = &object.hash_index else { return stable_table_metadata(object) };
+    if !object.hash_indexed || !object.site.iter().all(|(key, value)|
+        table_counter(key, value) || key == KEY_CODES && matches!(value, Value::Integer(_)))
+    { return false; }
+    let entries = object.pairs.len();
+    let mut seen = vec![false; entries];
+    for (_, bucket) in index.probes(symbol_bucket()) {
+        match bucket {
+            Bucket::Empty => return seen.into_iter().all(|present| present),
+            Bucket::Deleted => {}
+            Bucket::Entry(i) if i < entries && !seen[i] => seen[i] = true,
+            Bucket::Entry(_) => return false,
+        }
+    }
+    false
+}
+
 fn bucket_code(m: &Machine, key: &Value, special: Option<u32>) -> Option<u32> {
     if special_key(key) { return special; }
     let raw = match key {
@@ -630,11 +706,7 @@ fn bucket_code(m: &Machine, key: &Value, special: Option<u32>) -> Option<u32> {
         }
         Value::Nil => 0,
         Value::Bool(value) => if *value { 12 >> 1 } else { 4 >> 1 },
-        // mruby 4's 64-bit word-boxed reference stores the symbol id at bit
-        // 32. After mrb_fixnum and mix_code, it can only affect bits 29 and
-        // 31. Every supported Index uses at most the low 12 bits. This is a
-        // bucket projection, never the Symbol's Ruby hash or intern number.
-        Value::Symbol(_) => 0x1c >> 1,
+        Value::Symbol(_) => return Some(symbol_bucket()),
         _ => crate::collection_hash::bytes_hash(&m.expressions.borrow().literal_content(key)?.0),
     };
     Some(mix_code(raw))

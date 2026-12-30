@@ -175,9 +175,18 @@ pub(crate) fn line_prefix(
         return Ok(None);
     }
     let Some(pattern) = crate::regexp_finite::parse(&source, 0) else { return Ok(None) };
-    let [word] = pattern.words.as_slice() else { return Ok(None) };
-    if pattern.start != 2 || pattern.end != 0 || word.is_empty() || !word.is_ascii() || word.contains(&b'\n')
+    // Case folding can match non-ASCII codepoints even for an ASCII
+    // pattern. Only admit noncapturing groups with no added options.
+    if pattern.start != 2 || pattern.end != 0 || pattern.words.is_empty()
+        || source.split(|byte| *byte == b'(').skip(1).any(|group|
+            !group.starts_with(b"?:") && !group.starts_with(b"?-"))
+        || pattern.words.iter().any(|word| word.is_empty() || !word.is_ascii() || word.contains(&b'\n'))
     {
+        return Ok(None);
+    }
+    // Keep the text matcher for UTF-8 alternatives. There is no need
+    // to embed a trie when the host can scan the String directly.
+    if pattern.words.len() > 1 && m.expressions.borrow().encoding(receiver) == Some(Encoding::Utf8) {
         return Ok(None);
     }
     let Some(text) = m.expressions.borrow().literal_bytes(replacement) else { return Ok(None) };
@@ -191,6 +200,15 @@ pub(crate) fn line_prefix(
     if let Some(step) = crate::string_encoding::validate_bytes(m, receiver)? {
         return Ok(Some(step));
     }
+    let [word] = pattern.words.as_slice() else {
+        // The ordered trie chooses the first matching alternative. It
+        // copies the String tag even when it is only known at runtime.
+        let table = pattern.words.iter().map(|word| (word.clone(), text.clone())).collect();
+        let data = pattern.replacement_table_with_compact(&table, false);
+        let result = crate::regexp::table_aggregate(m, receiver, data, true);
+        let encoding = m.expressions.borrow().encoding(receiver);
+        return crate::regexp::finish_substitution_result(m, receiver, regexp, bang, result, encoding, destination);
+    };
     let binary = crate::string_encoding::is_encoding(m, receiver, Encoding::Binary);
     let ascii = crate::string_encoding::is_encoding(m, receiver, Encoding::Ascii);
     replace(

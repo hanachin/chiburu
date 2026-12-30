@@ -144,9 +144,10 @@ impl Uses {
 
     fn bind(&mut self, result: usize, value: &Value) {
         // A value used to name a mutable container may carry later writes
-        // to other references to that container.
+        // to other references to that container. Two loads of a row field
+        // can name the same Array even across different iterations.
         const CONTAINERS: Types = Types(Types::ARRAY.0 | Types::HASH.0 | Types::QUERY_PARAMS.0
-            | Types::INDIFFERENT_HASH.0);
+            | Types::INDIFFERENT_HASH.0 | Types::INSTANCE.0);
         if let Value::Dynamic { id, types } = value {
             if types.contains(CONTAINERS) || *types == Types(0) {
                 self.alias(result, id.0 as usize);
@@ -233,7 +234,7 @@ impl Uses {
     fn allocation(&mut self, allocation: &Allocation) {
         let (event, inputs): (_, &[_]) = match allocation {
             Allocation::Hash { event, pairs, .. } => (event, pairs),
-            Allocation::Array { event, items, .. } => (event, items),
+            Allocation::Instance { event, items, .. } | Allocation::Array { event, items, .. } => (event, items),
             Allocation::Exception { event, fields } | Allocation::Binding { event, fields } => (event, fields),
             Allocation::SplitArray { event, source } | Allocation::HashCopy { event, source }
             | Allocation::ArrayCopy { event, source, .. } => {
@@ -296,7 +297,11 @@ impl Uses {
                 }
                 allocations
             }
-            StoreField { row, value, .. } => { self.store(row, std::slice::from_ref(value)); return; }
+            StoreField { row, value, allocations, .. } => { self.store(row, std::slice::from_ref(value)); allocations }
+            ConcatArray { array, source } => {
+                self.store(array, std::slice::from_ref(source));
+                return;
+            }
             PushArray { array, items, allocations } => { self.store(array, items); allocations }
             Scanner { event, args, .. } => {
                 for arg in args { self.event_value(*event, arg); self.protect(arg); }
@@ -470,6 +475,30 @@ mod tests {
         assert!(!borrows.shares_frozen_header(id(&other)));
         assert!(borrows.shares_frozen_header(id(&safe)));
         assert!(!borrows.allows(id(&safe)));
+    }
+
+    #[test]
+    fn later_field_load_can_mutate_a_string_appended_through_an_alias() {
+        let mut plan = Plan::default();
+        let mut arena = plan.expressions.borrow_mut();
+        let row = arena.fresh(Expr::CollectionSlot { event: 1, values: None }, Types::INSTANCE);
+        let write = arena.fresh(Expr::LoadField { row: row.clone(), field: crate::expr::FieldKey::ivar("Row", "@parts") }, Types::ARRAY);
+        let read = arena.fresh(Expr::LoadField { row, field: crate::expr::FieldKey::ivar("Row", "@parts") }, Types::ARRAY);
+        let text = arena.fresh_copy(Value::text(""));
+        let other = arena.fresh_copy(Value::text(""));
+        let last = arena.fresh(Expr::HashReadSlot { event: 2, types: Types::BYTES, encoding: None,
+            environment_string: false, owned_string: false }, Types::BYTES);
+        let actions = [
+            Action::PushArray { array: write, items: vec![text.clone()], allocations: vec![] },
+            Action::LastArray { event: 2, array: read },
+            Action::RetagString { target: last, encoding: crate::expr::Encoding::Binary },
+        ];
+        for action in actions {
+            plan.nodes.push(Node::IteratorHash { action: Rc::new(action), next: NodeId(0) });
+        }
+        let borrows = Borrows::analyze(&plan, &arena, None);
+        assert!(!borrows.allows(id(&text)));
+        assert!(borrows.allows(id(&other)));
     }
 
     #[test]

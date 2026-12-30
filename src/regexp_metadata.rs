@@ -157,6 +157,20 @@ fn property(source: &[u8], at: &mut usize, in_class: bool) -> Option<bool> {
 }
 
 pub(crate) fn parse(source: &[u8], flags: i64) -> Option<Metadata> {
+    inspect(source, flags, &mut false)
+}
+
+// Called only for a successful match. Once a capture has been seen,
+// constructs later in the pattern (e.g. numeric backreferences) cannot
+// make the list empty. A later named group still supplies at least one
+// capture even when it disables all unnamed groups.
+pub(crate) fn has_captures(source: &[u8], flags: i64) -> bool {
+    let mut found = false;
+    inspect(source, flags, &mut found);
+    found
+}
+
+fn inspect(source: &[u8], flags: i64, found: &mut bool) -> Option<Metadata> {
     let text = std::str::from_utf8(source).ok()?;
     if source.len() > 16384 || flags & !55 != 0 || flags & 48 == 48
         || source.windows(4).any(|part| part.starts_with(br"\x")
@@ -235,6 +249,7 @@ pub(crate) fn parse(source: &[u8], flags: i64) -> Option<Metadata> {
             b'(' if class_depth == 0 => {
                 if source.get(at) != Some(&b'?') {
                     // Host parsing numbers only named groups when a name exists.
+                    *found = true;
                     unnamed += 1;
                     parents.push((options, Some((false, unnamed, at))));
                     continue;
@@ -253,6 +268,7 @@ pub(crate) fn parse(source: &[u8], flags: i64) -> Option<Metadata> {
                         let terminator = if source[at] == b'<' { b'>' } else { b'\'' };
                         at += 1;
                         let name = group_name(source, &mut at, terminator)?;
+                        *found = true;
                         parents.push((options, Some((true, next_group, at))));
                         groups.entry(name).or_default().push(next_group);
                         next_group += 1;

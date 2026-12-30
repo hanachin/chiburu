@@ -210,6 +210,21 @@ pub enum ArrayEdit {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FieldKey {
+    /// A named instance variable on a Ruby object. It has no address yet.
+    Ivar { class: Rc<str>, name: Rc<str> },
+    /// A named view of a scalar projection. The backing tuple can be
+    /// shared with other projections until the object becomes writable.
+    Projection { class: Rc<str>, name: Rc<str> },
+}
+
+impl FieldKey {
+    pub(crate) fn ivar(class: &str, name: &str) -> Self {
+        Self::Ivar { class: class.into(), name: name.into() }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Expr {
     /// Ruby created a String containing a heap address. Its type is known,
     /// but its bytes are unavailable in a static artifact.
@@ -250,6 +265,7 @@ pub enum Expr {
     Body,
     TextInput,
     SavedArray(u64),
+    SavedHash(u64),
     ClassName {
         class: Rc<str>,
         display: Rc<str>,
@@ -286,7 +302,7 @@ pub enum Expr {
         element: Types,
     },
     InstanceView { row: Value, member: usize },
-    LoadField { row: Value, index: usize },
+    LoadField { row: Value, field: FieldKey },
     SamePointer {
         left: Value,
         right: Value,
@@ -503,6 +519,8 @@ pub enum Expr {
     TableSubstitute {
         value: Value,
         table: Value,
+        #[serde(default)]
+        line_start: bool,
     },
     HexSubstitute {
         value: Value,
@@ -870,7 +888,7 @@ impl Expr {
                 visit(prefix);
             }
             Self::FiniteMatch { value, table, .. }
-            | Self::TableSubstitute { value, table }
+            | Self::TableSubstitute { value, table, .. }
             | Self::TranslateAscii { value, table, .. }
             | Self::DfaSpans { value, table, .. }
             | Self::DfaTest { value, table, .. }
@@ -951,7 +969,7 @@ impl Expr {
             | Self::Field(_)
             | Self::TextInput | Self::Body
             | Self::SharedEmptyArray
-            | Self::SavedArray(_)
+            | Self::SavedArray(_) | Self::SavedHash(_)
             | Self::ClassName { .. }
             | Self::Clock { .. }
             | Self::HostSlot { .. }
@@ -997,6 +1015,10 @@ pub struct Expressions {
     #[serde(skip)]
     // References and the element layout of arrays produced by mapping references.
     pub(crate) instance_refs: BTreeMap<ExprId, crate::arrays::objects::live::Shape>,
+    /// One layout per saved Hash of closed tuples. A hit and a miss may
+    /// supply distinct row addresses under the same checked schema.
+    #[serde(skip)]
+    pub(crate) tuple_layouts: BTreeMap<ExprId, u64>,
     #[serde(skip)]
     index: ExpressionIndex,
     #[serde(default)]
@@ -1249,6 +1271,7 @@ impl Expressions {
             self.array_child_hash_origins.remove(&id);
             self.hash_copy_sites.remove(&id);
             self.instance_refs.remove(&id);
+            self.tuple_layouts.remove(&id);
             self.object_rows.remove(&id);
         }
         self.index.interned.truncate(len);
@@ -1349,6 +1372,11 @@ impl Expressions {
                         }
                     }
                 }
+            }
+        }
+        if let (PureOp::Equal, [value, Value::Symbol(name)] | [Value::Symbol(name), value]) = (op, args.as_slice()) {
+            if let Some(result) = crate::arrays::objects::tree::symbol_test(self, value, name) {
+                return Value::Bool(result);
             }
         }
         if let Some(value) = self.fold_selected_integer(op, &args) { return value; }
@@ -1938,6 +1966,7 @@ impl Expressions {
                 Expr::Apply { op: PureOp::Sha256Hex | PureOp::Base64Encode { .. }, .. } => Some(Encoding::Utf8),
                 Expr::Apply { op: PureOp::PackInteger { .. } | PureOp::Base64Decode { mode: 3 }, .. } =>
                     Some(Encoding::Binary),
+                Expr::LoadField { row, field } => crate::arrays::objects::tree::encoding(self, row, field),
                 Expr::StringCharacter { value } => self.encoding(value),
                 Expr::TextParameter(_) | Expr::CalendarTime { .. }
                 | Expr::DiagnosticText { .. }

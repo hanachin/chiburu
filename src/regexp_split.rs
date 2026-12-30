@@ -72,7 +72,7 @@ fn delimiters(pattern: &[u8]) -> Option<(Vec<u8>, u8)> {
 
 pub(crate) const PENDING: &str = "pending Regexp split match";
 
-fn pending(m: &mut Machine, pattern: &Value, receiver: &Value, spans: Value) -> Value {
+pub(crate) fn pending(m: &mut Machine, pattern: &Value, receiver: &Value, spans: Value) -> Value {
     let subject = m.expressions.borrow_mut().fresh_copy(receiver.clone());
     m.state.frozen_bytes.insert(subject.clone());
     Value::Record(PENDING.into(), Rc::new(vec![pattern.clone(), subject, spans]))

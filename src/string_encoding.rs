@@ -219,7 +219,7 @@ pub(crate) fn incompatible(left: Encoding, right: Encoding) -> Value {
 
 pub(crate) fn is_encoding(m: &Machine, value: &Value, encoding: Encoding) -> Value {
     let mut arena = m.expressions.borrow_mut();
-    if let Some(known) = arena.encoding(value) {
+    if let Some(known) = arena.encoding(value).or_else(|| crate::heap_strings::transferred_tag(m, &arena, value)) {
         return Value::Bool(known == encoding);
     }
     arena.intern(
@@ -453,6 +453,29 @@ pub(crate) fn inspect_printable_ascii(bytes: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transferred_tag_expires_on_the_first_possible_alias_write() {
+        let world = crate::world::World::new(serde_json::json!({
+            "objects": [], "ireps": [], "classes": {}, "methods": {}
+        })).unwrap();
+        let mut machine = Machine::new(world).unwrap();
+        let slot = {
+            let mut arena = machine.expressions.borrow_mut();
+            arena.shared_string_retags = true;
+            arena.fresh(Expr::HandlerValue {
+                event: 0, field: 0, joined_string: false, shared_heap_read: true,
+                encoding: Some(Encoding::Utf8), modes: None, element: None,
+            }, Types::BYTES)
+        };
+        assert!(resolve_mode(&machine, &slot).is_err());
+        machine.state.assume(crate::heap_strings::tag_observation(&slot), true);
+        assert_eq!(resolve_mode(&machine, &slot).ok(), Some(Encoding::Utf8));
+        let mut written = machine.clone();
+        crate::string_replace::invalidate(&mut written);
+        assert!(resolve_mode(&written, &slot).is_err());
+        assert_eq!(resolve_mode(&machine, &slot).ok(), Some(Encoding::Utf8));
+    }
 
     #[test]
     fn a_sibling_escape_does_not_change_a_later_inputs_initial_tag() {

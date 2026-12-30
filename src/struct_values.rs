@@ -160,6 +160,26 @@ pub(crate) fn writable(m: &Machine, receiver: &Value) -> R<()> {
 }
 
 pub(crate) fn slot(m: &mut Machine, receiver: &Value, index: usize, write: Option<Value>) -> R<Value> {
+    // A generated reader observes one member. Until a writer materializes
+    // the private array there is no need to copy it into a recursive body.
+    // Both checks participate in the native function's snapshot read set.
+    if let (None, Value::Saved(id)) = (&write, receiver) {
+        let object = &m.world.objects[id];
+        if let Some(storage) = object["struct_values"]["ref"].as_u64() {
+            if object["kind"] == "Instance" && object["singleton_class"].is_null()
+                && !m.state.aliases.contains_key(&Value::Saved(storage))
+                && !m.state.forbidden_saved_reads.contains(receiver)
+                && !m.state.forbidden_saved_reads.contains(&Value::Saved(storage))
+            {
+                let array = &m.world.objects[&storage];
+                let data = array["elements"].as_array().ok_or("missing saved Struct slots")?;
+                return Ok(match data.get(index) {
+                    Some(raw) => m.world.decode(raw)?,
+                    None => Value::Nil,
+                });
+            }
+        }
+    }
     let slots = storage(m, receiver)?;
     if let Some(value) = write {
         writable(m, receiver)?;

@@ -83,6 +83,27 @@ The [slide splitting check](examples/wani/check_slides.rb) removes a leading BOM
 ruby examples/wani/check_slides.rb /path/to/wani/lib /path/to/kramdown/lib /path/to/kramdown-parser-gfm/lib /path/to/rexml/lib /path/to/rouge/lib
 ```
 
+The [code block check](examples/wani/check_codeblock.rb) uses documents consisting of one indented code block. The Wasm entry calls Kramdown’s `parse_codeblock` and WANI’s `SafeHTML#render`. It compares the HTML with the output of WANI’s full document parser on CRuby.
+
+```sh
+ruby examples/wani/check_codeblock.rb /path/to/wani/lib /path/to/kramdown/lib /path/to/kramdown-parser-gfm/lib /path/to/rexml/lib /path/to/rouge/lib
+```
+
+The [list item check](examples/wani/check_list_line.rb) calls Kramdown’s `parse_first_list_line`. It compares the text, indentation and matches of the three generated regular expressions with CRuby. It checks individual lines and does not parse nested lists.
+
+The [attribute list check](examples/wani/check_attributes.rb) calls Kramdown’s `parse_attribute_list` on both CRuby and Wasm. It compares IDs, classes, titles and references, including repeated attributes and escaped quotes.
+
+```sh
+ruby examples/wani/check_list_line.rb /path/to/kramdown/lib /path/to/rexml/lib
+ruby examples/wani/check_attributes.rb /path/to/kramdown/lib /path/to/rexml/lib
+```
+
+The [recursive block check](examples/wani/check_blockquotes.rb) runs Kramdown’s blank line, blockquote and indented code block parsers on both CRuby and Wasm. It compares the block trees by default. With `--html` it compares the HTML that WANI’s `SafeHTML#render` produces from those trees. Both checks skip inline parsing.
+
+```sh
+ruby examples/wani/check_blockquotes.rb --html /path/to/wani/lib /path/to/kramdown/lib /path/to/kramdown-parser-gfm/lib /path/to/rexml/lib /path/to/rouge/lib
+```
+
 Serve `app.mjs` and `app.wasm` from `examples/wani/build/app/static/release/` together. Call the function from a browser ES module.
 
 ```js

@@ -85,7 +85,7 @@ impl Slots {
             if !entry.imports(id) || old.scopes.contains_key(&id) || old.return_choices.contains(&id)
                 || old.row_shapes.contains_key(&id) { continue; }
             let expr = &old.nodes[i as usize];
-            if !matches!(expr, Expr::Field(_) | Expr::TextInput | Expr::Body | Expr::SavedArray(_) | Expr::ClassName { .. } | Expr::Encoded { .. }
+            if !matches!(expr, Expr::Field(_) | Expr::TextInput | Expr::Body | Expr::SavedArray(_) | Expr::SavedHash(_) | Expr::ClassName { .. } | Expr::Encoded { .. }
                 | Expr::Apply { .. } | Expr::Select { .. } | Expr::TypeTest { .. } | Expr::EncodingIs { .. }
                 | Expr::StringRange { .. } | Expr::InputLength { .. } | Expr::KnownBytes { .. })
             { continue; }
@@ -185,7 +185,7 @@ impl Slots {
         use Expr::*;
         match expr {
             Parameter { .. } | ArrayParameter { .. } | HeapParameter { .. } | HashPairParameter { .. }
-            | Field(_) | TextInput | Body | ClassName { .. } | SavedArray(_) | SharedEmptyArray => {}
+            | Field(_) | TextInput | Body | ClassName { .. } | SavedArray(_) | SavedHash(_) | SharedEmptyArray => {}
             Apply { args, .. } | ArrayLiteral { items: args } | RegionPack { items: args } => self.values(args)?,
             NativeErrorIn { status: value, .. } | NativeErrorField { pointer: value, .. }
             | TypeTest { value, .. } | EncodingIs { value, .. } | Encoded { value, .. }
@@ -218,7 +218,7 @@ impl Slots {
             | PrefixCaptureSpans { value, table, .. } | AffixCaptureSpans { value, table, .. }
             | ByteMaskSpans { value, table, .. } | LookaheadSpans { value, table }
             | TableMatched { value, table } | TranslateAscii { value, table, .. }
-            | TableSubstitute { value, table } | CalendarTime { seconds: value, offset: table, .. }
+            | TableSubstitute { value, table, .. } | CalendarTime { seconds: value, offset: table, .. }
             | StackPush { stack: value, item: table } | ScanRead { history: value, position: table, .. } => {
                 self.value(value)?;
                 self.value(table)?;
@@ -335,7 +335,7 @@ impl Slots {
     fn allocations(&self, allocations: &mut [Allocation]) -> Option<()> {
         for entry in allocations {
             match entry {
-                Allocation::Array { event, items, .. } | Allocation::Hash { event, pairs: items, .. } => {
+                Allocation::Instance { event, items, .. } | Allocation::Array { event, items, .. } | Allocation::Hash { event, pairs: items, .. } => {
                     self.event(event)?;
                     self.values(items)?;
                 }
@@ -412,7 +412,12 @@ impl Slots {
             }
             Action::RetagString { target, .. } | Action::Clear { hash: target }
             | Action::FreezeCollection { value: target } => self.value(target)?,
-            Action::ReplaceString { target, source, .. } | Action::StoreField { row: target, value: source, .. } => {
+            Action::StoreField { row, value, allocations, .. } => {
+                self.allocations(allocations)?;
+                self.value(row)?;
+                self.value(value)?;
+            }
+            Action::ReplaceString { target, source, .. } => {
                 self.value(target)?;
                 self.value(source)?;
             }
@@ -427,6 +432,7 @@ impl Slots {
                 if let Some(key) = current_key { *key = self.slot(*key)?; }
                 self.allocations(allocations)?;
             }
+            Action::ConcatArray { array, source } => { self.value(array)?; self.value(source)?; }
             Action::PushArray { array, items, allocations } => {
                 self.value(array)?;
                 self.values(items)?;

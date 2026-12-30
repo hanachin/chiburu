@@ -13,7 +13,10 @@ class Host
     def self.metadata: (String, Integer) -> { "options" => Integer, "encoding" => String, "fixed" => bool, "names" => Array[String], "captures" => Array[{ "name" => String, "indices" => Array[Integer] }] }
     def self.test: (String, Integer, String, Integer) -> bool
     def self.search: (String, Integer, String, Integer) -> (Array[({ "start" => Integer, "end" => Integer } | nil)] | nil)
+    def self.search_bytes: (String, Integer, String, Integer) -> (Array[({ "start" => Integer, "end" => Integer } | nil)] | nil)
     def self.split: (String, Integer, String, Integer, Integer, Integer) -> { "fields" => Array[String], "last-match" => (Array[({ "start" => Integer, "end" => Integer } | nil)] | nil) }
+    def self.replace: (String, Integer, String, String) -> { "text" => String, "last-match" => (Array[({ "start" => Integer, "end" => Integer } | nil)] | nil) }
+    def self.replace_bytes: (String, Integer, String, String, bool) -> { "output" => String, "last-match" => (Array[({ "start" => Integer, "end" => Integer } | nil)] | nil) }
   end
   class JSON
     def self.parse_tokens: (String) -> Array[{ "kind" => Integer, "text" => String }]

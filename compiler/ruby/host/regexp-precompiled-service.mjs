@@ -1,6 +1,6 @@
 // Runtime half of finite, source-proved patterns. No translator/parser import.
 // The split/match algorithms preserve the certified regexp-algorithms behavior.
-export function createPrecompiledRegexpService(definitions){
+export function createPrecompiledRegexpService(definitions,{replaceRegexp,searchRegexpBytes}={}){
  const encoder=new TextEncoder(),decoder=new TextDecoder('utf-8',{fatal:true});
  const patterns=new Map();
  for(const [source,options,pattern,flags,metadata,projection] of definitions){
@@ -92,8 +92,14 @@ export function createPrecompiledRegexpService(definitions){
   return {ok:{fields:output.map(s=>encoder.encode(s)),'last-match':spans(lastMatch)}};
  };
  const arity=(args,n,label)=>{if(args.length!==n)throw Error(`invalid Regexp ${label}request`);};
+ const patternFor=(s,o)=>{
+  const row=lookup(s,o);return [row.split,i=>visible(i,row.projection),new Map(row.metadata[4])];
+ };
  return {metadata:(...args)=>{arity(args,2,'metadata ');return metadata(...args);},
   split:(...args)=>{arity(args,6,'split ');return split(...args);},
+  "search-bytes":(...args)=>searchRegexpBytes(patternFor,...args),
+  replace:(...args)=>replaceRegexp(patternFor,...args),
+  "replace-bytes":(...args)=>replaceRegexp(patternFor,...args,true),
   test:(...args)=>{arity(args,4,'');return {ok:match(true,...args)};},
   search:(...args)=>{arity(args,4,'');return {ok:spans(match(false,...args))};}};
 }

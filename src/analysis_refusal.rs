@@ -191,9 +191,16 @@ impl History {
     pub(crate) fn explain(&self, error: &Failure) -> String {
         let Some(first) = self.groups.first() else { return String::new() };
         let mut text = String::new();
-        if let Failure::Refusal(reason) = error {
-            if let Some(last) = self.groups.get(self.last - 1).filter(|g| &g.reason == reason && g.id != first.id) {
-                last.describe(&mut text, "Final");
+        if let Some(last) = self.groups.get(self.last - 1).filter(|g| g.id != first.id) {
+            match error {
+                Failure::Refusal(reason) if &last.reason == reason => last.describe(&mut text, "Final"),
+                // A replay can exhaust its budget on an earlier path. Keep
+                // the reason the previous analysis stopped visible as well.
+                Failure::Budget(_) => {
+                    last.describe(&mut text, "Last");
+                    let _ = write!(text, "\n  {}", last.reason.escape_debug());
+                }
+                _ => {}
             }
         }
         first.describe(&mut text, "First");
@@ -264,6 +271,21 @@ mod tests {
         let message = history.explain(&Failure::Budget("limit".into()));
         assert!(message.contains("Hash#fetch(String)"));
         assert!(message.contains("app.rb:10 in App#call"));
+    }
+
+    #[test]
+    fn exhausted_replay_shows_the_latest_distinct_refusal_once() {
+        let mut history = History::default();
+        let budget = Failure::Budget("limit".into());
+        history.record("earlier", &Trace::default(), 2);
+        assert!(!history.explain(&budget).contains("Last admission"));
+        history.record("blocked write", &Trace::default(), 3);
+        let message = history.explain(&budget);
+        assert!(message.contains("First admission refusal"));
+        assert!(message.contains("Last admission refusal"));
+        assert_eq!(message.matches("blocked write").count(), 1);
+        history.record("earlier", &Trace::default(), 5);
+        assert!(!history.explain(&budget).contains("Last admission"));
     }
 
     #[test]

@@ -419,6 +419,9 @@ pub fn send(
     {
         return Ok(Some(step));
     }
+    if let Some(step) = crate::regexp::replace_text(m, receiver, name, args, block, implicit, destination)? {
+        return Ok(Some(step));
+    }
     if let Some(value) = crate::regexp::substitute(m, receiver, name, args, block, implicit)? {
         return returning(m, value, destination);
     }
@@ -927,12 +930,20 @@ pub fn send(
             let ordered = m.building_graph() && !m.pure_array_callback
                 && matches!(name, "map" | "collect" | "each")
                 && matches!(block, Value::Block { strict: false, .. })
-                && (m.array_callback_depth == 0 || crate::return_region::native_body(m));
+                && (name == "each" || m.array_callback_depth == 0 || crate::return_region::native_body(m));
             let mut changes = crate::host_each::Changes::default();
             let summary = summarize_result(m, block, vec![argument], parameter, None, callback_mode,
                 retain, ordered.then_some(&mut changes));
             if let Some(work) = changes.visits {
                 m.nested_analysis_visits += work;
+                return crate::host_each::ordered(m, r, block, name, element, encoding, valid,
+                    destination, changes).map(Some);
+            }
+            // A write to the yielded object can require an ordered
+            // operation before a pure callback has even reached its exit.
+            // Only a refused analysis can retry here. Propagate effects
+            // asking the enclosing analysis to widen its inputs.
+            if ordered && name == "each" && matches!(summary, Err(Failure::Refusal(_))) {
                 return crate::host_each::ordered(m, r, block, name, element, encoding, valid,
                     destination, changes).map(Some);
             }
@@ -1049,6 +1060,9 @@ pub(crate) fn scan_shared(
             verify(m, "Integer", helper, false)?;
         }
     }
+    if element == Types::INSTANCE && mode == Some(Iteration::Map) && matches!(block, Value::Block { .. }) {
+        return crate::host_each::analyze_shared_array(m, array.clone(), block, &array, name, destination).map(Some);
+    }
     if matches!(mode, Some(Iteration::Compact | Iteration::Select | Iteration::Reject)) {
         verify(m, "Array", "<<", false)?;
     }
@@ -1065,11 +1079,12 @@ pub(crate) fn scan_shared(
         }
     }
     let contents = m.expressions.borrow_mut().fresh(
-        Expr::SharedArrayContents { array, element }, Types::ARRAY,
+        Expr::SharedArrayContents { array: array.clone(), element }, Types::ARRAY,
     );
     let result = match mode {
         Some(mode) => {
             let (parameter, argument) = formal(m, element, None, false);
+            if element == Types::INSTANCE { objects::live::root(m, &array, &argument); }
             crate::heap_strings::annotate(&mut m.expressions.borrow_mut(), &argument,
                 crate::heap_strings::Slot::Array);
             let callback = if *block == Value::Nil {
@@ -1111,6 +1126,15 @@ pub(crate) fn scan_shared(
             value
         }
     };
+    if element == Types::INSTANCE && matches!(mode, Some(Iteration::Select | Iteration::Reject | Iteration::Compact)) {
+        let (value, action) = crate::predicate_values::snapshot(m, result)?;
+        // Iterate returns a flat vector of row references, not a shared
+        // Array header. The filtered rows still belong to the source graph.
+        let Value::Dynamic { id, .. } = array else { unreachable!() };
+        let shape = m.expressions.borrow().instance_refs.get(&id).copied().ok_or("missing input row shape")?;
+        let value = objects::live::collection(m, value, shape)?;
+        return returning_with_action(m, value, destination, Some(action));
+    }
     ordered_fold(m, result, destination)
 }
 
@@ -1707,7 +1731,11 @@ pub(crate) fn iteration_formal(
         if let Some(shape) = shape { m.expressions.borrow_mut().row_shapes.insert(id, shape); }
         (id, argument)
     } else {
-        formal_with_pair(m, element, encoding, valid, pair, private_pair)
+        let (id, value) = formal_with_pair(m, element, encoding, valid, pair, private_pair);
+        if element == Types::INSTANCE {
+            objects::live::root(m, array, &value);
+        }
+        (id, value)
     }
 }
 
@@ -2126,6 +2154,9 @@ fn summarize_entry(
     if returned.is_none() || matches!(mode, CallbackMode::Map { .. }) { child.state = entry.clone(); }
     child.stack.clear();
     child.effects.clear();
+    // Count only instructions in this callback. The parent may have
+    // already consumed more than the entire callback allowance.
+    child.counts = Default::default();
     child.node_budget = 4096;
     child.nested_analysis_visits = 0;
     child.array_callback_depth += 1;

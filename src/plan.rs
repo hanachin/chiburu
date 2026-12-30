@@ -169,6 +169,7 @@ pub struct Plan {
     pub(crate) iterator_materializations: BTreeMap<usize, crate::return_region::Materializations>,
     pub expressions: crate::expr::SharedExpressions,
     pub instruction_visits: u64,
+    pub(crate) outlined_visits: u64,
     pub source_transfer_instructions: u64,
     pub source_transfer_batches: u64,
     pub merged_branches: u64,
@@ -389,7 +390,7 @@ fn rename_hash_action(
         for allocation in allocations {
             let values = match allocation {
                 Allocation::Hash { pairs, .. } => pairs.as_mut_slice(),
-                Allocation::Array { items, .. } => items.as_mut_slice(),
+                Allocation::Instance { items, .. } | Allocation::Array { items, .. } => items.as_mut_slice(),
                 Allocation::Exception { fields, .. } | Allocation::Binding { fields, .. } => fields.as_mut_slice(),
                 Allocation::SplitArray { source, .. } | Allocation::HashCopy { source, .. }
                 | Allocation::ArrayCopy { source, .. } => std::slice::from_mut(source),
@@ -463,6 +464,7 @@ fn rename_hash_action(
             rename_value(key, labels);
             rename_allocations(allocations);
         }
+        Action::ConcatArray { array, source } => { rename_value(array, labels); rename_value(source, labels); }
         Action::PushArray { array, items, allocations } => {
             rename_value(array, labels);
             for item in items {
@@ -472,8 +474,12 @@ fn rename_hash_action(
         }
         Action::LastArray { array, .. } | Action::PopArray { array, .. } | Action::ShiftArray { array, .. }
         | Action::CompactArray { array, .. } => rename_value(array, labels),
-        Action::StoreField { row: a, value: b, .. }
-        | Action::ArrayAt { array: a, index: b, .. } => {
+        Action::StoreField { row, value, allocations, .. } => {
+            rename_value(row, labels);
+            rename_value(value, labels);
+            rename_allocations(allocations);
+        }
+        Action::ArrayAt { array: a, index: b, .. } => {
             rename_value(a, labels);
             rename_value(b, labels);
         }

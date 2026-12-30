@@ -1,10 +1,10 @@
-//! Outline a Ruby loop as a Wasm loop. Live registers written
-//! in its body become loop parameters, and the original branches decide exit.
+//! Outline a Ruby loop as a Wasm loop. The body plan determines which
+//! locals, fields and private string versions must cross the backedge.
 use crate::{
     builtins::Failure,
     expr::{self, Expr, PureOp, Types},
     flow::Record,
-    host_each::{EachExit, EachStep},
+    host_each::{EachExit, EachStep, Location},
     ids::{ExprId, NodeId},
     machine::{Completion, Machine},
     opcode::Opcode,
@@ -13,15 +13,23 @@ use crate::{
     value::Value,
 };
 use std::rc::Rc;
+mod frontier;
+pub(crate) use frontier::Frontier;
+pub(crate) const BODY_LIMIT: u64 = 16_384;
+
+type Contracts = Rc<Vec<Rc<crate::arrays::objects::Layout>>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Stop {
     pub frame: Value,
     header: usize,
     latches: Rc<[usize]>,
+    wait: Rc<[usize]>,
     resume: bool,
     slots: Vec<usize>,
     pub boundary: usize,
+    pub(crate) first_local: u64,
+    pub(crate) contracts: Contracts,
 }
 
 impl Stop {
@@ -29,9 +37,25 @@ impl Stop {
         for &slot in &self.slots { required.set_bit(slot as u64, true); }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_latch(frame: Value, latch: usize) -> Self {
+        Self {
+            frame, header: 0, wait: Rc::from([]), latches: Rc::from([latch]), resume: true, slots: vec![],
+            boundary: 0, first_local: 0, contracts: Default::default(),
+        }
+    }
+
+    pub(crate) fn latch(&self, frame: &Value, origin: usize) -> Option<usize> {
+        if *frame != self.frame { return None; }
+        self.latches.get(self.latches.partition_point(|pc| *pc < origin)).copied()
+    }
+
     pub(crate) fn next(&self, frame: &crate::machine::Activation) -> Option<usize> {
         if frame.frame != self.frame { return None; }
-        self.latches.get(self.latches.partition_point(|pc| *pc < frame.pc)).copied()
+        if let Some(&pc) = self.wait.get(self.wait.partition_point(|pc| *pc < frame.pc)) {
+            return Some(self.latch(&frame.frame, frame.pc).map_or(pc, |latch| latch.min(pc)));
+        }
+        self.latch(&frame.frame, frame.pc)
             .or_else(|| self.resume.then_some(*self.latches.last().unwrap() + 1).filter(|&pc| pc >= frame.pc))
     }
 
@@ -59,7 +83,7 @@ impl Stop {
         // A JMPUW crossing an ensure is not a backedge until the
         // pending transfer actually reaches this header.
         let backedge = frame.pc == self.header && !initial
-            || self.next(frame) == Some(frame.pc) && direct_jump(frame, self.header);
+            || self.latches.binary_search(&frame.pc).is_ok() && direct_jump(frame, self.header);
         backedge.then(|| Value::Record(
             "while backedge".into(),
             self.slots.iter().map(|&slot| {
@@ -78,15 +102,27 @@ impl Stop {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Operand {
     types: Types,
+    // Only private buffers may rely on the entry tag. A different or
+    // unknown tag on any latch removes the assumption for the next pass.
+    encoding: Option<expr::Encoding>,
     integer: Option<(i64, i64)>,
     array_items: Types,
     hash_items: Types,
+    shape: Option<crate::arrays::objects::live::Shape>,
 }
 
 impl Operand {
     fn from_value(m: &Machine, value: &Value) -> Option<Self> {
         let types = expr::types(value)?;
-        let integer = crate::integer_limits::loop_interval(m, value);
+        // A phi can retain the prior match position (Integer or nil)
+        // on one edge and a boolean sentinel on another. The bound is a
+        // property of the Integer arm only. Keep the full tag set below.
+        let integer = match value {
+            Value::Dynamic { id, .. } if types.contains(Types::INT) && types != Types::INT
+                && types.subset(Types::INT.union(Types::BOOL).union(Types::NIL)) =>
+                crate::integer_limits::loop_interval(m, &Value::Dynamic { id: *id, types: Types::INT }),
+            _ => crate::integer_limits::loop_interval(m, value),
+        };
         if types.contains(Types::INT) && integer.is_none() {
             return None;
         }
@@ -103,10 +139,15 @@ impl Operand {
                     items.union(crate::runtime_hashes::value_domain(&arena, &Value::Dynamic { id: *id, types: kind }))
                 })
         } else { Types(0) };
-        Some(Self { types, integer, array_items, hash_items })
+        let shape = crate::arrays::objects::live::shape(&m.expressions.borrow(), value);
+        if types.contains(Types::INSTANCE) && shape.is_none() { return None; }
+        let encoding = if types == Types::BYTES { m.expressions.borrow().encoding(value) } else { None };
+        Some(Self { types, encoding, integer, array_items, hash_items, shape })
     }
 
     fn add(&mut self, value: Self) {
+        if self.shape.is_none() { self.shape = value.shape; }
+        if self.encoding != value.encoding { self.encoding = None; }
         self.types = self.types.union(value.types);
         self.array_items = self.array_items.union(value.array_items);
         self.hash_items = self.hash_items.union(value.hash_items);
@@ -136,12 +177,11 @@ fn direct_jump(frame: &crate::machine::Activation, header: usize) -> bool {
 }
 
 fn eligible(record: &Record, header: usize, end: usize, flow: &crate::flow::Flow) -> bool {
-    if !record.children.is_empty() || !flow.valid || !flow.context_known || record.nregs > 256 {
+    if !flow.valid || !flow.context_known || record.nregs > 256 {
         return false;
     }
     record.instructions.iter().enumerate().take(end + 1).skip(header).all(|(pc, row)| {
-        !matches!(row.op, Opcode::GetUpvar | Opcode::SetUpvar | Opcode::BlockPush
-            | Opcode::BlockCall | Opcode::Break | Opcode::ArgumentArray)
+        !matches!(row.op, Opcode::Break | Opcode::ArgumentArray)
             && flow.targets[pc].is_none_or(|to| to > pc
                 || to >= header && to < pc && matches!(row.op, Opcode::Jump | Opcode::JumpUnwind))
     })
@@ -157,9 +197,8 @@ pub(crate) struct Shape {
 }
 
 fn outline_shape<'a>(m: &Machine, frame: &'a crate::machine::Activation) -> Option<&'a Shape> {
-    if frame.closure != Value::Nil
-        || m.world.request_dispatch_changed || m.world.request_constants_changed
-        || !matches!(frame.return_to, crate::machine::ReturnTo::Caller)
+    if m.world.request_dispatch_changed || m.world.request_constants_changed
+        || !matches!(frame.return_to, crate::machine::ReturnTo::Caller | crate::machine::ReturnTo::Catch(_))
     {
         return None;
     }
@@ -179,7 +218,7 @@ fn outline_shape<'a>(m: &Machine, frame: &'a crate::machine::Activation) -> Opti
             let shape = Shape { header, latches, slots: Default::default() };
             // A protected next may be the only reachable backedge.
             // Here the loop parameters are known after running ensure.
-            if frame.flow.unwind_headers.contains(&header) {
+            if frame.flow.unwind_headers.contains(&header) || frame.flow.loop_headers.contains(&header) {
                 shapes.insert(header, shape.clone());
             }
             for &pc in shape.latches.iter() {
@@ -190,8 +229,13 @@ fn outline_shape<'a>(m: &Machine, frame: &'a crate::machine::Activation) -> Opti
     }).get(&frame.pc)?;
     if frame.pc != shape.header && !direct_jump(frame, shape.header) { return None; }
     if let Some(parent) = &m.source_loop {
-        if parent.frame != frame.frame || shape.header <= parent.header
-            || shape.latches.last() >= parent.latches.last() { return None; }
+        if parent.frame == frame.frame {
+            if shape.header <= parent.header || shape.latches.last() >= parent.latches.last() { return None; }
+        } else if m.stack.len() <= parent.boundary + 1
+            || m.stack[parent.boundary..m.stack.len()-1].iter().any(|outer| outer.record.id == frame.record.id)
+        {
+            return None;
+        }
     }
     Some(shape)
 }
@@ -203,18 +247,25 @@ pub(crate) fn can_outline(m: &Machine, frame: &crate::machine::Activation) -> bo
 // Walk the operands of the condition, excluding loop-carried values
 // that only contribute to the result. A short literal String can
 // have a dynamic identity while all its characters are source-known.
-enum Guard { Static, LiteralString, Dynamic }
+enum Guard { Static, LiteralString, Dynamic, Cursor }
 
 fn loop_guard(m: &Machine, frame: &crate::machine::Activation, header: usize, latch: usize) -> Guard {
     let body = &frame.record.instructions[header..latch];
     let Some(end) = body.iter().position(|row| crate::flow::conditional(&row.op)) else { return Guard::Static };
     let mut inputs = crate::frame_liveness::operands(&body[end], frame.record.nregs).0;
     let mut reads_string = false;
+    let mut fields = Vec::new();
     for row in body[..end].iter().rev() {
         if matches!(row.op, Opcode::Jump | Opcode::JumpUnwind) { return Guard::Static; }
         let (uses, defs) = crate::frame_liveness::operands(row, frame.record.nregs);
         let replaced = &inputs & defs;
         if replaced.bits() != 0 {
+            if row.op == Opcode::GetIvar {
+                let key = &frame.record.symbols[row.args[1] as usize];
+                if let Some(value) = m.state.object(&frame.receiver).ok().and_then(|o| o.ivars.get(key)) {
+                    fields.push(value);
+                }
+            }
             if matches!(row.op, Opcode::SendZero | Opcode::Send) && row.args.get(1)
                 .and_then(|&index| frame.record.symbols.get(index as usize))
                 .is_some_and(|name| matches!(name.as_str(), "size" | "length" | "bytesize" | "getbyte"))
@@ -228,8 +279,10 @@ fn loop_guard(m: &Machine, frame: &crate::machine::Activation, header: usize, la
     let mut guard = Guard::Static;
     let mut index = false;
     let mut other = false;
-    for (i, value) in frame.registers.iter().enumerate() {
-        if !inputs.bit(i as u64) { continue; }
+    let registers = frame.registers.iter().enumerate()
+        .filter(|(i, _)| inputs.bit(*i as u64))
+        .map(|(i, value)| (value, i == 0));
+    for (value, is_self) in registers.chain(fields.into_iter().map(|field| (field, false))) {
         let value = m.resolve(value);
         if matches!(value, Value::Integer(_)) {
             index = true;
@@ -241,7 +294,10 @@ fn loop_guard(m: &Machine, frame: &crate::machine::Activation, header: usize, la
                 return Guard::Dynamic;
             }
             guard = Guard::LiteralString;
-        } else if i != 0 {
+        } else if m.state.object(&value).is_ok_and(|o| o.kind == "StringScanner") {
+            // The scanner keeps the loop's state even without assignments.
+            return Guard::Cursor;
+        } else if !is_self {
             // Sends also keep self (R0) live for the caller's frame.
             other = true;
         }
@@ -252,19 +308,65 @@ fn loop_guard(m: &Machine, frame: &crate::machine::Activation, header: usize, la
     }
 }
 
-pub(crate) fn outline(m: &mut Machine) -> Result<Option<(EachStep, u64)>, Failure> {
+// A loop-carried Regexp used only as the argument of a scanner call
+// needs its source and flags. Never substitute a record for an object
+// whose identity, mutation or methods are observable in Ruby.
+pub(crate) const PATTERN: &str = "loop scanner pattern";
+
+fn scanner_only(frame: &crate::machine::Activation, live: &crate::frame_liveness::Liveness,
+    slot: usize, header: usize, latch: usize) -> bool {
+    let code = &frame.record.instructions;
+    if live.captured.bit(slot as u64) || !frame.record.catch_handlers.is_empty() { return false; }
+    let mut read = false;
+    for pc in header..=latch {
+        let row = &code[pc];
+        if frame.flow.unwind[pc].iter().any(|&dest| !(header..=latch).contains(&dest)
+            && live.at_join[dest].bit(slot as u64)) { return false; }
+        if !crate::frame_liveness::operands(row, frame.record.nregs).0.bit(slot as u64) { continue; }
+        if row.op != Opcode::Move || row.args[0] < frame.record.nlocals as i64 || pc >= latch { return false; }
+        let send = &code[pc + 1];
+        if send.op != Opcode::Send || send.args[0] + 1 != row.args[0] || send.args[2] != 1
+            || !matches!(frame.record.symbols[send.args[1] as usize].as_str(), "scan" | "check" | "skip" | "match?")
+            || live.after[pc + 1].bit(row.args[0] as u64) { return false; }
+        read = true;
+    }
+    read
+}
+
+fn pattern_parts(m: &mut Machine, value: &Value) -> Result<Option<(Value, Value)>, Failure> {
+    if let Value::Record(tag, fields) = value {
+        if tag.as_ref() == PATTERN { return Ok(Some((fields[0].clone(), fields[1].clone()))); }
+    }
+    if !matches!(value, Value::Saved(_) | Value::Local(_)) || m.world.owner(value, &m.state)? != "Regexp" {
+        return Ok(None);
+    }
+    if let Some((source, flags)) = crate::regexp::substitution_regexp(m, value)? {
+        return Ok(Some((Value::Bytes(source.into()), Value::int(flags))));
+    }
+    let source = m.read_ivar(value, "@source")?;
+    let flags = m.read_ivar(value, "@options")?;
+    Ok((expr::types(&source) == Some(Types::BYTES) && expr::types(&flags) == Some(Types::INT))
+        .then_some((source, flags)))
+}
+
+pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Result<Option<EachStep>, Failure> {
     let Some(frame) = m.stack.last() else { return Ok(None) };
     let at_header = frame.flow.unwind_headers.contains(&frame.pc);
-    if !at_header && !frame.flow.targets.get(frame.pc).is_some_and(|to| to.is_some_and(|header| header < frame.pc))
+    if !at_header && !frame.flow.loop_headers.contains(&frame.pc)
+        && !frame.flow.targets.get(frame.pc).is_some_and(|to| to.is_some_and(|header| header < frame.pc))
     {
         return Ok(None);
     }
     let Some(shape) = outline_shape(m, frame) else { return Ok(None) };
     let header = shape.header;
     let latches = shape.latches.clone();
+    // A scanner's cursor is already live at the header. Waiting for a
+    // latch would duplicate the first iteration for every parser branch.
+    let guard = loop_guard(m, frame, header, *latches.last().unwrap());
+    if frame.pc == header && !at_header && !matches!(guard, Guard::Cursor) { return Ok(None); }
     let Some(live) = m.register_liveness(frame) else { return Ok(None) };
     let slots = shape.slots.get_or_init(|| crate::frame_liveness::loop_slots(
-        &frame.record, &live.at_join[header], header, *latches.last().unwrap(),
+        &frame.record, &frame.flow, &live, header, *latches.last().unwrap(),
     ).into()).clone();
     // A send such as setbyte changes a String without assigning the
     // register. Carry an unaliased local duplicate as another loop value.
@@ -301,55 +403,288 @@ pub(crate) fn outline(m: &mut Machine) -> Result<Option<(EachStep, u64)>, Failur
             }
         }
     }
-    let initial = slots.iter().map(|&slot| m.resolve(&frame.registers[slot])).collect::<Vec<_>>();
+    let mut initial = slots.iter().map(|&slot| m.resolve(&frame.registers[slot])).collect::<Vec<_>>();
+    let mut patterns = Vec::new();
+    if ordinary == slots.len() && matches!(guard, Guard::Cursor) {
+        for i in 0..ordinary {
+            if !matches!(initial[i], Value::Saved(_) | Value::Local(_))
+                || !scanner_only(frame, &live, slots[i], header, *latches.last().unwrap()) { continue; }
+            if let Some((source, flags)) = pattern_parts(&mut m.clone(), &initial[i])? {
+                patterns.push((i, slots.len()));
+                initial[i] = source;
+                slots.push(slots[i]);
+                initial.push(flags);
+            }
+        }
+    }
+    let ordinary = ordinary + patterns.len();
+    // Seed direct writes first. A receiver can change even when the loop
+    // never reassigns a local. Give these fields ordinary loop parameters.
+    // A physical field or a change of presence needs a different proof.
+    let mut fields = Vec::new();
+    if let Ok(object) = m.state.object(&frame.receiver) {
+        for ins in &frame.record.instructions[header..=*latches.last().unwrap()] {
+            if ins.op != Opcode::SetIvar { continue; }
+            let key = &frame.record.symbols[ins.args[1] as usize];
+            let field = Location::Ivar(frame.receiver.local()?, key.clone());
+            if fields.contains(&field) { continue; }
+            let Some(value) = object.ivars.get(key) else { continue };
+            let value = m.resolve(value);
+            if !expr::types(&value).is_some_and(|t| t.subset(scalar)) { continue; }
+            fields.push(field);
+            initial.push(value);
+        }
+    }
+    if initial.len() > 256 { return Ok(None); }
     // The counter can start as a literal on every incoming edge.
     // A dynamic, invariant upper bound still requires a runtime loop.
     let dynamic = initial.iter().any(|value| matches!(value, Value::Dynamic { .. }));
-    match loop_guard(m, frame, header, *latches.last().unwrap()) {
+    match guard {
         Guard::LiteralString => return Ok(None),
         Guard::Static if !dynamic => return Ok(None),
+        // Calls may advance a cursor or write a field without a local
+        // assignment. Discover those locations from the first body plan.
+        Guard::Cursor | Guard::Dynamic => {}
         _ if initial.is_empty() => return Ok(None),
         _ => {}
     }
-    let Some(mut types) = initial.iter().map(|value| Operand::from_value(m, value)).collect::<Option<Vec<_>>>() else { return Ok(None) };
+    let Some(mut types) = initial.iter().map(|value| Operand::from_value(m, value)).collect::<Option<Vec<_>>>() else {
+        return Ok(None);
+    };
+    for operand in &mut types[..ordinary] { operand.encoding = None; }
     // Widen only from values carried by actual backedges.
     let home = frame.frame.clone();
     let scope = m.expressions.borrow().scope;
-    let state = m.state.clone();
-    let mut visits = 0;
+    let mut state = m.state.clone();
+    let mut before = Vec::new();
+    let mut header_fields = crate::arrays::objects::field_versions::Versions::default();
+    let mut new_trees = std::collections::BTreeSet::new();
+    let mut contracts = m.source_loop.as_ref().map(|stop| stop.contracts.clone()).unwrap_or_default();
+    let rid = frame.record.id;
     // All type masks grow monotonically and every integer endpoint
     // has a finite chain. A register may depend on many other slots.
     loop {
-        let outcome = iteration(m, header, latches.clone(), &slots, &types, &initial, &home, ordinary);
+        // Do not commit assumptions from a suspended body if a new
+        // representation or write location makes the proof provisional.
+        let mut assumed = types.clone();
+        let mut assumed_fields = header_fields.clone();
+        let mut effort = 0;
+        let first_expression = m.expressions.borrow().nodes.len();
+        let outcome = iteration(m, contracts.clone(), header, latches.clone(), &slots, &mut assumed, &initial, &home, ordinary,
+            &fields, &patterns, &mut assumed_fields, &before, remaining.saturating_sub(*visits), &mut effort);
         m.expressions.borrow_mut().scope = scope;
-        let (result, mut incoming, effort) = outcome?;
+        *visits += effort;
+        if let Some(trace) = &m.trace_log {
+            trace.source_loop(rid, || serde_json::json!({
+                "irep": rid, "header": header, "instruction_visits": effort, "total_visits": *visits,
+                "phase": match &outcome {
+                    Ok(Attempt::Discover(..)) => "discover",
+                    Ok(Attempt::Complete(..)) => "verify",
+                    Err(_) => "interrupted",
+                },
+            }));
+        }
+        // A dynamic key cannot be inserted in the compile-time Hash even
+        // during the discovery pass. Allocate the empty target once, then
+        // replay the entire body, including reads before the first store.
+        let outcome = match outcome {
+            Err(Failure::NeedTreePromotion(array @ Value::Dynamic { .. }, schema))
+                if new_trees.iter().any(|id| state.runtime_arrays.get(id) == Some(&array)) =>
+            {
+                m.state = state.clone();
+                schema.install(m, &array)?;
+                continue;
+            }
+            // Two sibling loops can populate the same array in sequence.
+            // Neither owns the other. Recheck their nearest enclosing
+            // iteration using the wider contract at the original producer.
+            Err(Failure::NeedTreePromotion(Value::Dynamic { id, .. }, schema))
+                if id.0 as usize >= first_expression =>
+            {
+                let proposal = schema.into_contract()?;
+                if contracts.contains(&proposal) { return Err("instance field constraints did not converge".into()); }
+                Rc::make_mut(&mut contracts).push(proposal);
+                m.state = state.clone();
+                continue;
+            }
+            Err(Failure::NeedTreePromotion(Value::Local(id), schema)) if state.heap.contains_key(&id)
+                && !state.runtime_arrays.contains_key(&id) =>
+            {
+                m.state = state.clone();
+                new_trees.insert(id);
+                let changes = crate::host_each::Changes::tree(id, *schema);
+                before.extend(changes.prepare_collections(m)?);
+                state = m.state.clone();
+                continue;
+            }
+            Err(Failure::NeedCursorPromotion(id)) if state.heap.contains_key(&id)
+                && m.source_loop.as_ref().is_none_or(|parent| id >= parent.first_local) =>
+            {
+                // Replay from the enclosing header so earlier reads and
+                // later recursive calls use the same cells. Retire any
+                // loop-carried copies discovered before the call.
+                m.state = state.clone();
+                let cells = crate::string_scanner::share_fields(m, &Value::Local(id))?;
+                if cells.is_empty() { return Err("scanner fields already shared at loop entry".into()); }
+                before.push(Action::Materialize { allocations: cells });
+                for i in (0..fields.len()).rev() {
+                    if matches!(&fields[i], Location::Ivar(owner, _) if *owner == id) {
+                        fields.remove(i);
+                        initial.remove(slots.len() + i);
+                        types.remove(slots.len() + i);
+                    }
+                }
+                state = m.state.clone();
+                continue;
+            }
+            Err(Failure::NeedArrayPromotion(id)) if !state.runtime_arrays.contains_key(&id)
+                && !state.frozen.contains(&id) && !state.escaped_arrays.contains(&id)
+                && state.heap.get(&id).is_some_and(|o| o.class == "Array" && o.kind == "Array"
+                    && o.ivars.is_empty() && o.site.is_empty()) =>
+            {
+                m.state = state.clone();
+                before.extend(crate::host_each::Changes::scalar_collector(id).prepare_collections(m)?);
+                let array = &m.state.runtime_arrays[&id];
+                let items = crate::runtime_hashes::array_domain(m, array);
+                m.expressions.borrow_mut().set_heap_regions(array, crate::heap_regions::Regions::writable_array(items));
+                state = m.state.clone();
+                continue;
+            }
+            Err(Failure::NeedHashPromotion(id)) if crate::runtime_hashes::empty_collector(&state, id)
+                && !state.frozen.contains(&id) =>
+            {
+                m.state = state.clone();
+                let changes = crate::host_each::Changes::empty_hash(id);
+                before.extend(changes.prepare_collections(m)?);
+                state = m.state.clone();
+                continue;
+            }
+            other => other?,
+        };
+        let (mut result, mut incoming) = match outcome {
+            Attempt::Complete(result, incoming) => (result, incoming),
+            Attempt::Discover(extra, changes) => {
+                // Re-run with all newly observed locations at once, including
+                // writes performed by a nested send through another alias.
+                if initial.len() + extra.len() > 256 {
+                    return Err("loop carries too many values".into());
+                }
+                m.state = state.clone();
+                // Each frozen String has one stable identity, even when
+                // the loop takes zero trips. Bind all first reads together.
+                for &id in &changes.frozen_strings {
+                    let key = Value::Saved(id);
+                    m.materialize(&key)?;
+                    if !m.state.aliases.contains_key(&key) {
+                        return Err("loop cannot bind a saved String at entry".into());
+                    }
+                }
+                if changes.has_collections() {
+                    new_trees.extend(changes.tree_ids());
+                    before.extend(changes.prepare_collections(m)?);
+                }
+                state = m.state.clone();
+                for location in extra {
+                    let value = m.resolve(&location.read(&state)?);
+                    types.push(Operand::from_value(m, &value).ok_or("loop location domain")?);
+                    initial.push(value);
+                    fields.push(location);
+                }
+                continue;
+            }
+        };
+        types = assumed;
+        header_fields = assumed_fields;
         for (next, prior) in incoming.iter_mut().zip(&types) { next.widen(*prior); }
-        visits += effort;
-        if incoming == types {
-            return Ok(Some((result, visits)));
+        // A newly created collector has no older rows on entry. Its
+        // first latch supplies the fields that the next iteration can
+        // read. Once assumed, they must hold on *every* later backedge,
+        // even when the register types themselves are already stable.
+        let registers_stable = incoming == types;
+        let mut fields_stable = true;
+        if !new_trees.is_empty() && (!registers_stable || !header_fields.is_empty()) {
+            let (latch, _) = crate::arrays::objects::field_versions::loop_summary(
+                &m.expressions.borrow(), &before, &result.iteration, result.exits.len(),
+            );
+            if header_fields.is_empty() {
+                header_fields = latch;
+            } else {
+                let previous = header_fields.clone();
+                header_fields.intersect(&latch);
+                fields_stable = previous == header_fields;
+            }
+        }
+        if registers_stable && fields_stable {
+            let mut writes = false;
+            let mut cells_changed = false;
+            let mut stored_fields = false;
+            result.iteration.walk_nodes(&mut |node| {
+                if let EachNode::Hash { action, .. } = node {
+                    writes |= crate::string_replace::effect_may_write(action);
+                    stored_fields |= matches!(action.as_ref(), Action::StoreField { .. } | Action::NativeCall { .. });
+                    cells_changed |= matches!(action.as_ref(), Action::WriteBinding { .. } | Action::NativeCall { .. });
+                }
+            });
+            if writes { crate::string_replace::invalidate(m); }
+            if cells_changed { m.iterator_hash_reads.clear(); }
+            if stored_fields { m.array_facts.fields = Default::default(); }
+            result.before = before;
+            return Ok(Some(result));
         }
         m.state = state.clone();
         types = incoming;
     }
 }
 
+enum Attempt {
+    Discover(Vec<Location>, crate::host_each::Changes),
+    Complete(EachStep, Vec<Operand>),
+}
+
+fn formal(arena: &mut expr::Expressions, event: u32, field: usize, domain: Operand,
+    encoding: Option<expr::Encoding>, buffer: bool) -> Value
+{
+    let read = arena.fresh(Expr::HandlerValue {
+        event, field: field as u8, joined_string: false, shared_heap_read: !buffer,
+        encoding, modes: None, element: None,
+    }, domain.types);
+    if domain.array_items != Types(0) || domain.hash_items != Types(0) {
+        arena.set_heap_regions(&read, crate::heap_regions::Regions::shared(domain.array_items, domain.hash_items));
+    }
+    if let Some(shape) = domain.shape {
+        crate::arrays::objects::live::bind(arena, &read, shape);
+    }
+    if buffer { return arena.fresh_copy(read); }
+    match domain.integer {
+        Some((low, high)) => arena.apply(PureOp::BoundedInteger { low, high }, vec![read], domain.types),
+        None => read,
+    }
+}
+
 fn iteration(
-    m: &mut Machine, header: usize, latches: Rc<[usize]>, slots: &[usize], types: &[Operand],
-    initial: &[Value], home: &Value, ordinary: usize,
-) -> Result<(EachStep, Vec<Operand>, u64), Failure> {
+    m: &mut Machine, contracts: Contracts, header: usize, latches: Rc<[usize]>, slots: &[usize], types: &mut [Operand],
+    initial: &[Value], home: &Value, ordinary: usize, fields: &[Location], patterns: &[(usize, usize)],
+    header_fields: &mut crate::arrays::objects::field_versions::Versions, before: &[Action],
+    remaining: u64, visits: &mut u64,
+) -> Result<Attempt, Failure> {
     let mut child = m.clone();
     child.effects.clear();
     child.counts = Default::default();
-    child.node_budget = 16_384;
+    // The queue limits this body's own expansion. All nested attempts,
+    // including representation retries, also consume the enclosing budget.
+    child.node_budget = remaining;
     child.nested_analysis_visits = 0;
     child.array_callback_depth = child.array_callback_depth.max(2);
     let frame = m.stack.last().unwrap();
     // Keeping a subsequent loop in this body's tail would duplicate its
     // work at every exit, or recursively re-enter an enclosing loop.
-    let resume = ordinary != slots.len() || frame.flow.targets.iter().enumerate().skip(*latches.last().unwrap() + 1)
-        .any(|(pc, target)| target.is_some_and(|to| to < pc));
+    let resume = !frame.record.children.is_empty() || frame.closure != Value::Nil
+        || initial.is_empty() || !fields.is_empty() || ordinary != slots.len()
+        || frame.flow.targets.iter().enumerate().skip(*latches.last().unwrap() + 1)
+            .any(|(pc, target)| target.is_some_and(|to| to < pc));
     child.source_loop = Some(Stop {
-        frame: home.clone(), header, latches, resume, slots: slots.to_vec(), boundary: m.stack.len() - 1,
+        frame: home.clone(), header, latches, wait: Rc::from([]), resume, slots: slots.to_vec(), boundary: m.stack.len() - 1,
+        first_local: m.state.next_id, contracts,
     });
     child.iterator_return = None;
     let lexical = m.state.object(home)?.ivars.get("backref_owner").ok_or("loop lexical scope")?.clone();
@@ -359,39 +694,59 @@ fn iteration(
         let mut arena = m.expressions.borrow_mut();
         let event = arena.nodes.len() as u32;
         arena.scope = Some(ExprId(event));
+        if types.is_empty() {
+            // Reserve this loop's scope independently of its first operation.
+            // No Wasm storage or transfer is needed for a cursor-only loop.
+            arena.fresh(Expr::Parameter {
+                encoding: None, valid: false, pair: None, private_pair: false,
+            }, Types::NIL);
+        }
         let operands: Vec<_> = types.iter().enumerate().map(|(field, domain)| {
-            let read = arena.fresh(Expr::HandlerValue {
-                event, field: field as u8, joined_string: false, shared_heap_read: true,
-                encoding: None, modes: None, element: None,
-            }, domain.types);
-            if domain.array_items != Types(0) || domain.hash_items != Types(0) {
-                arena.set_heap_regions(&read, crate::heap_regions::Regions::shared(domain.array_items, domain.hash_items));
-            }
-            if field >= ordinary {
-                return arena.fresh_copy(read);
-            }
-            match domain.integer {
-                Some((low, high)) => arena.apply(PureOp::BoundedInteger { low, high }, vec![read], domain.types),
-                None => read,
-            }
+            let buffer = field >= ordinary && (field < slots.len()
+                || matches!(fields[field - slots.len()], Location::Buffer(_)));
+            let encoding = if buffer { domain.encoding } else { None };
+            formal(&mut arena, event, field, *domain, encoding, buffer)
         }).collect();
         (ExprId(event), operands)
     };
     let frame = child.stack.last_mut().expect("loop frame");
     frame.pc = header;
     frame.visits.clear();
-    let owned = operands[ordinary..].to_vec();
-    for (&slot, formal) in slots.iter().zip(operands) {
-        frame.registers[slot] = formal;
+    let mut owned = operands[ordinary..slots.len()].to_vec();
+    owned.extend(fields.iter().zip(&operands[slots.len()..])
+        .filter_map(|(location, value)| matches!(location, Location::Buffer(_)).then_some(value.clone())));
+    for (location, value) in fields.iter().zip(&operands[slots.len()..]) {
+        location.write(&mut child.state, value.clone())?;
+    }
+    for (&slot, formal) in slots.iter().zip(&operands) {
+        frame.registers[slot] = formal.clone();
+    }
+    for &(i, flags) in patterns {
+        frame.registers[slots[i]] = Value::Record(PATTERN.into(),
+            vec![operands[i].clone(), operands[flags].clone()].into());
+    }
+    if child.expressions.borrow().shared_string_writes {
+        crate::string_replace::invalidate(&mut child);
     }
     let entry = child.state.clone();
     let immutable_facts = entry.assumptions.clone();
+    crate::string_scanner::forget_matches(&mut child);
     // Read mutable objects afresh in each iteration.
     child.iterator_hash_reads.clear();
     child.forget_array_reads();
+    child.array_facts.fields = header_fields.clone();
     child.flush()?;
-    let plan = crate::symbolic::analyze(child)?;
+    let mut frontier = Frontier::new(m, &child, &operands, types, header_fields, parameter, before);
+    if let Some(split) = &frontier { child.source_loop.as_mut().unwrap().wait = split.stops(); }
+    let plan = crate::symbolic::analyze_loop(child, frontier.as_mut(), visits)?;
+    drop(frontier);
     m.expressions.borrow_mut().scope = outer_scope;
+    let mut changes = crate::host_each::Changes::default();
+    changes.observe(m, &entry, &plan, Some(parameter));
+    let extra = changes.loop_locations(home.local()?).filter(|field| !fields.contains(field)).collect::<Vec<_>>();
+    if !extra.is_empty() || changes.has_collections() || !changes.frozen_strings.is_empty() {
+        return Ok(Attempt::Discover(extra, changes));
+    }
     let mut nodes = Vec::with_capacity(plan.nodes.len());
     let mut transfers = Vec::new();
     let tail_start = plan.nodes.len() as u32;
@@ -403,17 +758,20 @@ fn iteration(
             Node::Jump(next) => EachNode::Jump(next),
             Node::Branch { test, yes, no } => EachNode::Branch { test, yes, no },
             Node::Host { call, success, error, range } => EachNode::Host { call, success, error, range },
-            Node::IteratorHash { action, next } if readonly(&action)
+            Node::IteratorHash { action, next } if replayable(m, &entry, &action)
                 || matches!(action.as_ref(), Action::FreezeString { value, .. }
                     if private_copy(&m.expressions.borrow(), value, parameter)) =>
                 EachNode::Hash { action, next },
-            Node::ArrayEach { iteration, next, failures } if iteration.source_loop_initial().is_some() =>
+            Node::ArrayEach { iteration, next, failures } =>
                 EachNode::Loop { iteration, next, failures },
             Node::RegionExit(usize::MAX) => EachNode::Invalid,
             Node::Exit(exit) if exit.effects.is_empty() => {
                 let mut state = exit.state.clone();
                 state.assumptions = immutable_facts.clone();
                 crate::loop_backref::restore_for_projection(&entry, &mut state, &mut Default::default())?;
+                // A lazily restored lexical environment is a cache. Check
+                // its saved slots before dropping the cache from the roots.
+                crate::capture::discard_restored(&m.world, &entry, &mut state)?;
                 let arena = m.expressions.borrow();
                 let returned = match &exit.completion {
                     Completion::Return(Value::Record(tag, values)) if matches!(tag.as_ref(), "while backedge" | "while resume") =>
@@ -435,7 +793,14 @@ fn iteration(
                     || !private_copy(&arena, value, parameter));
                 state.escaped_bytes.retain(|value| entry.escaped_bytes.contains(value)
                     || !matches!(value, Value::Dynamic { id, .. } if arena.scopes.get(id) == Some(&parameter)
-                        && matches!(arena.nodes[id.0 as usize], Expr::HashLookup { .. } | Expr::HashReadSlot { .. })));
+                        && (matches!(arena.nodes[id.0 as usize], Expr::HashLookup { .. } | Expr::HashReadSlot { .. })
+                            // A saved read has a local name, like a Hash slot.
+                            // Its String is already shared through the row.
+                            || matches!(&arena.nodes[id.0 as usize],
+                                Expr::Snapshot { value: Value::Dynamic { id: read, .. }, .. }
+                                    if matches!(arena.nodes[read.0 as usize], Expr::LoadField { .. }))
+                            || !sources.contains(id) && (private_copy(&arena, value, parameter)
+                                || crate::return_region::private_string(&arena, value, parameter.0 as usize, &[], 0)))));
                 drop(arena);
                 // Remove the unobservable frame before tracing roots; its
                 // dead temporary registers must not keep loop allocations live.
@@ -443,6 +808,49 @@ fn iteration(
                 let mut baseline = entry.clone();
                 baseline.heap.remove(&frame_id);
                 state.heap.remove(&frame_id);
+                // Project the rest of the graph unchanged. Account for each
+                // lifted location explicitly on every backedge and exit.
+                let mut field_values = Vec::with_capacity(fields.len());
+                for location in fields {
+                    let value = state.resolve_alias(&location.read(&state)?).clone();
+                    if matches!(location, Location::Buffer(_)) {
+                        if expr::types(&value) != Some(Types::BYTES) {
+                            return Err("loop replaces a private String with a non-String".into());
+                        }
+                        if state.escaped_bytes.iter().chain(&state.frozen_bytes)
+                            .any(|other| state.resolve_alias(other) == &value)
+                        {
+                            return Err("loop exposes a private String version".into());
+                        }
+                    } else if !expr::types(&value).is_some_and(|t| t.subset(Types::INT.union(Types::NIL).union(Types::BOOL))) {
+                        return Err("loop location requires a scalar".into());
+                    }
+                    field_values.push(value);
+                    location.write(&mut state, location.read(&entry)?)?;
+                }
+                // Promoted row identities are private to this iteration. Forget
+                // only their local names before finding roots. An independent
+                // reference from a carried location will still keep them live.
+                state.aliases.retain(|key, value| !matches!(key, Value::Local(id)
+                    if *id >= entry.next_id && crate::runtime_hashes::snapshot::promoted_row(value)));
+                if matches!(exit.completion, Completion::Raise(_)) && !m.may_resume_on_raise()
+                    && m.native_frame.as_ref().map_or(matches!(m.entry_result, Some(crate::application::EntryResult::Text)),
+                        |f| f.projection.as_ref().is_some_and(|(_, p)| p.graph.saved.as_ref().is_some_and(|s| s.raises_terminate())))
+                {
+                    // This edge terminates the export before the caller can
+                    // overwrite the iterator's scratch cursor. No rescue or
+                    // ensure can inspect it. Keep checking every other write.
+                    for (id, object) in &baseline.heap {
+                        let Some(after) = state.heap.get(id) else { continue };
+                        if Rc::ptr_eq(object, after) { continue; }
+                        let fields = after.ivars.iter().filter(|(_, v)| matches!(v, Value::Record(tag, _)
+                            if tag.as_ref() == crate::host_each::UNREADABLE_FIELD))
+                            .filter_map(|(key, _)| Some((key.clone(), object.ivars.get(key)?.clone()))).collect::<Vec<_>>();
+                        for (key, old) in fields {
+                            state = state.write(&Value::Local(*id), &key, old)?;
+                        }
+                    }
+                }
                 let mut projected = state.project(&[], &baseline, false);
                 projected.next_id = baseline.next_id;
                 projected.aliases.retain(|key, value| {
@@ -458,6 +866,11 @@ fn iteration(
                         } }
                 });
                 if projected != baseline {
+                    if projected.runtime_arrays != baseline.runtime_arrays {
+                        if let Some(retry) = crate::arrays::objects::tree::Schema::promoted_input(
+                            m, &baseline, &projected, parameter,
+                        ) { return Err(retry); }
+                    }
                     let fields = [
                         ("heap", projected.heap != baseline.heap),
                         ("arrays", projected.runtime_arrays != baseline.runtime_arrays),
@@ -470,15 +883,20 @@ fn iteration(
                     ];
                     let changes = fields.into_iter().filter_map(|(name, changed)| changed.then_some(name)).collect::<Vec<_>>();
                     let heap = projected.heap.iter().filter(|(id, value)| baseline.heap.get(id) != Some(*value))
-                        .take(4).map(|(id, value)| (*id, value.kind.as_str(), value.ivars.keys().collect::<Vec<_>>()))
+                        .take(4).map(|(id, value)| (*id, value.kind.as_str(), value.ivars.iter()
+                            .filter(|(k,v)| baseline.heap.get(id).and_then(|o| o.ivars.get(*k)) != Some(*v))
+                            .map(|(k, _)| k).collect::<Vec<_>>()))
                         .collect::<Vec<_>>();
+                    let describe = |value: &Value| match value {
+                        Value::Dynamic { id, .. } => format!("{:?}", m.expressions.borrow().nodes[id.0 as usize]),
+                        _ => format!("{value:?}"),
+                    };
                     let added_frozen = projected.frozen_bytes.iter().filter(|value| !baseline.frozen_bytes.contains(*value))
-                        .take(4).map(|value| match value {
-                            Value::Dynamic { id, .. } => format!("{:?}", m.expressions.borrow().nodes[id.0 as usize]),
-                            _ => format!("{value:?}"),
-                        }).collect::<Vec<_>>();
-                    return Err(format!("Ruby loop changes caller state: {} (record {}); heap {heap:?}; frozen {added_frozen:?}",
-                        changes.join(", "), m.stack.last().unwrap().record.id).into());
+                        .take(4).map(describe).collect::<Vec<_>>();
+                    let escaped = projected.escaped_bytes.iter().filter(|value| !baseline.escaped_bytes.contains(*value))
+                        .take(4).map(describe).collect::<Vec<_>>();
+                    return Err(format!("Ruby loop changes caller state: {} (record {}, raise {}); heap {heap:?}; frozen {added_frozen:?}; escaped {escaped:?}",
+                        changes.join(", "), m.stack.last().unwrap().record.id, matches!(exit.completion, Completion::Raise(_))).into());
                 }
                 match &exit.completion {
                     Completion::Return(Value::Record(tag, values)) if tag.as_ref() == "while backedge" => {
@@ -489,32 +907,75 @@ fn iteration(
                         {
                             return Err("loop may retain an alias of a mutable string".into());
                         }
-                        for (domain, value) in widened.iter_mut().zip(values.iter()) {
-                            domain.add(Operand::from_value(m, value).ok_or("loop operand is not represented")?);
+                        let mut values = values.iter().cloned().chain(field_values).collect::<Vec<_>>();
+                        for &(i, flags) in patterns {
+                            let mut edge = m.clone();
+                            edge.state = exit.state.clone();
+                            let pair = pattern_parts(&mut edge, &values[i])?
+                                .ok_or("loop scanner argument is no longer a Regexp")?;
+                            values[i] = pair.0;
+                            values[flags] = pair.1;
                         }
-                        let next = NodeId(tail_start + transfers.len() as u32);
-                        transfers.push(EachNode::Advance { append: None, cursor: None });
-                        EachNode::Hash { action: Rc::new(Action::HandlerValues {
-                            event: parameter.0, values: values.to_vec(),
-                        }), next }
+                        for (i, (domain, value)) in widened.iter_mut().zip(&values).enumerate() {
+                            let operand = Operand::from_value(m, value).ok_or_else(|| {
+                                let location = slots.get(i).map_or_else(|| format!("location {}", i - slots.len()),
+                                    |reg| format!("register {reg}"));
+                                let reason = match value {
+                                    Value::Dynamic { types, .. } if types.contains(Types::INT) => "unbounded integer",
+                                    Value::Dynamic { types, .. } if types.contains(Types::INSTANCE) => "unknown instance layout",
+                                    Value::Dynamic { .. } => "unknown collection origin",
+                                    Value::Local(_) => exit.state.object(value).map_or("unknown local", |o| o.class.as_str()),
+                                    Value::Record(tag, _) => tag.as_ref(),
+                                    _ => "unsupported value",
+                                };
+                                format!("loop operand is not represented (record {}, {location}, {reason})",
+                                    m.stack.last().unwrap().record.id)
+                            })?;
+                            if domain.shape.zip(operand.shape).is_some_and(|(a, b)| a != b) {
+                                return Err("loop changes the shape of an instance reference".into());
+                            }
+                            domain.add(operand);
+                        }
+                        let advance = EachNode::Advance { append: None, cursor: None };
+                        if values.is_empty() {
+                            advance
+                        } else {
+                            let next = NodeId(tail_start + transfers.len() as u32);
+                            transfers.push(advance);
+                            EachNode::Hash { action: Rc::new(Action::HandlerValues {
+                                event: parameter.0, values,
+                            }), next }
+                        }
                     }
-                    Completion::Return(value) if !matches!(value, Value::Record(tag, _) if tag.as_ref() == "while resume") => {
+                    Completion::Return(value) if fields.is_empty()
+                        && !matches!(value, Value::Record(tag, _) if tag.as_ref() == "while resume") => {
                         let types = expr::types(value).filter(|types| types.subset(Types::NIL.union(Types::BOOL).union(Types::INT)))
                             .ok_or("loop return needs a represented scalar")?;
                         normal = normal.union(types);
                         EachNode::Stop { index: 0, value: Some(value.clone()), append: None, cursor: None }
                     }
-                    Completion::Raise(_) | Completion::Return(Value::Record(..)) => {
+                    Completion::Raise(_) | Completion::Return(_) => {
                         let event = m.expressions.borrow().nodes.len() as u32;
                         let mut export = Export {
                             outer: m, state: &exit.state, prior: &baseline, event,
                             values: Vec::new(), outputs: std::collections::HashMap::new(),
                         };
-                        let index = exits.len() + 1;
-                        exits.push(match &exit.completion {
-                            Completion::Raise(error @ Value::Error { .. }) => EachExit::Raise(export.value(error)?),
+                        let mut index = exits.len() + 1;
+                        let writes = fields.iter().zip(field_values)
+                            .map(|(location, value)| {
+                                let returned = export.value(&value)?;
+                                let returned = if matches!(location, Location::Buffer(_)) {
+                                    let copy = export.outer.expressions.borrow_mut().fresh_copy(returned);
+                                    export.outputs.insert(value, copy.clone());
+                                    copy
+                                } else { returned };
+                                Ok((location.clone(), returned))
+                            })
+                            .collect::<Result<Vec<_>, Failure>>()?;
+                        let next_exit = match &exit.completion {
+                            Completion::Raise(error @ Value::Error { .. }) => EachExit::Raise(export.value(error)?, writes),
                             Completion::Raise(_) => return Err("loop exception has unknown class".into()),
-                            Completion::Return(Value::Record(_, fields)) => {
+                            Completion::Return(Value::Record(tag, fields)) if tag.as_ref() == "while resume" => {
                                 let pc = fields[0].small()? as usize;
                                 let mut registers = Vec::new();
                                 for pair in fields[1..].chunks_exact(2) {
@@ -523,10 +984,24 @@ fn iteration(
                                         registers.push((i, export.value(&pair[1])?));
                                     }
                                 }
-                                EachExit::Resume { pc, registers }
+                                EachExit::Resume { pc, registers, writes }
                             }
+                            Completion::Return(value) => EachExit::Return {
+                                home: home.clone(), value: export.value(value)?, writes,
+                            },
                             _ => unreachable!(),
-                        });
+                        };
+                        // Distinct break edges can resume at the very same
+                        // bytecode state. Share the continuation, keeping the
+                        // effects leading to each stop in the body.
+                        if let Some(prior) = exits.iter().position(|other| matches!((&next_exit, other),
+                            (EachExit::Resume { pc, registers, writes }, EachExit::Resume { pc: pc2, registers: r2, writes: w2 })
+                                if pc == pc2 && registers == r2 && writes == w2))
+                        {
+                            index = prior + 1;
+                        } else {
+                            exits.push(next_exit);
+                        }
                         let stop = EachNode::Stop { index, value: None, append: None, cursor: None };
                         if export.values.is_empty() {
                             stop
@@ -580,15 +1055,15 @@ fn iteration(
                 _ => returned,
             }
         } else { returned };
-        exits.insert(0, EachExit::Return { home: home.clone(), value: returned });
+        exits.insert(0, EachExit::Return { home: home.clone(), value: returned, writes: vec![] });
     }
 
     let array = Value::Record("while initial registers".into(), initial.to_vec().into());
-    Ok((EachStep { before: vec![], iteration: ArrayEach {
+    Ok(Attempt::Complete(EachStep { before: vec![], iteration: ArrayEach {
         array, hash_input: false, shared_array_input: false, reverse: false, map_in_place: false,
         indexed: false, input_start: None, hash: None, collect: false, shared_output: false,
         parameter, root: plan.root.ok_or("loop body is empty")?, nodes,
-    }, exits, receiver: Value::Nil, destination: 0, after: None }, widened, plan.instruction_visits))
+    }, exits, receiver: Value::Nil, destination: 0, after: None }, widened))
 }
 
 fn private_copy(arena: &expr::Expressions, value: &Value, scope: ExprId) -> bool {
@@ -597,15 +1072,56 @@ fn private_copy(arena: &expr::Expressions, value: &Value, scope: ExprId) -> bool
         return false;
     }
     match &arena.nodes[id.0 as usize] {
-        Expr::Copy { .. } => true,
+        // Captures and repetition allocate a new String on every visit,
+        // including when the repetition count is one.
+        Expr::Copy { .. } | Expr::MatchCapture { .. }
+        | Expr::Apply { op: PureOp::StringRepeat, .. }
+        | Expr::HashReadSlot { owned_string: true, .. } => true,
         Expr::Snapshot { value, .. } | Expr::Encoded { value, .. }
         | Expr::KnownBytes { value, .. } => private_copy(arena, value, scope),
         _ => false,
     }
 }
 
-fn readonly(action: &Action) -> bool {
-    matches!(action, Action::Read { .. } | Action::Snapshot { .. } | Action::ArrayAt { .. }
+// Scanner operations act on the live Wasm cursor. The projection check
+// still verifies the Ruby fields and the source and cursor identities.
+fn replayable(m: &Machine, entry: &crate::state::State, action: &Action) -> bool {
+    match action {
+        Action::PushArray { array, .. } if crate::runtime_hashes::array_domain(m, array) == Types::INSTANCE => return true,
+        // Ordered materialization produces a fresh object for each visit.
+        // Exit projection below still checks every reference carried across
+        // the backedge and any writes to pre-existing objects.
+        Action::Materialize { allocations } if allocations.iter().all(|alloc|
+            matches!(alloc, crate::runtime_hashes::Allocation::Array { .. }
+                | crate::runtime_hashes::Allocation::Hash { types: Types::HASH, .. }
+                | crate::runtime_hashes::Allocation::Instance { .. })) => return true,
+        Action::Write { hash: Value::Dynamic { id, .. }, .. }
+            if matches!(m.expressions.borrow().nodes[id.0 as usize], Expr::SavedHash(_)) => return true,
+        Action::StoreField { .. } | Action::ReplaceString { .. } | Action::ReadBinding { .. } => return true,
+        // The cell has a stable header across iterations. Ordered scalar
+        // writes go directly to it, including on the exceptional edges.
+        Action::WriteBinding { value, tag: None, allocations, .. } if allocations.is_empty() =>
+            return expr::types(value).is_some_and(|ty| ty.subset(Types::INT.union(Types::BOOL).union(Types::NIL))),
+        // This call takes a row reference and has no hidden receiver
+        // writeback. Its own projection has checked all receiver fields.
+        Action::NativeCall { receiver: None, writes_receiver: false, args, allocations, .. }
+            if allocations.is_empty() && args.iter().any(|arg| expr::types(arg) == Some(Types::INSTANCE))
+            => return true,
+        Action::ConcatArray { .. } => return true,
+        Action::PushArray { array, allocations, .. } if allocations.is_empty() =>
+            return entry.runtime_arrays.values().any(|v| v == array)
+                || m.expressions.borrow().heap_regions(array).is_some_and(|region|
+                    region.whole.writes(Types::ARRAY) != Types(0)),
+        Action::Write { hash, allocations, .. } if allocations.is_empty() || matches!(
+            allocations.as_slice(), [crate::runtime_hashes::Allocation::Hash { types: Types::HASH, frozen: false, .. }]
+        ) =>
+            return entry.runtime_hashes.values().any(|v| v == hash)
+                || crate::arrays::objects::tree::iterator_string_map(&m.expressions.borrow(), hash)
+                || m.expressions.borrow().heap_regions(hash).is_some_and(|region|
+                    region.whole.writes(Types::HASH) != Types(0)),
+        _ => {}
+    }
+    matches!(action, Action::Scanner { .. } | Action::Read { .. } | Action::Snapshot { .. } | Action::ArrayAt { .. }
         | Action::LastArray { .. } | Action::Count { .. } | Action::HandlerValues { .. })
 }
 
@@ -639,10 +1155,14 @@ impl Export<'_> {
                 let mut arena = self.outer.expressions.borrow_mut();
                 let encoding = arena.encoding(value);
                 let element = arena.element(value);
+                let shape = crate::arrays::objects::live::shape(&arena, value);
+                let regions = arena.heap_regions(value).cloned();
                 let result = arena.fresh(Expr::HandlerValue {
                     event: self.event, field: self.values.len() as u8, joined_string: false,
-                    shared_heap_read: false, encoding, modes: None, element,
+                    shared_heap_read: regions.is_some(), encoding, modes: None, element,
                 }, *types);
+                if let Some(shape) = shape { crate::arrays::objects::live::bind(&mut arena, &result, shape); }
+                if let Some(regions) = regions { arena.set_heap_regions(&result, regions); }
                 self.values.push(value.clone());
                 if let Some((low, high)) = arena.integer_interval(value, 64).filter(|&(low, high)|
                     *types == Types::INT && low >= crate::integer_limits::MINIMUM && high <= crate::integer_limits::MAXIMUM) {
@@ -679,17 +1199,25 @@ impl Export<'_> {
             Value::Local(id) if self.prior.heap.contains_key(id) => value.clone(),
             Value::Local(_) => {
                 let object = self.state.object(value)?;
-                if !matches!(object.kind.as_str(), "Array" | "ExceptionIdentity")
-                    || !object.pairs.is_empty() || object.default != Value::Nil || !object.site.is_empty()
+                // An exception raised by a nested iterator can carry a
+                // name and arguments. Preserve its marker so that later
+                // joins cannot discard the identity or its payload.
+                let iterator_error = object.kind == "ExceptionIdentity" && object.site.len() == 1
+                    && object.site.get(crate::exceptions::ITERATOR_FIELDS) == Some(&Value::Bool(true));
+                if !matches!(object.kind.as_str(), "Array" | "ExceptionIdentity" | "Instance")
+                    || !object.pairs.is_empty() || object.default != Value::Nil
+                    || !object.site.is_empty() && !iterator_error
                 {
-                    return Err(format!("loop exit cannot export a local {}", object.kind).into());
+                    return Err(format!("loop exit cannot export a local {} ({})", object.kind, object.class).into());
                 }
                 let data = object.data.iter().map(|item| self.field(item, depth + 1)).collect::<Result<Vec<_>, _>>()?;
                 let ivars = object.ivars.iter().map(|(name, value)| {
                     Ok((name.clone(), self.field(value, depth + 1)?))
                 }).collect::<Result<_, Failure>>()?;
                 let (copy, state) = self.outer.state.allocate(&object.class, &object.kind, ivars, data);
-                self.outer.state = state;
+                self.outer.state = if iterator_error {
+                    state.update(&copy, |entry| entry.site = object.site.clone())?
+                } else { state };
                 if self.state.frozen.contains(&value.local()?) {
                     self.outer.state.frozen.insert(copy.local()?);
                 }
@@ -713,9 +1241,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_private_buffer_can_lose_tag_precision_without_changing_type() {
+        let mut input = Operand {
+            types: Types::BYTES, encoding: Some(expr::Encoding::Utf8), integer: None,
+            array_items: Types(0), hash_items: Types(0), shape: None,
+        };
+        let initial = input;
+        input.add(initial);
+        assert_eq!(input, initial);
+        input.add(Operand { encoding: Some(expr::Encoding::Binary), ..initial });
+        assert_eq!(input.encoding, None);
+        input.add(initial);
+        assert_eq!(input.encoding, None);
+        assert_eq!(input.types, Types::BYTES);
+    }
+
+    #[test]
     fn join_every_latch_before_widening_both_integer_endpoints() {
         let range = |a, b| Operand {
-            types: Types::INT, integer: Some((a, b)), array_items: Types(0), hash_items: Types(0),
+            types: Types::INT, encoding: None, integer: Some((a, b)), array_items: Types(0), hash_items: Types(0), shape: None,
         };
         let start = range(0, 0);
         let mut joined = start;

@@ -45,6 +45,10 @@ pub(crate) fn proven(
             Expr::Snapshot { ascii: true, .. } => {}
             // Path facts about a live heap read cannot refine its old snapshot.
             Expr::Snapshot { value, .. } => pending.push((value, false)),
+            // A group can consume only ASCII even when the rest of the
+            // match spans arbitrary bytes. The mask belongs to this subject.
+            Expr::MatchCapture { .. } if crate::regexp_capture_bytes::possible(arena, value)
+                .is_some_and(|mask| mask[16..].iter().all(|bits| *bits == 0)) => {}
             Expr::Copy { value }
             | Expr::Encoded { value, .. }
             | Expr::StringRange { value, .. }
@@ -60,7 +64,7 @@ pub(crate) fn proven(
             Expr::Select { yes, no, .. } => pending.extend([(yes, use_assumptions), (no, use_assumptions)]),
             Expr::Apply { op: PureOp::Concat, args } => pending.extend(args.iter().map(|arg| (arg, use_assumptions))),
             Expr::Apply {
-                op: PureOp::Slice | PureOp::CharSlice | PureOp::ByteSliceOne | PureOp::Strip | PureOp::LStrip | PureOp::RStrip
+                op: PureOp::Slice | PureOp::CharSlice | PureOp::ByteSliceOne | PureOp::StringRepeat | PureOp::Strip | PureOp::LStrip | PureOp::RStrip
                     | PureOp::Upcase | PureOp::Downcase | PureOp::Reverse
                     | PureOp::CapitalizeAscii | PureOp::SwapcaseAscii,
                 args,

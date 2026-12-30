@@ -288,6 +288,35 @@ fn invoke(
     }
 }
 
+// A bound Method normally retains its receiver. In a projected call it
+// can be used for metadata only when the next intrinsic overwrites the
+// same temporary. Do not admit callbacks through respond_to_missing?.
+pub(crate) fn projected_metadata(
+    m: &mut Machine, receiver: &Value, owner: &str, args: &[Value], implicit: bool, dest: usize,
+) -> R<Option<Step>> {
+    use crate::opcode::Opcode::{Send, SendZero};
+    let [Value::Symbol(selector)] = args else { return Ok(None) };
+    let Some(frame) = m.stack.last() else { return Ok(None) };
+    let Some(send) = frame.record.instructions.get(frame.pc + 1) else { return Ok(None) };
+    if dest < frame.record.nlocals || send.core_fixed.is_some() || send.core_operation.is_some()
+        || frame.flow.protection.get(frame.pc) != frame.flow.protection.get(frame.pc + 1)
+    { return Ok(None); }
+    let symbol = match (&send.op, send.args.as_ref()) {
+        (SendZero, [reg, symbol]) | (Send, [reg, symbol, 0]) if *reg == dest as i64 => *symbol,
+        _ => return Ok(None),
+    };
+    let Some(query) = frame.record.symbols.get(symbol as usize).cloned() else { return Ok(None) };
+    if !matches!(query.as_str(), "arity" | "name" | "parameters" | "source_location" | "owner")
+        || !crate::exception_union::intrinsic(m, owner, "method", implicit)?
+        || !crate::exception_union::intrinsic(m, "Method", &query, false)?
+    { return Ok(None); }
+    let scopes = m.world.ancestors(owner)?;
+    let Some(method) = select(m, &scopes, selector, Some(receiver), owner)? else { return Ok(None) };
+    verify(m, owner, "method", implicit)?;
+    let value = method.allocate(m);
+    returning(m, value, dest)
+}
+
 pub(crate) fn send(
     m: &mut Machine, receiver: &Value, owner: &str, name: &str, args: &[Value],
     block: &Value, keywords: &[(Value, Value)], implicit: bool, dest: usize,

@@ -24,7 +24,11 @@ pub(crate) struct Pass {
     pub(crate) continuation_sites: crate::projection_reads::callees::Sites,
     pub(crate) hash_merge_budget: Option<(usize, Rc<Cell<usize>>)>,
     pub(crate) hash_copy_domains: BTreeMap<crate::runtime_hashes::CopySite, crate::expr::Types>,
+    // Sibling producers can share an allocation without a common
+    // outlined loop. These are source sites and logical domains only.
+    pub(crate) instance_contracts: Rc<Vec<Rc<crate::arrays::objects::Layout>>>,
     pub(crate) shared_saved_arrays: BTreeSet<u64>,
+    pub(crate) shared_saved_hashes: BTreeMap<u64, crate::runtime_hashes::snapshot::Layout>,
     pub(crate) shared_saved_arrays_disabled: bool,
     pub(crate) mixed_reference_attempts: Option<Rc<Cell<usize>>>,
     pub(crate) extended_continuation_joins: Option<Rc<Cell<usize>>>,
@@ -91,7 +95,9 @@ impl Pass {
     pub(crate) fn same_inputs(&self, other: &Self) -> bool {
         self.compact_request_methods == other.compact_request_methods
             && self.hash_copy_domains == other.hash_copy_domains
+            && self.instance_contracts == other.instance_contracts
             && self.shared_saved_arrays == other.shared_saved_arrays
+            && self.shared_saved_hashes == other.shared_saved_hashes
             && self.shared_saved_arrays_disabled == other.shared_saved_arrays_disabled
             && self.inlined_producer_sites == other.inlined_producer_sites
             && self.fields == other.fields
@@ -117,6 +123,9 @@ impl Pass {
     pub(crate) fn relink_reads(&mut self, records: &BTreeSet<u64>, environments: &BTreeSet<u64>, links: &crate::load_hints::links::Links)
         -> Result<(), &'static str>
     {
+        // Collector producers are identified by instruction position.
+        // Re-derive their obligations after edits and lazy loads.
+        if !self.instance_contracts.is_empty() { return Err("instance producer contracts need reanalysis"); }
         use crate::load_hints::links::rekey;
         let ids = records.iter().map(|&id| Ok((id, links.current(id)?))).collect::<Result<BTreeMap<_, _>, &'static str>>()?;
         self.fields.rekey(&ids);
@@ -145,9 +154,11 @@ impl Pass {
     pub(crate) fn satisfies_capture_reads(
         &self, recorded: &Self, records: &BTreeSet<u64>, inputs: &crate::load_hints::inputs::Inputs,
     ) -> bool {
+        if self.instance_contracts != recorded.instance_contracts { return false; }
         // Relinking can renumber an unrelated shared Array. The raw
         // object rows (and the sharing choice) must match for every read.
-        if inputs.objects.iter().any(|id| self.shared_saved_arrays.contains(id) != recorded.shared_saved_arrays.contains(id)) {
+        if inputs.objects.iter().any(|id| self.shared_saved_hashes.get(id) != recorded.shared_saved_hashes.get(id)
+            || self.shared_saved_arrays.contains(id) != recorded.shared_saved_arrays.contains(id)) {
             return false;
         }
         // Only edges used by this transfer matter. Check that installing
@@ -188,6 +199,7 @@ impl Pass {
         // Previously installed forwarding edges make the same calls no-ops.
         // A new edge elsewhere does not change a recorded method's input.
         self.shared_saved_arrays == recorded.shared_saved_arrays
+            && self.shared_saved_hashes == recorded.shared_saved_hashes
             && self.binding_error_shapes.starts_with(&recorded.binding_error_shapes)
             && recorded.environment_callers.iter().all(|(callee, callers)| {
                 self.environment_callers.get(callee).is_some_and(|actual| callers.is_subset(actual))

@@ -132,8 +132,16 @@ impl Boundary {
         let saved = m.state.aliases.clone();
         m.state.aliases.retain(|key, _| !private.contains(key));
         let roots = crate::handler_flow::continuation_roots(m);
-        if !crate::concrete_exception_phi::unobserved_from(m, &private, &roots) {
-            m.state.aliases = saved;
+        if crate::concrete_exception_phi::unobserved_from(m, &private, &roots) { return; }
+        m.state.aliases = saved;
+        if private.len() <= 1 || m.source_loop.is_none() { return; }
+        // An observable version chain does not make independent edits
+        // of other private temporaries observable.
+        for key in private {
+            let value = m.state.aliases.remove(&key).unwrap();
+            if !crate::concrete_exception_phi::unobserved_from(m, &std::collections::HashSet::from([key.clone()]), &roots) {
+                m.state.aliases.insert(key, value);
+            }
         }
     }
 
@@ -207,6 +215,23 @@ impl Boundary {
         crate::arrays::forget_refinements(&self.state, &mut m.state);
         let restored = m.state.captures.len() > self.state.captures.len()
             || m.state.aliases.keys().any(|k| matches!(k, Value::Saved(_)) && !self.state.aliases.contains_key(k));
+        // An allocation promoted during this call leaves a local-to-row
+        // mapping. A stale name must not root the entire old object graph.
+        // Check its reachability again after tracing all surviving roots.
+        let mut promoted = Vec::new();
+        if !m.state.aliases.ptr_eq(&self.state.aliases) {
+            m.state.aliases.retain(|key, value| {
+                if let Value::Local(id) = key {
+                    if *id >= self.state.next_id
+                        && crate::runtime_hashes::snapshot::promoted_row(value)
+                    {
+                        promoted.push((*id, value.clone()));
+                        return false;
+                    }
+                }
+                true
+            });
+        }
         let mut projected = false;
         let mut roots = crate::handler_flow::continuation_roots(&m);
         if restored {
@@ -232,6 +257,9 @@ impl Boundary {
         }
         if !projected {
             m.state = m.state.project_with(&roots, &self.state, false, scan);
+        }
+        for (id, value) in promoted {
+            if m.state.heap.contains_key(&id) { m.state.aliases.insert(Value::Local(id), value); }
         }
         self.retire_private_edits(&mut m);
         uses.retired += crate::handler_flow::retire_private_copies(&mut m, &self.state, &roots, self.first_expression);
@@ -538,6 +566,16 @@ impl Boundary {
         m: &Machine, call: &crate::machine::Call, plan: &Plan,
         stop: Option<usize>,
     ) -> Option<Self> {
+        // A call in the body of a source loop may have several normal
+        // returns without an explicit conditional in the caller. Collect
+        // the exits before evaluating the rest of the iteration.
+        if m.source_loop.as_ref().is_some_and(|end| m.stack.last().is_some_and(|caller|
+            end.frame == caller.frame && caller.record.instructions.get(caller.pc + 1)
+                .is_some_and(|row| row.op == Opcode::ArrayRef && row.args.get(1) == Some(&(call.destination as i64)))))
+            && Self::can_rejoin(m)
+        {
+            return Self::dispatch(m, plan, stop);
+        }
         if !Self::can_suspend(m) || !call.keywords.is_empty() && !Self::can_rejoin(m) {
             return None;
         }
@@ -719,7 +757,16 @@ impl Boundary {
             // Prefer the common successor. An appointment at the literal
             // fallback alone lets a still-dynamic truthy arm bypass the
             // join and expand the rest of the caller independently.
-            if let Some(join) = crate::block_flow::meeting(&frame.flow, origin, false) {
+            // Do not follow the backedge to find a common exit. An
+            // outlined iteration stops at the latch. Use the original
+            // test PC even when the first arrival has taken the jump.
+            // The actual short-circuit successor can itself be an exit:
+            // the scheduler checks arrivals before handing exits back
+            // to the loop analyzer.
+            let latch = first.source_loop.as_ref().and_then(|end| end.latch(&frame.frame, origin));
+            if let Some(join) = crate::block_flow::meeting(&frame.flow, origin, false)
+                .filter(|&target| latch.is_none_or(|limit| target <= limit && target > origin))
+            {
                 join
             } else if pcs.clone().any(|pc| pc == origin) && pcs.all(|pc| pc == origin || pc == tested) {
                 tested
@@ -827,6 +874,7 @@ impl Boundary {
             if let Some(group) = group {
                 crate::handler_flow::merge_visits(&mut shared, group.projected.as_ref().unwrap());
                 group.original.state.next_id = group.original.state.next_id.max(machine.state.next_id);
+                group.original.array_facts.fields.intersect(&machine.array_facts.fields);
                 group.projected = Some(shared);
                 group.edges.push(slot);
             } else {
@@ -859,6 +907,7 @@ impl Boundary {
                     profile.join(self.site, self.decision("joined_effects"), 0);
                 }
                 let mut machine = projected.unwrap();
+                machine.array_facts.fields = original.array_facts.fields;
                 machine.state.next_id = original.state.next_id;
                 machine.flush().expect("projected continuation frame");
                 (target, machine)
@@ -1034,12 +1083,24 @@ impl Boundary {
                 || first.stack.last().unwrap().registers.iter().all(|v| self.prior(v)))
                 && machines[1..].iter().all(|m| first.same_forward_continuation(m) && first.state == m.state);
             let (mut joined, actions) = if same {
-                (first.clone(), None)
+                let mut m = first.clone();
+                m.array_facts.fields = crate::arrays::objects::field_versions::Versions::merge(&edges);
+                (m, None)
             } else if self.extended_joins.is_some() {
                 if matches!(projection, Projection::Continuation(..)) && machines.iter().any(|m| {
                     let arena = m.expressions.borrow();
-                    m.stack.last().unwrap().registers.iter().any(|v| !self.prior(v)
-                        && !self.edge_scalar(&arena, v) && !crate::value_join::stored_reference(&arena, v))
+                    m.stack.last().unwrap().registers.iter().enumerate().any(|(i, v)| {
+                        // A virtual instance allocated independently on every
+                        // arm can keep its local name. same_shape has checked
+                        // every alias and field, and merge binds all differing
+                        // fields on the original edges. Never pass a local
+                        // object through a runtime value slot.
+                        let common = matches!(v, Value::Local(id)
+                            if m.state.heap.get(id).is_some_and(|o| o.kind == "Instance")
+                                && first.stack.last().unwrap().registers.get(i) == Some(v));
+                        !common && !self.prior(v) && !self.edge_scalar(&arena, v)
+                            && !crate::value_join::stored_reference(&arena, v)
+                    })
                 }) {
                     continue;
                 }
@@ -1363,7 +1424,8 @@ impl Boundary {
     pub(crate) fn materialized_scalar(arena: &Expressions, value: &Value) -> bool {
         Self::joinable_scalar(value) && matches!(value, Value::Dynamic { id, .. } if matches!(
             arena.nodes[id.0 as usize],
-            Expr::HashReadSlot { .. } | Expr::NativeValue { field: 0 | 1 | 4, .. } | Expr::HandlerValue { .. }
+            Expr::HashReadSlot { .. } | Expr::Snapshot { .. } | Expr::ScannerCount { .. }
+            | Expr::NativeValue { field: 0 | 1 | 4, .. } | Expr::HandlerValue { .. }
         ))
     }
 
@@ -1502,6 +1564,8 @@ impl Boundary {
         match value {
             Value::Dynamic { id, .. } => (id.0 as usize) < self.first_expression,
             Value::Local(id) => self.state.heap.contains_key(id),
+            Value::Record(tag, fields) if tag.as_ref() == crate::source_while::PATTERN =>
+                fields.iter().all(|field| self.prior(field)),
             // An ensure can be holding the same pending completion on both
             // paths. Check its payload, target, and identity recursively.
             Value::Transfer { value, target, .. } => self.prior(value) && self.prior(target),
@@ -1799,6 +1863,45 @@ mod tests {
         assert_eq!(discard(&boundary, &arm, &mut uses).aliases, arm.state.aliases);
         let other = saved_caller();
         assert!(uses.effects(&other, &other.expressions.borrow()).is_none());
+    }
+
+    #[test]
+    fn virtual_instances_meet_only_with_the_same_class_and_alias_topology() {
+        for change in ["none", "class", "alias", "frozen"] {
+            let (entry, _) = dispatch_caller();
+            let mut plan = Plan::default();
+            let mut cut = Boundary::capture(&entry, &plan, 1, Kind::Graph, true).unwrap();
+            for index in 0..4 {
+                let mut arm = entry.clone();
+                arm.stack[0].pc = 1;
+                let different = index == 3;
+                let class = if different && change == "class" { "Other" } else { "Box" };
+                let (object, state) = arm.state.allocate(class, "Instance", Default::default(), vec![]);
+                arm.state = state.write(&object, "@item", Value::int(index)).unwrap();
+                let target = if different && change == "alias" { Value::Nil } else { object.clone() };
+                arm.state = arm.state.write(&object, "@self", target).unwrap();
+                if different && change == "frozen" { arm.state = arm.state.freeze(&object).unwrap(); }
+                arm.stack[0].registers[1] = object;
+                cut.suspend(plan.push(Node::Response), arm);
+            }
+            let mut work = Vec::new();
+            cut.resume(&mut plan, &mut work, &mut None);
+            assert_eq!(work.len(), if change == "none" { 1 } else { 2 }, "{change}");
+            for (i, edge) in plan.nodes[..4].iter().enumerate() {
+                if i == 3 && change != "none" {
+                    assert!(matches!(edge, Node::Response));
+                    continue;
+                }
+                let Node::IteratorHash { action, next } = edge else { panic!("missing edge") };
+                let Action::HandlerValues { values, .. } = action.as_ref() else { panic!("missing slot") };
+                assert_eq!(*values, vec![Value::int(i as i64)]);
+                let joined = &work.iter().find(|(slot, _)| slot == next).unwrap().1;
+                let object = &joined.stack[0].registers[1];
+                let fields = &joined.state.object(object).unwrap().ivars;
+                assert_eq!(&fields["@self"], object);
+                assert!(matches!(fields["@item"], Value::Dynamic { types: Types::INT, .. }));
+            }
+        }
     }
 
     #[test]
@@ -2263,6 +2366,64 @@ mod tests {
         assert!(later.resume(&mut plan, &mut work, &mut None).is_none());
         assert_eq!(work.len(), 1);
         assert_eq!(work[0].1.stack[0].pc, 2);
+    }
+
+    #[test]
+    fn short_circuit_meets_inside_the_iteration_before_a_shared_exit() {
+        use serde_json::json;
+        let (mut entry, _) = dispatch_caller_with_tail(vec![
+            json!({"pc": 1, "op": "JMPIF", "args": [1, 1]}),
+            json!({"pc": 2, "op": "JMP", "args": [3]}),
+            json!({"pc": 3, "op": "LOADTRUE", "args": [2]}),
+            json!({"pc": 4, "op": "JMPIF", "args": [2, 1]}),
+            json!({"pc": 5, "op": "JMP", "args": [65530]}),
+            json!({"pc": 6, "op": "RETNIL"}),
+        ]);
+        let frame = &entry.stack[0];
+        assert_eq!(crate::block_flow::meeting(&frame.flow, 1, false), Some(6));
+        entry.source_loop = Some(crate::source_while::Stop::with_latch(frame.frame.clone(), 5));
+        let mut plan = Plan::default();
+        let input = entry.expressions.borrow_mut().fresh(Expr::Field(b"flag".to_vec()), Types::OPTIONAL_BYTES);
+        for flags in [[input.clone(), Value::Bool(true)], [Value::Bool(true), input]] {
+            let mut cut = Boundary::dispatch(&entry, &plan, None).unwrap();
+            for flag in flags {
+                let mut arm = entry.clone();
+                arm.stack[0].pc = 1;
+                arm.stack[0].registers[1] = flag;
+                cut.suspend(plan.push(Node::Response), arm);
+            }
+            let mut work = Vec::new();
+            let later = cut.resume(&mut plan, &mut work, &mut None).unwrap();
+            assert_eq!(later.target, 3);
+            assert_eq!(work.len(), 2);
+            assert!(work.iter().any(|(_, arm)| later.arrived(arm)));
+            assert!(work.iter().any(|(_, arm)| arm.stack[0].pc == 1));
+        }
+    }
+
+    #[test]
+    fn short_circuit_can_collect_direct_exits_before_resuming_the_caller() {
+        use serde_json::json;
+        let (mut entry, _) = dispatch_caller_with_tail(vec![
+            json!({"pc": 1, "op": "JMPIF", "args": [1, 2]}),
+            json!({"pc": 2, "op": "LOADTRUE", "args": [2]}),
+            json!({"pc": 3, "op": "JMP", "args": [65532]}),
+            json!({"pc": 4, "op": "RETNIL"}),
+        ]);
+        entry.source_loop = Some(crate::source_while::Stop::with_latch(entry.stack[0].frame.clone(), 3));
+        let mut plan = Plan::default();
+        let input = entry.expressions.borrow_mut().fresh(Expr::Field(b"flag".to_vec()), Types::OPTIONAL_BYTES);
+        let mut cut = Boundary::dispatch(&entry, &plan, None).unwrap();
+        for flag in [input, Value::Bool(true)] {
+            let mut arm = entry.clone();
+            arm.stack[0].pc = 1;
+            arm.stack[0].registers[1] = flag;
+            cut.suspend(plan.push(Node::Response), arm);
+        }
+        let mut work = Vec::new();
+        let later = cut.resume(&mut plan, &mut work, &mut None).unwrap();
+        assert_eq!(later.target, 4);
+        assert!(work.iter().any(|(_, arm)| later.arrived(arm)));
     }
 
     #[test]

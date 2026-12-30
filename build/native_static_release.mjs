@@ -311,11 +311,13 @@ if (!timeReference && uses("regexp")) {
   const emittedInventory = patterns?.basis === "emitted-host-helpers-v1";
   const legacyInventory = patterns?.basis === "static literal propagation over initialized source IR; no matching or requests" &&
     proof.native_recursive_functions?.length === 0;
+  const regexpHelpers = operations.some(op => op.interface === "regexp" && ["replace", "replace-bytes", "search-bytes"].includes(op.name))
+    ? isolate(fromHost("regexp-replace.mjs"), "replaceRegexp,searchRegexpBytes") : "{}";
   let definitions = null;
   if (patterns?.complete && patterns.sites > 0 && (emittedInventory || legacyInventory) &&
       Array.isArray(patterns.patterns) && patterns.patterns.every(row =>
         Array.isArray(row.operations) && row.operations.length > 0 &&
-        row.operations.every(op => ["metadata", "test", "search", "split"].includes(op)))) {
+        row.operations.every(op => ["metadata", "test", "search", "split", "replace", "replace-bytes", "search-bytes"].includes(op)))) {
     try {
       const {precompilePatterns} = await loadHost("regexp-precompile.mjs");
       const key = row => JSON.stringify([row.source_hex, row.options]);
@@ -335,7 +337,7 @@ if (!timeReference && uses("regexp")) {
       const slot = hostLiterals.indexOf(row[0]);
       return slot < 0 ? JSON.stringify(row) : `[hostLiterals[${slot}],${JSON.stringify(row.slice(1)).slice(1)}`;
     });
-    defaults.push(`regexp:regexp.createPrecompiledRegexpService([${rows.join(",")}])`);
+    defaults.push(`regexp:regexp.createPrecompiledRegexpService([${rows.join(",")}],${regexpHelpers})`);
     regexpRuntime = "precompiled";
   } else {
     const vendor = file => fromHost("node_modules/" + file).replace(/\n\/\/# sourceMappingURL=[^\n]*\s*$/, "\n");
@@ -345,7 +347,7 @@ if (!timeReference && uses("regexp")) {
     const service = isolate(fromHost("regexp-service.mjs"), "createRegexpService", `
       const {toRegExpDetails,EmulatedRegExp}=OnigurumaToEs;
       const {parse}=OnigurumaParser;
-      const {createRegexpOperations}=algorithms;`);
+      const {createRegexpOperations}=algorithms; const {replaceRegexp,searchRegexpBytes}=${regexpHelpers};`);
     fs.mkdirSync(destination, {recursive: true});
     fs.writeFileSync(path.join(destination, "regexp.mjs"), `
 ${translator}
@@ -592,7 +594,8 @@ export async function instantiate(input, options={}) {
   ${requestGC ? `const run=requestGC.link(module,${operations.length ? "operations" : "[]"});` : ""}
   `;
   if (stringExport) {
-    source += `${requestSetup}
+    source += `const bindings=options;
+  ${requestSetup}
   const libraries=${providers(libraries)};
   return {[${JSON.stringify(stringExport)}]: text => run(text, ${operations.length ? "services" : "null"}, libraries)};
 }

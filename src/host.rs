@@ -440,6 +440,7 @@ pub(crate) fn source_contract() -> Result<&'static std::collections::BTreeMap<St
             source!("host/text-substitution.mjs"),
             source!("host/text-trim.mjs"),
             source!("host/regexp-service.mjs"),
+            source!("host/regexp-replace.mjs"),
             source!("host/regexp-algorithms.mjs"),
             source!("chiburu/lib/core/parity/regexp.rb"),
             source!("chiburu/lib/backref_ir.rb"),

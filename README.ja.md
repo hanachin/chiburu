@@ -84,6 +84,27 @@ ruby examples/wani/check.rb /path/to/wani/lib
 ruby examples/wani/check_slides.rb /path/to/wani/lib /path/to/kramdown/lib /path/to/kramdown-parser-gfm/lib /path/to/rexml/lib /path/to/rouge/lib
 ```
 
+[コードブロックの差分テスト](examples/wani/check_codeblock.rb)では、インデント付きコードブロックを一つ含む文書を扱います。Wasm 側では Kramdown の `parse_codeblock` と WANI の `SafeHTML#render` を呼び、生成した HTML を CRuby 上の WANI が文書全体から生成した結果と照合します。
+
+```sh
+ruby examples/wani/check_codeblock.rb /path/to/wani/lib /path/to/kramdown/lib /path/to/kramdown-parser-gfm/lib /path/to/rexml/lib /path/to/rouge/lib
+```
+
+[リスト項目の差分テスト](examples/wani/check_list_line.rb)では、Kramdown の `parse_first_list_line` を呼び出し、本文、インデント幅、生成した 3 本の正規表現の照合結果を CRuby と比較します。対象は個々の行で、リストの入れ子の解析は含みません。
+
+[属性リストの差分テスト](examples/wani/check_attributes.rb)では、CRuby と Wasm の両方で Kramdown の `parse_attribute_list` を呼び出します。属性の重複や引用符のエスケープを含む入力で、ID、クラス、タイトル、参照リストを比較します。
+
+```sh
+ruby examples/wani/check_list_line.rb /path/to/kramdown/lib /path/to/rexml/lib
+ruby examples/wani/check_attributes.rb /path/to/kramdown/lib /path/to/rexml/lib
+```
+
+[再帰するブロックの差分テスト](examples/wani/check_blockquotes.rb)では、CRuby と Wasm の両方で Kramdown の空行・引用・インデント付きコードブロックのパーサーを使います。既定では構文木を、`--html` を付けるとその木から WANI の `SafeHTML#render` が生成した HTML を比較します。どちらもインライン構文の解析は省きます。
+
+```sh
+ruby examples/wani/check_blockquotes.rb --html /path/to/wani/lib /path/to/kramdown/lib /path/to/kramdown-parser-gfm/lib /path/to/rexml/lib /path/to/rouge/lib
+```
+
 `examples/wani/build/app/static/release/` の `app.mjs` と `app.wasm` を同じディレクトリで配信します。ブラウザーの ES モジュールから次のように呼べます。
 
 ```js

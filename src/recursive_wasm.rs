@@ -44,7 +44,7 @@ impl Emitter<'_> {
         let plan = function
             .body
             .as_ref()
-            .ok_or("recursive body is not stable")?;
+            .ok_or_else(|| format!("recursive body is not stable for {} ({:?}, irep {})", function.id, function.entry, function.rid))?;
         let root = plan.root.ok_or("recursive entry missing")?.0 as usize;
         let value_only = self.native_return_abi.value_only_functions.contains(&function.id);
         let mut enclosing = BTreeMap::new();
@@ -546,13 +546,14 @@ fn native_action_globals(action: &crate::runtime_hashes::Action, globals: &mut B
             }
             (Some(*event), allocations)
         }
+        Action::ConcatArray { .. } => (None, &[]),
         Action::Materialize { allocations }
         | Action::FreshCollection { allocations }
         | Action::ExceptionCause { allocations, .. }
         | Action::Merge { allocations, .. }
         | Action::Write { allocations, .. }
         | Action::WriteBinding { allocations, .. }
-        | Action::PushArray { allocations, .. } => (None, allocations),
+        | Action::StoreField { allocations, .. } | Action::PushArray { allocations, .. } => (None, allocations),
         Action::HandlerValues { event, values } => {
             globals.extend((0..values.len()).map(|field| format!("handler{event}_{field}")));
             (None, &[])
@@ -575,13 +576,13 @@ fn native_action_globals(action: &crate::runtime_hashes::Action, globals: &mut B
         | Action::PopArray { event, .. } | Action::ShiftArray { event, .. } | Action::CompactArray { event, .. } => (Some(*event), &[]),
         Action::FreezeString { event, .. } => (*event, &[]),
         Action::ReplaceString { .. } | Action::RetagString { .. }
-        | Action::StoreField { .. } | Action::Clear { .. } | Action::FreezeCollection { .. } => (None, &[]),
+        | Action::Clear { .. } | Action::FreezeCollection { .. } => (None, &[]),
     };
     if let Some(event) = event {
         globals.insert(format!("hr{event}"));
     }
     for allocation in allocations {
-        let (Allocation::Array { event, .. } | Allocation::Hash { event, .. } | Allocation::HashCopy { event, .. }
+        let (Allocation::Instance { event, .. } | Allocation::Array { event, .. } | Allocation::Hash { event, .. } | Allocation::HashCopy { event, .. }
             | Allocation::Exception { event, .. } | Allocation::Binding { event, .. }
             | Allocation::SplitArray { event, .. } | Allocation::ArrayCopy { event, .. }) = allocation;
         globals.insert(format!("hr{event}"));

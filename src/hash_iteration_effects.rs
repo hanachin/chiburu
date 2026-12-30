@@ -116,7 +116,7 @@ impl Check<'_> {
             };
             origins.fresh.extend(allocations.iter().filter_map(|allocation| match allocation {
                 Allocation::Hash { event, .. } | Allocation::HashCopy { event, .. } => Some(*event),
-                Allocation::Array { .. } | Allocation::Exception { .. } | Allocation::SplitArray { .. }
+                Allocation::Instance { .. } | Allocation::Array { .. } | Allocation::Exception { .. } | Allocation::SplitArray { .. }
                 | Allocation::ArrayCopy { .. }
                 | Allocation::Binding { .. } => None,
             }));

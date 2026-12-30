@@ -20,7 +20,7 @@ use crate::{
 use std::rc::Rc;
 
 mod carry;
-pub(crate) use carry::Changes;
+pub(crate) use carry::{Changes, Location};
 
 type R<T> = Result<T, Failure>;
 
@@ -42,10 +42,10 @@ pub(crate) struct AfterEach {
 
 #[derive(Clone, Debug)]
 pub enum EachExit {
-    Resume { pc: usize, registers: Vec<(usize, Value)> },
-    Raise(Value),
+    Resume { pc: usize, registers: Vec<(usize, Value)>, writes: Vec<(Location, Value)> },
+    Raise(Value, Vec<(Location, Value)>),
     Break(Value),
-    Return { home: Value, value: Value },
+    Return { home: Value, value: Value, writes: Vec<(Location, Value)> },
 }
 
 pub(crate) fn target(m: &Machine, block: &Value) -> R<Option<u64>> {
@@ -183,6 +183,38 @@ fn excludes_materialized_strings(
     private_string(arena, value, first, public, 0)
 }
 
+// A Ruby loop snapshots the values on each exit into distinct slots.
+// Follow a single producer for ownership and literal proofs only. The
+// emitted value must still use the slot after the loop has finished.
+fn exit_sources(nodes: &[Node]) -> std::collections::HashMap<u32, Option<Rc<Action>>> {
+    let mut sources = std::collections::HashMap::new();
+    for node in nodes {
+        let Node::ArrayEach { iteration, .. } = node else { continue };
+        if iteration.source_loop_initial().is_none() { continue; }
+        for part in &iteration.nodes {
+            let EachNode::Hash { action, next } = part else { continue };
+            let Action::HandlerValues { event, .. } = action.as_ref() else { continue };
+            if *event == iteration.parameter.0 { continue; }
+            let source = matches!(iteration.nodes.get(next.0 as usize), Some(EachNode::Stop { .. }))
+                .then(|| action.clone());
+            sources.entry(*event).and_modify(|entry| *entry = None).or_insert(source);
+        }
+    }
+    sources
+}
+
+fn exit_source<'a>(
+    arena: &expr::Expressions, sources: &'a std::collections::HashMap<u32, Option<Rc<Action>>>,
+    value: &'a Value,
+) -> &'a Value {
+    let Value::Dynamic { id, .. } = value else { return value };
+    let Expr::HandlerValue { event, field, shared_heap_read: false, .. } = &arena.nodes[id.0 as usize]
+        else { return value };
+    let Some(Some(action)) = sources.get(event) else { return value };
+    let Action::HandlerValues { values, .. } = action.as_ref() else { return value };
+    values.get(*field as usize).unwrap_or(value)
+}
+
 // Only the message and identity of the same native exception result may
 // use the callee's ownership proof. A re-raised argument or a replaced
 // message must still pass the ordinary iterator escape check.
@@ -224,7 +256,8 @@ fn iterator_exception_fields(
     let event = arena.nodes.len() as u32;
     let mut captured = Vec::new();
     let mut data = Vec::with_capacity(array.data.len());
-    for item in &array.data {
+    let mut objects = std::collections::BTreeMap::new();
+    let mut scalar = |state: &mut State, item: &Value| -> R<Value> {
         match item {
             Value::Dynamic { types, .. } if types.subset(Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL)) => {
                 let field = u8::try_from(captured.len()).map_err(|_| "iterator exception has too many arguments")?;
@@ -232,19 +265,48 @@ fn iterator_exception_fields(
                 let slot = arena.fresh(Expr::HandlerValue {
                     event, field, encoding, modes: None, element: None, joined_string: false, shared_heap_read: false,
                 }, *types);
-                if source.frozen_bytes.contains(item) {
-                    m.state.frozen_bytes.insert(slot.clone());
-                }
-                if source.escaped_bytes.contains(item) {
-                    m.state.escaped_bytes.insert(slot.clone());
-                }
+                if source.frozen_bytes.contains(item) { state.frozen_bytes.insert(slot.clone()); }
+                if source.escaped_bytes.contains(item) { state.escaped_bytes.insert(slot.clone()); }
                 captured.push(item.clone());
-                data.push(slot);
+                Ok(slot)
             }
-            Value::Nil | Value::Bool(_) | Value::Integer(_) | Value::Symbol(_) | Value::Class(_) | Value::Bytes(_) => {
+            Value::Nil | Value::Bool(_) | Value::Integer(_) | Value::Symbol(_) | Value::Class(_) | Value::Bytes(_) =>
+                Ok(item.clone()),
+            _ => Err("iterator exception argument needs a represented scalar".into()),
+        }
+    };
+    for item in &array.data {
+        // The caller projection has already rejected unrepresented writes.
+        // A record created in this iteration can leave through the exception
+        // with its actual mutability. Preserve repeated references, and do
+        // not recreate an older object or one with a published identity.
+        if let Value::Local(id) = item {
+            if let Some(prior) = objects.get(id) {
+                data.push(Value::clone(prior));
+                continue;
+            }
+            let object = source.object(item)?;
+            if object.kind != "Instance" || !object.site.is_empty() || source.aliases.contains_key(item)
+                || !object.data.is_empty() || !object.pairs.is_empty() || object.default != Value::Nil
+            { return Err("iterator exception argument requires a plain record".into()); }
+            if entry.heap.contains_key(id) {
+                if !entry.frozen.contains(id) || entry.object(item)? != object {
+                    return Err("iterator exception argument changed".into());
+                }
                 data.push(item.clone());
+                continue;
             }
-            _ => return Err("iterator exception arguments need focused export".into()),
+            if *id < entry.next_id {
+                return Err("iterator exception argument has an unknown prior identity".into());
+            }
+            let mut fields = object.ivars.clone();
+            for value in fields.values_mut() { *value = scalar(&mut m.state, value)?; }
+            let (record, state) = m.state.allocate(&object.class, "Instance", fields, vec![]);
+            m.state = if source.frozen.contains(id) { state.freeze(&record)? } else { state };
+            objects.insert(*id, record.clone());
+            data.push(record);
+        } else {
+            data.push(scalar(&mut m.state, item)?);
         }
     }
     drop(arena);
@@ -407,6 +469,12 @@ fn with_hash_collector(
             *m.heap_strings.borrow_mut() = string_facts;
             crate::load_hints::inputs::heap_rollback();
             if m.iterator_local_start.is_some_and(|start| id < start) {
+                // Allocate the header outside the outermost iteration that
+                // can see this local. Nested callbacks must update the same
+                // table, including across zero trips of either iterator.
+                if crate::runtime_hashes::empty_collector(&m.state, id) {
+                    return Err(Failure::NeedHashPromotion(id));
+                }
                 return Err("nested Hash iteration needs a collector local to its enclosing block".into());
             }
             let existing = m.state.runtime_hashes.get(&id);
@@ -465,7 +533,7 @@ pub(crate) fn yield_pairs(
         Step::Continue => Ok(PairStep::Collected(after)),
         Step::ArrayEach(mut each) => {
             for exit in &mut each.exits {
-                if let EachExit::Raise(Value::Error { class, .. }) = exit {
+                if let EachExit::Raise(Value::Error { class, .. }, _) = exit {
                     if m.world.ancestors(class)?.iter().any(|ancestor| ancestor == "ArgumentError") {
                         *class = invalid_class.clone();
                     }
@@ -562,6 +630,8 @@ pub(crate) fn analyze_shared_array(
     let method = match method {
         "each" => "Array#each",
         "reverse_each" => "Array#reverse_each",
+        "map" => "Array#map",
+        "collect" => "Array#collect",
         "map!" => "Array#map!",
         "collect!" => "Array#collect!",
         _ => return Err("unexpected shared Array iterator".into()),
@@ -608,6 +678,32 @@ pub(crate) fn ordered(
         result, method, destination, Input::Local, carry)
 }
 
+// A local object assigned in a callback may be dead on the back edge
+// and on every exit. Re-analyze with an unreadable field, including the
+// zero-trip path. A caller must overwrite it before observing its value.
+// Keep other aliases to the old object intact.
+pub(crate) const UNREADABLE_FIELD: &str = "unrepresented iterator field";
+
+fn local_cursor(state: &State, value: &Value, first: u64) -> bool {
+    matches!(value, Value::Local(id) if *id >= first &&
+        state.heap.get(id).is_some_and(|o| o.kind == "StringScanner"))
+}
+
+// Propose a domain from the operands of a store, including the write
+// branch of ||=. This is only a candidate. Actual key and value checks
+// in store_entry apply to every path, including nested calls and aliases.
+fn writes_symbol_array(record: &crate::flow::Record) -> bool {
+    record.instructions.iter().enumerate().any(|(pc, send)| {
+        if send.op != Opcode::Send || send.args[2] != 2
+            || record.symbols[send.args[1] as usize] != "[]=" { return false; }
+        let definition = |slot: i64| record.instructions[..pc].iter().rev().find(|row|
+            crate::frame_liveness::operands(row, record.nregs).1.bit(slot as u64));
+        let base = send.args[0];
+        definition(base + 1).is_some_and(|row| row.op == Opcode::LoadSymbol)
+            && definition(base + 2).is_some_and(|row| row.op == Opcode::Array && row.args[1] == 0)
+    })
+}
+
 fn analyze_loop_with_storage(
     m: &mut Machine, array: Value, block: &Value, target: Option<u64>, input_type: Types,
     encoding: Option<Encoding>, valid: bool, result: Value, method: &str, destination: usize,
@@ -621,10 +717,15 @@ fn analyze_loop_with_storage(
     let string_parts = matches!(method, "String#split" | "String#lines" | "String#each_line");
     let mapping = matches!(method, "Array#map" | "Array#collect");
     let block_map = mapping && matches!(block, Value::Block { .. });
+    // A local sequence can have a fresh collector owned by this
+    // invocation of the enclosing callback. Discover and verify its
+    // loop-carried state separately just as for String block producers.
+    let local_each = input == Input::Local && method == "Array#each" && target.is_none();
+    let discover_collections = string_parts || local_each;
     let first_native_loop = m.array_callback_depth == 1
         && m.native_frame.as_ref().is_some_and(|frame| frame.environment || frame.value_producer);
     if m.array_callback_depth != 0 && !first_native_loop && !hash_input && !shared_array_input && !input_lines
-        && !(mapping && !block_map)
+        && !(mapping && !block_map) && !discover_collections
     {
         return Err("nested effectful Array iterator is not lowered".into());
     }
@@ -669,7 +770,7 @@ fn analyze_loop_with_storage(
         _ => None,
     };
     if m.iterator_blocks.contains(&rid) && (!mapping || block_map) {
-        return Err("recursive Hash iteration needs a native call boundary".into());
+        return Err(format!("recursive {method} block {rid} needs a native call boundary").into());
     }
     let initializer = target.filter(|id| m.state.heap[id].kind == "Hash")
         .map(|id| crate::runtime_hashes::initializer(m, id)).transpose()?;
@@ -693,15 +794,20 @@ fn analyze_loop_with_storage(
         }
     }
     let mut child = m.clone();
+    crate::string_scanner::forget_matches(&mut child);
     // The callback can run again after a preceding iteration changes a
     // String. Do not assume that a live encoding or content test still holds.
     crate::string_replace::invalidate(&mut child);
+    child.suspended_unwind = m.may_resume_on_raise();
     for frame in &m.stack {
         if frame.entry.is_some() {
             child.suspended_methods.push((frame.record.id, m.world.owner(&frame.receiver, &m.state)?));
         }
     }
     child.stack.clear();
+    // The stack indices of the suspended source loop are not part of
+    // the callback's stack. Its own Ruby loops get independent latches.
+    child.source_loop = None;
     if let Some(home) = &return_home {
         child.outer_homes.push(home.clone());
     }
@@ -719,6 +825,7 @@ fn analyze_loop_with_storage(
     child.forget_array_reads();
     child.iterator_local_start = Some(child.state.next_id);
     child.hash_callback = hash_input;
+    child.array_hash_collector = input == Input::Shared && method == "Array#each";
     child.region_materializations = Some(Default::default());
     let first_expression = m.expressions.borrow().nodes.len();
     child.iterator_expression_start = Some(first_expression);
@@ -771,9 +878,6 @@ fn analyze_loop_with_storage(
     } else {
         iteration_formal(m, &array, input_type, encoding, valid)
     };
-    if input_type == Types::INSTANCE {
-        live::root(m, &array, &argument);
-    }
     if shared_array_input {
         let mut arena = m.expressions.borrow_mut();
         arena.inherit_heap_regions(&array, &argument);
@@ -798,6 +902,13 @@ fn analyze_loop_with_storage(
         };
         let fresh = !matches!(initializer, HashInitializer::Existing(_));
         let value = arena.fresh(Expr::EachHash { event: parameter, values: Some(values), fresh }, types);
+        if !hash_input && matches!(initializer, HashInitializer::New(pairs) if pairs.is_empty())
+            && writes_symbol_array(&m.records[&rid])
+        {
+            // Try a split domain for an empty collector. All writes, even
+            // through other names and callbacks, must prove the partition.
+            arena.set_heap_regions(&value, crate::heap_regions::Regions::partitioned_collector());
+        }
         if let HashInitializer::Existing(source) = initializer {
             if let Some(regions) = arena.heap_regions(source).cloned() {
                 arena.set_heap_regions(&value, regions);
@@ -884,17 +995,36 @@ fn analyze_loop_with_storage(
     };
     // Object and String iterators enter the ordered path directly. The
     // first analysis discovers locals that carry state between yields.
+    let block_self = receiver.clone();
+    if input_type == Types::INSTANCE && method == "Array#each" {
+        child.array_facts.fields = m.array_facts.fields.for_element(&m.expressions.borrow(), &argument);
+    }
     let mut inputs = (child, argument, receiver);
     let (mut plan, entry, input_position, snapshot) = loop {
-        let retry = (carry.has_fields() || input_type == Types::INSTANCE || string_parts).then(|| inputs.clone());
+        let retry = (carry.has_fields() || input_type == Types::INSTANCE || input_type == Types::ARRAY || discover_collections).then(|| inputs.clone());
         let outer_scope = m.expressions.borrow_mut().scope.replace(parameter);
         let analysis = analyze(m, inputs.0, inputs.1, inputs.2, &carry);
         m.expressions.borrow_mut().scope = outer_scope;
-        let attempt = analysis?;
-        // String producers skip Array's callback summary. If a pre-populated
-        // collector grew on this trip, promote its prefix before analyzing
-        // subsequent trips, just as for text.lines.each.
-        if string_parts && target.is_none() && carry.before.is_empty() {
+        let attempt = match analysis {
+            Err(Failure::NeedTreePromotion(Value::Local(id), schema))
+                if schema.linked() && m.state.heap.contains_key(&id)
+                    && !m.state.runtime_arrays.contains_key(&id)
+                    && m.iterator_local_start.is_none_or(|start| id >= start)
+                    && m.source_loop.as_ref().is_none_or(|outer| id >= outer.first_local) =>
+            {
+                // The recursive callee appends to an Array owned outside
+                // this block. Publish its empty prefix even on zero trips.
+                let prepared = Changes::tree(id, *schema).prepare(m)?;
+                carry.before.extend(prepared.before);
+                carry.arrays.extend(prepared.arrays);
+                return analyze_loop_with_storage(m, array, block, target, input_type, encoding,
+                    valid, result, method, destination, input, carry);
+            }
+            result => result?,
+        };
+        // These paths skip Array's callback summary. A collector can
+        // already contain a prefix on the first trip.
+        if discover_collections && target.is_none() && carry.before.is_empty() {
             let mut changes = Changes::default();
             changes.observe(m, &attempt.1, &attempt.0, Some(parameter));
             if changes.has_collections() {
@@ -905,11 +1035,38 @@ fn analyze_loop_with_storage(
             }
         }
         let result = attempt;
-        let Some(original) = retry else { break result };
-        if !carry.widen(m, &result.1, &result.0)? { break result; }
+        let Some(mut original) = retry else { break result };
+        if !original.0.array_facts.fields.is_empty()
+            && !crate::arrays::objects::field_versions::preserves_unvisited(
+                &m.expressions.borrow(), parameter, first_expression, &result.0.nodes,
+                &m.recursive_methods.borrow().functions,
+            )
+        {
+            m.nested_analysis_visits += result.0.instruction_visits;
+            original.0.array_facts.fields = Default::default();
+            inputs = original;
+            continue;
+        }
+        if !carry.widen(m, &result.1, &result.0, (local_each || matches!(input_type, Types::ARRAY | Types::INSTANCE)).then_some(parameter))? { break result; }
         m.nested_analysis_visits += result.0.instruction_visits;
         inputs = original;
     };
+    if let Ok(object) = entry.object(&block_self) {
+        for (name, value) in &object.ivars {
+            if !local_cursor(&entry, value, 0) { continue; }
+            let replaced = plan.nodes.iter().any(|node| {
+                let Node::Exit(exit) = node else { return false };
+                exit.state.object(&block_self).ok().and_then(|o| o.ivars.get(name))
+                    .is_some_and(|v| local_cursor(&exit.state, v, entry.next_id))
+            });
+            if replaced {
+                m.nested_analysis_visits += plan.instruction_visits;
+                m.state = m.state.write(&block_self, name, Value::Record(UNREADABLE_FIELD.into(), Rc::default()))?;
+                return analyze_loop_with_storage(m, array, block, target, input_type, encoding,
+                    valid, result, method, destination, input, carry);
+            }
+        }
+    }
     carry.check_integers(m, &entry, &plan)?;
     let (hash_effects, array_effects) = crate::effect_properties::callback_writes(&plan.nodes);
     if (map_in_place || reverse) && array_effects {
@@ -921,7 +1078,15 @@ fn analyze_loop_with_storage(
         m.iterator_hash_reads.after_callback_write(&plan, first_expression, &m.recursive_methods.borrow().functions);
     }
     if array_effects {
-        m.forget_array_reads();
+        // Reordering a collector invalidates element lookups, but not
+        // field definitions on references that have already been read.
+        if m.array_facts.fields.is_empty() || crate::effect_properties::HeapWrites::stores_fields(
+            &plan.nodes, &m.recursive_methods.borrow().functions,
+        ) {
+            m.forget_array_reads();
+        } else {
+            m.array_facts.forget_elements();
+        }
     }
     m.nested_analysis_visits += plan.instruction_visits;
     let impossible_ranges: std::collections::HashSet<_> = plan
@@ -938,6 +1103,7 @@ fn analyze_loop_with_storage(
         .collect();
     let mut exits = Vec::new();
     let mut scan = crate::reference_scan::Scan::default();
+    let sources = exit_sources(&plan.nodes);
     let original_nodes = plan.nodes.len();
     let mut nodes = Vec::with_capacity(original_nodes);
     let mut captured_stops = Vec::new();
@@ -949,6 +1115,9 @@ fn analyze_loop_with_storage(
     let mut backref_changed = false;
     let writes_strings = m.expressions.borrow().mutates_strings()
         && crate::string_replace::nodes_may_write(&plan.nodes);
+    let fresh_writes = if writes_strings {
+        crate::string_replace::capture_writes(&m.expressions.borrow(), &array, parameter, &plan.nodes)
+    } else { None };
     let mut append_seen = false;
     for (index, node) in plan.nodes.into_iter().enumerate() {
         let mut transfer = None;
@@ -963,7 +1132,7 @@ fn analyze_loop_with_storage(
                 use crate::runtime_hashes::Action;
                 if mapping && match action.as_ref() {
                     Action::PushArray { array, .. } => !carry.arrays.contains(array),
-                    Action::PopArray { .. } | Action::ShiftArray { .. }
+                    Action::ConcatArray { .. } | Action::PopArray { .. } | Action::ShiftArray { .. }
                     | Action::CompactArray { .. } => true,
                     Action::NativeCall { receiver: None, args, .. } => args.iter().any(|arg|
                         expr::types(arg).is_some_and(|types| types.contains(Types::ARRAY.union(Types::QUERY_PARAMS)))),
@@ -1035,7 +1204,7 @@ fn analyze_loop_with_storage(
                 if !excludes_materialized_strings(&arena, item_value, first_expression, &public)
                     || matches!(&exit.completion, Completion::Raise(Value::Error { message, identity, .. })
                         if !has_private_native_message(&arena, message, identity)
-                            && !excludes_materialized_strings(&arena, message, first_expression, &public))
+                            && !excludes_materialized_strings(&arena, exit_source(&arena, &sources, message), first_expression, &public))
                 {
                     return Err("effectful iterator exposes a saved String identity".into());
                 }
@@ -1093,11 +1262,14 @@ fn analyze_loop_with_storage(
                 }
                 // Only the callback can name these reads. Returned pointers
                 // retain their provenance in the expression arena.
-                if block_map || method == "Array#each" {
+                if block_map || method == "Array#each" || string_parts {
                     exit.state.escaped_bytes.retain(|value| entry.escaped_bytes.contains(value)
-                        || !matches!(value, Value::Dynamic { id, .. }
-                            if arena.scopes.get(id) == Some(&parameter)
-                            && matches!(arena.nodes[id.0 as usize], Expr::HashLookup { .. } | Expr::HashReadSlot { .. })));
+                        || !matches!(value, Value::Dynamic { id, types } if *id == parameter && *types == Types::BYTES)
+                            && !matches!(value, Value::Dynamic { id, .. }
+                                if arena.scopes.get(id) == Some(&parameter)
+                                && (matches!(arena.nodes[id.0 as usize], Expr::HashLookup { .. } | Expr::HashReadSlot { .. })
+                                    || input_type == Types::ARRAY && matches!(arena.nodes[id.0 as usize],
+                                        Expr::HandlerValue { shared_heap_read: true, .. }))));
                 }
                 // Intrinsic literals (e.g. defined? descriptions) are frozen
                 // independently of whether the loop executes.
@@ -1122,6 +1294,21 @@ fn analyze_loop_with_storage(
                 } else {
                     None
                 };
+                if let Ok(before) = entry.object(&block_self) {
+                    for (name, value) in &before.ivars {
+                        if matches!(value, Value::Record(kind, _) if kind.as_ref() == UNREADABLE_FIELD)
+                            && exit.state.object(&block_self)?.ivars.get(name)
+                                .is_some_and(|v| local_cursor(&exit.state, v, entry.next_id))
+                        {
+                            exit.state = exit.state.write(&block_self, name, value.clone())?;
+                        }
+                    }
+                }
+                // A callback-local name that has been replaced by a row
+                // reference must not keep its old heap graph alive. The
+                // projection still follows every independent caller root.
+                exit.state.aliases.retain(|key, value| !matches!(key, Value::Local(id)
+                    if *id >= entry.next_id && crate::runtime_hashes::snapshot::promoted_row(value)));
                 let mut projected = project_caller(&entry, &exit.state, &mut scan);
                 if projected.heap != entry.heap {
                     discard_scratch(m, block, &entry, &mut projected)?;
@@ -1279,10 +1466,8 @@ fn analyze_loop_with_storage(
                         let mut frames = if dynamic_trace.is_some() { Vec::new() } else { exit.state.object(&backtrace)?.data
                             .iter()
                             .map(|frame| {
-                                let bytes = m
-                                    .expressions
-                                    .borrow()
-                                    .literal_bytes(frame)
+                                let arena = m.expressions.borrow();
+                                let bytes = arena.literal_bytes(exit_source(&arena, &sources, frame))
                                     .ok_or("iterator backtrace must be static")?;
                                 String::from_utf8(bytes)
                                     .map_err(|_| "iterator backtrace must be UTF-8")
@@ -1331,6 +1516,11 @@ fn analyze_loop_with_storage(
                                 tail: Value::Nil,
                             }, Types::ARRAY);
                             arena.fresh(Expr::BacktraceConcat { left: saved, right: suffix }, Types::ARRAY)
+                        } else if m.iterator_local_start.is_some() {
+                            // The enclosing iterator will append its own call
+                            // sites. Retain the prefix without exposing mutable
+                            // Ruby frame strings in the intervening callback.
+                            crate::backtrace_values::prepend(m, frames, None)
                         } else if let Some(frame) = m.native_frame.as_ref().filter(|frame| frame.environment) {
                             let caller = frame.trace.clone();
                             crate::backtrace_values::prepend(m, frames, Some(caller))
@@ -1344,7 +1534,8 @@ fn analyze_loop_with_storage(
                                 if matches!(&arena.nodes[id.0 as usize], Expr::Select {
                                     yes: Value::Bytes(_), no: Value::Bytes(_), ..
                                 }));
-                            (literal_choice || private_string(&arena, &message, first_expression, &public, 0))
+                            let source = exit_source(&arena, &sources, &message);
+                            (literal_choice || private_string(&arena, source, first_expression, &public, 0))
                                 && !crate::return_region::frozen_result(
                                     &arena,
                                     &message,
@@ -1378,7 +1569,7 @@ fn analyze_loop_with_storage(
                             backtrace: Box::new(backtrace),
                             cause,
                             cause_explicit,
-                        }));
+                        }, vec![]));
                         let mut stop = EachNode::Stop { index, value: runtime, append: None, cursor };
                         for action in exports.into_iter().rev() {
                             let next = crate::ids::NodeId((original_nodes + captured_stops.len()) as u32);
@@ -1391,7 +1582,7 @@ fn analyze_loop_with_storage(
                         if kind.as_ref() == "nonlocal_return" && return_home.as_ref() == Some(target.as_ref()) =>
                     {
                         let index = exits.len();
-                        exits.push(EachExit::Return { home: *target, value: buffer });
+                        exits.push(EachExit::Return { home: *target, value: buffer, writes: vec![] });
                         EachNode::Stop { index, value: None, append, cursor }
                     }
                     (Completion::Control(Value::Transfer { kind, target, value }), None)
@@ -1422,7 +1613,7 @@ fn analyze_loop_with_storage(
                         }
                         heap_strings::copy_slot(&mut arena, &value, &saved);
                         let index = exits.len();
-                        exits.push(EachExit::Return { home: *target, value: saved });
+                        exits.push(EachExit::Return { home: *target, value: saved, writes: vec![] });
                         EachNode::Stop { index, value: Some(*value), append, cursor }
                     }
                     (Completion::Control(Value::Transfer { kind, target, value }), buffer)
@@ -1501,14 +1692,14 @@ fn analyze_loop_with_storage(
             | HashInitializer::NewIndifferent(pairs)) if pairs.is_empty()) && exits.is_empty()
         {
             let mut arena = m.expressions.borrow_mut();
-            if let Some(regions) = scalar_array_collector(&arena, &output, &nodes) {
+            if let Some(regions) = scalar_array_collector(&arena, &output, &nodes).filter(|_| arena.heap_regions(&output).is_none()) {
                 arena.set_heap_regions(&output, regions);
             }
         }
         m.state.runtime_hashes.insert(target, output);
     }
     if writes_strings {
-        crate::string_replace::invalidate(m);
+        crate::string_replace::invalidate_except_fresh(m, fresh_writes);
     }
     if map_in_place {
         m.array_facts.write(&m.expressions.borrow(), &array);

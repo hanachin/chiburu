@@ -72,7 +72,7 @@ pub(crate) fn core_extension_body(
     }
     let supported = match owner {
         _ if matches!(name, "__sprintf" | "sprintf" | "format" | "__vm_format_field") => true,
-        "String" => matches!(name, "partition" | "rpartition" | "hex" | "oct"
+        "String" => matches!(name, "scan" | "partition" | "rpartition" | "hex" | "oct"
             | "lines" | "each_line" | "clear" | "slice!" | "scrub" | "succ" | "succ!" | "next" | "next!"
             | "insert" | "prepend" | "ljust" | "rjust" | "center" | "upto"
             | "+@" | "-@" | "%" | "__string_pad" | "__string_succ_chr"

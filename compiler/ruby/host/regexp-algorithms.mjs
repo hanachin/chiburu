@@ -6,7 +6,19 @@ function asciiShorthand(source){
  for(let i=0;i<source.length;i++){
   if(source[i]!=='\\'){out+=source[i];continue;}
   const next=source[++i];if(next===undefined)throw Error('trailing escape');
-  if(next==='b'||next==='B')throw Error('word boundary is not supported yet');
+  // Ruby accepts braced Unicode scalars (including lists). The
+  // translator uses Oniguruma's hexadecimal spelling for the same atoms.
+  // Consume whole escapes so a literal backslash stays literal.
+  if(next==='u'&&source[i+1]==='{'){
+   const end=source.indexOf('}',i+2);
+   const points=source.slice(i+2,end).trim().split(/[ \t]+/);
+   if(end<0||points.some(point=>!/^[0-9a-fA-F]{1,6}$/.test(point)
+     ||parseInt(point,16)>0x10ffff||(parseInt(point,16)&0xfffff800)===0xd800))
+     throw Error('RegexpError: invalid Unicode escape');
+   for(const point of points)out+='\\x{'+point+'}';
+   i=end;continue;
+  }
+  // Oniguruma word boundaries are Unicode-aware, unlike Ruby's ASCII \w.
   out+=sets[next]??('\\'+next);
  }
  return out;
@@ -330,5 +342,5 @@ export function createRegexpOperations(loadTranslator,loadParser,loadEmulatedReg
   re.lastIndex=index;const found=re.exec(input);if(!found)return null;
   return found.indices.map(pair=>pair?pair.map(at=>{if(!offsets.has(at))throw Error('match splits a Unicode character');return offsets.get(at);}):null);
  };
- return {metadata,split,test:(...args)=>match(true,args),search:(...args)=>match(false,args)};
+ return {metadata,split,splitPattern,test:(...args)=>match(true,args),search:(...args)=>match(false,args)};
 }

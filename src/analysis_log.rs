@@ -33,6 +33,12 @@ impl TraceLog {
         }));
     }
 
+    pub(crate) fn source_loop(&self, record: u64, fields: impl FnOnce() -> Value) {
+        if self.native_records.contains(&record) {
+            self.reporter.event("source_loop", fields());
+        }
+    }
+
     pub(crate) fn native_body(&self, record: u64, fields: impl FnOnce() -> Value) {
         if self.native_records.contains(&record) {
             self.reporter.event("native_body", fields());

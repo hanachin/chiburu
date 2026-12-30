@@ -140,7 +140,7 @@ impl<'a> Scan<'a> {
     fn allocations(&mut self, allocations: &[Allocation]) {
         for allocation in allocations {
             self.values(match allocation {
-                Allocation::Array { items, .. } | Allocation::Hash { pairs: items, .. } => items.as_slice(),
+                Allocation::Instance { items, .. } | Allocation::Array { items, .. } | Allocation::Hash { pairs: items, .. } => items.as_slice(),
                 Allocation::Binding { fields, .. } | Allocation::Exception { fields, .. } => fields.as_slice(),
                 Allocation::SplitArray { source, .. } | Allocation::ArrayCopy { source, .. }
                 | Allocation::HashCopy { source, .. } => std::slice::from_ref(source),
@@ -239,10 +239,12 @@ impl<'a> Scan<'a> {
                     }
                 }
             }
-            Action::StoreField { row, value, .. } => {
+            Action::StoreField { row, value, allocations, .. } => {
+                self.allocations(allocations);
                 self.value(row);
                 self.value(value);
             }
+            Action::ConcatArray { array, source } => { self.value(array); self.value(source); }
             Action::PushArray { array, items, allocations } => {
                 self.value(array);
                 self.values(items);

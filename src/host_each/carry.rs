@@ -6,10 +6,10 @@ use crate::instance_projection::{slot, slot_presence, slot_value};
 use super::{Action, Completion, Expr, Machine, Node, R, State, Types, Value, expr};
 use crate::{plan::Plan, runtime_hashes::{Allocation, collection_slot}};
 use crate::ids::ExprId;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
-enum Location {
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Location {
     Buffer(ExprId),
     Local(u64, usize),
     Ivar(u64, String),
@@ -17,7 +17,7 @@ enum Location {
 }
 
 impl Location {
-    fn read(&self, state: &State) -> R<Value> {
+    pub(crate) fn read(&self, state: &State) -> R<Value> {
         let value = match self {
             Self::Buffer(id) => {
                 let key = Value::Dynamic { id: *id, types: Types::BYTES };
@@ -30,7 +30,7 @@ impl Location {
         Ok(value.ok_or("iterator lost a carried location")?.clone())
     }
 
-    fn write(&self, state: &mut State, value: Value) -> R<()> {
+    pub(crate) fn write(&self, state: &mut State, value: Value) -> R<()> {
         match self {
             Self::Buffer(id) => {
                 *state = state.put_alias(Value::Dynamic { id: *id, types: Types::BYTES }, value)?;
@@ -78,12 +78,34 @@ struct Field {
 #[derive(Default)]
 pub(crate) struct Changes {
     pub visits: Option<u64>,
+    pub(crate) frozen_strings: BTreeSet<u64>,
     slots: BTreeMap<Location, Field>,
     collections: BTreeMap<u64, Types>,
+    records: BTreeMap<u64, Option<BTreeMap<Vec<u8>, Types>>>,
+    trees: BTreeMap<u64, crate::arrays::objects::tree::Schema>,
 }
 
 impl Changes {
-    pub(super) fn has_collections(&self) -> bool { !self.collections.is_empty() }
+    pub(crate) fn tree(id: u64, schema: crate::arrays::objects::tree::Schema) -> Self {
+        let mut changes = Self::default();
+        changes.collections.insert(id, Types::INSTANCE);
+        changes.trees.insert(id, schema);
+        changes
+    }
+
+    pub(crate) fn empty_hash(id: u64) -> Self {
+        Self::scalar_collector(id)
+    }
+
+    pub(crate) fn scalar_collector(id: u64) -> Self {
+        let mut changes = Self::default();
+        changes.collections.insert(id, Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL));
+        changes
+    }
+
+    pub(crate) fn tree_ids(&self) -> impl Iterator<Item = u64> + '_ { self.trees.keys().copied() }
+
+    pub(crate) fn has_collections(&self) -> bool { !self.collections.is_empty() }
 
     pub(crate) fn observe(&mut self, m: &Machine, entry: &State, plan: &Plan, each: Option<ExprId>) {
         self.visits = Some(plan.instruction_visits);
@@ -91,9 +113,20 @@ impl Changes {
             let Node::Exit(exit) = node else { continue };
             // A destructive String operation changes the version named by
             // all aliases, even when no captured local was reassigned.
-            if let Some(scope) = each {
+            if let Some(scope) = each.filter(|_| !entry.aliases.ptr_eq(&exit.state.aliases)) {
                 let arena = m.expressions.borrow();
                 for (key, value) in exit.state.aliases.iter() {
+                    // Collect first reads across all paths. Discovering one
+                    // snapshot at a time during exit projection would replay
+                    // the entire loop for every distinct branch.
+                    if let Value::Saved(id) = key {
+                        if !entry.aliases.contains_key(key) && m.world.objects.get(id)
+                            .is_some_and(|o| o["kind"] == "String" && o["frozen"] == true)
+                        {
+                            self.frozen_strings.insert(*id);
+                        }
+                        continue;
+                    }
                     let Value::Dynamic { id, types: Types::BYTES } = key else { continue };
                     if *id < scope && !entry.aliases.contains_key(key) && key != value
                         && expr::types(value) == Some(Types::BYTES)
@@ -123,7 +156,7 @@ impl Changes {
                             }
                         }
                     }
-                    "Instance" => {
+                    "Instance" | "StringScanner" => {
                         for (name, new) in &after.ivars {
                             let old = before.ivars.get(name);
                             if old != Some(new) {
@@ -132,16 +165,39 @@ impl Changes {
                         }
                     }
                     "Hash" | "Array" if before.class == before.kind && before.ivars.is_empty()
-                        && before.pairs.is_empty() && before.default == Value::Nil
+                        && (before.pairs.is_empty() || before.kind == "Hash" && before.site.is_empty()
+                            && before.pairs.iter().all(|(key, value)| matches!(key, Value::Symbol(_))
+                                && expr::types(value).is_some_and(|ty| ty.subset(Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL)))))
+                        && before.default == Value::Nil
                         && (before.data.is_empty() || before.kind == "Array"
                             && after.data.starts_with(&before.data))
                         && !entry.frozen.contains(id) && !entry.escaped_arrays.contains(id)
                         && !entry.runtime_arrays.contains_key(id) && !entry.runtime_hashes.contains_key(id)
                         && (before.pairs != after.pairs || before.data != after.data) => {
-                        let items = after.data.iter().chain(after.pairs.iter().map(|(_, value)| value));
+                        // Entries overwritten on every backedge are still visible
+                        // on the first trip and when the loop never runs.
+                        let items = after.data.iter().chain(before.pairs.iter().chain(&after.pairs).map(|(_, value)| value));
+                        // Keep the keys of a symbol record populated before
+                        // a loop. Its header may later be published as an
+                        // instance variable. The ordered pass checks stores
+                        // against this proposal, including intermediate ones.
+                        if !before.pairs.is_empty() {
+                            let record = self.records.entry(*id).or_insert_with(|| Some(BTreeMap::new()));
+                            for (key, value) in before.pairs.iter().chain(&after.pairs) {
+                                let Some(keys) = record.as_mut() else { break };
+                                let known = crate::runtime_hashes::indexed_key(&m.expressions.borrow(), key);
+                                let Some((key, ty)) = known.zip(expr::types(value)) else { *record = None; break };
+                                keys.entry(key).or_insert(Types::NIL).0 |= ty.0;
+                                if keys.len() > crate::heap_regions::INDEX_LIMIT { *record = None; break; }
+                            }
+                        }
                         let domain = self.collections.entry(*id).or_insert(Types(0));
                         for item in items {
                             if let Some(ty) = expr::types(item) { *domain = domain.union(ty); }
+                            else if before.kind == "Array" && matches!(item, Value::Local(_)) {
+                                self.trees.entry(*id).or_default().observe(m, &exit.state, if before.data.contains(item) { 0 } else { entry.next_id }, item);
+                                *domain = domain.union(Types::INSTANCE);
+                            }
                         }
                     }
                     _ => {}
@@ -206,19 +262,59 @@ impl Changes {
         }
     }
 
+    // Source loops widen integer intervals independently. Discover
+    // the same write locations as ordered collection blocks, then let that
+    // widening prove each value at all latches and exits.
+    pub(crate) fn loop_locations(&self, home: u64) -> impl Iterator<Item = Location> + '_ {
+        self.slots.iter().filter_map(move |(location, field)| {
+            // The current frame has its own live register vector. Other
+            // lexical frames are accessed through their capture locations.
+            match location {
+                Location::Buffer(_) if field.domain.types == Types::BYTES => return Some(location.clone()),
+                Location::Ivar(..) => {}
+                Location::Local(id, _) if *id != home => {}
+                _ => return None,
+            }
+            (field.presence.is_none()
+                && field.domain.types.subset(Types::INT.union(Types::BOOL).union(Types::NIL)))
+                .then(|| location.clone())
+        })
+    }
+
+    pub(crate) fn prepare_collections(mut self, m: &mut Machine) -> R<Vec<Action>> {
+        // The source loop supplies its own parameters for scalar locations.
+        self.slots.clear();
+        Ok(self.prepare(m)?.before)
+    }
+
     pub(super) fn prepare(mut self, m: &mut Machine) -> R<Carry> {
         let mut carry = Carry::default();
         let mut allocations = Vec::new();
         for (id, items) in self.collections {
-            if items == Types(0) || !items.subset(Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL)) {
-                return Err("iterator collector needs represented scalar items".into());
+            let rows = items == Types::ARRAY && m.state.heap[&id].kind == "Array"
+                && m.state.heap[&id].data.iter().all(|v| crate::runtime_hashes::capture_list(m, &m.resolve(v)));
+            if items == Types(0) || !rows && items != Types::INSTANCE && !items.subset(Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL)) {
+                return Err(format!("iterator collector {} {id} needs represented items ({items:?}); at {}",m.state.heap[&id].kind, crate::analysis_limits::stack(m)).into());
             }
             if m.state.heap[&id].kind == "Array" {
                 // Preserve the initial prefix even on a zero-trip loop. A
                 // String already reachable through the Array must keep its
                 // shared identity, not a second private loop-carried buffer.
-                let prefix: Vec<_> = m.state.heap[&id].data.iter().map(|item| m.resolve(item)).collect();
+                let mut prefix: Vec<_> = m.state.heap[&id].data.iter().map(|item| m.resolve(item)).collect();
+                let (event, array) = collection_slot(m, Types::ARRAY, Some(items));
+                if items == Types::INSTANCE {
+                    self.trees.remove(&id).ok_or("collector has no instance schema")?.install(m, &array)?;
+                    for item in &mut prefix {
+                        *item = crate::arrays::objects::tree::pack(m, &array, item, &mut allocations, 0)?;
+                    }
+                }
+                let row_mode = if rows {
+                    let arena = m.expressions.borrow();
+                    let mut modes = prefix.iter().map(|row| arena.element(row).and_then(|(_, mode)| mode));
+                    modes.next().flatten().filter(|mode| modes.all(|next| next == Some(*mode)))
+                } else { None };
                 for item in &prefix {
+                    if rows { crate::runtime_hashes::publish_captures(m, item); }
                     if !expr::types(item).is_some_and(|types| types.subset(items)) {
                         return Err("iterator collector needs a represented initial element".into());
                     }
@@ -228,14 +324,52 @@ impl Changes {
                     crate::runtime_hashes::mark_escape(m, item);
                     crate::heap_strings::store(m, crate::heap_strings::Slot::Array, item);
                 }
-                let (event, array) = collection_slot(m, Types::ARRAY, Some(items));
+                let regions = if rows {
+                    // A promoted prefix can include pre-existing captures.
+                    // Only promise freshness when all of it was allocated
+                    // after the callback saved its subject.
+                    let first = m.stack.iter().rev().find_map(|frame| match &frame.return_to {
+                        crate::machine::ReturnTo::RegexpSubstitution(sub) => sub.snapshot(),
+                        _ => None,
+                    }).filter(|saved| prefix.iter().all(|row|
+                        matches!(row, Value::Dynamic { id, .. } if id > saved)))
+                        .map_or(crate::ids::ExprId(0), |saved| crate::ids::ExprId(saved.0 + 1));
+                    crate::heap_regions::Regions::string_rows(row_mode, first)
+                } else { crate::heap_regions::Regions::writable_array(items) };
                 allocations.push(Allocation::Array { event, items: prefix, frozen: false });
                 carry.arrays.push(array.clone());
-                m.expressions.borrow_mut().set_heap_regions(&array, crate::heap_regions::Regions::writable_array(items));
+                m.expressions.borrow_mut().set_heap_regions(&array, regions);
                 m.state.runtime_arrays.insert(id, array);
             } else {
-                let (event, hash) = collection_slot(m, Types::HASH, Some(items.union(Types::NIL)));
-                allocations.push(Allocation::Hash { event, pairs: vec![], types: Types::HASH, frozen: false });
+                let keys = self.records.get(&id).and_then(Option::as_ref);
+                let contract = keys.and_then(|keys| crate::arrays::objects::tree::record_contract(m, id, keys));
+                let domain = contract.as_ref().and_then(|r| r.whole.values(Types::HASH)).unwrap_or(items.union(Types::NIL));
+                let (event, hash) = collection_slot(m, Types::HASH, Some(domain));
+                let prefix = m.state.heap[&id].clone();
+                let mut pairs = Vec::with_capacity(prefix.pairs.len());
+                if !prefix.pairs.is_empty() {
+                    let regions = contract.unwrap_or_else(|| {
+                        let mut regions = crate::heap_regions::Regions::decoded_tree(
+                            domain, Types::SYMBOL.union(Types::OPTIONAL_BYTES),
+                        );
+                        if let Some(keys) = keys { regions.index_values(keys, None); }
+                        regions
+                    });
+                    m.expressions.borrow_mut().set_heap_regions(&hash, regions);
+                    for (key, item) in &prefix.pairs {
+                        let value = m.resolve(item);
+                        if !matches!(key, Value::Symbol(_)) || !expr::types(&value).is_some_and(|t| t.subset(items)) {
+                            return Err("iterator Hash prefix is outside its domain".into());
+                        }
+                        if let Value::Dynamic { id, types: Types::BYTES } = &value {
+                            self.slots.remove(&Location::Buffer(*id));
+                        }
+                        crate::runtime_hashes::mark_escape(m, &value);
+                        crate::heap_strings::store(m, crate::heap_strings::Slot::Hash, &value);
+                        pairs.push(crate::runtime_hashes::pair(m, key.clone(), value));
+                    }
+                }
+                allocations.push(Allocation::Hash { event, pairs, types: Types::HASH, frozen: false });
                 m.state.runtime_hashes.insert(id, hash);
             }
         }
@@ -332,10 +466,12 @@ impl Carry {
     // header until every field is closed under the block. This grows a
     // finite set of locations and type bits and only forgets encodings.
     // Neither a back-edge value nor its presence replaces the entry value.
-    pub fn widen(&mut self, m: &mut Machine, entry: &State, plan: &Plan) -> R<bool> {
+    pub fn widen(&mut self, m: &mut Machine, entry: &State, plan: &Plan, scope: Option<ExprId>) -> R<bool> {
         let initialized = self.has_fields();
         let mut next = Changes::default();
-        next.observe(m, entry, plan, None);
+        // Shared rows enter ordered iteration without a pure discovery
+        // pass. Include changes to pre-existing String buffers on entry.
+        next.observe(m, entry, plan, scope.filter(|_| !initialized));
         let mut changed = false;
         for (location, observed) in next.slots {
             if let Some(field) = self.slots.get_mut(&location) {
@@ -394,6 +530,12 @@ impl Carry {
             let input = operand(child, event, values.len(), Domain { types: Types::BYTES, encoding, shape: None }, true)?;
             values.push(std::mem::replace(argument, input));
             crate::runtime_hashes::mark_escape(child, argument);
+            // Saving the block argument does not change its current tag.
+            // Keep the input contract as a predicate on this iteration's
+            // snapshot. Alias writes invalidate it via string_replace.
+            if encoding.is_some() && child.expressions.borrow().shared_string_retags {
+                child.state.assume(crate::heap_strings::tag_observation(argument), true);
+            }
         }
         Ok(Some(Action::HandlerValues { event, values }))
     }

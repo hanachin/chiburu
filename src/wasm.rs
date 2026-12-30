@@ -95,6 +95,7 @@ impl Transfers<'_> {
 }
 
 mod field_storage;
+mod instance_storage;
 mod frozen_literals;
 mod js_text;
 mod array_tuples;
@@ -129,6 +130,7 @@ pub(crate) struct Emitter<'a> {
     direct_conditions: usize,
     data: Vec<u8>,
     saved_arrays: BTreeMap<u64, u32>,
+    saved_hashes: BTreeMap<u64, u32>,
     constants: HashMap<Value, u32>,
     frozen_literals: FrozenLiterals,
     request_index: Option<request_index::Index>,
@@ -168,6 +170,7 @@ pub(crate) struct Emitter<'a> {
     needs_split_views: bool,
     binding_runtime: bool,
     storage: field_storage::Storage,
+    instances: instance_storage::Instances,
     needs_array_prefix: bool,
     needs_array_edits: bool,
     needs_array_slices: bool,
@@ -178,6 +181,7 @@ pub(crate) struct Emitter<'a> {
     pub(crate) needs_runtime_hashes: bool,
     pub(crate) needs_json_values: bool,
     pub(crate) needs_symbolized_json: bool,
+    needs_symbol_text: bool,
     needs_hash_edits: bool,
     needs_hash_api: bool,
     needs_hash_merge: bool,
@@ -290,6 +294,7 @@ impl<'a> Emitter<'a> {
             direct_conditions: 0,
             data,
             saved_arrays: BTreeMap::new(),
+            saved_hashes: BTreeMap::new(),
             constants: HashMap::new(),
             frozen_literals: FrozenLiterals::default(),
             request_index: request_index::Index::new(&arena),
@@ -330,6 +335,7 @@ impl<'a> Emitter<'a> {
             needs_split_views: false,
             binding_runtime: false,
             storage: field_storage::Storage::analyze(app, &arena),
+            instances: instance_storage::Instances::analyze(&arena),
             needs_array_prefix: false,
             needs_array_edits: false,
             needs_array_slices: false,
@@ -340,6 +346,7 @@ impl<'a> Emitter<'a> {
             needs_runtime_hashes: false,
             needs_json_values: false,
             needs_symbolized_json: false,
+            needs_symbol_text: false,
             needs_hash_edits: false,
             needs_hash_api: false,
             needs_hash_merge: false,
@@ -767,6 +774,19 @@ impl<'a> Emitter<'a> {
         }
         match v {
             Value::Dynamic { id, .. } => {
+                let saved_hash = match self.expressions().nodes[id.0 as usize] {
+                    Expr::SavedHash(object) => Some(object),
+                    _ => None,
+                };
+                if let Some(object) = saved_hash {
+                    self.needs_runtime_hashes = true;
+                    let address = self.saved_hashes.entry(object).or_insert_with(|| {
+                        let address = self.data.len();
+                        self.data.resize(address + 24, 0);
+                        address as u32
+                    });
+                    return Ok(format!("(i32.const {address})"));
+                }
                 let saved_array = match self.expressions().nodes[id.0 as usize] {
                     Expr::SavedArray(object) => Some(object),
                     _ => None,
@@ -1427,7 +1447,8 @@ impl<'a> Emitter<'a> {
                 format!("(call $bool (i32.and (i32.shr_u (i32.load {}) (i32.const 8)) (i32.const 1)))", self.value(&value)?)
             }
             Expr::InstanceView { row, .. } => self.value(&row)?,
-            Expr::LoadField { row, index } => {
+            Expr::LoadField { row, field } => {
+                let index = self.instances.access(&self.expressions(), &row, &field).ok_or("missing instance read in storage plan")?;
                 self.needs_arrays = true;
                 format!("(call $array_item {} (i32.const {index}))", self.value(&row)?)
             }
@@ -1828,9 +1849,9 @@ impl<'a> Emitter<'a> {
                 self.needs_hex_substitution = true;
                 format!("(call $hex_substitute {})", self.value(&value)?)
             }
-            Expr::TableSubstitute { value, table } => {
+            Expr::TableSubstitute { value, table, line_start } => {
                 let byte_table = match &table {
-                    Value::Bytes(bytes) => crate::regexp_finite::byte_replacement_table(bytes.as_slice()),
+                    Value::Bytes(bytes) if !line_start => crate::regexp_finite::byte_replacement_table(bytes.as_slice()),
                     _ => None,
                 };
                 let value = self.value(&value)?;
@@ -1843,7 +1864,7 @@ impl<'a> Emitter<'a> {
                     format!("(call $byte_substitute {value} {table} (i32.const {}))", u8::from(ascii))
                 } else {
                     let table = self.substitution_table(&table)?;
-                    format!("(call $table_substitute {value} (i32.add {table}(i32.const 8)))")
+                    format!("(call $table_substitute {value} (i32.add {table}(i32.const 8)) (i32.const {}))", u8::from(line_start))
                 }
             }
             Expr::SplitSpans { value } => {
@@ -1927,6 +1948,8 @@ impl<'a> Emitter<'a> {
                 self.active_parameters.clear();
                 return Ok(definition);
             }
+            Expr::SavedHash(object) => self.value(&Value::Dynamic { id: ExprId(id), types: Types::HASH })
+                .map_err(|error| format!("saved Hash {object}: {error}"))?,
             Expr::SavedArray(object) => self.value(&Value::Dynamic { id: ExprId(id), types: Types::ARRAY })
                 .map_err(|error| format!("saved Array {object}: {error}"))?,
             Expr::KnownBytes { value, .. } => self.value(&value)?,
@@ -2042,7 +2065,7 @@ impl<'a> Emitter<'a> {
                     }
                     PureOp::IsNil => format!("(call $bool (i32.eqz {a}))"),
                     PureOp::ToString => format!("(call $to_s {a})"),
-                    PureOp::SymbolText => format!("(call $symbol_text {a})"),
+                    PureOp::SymbolText => { self.needs_symbol_text = true; format!("(call $symbol_text {a})") },
                     PureOp::Concat => format!("(call $concat {a} {b})"),
                     PureOp::PathJoin => format!("(call $path_join {a} {b})"),
                     PureOp::Add | PureOp::Subtract | PureOp::Multiply | PureOp::GuardedMultiply | PureOp::BitXor => format!(
@@ -2914,6 +2937,9 @@ impl<'a> Emitter<'a> {
         allocate_first: bool,
     ) -> Result<Code, String> {
         use crate::runtime_hashes::Allocation;
+        // A row can refer to its own Array, or to another row being
+        // materialized in this same operation. Allocate all headers first.
+        let allocate_first = allocate_first || allocations.iter().any(|a| matches!(a, Allocation::Instance { .. }));
         let mut code = Code::new();
         let mut fill = Code::new();
         for allocation in allocations {
@@ -2990,6 +3016,24 @@ impl<'a> Emitter<'a> {
             let (event, constructor, values, array, frozen) = match allocation {
                 Allocation::Binding { .. } | Allocation::Exception { .. }
                 | Allocation::SplitArray { .. } | Allocation::HashCopy { .. } | Allocation::ArrayCopy { .. } => unreachable!(),
+                Allocation::Instance { event, fields, items } => {
+                    if fields.len() != items.len() { return Err("inconsistent instance initializer".into()); }
+                    let capacity = self.instances.reserve(fields);
+                    self.needs_arrays = true;
+                    self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))"));
+                    code.push_str(&format!("(global.set $hr{event} (call $array_new (i32.const {capacity})))"));
+                    let target = if allocate_first { &mut fill } else { &mut code };
+                    // Initialize in Ruby evaluation order, even for omitted fields.
+                    for (field, item) in fields.iter().zip(items) {
+                        let value = self.value(item)?;
+                        if let Some(index) = self.instances.slot(field) {
+                            target.push_str(&format!("(call $array_put (global.get $hr{event})(i32.const {index}) {value})"));
+                        } else {
+                            target.push_str(&format!("(drop {value})"));
+                        }
+                    }
+                    continue;
+                }
                 Allocation::Array { event, items, frozen } =>
                     (event, "runtime_shared_array_new", items.as_slice(), true, *frozen),
                 Allocation::Hash { event, pairs, types, frozen } => {
@@ -3389,6 +3433,12 @@ impl<'a> Emitter<'a> {
                 let allocate = self.collection_allocations(allocations, false)?;
                 Ok(format!("{allocate}{write}"))
             }
+            Action::ConcatArray { array, source } => {
+                self.needs_hash_edits = true;
+                let array = self.value(array)?;
+                let source = self.value(source)?;
+                Ok(format!("(call $runtime_shared_array_concat {array} {source})"))
+            }
             Action::PushArray { array, items, allocations } => {
                 let array = self.value(array)?;
                 let mut code = self.collection_allocations(allocations, false)?;
@@ -3398,11 +3448,19 @@ impl<'a> Emitter<'a> {
                 }
                 Ok(code)
             }
-            Action::StoreField { row, index, value } => {
+            Action::StoreField { row, field, value, allocations } => {
+                let allocate = self.collection_allocations(allocations, false)?;
                 self.needs_arrays = true;
                 let base = self.value(row)?;
                 let stored = self.value(value)?;
-                Ok(format!("(call $array_put {base} (i32.const {index}) {stored})"))
+                let index = self.instances.access(&self.expressions(), row, field);
+                if let Some(index) = index {
+                    Ok(format!("{allocate}(call $array_put {base} (i32.const {index}) {stored})"))
+                } else if matches!(field, expr::FieldKey::Projection { .. }) {
+                    Err("missing instance view in storage plan".into())
+                } else {
+                    Ok(format!("{allocate}(drop {base})(drop {stored})"))
+                }
             }
             Action::ArrayAt { event, array, index } => {
                 let array = self.value(array)?;
@@ -4463,9 +4521,12 @@ fn lower_with_facts<'a>(
     } else {
         arrays.into()
     };
-    let mut saved_array_initializers = Code::new();
+    let mut saved_collection_initializers = Code::new();
+    for address in e.saved_hashes.values() {
+        writeln!(saved_collection_initializers, "(call $runtime_hash_init (i32.const {address}))").unwrap();
+    }
     for address in e.saved_arrays.values() {
-        writeln!(saved_array_initializers, "(call $runtime_shared_array_init (i32.const {address}))").unwrap();
+        writeln!(saved_collection_initializers, "(call $runtime_shared_array_init (i32.const {address}))").unwrap();
     }
     functions.parts.push(crate::wasm_commands::Part::Functions);
     // The graph uses a common status and two result words. A text entry
@@ -4480,7 +4541,7 @@ fn lower_with_facts<'a>(
   (global.set $text_input (call $js_spill (local.get $input)(i32.const -1)))
   (if (i32.gt_u (i32.load offset=4 (global.get $text_input))(i32.const 1048576))
    (then (return (i32.const 2)(local.get $input))))
-  {saved_array_initializers}
+  {saved_collection_initializers}
   (call $n{root})(drop)(local.set $out)(local.set $status)
   (if (local.get $status)(then (return (local.get $status)(local.get $input))))
   (i32.const 0)(call $js_ref (local.get $out)))"#)
@@ -4492,7 +4553,7 @@ fn lower_with_facts<'a>(
   (if (i32.or (i32.gt_u (local.get $p){capacity})(i32.gt_u (local.get $n)(i32.sub {capacity}(local.get $p))))(then unreachable))
   (if (i32.lt_u (local.get $p)(global.get $request_floor))(then (return (i32.const 1)(i32.const 0)(i32.const 0))))
   (if (i32.eqz (call $validate (local.get $p)(local.get $n)))(then (return (i32.const 1)(i32.const 0)(i32.const 0))))
-  {saved_array_initializers}
+  {saved_collection_initializers}
   (call $n{root}))"#)
     };
     let wat = format!(
@@ -4517,6 +4578,7 @@ fn lower_with_facts<'a>(
  {array_equality}
  {hash_format}{hash_compare}
  {runtime_hashes}
+{symbol_text}
 {json_values}
  {literal_hash_reads}
  {hash_edits}{hash_api}
@@ -4666,6 +4728,10 @@ fn lower_with_facts<'a>(
         } else {
             Code::new()
         },
+        symbol_text = if e.needs_symbol_text {
+            "(func $symbol_text (param $symbol i32)(result i32)
+                (call $string (call $string_data (local.get $symbol))(i32.load offset=4 (local.get $symbol))))"
+        } else { Code::new() },
         json_values = if e.needs_json_values {
             let reader = include_str!("json_value_decode.wat");
             let writer = crate::js_string::json_writer(e.needs_js_decode);
@@ -4677,9 +4743,7 @@ fn lower_with_facts<'a>(
                     .replace("(; JSON_VALUE_TAG ;) (local.get $tag)", "(i32.and (local.get $tag)(i32.const -9))")
                     .replace("(; JSON_KEY_TAG ;) (i32.load8_u (local.get $key))",
                         "(i32.and (i32.load8_u (local.get $key))(i32.const -9))");
-                let symbol_text = "(func $symbol_text (param $symbol i32)(result i32)
-                    (call $string (call $string_data (local.get $symbol))(i32.load offset=4 (local.get $symbol))))";
-                format!("{reader}{writer}{symbol_reader}{symbol_text}")
+                format!("{reader}{writer}{symbol_reader}")
             } else {
                 format!("{reader}{writer}")
             }
@@ -4841,6 +4905,9 @@ fn lower_with_facts<'a>(
         emission_facts.insert("js_text".into(), e.js_text.report());
     }
     emission_facts.insert("field_storage".into(), e.storage.report());
+    emission_facts.insert("instance_storage".into(), serde_json::json!({
+        "reserved_slots": e.instances.reserved, "omitted_fields": e.instances.omitted
+    }));
     emission_facts.insert("elided_array_triples".into(), triples.into());
     emission_facts.insert("native_cfg".into(), serde_json::to_value(e.native_cfg)
         .map_err(|error| error.to_string())?);

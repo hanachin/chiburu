@@ -6,7 +6,7 @@ function asciiShorthand(source){
  for(let i=0;i<source.length;i++){
   if(source[i]!=='\\'){out+=source[i];continue;}
   const next=source[++i];if(next===undefined)throw Error('trailing escape');
-  if(next==='b'||next==='B')throw Error('word boundary is not supported yet');
+  // Oniguruma word boundaries are Unicode-aware, unlike Ruby's ASCII \w.
   out+=sets[next]??('\\'+next);
  }
  return out;

@@ -21,6 +21,10 @@ pub(crate) fn add(
     {
         return Ok(None);
     }
+    if right_types == Some(Types::OPTIONAL_BYTES) {
+        verify(m, "String", "+", implicit)?;
+        return Ok(Some(Step::Refine { value: right.clone(), nil_test: true }));
+    }
     let (left_mode, right_mode) = {
         let arena = m.expressions.borrow();
         match (arena.encoding(left), arena.encoding(right)) {
@@ -29,13 +33,6 @@ pub(crate) fn add(
         }
     };
     verify(m, "String", "+", implicit)?;
-    if right_types == Some(Types::OPTIONAL_BYTES) {
-        return Ok(Some(Step::Refine {
-            value: right.clone(),
-            nil_test: true,
-        }));
-    }
-
     let mut output_mode = None;
     for (value, mode) in [(right, left_mode), (left, right_mode)] {
         if branch_facts::ascii_content(m, value) {

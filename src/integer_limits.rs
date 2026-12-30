@@ -904,7 +904,8 @@ impl Expressions {
             Expr::EachCursor { indexed: false, .. } => Some((0, 1_048_576)),
             Expr::EachCursor { indexed: true, .. } | Expr::ScannerCount { .. } => Some((0, u32::MAX as i128)),
             Expr::StringOrdinal { .. } => Some((0, 0x1f_ffff)),
-            Expr::AsciiStringOp { to: None, .. } | Expr::CharClassIndex { .. } | Expr::StringIndex { .. } | Expr::StringSearch { .. } => {
+            Expr::FiniteMatch { spans: false, .. } | Expr::AsciiStringOp { to: None, .. }
+            | Expr::CharClassIndex { .. } | Expr::StringIndex { .. } | Expr::StringSearch { .. } => {
                 Some((0, MEMORY_LIMIT))
             }
             Expr::Select { yes, no, .. } => {

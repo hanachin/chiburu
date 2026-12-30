@@ -534,11 +534,25 @@ pub(crate) fn initial_input_mode(m: &Machine, arena: &Expressions, value: &Value
     None
 }
 
+// A snapshot holds a pointer to a mutable header. The tag at the time
+// of the transfer is valid on paths with no intervening alias writes.
+// Track that fact separately from predicates that re-read the header.
+pub(crate) fn tag_observation(value: &Value) -> Value {
+    Value::Record("observed-string-tag".into(), vec![value.clone()].into())
+}
+
+pub(crate) fn transferred_tag(m: &Machine, arena: &Expressions, value: &Value) -> Option<Encoding> {
+    let Value::Dynamic { id, types: Types::BYTES } = value else { return None };
+    let Expr::HandlerValue { encoding: Some(mode), shared_heap_read: true, .. } =
+        arena.nodes[id.0 as usize] else { return None };
+    (m.state.assumptions.get(&tag_observation(value)) == Some(&Value::Bool(true))).then_some(mode)
+}
+
 pub(crate) fn modes(m: &Machine, value: &Value) -> Modes {
     let arena = m.expressions.borrow();
     // A copy has a new identity, but inherits the source's tag. Check
     // provenance even when the copy itself has never escaped.
-    if let Some(mode) = initial_input_mode(m, &arena, value) {
+    if let Some(mode) = initial_input_mode(m, &arena, value).or_else(|| transferred_tag(m, &arena, value)) {
         return Modes::one(mode);
     }
     if arena.shared_string_retags && arena.may_alias_retagged_string(value) {

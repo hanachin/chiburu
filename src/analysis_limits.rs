@@ -3,6 +3,31 @@ use crate::{builtins::Failure, ids::NodeId, machine::Machine};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 
+// A separately scheduled loop is charged to the enclosing proof, but
+// expanding its body does not duplicate bytecode in the caller. Keep the
+// per-body check independent from the pass-wide limit, including callbacks.
+#[derive(Clone, Copy)]
+pub(crate) struct QueueLimits {
+    pub direct: u64,
+    pub total: u64,
+}
+
+impl QueueLimits {
+    pub(crate) fn for_machine(m: &Machine) -> Self {
+        if m.source_loop.is_some() {
+            return Self { direct: crate::source_while::BODY_LIMIT, total: m.node_budget };
+        }
+        let total = if m.at_entry() {
+            m.node_budget
+        } else {
+            let limit = m.recursive_methods.borrow().budget;
+            let window = m.request_work.as_ref().map_or(limit, |work| work.borrow().window);
+            limit.min(window).max(m.node_budget)
+        };
+        Self { direct: m.node_budget, total }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Branches {
     counts: BTreeMap<u32, usize>,

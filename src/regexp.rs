@@ -241,6 +241,7 @@ pub(crate) fn native_test(
     if let Some(step) = crate::string_encoding::validate_bytes(m, subject)? {
         return Ok(Some(step));
     }
+    if let Some(step) = check_fixed_encoding(m, source, flags, subject)? { return Ok(Some(step)); }
     if crate::regexp_capture_bytes::impossible(&m.expressions.borrow(), source, flags, subject) {
         return returning(m, Value::Bool(false), destination);
     }
@@ -293,6 +294,9 @@ pub(crate) fn native_test(
             expression
         } else {
             if !pattern.as_ref().is_some_and(|(pattern, flags)| crate::regexp_ascii::anchored(pattern, *flags)) {
+                if offset.small() == Ok(0) && pattern.as_ref().is_some_and(|(p, f)| byte_compatible_pattern(p, *f)) {
+                    return byte_search(m, receiver, args, destination, true);
+                }
                 return Err("binary Regexp subject needs an encoding-aware matcher".into());
             }
             return ascii_subject(m, subject, Value::Bool(false), destination);
@@ -305,6 +309,37 @@ pub(crate) fn native_test(
         arena.apply(PureOp::Not, vec![absent], Types::BOOL)
     };
     returning(m, result, destination)
+}
+
+// The byte and text matchers use the same reply shape. A captureless
+// proof is checked against the span count before Ruby can observe a match.
+fn captureless_pattern(bytes: &[u8], flags: i64, finite: bool, shape: Option<&crate::regexp_metadata::Metadata>) -> bool {
+    crate::regexp_binary_dotstar::profile(bytes, flags).is_some()
+        || finite || bytes.is_ascii() && !bytes.contains(&b'#')
+            && shape.and_then(|shape| shape.capture_bodies.as_ref()).is_some_and(|bodies| bodies.is_empty())
+}
+
+// A byte index and a character position coincide in an ASCII-8BIT
+// subject. Keep match? side-effect free and only construct Ruby MatchData
+// in the search caller. Neither path rewrites the original String.
+fn byte_search(m: &mut Machine, receiver: &Value, args: &[Value], destination: usize, predicate: bool)
+    -> Result<Option<Step>, Failure>
+{
+    let mut call = crate::host::prepare(m, receiver, "__wit_search_bytes", args, true, &Value::Nil, destination)?
+        .ok_or("binary Regexp search primitive missing")?;
+    let mut arena = m.expressions.borrow_mut();
+    let captureless = !predicate && arena.literal_bytes(&args[0]).zip(args[1].small().ok()).is_some_and(|(bytes, flags)| {
+        captureless_pattern(&bytes, flags, crate::regexp_finite::parse(&bytes, flags).is_some(),
+            crate::regexp_metadata::parse(&bytes, flags).as_ref())
+    });
+    if captureless {
+        call.expected_list_length = Some(1);
+    }
+    let spans = arena.fresh(Expr::SpanPairs {
+        value: call.result, captureless, capture_origin: None, capture_alphabets: None,
+    }, Types::ARRAY.union(Types::NIL));
+    call.result = if predicate { arena.apply(PureOp::Truth, vec![spans], Types::BOOL) } else { spans };
+    Ok(Some(Step::Host(call)))
 }
 
 fn ascii_subject(
@@ -323,18 +358,51 @@ fn ascii_subject(
     }
 }
 
+// FIXEDENCODING alone can also mean a binary pattern. Inspect the
+// pattern's own encoding before treating non-ASCII bytes as incompatible.
+// This check precedes even a proved miss: Ruby can still raise on a miss.
+fn check_fixed_encoding(
+    m: &Machine, source: &Value, flags: &Value, subject: &Value,
+) -> Result<Option<Step>, Failure> {
+    if !flags.small().is_ok_and(|bits| bits & 48 == 16)
+        || m.expressions.borrow().encoding(source) != Some(Encoding::Utf8)
+        || crate::branch_facts::ascii_content(m, subject)
+    {
+        return Ok(None);
+    }
+    match binary_subject(m, subject) {
+        Err(step) => return Ok(Some(step)),
+        Ok(false) => return Ok(None),
+        Ok(true) => {}
+    }
+    let test = m.expressions.borrow_mut().apply(PureOp::AsciiOnly, vec![subject.clone()], Types::BOOL);
+    match crate::branch_facts::known(m, &test) {
+        Some(true) => Ok(None),
+        Some(false) => Err(Failure::Ruby(Value::error_with_message(
+            "Encoding::CompatibilityError",
+            Value::text("incompatible encoding regexp match (UTF-8 regexp with BINARY (ASCII-8BIT) string)"),
+        ))),
+        None => Ok(Some(Step::Refine { value: test, nil_test: false })),
+    }
+}
+
 // Valid UTF-8 and US-ASCII use the same text matcher. Only a byte-mode
 // search with non-ASCII input can need a different matcher.
 fn binary_subject(m: &Machine, subject: &Value) -> Result<bool, Step> {
-    if let Some(mode) = m.expressions.borrow().non_ascii_encoding(subject) {
-        return Ok(mode == Encoding::Binary);
-    }
     if crate::branch_facts::ascii_content(m, subject) {
         return Ok(false);
+    }
+    if let Some(mode) = m.expressions.borrow().non_ascii_encoding(subject) {
+        return Ok(mode == Encoding::Binary);
     }
     let modes = crate::heap_strings::modes(m, subject);
     if !modes.contains(Encoding::Binary) || modes == crate::heap_strings::Modes::one(Encoding::Binary) {
         return Ok(modes.contains(Encoding::Binary));
+    }
+    // A destructured field can still be proved text by the enclosing
+    // collection's stores. A requirement is checked again after widening.
+    if let Ok(Some(mode)) = crate::heap_strings::replacement_mode(m, subject) {
+        return Ok(mode == Encoding::Binary);
     }
     let test = crate::string_encoding::is_encoding(m, subject, Encoding::Binary);
     crate::branch_facts::known(m, &test).ok_or(Step::Refine { value: test, nil_test: false })
@@ -403,6 +471,7 @@ pub(crate) fn search_spans(
         if let Some(step) = crate::string_encoding::validate_bytes(m, subject)? {
             return Ok(Some(step));
         }
+        if let Some(step) = check_fixed_encoding(m, source, flags, subject)? { return Ok(Some(step)); }
         if canonical && crate::regexp_capture_bytes::impossible(&m.expressions.borrow(), source, flags, subject) {
             return returning(m, Value::Nil, destination);
         }
@@ -440,6 +509,9 @@ pub(crate) fn search_spans(
             }
             if !known_ascii {
                 if !pattern.as_ref().is_some_and(|(pattern, flags)| crate::regexp_ascii::anchored(pattern, *flags)) {
+                    if canonical && pattern.as_ref().is_some_and(|(p, f)| byte_compatible_pattern(p, *f)) {
+                        return byte_search(m, receiver, args, destination, false);
+                    }
                     return Err("binary Regexp subject needs an encoding-aware matcher".into());
                 }
                 if let Some(step) = ascii_subject(m, subject, Value::Nil, destination)? {
@@ -493,10 +565,7 @@ pub(crate) fn search_spans(
         if let Some((bytes, flags)) = arena.literal_bytes(source).zip(flags.small().ok()) {
             let finite = crate::regexp_finite::parse(&bytes, flags);
             let shape = crate::regexp_metadata::parse(&bytes, flags);
-            captureless = crate::regexp_binary_dotstar::profile(&bytes, flags).is_some()
-                || finite.is_some() || bytes.is_ascii() && !bytes.contains(&b'#')
-                    && shape.as_ref().and_then(|shape| shape.capture_bodies.as_ref())
-                        .is_some_and(|bodies| bodies.is_empty());
+            captureless = captureless_pattern(&bytes, flags, finite.is_some(), shape.as_ref());
             if let Some(shape) = shape.filter(|_| !captureless) {
                 if !shape.alphabets.is_empty() {
                     capture_alphabets = Some(Rc::new((subject.clone(), shape.alphabets)));
@@ -777,6 +846,13 @@ fn known_metadata(m: &Machine, raw: Vec<u8>, flags: i64) -> Option<KnownMetadata
         alphabets: native.alphabets,
         check: Some(native.wire),
     })
+}
+
+pub(crate) fn scanner_group(m: &Machine, raw: Vec<u8>, flags: i64, name: &[u8]) -> Option<i64> {
+    let metadata = known_metadata(m, raw, flags)?;
+    if metadata.check.is_some() { return None; }
+    let [group] = metadata.groups.get(name)?.as_slice() else { return None; };
+    Some(*group)
 }
 
 fn verify_metadata(m: &mut Machine) -> Result<(), Failure> {
@@ -1124,10 +1200,19 @@ pub(crate) fn match_capture(
                 return returning(m, value, destination);
             }
         }
-        let value = m
-            .expressions
-            .borrow_mut()
-            .fresh(Expr::CaptureList { subject, spans }, Types::ARRAY);
+        // An optional unmatched group occupies a nil slot. The capture
+        // list is therefore nonempty even if *every* group was omitted.
+        let regexp = m.state.object(receiver)?.ivars.get("@regexp").cloned();
+        let has_captures = match regexp {
+            Some(pattern) => substitution_regexp(m, &pattern)?
+                .is_some_and(|(bytes, flags)| crate::regexp_metadata::has_captures(&bytes, flags)),
+            None => false,
+        };
+        let value = m.expressions.borrow_mut().fresh(Expr::CaptureList { subject, spans }, Types::ARRAY);
+        if has_captures {
+            let test = m.expressions.borrow_mut().apply(PureOp::Empty, vec![value.clone()], Types::BOOL);
+            m.state.assume(test, false);
+        }
         return returning(m, value, destination);
     }
     let index = &args[0];
@@ -1233,20 +1318,36 @@ pub(crate) fn match_capture(
 }
 
 #[derive(Clone, Debug)]
+enum SubstitutionOutput {
+    Block(Value),
+    Aggregate(Value),
+    Text { result: Value, spans: Value },
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct HostSubstitution {
     pub(crate) test: Value,
     receiver: Value,
     regexp: Value,
     bang: bool,
-    aggregate: Value,
+    output: SubstitutionOutput,
     encoding: Encoding,
     first_match: bool,
 }
 
 impl HostSubstitution {
+    fn writes_shared_text(&self, m: &Machine) -> bool {
+        self.bang && matches!(self.output, SubstitutionOutput::Text { .. })
+            && shared_receiver(m, &self.receiver)
+    }
+
     pub(crate) fn defer_match(&self, m: &Machine, dest: usize) -> bool {
-        matches!(&self.aggregate, Value::Record(tag, _) if tag.as_ref() == "substitution")
-            && (!self.bang || ignores_result(m, dest))
+        (match &self.output {
+            SubstitutionOutput::Block(_) => false,
+            SubstitutionOutput::Aggregate(value) => matches!(value, Value::Record(tag, _) if tag.as_ref() == "substitution"),
+            SubstitutionOutput::Text { .. } => true,
+        })
+            && (!self.bang || ignores_result(m, dest) && !self.writes_shared_text(m))
     }
 
     pub(crate) fn from_slots(
@@ -1254,7 +1355,7 @@ impl HostSubstitution {
     ) -> Self {
         let (_, test) = substitution_start(m, &aggregate);
         Self {
-            test, receiver: receiver.clone(), regexp: regexp.clone(), bang, aggregate, encoding,
+            test, receiver: receiver.clone(), regexp: regexp.clone(), bang, output: SubstitutionOutput::Aggregate(aggregate), encoding,
             first_match: false,
         }
     }
@@ -1267,17 +1368,106 @@ impl HostSubstitution {
         }
     }
 
-    pub(crate) fn resume(&self, m: &mut Machine, destination: usize) -> Result<(), Failure> {
+    pub(crate) fn resume(&self, m: &mut Machine, destination: usize)
+        -> Result<Vec<crate::runtime_hashes::Action>, Failure>
+    {
+        let mut actions = Vec::new();
+        let aggregate = match &self.output {
+            SubstitutionOutput::Block(block) => {
+                let spans = m.resolve(&self.test);
+                let frame = &m.stack.last().ok_or("substitution frame")?.frame;
+                let home = m.state.object(frame)?.ivars.get("backref_owner")
+                    .cloned().ok_or("substitution lexical owner")?;
+                if spans.nil_known() == Some(true) {
+                    m.state = m.state.write(&home, "backref", Value::Nil)?;
+                    let value = if self.bang { Value::Nil } else {
+                        m.expressions.borrow_mut().fresh_copy(self.receiver.clone())
+                    };
+                    crate::arrays::returning_with_action(m, value, destination, None)?;
+                } else {
+                    // A block can inspect the subject through another alias.
+                    // Save the bytes for captures now, but do not publish the
+                    // edit until the block returns normally.
+                    let (subject, target) = if self.bang && shared_receiver(m, &self.receiver) {
+                        if !crate::value_join::stored_string(&m.expressions.borrow(), &self.receiver) {
+                            return Err("substitution needs a stable String reference".into());
+                        }
+                        let original = m.expressions.borrow_mut().fresh_copy(self.receiver.clone());
+                        let (saved, snapshot) = crate::predicate_values::snapshot(m, original)?;
+                        actions.push(snapshot);
+                        (saved, Some(self.receiver.clone()))
+                    } else { (self.receiver.clone(), None) };
+                    let backref = crate::regexp_split::pending(m, &self.regexp, &subject, spans.clone());
+                    m.state = m.state.write(&home, "backref", backref)?;
+                    let BackrefRead::Ready(data) = read_backref(m, &home)? else {
+                        return Err("unresolved substitution match".into());
+                    };
+                    let Value::Block { rid, receiver, incoming, .. } = block else {
+                        return Err("substitution needs a lexical block".into());
+                    };
+                    // Capture zero is present on every successful search, even
+                    // for an empty match. The block owns its mutable copy.
+                    let argument = m.expressions.borrow_mut().fresh(Expr::MatchCapture {
+                        subject: subject.clone(), spans: spans.clone(), indices: vec![0],
+                        allow_whole_negative: false, alphabet: None,
+                    }, Types::BYTES);
+                    m.flush()?;
+                    m.enter_with(crate::machine::Call {
+                        rid: *rid, receiver: receiver.as_ref().clone(), args: vec![argument],
+                        closure: block.clone(), block: incoming.as_ref().clone(), entry: None,
+                        keywords: vec![], destination,
+                    }, crate::machine::ReturnTo::RegexpSubstitution(Box::new(BlockSubstitution {
+                        block: block.clone(), subject, target, spans, home, data, bang: self.bang,
+                        encoding: self.encoding, invalidated: false,
+                    })))?;
+                }
+                return Ok(actions);
+            }
+            SubstitutionOutput::Aggregate(value) => value.clone(),
+            SubstitutionOutput::Text { result, spans } => {
+                let discard = self.bang && ignores_result(m, destination);
+                let missed = m.resolve(&self.test).nil_known() == Some(true);
+                let shared = !missed && self.writes_shared_text(m);
+                // MatchData offsets refer to the input. Preserve its bytes
+                // before changing the header visible through every alias.
+                let subject = if shared {
+                    let original = m.expressions.borrow_mut().fresh_copy(self.receiver.clone());
+                    let (saved, snapshot) = crate::predicate_values::snapshot(m, original)?;
+                    actions.push(snapshot);
+                    saved
+                } else { self.receiver.clone() };
+                let frame = &m.stack.last().ok_or("substitution frame")?.frame;
+                let home = m.state.object(frame)?.ivars.get("backref_owner")
+                    .cloned().ok_or("substitution lexical owner")?;
+                let backref = if missed { Value::Nil } else {
+                    crate::regexp_split::pending(m, &self.regexp, &subject, spans.clone())
+                };
+                m.state = m.state.write(&home, "backref", backref)?;
+                let value = if self.bang && missed { Value::Nil } else if shared {
+                    actions.push(crate::string_replace::write_shared_contents(m, &self.receiver, result)?);
+                    self.receiver.clone()
+                } else {
+                    let text = m.expressions.borrow_mut().fresh_copy(result.clone());
+                    if self.bang { m.replace_string_alias(&self.receiver, text.clone())?; }
+                    text
+                };
+                m.reload()?;
+                let frame = m.stack.last_mut().ok_or("substitution continuation")?;
+                frame.registers[destination] = if discard { Value::Nil } else { value };
+                frame.pc += 1;
+                return Ok(actions);
+            }
+        };
         match finish_substitution_result(
             m,
             &self.receiver,
             &self.regexp,
             self.bang,
-            self.aggregate.clone(),
+            aggregate,
             Some(self.encoding),
             destination,
         )? {
-            Some(Step::Continue) => Ok(()),
+            Some(Step::Continue) => Ok(actions),
             _ => Err("substitution continuation needs a match decision".into()),
         }
     }
@@ -1550,7 +1740,7 @@ pub(crate) fn substitute_first(
         receiver: receiver.clone(),
         regexp: regexp.clone(),
         bang,
-        aggregate,
+        output: SubstitutionOutput::Aggregate(aggregate),
         encoding,
         first_match: true,
     }));
@@ -1646,6 +1836,317 @@ pub fn substitute(
         },
         Types::BYTES,
     )))
+}
+
+fn first_text(arena: &mut expr::Expressions, value: &Value, spans: Value, replacement: Value, encoding: Encoding) -> Value {
+    let aggregate = arena.intern(Expr::FirstSubstitute {
+        value: value.clone(), spans, replacement: replacement.into(),
+    }, Types::ARRAY);
+    // The splice copies the tag of the subject, independently of the
+    // encoding of an ASCII-only block result.
+    let text = arena.intern(Expr::WireField {
+        value: aggregate, index: 0, kind: Scalar::Bytes { utf8: encoding == Encoding::Utf8 },
+    }, Types::BYTES);
+    if encoding == Encoding::Ascii { arena.encoded(text, encoding, Types::BYTES) } else { text }
+}
+
+/// The matcher has finished before entering the Ruby block. Only a normal
+/// return splices its result and restores the outer match.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BlockSubstitution {
+    pub(crate) block: Value,
+    subject: Value,
+    target: Option<Value>,
+    encoding: Encoding,
+    // Part of the continuation identity. A path that can mutate the
+    // target cannot rejoin a path still entitled to publish the edit.
+    invalidated: bool,
+    spans: Value,
+    home: Value,
+    data: Value,
+    bang: bool,
+}
+
+impl BlockSubstitution {
+    pub(crate) fn snapshot(&self) -> Option<crate::ids::ExprId> {
+        self.target.as_ref()?;
+        let Value::Dynamic { id, .. } = &self.subject else { return None };
+        Some(*id)
+    }
+
+    // A callback can freeze the receiver after the match. Ask for the
+    // branch while the block return is still schedulable. The actual
+    // FrozenError belongs to the caller, after the block has unwound.
+    pub(crate) fn return_test(&self, m: &Machine) -> Option<Value> {
+        if !self.bang || self.invalidated { return None; }
+        let target = self.target.as_ref().unwrap_or(&self.subject);
+        match crate::string_mutability::check_for_content_change(m, target) {
+            Err(Failure::Refine(test)) => Some(test),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn invalidate(&mut self, fresh_from: Option<crate::ids::ExprId>) {
+        let disjoint = self.snapshot().zip(fresh_from).is_some_and(|(saved, first)| first > saved);
+        self.invalidated |= self.target.is_some() && !disjoint;
+    }
+
+    pub(crate) fn visit(&self, visit: &mut impl FnMut(&Value) -> bool) -> bool {
+        visit(&self.block) && visit(&self.subject) && visit(&self.spans)
+            && visit(&self.home) && visit(&self.data) && self.target.as_ref().is_none_or(visit)
+    }
+
+    pub(crate) fn finish(self: Box<Self>, m: &mut Machine, value: Value,
+        emit: Option<&mut dyn FnMut(crate::runtime_hashes::Action)>,
+    ) -> Result<Value, Failure> {
+        if let Some(target) = &self.target {
+            if self.invalidated || m.resolve(target) != *target {
+                return Err("substitution block may modify its shared subject".into());
+            }
+        } else if m.resolve(&self.subject) != self.subject || shared_receiver(m, &self.subject) {
+            return Err("substitution block needs a stable subject".into());
+        }
+        let replacement = m.materialize(&value)?;
+        if expr::types(&replacement) != Some(Types::BYTES) {
+            return Err("substitution block needs a represented String".into());
+        }
+        if m.expressions.borrow().non_ascii_encoding(&replacement) != Some(self.encoding)
+            && !crate::branch_facts::ascii_content(m, &replacement) {
+            return Err("substitution block requires a compatible replacement encoding".into());
+        }
+        if self.bang {
+            crate::string_mutability::check_for_content_change(m, self.target.as_ref().unwrap_or(&self.subject))?;
+        }
+        let result = {
+            let mut arena = m.expressions.borrow_mut();
+            let text = first_text(&mut arena, &self.subject, self.spans, replacement, self.encoding);
+            arena.fresh_copy(text)
+        };
+        m.state = m.state.write(&self.home, "backref", self.data)?;
+        if let Some(target) = self.target {
+            let emit = emit.ok_or("shared substitution needs an ordered return edge")?;
+            emit(crate::string_replace::write_shared_contents(m, &target, &result)?);
+            return Ok(target);
+        }
+        if self.bang { m.replace_string_alias(&self.subject, result.clone())?; }
+        Ok(result)
+    }
+}
+
+// The byte transport maps each non-ASCII byte to one private-use
+// character. Only admit patterns for which that mapping preserves every
+// atom, boundary and capture. Exclude inline options, POSIX classes,
+// Unicode properties, case folding and numerical character escapes.
+fn byte_compatible_pattern(mut pattern: &[u8], flags: i64) -> bool {
+    if flags & !4 != 0 || !pattern.is_ascii() { return false; }
+    while let Some((&byte, tail)) = pattern.split_first() {
+        pattern = tail;
+        match byte {
+            b'\\' => {
+                let Some((&escape, tail)) = pattern.split_first() else { return false };
+                if escape.is_ascii_alphanumeric() && !b"nrtfvdswDSWAZz".contains(&escape) {
+                    return false;
+                }
+                pattern = tail;
+            }
+            b'(' if tail.starts_with(b"?") => {
+                // Interpolating an unfixed pattern can add a scoped reset
+                // of Ruby's default flags. No case-insensitive scope here.
+                if ![b"?:".as_slice(), b"?!", b"?=", b"?-mix:", b"?m-ix:"]
+                    .iter().any(|prefix| tail.starts_with(prefix)) { return false; }
+            }
+            b'[' if tail.first().is_some_and(|b| b":.=".contains(b)) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// A single Host operation scans the original subject. Ruby owns the
+/// mutation, the nil result on a miss, and the lexical backreference.
+pub(crate) fn replace_text(
+    m: &mut Machine, receiver: &Value, name: &str, args: &[Value], block: &Value,
+    implicit: bool, destination: usize,
+) -> Result<Option<Step>, Failure> {
+    let callback = matches!(block, Value::Block { .. }) && matches!(name, "sub" | "sub!") && args.len() == 1;
+    if !matches!(name, "gsub" | "gsub!" | "sub" | "sub!") || (*block != Value::Nil && !callback)
+        || expr::types(receiver) != Some(Types::BYTES)
+    { return Ok(None); }
+    let (regexp, template) = match args {
+        [regexp] if callback => (regexp, None),
+        [regexp, replacement] => (regexp, Some(replacement)),
+        _ => return Ok(None),
+    };
+    let first = matches!(name, "sub" | "sub!");
+    let encoding = if m.expressions.borrow().encoding(receiver) == Some(Encoding::Utf8)
+        || crate::branch_facts::known(m, &crate::string_encoding::is_encoding(m, receiver, Encoding::Utf8)) == Some(true)
+    {
+        Encoding::Utf8
+    } else {
+        if let Some(replacement) = template {
+            if !m.expressions.borrow().literal_bytes(replacement)
+                .is_some_and(|s| s.is_ascii()) { return Ok(None); }
+        }
+        // Reject known incompatible patterns in the compiler. Dynamically
+        // interpolated patterns are checked by the byte matcher itself.
+        let literal = substitution_regexp(m, regexp)?;
+        if literal.is_none() && !matches!(regexp, Value::Local(_) | Value::Dynamic { types: Types::INSTANCE, .. }) {
+            return Ok(None);
+        }
+        match crate::string_encoding::resolve_mode(m, receiver) {
+            Ok(Encoding::Utf8) => Encoding::Utf8,
+            Ok(mode) if literal.as_ref().is_none_or(|(bytes, flags)| byte_compatible_pattern(bytes, *flags)) => mode,
+            Ok(_) => return Ok(None),
+            Err(step) => return Ok(Some(step)),
+        }
+    };
+    if expr::types(regexp) == Some(Types::INSTANCE.union(Types::NIL)) {
+        return Ok(Some(Step::Refine { value: regexp.clone(), nil_test: true }));
+    }
+    if regexp.nil_known() == Some(true) {
+        verify_table_substitution(m, name, implicit)?;
+        verify(m, "NilClass", "__to_str", false)?;
+        if name.ends_with('!') { crate::string_mutability::check_for_content_change(m, receiver)?; }
+        return crate::native_error_messages::nil_to_str(m);
+    }
+    let (pattern, flags) = if let Some((source, flags)) = substitution_regexp(m, regexp)? {
+        if std::str::from_utf8(&source).is_err() { return Ok(None); }
+        (Value::Bytes(source.into()), Value::int(flags))
+    } else {
+        // Interpolated patterns may be local instances or references read
+        // from a collection. Both have passed the Regexp constructor.
+        use crate::arrays::objects::live;
+        let (source, flags) = match regexp {
+            Value::Dynamic { types: Types::INSTANCE, .. } if live::class(m, regexp)? == "Regexp" => (
+                live::borrowed_field(m, regexp, "@source")?,
+                live::borrowed_field(m, regexp, "@options")?,
+            ),
+            Value::Local(_) => {
+                let object = m.state.object(regexp)?;
+                if object.class != "Regexp" || object.kind != "Instance"
+                    || object.site.contains_key(crate::class_objects::SINGLETON_SLOT) { return Ok(None); }
+                let (Some(source), Some(flags)) = (object.ivars.get("@source"), object.ivars.get("@options"))
+                    else { return Ok(None) };
+                (m.resolve(source), m.resolve(flags))
+            }
+            _ => return Ok(None),
+        };
+        // The pattern source crosses exactly the same byte interface as
+        // Regexp#initialize and #__search. Host metadata and replacement
+        // both decode it strictly. A lost Ruby encoding tag on a frozen
+        // source does not change the encoding of the subject or the match.
+        if expr::types(&source) != Some(Types::BYTES) { return Ok(None); }
+        if let Some(step) = crate::string_encoding::validate_bytes(m, &source)? {
+            return Ok(Some(step));
+        }
+        (source, flags)
+    };
+    // Search checks runtime options. The byte replacement service
+    // likewise checks both the source and the options before matching.
+    match flags.small() {
+        Ok(bits) if bits & !23 == 0 => {}
+        Err(_) if (first || encoding != Encoding::Utf8) && expr::types(&flags) == Some(Types::INT) => {}
+        _ => return Ok(None),
+    }
+    if let Some(replacement) = template {
+        let Some((text, mode)) = m.expressions.borrow().literal_content(replacement) else { return Ok(None) };
+        if !text.is_ascii() && (mode != Encoding::Utf8 || std::str::from_utf8(&text).is_err()) { return Ok(None); }
+        if first && encoding == Encoding::Utf8 && text.contains(&b'\\') { return Ok(None); }
+        // A bad name is a conditional IndexError (only raised on a hit).
+        // Admit named templates only with a verified capture table.
+        if text.windows(3).any(|token| token == br"\k<") {
+            let Value::Bytes(source) = &pattern else { return Ok(None) };
+            let Some(meta) = known_metadata(m, source.as_ref().clone(), flags.small()?).filter(|meta| meta.check.is_none())
+                else { return Ok(None) };
+            let mut rest = text.as_slice();
+            while let Some(i) = rest.iter().position(|&b| b == b'\\') {
+                rest = &rest[i + 1..];
+                if let Some(name) = rest.strip_prefix(b"k<") {
+                    let Some(end) = name.iter().position(|&b| b == b'>') else { return Ok(None) };
+                    if !meta.groups.contains_key(&name[..end]) { return Ok(None); }
+                    rest = &name[end + 1..];
+                } else if !rest.is_empty() { rest = &rest[1..]; }
+            }
+        }
+        verify_replacement(m)?;
+    } else {
+        verify(m, "String", "dup", false)?;
+        verify(m, "String", "__core_block_given", true)?;
+    }
+    verify_table_substitution(m, name, implicit)?;
+    let bang = name.ends_with('!');
+    if bang && shared_receiver(m, receiver) {
+        crate::string_mutability::check_for_content_change(m, receiver)?;
+    } else {
+        verify_substitution_receiver(m, receiver, bang)?;
+    }
+    if let Some(step) = crate::string_encoding::validate_bytes(m, receiver)? {
+        return Ok(Some(step));
+    }
+    if first && (encoding == Encoding::Utf8 || callback) {
+        // Search once and use the full capture vector for $~. The existing
+        // first-substitution primitive splices bytes around capture zero.
+        let search = if encoding == Encoding::Utf8 { "__wit_search" } else { "__wit_search_bytes" };
+        let capture_origin = if callback {
+            // A byte-compatible matcher consumes exactly the bytes specified
+            // by each atom. Unrecognized groups have no alphabet proof.
+            m.expressions.borrow().literal_bytes(&pattern).zip(flags.small().ok())
+                .and_then(|(bytes, flags)| {
+                    if !byte_compatible_pattern(&bytes, flags) { return None; }
+                    let groups = crate::regexp_metadata::parse(&bytes, flags)?.capture_bodies?;
+                    crate::regexp_capture_bytes::groups(&bytes, flags, groups)
+                })
+                .map(|groups| Rc::new((receiver.clone(), groups)))
+        } else { None };
+        let mut call = crate::host::prepare(
+            m, &Value::Class("Host::Regexp".into()), search,
+            &[pattern, flags, receiver.clone(), Value::int(0)],
+            true, &Value::Nil, destination,
+        )?.ok_or("Regexp search primitive missing")?;
+        let mut arena = m.expressions.borrow_mut();
+        let spans = arena.fresh(Expr::SpanPairs {
+            value: call.result.clone(), captureless: false, capture_origin, capture_alphabets: None,
+        }, Types::ARRAY.union(Types::NIL));
+        let output = if let Some(replacement) = template {
+            let result = first_text(&mut arena, receiver, spans.clone(), replacement.clone(), encoding);
+            SubstitutionOutput::Text { result, spans: spans.clone() }
+        } else {
+            SubstitutionOutput::Block(block.clone())
+        };
+        call.result = spans.clone();
+        call.substitution = Some(Box::new(HostSubstitution {
+            test: spans.clone(), receiver: receiver.clone(), regexp: regexp.clone(), bang,
+            output,
+            encoding, first_match: true,
+        }));
+        return Ok(Some(Step::Host(call)));
+    }
+    let replacement = template.ok_or("Regexp replacement needs a template")?;
+    let mut arguments = vec![pattern, flags, receiver.clone(), replacement.clone()];
+    let operation = if encoding == Encoding::Utf8 {
+        "__wit_replace"
+    } else {
+        arguments.push(Value::Bool(first));
+        "__wit_replace_bytes"
+    };
+    let mut call = crate::host::prepare(
+        m, &Value::Class("Host::Regexp".into()), operation, &arguments,
+        true, &Value::Nil, destination,
+    )?.ok_or("Regexp replacement primitive missing")?;
+    let [output, last] = call.outputs.as_slice() else { return Err("Regexp replacement result layout changed".into()) };
+    let spans = m.expressions.borrow_mut().fresh(Expr::SpanPairs {
+        value: last.value.clone(), captureless: false, capture_origin: None, capture_alphabets: None,
+    }, Types::ARRAY.union(Types::NIL));
+    let result = if encoding == Encoding::Ascii {
+        m.expressions.borrow_mut().encoded(output.value.clone(), encoding, Types::BYTES)
+    } else { output.value.clone() };
+    call.result = result.clone();
+    call.substitution = Some(Box::new(HostSubstitution {
+        test: spans.clone(), receiver: receiver.clone(), regexp: regexp.clone(), bang,
+        output: SubstitutionOutput::Text { result, spans },
+        encoding, first_match: false,
+    }));
+    Ok(Some(Step::Host(call)))
 }
 
 /// Finite binary patterns with source-known String or Hash replacements.
@@ -2049,7 +2550,7 @@ pub(crate) fn verify_replacement(m: &mut Machine) -> Result<(), Failure> {
 
 pub(crate) fn verify_table_substitution(m: &mut Machine, name: &str, implicit: bool) -> Result<(), Failure> {
     verify(m, "String", name, implicit)?;
-    if name == "gsub!" {
+    if matches!(name, "gsub!" | "sub!") {
         verify(m, "String", "__core_string_mutable", true)?;
         verify(m, "String", "__core_string_replace", true)?;
     }
@@ -2139,10 +2640,17 @@ fn literal_table_substitute(
     let aggregate = substitution_aggregate(m, receiver, table);
     let (_, test) = substitution_start(m, &aggregate);
     call.substitution = Some(Box::new(HostSubstitution {
-        test, receiver: receiver.clone(), regexp, bang, aggregate,
+        test, receiver: receiver.clone(), regexp, bang, output: SubstitutionOutput::Aggregate(aggregate),
         encoding: Encoding::Binary, first_match: false,
     }));
     Ok(Some(Step::Host(call)))
+}
+
+fn shared_receiver(m: &Machine, receiver: &Value) -> bool {
+    // Use the same identity check when selecting the write path as
+    // replace_string_alias uses when committing a private replacement.
+    // In particular an iterator parameter still belongs to its Array.
+    crate::string_mutability::shared(m, receiver)
 }
 
 pub(crate) fn verify_substitution_receiver(m: &Machine, receiver: &Value, bang: bool) -> Result<(), Failure> {
@@ -2151,7 +2659,7 @@ pub(crate) fn verify_substitution_receiver(m: &Machine, receiver: &Value, bang: 
             return Err("gsub! requires represented String identity".into());
         }
         crate::string_mutability::check_frozen(m, receiver)?;
-        if m.state.escaped_bytes.contains(receiver) || m.expressions.borrow().shared_string(receiver, 64) {
+        if shared_receiver(m, receiver) {
             return Err("gsub! after String escape needs shared identity".into());
         }
     }
@@ -2169,7 +2677,7 @@ fn bulk_substitution(
     let (_, test) = substitution_start(m, &aggregate);
     call.substitution = Some(Box::new(HostSubstitution {
         test, receiver: receiver.clone(), regexp: regexp.clone(), bang,
-        aggregate, encoding: Encoding::Binary, first_match: false,
+        output: SubstitutionOutput::Aggregate(aggregate), encoding: Encoding::Binary, first_match: false,
     }));
     Ok(Some(Step::Host(call)))
 }
@@ -2191,8 +2699,13 @@ pub(crate) fn finish_substitution(
 }
 
 fn substitution_aggregate(m: &Machine, receiver: &Value, table: Vec<u8>) -> Value {
+    table_aggregate(m, receiver, table, false)
+}
+
+pub(crate) fn table_aggregate(m: &Machine, receiver: &Value, table: Vec<u8>, line_start: bool) -> Value {
     m.expressions.borrow_mut().intern(
         Expr::TableSubstitute {
+            line_start,
             value: receiver.clone(),
             table: Value::Bytes(table.into()),
         },

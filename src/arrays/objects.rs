@@ -1,9 +1,12 @@
 //! Runtime-length maps whose elements have a fixed private object graph.
 //! Indexed reads rebuild the identities lazily. Ordered loops use reference
 //! storage. All aliases of an Array share one cache across this transition.
+pub(crate) mod field_versions;
 pub(crate) mod live;
+pub(crate) mod tree;
 pub(super) mod positions;
 use super::*;
+use crate::expr::FieldKey;
 use std::{collections::BTreeMap, rc::Rc};
 
 pub(crate) const KIND: &str = "object_rows";
@@ -12,6 +15,13 @@ const INDEX_WRITE: &str = "each_index modifies a mapped object";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Layout {
     objects: Vec<Object>,
+    producers: BTreeSet<(u64, usize)>,
+    variants: tree::Variants,
+    array_fields: BTreeMap<String, Types>,
+    hash_fields: tree::HashFields,
+    string_maps: BTreeSet<String>,
+    collectors: tree::Collectors,
+    symbol_fields: tree::SymbolFields,
     // A single, non-null column can stand in for the entire object graph
     // regardless of which positions Ruby later observes.
     column: Option<(Types, Option<Encoding>)>,
@@ -28,10 +38,25 @@ struct Object {
 enum Field {
     Link(usize),
     Constant(Value),
-    Column { index: usize, ty: Types, encoding: Option<Encoding>, bound: Option<PureOp> },
+    // The optional source identifies the value produced by a pure
+    // projection. It is not an address on the object.
+    Column { key: FieldKey, source: Option<usize>, ty: Types, encoding: Option<Encoding>, bound: Option<PureOp> },
 }
 
 impl Layout {
+    pub(crate) fn projection(&self, member: usize, field: &FieldKey) -> Option<usize> {
+        self.objects.get(member)?.fields.iter().find_map(|(_, f)| match f {
+            Field::Column { key, source, .. } if key == field => *source,
+            _ => None,
+        })
+    }
+
+    fn same_contract(&self, other: &Self) -> bool {
+        self.objects == other.objects && self.column == other.column && self.variants == other.variants
+            && self.array_fields == other.array_fields && self.hash_fields == other.hash_fields
+            && self.string_maps == other.string_maps && self.collectors == other.collectors && self.symbol_fields == other.symbol_fields
+    }
+
     pub(super) fn scan_field(&self) -> Option<(&str, &str, Option<PureOp>)> {
         let [object] = self.objects.as_slice() else { return None };
         let [(name, Field::Column { bound, .. })] = object.fields.as_slice() else { return None };
@@ -86,14 +111,17 @@ impl Layout {
                             cells.push(value.clone());
                             cells.len() - 1
                         });
-                        Field::Column { index, ty, encoding: arena.encoding(value), bound }
+                        Field::Column {
+                            key: FieldKey::Projection { class: obj.class.as_str().into(), name: name.as_str().into() },
+                            source: Some(index), ty, encoding: arena.encoding(value), bound,
+                        }
                     }
                 };
                 fields.push((name.clone(), field));
             }
             nodes.push(Object { class: obj.class.clone(), frozen: state.frozen.contains(&id), fields });
         }
-        Some((Self { objects: nodes, column: None }, cells))
+        Some((Self { objects: nodes, producers: Default::default(), column: None, variants: Default::default(), array_fields: Default::default(), hash_fields: Default::default(), string_maps: Default::default(), collectors: Default::default(), symbol_fields: Default::default() }, cells))
     }
 
     fn element(&self, arena: &mut expr::Expressions, rows: &Value, index: &Value) -> Value {
@@ -115,7 +143,8 @@ impl Layout {
                 let item = match field {
                     Field::Link(id) => nodes[*id].clone(),
                     Field::Constant(constant) => constant.clone(),
-                    Field::Column { index, ty, encoding, bound } => {
+                    Field::Column { source: None, .. } => return Err("live object needs its original identity".into()),
+                    Field::Column { source: Some(index), ty, encoding, bound, .. } => {
                         let item = if self.column.is_some() {
                             row.clone()
                         } else {
@@ -444,7 +473,13 @@ mod tests {
         let (root, state) = State::default().allocate("Pair", "Instance", fields, vec![]);
         let (layout, items) = Layout::capture(&arena, 0, &state, root).unwrap();
         assert_eq!(items, vec![value]);
-        let fields = &layout.objects[0].fields;
-        assert_eq!(fields[0].1, fields[1].1);
+        // The input expression is shared, but a subsequent assignment
+        // to @a must not change the binding of @b.
+        let a = FieldKey::Projection { class: "Pair".into(), name: "@a".into() };
+        let b = FieldKey::Projection { class: "Pair".into(), name: "@b".into() };
+        assert_eq!(layout.projection(0, &a), Some(0));
+        assert_eq!(layout.projection(0, &b), Some(0));
+        assert_eq!(layout.projection(1, &a), None);
+        assert_ne!(layout.objects[0].fields[0].1, layout.objects[0].fields[1].1);
     }
 }

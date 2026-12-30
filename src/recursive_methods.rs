@@ -23,10 +23,15 @@ pub(crate) use callback_inputs::entry_key;
 pub(crate) mod partitions;
 pub(crate) mod restart;
 mod transitions;
+pub(crate) mod saved_fields;
 mod retry;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
+    // The owning loop may widen a row after an earlier recursive body
+    // was analyzed. The row id alone cannot certify that body's reads.
+    TreeArray(crate::arrays::objects::live::Shape, Rc<crate::arrays::objects::Layout>),
+    RuntimeInstance(crate::arrays::objects::live::Shape, Rc<crate::arrays::objects::Layout>),
     Bytes { types: Types, encoding: Encoding },
     ProjectedBytes { types: Types, encoding: Encoding, valid: bool },
     LiteralBytes { encoding: Encoding, bytes: Rc<Vec<u8>> },
@@ -54,7 +59,7 @@ pub(crate) enum Kind {
 
 impl Kind {
     pub(crate) fn collection(&self) -> bool {
-        matches!(self, Self::Params | Self::Heap(..) | Self::FreshHeap(..))
+        matches!(self, Self::Params | Self::Heap(..) | Self::FreshHeap(..) | Self::TreeArray(..))
     }
 
     pub(crate) fn bytes(&self) -> Option<Types> {
@@ -691,9 +696,10 @@ impl Function {
                 Kind::LiteralSymbol(_) => "literal_symbol",
                 Kind::LiteralClass(_) => "literal_class",
                 Kind::SavedArgument(_) => "saved_argument",
+                Kind::RuntimeInstance(..) => "runtime_instance",
                 Kind::InstanceArgument(_) => "instance_argument",
                 Kind::ExceptionClass(_) => "exception_class",
-                Kind::Heap(..) | Kind::FreshHeap(..) => "shared_heap",
+                Kind::Heap(..) | Kind::FreshHeap(..) | Kind::TreeArray(..) => "shared_heap",
                 Kind::Exception(_) => "shared_exception",
                 Kind::ExceptionArray(_) => "exception_array",
             }).collect::<Vec<_>>(),
@@ -1110,8 +1116,21 @@ fn admit_integer_constant<'a>(value: i64, previous: impl Iterator<Item = &'a Kin
     constants.len() < 4
 }
 
+// Passing a heap reference through a projected receiver is equivalent
+// to passing it directly. Its logical schema remains attached to the
+// formal, including when another argument aliases the same instance.
+fn runtime_instance(m: &Machine, value: &Value) -> Option<Kind> {
+    if expr::types(value) != Some(Types::INSTANCE) { return None; }
+    let arena = m.expressions.borrow();
+    let shape = crate::arrays::objects::live::shape(&arena, value)?;
+    Some(Kind::RuntimeInstance(shape, arena.object_rows.get(&shape.rows)?.clone()))
+}
+
 fn argument(m: &mut Machine, value: &Value, projected_slot: Option<(u64, usize)>) -> Result<(Kind, Value, Vec<Allocation>), Failure> {
     let mut value = m.resolve(value);
+    if let Some(kind) = runtime_instance(m, &value) {
+        return Ok((kind, value, vec![]));
+    }
     if crate::runtime_hashes::native_receiver(m, &value).is_some() {
         return heap_argument(m, &value);
     }
@@ -1163,7 +1182,8 @@ fn argument(m: &mut Machine, value: &Value, projected_slot: Option<(u64, usize)>
             Kind::Bytes { types, encoding }
         } else if let Some(valid) = runtime_encoding {
             Kind::BytesWithRuntimeEncoding { types, valid, non_binary: false }
-        } else if tracked && shared_heap_read {
+        } else if tracked && (shared_heap_read || matches!(&value, Value::Dynamic { id, .. }
+            if matches!(m.expressions.borrow().nodes[id.0 as usize], Expr::Parameter { .. }))) {
             // Keep the String's encoding when passing a shared heap read
             // to a native body that can inspect it.
             return Err(Failure::NeedSharedStringRetags);
@@ -1269,6 +1289,14 @@ pub(crate) fn projected_field(m: &Machine, input: &Value) -> Option<(Kind, Value
         }
         _ => value,
     };
+    if let Value::Dynamic { id, types: Types::ARRAY } = &value {
+        let arena = m.expressions.borrow();
+        if let Some(shape) = arena.instance_refs.get(id) {
+            let layout = arena.object_rows.get(&shape.rows)?.clone();
+            if arena.heap_regions(&value)?.whole.writes(Types::ARRAY) != Types::INSTANCE { return None; }
+            return Some((Kind::TreeArray(*shape, layout), value));
+        }
+    }
     if let Some(domains) = m.expressions.borrow().heap_regions(&value) {
         let types = expr::types(&value)?;
         if types.subset(crate::heap_regions::COLLECTIONS) {
@@ -1344,6 +1372,8 @@ fn formal(m: &Machine, kind: &Kind) -> (ExprId, Value) {
         Kind::ProjectedInt { types, .. } => *types,
         Kind::Bool | Kind::LiteralBool(_) => Types::BOOL,
         Kind::LiteralSymbol(_) | Kind::LiteralClass(_) | Kind::ExceptionClass(_) | Kind::SavedArgument(_) | Kind::InstanceArgument(_) => Types::NIL,
+        Kind::RuntimeInstance(..) => Types::INSTANCE,
+        Kind::TreeArray(..) => Types::ARRAY,
         Kind::Params => Types::QUERY_PARAMS,
         Kind::Heap(types, _) | Kind::FreshHeap(types, _) => *types,
         Kind::Exception(_) | Kind::ExceptionArray(_) => Types(0),
@@ -1354,6 +1384,13 @@ fn formal(m: &Machine, kind: &Kind) -> (ExprId, Value) {
         _ => Expr::Parameter { encoding, valid, pair: None, private_pair: false },
     };
     let value = arena.fresh(parameter, types);
+    if let Kind::TreeArray(shape, _) = kind {
+        crate::arrays::objects::live::bind(&mut arena, &value, *shape);
+        arena.set_heap_regions(&value, crate::heap_regions::Regions::writable_array(Types::INSTANCE));
+    }
+    if let Kind::RuntimeInstance(shape, _) = kind {
+        crate::arrays::objects::live::bind(&mut arena, &value, *shape);
+    }
     if matches!(kind, Kind::RetaggableBytes(_) | Kind::BorrowedText(_)) {
         // The formal borrows the caller's String header even on the discovery pass.
         // Recording it here lets a real mutation request a retag-aware replay.
@@ -1982,6 +2019,9 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
     if m.world.request_dispatch_changed {
         return Ok(None);
     }
+    if let Some(retry) = crate::arrays::objects::tree::Schema::recursive_input(m, call) {
+        return Err(retry);
+    }
     // Keep path provenance only long enough to see the actual argument of a
     // recursive call. The next pass receives source locations, never ExprIds.
     if let Some((id, site)) = m.last_collection_producer {
@@ -2042,6 +2082,171 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
             return Ok(Some(invocation));
         }
     }
+    // An instance-local recursive call can close over a checked projection
+    // of the receiver. Require the same read and exit contract as for any
+    // other projected body. Keep the inline outer call on its exact inputs.
+    let projected = call.block == Value::Nil && call.closure == Value::Nil
+        && call.keywords.iter().all(|(name, _)| matches!(name, Value::Symbol(_)))
+        && crate::control_context::active(&m.stack) == Value::Nil
+        && m.state.object(&call.receiver).is_ok_and(|o| o.kind == "Instance");
+    let mut reads = crate::projection_reads::ArgumentReads::new();
+    let mut pending = Vec::new();
+    if projected && (
+        m.source_loop.is_some() && m.stack.iter().any(|f| f.record.id == call.rid && f.receiver == call.receiver)
+        || !m.suspended_methods.is_empty() && m.native_frame.as_ref().and_then(|f| f.projection.as_ref()).is_some_and(|(f, p)|
+            f.is_root(&call.receiver) && p.graph.saved.as_ref().is_some_and(|saved| saved.record == call.rid))
+        || m.suspended_methods.iter().any(|(record, owner)| *record == call.rid
+            && m.world.owner(&call.receiver, &m.state).as_ref() == Ok(owner))
+    ) && saved_fields::Frame::capture(m, call).is_some() {
+        use crate::arrays::objects::tree::Schema;
+        for (pos, arg) in call.args.iter().enumerate() {
+            // A temporary passed directly as a constructor expression
+            // stays inline. Only share an inline block's argument if a
+            // captured local actually keeps the node between invocations.
+            if m.suspended_methods.is_empty() && !m.stack.iter().any(|frame|
+                m.register_liveness(frame).is_some_and(|live|
+                    frame.registers.iter().enumerate().any(|(i, v)| v == arg && live.captured.bit(i as u64))))
+            { continue; }
+            let Some((field, id, shape)) = Schema::local_children(m, &call.receiver, arg) else { continue };
+            if !m.state.runtime_arrays.contains_key(&id) {
+                let schema = Schema::same_layout(shape);
+                if m.source_loop.as_ref().is_none_or(|outer| id < outer.first_local)
+                    || m.iterator_local_start.is_some_and(|first| id < first)
+                { return Err(Failure::NeedTreePromotion(Value::Local(id), Box::new(schema))); }
+                for action in crate::host_each::Changes::tree(id, schema).prepare_collections(m)? {
+                    let Action::Materialize { allocations } = action else {
+                        return Err("recursive child array has non-local inputs".into());
+                    };
+                    pending.extend(allocations);
+                }
+            }
+            reads.entry(pos).or_default().insert(vec![field]);
+        }
+    }
+    if projected && (!reads.is_empty() || (call.args.iter().any(|value| expr::types(value) == Some(Types::INSTANCE))
+        && discover(m, call)))
+    {
+        // A recursive group is solved after the calls creating its
+        // specializations have returned. A read discovered on a local
+        // argument of an inner call must follow that argument on replay,
+        // even when the entry itself received a runtime row.
+        if let Some(learned) = m.native_admission.borrow().fields.arguments(call.rid) {
+            for (pos, fields) in learned {
+                reads.entry(*pos).or_default().extend(fields.iter().cloned());
+            }
+        }
+        let mut paths: BTreeSet<_> = m.native_admission.borrow().fields.paths(call.rid).cloned().collect();
+        if let Some(record) = m.records.get(&call.rid) {
+            for row in record.instructions.iter().filter(|ins| ins.op == crate::opcode::Opcode::GetIvar) {
+                let field = &record.symbols[row.args[1] as usize];
+                // Only seed directly representable reads. A closure or other
+                // unprojectable object on a dead branch need not cross the
+                // boundary. A live read still raises NeedProjection below.
+                if m.state.object(&call.receiver)?.ivars.get(field)
+                    .is_none_or(|value| !matches!(value, Value::Block { .. }))
+                {
+                    paths.insert(vec![field.clone()]);
+                }
+            }
+        }
+        let saved = saved_fields::Frame::capture(m, call);
+        if let Some(frame) = &saved {
+            paths.retain(|path| !path.first().is_some_and(|name| frame.covers(name)));
+        }
+        // A demand for a later local argument of this method does not
+        // imply a borrow of the cursor at an entry receiving a stored row.
+        let cursor = saved.as_ref().filter(|_| reads.keys().any(|pos|
+            call.args.get(*pos).is_some_and(|arg| crate::projection_reads::instance(&m.state, arg))))
+            .and_then(|frame| frame.local_cursor(m, &call.receiver));
+        if let Some((_, scanner)) = &cursor {
+            pending.extend(crate::string_scanner::share_fields(m, scanner)?);
+        }
+        loop {
+            // Allocate receiver collectors once at the surrounding loop,
+            // including their initial prefix. Every recursive activation
+            // must append to the same Array.
+            if let Some(stop) = &m.source_loop {
+                for key in paths.iter().filter_map(|p| p.first()) {
+                    if let Some(Value::Local(id)) = m.state.object(&call.receiver)?.ivars.get(key) {
+                        if *id < stop.first_local
+                            && !m.state.runtime_arrays.contains_key(id) && !m.state.frozen.contains(id)
+                            && !m.state.escaped_arrays.contains(id) && m.state.heap.get(id).is_some_and(|o|
+                            o.kind == "Array" && o.class == "Array" && o.ivars.is_empty() && o.site.is_empty()
+                                && o.data.iter().all(|v| expr::types(&m.resolve(v)).is_some_and(|t|
+                                    t.subset(Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL))))) {
+                            return Err(Failure::NeedArrayPromotion(*id));
+                        }
+                    }
+                }
+            }
+            // A nested method may borrow a scanner directly without
+            // saving it on the receiver stack. Forward the cursor and
+            // its shared cells, never a copy of its position. Only one
+            // direct field may name this scanner in the projection.
+            let mut cursors = BTreeMap::new();
+            for name in paths.iter().filter_map(|path| path.first()) {
+                let Some(value) = m.state.object(&call.receiver)?.ivars.get(name) else { continue };
+                if let Ok(object) = m.state.object(value) {
+                    if object.kind != "StringScanner" { continue; }
+                    if object.ivars.values().any(|v| request_environment::shared(v).is_none()) {
+                        let id = value.local()?;
+                        if m.source_loop.as_ref().is_some_and(|stop| id < stop.first_local) {
+                            return Err(Failure::NeedCursorPromotion(id));
+                        }
+                        continue;
+                    }
+                    cursors.insert(name.clone(), value.clone());
+                }
+            }
+            if let Some((name, scanner)) = &cursor { cursors.insert(name.clone(), scanner.clone()); }
+            let mut ids = BTreeSet::new();
+            for scanner in cursors.values() {
+                if !ids.insert(scanner.local()?) || call.args.contains(scanner) {
+                    return Err("recursive cursor has multiple projection roots".into());
+                }
+            }
+            let ordinary = paths.iter().filter(|p| !p.first().is_some_and(|name| cursors.contains_key(name)));
+            let Some((mut graph, mut fields)) = crate::projection_reads::Graph::recursive(
+                &m.state, &call.receiver, ordinary, &call.args, &reads, |value| {
+                    let actual = m.resolve(value);
+                    runtime_instance(m, &actual).map(|kind| (kind, actual))
+                        .or_else(|| projected_field(m, value))
+                },
+            ) else {
+                return Err(format!("recursive receiver needs represented fields {paths:?}").into());
+            };
+            graph.saved = saved.clone();
+            if !cursors.is_empty() {
+                crate::string_scanner::forget_matches(m);
+                for (name, scanner) in &cursors { graph.add_cursor(m, name, scanner, &mut fields)?; }
+            }
+            let projection = Projection { graph,
+                keywords: call.keywords.iter().map(|(name, _)| name.clone()).collect(),
+                class: m.state.object(&call.receiver)?.class.clone(),
+                field: None, object_inputs: false, environment_argument: false };
+            match invoke_with(m, call, Target::RecursiveProjection(projection, fields)) {
+                Ok(Some(mut invocation)) if !pending.is_empty() => {
+                    let Some(Action::NativeCall { allocations, .. }) = &mut invocation.action else {
+                        return Err("missing recursive cursor invocation".into());
+                    };
+                    allocations.splice(0..0, pending);
+                    return Ok(Some(invocation));
+                }
+                Ok(None) if !pending.is_empty() => return Err("cursor projection was not admitted".into()),
+                Err(Failure::NeedProjection(demand)) if demand.record == call.rid && !demand.writable
+                    && demand.argument.is_some_and(|pos| reads.entry(pos).or_default().insert(demand.path.clone())) =>
+                {
+                    m.native_admission.borrow_mut().learn_binding(&demand)?;
+                }
+                Err(Failure::NeedProjection(demand)) if demand.record == call.rid && !demand.writable
+                    && demand.argument.is_none() && paths.insert(demand.path.clone()) =>
+                {
+                    m.native_admission.borrow_mut().learn_binding(&demand)?;
+                }
+                result => return result,
+            }
+        }
+    }
     if !independent(m, call)
         && !(independent_source(m, call)
             && call.args.iter().any(crate::native_arguments::exception))
@@ -2052,12 +2257,14 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
     // collections and still see exact collections at its other entry sites.
     // Inline an initial call on such a collection so downstream code keeps
     // the known shape. A cycle still goes through native admission.
-    if discovered(m, call.rid) && !direct_self_call(m, call)
+    if (discovered(m, call.rid) || direct_self_call(m, call))
         && !m.stack.iter().any(|frame| frame.record.id == call.rid)
         && !m.suspended_methods.iter().any(|(record, _)| *record == call.rid)
         && call.args.iter().any(|value| {
             let Value::Local(id) = m.resolve(value) else { return false; };
-            m.state.heap.get(&id).is_some_and(|object| object.kind == object.class && match object.kind.as_str() {
+            m.state.heap.get(&id).is_some_and(|object| object.kind == "Instance"
+                && object.ivars.values().any(|v| v.local().ok().is_some_and(|child| m.state.runtime_arrays.contains_key(&child)))
+                || !direct_self_call(m, call) && object.kind == object.class && match object.kind.as_str() {
                 "Hash" => !m.state.runtime_hashes.contains_key(&id),
                 "Array" => !m.state.runtime_arrays.contains_key(&id) && !m.state.escaped_arrays.contains(&id),
                 _ => false,
@@ -2079,6 +2286,7 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
 #[derive(Clone)]
 enum Target {
     Recursive,
+    RecursiveProjection(Projection, Vec<Value>),
     Instance(Projection, Binding, Kind, Value, Vec<Value>),
     LearnedEnvironment(EnvironmentCall),
     ProjectedEnvironment(Projection, EnvironmentCall, Vec<Value>, Vec<crate::projection_reads::inputs::Fresh>),
@@ -2148,7 +2356,8 @@ fn invoke_with_encoding(
     m: &mut Machine, call: &Call, target: Target, runtime_exception_encoding: bool, sharing: ExceptionSharing,
 ) -> Result<Option<Invocation>, Failure> {
     let active = crate::control_context::active(&m.stack);
-    let recursive = matches!(target, Target::Recursive);
+    let recursive_projection = matches!(target, Target::RecursiveProjection(..));
+    let recursive = matches!(target, Target::Recursive) || recursive_projection;
     let projected_environment = matches!(target, Target::ProjectedEnvironment(..));
     let exception_arguments = call.args.iter().enumerate().any(|(index, value)|
         crate::native_arguments::exception(value)
@@ -2192,6 +2401,10 @@ fn invoke_with_encoding(
             (None, None, vec![(kind, value)], None),
         Target::ValueProducer(arguments) => (None, None, arguments, None),
         Target::LearnedEnvironment(request) => (None, None, vec![], Some(request)),
+        Target::RecursiveProjection(projection, fields) => {
+            field_arguments = fields;
+            (Some(projection), None, vec![], None)
+        }
         Target::Recursive => (None, None, vec![], None),
     };
     let mut kinds = Vec::new();
@@ -2210,7 +2423,9 @@ fn invoke_with_encoding(
     let mut exception_pointers = Vec::new();
     let mut caller_cause = None;
     let mut store_shape = None;
-    for (index, value) in call.args.iter().filter(|_| !environment || projected_environment && !implicit_environment).enumerate() {
+    let positional = call.args.iter().filter(|_| !environment || projected_environment && !implicit_environment);
+    let keywords = call.keywords.iter().filter(|_| recursive_projection).map(|(_, value)| value);
+    for (index, value) in positional.chain(keywords).enumerate() {
         let tuple = projected_environment.then(|| exception_array(m, &call.args, index)).flatten().cloned();
         if let Some(error) = tuple.as_ref().or_else(|| crate::native_arguments::exception(value).then_some(value)) {
             let keep_codes = sharing == ExceptionSharing::KnownCases && tuple.is_some();
@@ -2382,7 +2597,7 @@ fn invoke_with_encoding(
         excluded_objects.extend(
             m.state.aliases.keys()
                 .filter(|key| matches!(key, Value::Saved(id) if m.world.objects[id]["frozen"] != true
-                    && !((environment || string_producer) && m.saved_unchanged(*id))))
+                    && !((environment || string_producer || recursive_projection) && m.saved_unchanged(*id))))
                 .cloned(),
         );
     }
@@ -2412,6 +2627,7 @@ fn invoke_with_encoding(
                     formal.class == actual.class && formal.field == actual.field
                     && formal.object_inputs == actual.object_inputs
                     && formal.environment_argument == actual.environment_argument
+                    && formal.keywords == actual.keywords
                     && formal.graph.accepts_cells(&actual.graph, m, &args[field_inputs.clone()], |slot, domain| {
                         f.parameters.get(field_inputs.start + slot).is_some_and(|&id| f.cell_demands.permits(id, domain))
                     })))
@@ -2438,6 +2654,29 @@ fn invoke_with_encoding(
             || f.body.is_some() && f.snapshot_reads.permits(&f.excluded_objects, &excluded_objects);
         let found = first.into_iter().chain(matches)
             .find(|f| accepts_snapshot(f)).map(|f| f.id);
+        // A completed body receiving just one tree cannot compare it
+        // with another input tree. Independent allocations of that exact
+        // layout can share code. Recursive backedges still match by id.
+        let found = found.or_else(|| {
+            if !recursive_projection || registry.solving { return None; }
+            let mut rows = kinds.iter().enumerate().filter_map(|(i, kind)| match kind {
+                Kind::RuntimeInstance(shape, layout) => Some((i, shape, layout)),
+                _ => None,
+            });
+            let (slot, shape, layout) = rows.next()?;
+            if rows.next().is_some() { return None; }
+            let arena = m.expressions.borrow();
+            let collector = |row: ExprId| matches!(arena.nodes.get(row.0 as usize),
+                Some(Expr::CollectionSlot { values: Some(Types::INSTANCE), .. }));
+            if !collector(shape.rows) { return None; }
+            registry.functions.iter().find(|f| {
+                f.body.is_some() && f.kinds.len() == kinds.len() && compatible(f) && accepts_snapshot(f)
+                    && matches!(&f.kinds[slot], Kind::RuntimeInstance(other, prior)
+                        if other.member == shape.member && prior == layout && collector(other.rows)
+                            && arena.object_rows.get(&other.rows) == Some(prior))
+                    && f.kinds[..slot] == kinds[..slot] && f.kinds[slot + 1..] == kinds[slot + 1..]
+            }).map(|f| f.id)
+        });
         let found = found.or_else(|| {
             if !projected_environment || !exception_arguments {
                 return None;
@@ -2652,6 +2891,12 @@ fn invoke_with_encoding(
     };
     if needs_build && !attempt.as_ref().is_some_and(|(_, start, _)| retry::restore(m, id, *start)) {
         if let Err(error) = build(m, id) {
+            if matches!(error, Failure::NeedTreePromotion(..) | Failure::NeedArrayPromotion(_) | Failure::NeedCursorPromotion(_) | Failure::NeedHashPromotion(_)) {
+                // The enclosing loop may retry with a broader layout without
+                // restarting this pass. Discard the unfinished call graph.
+                m.recursive_methods.borrow_mut().functions.truncate(id);
+                return Err(error);
+            }
             if environment && matches!(error, Failure::Budget(_)) {
                 let registry = m.recursive_methods.borrow();
                 let function = &registry.functions[id];
@@ -2707,6 +2952,7 @@ fn invoke_with_encoding(
                 // Keep this signature inline. A different cell domain or
                 // argument shape gets its own proof.
                 if !dependency_demand || shared_early_exception || bound_tags {
+                    if recursive_projection { return Err(error); }
                     registry.rejected_projections.push(signature);
                     return Ok(None);
                 }
@@ -2820,7 +3066,7 @@ fn invoke_with_encoding(
     }
     if writes.arrays {
         crate::array_facts::after_native_call(&mut m.array_facts, &m.expressions.borrow(),
-            &m.recursive_methods.borrow().functions, id, &args);
+            &m.recursive_methods.borrow().functions, id, &args, writes.fields);
     }
     if binding.is_none() && !summary.keeps_string_arguments_private {
         let registry = m.recursive_methods.borrow();
@@ -2835,6 +3081,10 @@ fn invoke_with_encoding(
                 m.state.escaped_bytes.insert(value.clone());
             }
         }
+    }
+    if recursive_projection {
+        m.forget_array_reads();
+        m.iterator_hash_reads.clear();
     }
     let normal_binding_writes = m.recursive_methods.borrow().functions[id].binding_postconditions.bind(&m.expressions.borrow(), &args);
     let normal_hash_writes = m.recursive_methods.borrow().functions[id].postconditions.bind(&args);
@@ -3509,9 +3759,14 @@ fn analyze_body(
     child.iterator_return = None;
     child.iterator_hash_source = None;
     child.hash_callback = false;
+    child.array_hash_collector = false;
     child.effects.clear();
     child.outer_homes.clear();
     child.types.clear();
+    // Native formals have their own allocation and control-flow scope.
+    // Neither the caller's backedge nor its local numbers are valid here.
+    child.source_loop = None;
+    child.iterator_local_start = None;
     child.state = Default::default();
     // A literal specialization still receives the original Ruby object. Its
     // bytes are known at entry until an ordered effect can change them.
@@ -3562,6 +3817,14 @@ fn analyze_body(
         child.state.forbidden_saved_reads.insert(receiver.clone());
         receiver
     } else if let Some(projection) = &f.projection {
+        // The scanner already holds its subject in the caller. A nested
+        // call passing the same cursor cannot be its first escape, even
+        // when the call exits through an exception.
+        for (slot, value) in f.arguments[projection_offset..].iter().enumerate() {
+            if projection.graph.cursor_parameter(slot) && expr::types(value) == Some(Types::BYTES) {
+                child.state.escaped_bytes.insert(value.clone());
+            }
+        }
         let (receiver, formal) = projection.graph.bind(
             &mut child.state, f.rid, id, &f.arguments[projection_offset..],
         );
@@ -3618,6 +3881,10 @@ fn analyze_body(
         throw_targets: f.throw_targets.clone(),
         assignment: f.assignment.map(|prefix| (prefix, receiver.clone())),
     });
+    let keywords = if let Some(projection) = &f.projection {
+        let split = args.len().checked_sub(projection.keywords.len()).ok_or("native keyword arity")?;
+        projection.keywords.iter().cloned().zip(args.drain(split..)).collect()
+    } else { vec![] };
     child.enter_for(Call {
         rid: f.rid,
         receiver,
@@ -3625,7 +3892,7 @@ fn analyze_body(
         closure: Value::Nil,
         block: Value::Nil,
         entry: f.entry.clone(),
-        keywords: vec![],
+        keywords,
         destination: 0,
     }, reason)?;
     for value in &f.arguments {
@@ -3662,8 +3929,22 @@ fn analyze_body(
     }
     if !f.environment && f.projection.as_ref().is_some_and(|projection| !projection.graph.parameters.is_empty()) {
         let (hash, array) = crate::effect_properties::callback_writes(&plan.nodes);
-        if hash || array || crate::string_replace::nodes_may_write(&plan.nodes)
-            || plan.nodes.iter().any(crate::string_mutability::node_freezes)
+        // Ordinary projections copy their inputs and require read-only
+        // bodies. By-value numbers and booleans cannot alias the writable
+        // arrays passed by reference. The normal store checks enforce their domains
+        // and the native call invalidates the caller's read cache.
+        // A projected heap row and a cursor are already shared identities,
+        // including in a recursive method without a receiver save/restore.
+        let shared_arrays = f.projection.as_ref().is_some_and(|projection|
+            (projection.graph.saved.is_some() || projection.graph.parameters.iter().enumerate()
+                .any(|(index, k)| matches!(k, Kind::RuntimeInstance(..)) || projection.graph.cursor_parameter(index)))
+            && projection.graph.parameters.iter().enumerate().all(|(index, k)| projection.graph.cursor_parameter(index)
+                || matches!(k, Kind::TreeArray(..) | Kind::RuntimeInstance(..) | Kind::ProjectedInt { .. } | Kind::Bool)
+                || matches!(k, Kind::FreshHeap(Types::ARRAY, region)
+                if region.whole.writes(Types::ARRAY) != Types(0)
+                && region.whole.writes(Types::ARRAY).subset(Types::OPTIONAL_BYTES.union(Types::BOOL).union(Types::INT)))));
+        if !shared_arrays && (hash || array || crate::string_replace::nodes_may_write(&plan.nodes)
+            || plan.nodes.iter().any(crate::string_mutability::node_freezes))
         {
             return Err("native projection cannot mutate borrowed field inputs".into());
         }
@@ -3849,8 +4130,14 @@ fn analyze_body(
                         let Value::Error { class, message, identity, cause, .. } = error else {
                             return Err("recursive completion requires a represented exception".into());
                         };
+                        // At a text export, an uncaught raise becomes
+                        // TextResult(None). The saved frame proves this
+                        // for the entire caller chain and distinguishes
+                        // specializations with an intervening handler.
                         if exit.state.object(identity).is_ok_and(|object|
                             object.site.contains_key(crate::exceptions::ITERATOR_FIELDS))
+                            && !f.projection.as_ref().and_then(|p| p.graph.saved.as_ref())
+                                .is_some_and(|saved| saved.raises_terminate())
                         {
                             return Err("native exception result needs to preserve name and arguments".into());
                         }
@@ -4007,7 +4294,7 @@ fn writes_receiver(plan: &Plan, receiver: &Value) -> bool {
         Action::Write { hash, .. } | Action::Delete { hash, .. } | Action::ShiftHash { hash, .. }
         | Action::Clear { hash } | Action::Merge { hash, .. }
         | Action::FreezeCollection { value: hash } => hash == receiver,
-        Action::CompactArray { array, .. } => array == receiver,
+        Action::CompactArray { array, .. } | Action::ConcatArray { array, .. } => array == receiver,
         Action::NativeCall { receiver: Some(_), writes_receiver: true, args, .. } =>
             args.first() == Some(receiver),
         _ => false,
@@ -4379,7 +4666,7 @@ mod tests {
             &[vec!["@child".into(), "@absent".into()]], |_| None).unwrap();
         let (receiver, formal) = graph.bind(&mut m.state, 1, 0, &args);
         let nested = m.state.object(&receiver).unwrap().ivars["@child"].clone();
-        let projection = Projection { class: "Node".into(), graph, object_inputs: false, environment_argument: false, field: Some("@out".into()) };
+        let projection = Projection { keywords: vec![], class: "Node".into(), graph, object_inputs: false, environment_argument: false, field: Some("@out".into()) };
         m.native_frame = Some(Frame {
             function: 0, cell_demands: Default::default(), receiver: None, arguments: args,
             distinct_exception_roots: false, trace: Value::Nil, first_local: 0, first_expression: 0,
@@ -4466,7 +4753,7 @@ mod tests {
         let (graph, _) = crate::projection_reads::Graph::capture(
             &machine.state, &receiver, [], |_| None,
         ).unwrap();
-        let projection = Projection { class: "App".into(), graph, object_inputs: false, environment_argument: false, field: None };
+        let projection = Projection { keywords: vec![], class: "App".into(), graph, object_inputs: false, environment_argument: false, field: None };
         let shape = |class: &str| Shape::Concrete {
             class: class.into(), encoding: None, frozen: false, message: true, trace: true, cause: None,
         };

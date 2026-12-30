@@ -15,6 +15,7 @@ struct Slot {
     types: Types,
     encoding: Option<Encoding>,
     shared_string: bool,
+    instance: Option<crate::arrays::objects::live::Shape>,
     bounds: Option<(i64, i64)>,
     regions: Option<crate::heap_regions::Regions>,
     element: Option<(Types, Option<Encoding>)>,
@@ -56,8 +57,23 @@ pub(crate) fn represented_collection(arena: &expr::Expressions, value: &Value, t
     Some((regions, element))
 }
 
+// A closed tuple exposes only its elements. Reading its fixed index
+// cannot repeat a mutable lookup. Carry the instance pointer, never
+// reconstruct the object from its fields.
+fn stored_instance(arena: &expr::Expressions, value: &Value) -> Option<crate::arrays::objects::live::Shape> {
+    let Value::Dynamic { id, types: Types::INSTANCE } = value else { return None };
+    let shape = crate::arrays::objects::live::shape(arena, value)?;
+    match &arena.nodes[id.0 as usize] {
+        Expr::HandlerValue { .. } | Expr::CollectionSlot { .. } => Some(shape),
+        Expr::Apply { op: PureOp::ArrayAt, args } if arena.tuple_layouts.contains_key(&shape.rows)
+            && matches!(&args[..], [Value::Dynamic { id: rows, .. }, Value::Integer(_)]
+                if arena.instance_refs.get(rows) == Some(&shape)) => Some(shape),
+        _ => None,
+    }
+}
+
 pub(crate) fn stored_reference(arena: &expr::Expressions, value: &Value) -> bool {
-    stored_string(arena, value) || expr::types(value).is_some_and(|types|
+    stored_string(arena, value) || stored_instance(arena, value).is_some() || expr::types(value).is_some_and(|types|
         matches!(types, Types::ARRAY | Types::HASH) && represented_collection(arena, value, types).is_some())
 }
 
@@ -75,7 +91,7 @@ fn compatible_value(a: &Value, b: &Value, register: bool, allow_mixed: bool) -> 
     let (Some(a), Some(b)) = (expr::types(a), expr::types(b)) else { return false };
     let non_nil = Types(a.union(b).0 & !Types::NIL.0);
     matches!(non_nil, Types::BOOL | Types::INT)
-        || register && (matches!(non_nil, Types::BYTES | Types::ARRAY | Types::HASH)
+        || register && (matches!(non_nil, Types::BYTES | Types::ARRAY | Types::HASH | Types::INSTANCE)
             || allow_mixed && non_nil == MIXED_COLLECTION)
 }
 
@@ -134,11 +150,17 @@ impl Slot {
         })?;
         let non_nil = Types(types.0 & !Types::NIL.0);
         if !matches!(non_nil, Types::BOOL | Types::BYTES | Types::INT | Types::ARRAY | Types::HASH)
-            && !(allow_mixed && non_nil == MIXED_COLLECTION) {
+            && types != Types::INSTANCE && !(allow_mixed && non_nil == MIXED_COLLECTION) {
             return None;
         }
         let shared_string = non_nil == Types::BYTES && incoming.iter().zip(machines).all(|(value, m)|
             *value == Value::Nil || stored_string(&m.expressions.borrow(), value));
+        let instance = if types == Types::INSTANCE {
+            let arena = machines[0].expressions.borrow();
+            let shape = stored_instance(&arena, &incoming[0])?;
+            if !incoming.iter().all(|v| stored_instance(&arena, v) == Some(shape)) { return None; }
+            Some(shape)
+        } else { None };
         let mut encoding = None;
         let mut bounds: Option<(i64, i64)> = None;
         let mut regions: Option<crate::heap_regions::Regions> = None;
@@ -192,7 +214,7 @@ impl Slot {
             }
             carried.push(value);
         }
-        Some(Self { incoming: carried, types, encoding, shared_string, bounds, regions, element })
+        Some(Self { incoming: carried, types, encoding, shared_string, instance, bounds, regions, element })
     }
 }
 
@@ -423,6 +445,7 @@ fn merge_columns(machines: &[&Machine], edges: &[&Machine], incoming: &[&[Value]
     -> Option<(Machine, Vec<Action>, References)>
 {
     let mut merged = (*machines.first()?).clone();
+    merged.array_facts.fields = crate::arrays::objects::field_versions::Versions::merge(edges);
     if machines.len() < 2 { return None; }
     let mut slots: Vec<Slot> = Vec::new();
     let mut add_slot = |values: Vec<Value>| -> Option<Option<usize>> {
@@ -498,6 +521,7 @@ fn merge_columns(machines: &[&Machine], edges: &[&Machine], incoming: &[&[Value]
             shared_heap_read: slot.regions.is_some() || slot.shared_string,
             encoding: slot.encoding, modes: None, element: slot.element,
         }, slot.types);
+        if let Some(shape) = slot.instance { crate::arrays::objects::live::bind(&mut arena, &raw, shape); }
         if let Some(regions) = &slot.regions {
             arena.set_heap_regions(&raw, regions.clone());
         }

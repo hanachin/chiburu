@@ -192,6 +192,7 @@ fn string_primitive(
             | "__core_string_ascii?"
             | "__core_string_replace"
             | "__core_string_split_regexp"
+            | "__core_regexp_options"
             | "__core_string_succ_info"
     ) {
         return Err(format!("unsupported internal core operation: {operation}").into());
@@ -212,6 +213,28 @@ fn string_primitive(
         })));
     }
     let value = match (operation, args) {
+        // mrbc passes the literal modifiers of an interpolated regexp as
+        // a separate String. Its source can still depend on runtime input.
+        ("__core_regexp_options", []) => {
+            let bytes = m.expressions.borrow().literal_bytes(&receiver)
+                .ok_or("Regexp modifier string must be known at compile time")?;
+            let mut flags = 0;
+            for byte in bytes {
+                flags |= match byte {
+                    b'i' => 1,
+                    b'x' => 2,
+                    b'm' => 4,
+                    unknown => {
+                        let name = if unknown.is_ascii() { char::from(unknown).to_string() }
+                            else { format!("\\x{unknown:02X}") };
+                        return Err(Failure::Ruby(Value::error_with_message(
+                            "ArgumentError", Value::text(&format!("unknown regexp option: {name}")),
+                        )));
+                    }
+                };
+            }
+            Value::int(flags)
+        }
         ("__core_string_slice", [start, length])
             if [start, length].iter().all(|value| expr::types(value) == Some(Types::INT)) =>
         {

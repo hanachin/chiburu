@@ -84,7 +84,8 @@ fn effects(ins: &Instruction, count: usize, all: &BigUint) -> (BigUint, BigUint)
 fn capture_slots(
     records: &im_rc::HashMap<u64, Rc<Record>>,
     record: &Record,
-) -> Option<BigUint> {
+) -> Option<(BigUint, BigUint)> {
+    let mut assigned = BigUint::default();
     let mut keep = mask(record.nregs.min(1));
     let mut pending = vec![(record, 0)];
     let mut seen = HashSet::new();
@@ -122,6 +123,7 @@ fn capture_slots(
                         return None;
                     }
                     keep.set_bit(slot as u64, true);
+                    if ins.op == SetUpvar { assigned.set_bit(slot as u64, true); }
                 }
             }
         }
@@ -129,12 +131,13 @@ fn capture_slots(
             pending.push((records.get(child)?.as_ref(), depth + 1));
         }
     }
-    Some(keep)
+    Some((keep, assigned))
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Liveness {
     pub(crate) captured: BigUint,
+    pub(crate) assigned_by_child: BigUint,
     pub(crate) observations: std::cell::RefCell<std::collections::HashMap<(usize, usize), crate::continuation_demand::observations::Demand>>,
     pub(crate) stores: std::cell::OnceCell<crate::continuation_demand::Stores>,
     pub(crate) overwritten: Vec<Option<usize>>,
@@ -189,7 +192,7 @@ pub(crate) fn analyze(
         return None;
     }
     let all = mask(record.nregs);
-    let kept = capture_slots(records, record)?;
+    let (kept, assigned_by_child) = capture_slots(records, record)?;
     let effects: Vec<_> = record.instructions.iter()
         .map(|ins| effects(ins, record.nregs, &all))
         .collect();
@@ -214,7 +217,7 @@ pub(crate) fn analyze(
             let after = flow.unwind.iter().zip(&flow.exceptional).map(|(normal, exceptional)| {
                 &kept | &lexical | successors(&live, normal) | successors(&live, exceptional)
             }).collect();
-            return Some(Liveness { observations: Default::default(), stores: Default::default(), captured: kept, before: live, after, at_join,
+            return Some(Liveness { observations: Default::default(), stores: Default::default(), captured: kept, assigned_by_child, before: live, after, at_join,
                 overwritten: overwritten_fields(record, flow) });
         }
     }
@@ -239,8 +242,32 @@ pub(crate) fn clear_dead(registers: &mut [Value], live: &BigUint) -> bool {
     changed
 }
 
+// Capture liveness normally keeps a local at every PC. An iteration
+// can instead create a fresh object and then pass a block reading it.
+// Prove the incoming value dead on *all* paths, including a zero-trip
+// exit. A block created outside the loop could observe the old value
+// through a call. Inside, treat each block creation as a read. The
+// loop's ordinary exit projection still has to rule out escaping cells.
+fn overwritten_capture(record: &Record, flow: &Flow, header: usize, backedge: usize, slot: usize) -> bool {
+    if !record.catch_handlers.is_empty() || record.instructions.iter().enumerate().any(|(pc, row)| {
+        row.op == Lambda || row.op == Block && (!(header..backedge).contains(&pc)
+            || !matches!(record.instructions[pc + 1].op, SendBlock | SendSelfBlock))
+    }) { return false; }
+    let mut pending = vec![header];
+    let mut seen = HashSet::new();
+    while let Some(pc) = pending.pop() {
+        if pc >= record.instructions.len() || !seen.insert(pc) { continue; }
+        let row = &record.instructions[pc];
+        let (uses, defs) = operands(row, record.nregs);
+        if matches!(row.op, Block | Lambda) || uses.bit(slot as u64) { return false; }
+        if !defs.bit(slot as u64) { pending.extend(flow.unwind[pc].iter().copied()); }
+        pending.extend(flow.exceptional[pc].iter().copied());
+    }
+    true
+}
+
 pub(crate) fn loop_slots(
-    record: &Record, live: &BigUint, header: usize, backedge: usize,
+    record: &Record, flow: &Flow, live: &Liveness, header: usize, backedge: usize,
 ) -> Vec<usize> {
     let all = mask(record.nregs);
     let writes = record.instructions[header..backedge].iter().fold(BigUint::default(), |mut written, row| {
@@ -248,14 +275,42 @@ pub(crate) fn loop_slots(
         written
     });
     // Handler edges can read values that are dead on normal paths.
-    let carried = live & writes;
-    (1..record.nregs).filter(|slot| carried.bit(*slot as u64)).collect()
+    // A child block can assign a local without a store in this frame.
+    let carried = &live.at_join[header] & (writes | &live.assigned_by_child);
+    (1..record.nregs).filter(|&slot| carried.bit(slot as u64)
+        && (!live.captured.bit(slot as u64) || live.assigned_by_child.bit(slot as u64)
+            || !overwritten_capture(record, flow, header, backedge, slot))).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn capture_must_be_replaced_before_block_creation_and_on_every_read_path() {
+        let mut record: Record = serde_json::from_value(json!({
+            "id": 1, "nregs": 5, "ilen": 6, "symbols": ["each"],
+            "instructions": [
+                {"pc": 0, "op": "JMPIF", "args": [1, 4]},
+                {"pc": 1, "op": "MOVE", "args": [2, 1]},
+                {"pc": 2, "op": "BLOCK", "args": [4, 0]},
+                {"pc": 3, "op": "SENDB", "args": [3, 0, 0]},
+                {"pc": 4, "op": "JMP", "args": [-5]},
+                {"pc": 5, "op": "RETURN", "args": [1]}
+            ]
+        })).unwrap();
+        let dead = |r: &Record| overwritten_capture(r, &Flow::decode(r), 0, 4, 2);
+        assert!(dead(&record));
+        record.instructions[5].args = Rc::from([2]);
+        assert!(!dead(&record)); // exit before the first iteration
+        record.instructions[5].args = Rc::from([1]);
+        record.instructions[0].args = Rc::from([1, 1]);
+        assert!(!dead(&record)); // skip the assignment and invoke the block
+        record.instructions[0].args = Rc::from([1, 4]);
+        record.instructions[1].args = Rc::from([2, 2]);
+        assert!(!dead(&record)); // direct read before the write
+    }
 
     #[test]
     fn a_backward_jump_can_prove_a_store_but_a_cycle_cannot() {

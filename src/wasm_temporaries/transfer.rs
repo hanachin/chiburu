@@ -45,9 +45,13 @@ impl Window {
         let mut heap = None;
         let mut floor = None;
         let mut limits = None;
+        let mut text_entry = false;
         for field in fields {
             match field {
                 ModuleField::Global(g) => {
+                    // An externref entry spills its input via the allocator.
+                    // Its unused linear-input guard can already be pruned.
+                    text_entry |= g.id.is_some_and(|id| id.name() == "text_input");
                     let GlobalKind::Inline(init) = &mut g.kind else { continue };
                     let [I::i32_const(start)] = init.instrs.as_mut() else { continue };
                     match g.id.map(|id| id.name()) {
@@ -63,9 +67,9 @@ impl Window {
                 _ => {}
             }
         }
-        let (heap, floor, limits) = (heap?, floor?, limits?);
+        let (heap, limits) = (heap?, limits?);
         let base = *heap;
-        if base < 0 || *floor != base { return None; }
+        if base < 0 || floor.as_deref().map_or(!text_entry, |start| *start != base) { return None; }
         // Ordinary String pointers are eight-byte aligned. Bit 2 identifies
         // a view, so an odd number of words must not shift the allocator.
         let bytes = i32::try_from(words).ok()?.checked_mul(4)?;
@@ -74,7 +78,7 @@ impl Window {
         if limits.max.is_some_and(|max| pages > max) { return None; }
         limits.min = limits.min.max(pages);
         *heap = end;
-        *floor = end;
+        if let Some(floor) = floor { *floor = end; }
         Some(Self { base, words })
     }
 
@@ -130,6 +134,22 @@ mod tests {
             (if (global.get $used) (then (return (i32.const 1) (i32.const 0) (i32.const 0))))
             (global.set $used (i32.const 1))
             (global.get $heap) (global.get $request_floor) (call $run (local.get 0))))"#);
+        // A text entry spills its argument, so there is no raw input
+        // pointer to guard. Dead-global elimination can drop request_floor.
+        let text_source = source.replace("(global $request_floor i32 (i32.const 65528))",
+            "(global $text_input (mut i32) (i32.const 0))")
+            .replace("(global.get $request_floor)", "(global.get $text_input)");
+        let text_buffer = parser::ParseBuffer::new(&text_source).unwrap();
+        let mut text = parser::parse::<Wat>(&text_buffer).unwrap();
+        let Wat::Module(module) = &mut text else { unreachable!() };
+        let ModuleKind::Text(fields) = &mut module.kind else { unreachable!() };
+        assert_eq!(super::super::localize_application(fields, None).transfer_words, 7);
+        assert!(fields.iter().any(|field| matches!(field,
+            ModuleField::Global(g) if g.id.map(|id| id.name()) == Some("heap")
+                && matches!(&g.kind, GlobalKind::Inline(init)
+                    if matches!(init.instrs.as_ref(), [I::i32_const(65560)])))));
+        wasmparser::Validator::new().validate_all(&text.encode().unwrap()).unwrap();
+
         let buffer = parser::ParseBuffer::new(&source).unwrap();
         let mut wat = parser::parse::<Wat>(&buffer).unwrap();
         let Wat::Module(module) = &mut wat else { unreachable!() };

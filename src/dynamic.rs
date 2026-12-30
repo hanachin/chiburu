@@ -1125,7 +1125,11 @@ pub fn send(
                     }
                     continue;
                 }
-                if crate::expr::types(&value).is_none() || crate::expr::types(&args[0]).is_none() {
+                // The same Symbol equality as a direct == call. Literal
+                // symbols do not have a dynamic expression type.
+                let symbol = matches!(&value, Value::Symbol(_))
+                    && expr::types(&args[0]).is_some_and(|ty| ty.contains(Types::SYMBOL));
+                if !symbol && (expr::types(&value).is_none() || expr::types(&args[0]).is_none()) {
                     return Err("Array#include? equality needs scalar lowering".into());
                 }
                 let values = vec![value, args[0].clone()];
@@ -1550,6 +1554,9 @@ pub fn send(
         }
         "+" if rt == Types::BYTES => {
             arity(args, 1)?;
+            if args[0] == Value::Nil {
+                return crate::native_error_messages::nil_string_add(m, implicit);
+            }
             if expr::types(&args[0]) != Some(Types::BYTES) {
                 return Err("String addition needs nonnullable String".into());
             }

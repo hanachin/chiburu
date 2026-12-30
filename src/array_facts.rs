@@ -140,6 +140,7 @@ impl Shape {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Facts {
+    pub(crate) fields: crate::arrays::objects::field_versions::Versions,
     pub(crate) lasts: HashMap<Value, Value>,
     pub(crate) positions: HashMap<Value, Regions>,
     shapes: HashMap<Value, Shape>,
@@ -195,6 +196,10 @@ pub(crate) fn returned_shape(
 }
 
 impl Facts {
+    pub(crate) fn forget_elements(&mut self) {
+        *self = Self { fields: std::mem::take(&mut self.fields), ..Self::default() };
+    }
+
     // A native result can be Array | nil until a branch refines its tag.
     // Both views of an Array describe the same runtime header.
     fn array_key(value: &Value) -> Option<Value> {
@@ -299,7 +304,7 @@ impl Facts {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.lasts.is_empty() && self.positions.is_empty() && self.shapes.is_empty()
+        self.lasts.is_empty() && self.positions.is_empty() && self.shapes.is_empty() && self.fields.is_empty()
     }
 
     pub(crate) fn write(&mut self, arena: &Expressions, target: &Value) {
@@ -320,6 +325,7 @@ impl Facts {
     /// Only incoming observations that survive every normal exit are available
     /// on the shared continuation. Exceptional exits retain their own machine.
     pub(crate) fn intersect(&mut self, other: &Self) {
+        self.fields.intersect(&other.fields);
         if !self.lasts.ptr_eq(&other.lasts) {
             self.lasts.retain(|value, fact| other.lasts.get(value) == Some(fact));
         }
@@ -339,13 +345,16 @@ impl Facts {
 }
 
 pub(crate) fn after_native_call(
-    facts: &mut Facts, arena: &Expressions, functions: &[Function], root: usize, arguments: &[Value],
+    facts: &mut Facts, arena: &Expressions, functions: &[Function], root: usize, arguments: &[Value], stores_fields: bool,
 ) {
     if facts.is_empty() { return; }
+    if stores_fields { facts.fields = Default::default(); }
     if let Some(written) = Writes::collect(functions, root, arguments.len(), Family::Array) {
-        for slot in written { facts.write(arena, &arguments[slot]); }
+        for slot in written {
+            facts.write(arena, &arguments[slot]);
+        }
     } else {
-        *facts = Facts::default();
+        facts.forget_elements();
     }
 }
 

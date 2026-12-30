@@ -138,7 +138,9 @@ pub(crate) fn protected_return(
     else {
         return Ok(None);
     };
-    if frame.record.instructions[frame.pc].op != Opcode::Return {
+    if frame.record.instructions[frame.pc].op != Opcode::Return
+        || matches!(frame.return_to, crate::machine::ReturnTo::RegexpSubstitution(_))
+    {
         return Ok(None);
     }
     machine.resolve_registers()?;

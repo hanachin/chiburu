@@ -174,6 +174,12 @@ impl Followups {
             return Ok(None);
         };
         let pc = frame.pc;
+        // The loop owns the entry state. Following the first read here
+        // would let a recursive append allocate a second set of rows
+        // before the loop has chosen the shared element layout.
+        if frame.flow.loop_headers.contains(&pc) && crate::source_while::can_outline(m, frame) {
+            return Ok(None);
+        }
         let Some(row) = frame.record.instructions.get(pc) else {
             return Ok(None);
         };

@@ -106,10 +106,14 @@ fn instance_class<'a>(m: &'a Machine, receiver: &Value, owner: &'a str) -> Optio
 }
 
 pub(crate) fn nil_string_add<T>(m: &mut Machine, implicit: bool) -> Result<T, Failure> {
+    verify(m, "String", "+", implicit)?;
+    nil_to_str(m)
+}
+
+pub(crate) fn nil_to_str<T>(m: &mut Machine) -> Result<T, Failure> {
     if crate::reflection::presence(&m.world, "NilClass", "to_str")?.0 {
         return Err("nil String operand has a conversion method".into());
     }
-    verify(m, "String", "+", implicit)?;
     verify(m, "NilClass", "method_missing", true)?;
     verify(m, "NilClass", "respond_to_missing?", true)?;
     Err(error(

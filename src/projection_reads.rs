@@ -122,7 +122,9 @@ enum Field {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum HashFields {
+enum Storage {
+    Cursor { pointer: usize, subject: usize, fixed: bool },
+    Exact(Rc<Instance>),
     Complete(Vec<(Value, Field)>),
     Selected,
 }
@@ -133,12 +135,13 @@ struct Object {
     class: String,
     path: Path,
     frozen: bool,
-    entries: Option<HashFields>,
+    entries: Option<Storage>,
     fields: BTreeMap<String, Option<Field>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Graph {
+    pub(crate) saved: Option<crate::recursive_methods::saved_fields::Frame>,
     // All roots use one index space, including aliases of self and cycles.
     argument_roots: Vec<(usize, usize)>,
     objects: Vec<Object>,
@@ -147,6 +150,7 @@ pub(crate) struct Graph {
 
 #[derive(Clone, Debug)]
 struct FormalObject {
+    exact_collection: bool,
     argument: Option<usize>,
     id: u64,
     object: Rc<Instance>,
@@ -177,7 +181,63 @@ impl Graph {
         state: &State, receiver: &Value, paths: impl IntoIterator<Item = &'a Path>,
         describe: impl Fn(&Value) -> Option<(Kind, Value)>,
     ) -> Option<(Self, Vec<Value>)> {
-        Self::capture_impl(state, receiver, paths, &[], None, false, false, describe)
+        Self::capture_impl(state, receiver, paths, &[], None, false, false, false, describe)
+    }
+
+    pub(crate) fn recursive<'a>(
+        state: &State, receiver: &Value, paths: impl IntoIterator<Item = &'a Path>,
+        args: &[Value], reads: &'a ArgumentReads,
+        describe: impl Fn(&Value) -> Option<(Kind, Value)>,
+    ) -> Option<(Self, Vec<Value>)> {
+        Self::capture_impl(state, receiver, paths, args, Some(reads), false, false, true, describe)
+    }
+
+    // A scanner is a mutable cursor over a borrowed subject. Its native
+    // cursor is already in the heap. Pass that pointer and the original
+    // String separately, preserving Ruby subclass state in shared cells.
+    pub(crate) fn add_cursor(
+        &mut self, machine: &crate::machine::Machine, field: &str, scanner: &Value, inputs: &mut Vec<Value>,
+    ) -> Result<(), Failure> {
+        use crate::expr::{self, Types};
+        let object = machine.state.object(scanner)?;
+        let [cursor, source, Value::Bool(fixed)] = object.data.as_slice() else {
+            return Err("projected scanner requires a fixed anchor mode".into());
+        };
+        if !object.site.is_empty() || object.kind != "StringScanner" || machine.state.frozen.contains(&scanner.local()?)
+            || self.objects.len() >= LIMIT || self.objects[0].fields.contains_key(field)
+            || expr::types(cursor) != Some(Types::INT) || expr::types(source) != Some(Types::BYTES)
+        { return Err("invalid projected scanner".into()); }
+        let mut add = |kind, value| {
+            let index = inputs.len();
+            inputs.push(value);
+            self.parameters.push(kind);
+            index
+        };
+        let pointer = add(Kind::Int, cursor.clone());
+        let kind = match crate::string_scanner::string_result(machine, source, Types::BYTES)? {
+            Some(encoding) => Kind::Bytes { types: Types::BYTES, encoding },
+            None => Kind::BytesWithRuntimeEncoding { types: Types::BYTES, valid: false, non_binary: false },
+        };
+        let subject = add(kind, source.clone());
+        let mut fields = BTreeMap::new();
+        for (name, value) in &object.ivars {
+            let (cell, domain) = crate::request_environment::shared(value)
+                .ok_or("projected scanner fields require shared storage")?;
+            fields.insert(name.clone(), Some(Field::Cell(add(domain.kind(), cell.clone()), domain)));
+        }
+        let index = self.objects.len();
+        self.objects[0].fields.insert(field.into(), Some(Field::Instance(index)));
+        self.objects.push(Object {
+            argument: None, class: object.class.clone(), path: vec![field.into()], frozen: false, fields,
+            entries: Some(Storage::Cursor { pointer, subject, fixed: *fixed }),
+        });
+        Ok(())
+    }
+
+    pub(crate) fn cursor_parameter(&self, index: usize) -> bool {
+        self.objects.iter().any(|o| matches!(o.entries, Some(Storage::Cursor { pointer, subject, .. })
+            if pointer == index || subject == index || o.fields.values().any(|v| matches!(v,
+                Some(Field::Cell(i, _)) if *i == index))))
     }
 
     pub(crate) fn argument_root(&self, index: usize) -> Option<usize> {
@@ -189,13 +249,13 @@ impl Graph {
         args: &[Value], reads: Option<&'a ArgumentReads>,
         lift_scalars: bool, describe: impl Fn(&Value) -> Option<(Kind, Value)>,
     ) -> Option<(Self, Vec<Value>)> {
-        Self::capture_impl(state, receiver, paths, args, reads, lift_scalars, true, describe)
+        Self::capture_impl(state, receiver, paths, args, reads, lift_scalars, true, false, describe)
     }
 
     fn capture_impl<'a>(
         state: &State, receiver: &Value, paths: impl IntoIterator<Item = &'a Path>,
         args: &[Value], reads: Option<&'a ArgumentReads>, lift_scalars: bool,
-        select_keys: bool, describe: impl Fn(&Value) -> Option<(Kind, Value)>,
+        select_keys: bool, exact: bool, describe: impl Fn(&Value) -> Option<(Kind, Value)>,
     ) -> Option<(Self, Vec<Value>)> {
         let mut objects = Vec::new();
         let mut parameters = Vec::new();
@@ -223,16 +283,20 @@ impl Graph {
             reads.and_then(|r| r.get(&position)).into_iter().flatten()
                 .map(move |path| (index, &args[position], path))
         });
-        let hash_input = |value| if select_keys {
+        // Keep exact collections when possible. A recursive call may
+        // still need only one Symbol key from a larger object graph.
+        let partial_hash = |value| if select_keys {
             request_symbol_hash(state, value)
-        } else { symbol_hash(state, value) };
+        } else {
+            exact && !symbol_hash(state, value) && recursive_symbol_hash(state, value)
+        };
         for (mut index, root, path) in paths.into_iter().map(|path| (0, receiver, path)).chain(selected) {
             let mut target = root.clone();
             for field in path {
                 let object = state.object(&target).ok()?;
                 // A method may receive several shapes. A key path is
                 // applicable only to a Hash, and an ivar path to an object.
-                let key = matches!(objects[index].entries, Some(HashFields::Selected));
+                let key = matches!(objects[index].entries, Some(Storage::Selected));
                 if key != field.starts_with(':') { break; }
                 let input = if key {
                     // Do not mistake a key omitted by an outer projection for
@@ -243,15 +307,33 @@ impl Graph {
                     object.ivars.get(field)
                 };
                 let (represented, child) = match input {
-                    Some(value @ Value::Local(id)) if hash_input(value) => {
+                    Some(value @ Value::Local(id)) if exact && literal_collection(state, value) => {
+                        let next = if let Some(index) = indices.get(id) { *index } else {
+                            if objects.len() >= LIMIT { return None; }
+                            let mut path = objects[index].path.clone();
+                            path.push(field.clone());
+                            let next = objects.len();
+                            let original = state.object_ref(value).ok()?.clone();
+                            indices.insert(*id, next);
+                            objects.push(Object {
+                                argument: objects[index].argument, class: original.class.clone(), path,
+                                frozen: state.frozen.contains(id), fields: BTreeMap::new(),
+                                entries: Some(Storage::Exact(original)),
+                            });
+                            next
+                        };
+                        (Some(Field::Instance(next)), None)
+                    }
+                    Some(value @ Value::Local(id)) if partial_hash(value) || (!select_keys && symbol_hash(state, value)) => {
+                        let selected = partial_hash(value);
                         let next = if let Some(index) = indices.get(id) {
                             *index
                         } else {
                             if objects.len() >= LIMIT { return None; }
                             let mut path = objects[index].path.clone();
                             path.push(field.clone());
-                            let entries = if select_keys {
-                                HashFields::Selected
+                            let entries = if selected {
+                                Storage::Selected
                             } else {
                                 let mut entries = Vec::new();
                                 for (key, item) in &state.object(value).ok()?.pairs {
@@ -264,7 +346,7 @@ impl Graph {
                                     };
                                     entries.push((key.clone(), input));
                                 }
-                                HashFields::Complete(entries)
+                                Storage::Complete(entries)
                             };
                             let next = objects.len();
                             indices.insert(*id, next);
@@ -275,7 +357,7 @@ impl Graph {
                             });
                             next
                         };
-                        (Some(Field::Instance(next)), select_keys.then(|| (next, value.clone())))
+                        (Some(Field::Instance(next)), selected.then(|| (next, value.clone())))
                     }
                     Some(value @ Value::Local(_))
                         if state.object(value).is_ok_and(|child| child.kind == "Instance") =>
@@ -312,7 +394,7 @@ impl Graph {
                 target = value;
             }
         }
-        Some((Self { objects, parameters, argument_roots }, arguments))
+        Some((Self { objects, parameters, argument_roots, saved: None }, arguments))
     }
 
     pub(crate) fn integer_cells(&self) -> impl Iterator<Item = usize> + '_ {
@@ -332,7 +414,7 @@ impl Graph {
     ) -> bool {
         use crate::{expr::Types, hash_read_facts::Key, request_environment::Domain};
 
-        if self.argument_roots != actual.argument_roots || self.parameters != actual.parameters || self.objects.len() != actual.objects.len() {
+        if self.saved != actual.saved || self.argument_roots != actual.argument_roots || self.parameters != actual.parameters || self.objects.len() != actual.objects.len() {
             return false;
         }
         for (formal, object) in self.objects.iter().zip(&actual.objects) {
@@ -377,9 +459,11 @@ impl Graph {
         &self, state: &mut State, record: u64, function: usize, arguments: &[Value],
     ) -> (Value, Formal) {
         let refs = self.objects.iter().map(|object| {
-            let kind = match object.entries {
-                Some(HashFields::Complete(_)) => "Hash",
-                Some(HashFields::Selected) => SYMBOL_INPUT,
+            let kind: &str = match &object.entries {
+                Some(Storage::Exact(data)) => &data.kind,
+                Some(Storage::Complete(_)) => "Hash",
+                Some(Storage::Selected) => SYMBOL_INPUT,
+                Some(Storage::Cursor { .. }) => "StringScanner",
                 None => "Instance",
             };
             let (reference, next) = state.allocate(&object.class, kind, IndexMap::new(), vec![]);
@@ -400,7 +484,13 @@ impl Graph {
         let objects = self.objects.iter().zip(&refs).map(|(object, reference)| {
             let id = reference.local().expect("formal Instance");
             let entry = Rc::make_mut(state.heap.get_mut(&id).expect("formal allocation"));
-            if let Some(HashFields::Complete(entries)) = &object.entries {
+            if let Some(Storage::Cursor { pointer, subject, fixed }) = &object.entries {
+                entry.data = vec![arguments[*pointer].clone(), arguments[*subject].clone(), Value::Bool(*fixed)];
+            }
+            if let Some(Storage::Exact(original)) = &object.entries {
+                *entry = original.as_ref().clone();
+            }
+            if let Some(Storage::Complete(entries)) = &object.entries {
                 // Canonicalize the read-only view. Symbol keys have the same
                 // lookup semantics in indexed and small inline tables.
                 entry.hash_indexed = true;
@@ -423,12 +513,30 @@ impl Graph {
                 state.frozen.insert(id);
             }
             FormalObject {
+                exact_collection: matches!(object.entries, Some(Storage::Exact(_))),
                 argument: object.argument, id, object: state.heap[&id].clone(), frozen: object.frozen, path: object.path.clone(),
                 fields: object.fields.keys().cloned().collect(),
             }
         }).collect();
         (refs[0].clone(), Formal { record, function, token: Rc::new(()), objects })
     }
+}
+
+// Exact, bounded inputs carry no caller-local IDs or expression numbers.
+// Preserve the original index and order. Formal::verify rejects a change
+// to any projected object, even when mutated through a second field.
+fn literal_collection(state: &State, value: &Value) -> bool {
+    let Ok(o) = state.object(value) else { return false };
+    let literal = |v: &Value| matches!(v, Value::Symbol(_) | Value::Bool(_) | Value::Integer(_)
+        | Value::Nil | Value::Class(_) | Value::Saved(_));
+    o.class == o.kind && o.ivars.is_empty() && o.default == Value::Nil
+        && !o.site.contains_key(crate::class_objects::SINGLETON_SLOT) && o.site.values().all(literal)
+        && match o.kind.as_str() {
+            "Array" => o.pairs.is_empty() && o.data.len() <= LIMIT && o.data.iter().all(literal),
+            "Hash" => o.data.is_empty() && o.pairs.len() <= LIMIT
+                && o.pairs.iter().all(|(k, v)| matches!(k, Value::Symbol(_)) && literal(v)),
+            _ => false,
+        }
 }
 
 pub(crate) fn instance(state: &State, value: &Value) -> bool {
@@ -454,19 +562,38 @@ pub(crate) fn field_value<'a>(object: &'a Instance, field: &str) -> Option<&'a V
 
 pub(crate) fn request_symbol_hash(state: &State, reference: &Value) -> bool {
     let Ok(object) = state.object(reference) else { return false };
-    object.kind == SYMBOL_INPUT || object.kind == "Hash" && object.class == "Hash"
-        && object.ivars.is_empty() && object.site.is_empty() && object.data.is_empty()
-        && object.default == Value::Nil && object.hash_index.is_none()
-        && !object.pairs.is_empty() && object.pairs.len() <= crate::hash_keys::INLINE_CAPACITY
+    object.kind == SYMBOL_INPUT || object.hash_index.is_none() && object.site.is_empty()
+        && plain_symbol_keys(object, crate::hash_keys::INLINE_CAPACITY)
+}
+
+fn plain_symbol_keys(object: &Instance, capacity: usize) -> bool {
+    object.kind == "Hash" && object.class == "Hash"
+        && object.ivars.is_empty() && object.data.is_empty()
+        && object.default == Value::Nil
+        && !object.pairs.is_empty() && object.pairs.len() <= capacity
         && object.pairs.iter().all(|(key, _)| matches!(key, Value::Symbol(_)))
+}
+
+fn recursive_symbol_hash(state: &State, reference: &Value) -> bool {
+    let Ok(object) = state.object(reference) else { return false };
+    if reference.local().is_ok_and(|id| state.runtime_hashes.contains_key(&id)) { return false; }
+    object.kind == SYMBOL_INPUT || plain_symbol_keys(object, LIMIT)
+        && crate::hash_keys::covers_symbol_entries(object)
 }
 
 // Complete projections must be able to represent every value in order.
 pub(crate) fn symbol_hash(state: &State, reference: &Value) -> bool {
+    use crate::expr::Types;
     request_symbol_hash(state, reference) && state.object(reference).is_ok_and(|object|
-        object.kind == "Hash" && object.pairs.iter().all(|(_, value)|
-            matches!(value, Value::Nil | Value::Bool(_) | Value::Integer(_) | Value::Symbol(_) |
-                Value::Class(_) | Value::Saved(_) | Value::Dynamic { types: crate::expr::Types::BYTES, .. })))
+        object.kind == "Hash" && object.pairs.iter().all(|(_, value)| match value {
+            Value::Nil | Value::Bool(_) | Value::Integer(_) | Value::Symbol(_) |
+            Value::Class(_) | Value::Saved(_) => true,
+            // Each dynamic value still needs a proven parameter kind
+            // (including integer bounds) when the graph is captured.
+            Value::Dynamic { types, .. } => *types == Types::BOOL || types.subset(Types::OPTIONAL_BYTES)
+                || types.subset(Types::INT.union(Types::NIL)),
+            _ => false,
+        }))
 }
 
 fn register(
@@ -517,8 +644,16 @@ impl Formal {
         Some(crate::native_results::projected_object(object.argument, &object.path))
     }
 
+    pub(crate) fn root_field(&self, name: &str) -> Option<&Value> {
+        self.objects[0].object.ivars.get(name)
+    }
+
     pub(crate) fn is_root(&self, reference: &Value) -> bool {
         *reference == self.receiver()
+    }
+
+    pub(crate) fn exact_collection(&self, reference: &Value) -> bool {
+        self.object(reference).is_some_and(|o| o.exact_collection)
     }
 
     pub(crate) fn contains(&self, reference: &Value) -> bool {
@@ -573,7 +708,9 @@ impl Formal {
                     return Err("native binding changes a projected receiver input".into());
                 }
             } else if actual != formal.object.as_ref() {
-                return Err("native binding changes a projected receiver input".into());
+                let changed = actual.ivars.keys().chain(formal.object.ivars.keys())
+                    .find(|key| actual.ivars.get(*key) != formal.object.ivars.get(*key));
+                return Err(format!("native binding changes a projected receiver input ({} {:?})", actual.class, changed).into());
             }
         }
         Ok(())
@@ -721,6 +858,52 @@ mod tests {
             object.pairs.push((Value::Symbol("missing".into()), Value::int(10)));
         }).unwrap();
         assert_ne!(graph, capture(&changed).0);
+    }
+
+    #[test]
+    fn recursive_hash_read_demands_only_the_named_symbol_even_with_nested_values() {
+        let (list, state) = State::default().allocate("Array", "Array", IndexMap::new(), vec![]);
+        let (map, state) = state.allocate("Hash", "Hash", IndexMap::new(), vec![]);
+        let state = state.update(&map, |object| {
+            object.pairs = vec![
+                (Value::Symbol("mode".into()), Value::Bool(true)),
+                (Value::Symbol("other".into()), list),
+            ];
+        }).unwrap();
+        let (receiver, state) = state.allocate("Reader", "Instance", IndexMap::from([
+            ("@config".into(), map.clone()),
+        ]), vec![]);
+        let paths = [vec!["@config".into(), ":mode".into()], vec!["@config".into(), ":absent".into()]];
+        let capture = |state| Graph::recursive(state, &receiver, &paths, &[], &ArgumentReads::default(), |_| None);
+        let (graph, inputs) = capture(&state).unwrap();
+        assert!(inputs.is_empty());
+        let mut child = State::default();
+        let (owner, proof) = graph.bind(&mut child, 9, 3, &[]);
+        let bound = &child.object(&owner).unwrap().ivars["@config"];
+        let selected = child.object(bound).unwrap();
+        assert_eq!(selected.ivars[":mode"], Value::Bool(true));
+        assert_eq!(selected.ivars[":absent"], Value::Nil);
+        assert!(matches!(proof.check(bound, ":other", false), Err(Failure::NeedProjection(_))));
+        let changed = state.update(&map, |o| o.pairs[0].1 = Value::Bool(false)).unwrap();
+        assert_ne!(graph, capture(&changed).unwrap().0);
+        let indexed = state.update(&map, |object| {
+            let mut index = crate::hash_index::Index::new(64).unwrap();
+            for i in 0..24 {
+                object.pairs.push((Value::Symbol(format!("unused{i}").into()), Value::int(i)));
+            }
+            for i in 0..object.pairs.len() { index.place(crate::hash_keys::symbol_bucket(), i); }
+            object.hash_indexed = true;
+            object.hash_index = Some(Rc::new(index));
+            object.site.insert("$key_codes".into(), Value::int(64));
+            object.site.insert("$used_entries".into(), Value::int(26));
+        }).unwrap();
+        assert_eq!(graph, capture(&indexed).unwrap().0);
+        let broken = indexed.update(&map, |object| {
+            object.hash_index = Some(Rc::new(crate::hash_index::Index::new(64).unwrap()));
+        }).unwrap();
+        assert!(capture(&broken).is_none());
+        let defaulted = state.update(&map, |o| o.default = Value::Bool(true)).unwrap();
+        assert!(capture(&defaulted).is_none());
     }
 
     #[test]

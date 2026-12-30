@@ -71,6 +71,9 @@ pub(crate) struct Projection {
     // The sole Ruby argument is the same request environment that the
     // isolated body reconstructs from the learned key demands.
     pub(crate) environment_argument: bool,
+    // Ordered keyword names are part of the call signature. Their values
+    // follow the positional arguments, before the projected receiver fields.
+    pub(crate) keywords: Vec<Value>,
     pub(crate) field: Option<String>,
 }
 
@@ -100,7 +103,7 @@ impl Projection {
             &machine.state, &call.receiver, pass.fields.paths(call.rid),
             |value| crate::recursive_methods::projected_field(machine, value),
         )?;
-        Some((Self { class: receiver.class.clone(), graph, field: Some(binding.field.clone()), object_inputs: false, environment_argument: false }, binding, arguments))
+        Some((Self { class: receiver.class.clone(), graph, keywords: vec![], field: Some(binding.field.clone()), object_inputs: false, environment_argument: false }, binding, arguments))
     }
 
     pub(crate) fn array_result_mode() -> &'static str {
@@ -169,7 +172,7 @@ impl Projection {
                 Some((kind, actual))
             },
         )?;
-        Some((Self { class: receiver.class.clone(), graph, field: None, object_inputs,
+        Some((Self { class: receiver.class.clone(), graph, keywords: vec![], field: None, object_inputs,
             environment_argument: call.args == [Value::Environment] }, arguments))
     }
 
@@ -205,6 +208,11 @@ impl Projection {
     ) -> Result<(), crate::builtins::Failure> {
         use crate::machine::Completion;
         let Some(field) = &self.field else {
+            if let (Completion::Raise(_), Some(saved)) = (completion, &self.graph.saved) {
+                if let Some(exit) = saved.terminal_state(&machine.state, formal)? {
+                    return formal.verify(&exit, None, false);
+                }
+            }
             return formal.verify(&machine.state, None, false);
         };
         match completion {

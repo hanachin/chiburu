@@ -115,6 +115,7 @@ pub(crate) enum ReturnTo {
     StringSubstitution(Box<crate::string_substitution::Iteration>),
     Interpolate(Value),
     RegexpIndex,
+    RegexpSubstitution(Box<crate::regexp::BlockSubstitution>),
 }
 #[derive(Clone, Debug)]
 pub struct Activation {
@@ -283,6 +284,8 @@ pub struct Machine {
     pub(crate) projection_capture: Option<Rc<RefCell<crate::projection_reads::Capture>>>,
     pub(crate) discovered_native_methods: Rc<std::collections::BTreeSet<u64>>,
     pub(crate) shared_saved_arrays: Rc<std::collections::BTreeMap<u64, Value>>,
+    // True if unwinding an outlined iterator can resume in a suspended caller.
+    pub(crate) suspended_unwind: bool,
     pub(crate) suspended_methods: Vec<(u64, String)>,
     pub(crate) source_loop: Option<crate::source_while::Stop>,
     pub(crate) iterator_return: Option<(u64, usize, usize)>,
@@ -329,6 +332,7 @@ pub struct Machine {
     pub(crate) iterator_local_start: Option<u64>,
     pub(crate) iterator_expression_start: Option<usize>,
     pub(crate) hash_callback: bool,
+    pub(crate) array_hash_collector: bool,
     pub(crate) iterator_blocks: Vec<u64>,
     pub(crate) iterator_hash_reads: crate::hash_read_facts::Facts,
     pub(crate) array_facts: crate::array_facts::Facts,
@@ -341,6 +345,7 @@ impl Activation {
             ReturnTo::Constructor(value) | ReturnTo::Catch(value) | ReturnTo::Interpolate(value) => visit(value),
             ReturnTo::DefinitionScope { result: Some(value), .. } => visit(value),
             ReturnTo::StringSubstitution(iteration) => iteration.visit(visit),
+            ReturnTo::RegexpSubstitution(sub) => sub.visit(visit),
             ReturnTo::ArrayInitialize(iteration) => visit(&iteration.array) && visit(&iteration.block),
             ReturnTo::HashEach(iteration) => visit(&iteration.receiver) && visit(&iteration.block)
                 && iteration.source.pairs.iter().all(|(key, value)| visit(key) && visit(value))
@@ -437,6 +442,8 @@ impl Machine {
             && self.iterator_local_start == other.iterator_local_start
             && self.iterator_expression_start == other.iterator_expression_start
             && self.hash_callback == other.hash_callback
+            && self.array_hash_collector == other.array_hash_collector
+            && self.suspended_unwind == other.suspended_unwind
             && self.suspended_methods == other.suspended_methods
             && self.source_loop == other.source_loop
             && self.iterator_return == other.iterator_return
@@ -513,6 +520,7 @@ impl Machine {
             projection_capture: None,
             discovered_native_methods: Default::default(),
             shared_saved_arrays: Default::default(),
+            suspended_unwind: false,
             suspended_methods: vec![],
             source_loop: None,
             iterator_return: None,
@@ -558,6 +566,7 @@ impl Machine {
             iterator_local_start: None,
             iterator_expression_start: None,
             hash_callback: false,
+            array_hash_collector: false,
             iterator_blocks: vec![],
             iterator_hash_reads: Default::default(),
             array_facts: Default::default(),
@@ -585,6 +594,12 @@ impl Machine {
     /// Root plan, including its inlined callees. Outlined functions and loops own subplans.
     pub(crate) fn at_entry(&self) -> bool {
         self.array_callback_depth == 0 && self.native_frame.is_none()
+    }
+
+    pub(crate) fn may_resume_on_raise(&self) -> bool {
+        self.suspended_unwind || self.stack.iter().any(|f|
+            !f.record.catch_handlers.is_empty() || !f.exception_contexts.is_empty()
+                || !matches!(f.return_to, ReturnTo::Caller | ReturnTo::Catch(_)))
     }
 
     pub(crate) fn summary_probe(&self, node_budget: u64) -> Self {
@@ -877,6 +892,15 @@ impl Machine {
         use crate::class_union::{self, Selection};
         use crate::exception_union::{self, Alternatives};
         self.counts.calls += 1;
+        if matches!(args.as_slice(), [Value::Record(tag, _)] if tag.as_ref() == crate::source_while::PATTERN) {
+            let class = self.world.owner(&receiver, &self.state)?;
+            if self.world.lookup(&class, name, implicit, true, false, None)?.is_some()
+                || block != Value::Nil || !keywords.is_empty() {
+                return Err("loop pattern would escape to Ruby code".into());
+            }
+            return crate::string_scanner::send(self, &receiver, name, &args, &keywords, destination)?
+                .ok_or_else(|| "loop pattern requires a scanner primitive".into());
+        }
         if let Value::Local(id) = &receiver {
             if self.state.heap.get(id).is_some_and(|object|
                 object.kind == "Hash" && (object.site.contains_key(crate::hash_keys::PROBE_INTERRUPTED)
@@ -950,7 +974,7 @@ impl Machine {
         let single_argument = args.len() == 1;
         let projected_source = self.native_frame.as_ref().and_then(|frame| frame.projection.as_ref())
             .is_some_and(|(projected, projection)| projection.field.is_none()
-                && projected.contains(&receiver) && !args.iter().any(|value| projected.contains(value)));
+                && projected.contains(&receiver) && !projected.exact_collection(&receiver) && !args.iter().any(|value| projected.contains(value)));
         // Use the same source dispatch as the projected receiver's ordinary
         // call path when resolving the operands would leave them unchanged.
         if projected_source && block == Value::Nil && keywords.is_empty()
@@ -993,6 +1017,11 @@ impl Machine {
                 Selection::Refine(step) => return Ok(step),
             };
         }
+        if let (Value::Saved(id), Value::Nil, []) = (&receiver, &block, keywords.as_slice()) {
+            if let Some(step) = crate::runtime_hashes::snapshot::send(self, *id, name, &args, implicit, destination)? {
+                return Ok(step);
+            }
+        }
         if let ("[]", [key], Value::Nil, []) = (name, args.as_slice(), &block, keywords.as_slice())
         {
             if let Some(value) = self.saved_hash_lookup(&receiver, key, implicit)? {
@@ -1002,8 +1031,13 @@ impl Machine {
                 caller.pc += 1;
                 return Ok(Step::Continue);
             }
-            if let Some(step) = self.finite_integer_hash_lookup(&receiver, key, implicit, destination)? {
+            if let Some(step) = self.finite_hash_lookup(&receiver, key, implicit, destination)? {
                 return Ok(step);
+            }
+        }
+        if let ("include?", [key], Value::Nil, []) = (name, args.as_slice(), &block, keywords.as_slice()) {
+            if let Some(value) = self.saved_array_member(&receiver, key, implicit)? {
+                return crate::arrays::returning(self, value, destination)?.ok_or("saved Array continuation".into());
             }
         }
         let receiver = if self.fresh_strings {
@@ -1031,9 +1065,32 @@ impl Machine {
                                 && (self.stack.iter().any(|frame| frame.record.id == rid)
                                     || self.suspended_methods.iter().any(|(record, _)| *record == rid))))
                 });
-            args.iter()
-                .map(|value| if known_encoding_name {
-                    self.materialize_encoding_name(value)
+            // An intrinsic send consumes the selector as text, without
+            // exposing the identity of the initialization-time String.
+            let text_argument = if matches!(name, "send" | "__send__" | "public_send") {
+                match args.first() {
+                    Some(value @ Value::Saved(id)) if self.world.objects[id]["kind"] == "String"
+                        && self.world.objects[id]["singleton_class"].is_null()
+                        && !self.state.forbidden_saved_reads.contains(value)
+                        && !self.state.aliases.contains_key(value)
+                        && self.world.owner(&receiver, &self.state).ok().is_some_and(|owner|
+                            crate::exception_union::intrinsic(self, &owner, name, implicit).unwrap_or(false)) =>
+                    {
+                        let (bytes, _) = crate::saved::string_content(&self.world.objects[id])?;
+                        Some(Value::Bytes(bytes.into()))
+                    }
+                    _ => None,
+                }
+            } else if (self.native_frame.is_some() || self.source_loop.is_some() || self.iterator_local_start.is_some())
+                && block == Value::Nil && keywords.is_empty()
+            {
+                crate::hash_keys::snapshot_string_key(self, &receiver, name, &args, implicit)
+            } else { None };
+            args.iter().enumerate()
+                .map(|(index, value)| if index == 0 && text_argument.is_some() {
+                    Ok(text_argument.clone().unwrap())
+                } else if known_encoding_name {
+                    self.materialize_readonly_string(value)
                 } else if forwards_encoding_name && crate::string_encoding::saved_name(self, value).is_some() {
                     Ok(value.clone())
                 } else {
@@ -1074,7 +1131,9 @@ impl Machine {
             {
                 return Err("native binding receiver escapes its projection".into());
             }
-            if forward || projected.contains(&receiver) {
+            // An exact read-only projection has all entries. Use normal
+            // collection dispatch, with mutations checked at method exit.
+            if forward || projected.contains(&receiver) && !projected.exact_collection(&receiver) {
                 let local_block = shared_projection && matches!(&block, Value::Block { frame, .. }
                     if self.stack.iter().any(|activation| activation.frame.local().ok() == Some(*frame)));
                 let local_transfer = shared_projection && match name {
@@ -1111,7 +1170,12 @@ impl Machine {
                     return crate::arrays::returning(self, self.resolve(&value), destination)?
                         .ok_or_else(|| "missing projected Hash result".into());
                 }
-                let verified = symbol_read || shape_query || implicit && (name == "raise" || name == "fail"
+                // Reflective dispatch re-enters this guard with the actual
+                // selector. It cannot use a projection as an opaque argument.
+                let dispatch = shared_projection && matches!(name, "send" | "__send__" | "public_send")
+                    && (block == Value::Nil || local_block) && self.world.owner(&receiver, &self.state)
+                        .is_ok_and(|owner| crate::exception_union::intrinsic(self, &owner, name, implicit).unwrap_or(false));
+                let verified = dispatch || symbol_read || shape_query || implicit && (name == "raise" || name == "fail"
                     || local_transfer || name.starts_with("__chiburu_regexp_literal_"));
                 if forward || !verified {
                     // A known source body can keep using the same projected
@@ -1124,12 +1188,24 @@ impl Machine {
                             }
                         }
                         let owner = self.world.owner(&receiver, &self.state)?;
+                        if !forward && name == "method" && block == Value::Nil && keywords.is_empty() {
+                            if let Some(step) = crate::method_value::projected_metadata(
+                                self, &receiver, &owner, &args, implicit, destination,
+                            )? { return Ok(step); }
+                        }
                         // Kernel conversions use the operand, never the
                         // projected self. Source overrides still take priority
                         // and a borrowed operand cannot cross this boundary.
                         let conversion = !forward && implicit && block == Value::Nil && keywords.is_empty()
                             && crate::conversions::kernel_conversion(name);
                         let target = self.world.lookup(&owner, name, implicit, conversion, false, None)?;
+                        if target.is_none() && !forward && block == Value::Nil && !matches!(name, "string=" | "concat" | "<<")
+                            && self.state.object(&receiver).is_ok_and(|obj| obj.kind == "StringScanner")
+                        {
+                            if let Some(step) = crate::string_scanner::send(self, &receiver, name, &args, &keywords, destination)? {
+                                return Ok(step);
+                            }
+                        }
                         if let Some((rid, closure, entry)) = target {
                             if closure.is_null() && self.world.snapshot["core_methods"][&entry].as_u64() != Some(rid) {
                                 return Ok(Step::Call(Call {
@@ -2614,6 +2690,11 @@ impl Machine {
             }
         }
         if let Some((rid, entry)) = crate::reflection::core_extension_body(self, &class, name, implicit)? {
+            if entry == "String#scan" {
+                // The core loop has its own lexical match state. Do not let
+                // the caller observe a stale match through $~ or $1.
+                crate::regexp::mark_backref(self)?;
+            }
             return Ok(Step::Call(Call {
                 rid, receiver, args, closure: Value::Nil, block,
                 entry: Some(entry), keywords, destination,
@@ -2744,6 +2825,9 @@ impl Machine {
         frame: Option<&crate::recursive_methods::Frame>, receiver: &Value, key: &str, write: bool,
     ) -> Result<(), Failure> {
         if let Some((formal, projection)) = frame.and_then(|frame| frame.projection.as_ref()) {
+            if formal.is_root(receiver) && projection.graph.saved.as_ref().is_some_and(|f| f.temporary(key) || !write && f.covers(key)) {
+                return Ok(());
+            }
             if write && projection.field.as_deref() == Some(key) && formal.is_root(receiver) {
                 return Ok(());
             }
@@ -2756,8 +2840,16 @@ impl Machine {
         world: &World, state: &State, frame: Option<&crate::recursive_methods::Frame>,
         capture: Option<&Rc<RefCell<crate::projection_reads::Capture>>>, receiver: &Value, key: &str,
     ) -> Result<Value, Failure> {
+        if let Some((formal, projection)) = frame.and_then(|f| f.projection.as_ref()) {
+            if let Some(saved) = projection.graph.saved.as_ref().filter(|_| formal.is_root(receiver)) {
+                saved.check(state, receiver, key)?;
+            }
+        }
         Self::projected_field(frame, receiver, key, false)?;
         let value = Self::raw_ivar(world, state, receiver, key)?;
+        if matches!(&value, Value::Record(kind, _) if kind.as_ref() == crate::host_each::UNREADABLE_FIELD) {
+            return Err(format!("iterator field {key} is read before it is overwritten").into());
+        }
         if let Some(capture) = capture {
             capture.borrow_mut().observe(receiver, key, &value, false);
         }
@@ -2765,10 +2857,22 @@ impl Machine {
     }
 
     pub(crate) fn check_projected_field(&self, receiver: &Value, key: &str, write: bool) -> Result<(), Failure> {
+        if let Some((formal, projection)) = self.native_frame.as_ref().and_then(|f| f.projection.as_ref()) {
+            if let Some(saved) = projection.graph.saved.as_ref().filter(|_| formal.is_root(receiver)) {
+                if write { saved.check_write(&self.state, receiver, key)?; }
+                else { saved.check(&self.state, receiver, key)?; }
+            }
+        }
         Self::projected_field(self.native_frame.as_ref(), receiver, key, write)
     }
 
     fn check_projected_store(&self, receiver: &Value, key: &str, value: &Value) -> Result<(), Failure> {
+        if let Some((formal, projection)) = self.native_frame.as_ref().and_then(|f| f.projection.as_ref()) {
+            if formal.is_root(receiver) && projection.graph.saved.is_some()
+                && self.state.object(receiver)?.ivars.get(key) == Some(value)
+                && !self.state.frozen.contains(&receiver.local()?)
+            { return Ok(()); }
+        }
         match self.check_projected_field(receiver, key, true) {
             Err(Failure::NeedProjection(mut demand)) if self.native_frame.as_ref().is_some_and(|frame| frame.environment) => {
                 demand.domain = crate::request_environment::collection_store_domain(self, value);
@@ -3271,6 +3375,7 @@ impl Machine {
         let pc = frame.pc;
         if !self.source_transfers_enabled || self.stack.len() != depth || frame.record.id != record
             || pc != previous + 1 || stop == Some(pc) || !frame.flow.valid
+            || matches!(frame.return_to, ReturnTo::RegexpSubstitution(_))
             || !self.effects.is_empty()
             || self.handler_arrival.is_some() || !frame.flow.protection.get(pc).is_some_and(Vec::is_empty)
             || !frame.exception_contexts.is_empty() || frame.fresh_split.is_some()
@@ -3336,12 +3441,22 @@ impl Machine {
     }
 
     pub(crate) fn step_prepared(&mut self) -> Result<Step, Failure> {
+        if self.native_frame.is_some() && crate::recursive_methods::saved_fields::step(self)? {
+            return Ok(Step::Continue);
+        }
         let a = self.stack.last().unwrap();
         let pc = a.pc;
         let ins = a.record.instructions[pc].clone();
         let q = &ins.args;
         let dest = q.first().copied().unwrap_or(0) as usize;
         let op = ins.op.clone();
+        if matches!(op, Return | ReturnNil | ReturnTrue | ReturnFalse | ReturnSelf) {
+            if let ReturnTo::RegexpSubstitution(sub) = &a.return_to {
+                if let Some(value) = sub.return_test(self) {
+                    return Ok(Step::Refine { value, nil_test: false });
+                }
+            }
+        }
         if matches!(op, GetIvar | SetIvar) {
             let field = &a.record.symbols[q[1] as usize];
             if matches!(a.receiver, Value::Dynamic { types: crate::expr::Types::INSTANCE, .. }) {
@@ -4013,6 +4128,7 @@ impl Machine {
                         && !self.stack.iter().any(|frame| match &frame.return_to {
                             ReturnTo::ArrayInitialize(iteration) => iteration.accepts_break(&block),
                             ReturnTo::StringSubstitution(iteration) => iteration.accepts_break(&block),
+                            ReturnTo::RegexpSubstitution(sub) => sub.block == block,
                             _ => false,
                         })
                     {
@@ -4125,7 +4241,10 @@ impl Machine {
                         let fields = if let Some(pair) = arena.pair(&subject) {
                             pair.into_iter().map(|(types, _)| types).collect()
                         } else {
-                            if arena.split_result(&subject).is_none() {
+                            if arena.split_result(&subject).is_none()
+                                && !matches!(&subject, Value::Dynamic { id, .. }
+                                    if matches!(arena.nodes[id.0 as usize], crate::expr::Expr::CaptureList { .. }))
+                            {
                                 return Err("runtime block destructuring requires known storage".into());
                             }
                             if rest != 0 {
@@ -4483,6 +4602,17 @@ impl Machine {
                         let left = reg(dest)?;
                         let right = reg(dest + 1)?;
                         self.flush()?;
+                        // Interpolation consumes only the bytes. Read the
+                        // visible snapshot after checking String#to_s and
+                        // the same exclusions as an encoding-name read.
+                        let right = if matches!(&right, Value::Saved(id) if self.native_frame.is_some()
+                            && self.world.objects[id]["kind"] == "String"
+                            && self.world.objects[id]["singleton_class"].is_null()
+                            && self.world.objects[id].get("class").is_none_or(|v| v == "String"))
+                        {
+                            crate::dynamic::verify(self, "String", "to_s", false)?;
+                            self.materialize_readonly_string(&right)?
+                        } else { right };
                         return match self.call(
                             right.clone(),
                             "to_s",
@@ -4878,8 +5008,19 @@ impl Machine {
     /// Stop before applying a return or exception to the caller of an outlined region.
     pub(crate) fn unwind_to(
         &mut self,
+        completion: Completion,
+        boundary: usize,
+    ) -> Result<Option<Completion>, Failure> {
+        self.unwind_with_effect(completion, boundary, None)
+    }
+
+    /// A continuation can commit a heap update on the return edge. Keep
+    /// probes without a residual graph from silently discarding the update.
+    pub(crate) fn unwind_with_effect(
+        &mut self,
         mut completion: Completion,
         boundary: usize,
+        mut emit: Option<&mut dyn FnMut(crate::runtime_hashes::Action)>,
     ) -> Result<Option<Completion>, Failure> {
         self.handler_arrival = None;
         if let Completion::Raise(error) = &mut completion {
@@ -5026,6 +5167,25 @@ impl Machine {
                 })) if kind.as_ref() == "break" && iteration.accepts_break(&target) => {
                     Completion::Return(*value)
                 }
+                (ReturnTo::RegexpSubstitution(sub), Completion::Return(value)) => {
+                    match sub.finish(self, value, emit.take()) {
+                        Ok(value) => Completion::Return(value),
+                        Err(Failure::Ruby(mut error)) => {
+                            crate::exceptions::capture_cause(&self.stack, &mut error);
+                            crate::backtrace_values::capture(self, &mut error)?;
+                            Completion::Raise(error)
+                        }
+                        Err(Failure::Refusal(reason)) => return Err(crate::analysis_refusal::at(self, reason)),
+                        // Never retry an outer call with a predicate whose
+                        // operands were defined inside this callback.
+                        Err(Failure::Refine(_)) => return Err(crate::analysis_refusal::at(self,
+                            "substitution needs a local frozen check on the return edge".into())),
+                        Err(error) => return Err(error),
+                    }
+                }
+                (ReturnTo::RegexpSubstitution(sub), Completion::Control(Value::Transfer {
+                    kind, target, value,
+                })) if kind.as_ref() == "break" && sub.block == *target => Completion::Return(*value),
                 (ReturnTo::StringSubstitution(iteration), Completion::Return(value)) => {
                     let destination = finished.destination.ok_or("missing String substitution continuation")?;
                     match iteration.resume(self, value, destination) {

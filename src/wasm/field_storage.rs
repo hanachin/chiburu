@@ -298,6 +298,7 @@ impl Uses {
                 allocations
             }
             Write { hash, pair, allocations, .. } => { self.escape(hash); self.escape(pair); allocations }
+            StoreField { row, value, allocations, .. } => { self.escape(row); self.escape(value); allocations }
             PushArray { array, items, allocations } => {
                 self.escape(array);
                 for v in items { self.escape(v); }
@@ -307,8 +308,7 @@ impl Uses {
                 for v in args { self.escape(v); }
                 return;
             }
-            Delete { hash: a, key: b, .. } | JoinArray { array: a, separator: b, .. }
-            | StoreField { row: a, value: b, .. }
+            ConcatArray { array: a, source: b } | Delete { hash: a, key: b, .. } | JoinArray { array: a, separator: b, .. }
             | ArrayAt { array: a, index: b, .. } | ReplaceString { target: a, source: b, .. } => {
                 self.escape(a);
                 return self.escape(b);
@@ -334,7 +334,7 @@ impl Uses {
                     }
                     for v in pairs { self.escape(v); }
                 }
-                Allocation::Array { items, .. } => for v in items { self.escape(v); },
+                Allocation::Instance { items, .. } | Allocation::Array { items, .. } => for v in items { self.escape(v); },
                 Allocation::Exception { fields, .. } => for v in fields { self.escape(v); },
                 Allocation::ArrayCopy { source, .. } | Allocation::HashCopy { source, .. }
                 | Allocation::SplitArray { source, .. } => self.escape(source),

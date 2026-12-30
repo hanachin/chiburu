@@ -371,7 +371,7 @@ pub(crate) fn outline(
     let before = plan.instruction_visits;
     let result =
         crate::symbolic::analyze_work(plan, entry, callee, profile, forks, Some(&mut region));
-    if let Err(error @ (Failure::Budget(_) | Failure::SharedArrayDomain | Failure::NeedSharedStringWrites | Failure::NeedSharedStringRetags | Failure::NeedSharedCollectionFreeze | Failure::NeedSharedSavedArray(_) | Failure::NeedHashCopyDomain | Failure::NeedHashPromotion(_) | Failure::NeedNativeBoundary(_) | Failure::NeedProjection(_) | Failure::NeedEnvironment(_) | Failure::NeedEnvironmentBatch(_))) = result {
+    if let Err(error @ (Failure::Budget(_) | Failure::SharedArrayDomain | Failure::NeedSharedStringWrites | Failure::NeedSharedStringRetags | Failure::NeedSharedCollectionFreeze | Failure::NeedSharedSavedArray(_) | Failure::NeedSharedSavedHash(..) | Failure::NeedHashCopyDomain | Failure::NeedHashPromotion(_) | Failure::NeedTreePromotion(..) | Failure::NeedArrayPromotion(_) | Failure::NeedCursorPromotion(_) | Failure::NeedNativeBoundary(_) | Failure::NeedProjection(_) | Failure::NeedEnvironment(_) | Failure::NeedEnvironmentBatch(_))) = result {
         return Err(error);
     }
     {
@@ -664,6 +664,7 @@ impl Region<'_> {
         let mut result_slot = slot;
         let node = match completion {
             Completion::Return(value) => {
+                if self.normal_exits.is_empty() { self.inherited_arrays.fields = machine.array_facts.fields.clone(); }
                 self.inherited_arrays.intersect(&machine.array_facts);
                 self.inherited_hashes.intersect(&machine.iterator_hash_reads);
                 let value = machine.resolve(&value);
@@ -1247,10 +1248,13 @@ pub(crate) fn private_string(
     }
     let private = |value| private_string(arena, value, first, public, depth + 1);
     match &arena.nodes[id.0 as usize] {
-        Expr::Copy { .. }
+        // Scanner slices and other owned results are independent of
+        // the source. A loop can carry edits through their original slot.
+        Expr::HashReadSlot { owned_string: true, .. }
+        | Expr::Copy { .. }
         | Expr::MatchCapture { .. }
         | Expr::Apply {
-            op: PureOp::Slice | PureOp::Concat | PureOp::JoinEncodingError | PureOp::Downcase | PureOp::Upcase
+            op: PureOp::Slice | PureOp::Concat | PureOp::StringRepeat | PureOp::JoinEncodingError | PureOp::Downcase | PureOp::Upcase
                 | PureOp::CapitalizeAscii | PureOp::SwapcaseAscii | PureOp::UnicodeCase { .. }
                 | PureOp::Strip | PureOp::LStrip | PureOp::RStrip,
             ..

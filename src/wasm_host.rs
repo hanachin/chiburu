@@ -685,12 +685,22 @@ impl Emitter<'_> {
                 ));
             }
         }
-        if c.owner == "Host::Regexp" && c.name == "search" {
+        if c.owner == "Host::Regexp" && matches!(c.name.as_str(), "search" | "search-bytes") {
             if c.outputs.len() != 1 || c.args.len() != 4 {
                 return Err("Regexp search Host shape changed".into());
             }
             code.push_str(&format!(
                 "(if (i32.eqz (call $valid_regexp_spans (global.get $h{event}_0)
+                   (i32.load offset=4 (local.get $a2))))(then (return (i32.const 3))))"
+            ));
+        }
+        if c.owner == "Host::Regexp" && matches!(c.name.as_str(), "replace" | "replace-bytes") {
+            let arity = if c.name == "replace" { 4 } else { 5 };
+            if c.outputs.len() != 2 || c.args.len() != arity {
+                return Err("Regexp replacement Host shape changed".into());
+            }
+            code.push_str(&format!(
+                "(if (i32.eqz (call $valid_regexp_spans (global.get $h{event}_1)
                    (i32.load offset=4 (local.get $a2))))(then (return (i32.const 3))))"
             ));
         }

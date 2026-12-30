@@ -1,5 +1,5 @@
 //! Collection shapes and bounded allocation provenance for shared heap values.
-use crate::{expr::Types, value::Value};
+use crate::{expr::Types, ids::ExprId, value::Value};
 use std::{collections::{BTreeMap, HashMap, HashSet}, rc::Rc};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,6 +90,15 @@ pub(crate) struct Regions {
     pub(crate) whole: Domains,
     prefix: Option<Rc<[Indexed]>>,
     keys: Option<Rc<BTreeMap<Vec<u8>, Indexed>>>,
+    // Disjoint read domains for Symbol and String/nil keys. The whole
+    // layer allows only nil stores if this refinement is lost on a join.
+    key_kinds: Option<(Types, Types)>,
+    // Capture strings share the subject's encoding. At depth one this
+    // describes a list of rows, at depth zero the destructured row.
+    string_elements: Option<(u8, crate::expr::Encoding)>,
+    // An outer row collector accepts only CaptureList allocations from
+    // this point on. Losing the bound at a join closes it to row pushes.
+    capture_floor: Option<ExprId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,11 +179,14 @@ impl Regions {
             }
             Rc::new(keys)
         });
-        Self { whole: self.whole.union(other.whole), prefix, keys }
+        let key_kinds = self.key_kinds.filter(|_| self.key_kinds == other.key_kinds);
+        let string_elements = self.string_elements.filter(|_| self.string_elements == other.string_elements);
+        let capture_floor = self.capture_floor.filter(|_| self.capture_floor == other.capture_floor);
+        Self { whole: self.whole.union(other.whole), prefix, keys, key_kinds, string_elements, capture_floor }
     }
 
     pub(crate) fn wide(whole: Domains) -> Self {
-        Self { whole, prefix: None, keys: None }
+        Self { whole, prefix: None, keys: None, key_kinds: None, string_elements: None, capture_floor: None }
     }
 
     pub(crate) fn scalar_array_hash() -> Self {
@@ -187,11 +199,45 @@ impl Regions {
         Self::wide(whole)
     }
 
+    pub(crate) fn partitioned_collector() -> Self {
+        let mut region = Self::scalar_array_hash();
+        region.whole.levels[0].hash_keys = Types::SYMBOL.union(Types::OPTIONAL_BYTES).0;
+        region.whole.levels[0].hash_writes = Types::NIL.0;
+        region.key_kinds = Some((Types::ARRAY.union(Types::NIL), Types::OPTIONAL_BYTES));
+        region
+    }
+
+    pub(crate) fn keyed_domain(&self, keys: Types) -> Option<Types> {
+        let (symbols, strings) = self.key_kinds?;
+        Some(if keys == Types::SYMBOL { symbols }
+            else if keys.subset(Types::OPTIONAL_BYTES) { strings }
+            else { symbols.union(strings) })
+    }
+
     pub(crate) fn collected_pairs(fields: Types) -> Self {
         let mut whole = Domains::default();
         whole.levels[0].arrays = Types::ARRAY.0;
         whole.levels[1].arrays = fields.0;
         Self::wide(whole)
+    }
+
+    pub(crate) fn string_rows(mode: Option<crate::expr::Encoding>, first: ExprId) -> Self {
+        let mut region = Self::collected_pairs(Types::OPTIONAL_BYTES);
+        region.whole.levels[0].array_writes = Types::ARRAY.0;
+        region.string_elements = mode.map(|mode| (1, mode));
+        region.capture_floor = Some(first);
+        region
+    }
+
+    pub(crate) fn capture_floor(&self) -> Option<ExprId> { self.capture_floor }
+
+    pub(crate) fn accepts_string_row(&self, id: ExprId, mode: Option<crate::expr::Encoding>) -> bool {
+        self.capture_floor.is_some_and(|first| id >= first
+            && (*self == Self::string_rows(mode, first) || *self == Self::string_rows(None, first)))
+    }
+
+    pub(crate) fn element_encoding(&self) -> Option<crate::expr::Encoding> {
+        self.string_elements.and_then(|(depth, mode)| (depth == 0).then_some(mode))
     }
 
     pub(crate) fn hash_values(&self) -> Self {
@@ -201,7 +247,9 @@ impl Regions {
     }
 
     pub(crate) fn tail(&self) -> Self {
-        Self::wide(self.whole.next())
+        let mut child = Self::wide(self.whole.next());
+        child.string_elements = self.string_elements.and_then(|(depth, mode)| Some((depth.checked_sub(1)?, mode)));
+        child
     }
 
     pub(crate) fn has_indexed_prefix(&self) -> bool {
@@ -231,9 +279,37 @@ impl Regions {
         Some((fact.types, fact.children.clone()))
     }
 
+    pub(crate) fn index_values(&mut self, keys: &BTreeMap<Vec<u8>, Types>,
+        collectors: Option<&std::collections::BTreeSet<Vec<u8>>>,
+    ) {
+        self.keys = Some(Rc::new(keys.iter().map(|(key, types)| {
+            let children = if collectors.is_some_and(|set| set.contains(key)) {
+                Self::partitioned_collector()
+            } else { self.tail() };
+            (key.clone(), Indexed { types: *types, children })
+        }).collect()));
+        if collectors.is_some_and(|set| !set.is_empty()) {
+            // Unknown-key reads cannot use a particular child's partition.
+            // Widen the possible reads and intersect write permissions.
+            let child = Self::partitioned_collector().whole;
+            for (layer, other) in self.whole.levels[1..].iter_mut().zip(child.levels) {
+                *layer = layer.union(other);
+            }
+        }
+    }
+
+    pub(crate) fn indexed_types(&self) -> Option<BTreeMap<Vec<u8>, Types>> {
+        Some(self.keys.as_ref()?.iter().map(|(k, v)| (k.clone(), v.types)).collect())
+    }
+
     pub(crate) fn key(&self, key: &[u8]) -> Option<(Types, Self)> {
-        let entry = self.keys.as_ref()?.get(key)?;
-        Some((entry.types.union(Types::NIL), entry.children.clone()))
+        let keys = self.keys.as_ref()?;
+        // An indexed table rejects all non-nil stores to unlisted keys.
+        // Absence and a stored nil have the same result for Hash#[].
+        Some(match keys.get(key) {
+            Some(entry) => (entry.types.union(Types::NIL), entry.children.clone()),
+            None => (Types::NIL, self.tail()),
+        })
     }
 
     pub(crate) fn accepts_merge(&self, source: &Self) -> bool {
@@ -355,5 +431,43 @@ impl Regions {
             result
         }
         shape(root, TRACKED_DEPTH, sites, &inherited, &walk, &mut shapes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_rows_cannot_import_earlier_aliases_even_through_a_join() {
+        let a = Regions::string_rows(None, ExprId(5));
+        let b = Regions::string_rows(None, ExprId(8));
+        assert!(!a.accepts_string_row(ExprId(4), None));
+        assert!(a.join(&a).accepts_string_row(ExprId(5), None));
+        assert!(!a.join(&b).accepts_string_row(ExprId(6), None));
+        assert_eq!(a.join(&b).capture_floor(), None);
+        assert_eq!(a.tail().capture_floor(), None);
+    }
+
+    #[test]
+    fn nested_collectors_preserve_keyed_writes_without_narrowing_dynamic_reads() {
+        let mut outer = Regions::decoded_tree(Types::OPTIONAL_BYTES, Types::SYMBOL.union(Types::BYTES));
+        outer.whole.levels[0].hashes |= Types::HASH.0;
+        let indexed = b"indexed".to_vec();
+        let plain = b"plain".to_vec();
+        outer.index_values(&BTreeMap::from([
+            (indexed.clone(), Types::HASH), (plain.clone(), Types::HASH),
+        ]), Some(&std::collections::BTreeSet::from([indexed.clone()])));
+        let (_, nested) = outer.key(&indexed).unwrap();
+        let (_, scalar) = outer.key(&plain).unwrap();
+        assert_eq!(nested.keyed_domain(Types::SYMBOL), Some(Types::ARRAY.union(Types::NIL)));
+        assert_eq!(nested.keyed_domain(Types::BYTES), Some(Types::OPTIONAL_BYTES));
+        assert!(outer.accepts_hash_store(Some(&indexed), Types::HASH, Some(&nested)));
+        assert!(!outer.accepts_hash_store(Some(&plain), Types::HASH, Some(&nested)));
+        assert!(!outer.accepts_hash_store(Some(&indexed), Types::HASH, Some(&scalar)));
+        let unknown = outer.tail();
+        assert!(unknown.whole.values(Types::HASH).unwrap().contains(Types::ARRAY));
+        assert!(!unknown.accepts_hash_store(None, Types::BYTES, None));
+        assert!(!unknown.accepts_hash_store(None, Types::ARRAY, None));
     }
 }

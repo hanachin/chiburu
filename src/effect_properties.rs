@@ -14,7 +14,7 @@ pub(crate) fn writes(action: &Action) -> Option<Writes<'_>> {
         Action::Materialize { .. } | Action::FreshCollection { .. } | Action::HandlerValues { .. } | Action::ExceptionCause { .. } | Action::FreezeString { .. } | Action::ReplaceString { .. } | Action::RetagString { .. } => None,
         Action::Write { .. } | Action::Delete { .. } | Action::ShiftHash { .. } | Action::Clear { .. } | Action::FreezeCollection { .. }
         | Action::Merge { .. } | Action::WriteBinding { .. } | Action::DeleteBinding { .. } => Some(Writes::Hash),
-        Action::StoreField { row: array, .. } | Action::PushArray { array, .. } | Action::PopArray { array, .. }
+        Action::StoreField { row: array, .. } | Action::PushArray { array, .. } | Action::ConcatArray { array, .. } | Action::PopArray { array, .. }
         | Action::ShiftArray { array, .. } | Action::CompactArray { array, .. } => Some(Writes::Array(array)),
         Action::Snapshot { .. } | Action::Count { .. } | Action::Read { .. }
         | Action::Copy { .. } | Action::LastArray { .. } | Action::ArrayAt { .. }
@@ -62,15 +62,23 @@ pub(crate) fn callback_writes(nodes: &[Node]) -> (bool, bool) {
 pub(crate) struct HeapWrites {
     pub(crate) hashes: bool,
     pub(crate) arrays: bool,
+    pub(crate) fields: bool,
     pub(crate) strings: bool,
     freezes_strings: bool,
 }
 
 impl HeapWrites {
-    const UNKNOWN: Self = Self { hashes: true, arrays: true, strings: true, freezes_strings: true };
+    const UNKNOWN: Self = Self { hashes: true, arrays: true, fields: true, strings: true, freezes_strings: true };
 
     pub(crate) fn native(functions: &[crate::recursive_methods::Function], root: usize) -> Self {
         Self::default().callees(functions, vec![root])
+    }
+
+    pub(crate) fn stores_fields(nodes: &[Node], functions: &[crate::recursive_methods::Function]) -> bool {
+        let mut effects = Self::default();
+        let mut calls = Vec::new();
+        effects.record(nodes, &mut calls);
+        effects.callees(functions, calls).fields
     }
 
     pub(crate) fn region_writes(nodes: &[Node], functions: &[crate::recursive_methods::Function]) -> bool {
@@ -115,6 +123,7 @@ impl HeapWrites {
     }
 
     fn action(&mut self, action: &Action, calls: &mut Vec<usize>) {
+        self.fields |= matches!(action, Action::StoreField { .. });
         match action {
             Action::NativeCall { function, .. } => calls.push(*function),
             Action::ReplaceString { .. } | Action::RetagString { .. } => self.strings = true,
@@ -147,7 +156,7 @@ pub(crate) fn join_effects(nodes: &[Node]) -> Option<JoinEffects> {
                 // Allocations stay on the incoming edge. The conservative
                 // write case rechecks the projected store and surviving values.
                 Action::Scanner { .. } | Action::Write { .. } | Action::Merge { .. } | Action::WriteBinding { .. }
-                | Action::PushArray { .. } | Action::NativeCall { .. }
+                | Action::PushArray { .. } | Action::ConcatArray { .. } | Action::NativeCall { .. }
                 | Action::Materialize { .. } | Action::FreshCollection { .. }
                 | Action::Delete { .. } | Action::ShiftHash { .. } | Action::DeleteBinding { .. } | Action::Clear { .. } | Action::PopArray { .. }
                 | Action::CompactArray { .. } | Action::ShiftArray { .. } | Action::ReplaceString { .. } | Action::RetagString { .. }

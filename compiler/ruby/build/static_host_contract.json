@@ -1,21 +1,22 @@
 {
   "schema": "static-host-operations-v1",
   "sources": {
-    "host/host.wit": "9d651961515f63d9279b4c66aaa41f24427983e704b2a63b531d5db9bde6e688",
-    "host/generated/boundary-ir.json": "d827c70a53198cbfa1f40e952760368259b50a86eae45c8260fa79ecf3c7a7aa",
+    "host/host.wit": "55198f3aedf52b67be0045d40cf8305268fc57ed468c2232ceb98f86d20e6862",
+    "host/generated/boundary-ir.json": "863d19b6c833b777cc35ab07ca554456a072bd0c9d0267e25f93b56373706737",
     "host/regexp.rb": "767671e7f6e22e5b98198f724c09781193beb3a5d435de7c50be63c72a72b155",
-    "host/generated/regexp.rb": "f55394937d5215193bf2aacb8e5331a7bd9032a283daa8bef6761fc2da3cf920",
+    "host/generated/regexp.rb": "963dba96c559679a4bd0576d9fe52588abdfc2ef74c50fb38d9b164773373e67",
     "host/codec.mjs": "d7a35677339ccc0fadbc24864bff51e88dd808e13bf1f1adc5504224cf27f16c",
     "host/binding.mjs": "4b29386a84dbb593dc7ca98fce43715fc616ee36428f28f3beb02a01bf05e0d8",
-    "host/regexp-service.mjs": "4163fc94d47aa9f7ec1f6cf8e44702a8fb48e5e1010157bc8c0f19558bd87bae",
-    "host/regexp-algorithms.mjs": "967c0f51572c1daaafe34985d5238ec74456b1d7c240b3dac58021734146ce91",
+    "host/regexp-service.mjs": "4144594b2328b05cf63999e0b05b6537d4f50028a81f5b4a32228f9874d05688",
+    "host/regexp-algorithms.mjs": "8768cf2836532849ba86ae0d6467d8a9b4ff08816d14d0e86cf68da7582dcb16",
     "chiburu/lib/core/parity/regexp.rb": "2ab5c21aefa91d32945639e294abcd2a3da1b2d7aebd8f377e0b942996cd458e",
     "chiburu/lib/backref_ir.rb": "e797babfed60e99f397c9758df6ab183459c97dd41fb9a0ace2aafed322d04da",
     "chiburu/lib/hash_equal_runtime.wat": "1128511081d8fb296da58fd218727b45594555a6daec9543e915e3d64e2cf71b",
     "host/text-storage.mjs": "e2385a63235a08e35eb5339bd72e7c4cdfd65f8f60f60aae727c93e33a82e8bd",
     "host/text-codec.mjs": "1928b7bbe280e370efab98a7683291d7fa873eae0e6628c2714fb55f615d4f47",
     "host/text-substitution.mjs": "535dd44d0bd8b12bf37f0b250ae93eef9a3569d70e215fef9b6c3544ee3cb872",
-    "host/text-trim.mjs": "9133c89a5643e9ecdc5c45ac1d1cc3a36bd7e9f0a622827efe7cdcb093f259fc"
+    "host/text-trim.mjs": "9133c89a5643e9ecdc5c45ac1d1cc3a36bd7e9f0a622827efe7cdcb093f259fc",
+    "host/regexp-replace.mjs": "d55db0e7c1642415a8da4b72e6bc738df3d0495927e1e872dca73ca3d90c23c4"
   },
   "role": "Source identities for typed Host and regexp operations"
 }

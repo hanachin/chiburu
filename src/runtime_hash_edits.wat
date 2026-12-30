@@ -77,6 +77,21 @@
  (i32.store offset=8 (local.get $out)(i32.load offset=8 (local.get $array)))
  (local.get $out))
 
+;; Read the entire original stack before replacing the header. This
+;; snapshots the sequence even for a.concat(a), preserving row identity.
+(func $runtime_shared_array_concat (param $array i32)(param $source i32)
+ (local $stack i32)(local $items i32)(local $i i32)(local $count i32)
+ (local.set $count (i32.load offset=4 (local.get $source)))
+ (if (i32.eqz (local.get $count))(then (return)))
+ (local.set $items (call $array_dense (i32.load offset=8 (local.get $source))))
+ (local.set $stack (i32.load offset=8 (local.get $array)))
+ (loop $append
+  (local.set $stack (call $stack_push (local.get $stack)
+   (call $array_item (local.get $items)(local.get $i))))
+  (br_if $append (i32.lt_u (local.tee $i (i32.add (local.get $i)(i32.const 1)))(local.get $count))))
+ (i32.store offset=8 (local.get $array)(local.get $stack))
+ (i32.store offset=4 (local.get $array)(i32.load offset=4 (local.get $stack))))
+
 (func $runtime_shared_array_shift (param $array i32)(result i32)
  (local $source i32)(local $count i32)(local $index i32)(local $tail i32)
  (local.set $count (i32.load offset=4 (local.get $array)))

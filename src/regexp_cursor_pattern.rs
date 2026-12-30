@@ -4,6 +4,7 @@ use crate::regexp_binary_atoms::{atom, contains, mask, Language, Mask};
 use crate::regexp_syntax::take;
 use std::{collections::HashMap, rc::Rc};
 
+#[derive(PartialEq)]
 enum Part {
     Byte(Mask),
     Seq(Vec<Part>),
@@ -48,7 +49,31 @@ impl Part {
     }
 }
 
-struct Parser<'a> { source: &'a [u8], groups: u8, folded: bool, binary: bool }
+// Factor (?:XY)?X into X(?:YX)? when the common prefix X has no
+// captures. Greedy order still tests the longer branch first. The emitter
+// checks disjoint starts and non-nullable tails on the factored sequence,
+// so an incomplete suffix can never require a retry of the shorter arm.
+fn factor_optional_prefix(parts: &mut [Part]) {
+    for i in 0..parts.len() {
+        let (left, right) = parts.split_at_mut(i + 1);
+        let Part::Repeat(body, b'?') = &mut left[i] else { continue };
+        let Part::Seq(items) = body.as_mut() else { continue };
+        let common = items.iter().zip(right.iter()).take_while(|(x, y)| {
+            let simple = match x {
+                Part::Byte(_) => true,
+                Part::Repeat(atom, _) => matches!(atom.as_ref(), Part::Byte(_)),
+                _ => false,
+            };
+            simple && x == y
+        }).count();
+        if common > 0 && common < items.len() {
+            items.rotate_left(common);
+            parts[i..=i + common].rotate_left(1);
+        }
+    }
+}
+
+struct Parser<'a> { source: &'a [u8], groups: u8, folded: bool, dot_all: bool, binary: bool }
 
 impl Parser<'_> {
     fn parse(&mut self, depth: u8) -> Option<Part> {
@@ -67,7 +92,11 @@ impl Parser<'_> {
                     if !take(&mut self.source,b")") { return None; }
                     if let Some(index) = capture { Part::Capture(index, Box::new(body)) } else { body }
                 } else {
-                    let mut set = atom(&mut self.source, Language::Scanner)?;
+                    let mut set = if self.dot_all && take(&mut self.source, b".") {
+                        [u8::MAX; 32]
+                    } else {
+                        atom(&mut self.source, Language::Scanner)?
+                    };
                     if self.folded {
                         set = mask(|b| contains(&set,b) || contains(&set,b.to_ascii_lowercase()) || contains(&set,b.to_ascii_uppercase()));
                     }
@@ -81,6 +110,7 @@ impl Parser<'_> {
                 }
                 parts.push(part);
             }
+            factor_optional_prefix(&mut parts);
             branches.push(Part::Seq(parts));
             if !take(&mut self.source,b"|") { break; }
         }
@@ -170,12 +200,13 @@ impl Cache {
     }
 }
 pub(crate) fn compile(mut source: &[u8], flags: i64) -> Option<Pattern> {
-    if flags & !33 != 0 || source.len() > 512 || !source.is_ascii() { return None; }
+    if flags & !37 != 0 || source.len() > 512 || !source.is_ascii() { return None; }
     let anchored = take(&mut source,br"\A");
     let folded = flags & 1 != 0;
     // Case-folding a complemented byte class requires folding before complement.
     if folded && (source.windows(2).any(|p| p == b"[^") || source.windows(2).any(|p| matches!(p, br"\D" | br"\H" | br"\S" | br"\W"))) { return None; }
-    let mut parser = Parser { source, groups: 0, binary: folded, folded };
+    let binary = folded || source.windows(2).any(|p| p == b"[:");
+    let mut parser = Parser { source, groups: 0, binary, folded, dot_all: flags & 4 != 0 };
     let body = parser.parse(0)?;
     if !parser.source.is_empty() { return None; }
     // In /\Aa|b/ only the first alternative is anchored.
@@ -209,6 +240,17 @@ pub(crate) fn binary_literal(source: &[u8], flags: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_factor_prefixes_with_an_unambiguous_continuation() {
+        let p = compile(br"((?:[[:alpha:]_][-[:alnum:]._]*:)?[[:alpha:]_][-[:alnum:]._]*)\s*>", 4).unwrap();
+        assert!(p.binary_only);
+        assert_eq!(p.table[1], 2);
+        assert!(compile(br"(?:a:)?a:", 0).is_none());
+        assert!(compile(br"(?:a:)?a", 0).is_none());
+        assert!(compile(br"(?:(a):)?(a)!", 0).is_none());
+        assert!(compile(br"a.b", 4).unwrap().binary_only);
+    }
+
     #[test]
     fn distinguishes_deterministic_prefixes_from_patterns_requiring_backtracking() {
         for (pattern, flags) in [

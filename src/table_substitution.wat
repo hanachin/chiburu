@@ -31,7 +31,7 @@
  (i32.load offset=20 (local.get $rule)))
 
 ;; Return [new bytes, last start, last end]. A last start of -1 means no match.
-(func $table_substitute (param $s i32)(param $table i32)(result i32)
+(func $table_substitute (param $s i32)(param $table i32)(param $line_start i32)(result i32)
  (local $base i32)(local $end i32)(local $p i32)(local $key_width i32)(local $replacement i32)
  (local $out i32)(local $cursor i32)(local $result i32)(local $pass i32)
  (local $width i32)(local $last i32)(local $after i32)(local $size i64)
@@ -44,8 +44,13 @@
   (local.set $p (local.get $base))
   (block $scanned (loop $scan
    (br_if $scanned (i32.eq (local.get $p)(local.get $end)))
-   (call $sub_rule (local.get $table)(local.get $p)(local.get $end))
-   (local.set $width)(local.set $replacement)(local.set $key_width)
+   ;; Test the original subject, including when a match consumes a newline.
+   (local.set $key_width (i32.const 0))
+   (block $skip_rule
+    (if (i32.and (local.get $line_start)(i32.ne (local.get $p)(local.get $base)))(then
+     (br_if $skip_rule (i32.ne (i32.load8_u (i32.sub (local.get $p)(i32.const 1)))(i32.const 10)))))
+    (call $sub_rule (local.get $table)(local.get $p)(local.get $end))
+    (local.set $width)(local.set $replacement)(local.set $key_width))
    (if (local.get $key_width)
     (then
      (if (local.get $pass)
@@ -79,7 +84,7 @@
 
 (func $translate_ascii (param $s i32)(param $table i32)(param $unicode i32)(result i32)
  (local $result i32)(local $out i32)
- (local.set $result (call $table_substitute (local.get $s)(local.get $table)))
+ (local.set $result (call $table_substitute (local.get $s)(local.get $table)(i32.const 0)))
  (if (i64.lt_s (i64.load offset=8 (call $array_item (local.get $result)(i32.const 1)))(i64.const 0))
   (then (return (call $copy (local.get $s)))))
  (local.set $out (call $array_item (local.get $result)(i32.const 0)))

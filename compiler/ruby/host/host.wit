@@ -30,11 +30,16 @@ interface regexp {
   record span { start: s64, end: s64 }
   record named-capture { name: string, indices: list<s64> }
   record metadata-info { options: s64, encoding: string, fixed: bool, names: list<string>, captures: list<named-capture> }
+  record replacement { text: string, last-match: option<list<option<span>>> }
+  record byte-replacement { output: list<u8>, last-match: option<list<option<span>>> }
   record split-info { fields: list<list<u8>>, last-match: option<list<option<span>>> }
   metadata: func(source: list<u8>, options: s64) -> result<metadata-info, string>;
   test: func(source: list<u8>, options: s64, input: list<u8>, position: s64) -> result<bool, string>;
   search: func(source: list<u8>, options: s64, input: list<u8>, byte-offset: s64) -> result<option<list<option<span>>>, string>;
+  search-bytes: func(source: list<u8>, options: s64, input: list<u8>, byte-offset: s64) -> result<option<list<option<span>>>, string>;
   split: func(source: list<u8>, options: s64, input: list<u8>, limit: s64, source-encoding: s64, input-encoding: s64) -> result<split-info, string>;
+  replace: func(source: list<u8>, options: s64, input: list<u8>, template: list<u8>) -> result<replacement, string>;
+  replace-bytes: func(source: list<u8>, options: s64, input: list<u8>, template: list<u8>, first: bool) -> result<byte-replacement, string>;
 }
 
 // The general JSON codec uses a flat token stream.

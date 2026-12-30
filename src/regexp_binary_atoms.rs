@@ -102,6 +102,12 @@ fn class(source: &mut &[u8], language: Language, depth: u8) -> Option<Mask> {
 }
 
 fn class_atom(source: &mut &[u8], language: Language, depth: u8) -> Option<(Mask, Option<u8>)> {
+    if matches!(language, Language::Scanner) {
+        // Scanner programs using these POSIX classes are restricted to
+        // binary or proven ASCII input. Unicode letters use the text matcher.
+        if take(source, b"[:alpha:]") { return Some((mask(|b| b.is_ascii_alphabetic()), None)); }
+        if take(source, b"[:alnum:]") { return Some((mask(|b| b.is_ascii_alphanumeric()), None)); }
+    }
     if source.starts_with(b"&&") || source.starts_with(b"[:") {
         return None;
     }

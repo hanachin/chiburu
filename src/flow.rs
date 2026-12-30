@@ -69,6 +69,7 @@ pub struct Flow {
     pub(crate) call_prefix: crate::call_prefix::Cache,
     pub(crate) argument_returns: std::cell::OnceCell<Option<crate::call_prefix::ArgumentReturns>>,
     pub(crate) hash_delegate_prefix: crate::hash_delegate_prefix::Cache,
+    pub(crate) loop_headers: Vec<usize>,
     pub(crate) unwind_headers: Vec<usize>,
     pub(crate) loop_shapes: std::cell::OnceCell<BTreeMap<usize, crate::source_while::Shape>>,
     pub(crate) partial_evaluation: std::cell::OnceCell<crate::memo_summaries::admission::Sites>,
@@ -84,6 +85,12 @@ pub fn conditional(op: &Opcode) -> bool {
     matches!(op, JumpIf | JumpNot | JumpNil)
 }
 impl Flow {
+    /// The next point where the work queue must see the original loop
+    /// inputs. A batch may reach this instruction but cannot consume it.
+    pub(crate) fn next_loop_header(&self, pc: usize) -> Option<usize> {
+        self.loop_headers.get(self.loop_headers.partition_point(|&header| header <= pc)).copied()
+    }
+
     pub fn decode(r: &Record) -> Self {
         let n = r.instructions.len();
         let indices: BTreeMap<_, _> = r
@@ -102,6 +109,7 @@ impl Flow {
         let mut protection = vec![];
         let mut exceptional = vec![];
         let mut delayed = IndexSet::new();
+        let mut loop_headers = Vec::new();
         let mut unwind_headers = Vec::new();
         for (i, s) in r.instructions.iter().enumerate() {
             context_known &= s.aot_jump_target.is_none() && !matches!(s.op, Unknown(_));
@@ -116,6 +124,7 @@ impl Flow {
                         dest.clear()
                     };
                     dest.insert(j);
+                    if j < i && s.op == Jump { loop_headers.push(j); }
                     if s.op == JumpUnwind {
                         delayed.insert(j);
                         if j < i && r.catch_handlers.iter().any(|h| h.kind == 1 && h.begin <= s.pc
@@ -193,6 +202,8 @@ impl Flow {
                 }
             }
         }
+        loop_headers.sort_unstable();
+        loop_headers.dedup();
         Self {
             normal,
             unwind,
@@ -212,7 +223,7 @@ impl Flow {
             call_prefix: Default::default(),
             argument_returns: Default::default(),
             hash_delegate_prefix: Default::default(),
-            unwind_headers,
+            loop_headers, unwind_headers,
             loop_shapes: Default::default(),
             partial_evaluation: Default::default(),
             context_live: Default::default(),

@@ -73,6 +73,7 @@ impl Census {
             ReturnTo::ArrayInitialize(_) => "Array initializer continuation",
             ReturnTo::StringSubstitution(_) => "String substitution continuation",
             ReturnTo::Interpolate(_) => "interpolation continuation",
+            ReturnTo::RegexpSubstitution(_) => "Regexp substitution continuation",
             ReturnTo::RegexpIndex => "Regexp index continuation",
             ReturnTo::Negate => "negation continuation",
         });

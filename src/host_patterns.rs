@@ -41,7 +41,7 @@ impl Inventory {
         if call.owner != "Host::Regexp" { return; }
         self.sites += 1;
         // Unsupported operations cannot be served by the finite runtime.
-        if !matches!(call.name.as_str(), "metadata" | "test" | "search" | "split") {
+        if !matches!(call.name.as_str(), "metadata" | "test" | "search" | "split" | "replace" | "replace-bytes" | "search-bytes") {
             self.unknown_sources.push(format!("event:{}:unsupported-operation:{}", call.event, call.name));
         } else if let Some((bytes, options)) = source(call, arena) {
             let mut source_hex = String::with_capacity(bytes.len() * 2);

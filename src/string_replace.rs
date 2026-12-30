@@ -68,6 +68,15 @@ pub(crate) fn send(
     }
     let [source] = args else { return Ok(None) };
     let append = matches!(name, "<<" | "concat");
+    if append && expr::types(source) == Some(Types::OPTIONAL_BYTES) {
+        return Ok(Some(Step::Refine { value: source.clone(), nil_test: true }));
+    }
+    if append && *source == Value::Nil {
+        verify(m, "String", name, implicit)?;
+        crate::string_mutability::check_for_content_change(m, receiver)?;
+        return Err(Failure::Ruby(Value::error_with_message("TypeError",
+            Value::text("no implicit conversion of nil into String"))));
+    }
     let shared = append && crate::string_mutability::shared(m, receiver);
     if append && !shared && expr::types(source) == Some(Types::BYTES)
         && crate::branch_facts::compatible_strings(m, receiver, source)
@@ -111,16 +120,29 @@ pub(crate) fn send(
         let preserves_mode = mode.is_some() && mode == source_mode
             || crate::branch_facts::ascii_content(m, source);
         if !preserves_mode {
-            return Err("shared String append requires an unchanged encoding".into());
+            // A non-ASCII suffix can change the tag of an ASCII prefix.
+            // Only mutate headers whose aliases participate in retag replay.
+            if !m.state.escaped_bytes.contains(receiver)
+                && !m.expressions.borrow().may_alias_retagged_string(receiver)
+            {
+                return Err("shared String append requires a tracked encoding".into());
+            }
+            if !m.expressions.borrow().shared_string_retags {
+                return Err(Failure::NeedSharedStringRetags);
+            }
+            m.expressions.borrow_mut().note_string_escape(receiver);
+            // Establish compatibility before committing either part of the
+            // mutation. A rescue must see the original bytes and encoding.
+            if !crate::branch_facts::compatible_strings(m, receiver, source) {
+                crate::string_join::check_concat(m, receiver, source)?;
+            }
         }
         let mut arena = m.expressions.borrow_mut();
         let value = arena.apply(
             expr::PureOp::Concat, vec![receiver.clone(), source.clone()], Types::BYTES,
         );
         drop(arena);
-        // An ASCII suffix preserves every supported receiver encoding.
-        // The contents write keeps the existing header, including its tag.
-        let action = write_shared_contents(m, receiver, &value)?;
+        let action = write_shared(m, receiver, &value, !preserves_mode)?;
         return finish(m, receiver.clone(), Some(action), destination);
     }
     if !(name == "replace" || implicit && matches!(name, "__core_string_replace" | "__string_replace")) {
@@ -446,9 +468,53 @@ fn nodes_have_effect(nodes: &[crate::plan::Node], mut check: impl FnMut(&Action)
     })
 }
 
+// A destructured parameter is a saved read, not an independent String.
+// Check every incoming assignment to the slot before attributing the
+// mutation to a fresh capture. Unknown calls may touch arbitrary aliases.
+pub(crate) fn capture_writes(
+    arena: &expr::Expressions, array: &Value, parameter: crate::ids::ExprId, nodes: &[crate::plan::Node],
+) -> Option<crate::ids::ExprId> {
+    use expr::{Expr, PureOp};
+    let first = arena.heap_regions(array)?.capture_floor()?;
+    if first.0 == 0 { return None; }
+    let from_row = |v: &Value| {
+        let Value::Dynamic { id, .. } = v else { return false };
+        matches!(&arena.nodes[id.0 as usize], Expr::Apply { op: PureOp::ArrayAt, args }
+            if matches!(args.first(), Some(Value::Dynamic { id, .. }) if *id == parameter))
+    };
+    let unknown = nodes_have_effect(nodes, |action| {
+        let target = match action {
+            Action::ReplaceString { target, .. } | Action::RetagString { target, .. } => target,
+            _ => return effect_may_write(action),
+        };
+        if from_row(target) { return false; }
+        let Value::Dynamic { id, .. } = target else { return true };
+        let Expr::HandlerValue { event, field, shared_heap_read: true, .. } = &arena.nodes[id.0 as usize]
+            else { return true };
+        let mut assigned = false;
+        let other = nodes_have_effect(nodes, |assignment| {
+            let Action::HandlerValues { event: source, values } = assignment else { return false };
+            if source != event { return false; }
+            assigned = true;
+            !values.get(*field as usize).is_some_and(from_row)
+        });
+        other || !assigned
+    });
+    (!unknown).then_some(first)
+}
+
 pub(crate) fn invalidate(m: &mut Machine) {
+    invalidate_except_fresh(m, None);
+}
+
+pub(crate) fn invalidate_except_fresh(m: &mut Machine, fresh_from: Option<crate::ids::ExprId>) {
     if !m.expressions.borrow().mutates_strings() {
         return;
+    }
+    for frame in &mut m.stack {
+        if let crate::machine::ReturnTo::RegexpSubstitution(sub) = &mut frame.return_to {
+            sub.invalidate(fresh_from);
+        }
     }
     if m.at_entry() {
         m.state.string_write_end = m.state.string_write_end.max(m.expressions.borrow().nodes.len());
@@ -465,7 +531,8 @@ pub(crate) fn invalidate(m: &mut Machine) {
     let writes = m.expressions.borrow().shared_string_writes;
     m.state.assumptions.retain(|test, _| {
         if crate::request_environment::is_text_fact(test) { return !writes; }
-        !matches!(test, Value::Record(name, _) if name.as_ref() == "observed-ascii") && !sensitive(test)
+        !matches!(test, Value::Record(name, _) if matches!(name.as_ref(), "observed-ascii" | "observed-string-tag"))
+            && !sensitive(test)
     });
     m.state.aliases.retain(|test, _| !sensitive(test));
     m.iterator_hash_reads.forget_string_reads();

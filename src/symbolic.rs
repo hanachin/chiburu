@@ -117,7 +117,19 @@ pub fn analyze(initial: Machine) -> R<Plan> {
 }
 
 pub(crate) fn analyze_with_log(
+    initial: Machine, log: &mut Option<crate::analysis_log::Pass>, visits: &mut u64,
+) -> R<Plan> {
+    analyze_plan(initial, log, visits, None)
+}
+
+pub(crate) fn analyze_loop(initial: Machine, frontier: Option<&mut crate::source_while::Frontier<'_>>,
+    visits: &mut u64) -> R<Plan> {
+    analyze_plan(initial, &mut None, visits, frontier)
+}
+
+fn analyze_plan(
     mut initial: Machine, log: &mut Option<crate::analysis_log::Pass>, visits: &mut u64,
+    frontier: Option<&mut crate::source_while::Frontier<'_>>,
 ) -> R<Plan> {
     initial.begin_graph();
     let native_registry = initial.recursive_methods.clone();
@@ -140,7 +152,8 @@ pub(crate) fn analyze_with_log(
     let placeholder = || Node::Response;
     let root = plan.push(placeholder());
     plan.root = Some(root);
-    let node_limit = initial.node_budget;
+    let limits = analysis_limits::QueueLimits::for_machine(&initial);
+    let node_limit = limits.total;
     let meter = initial.request_work.clone();
     let native_profile = count_native_body.then(|| initial.stack.last().map(|f| (initial.profile_run.clone(), f.record.id))).flatten();
     let native_trace = count_native_body.then(|| {
@@ -148,7 +161,7 @@ pub(crate) fn analyze_with_log(
         Some((initial.trace_log.clone()?, frame.record.id, frame.entry.clone()))
     }).flatten();
     let mut branches = Branches::default();
-    let mut result = analyze_work(&mut plan, root, initial, &mut profile, &mut branches, None);
+    let mut result = run_queue(&mut plan, root, initial, &mut profile, &mut branches, None, frontier);
     // Never publish a sampled entry or use its refusal as a final diagnostic.
     // Preserve explicit representation demands and enforce the ordinary budget.
     if branches.deferred != 0 && matches!(result, Ok(_) | Err(Failure::Refusal(_))) {
@@ -180,6 +193,9 @@ pub(crate) fn analyze_with_log(
     }
     let total_visits = plan.instruction_visits + if entry { native_registry.borrow().visits } else { 0 };
     *visits = total_visits;
+    if result.is_ok() && plan.instruction_visits - plan.outlined_visits > limits.direct {
+        result = Err(Failure::Budget(format!("static body budget after {} direct visits (limit {})", plan.instruction_visits - plan.outlined_visits, limits.direct)));
+    }
     if result.is_ok() && total_visits > node_limit {
         result = Err(Failure::Budget(format!(
             "static analysis total-work budget after {total_visits} instruction visits (limit {node_limit})"
@@ -229,48 +245,66 @@ fn schedule_array_each(
     unwind: &impl Fn(&mut Machine, Completion) -> R<Option<Completion>>,
 ) -> R<()> {
     let crate::host_each::EachStep { before, iteration, exits, receiver, destination, after } = step;
+    let (_, fields) = crate::arrays::objects::field_versions::loop_summary(
+        &m.expressions.borrow(), &before, &iteration, exits.len(),
+    );
     let mut slot = slot;
     for action in before {
         let next = plan.push(Node::Response);
         plan.nodes[slot.0 as usize] = Node::IteratorHash { action: action.into(), next };
         slot = next;
     }
+    crate::string_scanner::forget_matches(&mut m);
     crate::string_mutability::forget_runtime_frozen(&mut m);
     crate::runtime_hashes::forget_frozen_checks(&mut m);
     let uncaught = region.is_none() && crate::rack_response::uncaught_error(&m);
     // An iterator still executes its effects and selects an exit at runtime.
     // Uncaught errors need no additional Ruby activation or symbolic state.
     let resumable = exits.iter().filter(|exit| {
-        !uncaught || !matches!(exit, crate::host_each::EachExit::Raise(_))
+        !uncaught || !matches!(exit, crate::host_each::EachExit::Raise(..))
     }).count();
     forks.expand(root, &m, resumable)?;
     let next = plan.push(Node::Response);
     let failure = (resumable < exits.len()).then(|| plan.rack_failure());
     let source_loop = iteration.source_loop_initial().is_some();
     let mut failures = Vec::with_capacity(exits.len());
-    for exit in exits {
+    for (index, exit) in exits.into_iter().enumerate() {
         if let Some(target) = failure {
-            if matches!(exit, crate::host_each::EachExit::Raise(_)) {
+            if matches!(exit, crate::host_each::EachExit::Raise(..)) {
                 failures.push(target);
                 continue;
             }
         }
         let target = plan.push(Node::Response);
         let mut branch = m.clone();
+        if let Some(summary) = fields.get(index) {
+            branch.array_facts.fields.install(summary);
+        }
         if source_loop && !matches!(exit, crate::host_each::EachExit::Resume { .. }) {
             // The child has unwound the entire activation, including any
             // ensure protecting the latch. Do not run those handlers again.
             let frame = branch.stack.last_mut().unwrap();
             frame.handled.extend(frame.flow.protection[frame.pc].iter().copied());
         }
+        // A source loop can transfer control out of the method. Restore the
+        // selected edge's writes to captured locals and objects before unwinding.
+        let writes = match &exit {
+            crate::host_each::EachExit::Resume { writes, .. }
+            | crate::host_each::EachExit::Return { writes, .. }
+            | crate::host_each::EachExit::Raise(_, writes) => writes.as_slice(),
+            crate::host_each::EachExit::Break(_) => &[],
+        };
+        for (location, value) in writes {
+            location.write(&mut branch.state, value.clone())?;
+        }
         match exit {
-            crate::host_each::EachExit::Resume { pc, registers } => {
+            crate::host_each::EachExit::Resume { pc, registers, .. } => {
                 let frame = branch.stack.last_mut().unwrap();
                 frame.pc = pc;
                 for (i, value) in registers { frame.registers[i] = value; }
                 work.push((target, branch));
             }
-            crate::host_each::EachExit::Raise(error) => {
+            crate::host_each::EachExit::Raise(error, _) => {
                 if let Some(completion) = unwind(&mut branch, Completion::Raise(error))? {
                     finish(plan, target, branch, completion, region)?;
                 } else {
@@ -281,7 +315,7 @@ fn schedule_array_each(
                 crate::host_each::result(&mut branch, value, destination)?;
                 work.push((target, branch));
             }
-            crate::host_each::EachExit::Return { home, value } => {
+            crate::host_each::EachExit::Return { home, value, .. } => {
                 let transfer = Completion::Control(Value::Transfer {
                     kind: "nonlocal_return".into(),
                     value: Box::new(value),
@@ -477,9 +511,18 @@ pub(crate) fn analyze_work(
     initial: Machine,
     profile: &mut Option<crate::analysis_profile::Profile>,
     forks: &mut Branches,
-    mut region: Option<&mut Region<'_>>,
+    region: Option<&mut Region<'_>>,
 ) -> R<()> {
-    let budget = initial.node_budget;
+    run_queue(plan, root, initial, profile, forks, region, None)
+}
+
+fn run_queue(
+    plan: &mut Plan, root: NodeId, initial: Machine,
+    profile: &mut Option<crate::analysis_profile::Profile>, forks: &mut Branches,
+    mut region: Option<&mut Region<'_>>, mut frontier: Option<&mut crate::source_while::Frontier<'_>>,
+) -> R<()> {
+    let limits = analysis_limits::QueueLimits::for_machine(&initial);
+    let budget = limits.total;
     let native = initial.native_frame.is_some() && initial.array_callback_depth == 1;
     let native_queue = native && region.is_none() && plan.root == Some(root);
     let mut native_entry = native_queue;
@@ -750,7 +793,7 @@ pub(crate) fn analyze_work(
             || continue_closure_literals && matches!(op, Block | Lambda)
             || followups.may_continue(op)
     };
-    let unwind_returns = |machine: &mut Machine,
+    let unwind_returns = |plan: &mut Plan, slot: &mut NodeId, machine: &mut Machine,
                           mut completion,
                           cuts: &[crate::effect_join::Boundary],
                           source_entry: bool,
@@ -759,7 +802,14 @@ pub(crate) fn analyze_work(
             let caller = source_entry
                 .then(|| return_resume(machine, &completion, continue_source_returns, continues_after_return, source_pairs))
                 .flatten();
-            if let Some(result) = unwind(machine, completion)? { return Ok(Some(result)); }
+            let mut emit = |action: crate::runtime_hashes::Action| {
+                let next = plan.push(Node::Response);
+                plan.nodes[slot.0 as usize] = Node::IteratorHash { action: action.into(), next };
+                *slot = next;
+            };
+            if let Some(result) = machine.unwind_with_effect(completion, boundary, Some(&mut emit))? {
+                return Ok(Some(result));
+            }
             let Some(caller) = caller else { return Ok(None); };
             let cut = cuts.iter().filter_map(|join| join.stop(machine)).min();
             let (record, pc) = caller.site;
@@ -820,7 +870,14 @@ pub(crate) fn analyze_work(
         let stop = cuts.iter().filter_map(|b| b.stop(m)).min();
         crate::memo_summaries::after_effect(m, stop, &mut plan.instruction_visits);
     };
-    while let Some((slot, mut m, pending)) = schedule.next(&mut work, plan, profile)? {
+    loop {
+        let Some((mut slot, mut m, pending)) = schedule.next(&mut work, plan, profile)? else {
+            if let Some(waiting) = frontier.take() {
+                waiting.release(plan, &mut work)?;
+                if !work.is_empty() { continue; }
+            }
+            break;
+        };
         if let Some(test) = pending {
             schedule.expand((slot, m), test, root, plan, &mut work, forks, profile)?;
             continue;
@@ -867,6 +924,10 @@ pub(crate) fn analyze_work(
                     break;
                 }
             }
+            if let Some(waiting) = frontier.as_mut().filter(|split| split.waits(&m)) {
+                waiting.suspend(slot, m);
+                break;
+            }
             if let Some(result) = m.source_loop.as_ref().and_then(|stop| stop.result(&m, std::mem::take(&mut entering_loop))) {
                 finish(plan, slot, m, Completion::Return(result), &mut region)?;
                 break;
@@ -875,8 +936,11 @@ pub(crate) fn analyze_work(
             // continuations return to the enclosing proof just like an
             // iterator's. Keep the region's own return boundary intact.
             if region.as_ref().is_none_or(|r| m.stack.len() > r.boundary + 1) {
-                if let Some((step, visits)) = crate::source_while::outline(&mut m)? {
-                    plan.instruction_visits += visits;
+                let mut cost = 0;
+                let step = crate::source_while::outline(&mut m, budget.saturating_sub(plan.instruction_visits), &mut cost);
+                plan.instruction_visits += cost;
+                plan.outlined_visits += cost;
+                if let Some(step) = step? {
                     schedule_array_each(plan, &mut work, slot, root, m, step, forks, &mut region, &unwind)?;
                     break;
                 }
@@ -911,14 +975,25 @@ pub(crate) fn analyze_work(
             if forks.total >= 128 && learning.as_ref().is_some_and(|batch| !batch.borrow().keys.is_empty()) {
                 return Err("request input discovery needs another pass".into());
             }
+            if budget > limits.direct && plan.instruction_visits - plan.outlined_visits >= limits.direct {
+                return Err(Failure::Budget(format!(
+                    "static body budget after {} direct visits (limit {}, {} total); at {}",
+                    plan.instruction_visits - plan.outlined_visits, limits.direct, plan.instruction_visits, analysis_limits::stack(&m)
+                )));
+            }
             if visits >= budget {
                 return Err(Failure::Budget(format!(
                     "static analysis total-work budget after {} instruction visits (limit {budget}, {} graph nodes, {} branch forks); at {}",
                     visits, plan.nodes.len(), forks.total, analysis_limits::stack(&m)
                 )));
             }
-            let transfer_rid = m.stack.last().ok_or("missing activation")?.record.id;
+            let frame = m.stack.last().ok_or("missing activation")?;
+            let transfer_rid = frame.record.id;
+            // Give the loop analysis its entry state before a straight-line
+            // transfer can read the guard and specialize the first iteration.
+            let loop_entry = frame.flow.next_loop_header(frame.pc);
             let region_stop = m.source_loop.as_ref().and_then(|stop| stop.next(m.stack.last()?)).into_iter()
+                .chain(loop_entry)
                 .chain(prefix.map(|prefix| prefix.end))
                 .chain(m.iterator_return.and_then(|(frame, stop, _)| {
                     (m.stack.last()?.frame == Value::Local(frame)).then_some(stop)
@@ -967,7 +1042,7 @@ pub(crate) fn analyze_work(
             } else {
                 // An unsuccessful probe can consume the remaining budget.
                 let count = crate::block_reuse::analyze(
-                    &mut m, budget.saturating_sub(plan.instruction_visits).min(32) as usize, transfer_stop,
+                    &mut m, budget.saturating_sub(plan.instruction_visits).min(limits.direct.saturating_sub(plan.instruction_visits - plan.outlined_visits)).min(32) as usize, transfer_stop,
                 ).map_err(|error| match error {
                     Failure::Refusal(message) => crate::analysis_refusal::at(&m, message),
                     other => other,
@@ -1021,7 +1096,7 @@ pub(crate) fn analyze_work(
                         completion = result;
                     }
                     if let Some(completion) = completion {
-                        if let Some(result) = unwind_returns(&mut m, completion, schedule.boundaries(),
+                        if let Some(result) = unwind_returns(plan, &mut slot, &mut m, completion, schedule.boundaries(),
                             region.is_none(), profile)? {
                             finish(plan, slot, m, result, &mut region)?;
                             break;
@@ -1039,7 +1114,7 @@ pub(crate) fn analyze_work(
                         }
                     }
                     if let Some(completion) = m.finish_tail_return(transfer_rid, end - 1, depth, transfer_stop)? {
-                        if let Some(result) = unwind_returns(&mut m, completion, schedule.boundaries(),
+                        if let Some(result) = unwind_returns(plan, &mut slot, &mut m, completion, schedule.boundaries(),
                             region.is_none(), profile)? {
                             finish(plan, slot, m, result, &mut region)?;
                             break;
@@ -1343,7 +1418,7 @@ pub(crate) fn analyze_work(
                     domains.collect(error)?;
                     break;
                 }
-                Err(error @ (Failure::DiscoveryBranches(_) | Failure::Budget(_) | Failure::SharedArrayDomain | Failure::NeedSharedStringWrites | Failure::NeedSharedStringRetags | Failure::NeedSharedCollectionFreeze | Failure::NeedSharedSavedArray(_) | Failure::NeedHashCopyDomain | Failure::NeedHashPromotion(_) | Failure::NeedNativeBoundary(_) | Failure::NeedProjection(_))) => return Err(error),
+                Err(error @ (Failure::DiscoveryBranches(_) | Failure::Budget(_) | Failure::SharedArrayDomain | Failure::NeedSharedStringWrites | Failure::NeedSharedStringRetags | Failure::NeedSharedCollectionFreeze | Failure::NeedSharedSavedArray(_) | Failure::NeedSharedSavedHash(..) | Failure::NeedHashCopyDomain | Failure::NeedHashPromotion(_) | Failure::NeedTreePromotion(..) | Failure::NeedArrayPromotion(_) | Failure::NeedCursorPromotion(_) | Failure::NeedNativeBoundary(_) | Failure::NeedProjection(_))) => return Err(error),
                 Err(Failure::Refusal(e)) => {
                     // A completed callback can be rejected by the caller's
                     // projection check. Account for that work on failure too.
@@ -1351,7 +1426,15 @@ pub(crate) fn analyze_work(
                     return Err(crate::analysis_refusal::at(&m, e))
                 }
             };
-            plan.instruction_visits += m.nested_analysis_visits - nested_before;
+            let nested = m.nested_analysis_visits - nested_before;
+            plan.instruction_visits += nested;
+            // An ordered block owns a separate queue and has already
+            // checked its direct-work limit. Charge it to total work,
+            // just like an outlined source loop, without charging each
+            // enclosing method the same direct visits again.
+            if matches!(step, Step::ArrayEach(_)) {
+                plan.outlined_visits += nested;
+            }
             let getters = m.inlined_getters - getters_before;
             plan.inlined_getters += getters;
             if let Some(profile) = profile {
@@ -1378,7 +1461,7 @@ pub(crate) fn analyze_work(
                         &mut m, site, site.1 + usize::from(reader_test || rescue_match), depth, transfer_stop, profile,
                     )?;
                     if let Some(completion) = completion {
-                        if let Some(result) = unwind_returns(&mut m, completion, schedule.boundaries(),
+                        if let Some(result) = unwind_returns(plan, &mut slot, &mut m, completion, schedule.boundaries(),
                             region.is_none(), profile)? {
                             finish(plan, slot, m, result, &mut region)?;
                             break;
@@ -1514,7 +1597,7 @@ pub(crate) fn analyze_work(
                             }
                             if let Some(completion) = completion {
                                 combined_visits(1);
-                                if let Some(result) = unwind_returns(&mut m, completion, schedule.boundaries(),
+                                if let Some(result) = unwind_returns(plan, &mut slot, &mut m, completion, schedule.boundaries(),
                                     region.is_none(), profile)? {
                                     finish(plan, slot, m, result, &mut region)?;
                                     break;
@@ -1946,8 +2029,8 @@ pub(crate) fn analyze_work(
                         }
                         if let Some(substitution) = substitution {
                             if substitution.defer_match(&success, destination) {
-                                substitution.resume(&mut success, destination)?;
-                                work.push((y, success));
+                                let actions = substitution.resume(&mut success, destination)?;
+                                work.push((append_actions(plan, y, actions), success));
                             } else if let Some(truth) =
                                 crate::branch_facts::known(&success, &substitution.test)
                             {
@@ -1958,8 +2041,8 @@ pub(crate) fn analyze_work(
                                     false,
                                     truth,
                                 );
-                                substitution.resume(&mut success, destination)?;
-                                work.push((y, success));
+                                let actions = substitution.resume(&mut success, destination)?;
+                                work.push((append_actions(plan, y, actions), success));
                             } else {
                                 if let Some(profile) = profile {
                                     profile.fork(site, "substitution");
@@ -1980,8 +2063,8 @@ pub(crate) fn analyze_work(
                                     false,
                                     false,
                                 );
-                                substitution.resume(&mut unmatched, destination)?;
-                                work.push((no, unmatched));
+                                let actions = substitution.resume(&mut unmatched, destination)?;
+                                work.push((append_actions(plan, no, actions), unmatched));
                                 refine(
                                     &mut success,
                                     &substitution.test,
@@ -1989,8 +2072,8 @@ pub(crate) fn analyze_work(
                                     false,
                                     true,
                                 );
-                                substitution.resume(&mut success, destination)?;
-                                work.push((yes, success));
+                                let actions = substitution.resume(&mut success, destination)?;
+                                work.push((append_actions(plan, yes, actions), success));
                             }
                         } else if let Some((test, message, mut invalid)) = ruby_argument_error {
                             forks.expand(root, &success, 1)?;
@@ -2056,7 +2139,7 @@ pub(crate) fn analyze_work(
                     break;
                 }
                 Step::Complete(c) => {
-                    if let Some(result) = unwind_returns(&mut m, c, schedule.boundaries(), region.is_none(), profile)? {
+                    if let Some(result) = unwind_returns(plan, &mut slot, &mut m, c, schedule.boundaries(), region.is_none(), profile)? {
                         finish(plan, slot, m, result, &mut region)?;
                         break;
                     }

@@ -524,8 +524,27 @@ fn compile() -> Result<(), String> {
     }
 }
 
+// Nested loop and callback analyses keep their parent plans live. Debug
+// builds reserve much larger stack frames than the optimized compiler.
+// Use an explicit stack for the debug CLI instead of relying on the shell's
+// main-thread limit. This does not change the generated Wasm stack.
+#[cfg(debug_assertions)]
+fn run_compiler() -> Result<(), String> {
+    std::thread::Builder::new()
+        .name("compiler".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(compile)
+        .map_err(|error| error.to_string())?
+        .join()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error))
+}
+
 fn main() {
-    if let Err(e) = compile() {
+    #[cfg(debug_assertions)]
+    let result = run_compiler();
+    #[cfg(not(debug_assertions))]
+    let result = compile();
+    if let Err(e) = result {
         eprintln!("{e}");
         std::process::exit(2)
     }

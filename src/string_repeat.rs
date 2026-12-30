@@ -88,7 +88,23 @@ pub(crate) fn send(
         if encoding == Encoding::Utf8 { copy } else { arena.encoded(copy, encoding, Types::BYTES) }
     } else {
         if max_bytes > WASM_MEMORY_BYTES - STRING_HEADER_BYTES {
-            return Err("String repetition may exceed Wasm memory".into());
+            // The inferred upper bound may span the entire request arena,
+            // e.g. the length of a capture from a loop-carried String.
+            // For an exact unit width, test the count before any narrowing
+            // or multiplication in Wasm. Keep static oversize refusals.
+            let Some((bytes, _)) = arena.literal_content(receiver)
+                .filter(|(bytes, _)| !bytes.is_empty() && count.small().is_err()) else {
+                return Err("String repetition may exceed Wasm memory".into());
+            };
+            let limit = (WASM_MEMORY_BYTES - STRING_HEADER_BYTES) / bytes.len() as i128;
+            let fits = arena.apply(PureOp::LessEqual, vec![count.clone(), Value::int(limit as i64)], Types::BOOL);
+            drop(arena);
+            match crate::branch_facts::known(m, &fits) {
+                Some(true) => {}
+                Some(false) => return Err(ruby_error("RangeError", "String repetition exceeds Wasm memory")),
+                None => return Ok(Some(Step::Refine { value: fits, nil_test: false })),
+            }
+            arena = m.expressions.borrow_mut();
         }
         arena.apply(PureOp::StringRepeat, vec![receiver.clone(), count], Types::BYTES)
     };
