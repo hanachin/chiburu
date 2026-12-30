@@ -601,10 +601,23 @@ pub(crate) fn scalar_keys(state: &State, receiver: &Value, paths: &mut BTreeSet<
     for (field, value) in &object.ivars {
         if !recursive_symbol_hash(state, value) || symbol_hash(state, value) { continue; }
         let Ok(hash) = state.object(value) else { continue };
+        let immediate = |value: &Value| matches!(value,
+            Value::Bool(_) | Value::Integer(_) | Value::Nil | Value::Symbol(_) | Value::Class(_));
+        if hash.kind == SYMBOL_INPUT {
+            // The caller has already projected this Hash. Rebind exactly
+            // its known entries (including proven misses) on recursion.
+            // An omitted key still needs a read on the original owner.
+            for (key, value) in &hash.ivars {
+                if key.starts_with(':') && immediate(value) {
+                    paths.insert(vec![field.clone(), key.clone()]);
+                }
+            }
+            continue;
+        }
         if hash.kind != "Hash" { continue; }
         for (key, value) in &hash.pairs {
             if let Value::Symbol(name) = key {
-                if matches!(value, Value::Bool(_) | Value::Integer(_) | Value::Nil | Value::Symbol(_) | Value::Class(_)) {
+                if immediate(value) {
                     paths.insert(vec![field.clone(), format!(":{name}")]);
                 }
             }
@@ -960,6 +973,16 @@ mod tests {
         assert_eq!(selected.ivars[":mode"], Value::Bool(true));
         assert_eq!(selected.ivars[":absent"], Value::Nil);
         assert!(matches!(proof.check(bound, ":other", false), Err(Failure::NeedProjection(_))));
+        let mut nested = BTreeSet::new();
+        scalar_keys(&child, &owner, &mut nested);
+        assert_eq!(nested.len(), 2);
+        let (inner, inputs) = Graph::recursive(&child, &owner, &nested, &[], &Default::default(), |_| None).unwrap();
+        let mut next = State::default();
+        let (owner, formal) = inner.bind(&mut next, 9, 4, &inputs);
+        let view = &next.object(&owner).unwrap().ivars["@config"];
+        assert_eq!(next.object(view).unwrap().ivars[":mode"], Value::Bool(true));
+        assert_eq!(formal.check(view, ":absent", false), Ok(()));
+        assert!(matches!(formal.check(view, ":other", false), Err(Failure::NeedProjection(_))));
         let changed = state.update(&map, |o| o.pairs[0].1 = Value::Bool(false)).unwrap();
         assert_ne!(graph, capture(&changed).unwrap().0);
         let indexed = state.update(&map, |object| {
