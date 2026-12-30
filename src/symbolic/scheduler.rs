@@ -70,7 +70,8 @@ struct Frontier {
 // it can discover later input demands before entering the callee.
 fn guard_continuation(m: &Machine, yes: usize, no: usize) -> bool {
     use crate::opcode::Opcode::*;
-    if m.source_loop.is_none() || m.native_frame.is_none() || yes >= no { return false; }
+    let Some(stop) = &m.source_loop else { return false };
+    if yes >= no || m.native_frame.is_none() && !stop.discover_stores { return false; }
     let Some(frame) = m.stack.last() else { return false };
     let code = &frame.record.instructions;
     let Some(arm) = code.get(yes..no) else { return false };

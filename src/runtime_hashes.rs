@@ -2371,6 +2371,9 @@ pub(crate) fn send(
             }
             "default_proc" if args.is_empty() => {
                 verify(m, &class, name, implicit)?;
+                if crate::hash_defaults::projected(&default).is_some() {
+                    return Err("the projected Hash does not expose its default Proc identity".into());
+                }
                 let proc = crate::hash_defaults::callback(&default).cloned().unwrap_or(Value::Nil);
                 return returning(m, proc, destination);
             }

@@ -2363,8 +2363,36 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
                     let actual = m.resolve(value);
                     runtime_instance(m, &actual).map(|kind| (kind, actual))
                         .or_else(|| projected_field(m, value))
+                        .or_else(|| {
+                            let id = value.local().ok()?;
+                            let o = m.state.heap.get(&id)?;
+                            if o.kind != "Hash" || o.class != "Hash" || m.state.frozen.contains(&id)
+                                || !crate::hash_defaults::closed(m, &o.default, &call.receiver)
+                            { return None; }
+                            projected_field(m, m.state.runtime_hashes.get(&id)?)
+                        })
                 },
             ) else {
+                // An earlier sibling may enter recursion before the first
+                // store that determines an empty collection's representation.
+                // Give other producers a turn once. The next attempt still
+                // needs a complete projection and must verify every store.
+                if let Some(stop) = m.source_loop.as_ref().filter(|stop|
+                    m.native_frame.is_none() && !stop.discover_stores)
+                {
+                    for path in &paths {
+                        let value = path.iter().try_fold(call.receiver.clone(), |at, name| {
+                            let o = m.state.object(&at).ok()?;
+                            Some(m.resolve(crate::projection_reads::field_value(o, name)?))
+                        });
+                        if matches!(value, Some(Value::Local(id)) if id < stop.first_local
+                            && (crate::runtime_hashes::callback_collector(&m.state, id)
+                                || crate::runtime_hashes::empty_collector(&m.state, id)))
+                        {
+                            return Err(Failure::NeedLoopInputs(vec![Input::DiscoverStores]));
+                        }
+                    }
+                }
                 return Err(format!("recursive receiver needs represented fields {paths:?}").into());
             };
             graph.saved = saved.clone();
@@ -4164,8 +4192,11 @@ fn analyze_body(
         // including in a recursive method without a receiver save/restore.
         let shared_arrays = f.projection.as_ref().is_some_and(|projection|
             (projection.graph.saved.is_some() || projection.graph.parameters.iter().enumerate()
-                .any(|(index, k)| matches!(k, Kind::RuntimeInstance(..)) || projection.graph.cursor_parameter(index)))
+                .any(|(index, k)| matches!(k, Kind::RuntimeInstance(..))
+                    || projection.graph.cursor_parameter(index) || projection.graph.shared_default(index)))
             && projection.graph.parameters.iter().enumerate().all(|(index, k)| projection.graph.cursor_parameter(index)
+                || projection.graph.shared_default(index) && matches!(k, Kind::Heap(Types::HASH, Some(types))
+                    if types.subset(Types::OPTIONAL_BYTES.union(Types::BOOL).union(Types::INT)))
                 || matches!(k, Kind::TreeCollection(..) | Kind::RuntimeInstance(..) | Kind::ProjectedInt { .. } | Kind::Bool
                     | Kind::Heap(Types::HASH, Some(Types::INSTANCE))
                     | Kind::ProjectedBytes { .. } | Kind::BytesWithRuntimeEncoding { .. })

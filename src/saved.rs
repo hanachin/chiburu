@@ -190,8 +190,7 @@ impl Machine {
     ) -> Result<Option<Step>, Failure> {
         let membership = name != "[]";
         let key = self.resolve(key);
-        if membership && (!matches!(receiver, Value::Saved(_))
-            || expr::types(&key) != Some(Types::SYMBOL)) { return Ok(None); }
+        if membership && expr::types(&key) != Some(Types::SYMBOL) { return Ok(None); }
         let Value::Dynamic { types, .. } = key else { return Ok(None) };
         if types == Types::BYTES {
             return self.saved_string_dispatch(receiver, &key, implicit, destination);
@@ -221,6 +220,7 @@ impl Machine {
             return Ok(None);
         };
         if table.class != "Hash" || crate::hash_defaults::callback(&table.default).is_some()
+            || table.site.contains_key(crate::class_objects::SINGLETON_SLOT)
             || table.pairs.len() > 128
             || table.pairs.iter().any(|(candidate, _)| !matches!(
                 candidate, Value::Integer(_) | Value::Class(_) | Value::Symbol(_) | Value::Nil | Value::Bool(_)

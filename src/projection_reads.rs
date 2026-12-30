@@ -175,7 +175,7 @@ enum Field {
     Scalar(Value),
     Instance(usize),
     Parameter(usize),
-    HashParameter(usize, String),
+    HashParameter(usize, String, Option<u64>),
     Cell(usize, crate::request_environment::Domain),
 }
 
@@ -443,7 +443,14 @@ impl Graph {
                                 .map(|obj| obj.class.clone())
                                 .filter(|_| crate::expr::types(&actual) == Some(crate::expr::Types::HASH));
                             let index = parameter(kind, actual);
-                            class.map_or(Field::Parameter(index), |class| Field::HashParameter(index, class))
+                            let body = value.local().ok().and_then(|id| state.heap.get(&id))
+                                .filter(|obj| exact && obj.kind == "Hash" && obj.class == "Hash")
+                                .and_then(|obj| crate::hash_defaults::body(&obj.default, receiver));
+                            if let Some(record) = body {
+                                Field::HashParameter(index, "Hash".into(), Some(record))
+                            } else {
+                                class.map_or(Field::Parameter(index), |class| Field::HashParameter(index, class, None))
+                            }
                         };
                         (Some(field), None)
                     }
@@ -508,6 +515,12 @@ impl Graph {
         self.objects[0].fields.keys()
     }
 
+    pub(crate) fn shared_default(&self, index: usize) -> bool {
+        self.objects.iter().flat_map(|o| o.fields.values()).any(|f| {
+            matches!(f, Some(Field::HashParameter(slot, _, Some(_))) if *slot == index)
+        })
+    }
+
     pub(crate) fn borrows_collection(&self) -> bool {
         self.objects.iter().flat_map(|object| object.fields.values()).any(|field| {
             matches!(field, Some(Field::HashParameter(..)))
@@ -532,11 +545,16 @@ impl Graph {
         }).collect::<Vec<_>>();
         let mut hashes = HashMap::new();
         for field in self.objects.iter().flat_map(|object| object.fields.values()).flatten() {
-            if let Field::HashParameter(index, class) = field {
+            if let Field::HashParameter(index, class, body) = field {
                 hashes.entry((*index, class)).or_insert_with(|| {
                     let (reference, next) = state.allocate(class, "Hash", IndexMap::new(), vec![]);
                     *state = next;
-                    state.runtime_hashes.insert(reference.local().expect("formal Hash"), arguments[*index].clone());
+                    let id = reference.local().expect("formal Hash");
+                    if let Some(rid) = body {
+                        Rc::make_mut(state.heap.get_mut(&id).unwrap()).default =
+                            crate::hash_defaults::bind(*rid, &refs[0]);
+                    }
+                    state.runtime_hashes.insert(id, arguments[*index].clone());
                     reference
                 });
             }
@@ -565,7 +583,7 @@ impl Graph {
                     Field::Scalar(value) => value.clone(),
                     Field::Instance(index) => refs[*index].clone(),
                     Field::Parameter(index) => arguments[*index].clone(),
-                    Field::HashParameter(index, class) => hashes[&(*index, class)].clone(),
+                    Field::HashParameter(index, class, _) => hashes[&(*index, class)].clone(),
                     Field::Cell(index, encoding) => crate::request_environment::cell(arguments[*index].clone(), *encoding),
                 }))
             }));

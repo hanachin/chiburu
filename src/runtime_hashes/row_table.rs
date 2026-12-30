@@ -93,9 +93,15 @@ pub(super) fn publish(
             root: Table::Published(binding.map_or(*table, |s| s.rows)), columns: columns.into(), rows: owner,
         }]));
     };
-    if columns.len() != expected.len() || columns.iter().zip(expected).any(|(&a, &b)| a & !b != 0)
-        || owner.is_some_and(|rows| binding.is_none_or(|s| s.rows != rows))
-    { return Err("Hash row changed its column layout".into()); }
+    if columns.len() != expected.len() || columns.iter().zip(expected).any(|(&a, &b)| a & !b != 0) {
+        return Err("Hash row changed its column layout".into());
+    }
+    if let Some(rows) = owner {
+        // The same table may be populated by parent and child loops.
+        // Preserve the actual object while checking both alias contracts.
+        let target = binding.ok_or("Hash row needs a shared object layout")?;
+        tree::Schema::connect(m, target, live::Shape { rows, member: 0 })?;
+    }
     let child = region.tail();
     let (event, row) = collection_slot(m, Types::ARRAY, child.whole.values(Types::ARRAY));
     m.expressions.borrow_mut().set_heap_regions(&row, child);

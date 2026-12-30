@@ -468,6 +468,47 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_recursive_default_uses_the_original_lexical_receiver
+    check(<<~'APP', 'pick', <<~'JS')
+      require 'strscan'
+      class Word
+        attr_reader :name, :children
+        def initialize(name)
+          @name, @children = name, []
+        end
+      end
+      class Book
+        def initialize
+          @entries = {}
+          @entries.default_proc = ->(table, key) { key == "x" ? "unknown" : nil }
+        end
+        def describe(word)
+          note = @entries[word.name].to_s
+          child = word.children.last
+          child ? note + describe(child) : note
+        end
+        def run(text)
+          scan = StringScanner.new(text)
+          words = []
+          until scan.eos?
+            key = scan.getch || ""
+            @entries[key] = key
+            word = Word.new(key)
+            words << word
+            word.children << Word.new("x")
+          end
+          last = words.last
+          last ? describe(last) : "-"
+        end
+      end
+      Chiburu.export(:pick) { |text| Book.new.run(text) }
+    APP
+      assert.equal(app.pick(""), "-");
+      assert.equal(app.pick("ab"), "bunknown");
+      assert.equal(app.pick("x雪"), "雪x");
+    JS
+  end
+
   def test_tree_collector_recurses_into_the_just_appended_node
     check(<<~'APP', 'parse', <<~'JS')
       require 'strscan'

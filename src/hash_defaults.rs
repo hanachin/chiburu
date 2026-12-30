@@ -18,6 +18,60 @@ pub(crate) fn callback(value: &Value) -> Option<&Value> {
     (name.as_ref() == CALLBACK).then_some(block)
 }
 
+// A closed, strict two-argument default can use its original Ruby body
+// in a projected activation. Keep the body and the rebound receiver,
+// never a frame or Proc identity from the caller.
+const PROJECTED: &str = "ProjectedHashDefault";
+
+pub(crate) fn projected(value: &Value) -> Option<(u64, &Value)> {
+    let Value::Record(tag, fields) = value else { return None };
+    let [record, receiver] = fields.as_slice() else { return None };
+    if tag.as_ref() != PROJECTED { return None; }
+    Some((u64::try_from(record.small().ok()?).ok()?, receiver))
+}
+
+pub(crate) fn bind(record: u64, receiver: &Value) -> Value {
+    Value::Record(PROJECTED.into(), vec![Value::int(record as i64), receiver.clone()].into())
+}
+
+pub(crate) fn body(value: &Value, root: &Value) -> Option<u64> {
+    if let Some((record, receiver)) = projected(value) {
+        return (receiver == root).then_some(record);
+    }
+    let Value::Block { rid, receiver, incoming, strict: true, .. } = callback(value)? else { return None };
+    (receiver.as_ref() == root && **incoming == Value::Nil).then_some(*rid)
+}
+
+pub(crate) fn closed(m: &Machine, value: &Value, root: &Value) -> bool {
+    let Some(rid) = body(value, root) else { return false };
+    if projected(value).is_some() { return true; }
+    let Some(Value::Block { frame, .. }) = callback(value) else { return false };
+    // A substitution may write a backreference. The defining method
+    // must have returned and no sibling block may observe that slot.
+    let home = Value::Local(*frame);
+    if m.stack.iter().any(|f| f.frame == home)
+        || !m.state.object(&home).is_ok_and(|f| f.ivars.get("backref_owner") == Some(&home))
+        || !m.records.values().any(|p| p.children.as_slice() == [rid])
+    { return false; }
+    let Some(record) = m.records.get(&rid) else { return false };
+    independent(record)
+}
+
+fn independent(record: &crate::flow::Record) -> bool {
+    use crate::opcode::Opcode::*;
+    if !record.children.is_empty() || !record.instructions.first().is_some_and(|i|
+        i.op == Enter && i.args.first() == Some(&(2 << 18))) { return false; }
+    record.instructions.iter().all(|i| match i.op {
+        Enter | Move | LoadNil | LoadTrue | LoadFalse | LoadSymbol | LoadI0 | LoadI1 | LoadI2
+        | StringLiteral | Jump | JumpIf | JumpNot | JumpNil | Return | ReturnTrue | ReturnFalse
+        | ReturnNil | Equal | GetIndex | GetIndexZero => true,
+        Send | SendZero => i.args.first() != Some(&0)
+            && !matches!(record.symbols[i.args[1] as usize].as_str(), "binding" | "eval" | "last_match"),
+        SendSelf => record.symbols[i.args[1] as usize].starts_with("__chiburu_regexp_literal_"),
+        _ => false,
+    })
+}
+
 fn proc_default(m: &Machine, block: &Value) -> R<Value> {
     let Value::Block { rid, strict, .. } = block else {
         if m.world.owner(block, &m.state)? == "Proc" {
@@ -64,6 +118,13 @@ pub(crate) fn return_default(
 ) -> R<Option<Step>> {
     if args.len() > 1 {
         return Err(crate::exceptions::wrong_arguments(args.len(), "0..1"));
+    }
+    if let Some((rid, owner)) = projected(&default) {
+        let Some(key) = args.first() else { return returning(m, Value::Nil, destination) };
+        return Ok(Some(Step::Call(crate::machine::Call {
+            rid, receiver: owner.clone(), args: vec![receiver.clone(), key.clone()],
+            closure: Value::Nil, block: Value::Nil, entry: None, keywords: vec![], destination,
+        })));
     }
     let Some(block) = callback(&default) else { return returning(m, default, destination) };
     let Some(key) = args.first() else { return returning(m, Value::Nil, destination) };
@@ -138,4 +199,32 @@ pub(crate) fn lookup(
 
 fn error(class: &str) -> Failure {
     Failure::Ruby(Value::error(class))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_projected_default_must_not_borrow_the_defining_frame() {
+        let mut record: crate::flow::Record = serde_json::from_value(serde_json::json!({
+            "id": 4, "nregs": 6, "nlocals": 4, "ilen": 3, "instructions": [
+                {"pc": 0, "op": "ENTER", "args": [524288]},
+                {"pc": 1, "op": "MOVE", "args": [4, 2]},
+                {"pc": 2, "op": "RETURN", "args": [4]}
+            ]
+        })).unwrap();
+        assert!(independent(&record));
+        use crate::opcode::Opcode::*;
+        for op in [GetUpvar, SetUpvar, Block, BlockPush, ReturnBlock, Break, LoadSelf, GetIvar] {
+            record.instructions[1].op = op;
+            assert!(!independent(&record));
+        }
+        record.instructions[1].op = Move;
+        record.children.push(5);
+        assert!(!independent(&record));
+        record.children.clear();
+        record.instructions[0].args = vec![1 << 18].into();
+        assert!(!independent(&record));
+    }
 }
