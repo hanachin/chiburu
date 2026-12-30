@@ -927,6 +927,15 @@ fn iteration(
                         }
                     }
                 }
+                // A lifted slot carries the resolved reference. Preserve
+                // its own escape and freeze facts, not the temporaries
+                // used to compute its contents (e.g. a sub! capture).
+                for field in fields {
+                    let value = field.read(&state)?;
+                    if let Value::Dynamic { id, types } = state.resolve_alias(&value) {
+                        if types.contains(Types::BYTES) { sources.insert(*id); }
+                    }
+                }
                 state.frozen_bytes.retain(|value| entry.frozen_bytes.contains(value)
                     || matches!(value, Value::Dynamic { id, .. } if sources.contains(id))
                     || !private_copy(&arena, value, parameter));

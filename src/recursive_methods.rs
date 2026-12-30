@@ -3878,12 +3878,17 @@ fn analyze_body(
         child.state.forbidden_saved_reads.insert(receiver.clone());
         receiver
     } else if let Some(projection) = &f.projection {
-        // The scanner already holds its subject in the caller. A nested
-        // call passing the same cursor cannot be its first escape, even
-        // when the call exits through an exception.
+        // The caller already retains the scanner subject and every
+        // String borrowed from the saved object graph. Forwarding those
+        // references in a loop cannot be their first escape. Mark both
+        // the union and its String arm, as for an ordered heap store.
         for (slot, value) in f.arguments[projection_offset..].iter().enumerate() {
-            if projection.graph.cursor_parameter(slot) && expr::types(value) == Some(Types::BYTES) {
+            let Value::Dynamic { id, types } = value else { continue };
+            if types.contains(Types::BYTES) &&
+                (projection.graph.cursor_parameter(slot) || projection.graph.saved.is_some())
+            {
                 child.state.escaped_bytes.insert(value.clone());
+                child.state.escaped_bytes.insert(Value::Dynamic { id: *id, types: Types::BYTES });
             }
         }
         let (receiver, formal) = projection.graph.bind(
