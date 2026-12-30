@@ -3005,6 +3005,7 @@ impl Machine {
                 saved.check(formal, state, receiver, key)?;
             }
         }
+        let receiver = crate::exceptions::storage(receiver);
         Self::projected_field(frame, receiver, key, false)?;
         let value = Self::raw_ivar(world, state, receiver, key)?;
         if matches!(&value, Value::Record(kind, _) if kind.as_ref() == crate::host_each::UNREADABLE_FIELD) {
@@ -3868,7 +3869,7 @@ impl Machine {
                 }
             }
             SetIvar => {
-                let receiver = a.receiver.clone();
+                let receiver = crate::exceptions::storage(&a.receiver).clone();
                 let field = symbols[q[1] as usize].clone();
                 let value = reg(dest)?;
                 self.check_projected_store(&receiver, &field, &value)?;
@@ -5073,6 +5074,14 @@ impl Machine {
                             }
                             return crate::string_scanner::send(self, &receiver, &name, &args, &keywords, dest)?
                                 .ok_or("super needs a supported StringScanner method".into());
+                        }
+                        if found.is_none() && name == "initialize" && block == Value::Nil && keywords.is_empty()
+                            && matches!(receiver, Value::Error { .. }) && rest.iter().any(|owner| owner == "Exception")
+                        {
+                            let owner = rest[0].clone();
+                            self.flush()?;
+                            return crate::exceptions::object_send(self, &receiver, &owner, &name, &args, true, dest)?
+                                .ok_or("missing native exception initializer".into());
                         }
                         if found.is_none() && name == "initialize"
                             && self.state.object(&receiver).is_ok_and(|o| o.kind == "Instance")

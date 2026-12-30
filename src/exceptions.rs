@@ -269,6 +269,18 @@ pub(crate) fn object_send(
             return Ok(None);
         }
         verify(m, owner, name, implicit)?;
+        // A Ruby initializer can set fields before or after super. Keep
+        // one identity for the constructor, its readers and a later raise.
+        if let Some((rid, saved, key)) = m.world.lookup(class, "initialize", true, true, false, None)? {
+            if m.world.snapshot["core_methods"][&key].as_u64() != Some(rid) {
+                let error = new_error(m, class, Default::default());
+                let closure = m.saved_closure(&saved, rid, &error, true)?;
+                return Ok(Some(Step::Construct(crate::machine::Call {
+                    rid, receiver: error, closure, args: args.to_vec(), block: Value::Nil,
+                    entry: Some(key), keywords: vec![], destination,
+                })));
+            }
+        }
         verify(m, class, "initialize", true)?;
         let fields = initialization(m, class, args)?;
         let value = new_error(m, class, fields);
@@ -278,13 +290,15 @@ pub(crate) fn object_send(
     if name == "backtrace" { crate::machine::edits::observe_trace(); }
     let value = match (name, args) {
         ("initialize", _) => {
-            verify(m, class, name, implicit)?;
+            verify(m, owner, name, implicit)?;
             if attributes(m, identity).is_none() {
                 return Err("Exception initialization needs a local exception".into());
             }
             let fields = initialization(m, class, args)?;
             m.state = m.state.update(identity, |error| error.ivars.extend(fields))?;
-            receiver.clone()
+            // A super call checked the ancestor above, not the subclass
+            // whose Ruby method is currently running.
+            return crate::arrays::returning(m, receiver.clone(), destination);
         }
         ("exception", []) => receiver.clone(),
         ("exception", [other]) => {
@@ -347,6 +361,13 @@ pub(crate) fn object_send(
 
 fn inherits(m: &Machine, class: &str, ancestor: &str) -> R<bool> {
     Ok(m.world.ancestors(class)?.iter().any(|name| name == ancestor))
+}
+
+pub(crate) fn storage(value: &Value) -> &Value {
+    match value {
+        Value::Error { identity, .. } if matches!(**identity, Value::Local(_)) => identity,
+        _ => value,
+    }
 }
 
 fn attributes<'a>(m: &'a Machine, identity: &Value) -> Option<&'a indexmap::IndexMap<String, Value>> {

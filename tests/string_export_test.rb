@@ -5,6 +5,33 @@ require 'tmpdir'
 require_relative '../validation/rack_release'
 
 class StringExportTest < Minitest::Test
+  def test_custom_exception_initializer_preserves_identity_fields_and_message
+    check(<<~'APP', 'explain', <<~'JS')
+      class Problem < StandardError
+        attr_reader :reason
+        def initialize(reason, prefix)
+          @reason = reason
+          super(prefix + reason)
+          @suffix = "!"
+        end
+        def details
+          message + @suffix
+        end
+      end
+      Chiburu.export(:explain) do |reason|
+        error = Problem.new(reason, "bad ")
+        begin
+          raise error
+        rescue Problem => raised
+          raised.equal?(error) ? raised.reason + ":" + raised.details : "lost"
+        end
+      end
+    APP
+      assert.equal(app.explain("x"), "x:bad x!");
+      assert.equal(app.explain("猫"), "猫:bad 猫!");
+    JS
+  end
+
   def test_loop_header_after_scanner_initialization_owns_the_first_store
     check(<<~'APP', 'pick', <<~'JS')
       require 'strscan'
