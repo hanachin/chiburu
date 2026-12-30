@@ -2021,6 +2021,32 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_loop_short_circuit_sends_execute_once_before_the_common_tail
+    check(<<~'APP', 'emit', <<~'JS')
+      require 'strscan'
+      class Reader
+        def copy(out, ch)
+          out << "[" << ch << "]"
+        end
+        def emit(text)
+          scan = StringScanner.new(text)
+          out = +""
+          until scan.eos?
+            ch = scan.getch.to_s
+            copy(out, ch) if ch == "a" || ch == "雪"
+            out << "."
+          end
+          out
+        end
+      end
+      Chiburu.export(:emit) { |text| Reader.new.emit(text) }
+    APP
+      assert.equal(app.emit(""), "");
+      assert.equal(app.emit("ab"), "[a]..");
+      assert.equal(app.emit("雪🐈a"), "[雪]..[a].");
+    JS
+  end
+
   def test_recursive_row_append_keeps_string_aliases
     check(<<~'APP', 'grow', <<~'JS')
       require 'strscan'

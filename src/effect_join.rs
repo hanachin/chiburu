@@ -55,6 +55,7 @@ enum Kind {
     Returning,
 }
 
+#[derive(Clone)]
 pub(crate) struct Boundary {
     site: (u64, usize),
     depth: usize,
@@ -290,6 +291,15 @@ impl Boundary {
         let mut seen = std::collections::HashSet::new();
         while let Some(v) = pending.pop() {
             if Self::materialized_scalar(arena, &v) || crate::value_join::stored_symbol(arena, &v) { continue; }
+            // Truth and nil checks of a captured pointer depend on
+            // its identity, never on the mutable bytes it references.
+            if let Value::Dynamic { id, types: Types::BOOL } = &v {
+                if let Expr::Apply { op: PureOp::Not | PureOp::Truth | PureOp::IsNil, args } = &arena.nodes[id.0 as usize] {
+                    if !seen.insert(*id) { continue; }
+                    pending.extend(args.iter().filter(|v| !crate::value_join::stored_reference(arena, v)).cloned());
+                    continue;
+                }
+            }
             let Value::Dynamic { id, types: Types::INT } = v else {
                 if !matches!(v, Value::Integer(_)) { return false; }
                 continue;
@@ -686,6 +696,29 @@ impl Boundary {
     }
 
     pub(crate) fn target(&self) -> usize { self.target }
+
+    // A short-circuit guard can reach the expensive arm from both a
+    // known edge and a pending predicate. Meet them before that arm,
+    // keeping the later boundary for paths bypassing it.
+    pub(crate) fn guard_arm(&self, paths: &[(NodeId, Machine)]) -> Option<Self> {
+        let &origin = self.meetings.last()?;
+        let first = &paths.first()?.1;
+        if first.source_loop.is_none() || self.passive || self.kind != Kind::Graph { return None; }
+        let frame = first.stack.last()?;
+        if !crate::flow::conditional(&frame.record.instructions[origin].op) { return None; }
+        let mut pcs = paths.iter().map(|(_, arm)| arm.stack.last().unwrap().pc);
+        let target = pcs.clone().find(|&pc| pc != origin)?;
+        if target <= origin || target >= self.target || self.meetings.contains(&target)
+            || !pcs.clone().any(|pc| pc == origin) || pcs.any(|pc| pc != target && pc != origin)
+            || !frame.flow.normal[origin].contains(&target)
+            || !frame.record.instructions[target..self.target].iter().any(|row| matches!(row.op,
+                Opcode::Send | Opcode::SendZero | Opcode::SendSelf | Opcode::SendSelfZero
+                | Opcode::SendBlock | Opcode::SendSelfBlock | Opcode::BlockCall))
+        { return None; }
+        let mut earlier = self.clone();
+        earlier.target = target;
+        Some(earlier)
+    }
 
     // A retry after distinct post-states is only a chance to share work.
     // A verified multi-call transfer can pass it just like a path that
@@ -2450,6 +2483,30 @@ mod tests {
         assert_eq!(work.len(), 2);
         assert!(work.iter().any(|(_, arm)| later.arrived(arm)));
         assert!(work.iter().any(|(_, arm)| arm.stack[0].pc == 1));
+    }
+
+    #[test]
+    fn a_loop_guard_can_join_before_a_send_and_again_after_it() {
+        use serde_json::json;
+        let (mut entry, _) = dispatch_caller_with_tail(vec![
+            json!({"pc": 1, "op": "JMPNOT", "args": [1, 1]}),
+            json!({"pc": 2, "op": "SEND0", "args": [2, 0]}),
+            json!({"pc": 3, "op": "RETNIL"}),
+        ]);
+        entry.source_loop = Some(crate::source_while::Stop::with_latch(entry.stack[0].frame.clone(), 3));
+        let mut plan = Plan::default();
+        let mut cut = Boundary::dispatch(&entry, &plan, None).unwrap();
+        let input = entry.expressions.borrow_mut().fresh(Expr::Field(b"flag".to_vec()), Types::OPTIONAL_BYTES);
+        for flag in [input, Value::Bool(true)] {
+            let mut arm = entry.clone();
+            arm.stack[0].pc = 1;
+            arm.stack[0].registers[1] = flag;
+            cut.suspend(plan.push(Node::Response), arm);
+        }
+        let mut work = vec![];
+        let later = cut.resume(&mut plan, &mut work, &mut None).unwrap();
+        assert_eq!(later.guard_arm(&work).unwrap().target(), 2);
+        assert_eq!(later.target(), 3);
     }
 
     #[test]

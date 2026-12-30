@@ -337,7 +337,11 @@ impl Scheduler {
             }
             if let Some(next) = next {
                 let outer = self.cuts.iter().filter_map(|b| b.stop(&batch[0].1)).min();
+                let earlier = next.guard_arm(batch);
                 if outer.is_none_or(|end| next.target() < end) { self.open(next); }
+                if let Some(cut) = earlier.filter(|cut| self.has_room() && outer.is_none_or(|end| cut.target() < end)) {
+                    self.open(cut);
+                }
             }
         }
     }
