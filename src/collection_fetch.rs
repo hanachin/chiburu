@@ -99,6 +99,7 @@ pub(crate) fn local(
     }
     match name {
         "__delete" => returned(m, Value::Nil, destination).map(Some),
+        "delete" if *block == Value::Nil => returned(m, Value::Nil, destination).map(Some),
         "delete" => missing_block(m, args[0].clone(), block, destination).map(Some),
         _ => absent(m, args, block, destination).map(Some),
     }

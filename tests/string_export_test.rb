@@ -3971,6 +3971,27 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_delete_uses_the_live_hash_across_scanner_iterations
+    check(<<~'APP', 'consume', <<~'JS')
+      require 'strscan'
+      Chiburu.export(:consume) do |text|
+        s = StringScanner.new(text)
+        seen = {}
+        text.scan(/(.)(.)/).each { |key, v| seen[key] = v }
+        copy = seen
+        output = seen["a"] || "-"
+        until s.eos?
+          output = output + (copy.delete(s.getch) || "-")
+        end
+        output + (seen["a"] || "gone")
+      end
+    APP
+      assert.equal(app.consume(""), "-gone");
+      assert.equal(app.consume("a1"), "11-gone");
+      assert.equal(app.consume("a雪a猫"), "猫猫---gone");
+    JS
+  end
+
   def test_two_index_pattern_table_in_a_scanner_loop
     check(<<~'APP', 'read', <<~'JS')
       require 'strscan'

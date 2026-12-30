@@ -736,7 +736,8 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                 if let EachNode::Hash { action, .. } = node {
                     writes |= crate::string_replace::effect_may_write(action);
                     stored_fields |= matches!(action.as_ref(), Action::StoreField { .. } | Action::NativeCall { .. });
-                    cells_changed |= matches!(action.as_ref(), Action::WriteBinding { .. } | Action::NativeCall { .. });
+                    cells_changed |= matches!(action.as_ref(), Action::WriteBinding { .. } | Action::NativeCall { .. }
+                        | Action::Write { .. } | Action::Delete { .. });
                 }
             });
             if writes { crate::string_replace::invalidate(m); }
@@ -1232,6 +1233,12 @@ fn private_copy(arena: &expr::Expressions, value: &Value, scope: ExprId) -> bool
 // Scanner operations act on the live Wasm cursor. The projection check
 // still verifies the Ruby fields and the source and cursor identities.
 fn replayable(m: &Machine, entry: &crate::state::State, action: &Action) -> bool {
+    let writable_hash = |hash: &Value| {
+        entry.runtime_hashes.values().any(|v| v == hash)
+            || crate::arrays::objects::tree::iterator_string_map(&m.expressions.borrow(), hash)
+            || m.expressions.borrow().heap_regions(hash).is_some_and(|region|
+                region.whole.writes(Types::HASH) != Types(0))
+    };
     match action {
         Action::PushArray { array, .. } if crate::runtime_hashes::array_domain(m, array) == Types::INSTANCE => return true,
         // Ordered materialization produces a fresh object for each visit.
@@ -1263,10 +1270,10 @@ fn replayable(m: &Machine, entry: &crate::state::State, action: &Action) -> bool
         Action::Write { hash, allocations, .. } if allocations.is_empty() || matches!(
             allocations.as_slice(), [crate::runtime_hashes::Allocation::Hash { types: Types::HASH, frozen: false, .. }]
         ) =>
-            return entry.runtime_hashes.values().any(|v| v == hash)
-                || crate::arrays::objects::tree::iterator_string_map(&m.expressions.borrow(), hash)
-                || m.expressions.borrow().heap_regions(hash).is_some_and(|region|
-                    region.whole.writes(Types::HASH) != Types(0)),
+            return writable_hash(hash),
+        // Deletion reads the prior value and updates the same header in
+        // program order, even if the previous iteration used another alias.
+        Action::Delete { hash, .. } => return writable_hash(hash),
         _ => {}
     }
     matches!(action, Action::Scanner { .. } | Action::Read { .. } | Action::Snapshot { .. } | Action::ArrayAt { .. }

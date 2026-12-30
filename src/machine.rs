@@ -2219,7 +2219,7 @@ impl Machine {
                 return Ok(step);
             }
         }
-        let dynamic_hash_delete = name == "__delete" && block == Value::Nil && matches!(args.as_slice(),
+        let dynamic_hash_delete = matches!(name, "delete" | "__delete") && block == Value::Nil && matches!(args.as_slice(),
             [Value::Dynamic { types: crate::expr::Types::BYTES | crate::expr::Types::OPTIONAL_BYTES, .. }]);
         if name == "fetch" || name == "delete" && block != Value::Nil || dynamic_hash_delete {
             if let Some(step) = crate::collection_fetch::local(
