@@ -7,7 +7,7 @@ use super::{Action, Completion, Expr, Machine, Node, R, State, Types, Value, exp
 use crate::{plan::Plan, runtime_hashes::{Allocation, collection_slot}};
 use crate::ids::ExprId;
 use crate::heap_strings::{Modes, expression_modes};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::{BTreeMap, BTreeSet}, rc::Rc};
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Location {
@@ -86,7 +86,70 @@ pub(crate) struct Changes {
     trees: BTreeMap<u64, crate::arrays::objects::tree::Schema>,
 }
 
+// A candidate bound to an allocation in a previous invocation cannot
+// retain local IDs, existing elements or links into that invocation's arena.
+#[derive(Clone, Debug)]
+pub(crate) enum CollectionHint {
+    Children(Box<crate::arrays::objects::tree::Schema>),
+    Record { prefix: Vec<(Rc<str>, Types)>, values: Types, keys: BTreeMap<Vec<u8>, Types> },
+}
+
+impl CollectionHint {
+    fn prefix(m: &Machine, id: u64) -> Option<Vec<(Rc<str>, Types)>> {
+        let o = m.state.heap.get(&id)?;
+        if o.kind != "Hash" || o.pairs.is_empty() { return None; }
+        o.pairs.iter().map(|(key, item)| {
+            let Value::Symbol(name) = key else { return None };
+            Some((name.clone(), expr::types(&m.resolve(item))?))
+        }).collect()
+    }
+
+    fn local(m: &Machine, id: u64) -> bool {
+        m.native_frame.as_ref().is_some_and(|f| id >= f.first_local)
+            && !m.state.runtime_arrays.contains_key(&id) && !m.state.runtime_hashes.contains_key(&id)
+            && !m.state.frozen.contains(&id) && !m.state.escaped_arrays.contains(&id)
+            && !m.state.aliases.contains_key(&Value::Local(id))
+            && m.state.heap.get(&id).is_some_and(|o| o.kind == o.class && o.ivars.is_empty()
+                && o.site.is_empty() && o.data.is_empty() && o.default == Value::Nil)
+    }
+
+    pub(crate) fn bind(&self, m: &Machine, id: u64, changes: &mut Changes) -> bool {
+        if !Self::local(m, id) || changes.collections.contains_key(&id) { return false; }
+        match self {
+            Self::Children(schema) => {
+                let o = &m.state.heap[&id];
+                if o.kind != "Array" || !o.pairs.is_empty() { return false; }
+                changes.collections.insert(id, Types::INSTANCE);
+                changes.trees.insert(id, (**schema).clone());
+            }
+            Self::Record { prefix, values, keys } => {
+                if Self::prefix(m, id).as_ref() != Some(prefix) { return false; }
+                changes.collections.insert(id, *values);
+                changes.records.insert(id, Some(keys.clone()));
+            }
+        }
+        true
+    }
+}
+
 impl Changes {
+    pub(crate) fn hints(&self, m: &Machine) -> Option<Vec<(u64, CollectionHint)>> {
+        self.collections.iter().map(|(&id, &items)| {
+            if !CollectionHint::local(m, id) { return None; }
+            let hint = if items == Types::INSTANCE {
+                let schema = self.trees.get(&id)?;
+                if schema.linked() || schema.clone().into_contract().is_err() { return None; }
+                CollectionHint::Children(Box::new(schema.clone()))
+            } else {
+                let prefix = CollectionHint::prefix(m, id)?;
+                let keys = self.records.get(&id)?.as_ref()?.clone();
+                if !prefix.iter().all(|(_, ty)| ty.subset(items)) { return None; }
+                CollectionHint::Record { prefix, values: items, keys }
+            };
+            Some((id, hint))
+        }).collect()
+    }
+
     pub(crate) fn tree(id: u64, schema: crate::arrays::objects::tree::Schema) -> Self {
         let mut changes = Self::default();
         changes.collections.insert(id, Types::INSTANCE);

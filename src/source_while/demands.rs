@@ -1,0 +1,154 @@
+//! A native body can reach the same source loop with different locals.
+//! Only reuse *where to look* for loop inputs. Locations are rebound at
+//! the current call. The usual ordered pass still checks every backedge,
+//! and discovers further writes if another path becomes reachable.
+use super::{Location, Machine, Types, Value, expr};
+use crate::host_each::Changes;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Demands(BTreeMap<(u64, usize), Evidence>);
+
+#[derive(Clone, Debug, Default)]
+struct Evidence {
+    strings: BTreeSet<u64>,
+    fields: BTreeSet<(Owner, String)>,
+    collections: Vec<(Owner, crate::host_each::CollectionHint)>,
+}
+
+// No Local, expression, row or frame identifier survives the activation.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Owner {
+    register: usize,
+    root_class: String,
+    through: Option<String>,
+    class: String,
+}
+
+fn root(m: &Machine, register: usize) -> Option<u64> {
+    let frame = m.stack.last()?;
+    let value = if register == 0 { &frame.receiver } else { frame.registers.get(register)? };
+    m.resolve(value).local().ok()
+}
+
+impl Owner {
+    fn locate(m: &Machine, id: u64) -> Option<Self> {
+        let class = &m.state.heap.get(&id)?.class;
+        for register in 0..m.stack.last()?.record.nlocals {
+            let Some(base) = root(m, register) else { continue };
+            let Some(object) = m.state.heap.get(&base) else { continue };
+            let through = if id == base {
+                None
+            } else if let Some((key, _)) = object.ivars.iter().find(|(_, v)| **v == Value::Local(id)) {
+                Some(key.clone())
+            } else { continue };
+            return Some(Self { register, root_class: object.class.clone(), through, class: class.clone() });
+        }
+        None
+    }
+
+    fn bind(&self, m: &Machine) -> Option<u64> {
+        let base = root(m, self.register)?;
+        let object = m.state.heap.get(&base)?;
+        if object.class != self.root_class { return None; }
+        let id = match &self.through {
+            None => base,
+            Some(key) => m.resolve(object.ivars.get(key)?).local().ok()?,
+        };
+        (m.state.heap.get(&id)?.class == self.class && !m.state.frozen.contains(&id)).then_some(id)
+    }
+}
+
+impl Demands {
+    pub(super) fn observe(&mut self, m: &Machine, rid: u64, header: usize, extra: &[Location], changes: &Changes) {
+        if self.0.len() >= 256 && !self.0.contains_key(&(rid, header)) { return; }
+        let hints = self.0.entry((rid, header)).or_default();
+        for field in extra {
+            if let Location::Ivar(id, name) = field {
+                if let Some(owner) = Owner::locate(m, *id) {
+                    hints.fields.insert((owner, name.clone()));
+                }
+            }
+        }
+        hints.strings.extend(&changes.frozen_strings);
+        if changes.has_collections() {
+            hints.collections = changes.hints(m).and_then(|items| items.into_iter().map(|(id, hint)|
+                Some((Owner::locate(m, id)?, hint))).collect()).unwrap_or_default();
+        }
+    }
+
+    pub(super) fn rebind(&self, m: &Machine, rid: u64, header: usize, fields: &[Location], count: usize)
+        -> Option<(Vec<Location>, Changes)>
+    {
+        let hints = self.0.get(&(rid, header))?;
+        let mut changes = Changes::default();
+        for (owner, hint) in &hints.collections {
+            if !hint.bind(m, owner.bind(m)?, &mut changes) { return None; }
+        }
+        for &id in &hints.strings {
+            let key = Value::Saved(id);
+            if !m.state.aliases.contains_key(&key) && !m.state.forbidden_saved_reads.contains(&key)
+                && m.world.objects.get(&id).is_some_and(|s| s["kind"] == "String" && s["frozen"] == true
+                    && s["singleton_class"].is_null() && s.get("class").is_none_or(|c| c == "String"))
+            {
+                changes.frozen_strings.insert(id);
+            }
+        }
+        let mut extra = BTreeSet::new();
+        for (owner, key) in &hints.fields {
+            let Some(id) = owner.bind(m) else { continue };
+            let field = Location::Ivar(id, key.clone());
+            if fields.contains(&field) { continue; }
+            let Ok(v) = field.read(&m.state) else { continue };
+            let value = m.resolve(&v);
+            // A string buffer can be an alias shared by two live inputs.
+            // Wait for the current body's own alias proof in that case.
+            if expr::types(&value).is_some_and(|t| t.subset(Types::INT.union(Types::NIL).union(Types::BOOL)))
+                && super::Operand::from_value(m, &value).is_some()
+            {
+                extra.insert(field);
+            }
+        }
+        if count + extra.len() > 256 || extra.is_empty() && changes.frozen_strings.is_empty() && !changes.has_collections() { return None; }
+        Some((extra.into_iter().collect(), changes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{machine::Call, world::World};
+
+    #[test]
+    fn a_loop_hint_follows_the_current_owner_and_rechecks_snapshot_reads() {
+        let mut m = Machine::new(World::new(serde_json::json!({
+            "classes": {}, "methods": {}, "objects": [
+                {"id": 3, "kind": "String", "frozen": true, "bytes": "78"}
+            ],
+            "ireps": [{"id": 1, "nregs": 4, "nlocals": 2, "ilen": 1, "instructions": [
+                {"pc": 0, "op": "RETURN", "args": [0]}
+            ]}]
+        })).unwrap()).unwrap();
+        let (root, state) = m.state.allocate("Root", "Instance", Default::default(), vec![]);
+        let (a, state) = state.allocate("Child", "Instance", Default::default(), vec![]);
+        let (b, state) = state.allocate("Child", "Instance", Default::default(), vec![]);
+        m.state = state.write(&root, "@child", a.clone()).unwrap()
+            .write(&a, "@count", Value::int(1)).unwrap()
+            .write(&b, "@count", Value::int(2)).unwrap();
+        m.enter(Call { rid: 1, receiver: root.clone(), args: vec![], closure: Value::Nil,
+            block: Value::Nil, keywords: vec![], entry: None, destination: 1 }).unwrap();
+        let mut cache = Demands::default();
+        let mut changes = Changes::default();
+        changes.frozen_strings.insert(3);
+        cache.observe(&m, 1, 0, &[Location::Ivar(a.local().unwrap(), "@count".into())], &changes);
+        assert!(cache.rebind(&m, 1, 0, &[], 0).unwrap().1.frozen_strings.contains(&3));
+        m.state = m.state.write(&root, "@child", b.clone()).unwrap();
+        m.state.forbidden_saved_reads.insert(Value::Saved(3));
+        let (extra, changes) = cache.rebind(&m, 1, 0, &[], 0).unwrap();
+        assert_eq!(extra, [Location::Ivar(b.local().unwrap(), "@count".into())]);
+        assert_eq!(extra[0].read(&m.state).unwrap(), Value::int(2));
+        assert!(changes.frozen_strings.is_empty());
+        m.state = m.state.write(&b, "@count", Value::text("different")).unwrap();
+        assert!(cache.rebind(&m, 1, 0, &[], 0).is_none());
+    }
+}

@@ -20,7 +20,7 @@ use crate::{
 use std::rc::Rc;
 
 mod carry;
-pub(crate) use carry::{Changes, Location};
+pub(crate) use carry::{Changes, CollectionHint, Location};
 
 type R<T> = Result<T, Failure>;
 

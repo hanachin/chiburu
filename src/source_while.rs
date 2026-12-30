@@ -14,6 +14,8 @@ use crate::{
     value::Value,
 };
 use std::rc::Rc;
+mod demands;
+pub(crate) use demands::Demands;
 mod frontier;
 pub(crate) use frontier::Frontier;
 // A loop can inline a chain of parser callbacks. Limit its own work
@@ -519,6 +521,9 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
     let mut new_trees = std::collections::BTreeSet::new();
     let mut contracts = m.source_loop.as_ref().map(|stop| stop.contracts.clone()).unwrap_or_default();
     let rid = frame.record.id;
+    let mut seed = if m.native_frame.is_some() {
+        m.recursive_methods.borrow().loop_demands.rebind(m, rid, header, &fields, initial.len())
+    } else { None };
     // All type masks grow monotonically and every integer endpoint
     // has a finite chain. A register may depend on many other slots.
     loop {
@@ -528,8 +533,13 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
         let mut assumed_fields = header_fields.clone();
         let mut effort = 0;
         let first_expression = m.expressions.borrow().nodes.len();
-        let outcome = iteration(m, contracts.clone(), header, latches.clone(), &slots, &mut assumed, &initial, &home, ordinary,
-            &fields, &patterns, &mut assumed_fields, &before, remaining.saturating_sub(*visits), &mut effort);
+        let seeded = seed.is_some();
+        let outcome = if let Some((extra, changes)) = seed.take() {
+            Ok(Attempt::Discover(extra, changes))
+        } else {
+            iteration(m, contracts.clone(), header, latches.clone(), &slots, &mut assumed, &initial, &home, ordinary,
+                &fields, &patterns, &mut assumed_fields, &before, remaining.saturating_sub(*visits), &mut effort)
+        };
         m.expressions.borrow_mut().scope = scope;
         *visits += effort;
         if let Some(trace) = &m.trace_log {
@@ -537,7 +547,7 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                 "irep": rid, "header": header, "instruction_visits": effort, "total_visits": *visits,
                 "discovery": match &outcome {
                     Ok(Attempt::Discover(extra, changes)) => Some(serde_json::json!({
-                        "locations": extra.len(), "trees": changes.tree_ids().count(),
+                        "from_prior_call": seeded, "locations": extra.len(), "trees": changes.tree_ids().count(),
                         "collections": changes.has_collections(), "frozen_strings": changes.frozen_strings.len(),
                     })),
                     Ok(Attempt::SavedStrings(ids)) => Some(serde_json::json!({"saved_strings": ids.len()})),
@@ -665,6 +675,9 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                 continue;
             }
             Attempt::Discover(extra, changes) => {
+                if !seeded && effort >= 1024 && m.native_frame.is_some() {
+                    m.recursive_methods.borrow_mut().loop_demands.observe(m, rid, header, &extra, &changes);
+                }
                 // Re-run with all newly observed locations at once, including
                 // writes performed by a nested send through another alias.
                 if initial.len() + extra.len() > 256 {
