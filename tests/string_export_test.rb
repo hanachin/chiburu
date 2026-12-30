@@ -2383,6 +2383,8 @@ class StringExportTest < Minitest::Test
       class Walker
         def initialize(text)
           @stack = []
+          @trace = false
+          @diagnostic = ->(s) { raise s }
           @current = nil
           @prefix = ""
           @a = text
@@ -2390,6 +2392,7 @@ class StringExportTest < Minitest::Test
           @c = text + "!"
         end
         def visit(node, prefix)
+          @diagnostic.call(prefix) if @trace
           @stack.push([@current, @prefix])
           @current, @prefix = node, prefix
           child = @current.children.last

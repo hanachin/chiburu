@@ -2175,6 +2175,8 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
         }
         let mut paths: BTreeSet<_> = m.native_admission.borrow().fields.paths(call.rid).cloned().collect();
         let saved = saved_fields::Frame::capture(m, call).or_else(|| saved_fields::Frame::inherit(m, call));
+        let inherited = m.native_frame.as_ref().and_then(|f| f.projection.as_ref())
+            .is_some_and(|(formal, _)| formal.is_root(&call.receiver));
         if let Some(record) = m.records.get(&call.rid) {
             for row in record.instructions.iter().filter(|ins| ins.op == crate::opcode::Opcode::GetIvar) {
                 let field = &record.symbols[row.args[1] as usize];
@@ -2184,8 +2186,11 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
                 // Only seed directly representable reads. A closure or other
                 // unprojectable object on a dead branch need not cross the
                 // boundary. A live read still raises NeedProjection below.
+                // A partial parent has no evidence for an omitted field.
+                // Ask for it on an actual read, not a speculative scan of
+                // a branch that might never execute in this activation.
                 if m.state.object(&call.receiver)?.ivars.get(field)
-                    .is_none_or(|value| !matches!(value, Value::Block { .. }))
+                    .map_or(!inherited, |value| !matches!(value, Value::Block { .. }))
                 {
                     paths.insert(vec![field.clone()]);
                 }
@@ -2194,8 +2199,6 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
         // A mutually recursive helper can borrow the same projected
         // receiver without pushing another tuple itself. Carry the known
         // scalar keys through that edge, including established misses.
-        let inherited = m.native_frame.as_ref().and_then(|f| f.projection.as_ref())
-            .is_some_and(|(formal, _)| formal.is_root(&call.receiver));
         if saved.is_some() || inherited {
             crate::projection_reads::scalar_keys(&m.state, &call.receiver, &mut paths);
         }
