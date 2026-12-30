@@ -65,6 +65,26 @@ struct Frontier {
     measurement: Option<(u64, Site)>,
 }
 
+// A guard on a reflective send often separates a cheap continuation
+// from an entire subtree. Keep the literal return as a separate job so
+// it can discover later input demands before entering the callee.
+fn guard_continuation(m: &Machine, yes: usize, no: usize) -> bool {
+    use crate::opcode::Opcode::*;
+    if m.source_loop.is_none() || m.native_frame.is_none() || yes >= no { return false; }
+    let Some(frame) = m.stack.last() else { return false };
+    let code = &frame.record.instructions;
+    let Some(arm) = code.get(yes..no) else { return false };
+    let Some(exit) = code.get(no..) else { return false };
+    let literal = match exit {
+        [ins, ..] if matches!(ins.op, ReturnNil | ReturnTrue | ReturnFalse) => true,
+        [load, ret, ..] => matches!(load.op, LoadNil | LoadTrue | LoadFalse)
+            && ret.op == Return && load.args[0] == ret.args[0],
+        _ => false,
+    };
+    literal && arm.iter().any(|ins| matches!(ins.op, SendSelf | SendSelfZero | Send | SendZero)
+        && matches!(frame.record.symbols[ins.args[1] as usize].as_str(), "send" | "__send__" | "public_send"))
+}
+
 impl Frontier {
     // Producers emit alternatives in reverse source order. Keep a straight
     // line (including ordered effects) running to its next split. Within a
@@ -255,7 +275,12 @@ impl Scheduler {
         // Private boundaries can disappear when their producers coalesce.
         let stop = self.cuts.iter().filter_map(|cut| cut.stop(&m)).chain(region_stop).min();
         if let Some(p) = profile { p.fork(site, "condition"); }
-        self.fork(&m, plan, stop, site, profile);
+        let tail_first = guard_continuation(&m, yes_pc, no_pc);
+        if tail_first {
+            self.protect(&m, plan, stop);
+        } else {
+            self.fork(&m, plan, stop, site, profile);
+        }
         forks.expand(root, &m, 1)?;
         let mut yes = m.clone();
         let mut no = m;
@@ -280,8 +305,13 @@ impl Scheduler {
             exits.side_exit(y, &yes, self.base, &self.cuts, profile);
             exits.side_exit(n, &no, self.base, &self.cuts, profile);
         }
-        work.push((n, no));
-        work.push((y, yes));
+        if tail_first {
+            work.push((y, yes));
+            work.push((n, no));
+        } else {
+            work.push((n, no));
+            work.push((y, yes));
+        }
         Ok(())
     }
 
