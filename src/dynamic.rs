@@ -1144,8 +1144,21 @@ pub fn send(
             return Ok(Some(result));
         }
     }
-    if let Value::Local(_) = receiver {
+    if let Value::Local(id) = receiver {
         let o = m.state.object(receiver)?;
+        if o.kind == "Hash" && o.class == "Hash" && o.site.is_empty() && o.pairs.is_empty()
+            && !m.state.runtime_hashes.contains_key(id)
+            && matches!(name, "key?" | "has_key?" | "include?" | "member?")
+            && matches!(args, [key] if expr::types(key) == Some(Types::BYTES))
+        {
+            // A promoted Hash can retain an empty compile-time prefix.
+            // Only an exact empty Hash proves a miss independently of
+            // the String contents. Membership does not invoke default.
+            verify(m, "Hash", name, implicit)?;
+            verify(m, "String", "hash", false)?;
+            verify(m, "String", "eql?", false)?;
+            return Ok(Some(Value::Bool(false)));
+        }
         if o.kind == "Hash"
             && matches!(name, "[]=" | "store")
             && matches!(args, [Value::Integer(_) | Value::Bool(_) | Value::Nil

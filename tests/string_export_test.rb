@@ -4505,6 +4505,18 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_string_membership_on_an_exact_empty_hash_skips_the_default
+    check(<<~'APP', 'lookup', <<~'JS')
+      Chiburu.export(:lookup) do |key|
+        empty = Hash.new("fallback")
+        found = empty.key?(key) || empty.has_key?(key) || empty.include?(key) || empty.member?(key)
+        found ? "present" : "missing"
+      end
+    APP
+      for (const key of ["", "a", "雪"]) assert.equal(app.lookup(key), "missing");
+    JS
+  end
+
   def test_two_index_pattern_table_in_a_scanner_loop
     check(<<~'APP', 'read', <<~'JS')
       require 'strscan'
