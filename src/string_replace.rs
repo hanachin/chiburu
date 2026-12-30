@@ -270,6 +270,26 @@ pub(crate) fn nodes_retag(nodes: &[crate::plan::Node]) -> bool {
         Action::RetagString { .. } | Action::ReplaceString { copy_encoding: true, .. }))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProjectedWrites {
+    Private,
+    Environment,
+    SharedRows,
+}
+
+// A snapshot of a live object field is an ordered load of its String
+// header. The shared-write pass invalidates cached content and predicates
+// on both sides of the call. Only permit edits preserving the encoding.
+fn ordered_row_string(arena: &expr::Expressions, target: &Value, first: usize) -> bool {
+    let Value::Dynamic { id, types } = target else { return false };
+    if *types != Types::BYTES || !arena.mutable_string_content(target) { return false; }
+    let Some(expr::Expr::Snapshot { value: Value::Dynamic { id: read, .. }, frozen: false, .. })
+        = arena.nodes.get(id.0 as usize) else { return false };
+    (read.0 as usize) >= first && matches!(arena.nodes.get(read.0 as usize),
+        Some(expr::Expr::LoadField { row, field: expr::FieldKey::Ivar { .. }, .. })
+            if crate::arrays::objects::live::shape(arena, row).is_some())
+}
+
 /// Preserve the caller's String facts. The emitted effects still run for
 /// fresh Strings owned by this activation or by a callee in the checked group.
 pub(crate) fn projected_field_write<'a>(
@@ -277,7 +297,7 @@ pub(crate) fn projected_field_write<'a>(
     first: usize,
     arguments: &'a [Value],
     functions: &'a [crate::recursive_methods::Function],
-    permit_heap_retags: bool,
+    policy: ProjectedWrites,
     candidate: impl Fn(usize) -> Option<(&'a crate::plan::Plan, usize)>,
 ) -> Option<String> {
     use std::collections::BTreeSet;
@@ -293,8 +313,10 @@ pub(crate) fn projected_field_write<'a>(
                     callees.push(*function);
                     return false;
                 }
+                Action::ReplaceString { target, copy_encoding: false, .. }
+                    if policy == ProjectedWrites::SharedRows && ordered_row_string(&arena, target, first) => return false,
                 Action::ReplaceString { target, .. } => ("replace", target),
-                Action::RetagString { target, .. } if permit_heap_retags
+                Action::RetagString { target, .. } if policy == ProjectedWrites::Environment
                     && arena.shared_string_retags
                     && crate::heap_strings::collection_value(&arena, target) =>
                 {
@@ -408,6 +430,45 @@ mod tests {
     use crate::{expr::Encoding, ids::NodeId, plan::{Node, Plan}};
 
     #[test]
+    fn only_ordered_same_encoding_row_writes_can_cross_the_borrow_check() {
+        use crate::{arrays::objects::live, expr::{Expr, FieldKey}, ids::ExprId};
+        let mut plan = Plan::default();
+        let (argument, target) = {
+            let mut arena = plan.expressions.borrow_mut();
+            let argument = arena.fresh(Expr::Parameter {
+                encoding: Some(Encoding::Utf8), valid: false, pair: None, private_pair: false,
+            }, Types::BYTES);
+            let row = arena.fresh(Expr::Parameter {
+                encoding: None, valid: false, pair: None, private_pair: false,
+            }, Types::INSTANCE);
+            live::bind(&mut arena, &row, live::Shape { rows: ExprId(1), member: 0 });
+            let field = arena.fresh(Expr::LoadField {
+                row, field: FieldKey::ivar("Node", "@text"), modes: None,
+            }, Types::BYTES);
+            let snapshot = arena.fresh(Expr::Snapshot {
+                event: 3, value: field, frozen: false, ascii: false,
+            }, Types::BYTES);
+            (argument, snapshot)
+        };
+        for (policy, shared, copy_encoding, value, allowed) in [
+            (ProjectedWrites::Private, true, false, &target, false),
+            (ProjectedWrites::SharedRows, false, false, &target, false),
+            (ProjectedWrites::SharedRows, true, true, &target, false),
+            (ProjectedWrites::SharedRows, true, false, &argument, false),
+            (ProjectedWrites::SharedRows, true, false, &target, true),
+        ] {
+            plan.expressions.borrow_mut().shared_string_writes = shared;
+            plan.nodes = vec![Node::IteratorHash {
+                action: Action::ReplaceString {
+                    target: value.clone(), source: Value::text("new"), copy_encoding,
+                }.into(), next: NodeId(0),
+            }];
+            let refusal = projected_field_write(&plan, 2, std::slice::from_ref(&argument), &[], policy, |_| None);
+            assert_eq!(refusal.is_none(), allowed);
+        }
+    }
+
+    #[test]
     fn borrowed_heap_retags_are_allowed_only_with_runtime_encoding() {
         let mut plan = Plan::default();
         let target = {
@@ -420,10 +481,10 @@ mod tests {
             action: (Action::RetagString { target, encoding: Encoding::Binary }).into(),
             next: NodeId(0),
         }];
-        assert!(projected_field_write(&plan, 0, &[], &[], true, |_| None).is_some());
+        assert!(projected_field_write(&plan, 0, &[], &[], ProjectedWrites::Environment, |_| None).is_some());
         plan.expressions.borrow_mut().shared_string_retags = true;
-        assert!(projected_field_write(&plan, 0, &[], &[], false, |_| None).is_some());
-        assert!(projected_field_write(&plan, 0, &[], &[], true, |_| None).is_none());
+        assert!(projected_field_write(&plan, 0, &[], &[], ProjectedWrites::Private, |_| None).is_some());
+        assert!(projected_field_write(&plan, 0, &[], &[], ProjectedWrites::Environment, |_| None).is_none());
     }
 
     #[test]
@@ -447,7 +508,7 @@ mod tests {
             plan.nodes = vec![Node::IteratorHash {
                 action: (Action::FreezeString { event: None, value }).into(), next: NodeId(0),
             }];
-            assert_eq!(projected_field_write(&plan, first, std::slice::from_ref(&input), &[], false, |_| None).is_some(), is_borrowed);
+            assert_eq!(projected_field_write(&plan, first, std::slice::from_ref(&input), &[], ProjectedWrites::Private, |_| None).is_some(), is_borrowed);
         }
     }
 }

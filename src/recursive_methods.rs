@@ -3744,9 +3744,19 @@ fn solve(caller: &mut Machine, first: usize, reuse: bool) -> Result<(), Failure>
                     .is_some_and(|projection| projection.graph.borrows_collection()))
                 {
                     let candidate = |callee| plans.get(&callee).map(|pending| (&pending.plan, pending.entry_expression));
+                    use crate::string_replace::ProjectedWrites;
+                    let policy = if function.environment {
+                        ProjectedWrites::Environment
+                    } else if function.kinds.iter().any(|kind| matches!(kind, Kind::RuntimeInstance(..)))
+                        && !function.kinds.iter().any(|kind| matches!(kind, Kind::LiteralBytes { .. } | Kind::BorrowedText(..)))
+                    {
+                        ProjectedWrites::SharedRows
+                    } else {
+                        ProjectedWrites::Private
+                    };
                     if let Some(reason) = crate::string_replace::projected_field_write(
                         &body.plan, body.entry_expression, &function.arguments, &registry.functions,
-                        function.environment, candidate,
+                        policy, candidate,
                     ) {
                         if let (Some(cache), Some(projection)) = (&caller.restart_reuse, &function.projection) {
                             if reuse && registry.visits.saturating_sub(initial_visits) >= 4096 {
@@ -4371,7 +4381,7 @@ fn analyze_body(
             && error.cause_writes.is_empty() && error.argument.is_none())
         && crate::string_replace::projected_field_write(
             &plan, entry_expression as usize, &f.arguments, &caller.recursive_methods.borrow().functions,
-            false, |_| None,
+            crate::string_replace::ProjectedWrites::Private, |_| None,
         ).is_none();
     plan.native_functions.clear();
     // Wasm carries the original String header through a native return. A

@@ -1972,6 +1972,57 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_recursive_row_append_keeps_string_aliases
+    check(<<~'APP', 'grow', <<~'JS')
+      require 'strscan'
+      class Node
+        attr_reader :value, :children
+        def initialize(value)
+          @value = value
+          @children = []
+        end
+      end
+      class Reader
+        def initialize(seed)
+          @prefix = seed
+          @src = @node = nil
+          @stack = []
+        end
+        def read(node, text = nil)
+          @stack.push([@node, @src])
+          @src = text ? StringScanner.new(text) : @src
+          @node = node
+          until @src.eos?
+            ch = @src.getch
+            if ch == ">"
+              child = Node.new(@prefix)
+              @node.children << child
+              read(child)
+            elsif (last = @node.children.last)
+              last.value << ch
+            else
+              @node.children << Node.new(@prefix)
+            end
+          end
+          @node, @src = @stack.pop
+          nil
+        end
+      end
+      Chiburu.export(:grow) do |text|
+        seed = text.dup
+        root = Node.new(seed)
+        Reader.new(seed).read(root, text)
+        seed
+      end
+    APP
+      assert.equal(app.grow(""), "");
+      assert.equal(app.grow("abc"), "abcbc");
+      assert.equal(app.grow(">ab"), ">abb");
+      assert.equal(app.grow("雪🐈>春秋"), "雪🐈>春秋🐈秋");
+      assert.equal(app.grow(">>猫"), ">>猫");
+    JS
+  end
+
   def test_recursive_helper_borrows_complete_symbol_tuples
     check(<<~'APP', 'shape', <<~'JS')
       require 'strscan'
