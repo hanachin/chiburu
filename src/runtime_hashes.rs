@@ -562,6 +562,24 @@ fn collector_contract(m: &Machine, keys: Types, values: Types, item: &Value) -> 
     Regions::collector(keys, values, mapped.as_ref().or_else(|| arena.heap_regions(item)))
 }
 
+// Filtering a Hash can forward both fields of one yielded pair. Its
+// key/value correlation and the element permissions of nested Arrays
+// survive a shallow copy. Independent fields with the same possible
+// tags do not have that guarantee.
+fn forwarded_partition(m: &Machine, key: &Value, value: &Value) -> Option<crate::heap_regions::Regions> {
+    let (source, parameter) = m.iterator_hash_source.as_ref()?;
+    let arena = m.expressions.borrow();
+    let region = arena.heap_regions(source)?;
+    if region.keyed_domain(Types::SYMBOL).is_none()
+        || *region != crate::heap_regions::Regions::partitioned_collector() { return None; }
+    let field = |value: &Value, index| {
+        arena.hash_pair_origin(value, index) == Some(*parameter)
+            || m.state.aliases.keys().any(|original|
+                arena.hash_pair_origin(original, index) == Some(*parameter) && m.resolve(original) == *value)
+    };
+    (field(key, 0) && field(value, 1)).then(|| region.clone())
+}
+
 fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, value: &Value)
     -> Result<Action, Failure>
 {
@@ -652,6 +670,8 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
             && m.iterator_hash_reads.removed_from(&hash, value)
             && arena.heap_regions(&hash).is_some_and(|r| arena.heap_regions(value) == Some(&r.tail()))
     } else { false };
+    let forwarded = forwarded_partition(m, key, value).is_some_and(|source|
+        m.expressions.borrow().heap_regions(&hash) == Some(&source));
     let stored = if let Some(row) = row_table::publish(m, &hash, value, &mut promotion.allocations)? {
         row
     } else if let Some((id, regions)) = fresh {
@@ -676,7 +696,7 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
         let (shared, allocation) = crate::structured_lower::share_map(m, value.clone(), items);
         promotion.allocations.push(allocation);
         shared
-    } else if rekey {
+    } else if rekey || forwarded {
         value.clone()
     } else if expr::types(value).is_none_or(|types| types.subset(value_domain(&m.expressions.borrow(), &hash))) {
         promotion.value(m, value)?
@@ -706,7 +726,7 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
     }
     let partition = m.expressions.borrow().heap_regions(&hash)
         .and_then(|r| r.keyed_domain(type_with_symbol(key)?));
-    if let Some(expected) = partition {
+    if let Some(expected) = partition.filter(|_| !forwarded) {
         if !types.subset(expected) || type_with_symbol(key).is_none_or(|k| k.contains(Types::SYMBOL) && k != Types::SYMBOL) {
             return Err("Hash collector write crosses the inferred key domains".into());
         }
@@ -2236,7 +2256,8 @@ fn discover_iterator_target(m: &Machine, receiver: &Value, name: &str, args: &[V
                     // The callback may be the first observation of the
                     // destination. A Symbol key does not inherit the String
                     // key domain (or the value type) of the source table.
-                    type_with_symbol(key).filter(|ty| *ty == Types::SYMBOL).and_then(|keys| {
+                    forwarded_partition(m, key, item).or_else(|| {
+                        let keys = type_with_symbol(key).filter(|ty| *ty == Types::SYMBOL)?;
                         let item = m.resolve(item);
                         let values = type_with_symbol(&item)?;
                         if !values.subset(Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL)
@@ -2716,6 +2737,32 @@ mod tests {
             block: Value::Nil, entry: None, keywords: vec![], destination: 0,
         }).unwrap();
         m
+    }
+
+    #[test]
+    fn forwarded_fields_must_come_from_the_same_iteration() {
+        let mut m = lookup_then_test("JMPNOT", 2);
+        let values = Types::ARRAY.union(Types::OPTIONAL_BYTES);
+        let keys = Types::SYMBOL.union(Types::OPTIONAL_BYTES);
+        let (_, source) = collection_slot(&mut m, Types::HASH, Some(values));
+        let pair = || {
+            let mut arena = m.expressions.borrow_mut();
+            let id = crate::ids::ExprId(arena.nodes.len() as u32);
+            let pair = arena.fresh(Expr::HashPairParameter { values, keys, ascii_keys: None }, Types::ARRAY);
+            let key = arena.apply(PureOp::ArrayAt, vec![pair.clone(), Value::int(0)], keys);
+            let item = arena.apply(PureOp::ArrayAt, vec![pair, Value::int(1)], values);
+            (id, key, item)
+        };
+        let (id, key, item) = pair();
+        let (_, other_key, other_item) = pair();
+        m.iterator_hash_source = Some((source.clone(), id));
+        assert!(forwarded_partition(&m, &key, &item).is_none());
+        let region = Regions::partitioned_collector();
+        m.expressions.borrow_mut().set_heap_regions(&source, region.clone());
+        assert_eq!(forwarded_partition(&m, &key, &item), Some(region));
+        assert!(forwarded_partition(&m, &other_key, &item).is_none());
+        assert!(forwarded_partition(&m, &key, &other_item).is_none());
+        assert!(forwarded_partition(&m, &key, &Value::Nil).is_none());
     }
 
     #[test]

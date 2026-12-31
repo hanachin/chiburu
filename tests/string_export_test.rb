@@ -235,6 +235,31 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_filtered_hash_forwards_a_correlated_pair_without_copying_its_value
+    check(<<~'APP', 'collect', <<~'JS')
+      Chiburu.export(:collect) do |text|
+        pairs = {}
+        text.scan(/([a-z]+):([^;]+);?/).each do |key, value|
+          if key == "ref"
+            (pairs[:ids] ||= []) << value
+          else
+            pairs[key] = value
+          end
+        end
+        keep = pairs.select { |key, _| !(key.to_sym == :hidden) }
+        ids = keep[:ids]
+        ids << "last" if ids
+        original = pairs[:ids]
+        keep["ids"].to_s + "|" + keep["hidden"].to_s + "|" + (original ? original.last.to_s : "-")
+      end
+    APP
+      assert.equal(app.collect(""), "||-");
+      assert.equal(app.collect("hidden:cat;ids:雪"), "雪||-");
+      assert.equal(app.collect("ref:foo;hidden:x;ids:猫;ref:bar"), "猫||last");
+      assert.equal(app.collect("ref:雪"), "||last");
+    JS
+  end
+
   def test_pair_refinement_keeps_string_and_symbol_values_separate
     check(<<~'APP', 'convert', <<~'JS')
       Chiburu.export(:convert) do |text|
