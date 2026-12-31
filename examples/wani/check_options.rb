@@ -9,6 +9,8 @@ $LOAD_PATH.unshift(*paths)
 require 'kramdown'
 
 cases = {
+  smart_quotes: ["lsquo,rsquo,ldquo,rdquo", "1,2,3,4", "lt,0x2019,quot,34", "雪,012,08,1_2",
+                 "a,b,c", "1,2,3,4,5", "a,,c,d", ""],
   typographic_symbols: ["hellip: . . .", "hellip: foo\ndash: abc", "hellip: 雪", "foo: ...",
                         "hellip: 42", "hellip: [", "hellip: yes", "hello"],
   syntax_highlighter_opts: ["item: abc", "item: 雪", "other: first\nitem: true", "item: false",
@@ -29,7 +31,7 @@ cases.each do |name, inputs|
     value = value[:hellip] if name == :typographic_symbols
     value = JSON.generate(value[:item]) if name == :syntax_highlighter_opts
     value = value[0].to_s + "|" + value[1].to_s if name == :gfm_quirks
-    value = value.map(&:to_s).join(",") if name == :toc_levels
+    value = value.map(&:to_s).join(",") if [:smart_quotes, :toc_levels].include?(name)
     [source, value.to_s]
   rescue Kramdown::Error
     [source, "invalid"]
@@ -40,7 +42,7 @@ cases.each do |name, inputs|
     result = case name
              when :typographic_symbols then 'value[:hellip].to_s'
              when :syntax_highlighter_opts then 'JSON.generate(value[:item])'
-             when :toc_levels then 'value.map(&:to_s).join(",")'
+             when :smart_quotes, :toc_levels then 'value.map(&:to_s).join(",")'
              when :gfm_quirks then 'value[0].to_s + "|" + value[1].to_s'
              else 'value.to_s'
              end

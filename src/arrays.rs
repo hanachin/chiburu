@@ -2275,6 +2275,16 @@ fn summarize_entry(
                         return Ok((CallbackBody::returned(&m.expressions, value, mode), 1));
                     }
                 }
+                // Integer#to_s and String#to_s use the same tagged operation.
+                // Preserve the original String on that arm, including encoding.
+                if name.as_ref() == "to_s" && expr::types(&args[0]) == Some(Types::INT.union(Types::BYTES))
+                    && crate::exception_union::intrinsic(&mut child, "String", name, false)?
+                    && crate::exception_union::intrinsic(&mut child, "Integer", name, false)?
+                {
+                    if let Some(value) = crate::dynamic::send(&mut child, &args[0], name, &[], false)? {
+                        return Ok((CallbackBody::returned(&m.expressions, value, mode), 1));
+                    }
+                }
                 if name.as_ref() == "bytesize" {
                     let types = expr::types(&args[0]);
                     let checked = matches!(mode, CallbackMode::Map { checked: true });
