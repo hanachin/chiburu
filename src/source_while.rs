@@ -758,6 +758,9 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                 && m.source_loop.as_ref().is_none_or(|parent| id >= parent.first_local) =>
             {
                 m.state = state.clone();
+                if let Some(request) = crate::projection_reads::collectors::request(m, &Value::Local(id), &contract) {
+                    return Err(request);
+                }
                 before.push(crate::runtime_hashes::collector(m, id, *contract)?);
                 collectors.insert(id, m.state.runtime_hashes[&id].clone());
                 state = m.state.clone();

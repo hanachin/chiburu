@@ -269,7 +269,7 @@ pub(crate) fn object_index(m: &mut Machine, id: u64, rows: crate::ids::ExprId) -
     }] })
 }
 
-fn allocate_dictionary(m: &mut Machine, id: u64, regions: crate::heap_regions::Regions,
+pub(crate) fn allocate_dictionary(m: &mut Machine, id: u64, regions: crate::heap_regions::Regions,
     allocations: &mut Vec<Allocation>) -> Result<Value, Failure>
 {
     if !empty_collector(&m.state, id) || m.state.frozen.contains(&id) {
@@ -572,7 +572,15 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
     let keys = type_with_symbol(key).unwrap();
     check_key_store(m, &hash, keys)?;
     let owner = receiver.local().ok().or(m.iterator_append_target);
-    if let Some(id) = owner.filter(|id| m.state.runtime_hashes.get(id) == Some(&hash)) {
+    let local = owner.filter(|id| m.state.runtime_hashes.get(id) == Some(&hash));
+    let widening = |m: &Machine, next: crate::heap_regions::Regions| {
+        if let Some(id) = local {
+            Some(Failure::NeedHashPromotion(id, Some(Box::new(next))))
+        } else {
+            crate::projection_reads::collectors::request(m, &hash, &next)
+        }
+    };
+    if local.is_some() || m.native_frame.as_ref().is_some_and(|frame| frame.projection.is_some()) {
         let arena = m.expressions.borrow();
         if let Some(region) = arena.heap_regions(&hash).filter(|r| r.whole.levels[0].hash_key_types() == Types::SYMBOL) {
             let incoming = m.resolve(value);
@@ -582,7 +590,7 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
                     if let Some(next) = collector_contract(m, keys, extra, &incoming)
                         .and_then(|new| region.combine_collectors(&new))
                     {
-                        return Err(Failure::NeedHashPromotion(id, Some(Box::new(next))));
+                        if let Some(request) = widening(m, next) { return Err(request); }
                     }
                 }
             }
@@ -724,14 +732,12 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
         // permissions. Ask the allocation owner to replay with the common
         // contract after the concrete child has been materialized.
         if types == Types::ARRAY && keys == Types::SYMBOL {
-            if let Some(id) = owner.filter(|id| m.state.runtime_hashes.get(id) == Some(&hash)) {
-                let arena = m.expressions.borrow();
-                if let Some(region) = arena.heap_regions(&hash) {
-                    if let Some(next) = crate::heap_regions::Regions::collector(keys, types, arena.heap_regions(&stored))
-                        .and_then(|new| region.combine_collectors(&new)).filter(|new| new != region)
-                    {
-                        return Err(Failure::NeedHashPromotion(id, Some(Box::new(next))));
-                    }
+            let arena = m.expressions.borrow();
+            if let Some(region) = arena.heap_regions(&hash) {
+                if let Some(next) = crate::heap_regions::Regions::collector(keys, types, arena.heap_regions(&stored))
+                    .and_then(|new| region.combine_collectors(&new)).filter(|new| new != region)
+                {
+                    if let Some(request) = widening(m, next) { return Err(request); }
                 }
             }
         }

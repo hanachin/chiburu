@@ -3082,6 +3082,64 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_recursive_projection_shares_a_nested_hash_with_its_caller
+    check(<<~'APP', 'read', <<~'JS')
+      require 'strscan'
+      require 'json'
+      class Part
+        attr_reader :children
+        def initialize
+          @children = []
+        end
+      end
+      class Settings
+        attr_reader :data
+        def initialize
+          @data = {values: {}, extra: []}
+        end
+      end
+      class Parser
+        def initialize
+          @settings = Settings.new
+          @stack = []
+        end
+        def visit(node, text)
+          @stack.push([@tree, @src])
+          @tree, @src = node, StringScanner.new(text)
+          until @src.eos?
+            ch = @src.getch
+            child = Part.new
+            if ch == ">"
+              visit(child, @src.rest)
+            else
+              fields = JSON.parse(@src.rest)
+              if Hash === fields
+                fields.each do |key, value|
+                  @settings.data[:values][key.to_sym] = value if String === value
+                end
+              end
+            end
+            @src.terminate
+            @tree.children << child
+          end
+          @tree, @src = *@stack.pop
+          nil
+        end
+        def read(text)
+          saved = @settings.data[:values]
+          visit(Part.new, text)
+          saved[:name].to_s
+        end
+      end
+      Chiburu.export(:read) { |text| Parser.new.read(text) }
+    APP
+      assert.equal(app.read(""), "");
+      assert.equal(app.read('!{"name":"abc"}'), "abc");
+      assert.equal(app.read('>>!{"name":"猫","n":1}'), "猫");
+      assert.equal(app.read('>!{}'), "");
+    JS
+  end
+
   def test_recursive_projection_materializes_the_saved_elements_of_a_shared_setting
     check(<<~'APP', 'read', <<~'JS')
       require 'strscan'

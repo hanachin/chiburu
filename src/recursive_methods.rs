@@ -2414,6 +2414,11 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
                     return Ok(Some(invocation));
                 }
                 Ok(None) if !pending.is_empty() => return Err("cursor projection was not admitted".into()),
+                Err(Failure::NeedProjection(demand)) if demand.record == call.rid
+                    && demand.collector.is_some() && demand.function == m.recursive_methods.borrow().functions.len() =>
+                {
+                    crate::projection_reads::collectors::prepare(m, &call.receiver, demand, &mut pending)?;
+                }
                 Err(Failure::NeedProjection(demand)) if demand.record == call.rid && demand.symbol_store() => {
                     let (id, writes) = crate::projection_reads::symbol_cells::learn(m, &call.receiver, demand)?;
                     if m.source_loop.as_ref().is_some_and(|stop| id < stop.first_local) {
@@ -4209,11 +4214,12 @@ fn analyze_body(
         // and the native call invalidates the caller's read cache.
         // A projected heap row and a cursor are already shared identities,
         // including in a recursive method without a receiver save/restore.
-        let shared_arrays = f.projection.as_ref().is_some_and(|projection|
+        let shared_inputs = f.projection.as_ref().is_some_and(|projection|
             (projection.graph.saved.is_some() || projection.graph.parameters.iter().enumerate()
                 .any(|(index, k)| matches!(k, Kind::RuntimeInstance(..))
                     || projection.graph.cursor_parameter(index) || projection.graph.shared_default(index)
-                    || projection.graph.symbol_cell(index)))
+                    || projection.graph.symbol_cell(index)
+                    || matches!(k, Kind::FreshHeap(Types::HASH, region) if region.symbol_collector())))
             && projection.graph.parameters.iter().enumerate().all(|(index, k)| projection.graph.cursor_parameter(index)
                 || projection.graph.symbol_cell(index)
                 || projection.graph.shared_default(index) && matches!(k, Kind::Heap(Types::HASH, Some(types))
@@ -4221,10 +4227,11 @@ fn analyze_body(
                 || matches!(k, Kind::TreeCollection(..) | Kind::RuntimeInstance(..) | Kind::ProjectedInt { .. } | Kind::Bool
                     | Kind::Heap(Types::HASH, Some(Types::INSTANCE))
                     | Kind::ProjectedBytes { .. } | Kind::BytesWithRuntimeEncoding { .. })
+                || matches!(k, Kind::FreshHeap(Types::HASH, region) if region.symbol_collector())
                 || matches!(k, Kind::FreshHeap(Types::ARRAY, region)
                 if region.whole.writes(Types::ARRAY) != Types(0)
                 && region.whole.writes(Types::ARRAY).subset(Types::OPTIONAL_BYTES.union(Types::BOOL).union(Types::INT)))));
-        if !shared_arrays && (hash || array || crate::string_replace::nodes_may_write(&plan.nodes)
+        if !shared_inputs && (hash || array || crate::string_replace::nodes_may_write(&plan.nodes)
             || plan.nodes.iter().any(crate::string_mutability::node_freezes))
         {
             return Err("native projection cannot mutate borrowed field inputs".into());

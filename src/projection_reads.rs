@@ -5,6 +5,7 @@ use indexmap::IndexMap;
 use std::{collections::{BTreeMap, BTreeSet, HashMap}, rc::Rc};
 
 pub(crate) mod callees;
+pub(crate) mod collectors;
 pub(crate) mod dependencies;
 pub(crate) mod inputs;
 pub(crate) mod symbol_cells;
@@ -117,6 +118,7 @@ pub struct Demand {
     pub(crate) path: Path,
     pub(crate) writable: bool,
     pub(crate) dictionary: bool,
+    pub(crate) collector: Option<Box<crate::heap_regions::Regions>>,
     pub(crate) domain: Option<crate::request_environment::Domain>,
     pub(crate) token: Rc<()>,
     // A scheduling hint for the owning activation only. It is not
@@ -172,7 +174,7 @@ impl PartialEq for Demand {
     fn eq(&self, other: &Self) -> bool {
         self.record == other.record && self.function == other.function
             && self.argument == other.argument && self.path == other.path && self.writable == other.writable && self.dictionary == other.dictionary && self.domain == other.domain
-            && Rc::ptr_eq(&self.token, &other.token)
+            && self.collector == other.collector && Rc::ptr_eq(&self.token, &other.token)
     }
 }
 
@@ -798,7 +800,7 @@ impl Formal {
         if !object.exact_collection || object.argument.is_some() || object.path.len() != 1 { return None; }
         Some(Failure::NeedProjection(Demand {
             record: self.record, function: self.function, argument: None, path: object.path.clone(),
-            dictionary: true, writable: false, domain: None, token: self.token.clone(), following: Vec::new(), reader: None, siblings: Default::default(),
+            dictionary: true, collector: None, writable: false, domain: None, token: self.token.clone(), following: Vec::new(), reader: None, siblings: Default::default(),
         }))
     }
 
@@ -871,7 +873,7 @@ impl Formal {
         let mut path = object.path.clone();
         path.push(field.into());
         Failure::NeedProjection(Demand {
-            record: self.record, function: self.function, argument: object.argument, path, writable, dictionary: false, domain, token: self.token.clone(), following: Vec::new(), reader: None, siblings: Default::default(),
+            record: self.record, function: self.function, argument: object.argument, path, writable, dictionary: false, collector: None, domain, token: self.token.clone(), following: Vec::new(), reader: None, siblings: Default::default(),
         })
     }
 

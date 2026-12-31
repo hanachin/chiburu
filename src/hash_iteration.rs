@@ -9,8 +9,10 @@ pub(crate) fn validate(plan: &Plan) -> Result<Vec<Proof>, Failure> {
     let arena = plan.expressions.borrow();
     let functions = &plan.native_functions;
     let mut proofs = Vec::new();
-    for body in std::iter::once(plan).chain(functions.iter().filter_map(|f| f.body.as_deref())) {
-        let provenance = Provenance::collect(&body.nodes);
+    let native = functions.iter().filter_map(|f| Some((f.body.as_deref()?, &f.parameters[..])));
+    for (body, parameters) in std::iter::once((plan, &[][..])).chain(native) {
+        let mut provenance = Provenance::collect(&body.nodes);
+        provenance.parameters.extend(parameters);
         let mut visit = |iteration: &crate::plan::ArrayEach| -> Result<(), Failure> {
             if iteration.hash_input {
                 proofs.push(hash_iteration_effects::prove(iteration, &arena, functions, &provenance)?);

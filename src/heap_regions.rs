@@ -240,6 +240,12 @@ impl Regions {
         Some(combined)
     }
 
+    // Only a self-contained Symbol collector can be rebound in another
+    // activation. In particular, no expression or capture id can escape.
+    pub(crate) fn symbol_collector(&self) -> bool {
+        self.combine_collectors(self).as_ref() == Some(self)
+    }
+
     pub(crate) fn widens_collector(&self, prior: &Self) -> bool {
         prior != self && prior.combine_collectors(self).as_ref() == Some(self)
     }

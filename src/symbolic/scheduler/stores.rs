@@ -79,7 +79,7 @@ mod tests {
     fn suspended_stores_share_only_a_live_projection_and_hash_owner() {
         let write = Demand {
             record: 1, function: 0, token: Rc::new(()), argument: None,
-            path: vec!["@a".into(), ":n".into()], writable: true, dictionary: false,
+            path: vec!["@a".into(), ":n".into()], writable: true, dictionary: false, collector: None,
             domain: Some(Domain::cursor()), following: Vec::new(), reader: None, siblings: Default::default(),
         };
         let mut batch = Stores::default();

@@ -223,6 +223,8 @@ enum UnknownRoot {
 
 #[derive(Default)]
 pub(crate) struct Provenance {
+    pub(crate) parameters: BTreeSet<ExprId>,
+    hosts: BTreeSet<u32>,
     allocations: BTreeSet<u32>,
     calls: BTreeSet<u32>,
     collectors: BTreeMap<ExprId, Option<HashInitializer>>,
@@ -269,17 +271,29 @@ impl Provenance {
             Check::allocations(&mut origins, Check::loop_actions(iteration));
             Check::loop_actions(iteration).for_each(&mut assignments);
         };
+        let mut hosts = BTreeSet::new();
         for node in nodes {
+            if let Node::Host { call, .. } = node { hosts.insert(call.event); }
             if let Node::ArrayEach { iteration, .. } = node {
                 collect_loop(iteration);
                 iteration.walk_nodes(&mut |node| {
+                    if let EachNode::Host { call, .. } = node { hosts.insert(call.event); }
                     if let EachNode::Loop { iteration, .. } = node {
                         collect_loop(iteration);
                     }
                 });
             }
         }
-        Self { allocations: origins.fresh, calls, collectors, incoming }
+        Self { allocations: origins.fresh, calls, collectors, incoming, hosts, parameters: BTreeSet::new() }
+    }
+
+    // Only a direct reply decoded in this very activation is guaranteed
+    // to postdate its arguments. Two input parameters may still alias, as
+    // may two decoded references carried across a loop or a call.
+    fn local_reply(&self, arena: &Expressions, source: &Value) -> bool {
+        matches!(arena.ordered_result(source),
+            Some(Expr::HostSlot { event, kind: crate::host::Scalar::JsonValue(_) | crate::host::Scalar::JsonSymbolized, .. })
+                if self.hosts.contains(event))
     }
 
     fn roots(&self, arena: &Expressions, value: &Value, remaining: u8) -> Result<BTreeSet<Root>, UnknownRoot> {
@@ -366,7 +380,11 @@ pub(crate) fn prove(
             nonalias_argument_targets: 0,
         },
     };
-    check.iteration(iteration, Origins { loop_activation: true, ..Origins::default() })?;
+    let mut origins = Origins { loop_activation: true, ..Origins::default() };
+    if provenance.local_reply(arena, &iteration.array) {
+        origins.formals.extend(provenance.parameters.iter().map(|&id| (id, false)));
+    }
+    check.iteration(iteration, origins)?;
     check.proof.call_contexts_checked = check.calls.len();
     Ok(check.proof)
 }
@@ -444,6 +462,10 @@ mod tests {
         let local = arena.fresh(Expr::CollectionSlot { event: 2, values: None }, Types::HASH);
         let mut provenance = Provenance::default();
         provenance.allocations.insert(2);
+        assert!(!provenance.local_reply(&arena, &source));
+        provenance.hosts.insert(0);
+        assert!(provenance.local_reply(&arena, &source));
+        assert!(!provenance.local_reply(&arena, &reply));
         let source = provenance.roots(&arena, &source, 32).unwrap();
         assert!(!source.is_disjoint(&provenance.roots(&arena, &reply, 32).unwrap()));
         assert!(source.is_disjoint(&provenance.roots(&arena, &local, 32).unwrap()));
