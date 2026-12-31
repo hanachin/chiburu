@@ -16,11 +16,18 @@ cases = {
   footnote_nr: ["12", "0x2a", "-0b11", " 1_2 ", "010", "+", "08", "", "12x", "１"]
 }
 
+if paths.any? { |path| File.file?(File.join(path, 'kramdown/parser/gfm.rb')) }
+  require 'kramdown/parser/gfm'
+  cases[:gfm_quirks] = ["", ":", "nil", " paragraph_end ", " :a, b ", "a,,b", "nil,:nil",
+                        "no_auto_typographic,paragraph_end", ":雪,🐈"]
+end
+
 cases.each do |name, inputs|
   oracle = inputs.map do |source|
     value = Kramdown::Options.parse(name, source)
     value = value[:hellip] if name == :typographic_symbols
     value = JSON.generate(value[:item]) if name == :syntax_highlighter_opts
+    value = value[0].to_s + "|" + value[1].to_s if name == :gfm_quirks
     [source, value.to_s]
   rescue Kramdown::Error
     [source, "invalid"]
@@ -31,11 +38,13 @@ cases.each do |name, inputs|
     result = case name
              when :typographic_symbols then 'value[:hellip].to_s'
              when :syntax_highlighter_opts then 'JSON.generate(value[:item])'
+             when :gfm_quirks then 'value[0].to_s + "|" + value[1].to_s'
              else 'value.to_s'
              end
     File.write(file, <<~APP)
       require 'chiburu/yaml'
       require 'kramdown'
+      #{"require 'kramdown/parser/gfm'" if name == :gfm_quirks}
       require 'json'
 
       Chiburu.export(:option) do |source|

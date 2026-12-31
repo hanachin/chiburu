@@ -101,6 +101,26 @@ fn retained_prefix(arena: &Expressions, source: &Value) -> Option<i128> {
     None
 }
 
+// A successful single-character read at n also proves that a slice
+// starting at n+1 is present (possibly empty). The caller has already
+// excluded mutable sources, and the proof follows the same expression.
+fn present_character(arena: &Expressions, source: &Value, read: &Value) -> Option<i128> {
+    let mut read = read;
+    while let Value::Dynamic { id, .. } = read {
+        match arena.nodes.get(id.0 as usize)? {
+            Expr::Snapshot { value, .. } => read = value,
+            Expr::Apply { op: PureOp::CharSlice, args } => {
+                let [subject, index] = args.as_slice() else { return None };
+                if !same_source(subject, source) { return None; }
+                let index = i128::from(index.small().ok()?);
+                return Some(if index < 0 { -index } else { index + 1 });
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn minimum_length(m: &Machine, arena: &Expressions, source: &Value) -> i128 {
     let literal = ascii_length(arena, source).unwrap_or(0);
     let binary = arena.encoding(source) == Some(Encoding::Binary)
@@ -123,6 +143,15 @@ fn minimum_length(m: &Machine, arena: &Expressions, source: &Value) -> i128 {
                     ascii_length(arena, literal)
                 }
                 (PureOp::Empty, [value], false) if same_source(value, source) => Some(1),
+                (PureOp::IsNil, [read], false) | (PureOp::Truth, [read], true) =>
+                    present_character(arena, source, read),
+                (PureOp::Equal, [a, b], true) => {
+                    let matched = |read, literal| {
+                        let length = present_character(arena, source, read)?;
+                        arena.literal_bytes(literal).map(|_| length)
+                    };
+                    matched(a, b).or_else(|| matched(b, a))
+                }
                 (_, [Value::Dynamic { id, .. }, limit], _) => {
                     let Expr::Apply { op: length, args } = &arena.nodes[id.0 as usize] else { return None };
                     if !(*length == PureOp::CharacterLength || binary && *length == PureOp::ByteSize)

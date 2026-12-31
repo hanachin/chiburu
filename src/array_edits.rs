@@ -25,6 +25,24 @@ pub(crate) fn private_scalar(m: &Machine, array: &Value) -> bool {
         && arena.element(array).is_some_and(|(types, _)| types.subset(Types(15)))
 }
 
+// A callback can replace a private Array allocated in its own scope.
+// Rebinding an outer Array would lose the mutations on the next trip.
+// Follow snapshots to the allocation, even if the read itself is local.
+pub(crate) fn allocated_in_callback(arena: &expr::Expressions, scope: Option<crate::ids::ExprId>, array: &Value) -> bool {
+    let Some(scope) = scope else { return false };
+    let mut value = array;
+    while let Value::Dynamic { id, .. } = value {
+        if arena.scopes.get(id) != Some(&scope) { return false; }
+        match arena.nodes.get(id.0 as usize) {
+            Some(Expr::Snapshot { value: source, .. }) => value = source,
+            Some(Expr::Split { .. } | Expr::SplitFields { .. } | Expr::ArrayCopy { .. }
+                | Expr::ArrayConcat { .. } | Expr::ArrayWindow { .. } | Expr::Iterate { .. }) => return true,
+            _ => break,
+        }
+    }
+    false
+}
+
 fn frozen(m: &Machine, array: &Value) -> bool {
     m.state.frozen_arrays.contains(array)
         || array.local().is_ok_and(|id| m.state.frozen.contains(&id))

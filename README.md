@@ -93,12 +93,12 @@ The [list item check](examples/wani/check_list_line.rb) calls Kramdown’s `pars
 
 The [attribute list check](examples/wani/check_attributes.rb) calls Kramdown’s `parse_attribute_list` on both CRuby and Wasm. It compares IDs, classes, titles and references, including repeated attributes and escaped quotes.
 
-The [option check](examples/wani/check_options.rb) passes YAML and integer strings to Kramdown’s `Options.parse` and compares the `typographic_symbols`, `syntax_highlighter_opts` and `footnote_nr` values and error handling with CRuby.
+The [option check](examples/wani/check_options.rb) passes YAML and integer strings to Kramdown’s `Options.parse` and compares the `typographic_symbols`, `syntax_highlighter_opts` and `footnote_nr` values and error handling with CRuby. Adding the GFM library path also checks the conversion of comma-separated `gfm_quirks` entries to Symbols.
 
 ```sh
 ruby examples/wani/check_list_line.rb /path/to/kramdown/lib /path/to/rexml/lib
 ruby examples/wani/check_attributes.rb /path/to/kramdown/lib /path/to/rexml/lib
-ruby examples/wani/check_options.rb /path/to/kramdown/lib /path/to/rexml/lib
+ruby examples/wani/check_options.rb /path/to/kramdown/lib /path/to/rexml/lib /path/to/kramdown-parser-gfm/lib
 ```
 
 The [recursive block check](examples/wani/check_blockquotes.rb) runs Kramdown’s blank line, blockquote and indented code block parsers on both CRuby and Wasm. It compares the block trees by default. With `--html` it compares the HTML that WANI’s `SafeHTML#render` produces from those trees. Both checks skip inline parsing.

@@ -5,6 +5,50 @@ require 'tmpdir'
 require_relative '../validation/rack_release'
 
 class StringExportTest < Minitest::Test
+  def test_a_matched_character_proves_only_its_own_source_range_is_present
+    check(<<~'APP', 'normalize', <<~'JS')
+      Chiburu.export(:normalize) do |source|
+        token = source.dup
+        if token[1] == ":"
+          tail = token[2..-1]
+          tail.empty? ? "empty" : tail
+        else
+          token[2..-1].nil? ? "absent" : "other"
+        end
+      end
+    APP
+      assert.equal(app.normalize(''), 'absent');
+      assert.equal(app.normalize(':'), 'absent');
+      assert.equal(app.normalize('a:'), 'empty');
+      assert.equal(app.normalize('猫:雪'), '雪');
+      assert.equal(app.normalize('xy'), 'other');
+    JS
+  end
+
+  def test_inner_map_bang_updates_each_private_split_and_its_alias
+    check(<<~'APP', 'normalize', <<~'JS')
+      require 'json'
+      Chiburu.export(:normalize) do |source|
+        input = JSON.parse(source)
+        out = +""
+        if Hash === input
+          input.each do |key, text|
+            if String === text
+              list = text.split(",")
+              other = list
+              list.map! { |v| v.strip.to_sym }
+              out << other[0].to_s << "/"
+            end
+          end
+        end
+        out
+      end
+    APP
+      assert.equal(app.normalize('{}'), '');
+      assert.equal(app.normalize('{"a":" x , y","b":"猫,犬","c":"","d":1}'), 'x/猫//');
+    JS
+  end
+
   def test_positional_string_format_with_a_local_argument_array
     check(<<~'APP', 'describe', <<~'JS')
       Chiburu.export(:describe) do |source|

@@ -1190,7 +1190,11 @@ fn map_runtime(
     (element, encoding): (Types, Option<Encoding>),
     destination: usize,
 ) -> R<Option<Step>> {
-    if m.array_callback_depth != 0 || !crate::array_edits::private_scalar(m, &array) {
+    let local = || {
+        let arena = m.expressions.borrow();
+        crate::array_edits::allocated_in_callback(&arena, arena.scope, &array)
+    };
+    if !crate::array_edits::private_scalar(m, &array) || m.array_callback_depth != 0 && !local() {
         return Err("runtime map! needs a private scalar Array".into());
     }
     crate::array_edits::mutable(m, &array)?;
