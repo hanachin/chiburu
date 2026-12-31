@@ -194,6 +194,28 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_move_mixed_decoded_values_while_changing_hash_keys
+    check(<<~'APP', 'rename', <<~'JS')
+      require 'json'
+      Chiburu.export(:rename) do |text|
+        root = JSON.parse(text)
+        if Hash === root
+          copy = root
+          root.keys.each { |key| root[key.to_sym] = root.delete(key) }
+          JSON.generate(copy[:item])
+        else
+          "-"
+        end
+      end
+    APP
+      for (const value of [false, true, null, 0, -42, "猫", [], [1, {"a": "b"}], {}, {"a": [2]}]) {
+        assert.deepEqual(JSON.parse(app.rename(JSON.stringify({other: 1, item: value}))), value);
+      }
+      assert.equal(app.rename('{}'), 'null');
+      assert.equal(app.rename('[]'), '-');
+    JS
+  end
+
   def test_decoded_hash_key_changes_preserve_aliases_and_prior_key_snapshots
     check(<<~'APP', 'rename', <<~'JS')
       require 'json'

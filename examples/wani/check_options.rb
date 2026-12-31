@@ -11,6 +11,8 @@ require 'kramdown'
 cases = {
   typographic_symbols: ["hellip: . . .", "hellip: foo\ndash: abc", "hellip: 雪", "foo: ...",
                         "hellip: 42", "hellip: [", "hellip: yes", "hello"],
+  syntax_highlighter_opts: ["item: abc", "item: 雪", "other: first\nitem: true", "item: false",
+                            "item: 12", "item: [1, two]", "item: {a: [true]}", "item: [", "nil"],
   footnote_nr: ["12", "0x2a", "-0b11", " 1_2 ", "010", "+", "08", "", "12x", "１"]
 }
 
@@ -18,6 +20,7 @@ cases.each do |name, inputs|
   oracle = inputs.map do |source|
     value = Kramdown::Options.parse(name, source)
     value = value[:hellip] if name == :typographic_symbols
+    value = JSON.generate(value[:item]) if name == :syntax_highlighter_opts
     [source, value.to_s]
   rescue Kramdown::Error
     [source, "invalid"]
@@ -25,13 +28,19 @@ cases.each do |name, inputs|
 
   Dir.mktmpdir('wani-options') do |dir|
     file = File.join(dir, 'options.rb')
+    result = case name
+             when :typographic_symbols then 'value[:hellip].to_s'
+             when :syntax_highlighter_opts then 'JSON.generate(value[:item])'
+             else 'value.to_s'
+             end
     File.write(file, <<~APP)
       require 'chiburu/yaml'
       require 'kramdown'
+      require 'json'
 
       Chiburu.export(:option) do |source|
         value = Kramdown::Options.parse(#{name.inspect}, source)
-        #{name == :typographic_symbols ? 'value[:hellip]' : 'value'}.to_s
+        #{result}
       rescue Kramdown::Error
         "invalid"
       end

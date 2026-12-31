@@ -27,6 +27,7 @@ impl Key {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Read {
     binding_error_tag: Option<u32>,
+    removed: Option<crate::ids::ExprId>,
     value: Option<Value>,
     present: Option<Value>,
     postcondition: Option<Types>,
@@ -196,7 +197,7 @@ impl Facts {
             });
             if shared {
                 self.reads.insert(key.clone(), Read {
-                    value: constant, present: Some(Value::Bool(true)), postcondition: domain, binding_error_tag: None,
+                    value: constant, present: Some(Value::Bool(true)), postcondition: domain, ..Read::default()
                 });
             }
         }
@@ -258,6 +259,20 @@ impl Facts {
         }
     }
 
+    pub(crate) fn delete(&mut self, hash: Value, key: Key, result: &Value) {
+        self.edit(hash.clone(), key.clone(), Value::Nil, false);
+        if let Value::Dynamic { id, types } = result {
+            if types.contains(crate::heap_regions::COLLECTIONS) {
+                self.reads.get_mut(&(hash, key)).unwrap().removed = Some(*id);
+            }
+        }
+    }
+
+    pub(crate) fn removed_from(&self, hash: &Value, result: &Value) -> bool {
+        let Value::Dynamic { id, .. } = result else { return false };
+        self.reads.iter().any(|((owner, _), fact)| owner == hash && fact.removed == Some(*id))
+    }
+
     pub(crate) fn edit(&mut self, hash: Value, key: Key, value: Value, present: bool) {
         if present {
             match &key {
@@ -275,7 +290,7 @@ impl Facts {
         self.reads.insert((hash, key), Read {
             value: Some(value),
             present: Some(Value::Bool(present)),
-            postcondition: None, binding_error_tag: None,
+            postcondition: None, ..Read::default()
         });
     }
 
@@ -325,7 +340,7 @@ impl Facts {
             self.reads.insert((hash, Key::Literal(key)), Read {
                 value: None,
                 present: Some(Value::Bool(true)),
-                postcondition: Some(types), binding_error_tag: None,
+                postcondition: Some(types), ..Read::default()
             });
         }
     }
@@ -442,6 +457,23 @@ impl Insertions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleted_value_proof_requires_the_same_owner_and_an_unbroken_path() {
+        let mut facts = Facts::default();
+        let table = Value::Dynamic { id: crate::ids::ExprId(0), types: Types::HASH };
+        let other = Value::Dynamic { id: crate::ids::ExprId(1), types: Types::HASH };
+        let child = Value::Dynamic { id: crate::ids::ExprId(2), types: crate::json_host::VALUES };
+        let key = Key::new(&Expressions::default(), &Value::text("k"));
+        facts.delete(table.clone(), key.clone(), &child);
+        assert!(facts.removed_from(&table, &child));
+        assert!(!facts.removed_from(&other, &child));
+        assert!(!facts.removed_from(&table, &table));
+        let mut sibling = facts.clone();
+        sibling.edit(other, key, Value::Nil, true);
+        facts.intersect(&sibling);
+        assert!(!facts.removed_from(&table, &child));
+    }
 
     #[test]
     fn disjoint_hash_preserves_membership_across_a_call_with_unbounded_insertions() {

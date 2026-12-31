@@ -528,7 +528,7 @@ fn write_to(
         arena.inherit_heap_regions(&hash, &result);
         drop(arena);
         let cache_key = Key::new(&m.expressions.borrow(), key);
-        m.iterator_hash_reads.edit(hash.clone(), cache_key, Value::Nil, false);
+        m.iterator_hash_reads.delete(hash.clone(), cache_key, &result);
         mark_escape(m, &result);
         returning(m, result, destination)?;
         return Ok(Step::IteratorHash(Action::Delete { event, hash, key: key.clone() }));
@@ -626,6 +626,15 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
                     || m.state.object(value).is_ok_and(|o| o.kind == "Instance"))
         }).map(|reference| (reference, stop.first_local))
     } else { None };
+    // A decoder owns an acyclic tree. Moving an existing child under
+    // another key of the same root preserves that property. A matching
+    // type alone cannot rule out attaching the root to itself.
+    let rekey = if let Value::Dynamic { id, .. } = &hash {
+        let arena = m.expressions.borrow();
+        arena.hash_copy_sites.get(id).is_some_and(|s| s.kind == CopyDomain::DecodedKeys)
+            && m.iterator_hash_reads.removed_from(&hash, value)
+            && arena.heap_regions(&hash).is_some_and(|r| arena.heap_regions(value) == Some(&r.tail()))
+    } else { false };
     let stored = if let Some(row) = row_table::publish(m, &hash, value, &mut promotion.allocations)? {
         row
     } else if let Some((id, regions)) = fresh {
@@ -645,6 +654,8 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
     } else if scalar(value) {
         promotion.scalar(m, value)?
     } else if type_with_symbol(value).is_some_and(|types| types.subset(Types::INT.union(Types::BOOL).union(Types::SYMBOL))) {
+        value.clone()
+    } else if rekey {
         value.clone()
     } else if expr::types(value).is_none_or(|types| types.subset(value_domain(&m.expressions.borrow(), &hash))) {
         promotion.value(m, value)?
@@ -688,7 +699,7 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
                 crate::heap_regions::Regions::writable_array(Types::OPTIONAL_BYTES));
         }
     }
-    let invalid_region = partition.is_none() && {
+    let invalid_region = !rekey && partition.is_none() && {
         let arena = m.expressions.borrow();
         arena.heap_regions(&hash).is_some_and(|regions| {
             let literal = indexed_key(&arena, key);
