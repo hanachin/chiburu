@@ -720,6 +720,21 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
         })
     };
     if invalid_region && !crate::arrays::objects::tree::Schema::include_record_store(m, &hash, key, types)? {
+        // Two values can both be Arrays and still need distinct element
+        // permissions. Ask the allocation owner to replay with the common
+        // contract after the concrete child has been materialized.
+        if types == Types::ARRAY && keys == Types::SYMBOL {
+            if let Some(id) = owner.filter(|id| m.state.runtime_hashes.get(id) == Some(&hash)) {
+                let arena = m.expressions.borrow();
+                if let Some(region) = arena.heap_regions(&hash) {
+                    if let Some(next) = crate::heap_regions::Regions::collector(keys, types, arena.heap_regions(&stored))
+                        .and_then(|new| region.combine_collectors(&new)).filter(|new| new != region)
+                    {
+                        return Err(Failure::NeedHashPromotion(id, Some(Box::new(next))));
+                    }
+                }
+            }
+        }
         return Err(store_error(m, &stored, "fresh Hash write exceeds its allocation bounds"));
     }
     let slot = heap_strings::hash_class(&m.world, &m.world.owner(receiver, &m.state)?);

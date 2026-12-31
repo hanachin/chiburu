@@ -748,8 +748,7 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                 // its region. Keep the identity and recheck the entire body.
                 let hash = &collectors[&id];
                 let mut arena = m.expressions.borrow_mut();
-                let old = crate::runtime_hashes::value_domain(&arena, hash);
-                if !contract.whole.values(Types::HASH).is_some_and(|new| old != new && old.subset(new)) {
+                if !arena.heap_regions(hash).is_some_and(|old| contract.widens_collector(old)) {
                     return Err("loop Hash collector did not widen".into());
                 }
                 arena.set_heap_regions(hash, *contract);

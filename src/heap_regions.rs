@@ -59,6 +59,13 @@ impl Domains {
         }
     }
 
+    fn scalar_array(self) -> bool {
+        let root = self.levels[0];
+        root.arrays != 0 && !Types(root.arrays).contains(COLLECTIONS.union(Types::INSTANCE))
+            && root.hashes == 0 && root.hash_keys == 0 && root.hash_writes == 0
+            && self.next() == Self::default()
+    }
+
     pub(crate) fn next(mut self) -> Self {
         self.levels.rotate_left(1);
         self.levels[TRACKED_DEPTH - 1] = self.deeper;
@@ -178,12 +185,17 @@ impl Regions {
         Some(result)
     }
 
-    // These are obligations for a fresh allocation, not aliases of
-    // existing heaps. Give the owner all observed tags, but never merge
-    // incompatible child permissions or change a key partition.
+    // Combine obligations before publishing the allocation. Direct Array
+    // and Hash children retain separate contracts. Descendant aliases
+    // must keep every established bound on writes.
     pub(crate) fn combine_collectors(&self, other: &Self) -> Option<Self> {
         let keys = self.whole.levels[0].hash_key_types();
         if keys != Types::SYMBOL || keys != other.whole.levels[0].hash_key_types() { return None; }
+        if [self, other].iter().any(|r| r.keys.is_some() || r.key_kinds.is_some()
+            || r.prefix.is_some() || r.columns.is_some() || r.string_elements.is_some() || r.capture_floor.is_some())
+        {
+            return None;
+        }
         let left = self.whole.values(Types::HASH)?;
         let right = other.whole.values(Types::HASH)?;
         if left != self.whole.writes(Types::HASH) || right != other.whole.writes(Types::HASH) {
@@ -196,11 +208,18 @@ impl Regions {
         let mut child = None;
         for (index, kind) in CHILD_KINDS.into_iter().enumerate() {
             if !values.contains(kind) { continue; }
-            let mut layout = None;
+            let mut layout: Option<Domains> = None;
             for (region, tags) in [(self, left), (other, right)] {
                 if !tags.contains(kind) { continue; }
                 let shape = region.variants.as_ref().map_or_else(|| region.whole.next(), |v| v[index]);
-                if layout.replace(shape).is_some_and(|prior| prior != shape) { return None; }
+                layout = Some(match layout {
+                    // Array elements may differ across keys. Reads see all
+                    // possible tags, writes must be safe for every alias.
+                    Some(prior) if kind == Types::ARRAY && prior.scalar_array() && shape.scalar_array() =>
+                        prior.union(shape),
+                    Some(prior) if prior != shape => return None,
+                    _ => shape,
+                });
             }
             let shape = layout?;
             variants[index] = shape;
@@ -219,6 +238,10 @@ impl Regions {
             combined.variants = Some(Rc::new(variants));
         }
         Some(combined)
+    }
+
+    pub(crate) fn widens_collector(&self, prior: &Self) -> bool {
+        prior != self && prior.combine_collectors(self).as_ref() == Some(self)
     }
 
     pub(crate) fn shared_scalar_array() -> Self {
@@ -474,6 +497,16 @@ impl Regions {
         if self.keys.is_none() && types.contains(COLLECTIONS)
             && types.subset(self.whole.writes(Types::HASH))
         {
+            if types == Types::ARRAY && self.whole.levels[0].hash_key_types() == Types::SYMBOL
+                && self.key_kinds.is_none() && self.string_elements.is_none() && self.capture_floor.is_none()
+            {
+                let expected = self.variants.as_ref().map_or_else(|| self.whole.next(), |v| v[0]);
+                if expected.scalar_array() && children.is_some_and(|child| child.whole.scalar_array()
+                    && *child == Self::wide(child.whole) && child.whole.union(expected) == expected)
+                {
+                    return true;
+                }
+            }
             if let Some(variants) = &self.variants {
                 return CHILD_KINDS.into_iter().enumerate().all(|(i, kind)|
                     !types.contains(kind) || children == Some(&Self::wide(variants[i])));
@@ -505,27 +538,30 @@ impl Regions {
         let walk = |root: &Value| {
             let mut result = Domains::default();
             let mut current = HashSet::from([root.clone()]);
-            let mut seen = HashSet::new();
             for depth in 0..TRACKED_DEPTH {
                 let mut next = HashSet::new();
                 for value in current {
                     if let Some(site) = sites.get(&value) {
                         result.levels[depth] = result.levels[depth].union(site.layer);
-                        result.deeper = result.deeper.union(site.layer);
-                        seen.insert(value);
                         next.extend(site.edges.iter().cloned());
                     } else {
                         let mut domain = inherited(&value).map_or(Domains::UNKNOWN, |region| region.whole);
                         result.deeper = result.deeper.union(domain.deeper);
                         for index in depth..TRACKED_DEPTH {
                             result.levels[index] = result.levels[index].union(domain.levels[0]);
-                            result.deeper = result.deeper.union(domain.levels[0]);
                             domain = domain.next();
+                        }
+                        for layer in domain.levels {
+                            result.deeper = result.deeper.union(layer);
                         }
                     }
                 }
                 current = next;
             }
+            // The fallback describes only paths past the tracked prefix.
+            // Start a fresh reachability walk at that frontier. A cycle can
+            // revisit a prefix node, but a shallow leaf cannot reappear.
+            let mut seen = HashSet::new();
             let mut pending: Vec<_> = current.into_iter().collect();
             while let Some(value) = pending.pop() {
                 if !seen.insert(value.clone()) { continue; }
@@ -641,6 +677,53 @@ mod tests {
         let incompatible = Regions::collector(Types::SYMBOL, Types::HASH,
             Some(&Regions::writable_hash(Types::INT))).unwrap();
         assert!(combined.combine_collectors(&incompatible).is_none());
+    }
+
+    #[test]
+    fn only_allocations_reachable_beyond_the_tracked_prefix_contribute_to_the_tail() {
+        let root = Value::Local(1);
+        let child = Value::Local(2);
+        let make = |kind: Types, edges| Site {
+            layer: Layer { arrays: kind.0, array_writes: kind.0, ..Layer::default() },
+            edges, items: None, pairs: None,
+        };
+        let mut sites = HashMap::from([(root.clone(), make(Types::INT, vec![]))]);
+        let leaf = Regions::for_allocation(&root, &sites, |_| None);
+        assert_eq!(leaf, Regions::writable_array(Types::INT));
+        assert!(Regions::collector(Types::SYMBOL, Types::ARRAY, Some(&leaf)).is_some());
+
+        // An inherited suffix can cross the depth limit even without a cycle.
+        sites.insert(root.clone(), make(Types::ARRAY, vec![child.clone()]));
+        let mut inherited = Domains::default();
+        inherited.levels[TRACKED_DEPTH - 1].arrays = Types::BOOL.0;
+        let nested = Regions::for_allocation(&root, &sites, |_| Some(Regions::wide(inherited)));
+        assert_eq!(nested.whole.deeper.arrays, Types::BOOL.0);
+
+        sites.insert(child, make(Types::INT.union(Types::ARRAY), vec![root.clone()]));
+        let cycle = Regions::for_allocation(&root, &sites, |_| None);
+        assert_eq!(cycle.whole.deeper.arrays, Types::INT.union(Types::ARRAY).0);
+        assert_eq!(cycle.whole.deeper.array_writes, Types::ARRAY.0);
+    }
+
+    #[test]
+    fn array_collector_replays_widen_reads_without_authorizing_new_alias_writes() {
+        let ints = Regions::writable_array(Types::INT);
+        let names = Regions::writable_array(Types::SYMBOL);
+        let a = Regions::collector(Types::SYMBOL, Types::ARRAY, Some(&ints)).unwrap();
+        let b = Regions::collector(Types::SYMBOL, Types::ARRAY, Some(&names)).unwrap();
+        let either = a.combine_collectors(&b).unwrap();
+        assert_eq!(either, b.combine_collectors(&a).unwrap());
+        assert!(either.widens_collector(&a) && either.widens_collector(&b));
+        assert!(!a.widens_collector(&either) && !either.widens_collector(&either));
+        for shape in [&ints, &names] {
+            assert!(either.accepts_hash_store(None, Types::ARRAY, Some(shape)));
+        }
+        assert!(!either.accepts_hash_store(None, Types::ARRAY, Some(&Regions::writable_array(Types::BYTES))));
+        assert_eq!(either.tail().whole.values(Types::ARRAY), Some(Types::INT.union(Types::SYMBOL)));
+        assert_eq!(either.tail().whole.writes(Types::ARRAY), Types(0));
+        assert!(!either.tail().accepts_array_push(Types::INT, None));
+        assert!(!either.tail().accepts_array_push(Types::SYMBOL, None));
+        assert!(!a.accepts_hash_store(None, Types::ARRAY, Some(&either.tail())));
     }
 
     #[test]

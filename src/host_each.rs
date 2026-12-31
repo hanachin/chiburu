@@ -504,11 +504,10 @@ fn with_hash_collector(
             let mut contract = contract;
             loop {
                 let before = m.heap_strings.borrow().clone();
-                let prior = contract.as_ref().and_then(|r| r.whole.values(Types::HASH));
+                let prior = contract.clone();
                 match analyze(m, Some((id, contract))) {
                     Err(Failure::NeedHashPromotion(target, Some(next))) if id == target
-                        && prior.zip(next.whole.values(Types::HASH))
-                            .is_some_and(|(old, new)| old != new && old.subset(new)) =>
+                        && prior.as_deref().is_some_and(|old| next.widens_collector(old)) =>
                     {
                         m.recursive_methods.borrow_mut().functions.truncate(functions);
                         m.expressions.borrow_mut().truncate(first);

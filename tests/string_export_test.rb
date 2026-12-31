@@ -255,6 +255,37 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_symbol_accumulator_accepts_distinct_scalar_array_shapes
+    check(<<~'APP', 'count', <<~'JS')
+      require 'json'
+      Chiburu.export(:count) do |text|
+        input = JSON.parse(text)
+        index = {}
+        if Hash === input
+          input.each do |key, value|
+            if String === key && String === value
+              if value == "numbers"
+                index[key.to_sym] = value.split(",").map(&:to_i).uniq
+              else
+                list = value.split(",")
+                list.map! { |word| word.to_sym }
+                index[key.to_sym] = list
+                list << key.to_sym
+              end
+            end
+          end
+        end
+        item = index[:x]
+        Array === item ? item.length.to_s : "-"
+      end
+    APP
+      assert.equal(app.count('{}'), '-');
+      assert.equal(app.count('{"x":"numbers","y":"a,b"}'), '1');
+      assert.equal(app.count('{"y":"numbers","x":"猫,犬"}'), '3');
+      assert.equal(app.count('{"x":"","y":"numbers"}'), '1');
+    JS
+  end
+
   def test_symbol_accumulator_combines_decoded_hashes_and_mapped_arrays
     check(<<~'APP', 'lookup', <<~'JS')
       require 'json'
