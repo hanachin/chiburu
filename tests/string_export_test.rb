@@ -3066,6 +3066,52 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_recursive_projection_materializes_the_saved_elements_of_a_shared_setting
+    check(<<~'APP', 'read', <<~'JS')
+      require 'strscan'
+      class Part
+        attr_reader :children
+        def initialize
+          @children = []
+        end
+      end
+      class Parser
+        DEFAULTS = ["first", "次"].freeze
+        def initialize
+          @settings = {tags: DEFAULTS, extra: []}
+          @stack = []
+        end
+        def visit(node, text)
+          @stack.push([@tree, @src])
+          @tree, @src = node, StringScanner.new(text)
+          until @src.eos?
+            ch = @src.getch
+            child = Part.new
+            if ch == ">"
+              visit(child, @src.rest)
+              @src.terminate
+            else
+              @settings[:tags] = ch.to_s.split(",")
+            end
+            @tree.children << child
+          end
+          @tree, @src = *@stack.pop
+          nil
+        end
+        def read(text)
+          visit(Part.new, text)
+          @settings[:tags][0].to_s
+        end
+      end
+      Chiburu.export(:read) { |text| Parser.new.read(text) }
+    APP
+      assert.equal(app.read(""), "first");
+      assert.equal(app.read("a>猫"), "猫");
+      assert.equal(app.read(","), "");
+      assert.equal(app.read(">"), "first");
+    JS
+  end
+
   def test_recursive_projection_keeps_symbol_arrays_in_a_shared_setting
     check(<<~'APP', 'convert', <<~'JS')
       require 'strscan'

@@ -700,7 +700,8 @@ fn write_with_learning(
     let value = machine.resolve(input);
     let error = crate::native_arguments::exception(&value);
     let mapped = crate::structured_lower::mapped_items(machine, &value);
-    let mut candidate = (error || mapped.is_some() || matches!(value, Value::Local(_))).then(|| machine.clone());
+    let split = machine.expressions.borrow().split_result(&value).is_some();
+    let mut candidate = (error || mapped.is_some() || split || matches!(value, Value::Local(_))).then(|| machine.clone());
     let target = candidate.as_mut().unwrap_or(machine);
     let (value, actual, tag, allocations) = if error {
         let mut allocations = Vec::new();
@@ -733,6 +734,10 @@ fn write_with_learning(
     } else {
         let (value, allocations) = if let Some(items) = mapped {
             let (shared, allocation) = crate::structured_lower::share_map(target, value, items);
+            (shared, vec![allocation])
+        } else if split {
+            let (shared, allocation) = crate::structured_lower::stored_split(target, &value)
+                .ok_or("a binding can only publish a split owned by this activation")?;
             (shared, vec![allocation])
         } else {
             represented(target, &value)?

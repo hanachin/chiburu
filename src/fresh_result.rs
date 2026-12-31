@@ -3,7 +3,7 @@ use crate::{
     builtins::Failure, expr::{self, Expr, Types}, machine::Machine,
     runtime_hashes::{Action, Allocation}, value::Value,
 };
-use std::collections::{HashMap, HashSet};
+use std::{borrow::Cow, collections::{HashMap, HashSet}};
 
 use crate::heap_regions::{Layer, Regions, Site, COLLECTIONS};
 
@@ -34,7 +34,12 @@ fn share_storage(
     let Some((pointer, graph)) = prepare(m, value, 0, 0, true, hash_receiver)? else {
         return Ok(None);
     };
-    let Graph { slots, allocations, strings, .. } = graph;
+    let Graph { slots, allocations, strings, m: source, .. } = graph;
+    // Publish aliases only once the complete graph has been accepted.
+    if let Cow::Owned(staged) = source {
+        m.state = staged.state;
+        m.region_materializations = staged.region_materializations;
+    }
     let arrays = slots.values().filter(|slot| expr::types(slot) == Some(Types::ARRAY))
         .filter_map(|array| {
             let Value::Dynamic { id, .. } = array else { return None };
@@ -83,7 +88,7 @@ fn prepare<'a>(
         return Ok(None);
     }
     let checkpoint = m.expressions.borrow().nodes.len();
-    let mut graph = Graph { m, first_local, first_expression, share, hash_receiver, slots: HashMap::new(),
+    let mut graph = Graph { m: Cow::Borrowed(m), first_local, first_expression, share, hash_receiver, slots: HashMap::new(),
         active: HashSet::new(), allocations: Vec::new(), nodes: HashMap::new(), strings: Vec::new() };
     let value = match graph.value(value, 0) {
         Ok(value) => value,
@@ -93,7 +98,7 @@ fn prepare<'a>(
         }
     };
     for (slot, item) in &graph.strings {
-        crate::heap_strings::store(m, *slot, item);
+        crate::heap_strings::store(&graph.m, *slot, item);
     }
     for slot in graph.slots.values() {
         let arena = m.expressions.borrow();
@@ -105,7 +110,7 @@ fn prepare<'a>(
 }
 
 struct Graph<'a> {
-    m: &'a Machine,
+    m: Cow<'a, Machine>,
     first_local: u64,
     first_expression: usize,
     share: bool,
@@ -118,10 +123,21 @@ struct Graph<'a> {
 }
 
 impl Graph<'_> {
-    fn value(&mut self, value: &Value, depth: usize) -> Result<Value, Failure> {
+    // An initialized collection may still contain snapshot references.
+    // Resolve each through the same request-local alias map, including
+    // repeated elements and members also referenced outside the collection.
+    fn member(&mut self, value: &Value) -> Result<Value, Failure> {
         let value = self.m.resolve(value);
+        if self.share && matches!(value, Value::Saved(_)) {
+            return self.m.to_mut().materialize(&value).map_err(Failure::from);
+        }
+        Ok(value)
+    }
+
+    fn value(&mut self, value: &Value, depth: usize) -> Result<Value, Failure> {
+        let value = self.member(value)?;
         if self.share {
-            crate::saved::require_shared_array(self.m, &value)?;
+            crate::saved::require_shared_array(&self.m, &value)?;
         }
         let value = if self.share {
             if let Value::Local(id) = &value {
@@ -171,7 +187,7 @@ impl Graph<'_> {
                 arena.encoding(&value)).into());
         }
         if types.is_some_and(|types| types.subset(COLLECTIONS.union(Types::NIL)))
-            && crate::runtime_hashes::collection_origin(self.m, &value)
+            && crate::runtime_hashes::collection_origin(&self.m, &value)
         {
             return Ok(value);
         }
@@ -182,7 +198,7 @@ impl Graph<'_> {
         if let Some(slot) = self.slots.get(&id) {
             return Ok(slot.clone());
         }
-        let object = self.m.state.object(&value)?;
+        let object = self.m.state.object_ref(&value)?.clone();
         let ordinary = object.class == object.kind || (depth == 0 && self.hash_receiver && object.kind == "Hash");
         if id < self.first_local || !ordinary || !object.ivars.is_empty()
             || object.default != Value::Nil
@@ -236,7 +252,7 @@ impl Graph<'_> {
         } else {
             let mut pairs = Vec::new();
             for (key, item) in &object.pairs {
-                let key = self.m.resolve(key);
+                let key = self.member(key)?;
                 if expr::types(&key) != Some(Types::BYTES) {
                     return Err("native collection result Hash needs String keys".into());
                 }
@@ -307,4 +323,43 @@ pub(crate) fn lower(
     plan.nodes[slot.0 as usize] = crate::plan::Node::IteratorHash {
         action: (Action::FreshCollection { allocations }).into(), next: exit,
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::World;
+
+    fn with_saved_elements() -> Machine {
+        Machine::new(World::new(serde_json::json!({
+            "classes": {"String": {"id": 1}, "Array": {"id": 2}}, "methods": {}, "ireps": [],
+            "objects": [
+                {"id": 10, "kind": "Array", "frozen": false, "elements": [{"ref": 11}, {"ref": 11}]},
+                {"id": 11, "kind": "String", "frozen": false, "bytes": "6162"},
+                {"id": 12, "kind": "Array", "frozen": false, "elements": [{"ref": 11}, {"ref": 13}]},
+                {"id": 13, "kind": "Object"}
+            ]
+        })).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn publishing_an_initialized_array_reuses_the_same_member_inside_and_outside_the_array() {
+        let mut m = with_saved_elements();
+        let local = m.materialize(&Value::Saved(10)).unwrap();
+        let (_, allocations) = share(&mut m, &local).unwrap().unwrap();
+        let [Allocation::Array { items, .. }] = allocations.as_slice() else { panic!() };
+        let external = m.materialize(&Value::Saved(11)).unwrap();
+        assert_eq!(items, &[external.clone(), external]);
+    }
+
+    #[test]
+    fn a_rejected_member_does_not_leave_an_alias_to_a_discarded_expression() {
+        let mut m = with_saved_elements();
+        let local = m.materialize(&Value::Saved(12)).unwrap();
+        let first = m.expressions.borrow().nodes.len();
+        assert!(matches!(share(&mut m, &local), Err(Failure::Refusal(_))));
+        assert_eq!(m.resolve(&Value::Saved(11)), Value::Saved(11));
+        assert_eq!(m.expressions.borrow().nodes.len(), first);
+        assert!(m.state.runtime_arrays.is_empty());
+    }
 }
