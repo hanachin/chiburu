@@ -4251,8 +4251,11 @@ impl Machine {
                 None
             }
             RangeInclusive | RangeExclusive => {
-                let start = reg(dest)?;
-                let end = reg(dest + 1)?;
+                let mut endpoints = [reg(dest)?, reg(dest + 1)?];
+                if let std::ops::ControlFlow::Break(step) = crate::decimal_integer::exact_values(self, &mut endpoints)? {
+                    return Ok(step);
+                }
+                let [start, end] = endpoints;
                 Some(crate::ranges::literal(self, start, end, op == RangeExclusive)?)
             }
             Jump | JumpIf | JumpNot | JumpNil | JumpUnwind => {

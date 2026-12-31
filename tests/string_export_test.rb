@@ -4772,6 +4772,41 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_iterator_predicate_can_read_a_saved_range_on_demand
+    check(<<~'APP', 'check', <<~'JS')
+      VALID = (1...4).freeze
+      Chiburu.export(:check) do |text|
+        values = text.split(",").map(&:to_i).uniq
+        invalid = values.any? { |n| !VALID.cover?(n) }
+        (invalid ? "bad:" : "ok:") + values.map(&:to_s).join("/")
+      end
+    APP
+      assert.equal(app.check(""), "ok:");
+      assert.equal(app.check("3,1,3,2"), "ok:3/1/2");
+      assert.equal(app.check("3,4,1"), "bad:3/4/1");
+      assert.equal(app.check("0,1"), "bad:0/1");
+    JS
+  end
+
+  def test_range_endpoints_materialize_deferred_decimals_before_iteration
+    check(<<~'APP', 'bounds', <<~'JS')
+      Chiburu.export(:bounds) do |source|
+        if source =~ /\A(\d):(\d)\z/
+          a = Range.new($1.to_i, $2.to_i)
+          b = ($1.to_i...$2.to_i)
+          a.to_a.map(&:to_s).join("/") + "|" + b.to_a.map(&:to_s).join("/")
+        else
+          "invalid"
+        end
+      end
+    APP
+      assert.equal(app.bounds("1:3"), "1/2/3|1/2");
+      assert.equal(app.bounds("4:4"), "4|");
+      assert.equal(app.bounds("4:3"), "|");
+      assert.equal(app.bounds("1:12"), "invalid");
+    JS
+  end
+
   def test_initialized_ranges_keep_endpoints_and_exclusion
     check(<<~'APP', 'cover', <<~'JS')
       CLOSED = (1..3).freeze

@@ -13,6 +13,7 @@ cases = {
                         "hellip: 42", "hellip: [", "hellip: yes", "hello"],
   syntax_highlighter_opts: ["item: abc", "item: 雪", "other: first\nitem: true", "item: false",
                             "item: 12", "item: [1, two]", "item: {a: [true]}", "item: [", "nil"],
+  toc_levels: ["1", "1,2,1", "3,2,6,3", "1..3", "5..3", "0", "1,7", "3,0,3", "2..8", "1,", ""],
   footnote_nr: ["12", "0x2a", "-0b11", " 1_2 ", "010", "+", "08", "", "12x", "１"]
 }
 
@@ -28,6 +29,7 @@ cases.each do |name, inputs|
     value = value[:hellip] if name == :typographic_symbols
     value = JSON.generate(value[:item]) if name == :syntax_highlighter_opts
     value = value[0].to_s + "|" + value[1].to_s if name == :gfm_quirks
+    value = value.map(&:to_s).join(",") if name == :toc_levels
     [source, value.to_s]
   rescue Kramdown::Error
     [source, "invalid"]
@@ -38,6 +40,7 @@ cases.each do |name, inputs|
     result = case name
              when :typographic_symbols then 'value[:hellip].to_s'
              when :syntax_highlighter_opts then 'JSON.generate(value[:item])'
+             when :toc_levels then 'value.map(&:to_s).join(",")'
              when :gfm_quirks then 'value[0].to_s + "|" + value[1].to_s'
              else 'value.to_s'
              end

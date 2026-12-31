@@ -93,7 +93,7 @@ The [list item check](examples/wani/check_list_line.rb) calls Kramdown’s `pars
 
 The [attribute list check](examples/wani/check_attributes.rb) calls Kramdown’s `parse_attribute_list` on both CRuby and Wasm. It compares IDs, classes, titles and references, including repeated attributes and escaped quotes.
 
-The [option check](examples/wani/check_options.rb) passes YAML and integer strings to Kramdown’s `Options.parse` and compares the `typographic_symbols`, `syntax_highlighter_opts` and `footnote_nr` values and error handling with CRuby. Adding the GFM library path also checks the conversion of comma-separated `gfm_quirks` entries to Symbols.
+The [option check](examples/wani/check_options.rb) compares Kramdown’s `Options.parse` with CRuby on valid and invalid inputs. It covers YAML for `typographic_symbols` and `syntax_highlighter_opts`, integer notation for `footnote_nr`, and duplicate levels and ranges for `toc_levels`. Adding the GFM library path also checks the conversion of comma-separated `gfm_quirks` entries to Symbols.
 
 ```sh
 ruby examples/wani/check_list_line.rb /path/to/kramdown/lib /path/to/rexml/lib

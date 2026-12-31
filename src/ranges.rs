@@ -38,7 +38,11 @@ pub(crate) fn initialize(
         return Err(Failure::Ruby(Value::error("ArgumentError")));
     };
     let exclusive = exclusive.truth_known().ok_or("Range exclusion flag must have known truthiness")?;
-    write(m, receiver, vec![start.clone(), end.clone(), Value::Bool(exclusive)])?;
+    let mut fields = vec![start.clone(), end.clone(), Value::Bool(exclusive)];
+    if let std::ops::ControlFlow::Break(step) = crate::decimal_integer::exact_values(m, &mut fields[..2])? {
+        return Ok(step);
+    }
+    write(m, receiver, fields)?;
     returning(m, receiver.clone(), destination)?.ok_or_else(|| "Range initialization continuation".into())
 }
 

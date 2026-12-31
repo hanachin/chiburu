@@ -2232,7 +2232,7 @@ fn summarize_entry(
         child.outer_homes.push(home.clone());
         child.iterator_append_target = None;
     }
-    if matches!(mode, CallbackMode::ReverseReturn(_)) {
+    if matches!(mode, CallbackMode::ReverseReturn(_) | CallbackMode::Total) {
         child.region_materializations = Some(Default::default());
     }
     let outer = std::mem::replace(&mut m.expressions.borrow_mut().scope, parameter);
@@ -2474,6 +2474,17 @@ fn pure_result(
                         .is_none_or(|types| !types.subset(crate::runtime_hashes::PARAMS_VALUE))
                     {
                         return Err("Params reduce needs a represented result distinct from its early return".into());
+                    }
+                }
+                // A predicate may read an initialized object for the first
+                // time. Only a scalar result can ignore the identity of that
+                // materialization. The projected state must still be equal.
+                if matches!(mode, CallbackMode::Total)
+                    && expr::types(&value).is_some_and(|ty| ty.subset(Types::NIL.union(Types::BOOL).union(Types::INT)))
+                {
+                    if let Some(saved) = plan.iterator_materializations.get(&(id.0 as usize)) {
+                        crate::return_region::discard_materializations(entry, &mut state, saved)
+                            .ok_or("iterator modifies a saved object")?;
                     }
                 }
                 // A lookup in a callback can annotate a String from the heap.
