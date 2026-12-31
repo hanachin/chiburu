@@ -52,7 +52,7 @@ pub(crate) fn needs_snapshot(m: &Machine, value: &Value, fused: bool) -> bool {
                 &arena.nodes[id.0 as usize], Expr::StringIndex { .. } | Expr::StringSearch { .. }
                     | Expr::StringCharacter { .. } | Expr::StringOrdinal { .. } | Expr::StringUnits { .. }
                     | Expr::Apply {
-                        op: PureOp::CharacterLength | PureOp::CharSlice | PureOp::CountByte(_)
+                        op: PureOp::StringSymbol | PureOp::CharacterLength | PureOp::CharSlice | PureOp::CountByte(_)
                             | PureOp::StringNeedleSlice | PureOp::StringOrder
                             | PureOp::Base64Encode { .. } | PureOp::Base64Decode { .. }
                             | PureOp::UnpackIntegers { .. },

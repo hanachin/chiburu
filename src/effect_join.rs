@@ -1563,6 +1563,12 @@ impl Boundary {
                         continue;
                     }
                     let node = &arena.nodes[id.0 as usize];
+                    // A materialized Symbol has no mutable dependencies.
+                    // Walking back through to_sym to its source pair would
+                    // forget a proven key at every later effect join.
+                    if matches!(node, Expr::Snapshot { value, .. } if expr::types(value) == Some(Types::SYMBOL)) {
+                        continue;
+                    }
                     if matches!(node, Expr::HashLookup { .. })
                         || crate::predicate_values::reads_mutable_text(arena, &Value::Dynamic { id, types })
                     {
@@ -1768,6 +1774,25 @@ mod tests {
     fn discard(boundary: &Boundary, arm: &Machine, uses: &mut JoinUses) -> State {
         boundary.discard_restored_caches(arm, &boundary.state, &arm.expressions.borrow(),
             uses, &mut Default::default(), &mut crate::handler_flow::continuation_roots(arm)).unwrap().0
+    }
+
+    #[test]
+    fn a_snapshot_of_a_symbol_no_longer_reads_the_iteration_pair() {
+        let entry = saved_caller();
+        let mut arena = entry.expressions.borrow_mut();
+        let pair = arena.fresh(Expr::HashPairParameter {
+            values: Types::BYTES, keys: Types::BYTES, ascii_keys: None,
+        }, Types::ARRAY);
+        let key = arena.apply(expr::PureOp::ArrayAt, vec![pair, Value::int(0)], Types::BYTES);
+        let symbol = arena.fresh(Expr::Apply {
+            op: expr::PureOp::StringSymbol, args: vec![key],
+        }, Types::SYMBOL);
+        drop(arena);
+        let (saved, _) = crate::predicate_values::snapshot(&entry, symbol.clone()).unwrap();
+        let boundary = Boundary::dispatch(&entry, &Plan::default(), None).unwrap();
+        let arena = entry.expressions.borrow();
+        assert!(!boundary.stable(&arena, &symbol));
+        assert!(boundary.stable(&arena, &saved));
     }
 
     #[test]
