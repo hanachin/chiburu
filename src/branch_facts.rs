@@ -276,6 +276,25 @@ fn native_status_truth(m: &Machine, arena: &Expressions, status: &Value, accepte
     accepted.iter().all(|code| guards.iter().any(|(codes, _)| codes.contains(code))).then_some(false)
 }
 
+/// Recover the literal spelling only at an operation that needs it.
+/// Replacing the value in the whole branch would lose ordered lookups
+/// when a continuation joins the result with a literal default.
+pub(crate) fn symbol(m: &Machine, key: &Value) -> Option<std::rc::Rc<str>> {
+    if let Value::Symbol(name) = key { return Some(name.clone()); }
+    let Value::Dynamic { id: key, types: crate::expr::Types::SYMBOL } = key else { return None };
+    let arena = m.expressions.borrow();
+    m.state.assumptions.iter().find_map(|(test, truth)| {
+        let (Value::Dynamic { id, .. }, Value::Bool(true)) = (test, truth) else { return None };
+        let Expr::Apply { op: PureOp::Equal, args } = arena.nodes.get(id.0 as usize)? else { return None };
+        // Predicates deliberately erase their operands' refined type tags.
+        match args.as_slice() {
+            [Value::Dynamic { id, .. }, Value::Symbol(name)]
+            | [Value::Symbol(name), Value::Dynamic { id, .. }] if id == key => Some(name.clone()),
+            _ => None,
+        }
+    })
+}
+
 pub(crate) fn known(m: &Machine, test: &Value) -> Option<bool> {
     let arena = m.expressions.borrow();
     if let Some(truth) = selection_truth(m, &arena, test, &mut 16) {

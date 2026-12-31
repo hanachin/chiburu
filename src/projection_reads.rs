@@ -7,6 +7,7 @@ use std::{collections::{BTreeMap, BTreeSet, HashMap}, rc::Rc};
 pub(crate) mod callees;
 pub(crate) mod dependencies;
 pub(crate) mod inputs;
+pub(crate) mod symbol_cells;
 
 pub(crate) type Path = Vec<String>;
 pub(crate) type ArgumentReads = BTreeMap<usize, BTreeSet<Path>>;
@@ -290,6 +291,11 @@ impl Graph {
             entries: Some(Storage::Cursor { pointer, subject, fixed: *fixed }),
         });
         Ok(())
+    }
+
+    pub(crate) fn symbol_cell(&self, index: usize) -> bool {
+        self.objects.iter().any(|o| matches!(o.entries, Some(Storage::Selected))
+            && o.fields.values().any(|v| matches!(v, Some(Field::Cell(i, _)) if *i == index)))
     }
 
     pub(crate) fn cursor_parameter(&self, index: usize) -> bool {
@@ -704,12 +710,12 @@ pub(crate) fn scalar_keys(state: &State, receiver: &Value, paths: &mut BTreeSet<
         let Ok(hash) = state.object(value) else { continue };
         let immediate = |value: &Value| matches!(value,
             Value::Bool(_) | Value::Integer(_) | Value::Nil | Value::Symbol(_) | Value::Class(_));
-        if hash.kind == SYMBOL_INPUT {
+        if matches!(hash.kind.as_str(), SYMBOL_INPUT | symbol_cells::OWNER) {
             // The caller has already projected this Hash. Rebind exactly
             // its known entries (including proven misses) on recursion.
             // An omitted key still needs a read on the original owner.
             for (key, value) in &hash.ivars {
-                if key.starts_with(':') && immediate(value) {
+                if key.starts_with(':') && (immediate(value) || crate::request_environment::shared(value).is_some()) {
                     paths.insert(vec![field.clone(), key.clone()]);
                 }
             }
@@ -729,7 +735,7 @@ pub(crate) fn scalar_keys(state: &State, receiver: &Value, paths: &mut BTreeSet<
 fn recursive_symbol_hash(state: &State, reference: &Value) -> bool {
     let Ok(object) = state.object(reference) else { return false };
     if reference.local().is_ok_and(|id| state.runtime_hashes.contains_key(&id)) { return false; }
-    object.kind == SYMBOL_INPUT || plain_symbol_keys(object, LIMIT)
+    matches!(object.kind.as_str(), SYMBOL_INPUT | symbol_cells::OWNER) || plain_symbol_keys(object, LIMIT)
         && crate::hash_keys::covers_symbol_entries(object)
 }
 

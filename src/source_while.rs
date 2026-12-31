@@ -37,6 +37,7 @@ pub enum Input {
     Cursor(u64),
     NestedHash(u64),
     Dictionary(u64),
+    SymbolCell { id: u64, record: u64, path: Vec<String> },
     DiscoverStores,
     PartitionedDictionary(ExprId),
     ObjectIndex { id: u64, rows: ExprId },
@@ -47,7 +48,7 @@ impl Input {
     fn id(&self) -> Option<u64> {
         match self {
             Self::Array(id) | Self::Cursor(id) | Self::NestedHash(id) | Self::Dictionary(id) => Some(*id),
-            Self::ObjectIndex { id, .. } | Self::RowTable { root: Table::Local(id), .. } => Some(*id),
+            Self::ObjectIndex { id, .. } | Self::SymbolCell { id, .. } | Self::RowTable { root: Table::Local(id), .. } => Some(*id),
             Self::PartitionedDictionary(_) | Self::RowTable { .. } | Self::DiscoverStores => None,
         }
     }
@@ -718,6 +719,10 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                                 return Err("incompatible nested Hash write contracts".into());
                             }
                             arena.set_heap_regions(owner, Regions::partitioned_dictionary());
+                        }
+                        Input::SymbolCell { id, record, path } => {
+                            let allocations = crate::projection_reads::symbol_cells::prepare(m, id, record, &path)?;
+                            if !allocations.is_empty() { before.push(Action::Materialize { allocations }); }
                         }
                         Input::Dictionary(_) => {}
                         Input::NestedHash(id) => {
@@ -1485,10 +1490,12 @@ fn replayable(m: &Machine, entry: &crate::state::State, action: &Action) -> bool
         // Retagging writes the same shared header as String#replace.
         // The loop invalidates string facts on exit for both operations.
         Action::RetagString { .. } => return m.expressions.borrow().shared_string_retags,
-        // The cell has a stable header across iterations. Ordered scalar
-        // writes go directly to it, including on the exceptional edges.
+        // The binding owns a stable header. write_cell has already
+        // checked the domain and marked the stored reference as escaped.
+        // This edge must not introduce an untracked allocation.
         Action::WriteBinding { value, tag: None, allocations, .. } if allocations.is_empty() =>
-            return expr::types(value).is_some_and(|ty| ty.subset(Types::INT.union(Types::BOOL).union(Types::NIL))),
+            return expr::types(value).is_some_and(|ty| ty.subset(Types::INT.union(Types::BOOL).union(Types::OPTIONAL_BYTES))
+                || ty.subset(crate::heap_regions::COLLECTIONS) && crate::runtime_hashes::collection_origin(m, value)),
         // This call takes a row reference and has no hidden receiver
         // writeback. Its own projection has checked all receiver fields.
         Action::NativeCall { function, receiver: None, writes_receiver: false, args, allocations, .. } =>

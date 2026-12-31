@@ -2413,6 +2413,19 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
                     return Ok(Some(invocation));
                 }
                 Ok(None) if !pending.is_empty() => return Err("cursor projection was not admitted".into()),
+                Err(Failure::NeedProjection(demand)) if demand.record == call.rid && demand.writable
+                    && demand.argument.is_none() && demand.domain.is_some()
+                    && matches!(demand.path.as_slice(), [_, field] if field.starts_with(':')) =>
+                {
+                    let id = crate::projection_reads::symbol_cells::learn(m, &call.receiver, &demand)?;
+                    if m.source_loop.as_ref().is_some_and(|stop| id < stop.first_local) {
+                        return Err(Failure::NeedLoopInputs(vec![Input::SymbolCell {
+                            id, record: call.rid, path: demand.path,
+                        }]));
+                    }
+                    pending.extend(crate::projection_reads::symbol_cells::prepare(m, id, call.rid, &demand.path)?);
+                    paths.insert(demand.path);
+                }
                 // The solver has rolled back the speculative group. A
                 // demand on a removed sibling belongs to its own record,
                 // not to the receiver that opened the solve. A demand on a
@@ -4193,8 +4206,10 @@ fn analyze_body(
         let shared_arrays = f.projection.as_ref().is_some_and(|projection|
             (projection.graph.saved.is_some() || projection.graph.parameters.iter().enumerate()
                 .any(|(index, k)| matches!(k, Kind::RuntimeInstance(..))
-                    || projection.graph.cursor_parameter(index) || projection.graph.shared_default(index)))
+                    || projection.graph.cursor_parameter(index) || projection.graph.shared_default(index)
+                    || projection.graph.symbol_cell(index)))
             && projection.graph.parameters.iter().enumerate().all(|(index, k)| projection.graph.cursor_parameter(index)
+                || projection.graph.symbol_cell(index)
                 || projection.graph.shared_default(index) && matches!(k, Kind::Heap(Types::HASH, Some(types))
                     if types.subset(Types::OPTIONAL_BYTES.union(Types::BOOL).union(Types::INT)))
                 || matches!(k, Kind::TreeCollection(..) | Kind::RuntimeInstance(..) | Kind::ProjectedInt { .. } | Kind::Bool

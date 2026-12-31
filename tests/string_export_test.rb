@@ -2649,6 +2649,56 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_recursive_symbol_writes_preserve_the_owner_and_sibling_keys
+    check(<<~'APP', 'convert', <<~'JS')
+      require 'strscan'
+      class Branch
+        attr_reader :children
+        def initialize
+          @children = []
+        end
+      end
+      class Reader
+        def initialize
+          @settings = {last: nil, all: [], active: true}
+          @stack = []
+          @tree = @src = nil
+        end
+        def parse(parent, text)
+          @stack.push([@tree, @src])
+          @tree, @src = parent, StringScanner.new(text)
+          until @src.eos?
+            key = @src.getch
+            item = Branch.new
+            if key == ">"
+              parse(item, @src.rest)
+              @src.terminate
+            elsif key == "."
+              @settings[:last] = nil
+            else
+              @settings[:last] = key
+            end
+            @tree.children << item
+          end
+          @tree, @src = *@stack.pop
+          nil
+        end
+        def describe(text)
+          settings = @settings
+          parse(Branch.new, text)
+          settings[:active] ? settings[:last].to_s : "disabled"
+        end
+      end
+      Chiburu.export(:convert) { |text| Reader.new.describe(text) }
+    APP
+      assert.equal(app.convert(""), "");
+      assert.equal(app.convert("a>b>c"), "c");
+      assert.equal(app.convert("ab>猫"), "猫");
+      assert.equal(app.convert("a>"), "a");
+      assert.equal(app.convert("a>."), "");
+    JS
+  end
+
   def test_recursive_scanner_call_with_a_block_gets_a_separate_loop
     check(<<~'APP', 'convert', <<~'JS')
       require 'strscan'

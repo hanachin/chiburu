@@ -2522,6 +2522,26 @@ mod tests {
     }
 
     #[test]
+    fn only_a_successful_symbol_comparison_identifies_the_key() {
+        let m = machine();
+        let key = m.expressions.borrow_mut().fresh(
+            Expr::Parameter { encoding: None, valid: false, pair: None, private_pair: false }, Types::SYMBOL,
+        );
+        let literal = Value::Symbol("mode".into());
+        for operands in [vec![key.clone(), literal.clone()], vec![literal.clone(), key.clone()]] {
+            let test = m.expressions.borrow_mut().apply(crate::expr::PureOp::Equal, operands, Types::BOOL);
+            for truth in [true, false] {
+                let mut arm = m.clone();
+                refine(&mut arm, &test, &test, false, truth);
+                let name = crate::branch_facts::symbol(&arm, &key);
+                assert_eq!(name.as_deref(), truth.then_some("mode"));
+                assert_eq!(arm.resolve(&key), key);
+            }
+            assert_eq!(m.resolve(&key), key);
+        }
+    }
+
+    #[test]
     fn the_same_forward_returns_merge_with_or_without_rack() {
         let mut m = machine();
         let flag = m.expressions.borrow_mut().fresh(

@@ -1025,6 +1025,14 @@ impl Machine {
                 Selection::Refine(step) => return Ok(step),
             };
         }
+        if matches!(receiver, Value::Local(_)) && self.state.object(&receiver)
+            .is_ok_and(|o| o.kind == crate::projection_reads::symbol_cells::OWNER)
+        {
+            if block != Value::Nil || !keywords.is_empty() {
+                return Err("shared Symbol Hash requires a plain selector".into());
+            }
+            return crate::projection_reads::symbol_cells::access(self, &receiver, name, &args, implicit, destination);
+        }
         if let (Value::Saved(id), Value::Nil, []) = (&receiver, &block, keywords.as_slice()) {
             if let Some(step) = crate::runtime_hashes::snapshot::send(self, *id, name, &args, implicit, destination)? {
                 return Ok(step);
@@ -1252,25 +1260,19 @@ impl Machine {
                 // can observe a partial set of entries.
                 let partial = projected.contains(&receiver) && self.state.object(&receiver)
                     .is_ok_and(|o| o.kind == crate::projection_reads::SYMBOL_INPUT);
+                if partial && !shape_query {
+                    if !shared_projection || block != Value::Nil || !keywords.is_empty() {
+                        return Err("projected Hash requires a checked Symbol read".into());
+                    }
+                    return crate::projection_reads::symbol_cells::access(self, &receiver, name, &args, implicit, destination);
+                }
                 let symbol_read = shared_projection && name == "[]" && block == Value::Nil
                     && keywords.is_empty() && matches!(args.as_slice(), [Value::Symbol(_)])
-                    && (partial || crate::projection_reads::symbol_hash(&self.state, &receiver))
+                    && crate::projection_reads::symbol_hash(&self.state, &receiver)
                     && self.world.lookup("Hash", "[]", implicit, true, false, None)?.is_none()
                     && self.world.lookup("Hash", "default", false, true, false, None)?.is_none()
                     && crate::dynamic::verify(self, "Hash", "[]", implicit).is_ok()
                     && crate::dynamic::verify(self, "Hash", "default", false).is_ok();
-                if partial && !shape_query {
-                    if !symbol_read { return Err("projected Hash requires a checked Symbol read".into()); }
-                    let Value::Symbol(key) = &args[0] else { unreachable!() };
-                    crate::dynamic::verify(self, "Symbol", "hash", false)?;
-                    crate::dynamic::verify(self, "Symbol", "eql?", false)?;
-                    let field = format!(":{key}");
-                    self.check_projected_field(&receiver, &field, false)?;
-                    let value = self.state.object(&receiver)?.ivars.get(&field)
-                        .ok_or("missing projected Hash input")?.clone();
-                    return crate::arrays::returning(self, self.resolve(&value), destination)?
-                        .ok_or_else(|| "missing projected Hash result".into());
-                }
                 // Reflective dispatch re-enters this guard with the actual
                 // selector. It cannot use a projection as an opaque argument.
                 let dispatch = shared_projection && matches!(name, "send" | "__send__" | "public_send")
