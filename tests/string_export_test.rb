@@ -3106,8 +3106,11 @@ class StringExportTest < Minitest::Test
             if ch == ">"
               visit(child, @src.rest)
               @src.terminate
+            elsif ch == "-"
+              @settings[:tags] = @src.rest.split(",")
+              @src.terminate
             else
-              @settings[:tags] = ch.to_s.split(",")
+              @settings[:tags] = ch.to_s.split(",").map! { |v| Integer(v) rescue v }
             end
             @tree.children << child
           end
@@ -3116,7 +3119,8 @@ class StringExportTest < Minitest::Test
         end
         def read(text)
           visit(Part.new, text)
-          @settings[:tags][0].to_s
+          value = @settings[:tags][0]
+          Integer === value ? "int:" + value.to_s : value.to_s
         end
       end
       Chiburu.export(:read) { |text| Parser.new.read(text) }
@@ -3124,6 +3128,8 @@ class StringExportTest < Minitest::Test
       assert.equal(app.read(""), "first");
       assert.equal(app.read("a>猫"), "猫");
       assert.equal(app.read(","), "");
+      assert.equal(app.read("猫>7"), "int:7");
+      assert.equal(app.read("猫>-9,8"), "9");
       assert.equal(app.read(">"), "first");
     JS
   end
