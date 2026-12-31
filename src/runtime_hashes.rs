@@ -694,7 +694,9 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
         }
         tree::pack(m, &hash, value, &mut promotion.allocations, first)?
     } else if let Some((id, first, regions)) = child {
-        crate::arrays::objects::tree::pack_dictionary(m, id, first, regions, &mut promotion.allocations)?
+        let child = crate::arrays::objects::tree::pack_dictionary(m, id, first, regions, &mut promotion.allocations)?;
+        crate::arrays::objects::tree::Schema::remember_child(&mut m.expressions.borrow_mut(), &hash, key, &child);
+        child
     } else if scalar(value) {
         promotion.scalar(m, value)?
     } else if type_with_symbol(value).is_some_and(|types| types.subset(Types::INT.union(Types::BOOL).union(Types::SYMBOL))) {
@@ -716,6 +718,7 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
         // store text. Replay from the owner so preceding reads see that
         // distinction too, even when this store is inside an iterator.
         if types == Types::ARRAY && type_with_symbol(key) == Some(Types::SYMBOL) {
+            crate::arrays::objects::tree::Schema::request_partition(m, &hash)?;
             if let Value::Dynamic { id, .. } = &hash {
                 let arena = m.expressions.borrow();
                 if let Some(shape) = arena.instance_refs.get(id) {
@@ -2397,6 +2400,7 @@ fn load_entry(
         let slot = heap_strings::hash_slot(&arena, &hash);
         heap_strings::annotate(&mut arena, &result, slot);
         if let Some((_, regions)) = indexed {
+            crate::arrays::objects::tree::Schema::remember_child(&mut arena, &hash, key, &result);
             arena.set_heap_regions(&result, regions);
         } else {
             arena.inherit_heap_regions(&hash, &result);

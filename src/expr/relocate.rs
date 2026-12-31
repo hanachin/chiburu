@@ -67,6 +67,7 @@ impl Expressions {
         let limit = ExprId(end.len as u32);
         if old.object_rows.range(from..limit).next().is_some()
             || old.instance_refs.range(from..limit).next().is_some()
+            || old.record_children.range(from..limit).next().is_some()
         { return Err("arena_layout"); }
 
         // The solve may change formal metadata, but never a caller fact.

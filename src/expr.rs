@@ -1022,6 +1022,9 @@ pub struct Expressions {
     #[serde(skip)]
     // References and the element layout of arrays produced by mapping references.
     pub(crate) instance_refs: BTreeMap<ExprId, crate::arrays::objects::live::Shape>,
+    /// Indexed child -> enclosing record and literal key, for layout discovery only.
+    #[serde(skip)]
+    pub(crate) record_children: BTreeMap<ExprId, (ExprId, Vec<u8>)>,
     /// One layout per saved Hash of closed tuples. A hit and a miss may
     /// supply distinct row addresses under the same checked schema.
     #[serde(skip)]
@@ -1278,6 +1281,7 @@ impl Expressions {
             self.array_child_hash_origins.remove(&id);
             self.hash_copy_sites.remove(&id);
             self.instance_refs.remove(&id);
+            self.record_children.remove(&id);
             self.tuple_layouts.remove(&id);
             self.object_rows.remove(&id);
         }

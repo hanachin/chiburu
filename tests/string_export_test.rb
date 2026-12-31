@@ -2941,6 +2941,53 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_nested_collector_replays_the_previous_row_across_a_callback
+    check(<<~'APP', 'entries', <<~'JS')
+      require "strscan"
+      class Entry
+        attr_reader :properties
+        def initialize
+          @properties = { kind: "word" }
+        end
+
+        def self.record(info, ch)
+          ch.scan(/(-)|(.)/).each do |dash, item|
+            if dash
+              info["text"] = dash
+            else
+              (info[:items] ||= []) << item
+            end
+          end
+        end
+      end
+      Chiburu.export(:entries) do |source|
+        entries = []
+        scanner = StringScanner.new(source)
+        until scanner.eos?
+          ch = scanner.getch
+          if ch == "+"
+            entries << Entry.new
+          elsif (last = entries.last)
+            Entry.record(last.properties[:info] ||= {}, ch)
+          end
+        end
+        entries.map do |entry|
+          props = entry.properties[:info]
+          if props
+            items = props[:items]
+            props["text"].to_s + (items ? items.join : "")
+          else
+            "*"
+          end
+        end.join
+      end
+    APP
+      for (const [text, result] of [["", ""], ["a", ""], ["+", "*"], ["+a+猫", "a猫"], ["+ab++雪", "ab*雪"], ["+a-猫+雪", "-a猫雪"], ["+--+雪", "-雪"]]) {
+        assert.equal(app.entries(text), result);
+      }
+    JS
+  end
+
   def test_loop_updates_the_previous_rows_nested_dictionary
     check(<<~'APP', 'entries', <<~'JS')
       require "strscan"

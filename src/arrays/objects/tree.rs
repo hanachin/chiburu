@@ -620,6 +620,52 @@ impl Schema {
         Ok(Some(next.into_contract()?))
     }
 
+    fn record_field(arena: &expr::Expressions, mut id: ExprId) -> Option<(live::Shape, &str)> {
+        loop {
+            match &arena.nodes[id.0 as usize] {
+                Expr::Snapshot { value: Value::Dynamic { id: source, .. }, .. } => id = *source,
+                Expr::LoadField { row, field: FieldKey::Ivar { name, .. }, .. } => {
+                    let shape = live::shape(arena, row)?;
+                    let layout = arena.object_rows.get(&shape.rows)?;
+                    if shape.member != 0 || layout.objects.len() != 1 || layout.string_maps.contains(name.as_ref()) {
+                        return None;
+                    }
+                    let entries = layout.hash_fields.get(name.as_ref())?.as_ref()?;
+                    return indexed(entries).then_some((shape, name.as_ref()));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    // Keep the producer of an indexed child on both arms of a lazy
+    // initialization. It only authorizes asking for another layout.
+    pub(crate) fn remember_child(arena: &mut expr::Expressions, hash: &Value, key: &Value, child: &Value) {
+        let (Value::Dynamic { id: parent, .. }, Value::Dynamic { id, types }) = (hash, child) else { return };
+        if !types.contains(Types::HASH) || Self::record_field(arena, *parent).is_none() { return; }
+        let Some(key) = runtime_hashes::indexed_key(arena, key) else { return };
+        arena.record_children.insert(*id, (*parent, key));
+    }
+
+    pub(crate) fn request_partition(m: &Machine, hash: &Value) -> R<()> {
+        let arena = m.expressions.borrow();
+        let mut source = hash;
+        while let Value::Dynamic { id, .. } = source {
+            if let Some((parent, key)) = arena.record_children.get(id) {
+                let Some((shape, name)) = Self::record_field(&arena, *parent) else { break };
+                let Some(root) = shape.collector(&arena) else { break };
+                let mut next = Self::from_layout(&arena.object_rows[&shape.rows])?;
+                if next.collectors.entry(name.to_owned()).or_default().insert(key.clone()) {
+                    return Err(Failure::NeedTreePromotion(root, Box::new(next)));
+                }
+                break;
+            }
+            let Expr::Snapshot { value, .. } = &arena.nodes[id.0 as usize] else { break };
+            source = value;
+        }
+        Ok(())
+    }
+
     // A reference to a record can outlive the constructor that supplied
     // its first keys. Replay the owning allocation with the new key and
     // value domain, just as for an ivar first written through a row.
@@ -627,39 +673,25 @@ impl Schema {
         if incoming != Types::HASH && !incoming.subset(hash_domain()) { return Ok(false); }
         let arena = m.expressions.borrow();
         let Some(key) = runtime_hashes::indexed_key(&arena, key) else { return Ok(false) };
-        let mut current = hash;
-        while let Value::Dynamic { id, .. } = current {
-            match &arena.nodes[id.0 as usize] {
-                Expr::Snapshot { value, .. } => current = value,
-                Expr::LoadField { row, field: FieldKey::Ivar { name, .. }, .. } => {
-                    let Some(shape) = live::shape(&arena, row) else { return Ok(false) };
-                    let layout = &arena.object_rows[&shape.rows];
-                    if shape.member != 0 || layout.objects.len() != 1 || layout.string_maps.contains(name.as_ref()) {
-                        return Ok(false);
-                    }
-                    let Some(Some(entries)) = layout.hash_fields.get(name.as_ref()) else { return Ok(false) };
-                    if !indexed(entries) || entries.get(&key).is_some_and(|ty| incoming.subset(*ty)) {
-                        return Ok(false);
-                    }
-                    let mut next = Self::from_layout(layout)?;
-                    merge_keys(&mut next.hash_fields, name, &Some(BTreeMap::from([(key, incoming)])));
-                    let Some(root) = shape.collector(&arena) else { return Ok(false) };
-                    // A nested dictionary needs its header and element
-                    // permissions before even a provisional read can run.
-                    // Revisit the producer before materializing the child.
-                    if incoming == Types::HASH {
-                        return Err(Failure::NeedTreePromotion(root, Box::new(next)));
-                    }
-                    // Continue only in a disposable discovery body. Every
-                    // successor is discarded and checked again under the
-                    // combined contract, including reads after this store.
-                    Discovery::propose(m, root, next)?;
-                    return Ok(true);
-                }
-                _ => break,
-            }
+        let Value::Dynamic { id, .. } = hash else { return Ok(false) };
+        let Some((shape, name)) = Self::record_field(&arena, *id) else { return Ok(false) };
+        let layout = &arena.object_rows[&shape.rows];
+        let Some(Some(entries)) = layout.hash_fields.get(name) else { return Ok(false) };
+        if entries.get(&key).is_some_and(|ty| incoming.subset(*ty)) { return Ok(false); }
+        let mut next = Self::from_layout(layout)?;
+        merge_keys(&mut next.hash_fields, name, &Some(BTreeMap::from([(key, incoming)])));
+        let Some(root) = shape.collector(&arena) else { return Ok(false) };
+        // A nested dictionary needs its header and element
+        // permissions before even a provisional read can run.
+        // Revisit the producer before materializing the child.
+        if incoming == Types::HASH {
+            return Err(Failure::NeedTreePromotion(root, Box::new(next)));
         }
-        Ok(false)
+        // Continue only in a disposable discovery body. Every
+        // successor is discarded and checked again under the
+        // combined contract, including reads after this store.
+        Discovery::propose(m, root, next)?;
+        Ok(true)
     }
 
     // The first pass observes loop exits. An intermediate assignment may
