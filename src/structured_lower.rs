@@ -19,6 +19,21 @@ pub(crate) fn return_split(m: &mut Machine, value: &Value) -> Option<(Value, All
     share_split(m, value, true)
 }
 
+// A private split can be published with the object that stores it. A
+// borrowed outer vector cannot acquire a new header on every iteration.
+pub(crate) fn stored_split(m: &mut Machine, value: &Value) -> Option<(Value, Allocation)> {
+    {
+        let arena = m.expressions.borrow();
+        if arena.scope.is_some() && !crate::array_edits::allocated_in_callback(&arena, arena.scope, value) {
+            return None;
+        }
+    }
+    let (shared, allocation) = share_split(m, value, true)?;
+    m.expressions.borrow_mut().set_heap_regions(&shared,
+        crate::heap_regions::Regions::writable_array(Types::OPTIONAL_BYTES));
+    Some((shared, allocation))
+}
+
 /// Transfer a fresh iterator collector at a native return. The dense
 /// header belongs to this activation, but its items keep their identities.
 pub(crate) fn return_collected(

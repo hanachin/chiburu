@@ -48,7 +48,7 @@ pub(crate) fn local_mapping(arena: &expr::Expressions, scope: crate::ids::ExprId
         (key, value) else { return false };
     allocated_in_callback(arena, Some(scope), key) && (
         matches!(&arena.nodes[mapped.0 as usize], Expr::Iterate { array, .. } if array == key)
-        || matches!(arena.nodes[id.0 as usize], Expr::Iterate { .. })
+        || (matches!(arena.nodes[id.0 as usize], Expr::Iterate { .. }) || arena.split_result(key).is_some())
             && arena.scopes.get(mapped) == Some(&scope) && crate::array_facts::allocation(arena, value).is_some())
 }
 

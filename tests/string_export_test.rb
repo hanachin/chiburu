@@ -1800,6 +1800,35 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_tree_collector_publishes_the_split_array_in_a_hash_field
+    check(<<~'APP', 'collect', <<~'JS')
+      require "strscan"
+      class Part
+        attr_reader :children, :options
+        def initialize(words)
+          @children = []
+          @options = { words: words }
+        end
+      end
+      Chiburu.export(:collect) do |text|
+        root = Part.new([])
+        scanner = StringScanner.new(text)
+        until scanner.eos?
+          line = scanner.scan(/[^;]+/) || ""
+          scanner.scan(/;/)
+          words = line.split(/ +/)
+          root.children << Part.new(words)
+          words << "!"
+        end
+        root.children.map { |part| part.options[:words].join("/") }.join("|")
+      end
+    APP
+      assert.equal(app.collect(""), "");
+      assert.equal(app.collect("one two;猫;three  four"), "one/two/!|猫/!|three/four/!");
+      assert.equal(app.collect(";a"), "!|a/!");
+    JS
+  end
+
   def test_tree_collector_nested_hash_and_string_array_preserve_their_values
     check(<<~'APP', 'check', <<~'JS')
       require "strscan"

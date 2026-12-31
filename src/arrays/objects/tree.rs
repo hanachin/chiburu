@@ -1075,6 +1075,12 @@ pub(crate) fn pack(m: &mut Machine, array: &Value, item: &Value, allocations: &m
                                     .ok_or("nested dictionary requires a known key")?;
                                 pack_dictionary(m, id, first, regions, allocations)?
                             }
+                            value @ Value::Dynamic { types: Types::ARRAY, .. } if domain.contains(Types::ARRAY) => {
+                                if let Some((shared, allocation)) = crate::structured_lower::stored_split(m, &value) {
+                                    allocations.push(allocation);
+                                    shared
+                                } else { value }
+                            }
                             value if scalar(&value).is_some_and(|ty| ty.subset(domain)) => value,
                             value => return Err(format!("collector Hash {name} needs a represented value at {key:?} ({:?})", scalar(&value)).into()),
                         };
