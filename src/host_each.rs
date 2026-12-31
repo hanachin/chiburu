@@ -1232,6 +1232,30 @@ fn analyze_loop_with_storage(
         if !carry.widen(m, &result.1, &result.0, (local_each || matches!(input_type, Types::ARRAY | Types::INSTANCE)).then_some(parameter))? { break result; }
         inputs = original;
     };
+    // An iterator implemented in Ruby can yield again to a block with
+    // another lexical home. Discover those writes in the completed body.
+    // Prove that a later yield cannot read an earlier match by analyzing
+    // again with the incoming match unknown, also covering zero trips.
+    let mut forwarded_matches = Vec::new();
+    let mut retry_matches = false;
+    for (&id, frame) in &entry.heap {
+        if Some(id) == backref || frame.kind != "Frame"
+            || frame.ivars.get("backref_owner") != Some(&Value::Local(id)) { continue; }
+        let old = frame.ivars.get("backref");
+        if !plan.nodes.iter().any(|node| matches!(node, Node::Exit(exit)
+            if exit.state.heap.get(&id).is_some_and(|after| after.ivars.get("backref") != old)))
+        { continue; }
+        let unknown = crate::loop_backref::unknown();
+        if old != Some(&unknown) {
+            m.state = m.state.write(&Value::Local(id), "backref", unknown)?;
+            retry_matches = true;
+        }
+        forwarded_matches.push(id);
+    }
+    if retry_matches {
+        return analyze_loop_with_storage(m, array, block, collector, input_type, encoding,
+            valid, result, method, destination, input, carry);
+    }
     if let Ok(object) = entry.object(&block_self) {
         for (name, value) in &object.ivars {
             if !local_cursor(&entry, value, 0) { continue; }
@@ -1348,6 +1372,9 @@ fn analyze_loop_with_storage(
                         .ok_or("iterator collector disappeared")?;
                     (item != Value::Nil).then_some(item)
                 } else { None };
+                for &id in &forwarded_matches {
+                    exit.state = exit.state.write(&Value::Local(id), "backref", crate::loop_backref::unknown())?;
+                }
                 if let Some(backref) = backref {
                     let old = entry.heap[&backref].ivars.get("backref");
                     let new = exit.state.heap[&backref].ivars.get("backref");
@@ -1360,7 +1387,7 @@ fn analyze_loop_with_storage(
                             .is_some_and(|object| object.class == "MatchData"));
                     if old != new && (matches!(new, Some(Value::Record(tag, _)) if matches!(tag.as_ref(),
                         crate::regexp::BACKREF | crate::regexp_split::PENDING)) ||
-                        unreadable && (private_match || new == Some(&Value::Nil)))
+                        unreadable && (private_match || new == Some(&Value::Nil) || new == Some(&crate::loop_backref::unknown())))
                     {
                         let old = old.cloned().unwrap_or(Value::Nil);
                         exit.state = exit.state.write(&Value::Local(backref), "backref", old)?;

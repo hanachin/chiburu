@@ -61,6 +61,71 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_hash_filter_can_replace_its_lexical_match_on_each_yield
+    check(<<~'APP', 'filtered', <<~'JS')
+      Chiburu.export(:filtered) do |text|
+        pairs = {}
+        text.scan(/([a-z]+):([^;]+);?/).each { |key, value| pairs[key] = value }
+        matches = pairs.select do |key, word|
+          next false unless String === word
+          if /\A([A-Z])/ =~ word
+            $1 == "A"
+          else
+            false
+          end
+        end
+        matches["x"].to_s
+      end
+    APP
+      assert.equal(app.filtered(""), "");
+      assert.equal(app.filtered("a:Apple;x:Abc;b:猫"), "Abc");
+      assert.equal(app.filtered("a:Apple;x:Bee"), "");
+      assert.equal(app.filtered("a:Apple;x:雪"), "");
+    JS
+  end
+
+  def test_hash_filter_cannot_reuse_a_capture_across_yields
+    error = assert_raises(RackRelease::BuildFailed) do
+      build(<<~'APP') { flunk 'read a stale capture from the preceding yield' }
+        Chiburu.export(:filtered) do |text|
+          pairs = {}
+          text.scan(/([a-z]+):([^;]+);?/).each { |key, value| pairs[key] = value }
+          /(A)/ =~ "A"
+          matches = pairs.select do |key, word|
+            next false unless String === word
+            if key == "x"
+              $1 == "A"
+            else
+              /\A([A-Z])/ =~ word
+              false
+            end
+          end
+          matches["x"].to_s
+        end
+      APP
+    end
+    assert_includes error.message, 'reading loop-carried $~ needs MatchData storage'
+  end
+
+  def test_hash_filter_does_not_restore_a_pre_loop_match_to_the_caller
+    error = assert_raises(RackRelease::BuildFailed) do
+      build(<<~'APP') { flunk 'used the pre-loop capture after a possible match' }
+        Chiburu.export(:filtered) do |text|
+          pairs = {}
+          text.scan(/([a-z]+):([^;]+);?/).each { |key, value| pairs[key] = value }
+          /(A)/ =~ "A"
+          pairs.select do |key, word|
+            next false unless String === word
+            /\A([A-Z])/ =~ word
+            true
+          end
+          $1 || ""
+        end
+      APP
+    end
+    assert_includes error.message, 'reading loop-carried $~ needs MatchData storage'
+  end
+
   def test_an_iterator_can_rescue_with_a_private_cause_per_yield
     check(<<~'APP', 'classify', <<~'JS')
       require 'chiburu/yaml'
