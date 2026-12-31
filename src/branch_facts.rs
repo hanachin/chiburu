@@ -295,6 +295,39 @@ pub(crate) fn symbol(m: &Machine, key: &Value) -> Option<std::rc::Rc<str>> {
     })
 }
 
+// An affirmative membership test is a disjunction of Symbol equalities.
+// Reuse it only when every arm tests this same operand and the final arm
+// is itself an equality. A fallback of true proves no finite domain.
+pub(crate) fn symbol_choices(m: &Machine, key: &Value) -> Option<Vec<(Value, std::rc::Rc<str>)>> {
+    use crate::expr::Types;
+    let Value::Dynamic { id: key, types: Types::SYMBOL } = key else { return None };
+    let arena = m.expressions.borrow();
+    m.state.assumptions.iter().filter_map(|(fact, truth)| {
+        if *truth != Value::Bool(true) { return None; }
+        let mut next = fact;
+        let mut values = Vec::new();
+        loop {
+            let (test, tail) = match arena.ordered_result(next)? {
+                Expr::Select { test, yes: Value::Bool(true), no } => (test.as_ref(), Some(no)),
+                Expr::Apply { op: PureOp::Equal, .. } => (next, None),
+                _ => return None,
+            };
+            let Expr::Apply { op: PureOp::Equal, args } = arena.ordered_result(test)? else { return None; };
+            let name = match args.as_slice() {
+                [Value::Dynamic { id, .. }, Value::Symbol(name)]
+                | [Value::Symbol(name), Value::Dynamic { id, .. }] if id == key => name,
+                _ => return None,
+            };
+            if m.resolve(test) != Value::Bool(false) {
+                values.push((test.clone(), name.clone()));
+            }
+            let Some(tail) = tail else { break };
+            next = tail;
+        }
+        (!values.is_empty()).then_some(values)
+    }).min_by_key(Vec::len)
+}
+
 pub(crate) fn known(m: &Machine, test: &Value) -> Option<bool> {
     let arena = m.expressions.borrow();
     if let Some(truth) = selection_truth(m, &arena, test, &mut 16) {

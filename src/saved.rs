@@ -294,6 +294,16 @@ impl Machine {
         if types.contains(Types::NIL) {
             return Ok(Some(Step::Refine { value: key, nil_test: true }));
         }
+        if symbols && pairs.len() > 1 {
+            if let Some(choices) = crate::branch_facts::symbol_choices(self, &key) {
+                if let [(test, name)] = choices.as_slice() {
+                    self.state.assume(test.clone(), true);
+                    let result = pairs.into_iter().find(|(candidate, _)| matches!(candidate, Value::Symbol(s) if s == name))
+                        .map(|(_, value)| value).unwrap_or(default);
+                    return crate::arrays::returning(self, result, destination);
+                }
+            }
+        }
         for (candidate, value) in pairs {
             let value = if membership { Value::Bool(true) } else { value };
             let test = self.expressions.borrow_mut().apply(

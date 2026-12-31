@@ -3101,6 +3101,66 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_recursive_projection_keeps_the_key_after_equal_typed_conversions
+    check(<<~'APP', 'read', <<~'JS')
+      require 'strscan'
+      require 'json'
+      class Part
+        attr_reader :children
+        def initialize
+          @children = []
+        end
+      end
+      class Reader
+        NAMES = {left: :one, right: :two}.freeze
+        def initialize
+          @settings = {left: false, right: false, extra: []}
+          @stack = []
+        end
+        def enabled(key, value)
+          name = NAMES[key]
+          name && value == "yes"
+        end
+        def visit(node, text)
+          @stack.push([@tree, @src])
+          @tree, @src = node, StringScanner.new(text)
+          until @src.eos?
+            ch = @src.getch
+            child = Part.new
+            if ch == ">"
+              visit(child, @src.rest)
+            else
+              fields = JSON.parse(@src.rest)
+              if Hash === fields
+                fields.each do |name, value|
+                  key = name.to_sym
+                  if NAMES.key?(key) && String === value
+                    flag = enabled(key, value)
+                    @settings[key] = flag
+                  end
+                end
+              end
+            end
+            @src.terminate
+            @tree.children << child
+          end
+          @tree, @src = *@stack.pop
+          nil
+        end
+        def read(text)
+          visit(Part.new, text)
+          (@settings[:left] ? "L" : "-") + (@settings[:right] ? "R" : "-")
+        end
+      end
+      Chiburu.export(:read) { |text| Reader.new.read(text) }
+    APP
+      assert.equal(app.read(""), "--");
+      assert.equal(app.read('!{"left":"yes","right":"no"}'), "L-");
+      assert.equal(app.read('>>!{"left":"no","right":"yes","other":"yes"}'), "-R");
+      assert.equal(app.read('>!{"right":"yes","left":"yes"}'), "LR");
+    JS
+  end
+
   def test_recursive_projection_shares_a_nested_hash_with_its_caller
     check(<<~'APP', 'read', <<~'JS')
       require 'strscan'
