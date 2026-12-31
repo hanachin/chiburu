@@ -94,9 +94,12 @@ ruby examples/wani/check_codeblock.rb /path/to/wani/lib /path/to/kramdown/lib /p
 
 [属性リストの差分テスト](examples/wani/check_attributes.rb)では、CRuby と Wasm の両方で Kramdown の `parse_attribute_list` を呼び出します。属性の重複や引用符のエスケープを含む入力で、ID、クラス、タイトル、参照リストを比較します。
 
+[オプションの差分テスト](examples/wani/check_options.rb)では、Kramdown の `Options.parse` に YAML を渡し、`typographic_symbols` の値と不正な入力に対する例外処理を CRuby と比較します。
+
 ```sh
 ruby examples/wani/check_list_line.rb /path/to/kramdown/lib /path/to/rexml/lib
 ruby examples/wani/check_attributes.rb /path/to/kramdown/lib /path/to/rexml/lib
+ruby examples/wani/check_options.rb /path/to/kramdown/lib /path/to/rexml/lib
 ```
 
 [再帰するブロックの差分テスト](examples/wani/check_blockquotes.rb)では、CRuby と Wasm の両方で Kramdown の空行・引用・インデント付きコードブロックのパーサーを使います。既定では構文木を、`--html` を付けるとその木から WANI の `SafeHTML#render` が生成した HTML を比較します。どちらもインライン構文の解析は省きます。
