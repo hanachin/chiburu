@@ -1542,6 +1542,7 @@ fn replayable(m: &Machine, entry: &crate::state::State, action: &Action) -> bool
                 | crate::runtime_hashes::Allocation::Instance { .. })),
         Action::Write { hash, allocations, .. } if allocations.is_empty() || matches!(
             allocations.as_slice(), [crate::runtime_hashes::Allocation::Hash { types: Types::HASH, frozen: false, .. }]
+                | [crate::runtime_hashes::Allocation::SplitArray { .. }]
         ) || matches!(allocations.as_slice(), [crate::runtime_hashes::Allocation::Array { frozen: false, .. }])
             && m.expressions.borrow().heap_regions(hash).is_some_and(|r| r.keyed_domain(Types::SYMBOL).is_some() || r.columns().is_some()) =>
             return writable_hash(hash),

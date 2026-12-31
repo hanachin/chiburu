@@ -553,6 +553,15 @@ fn write_to(
 
 // The operation and its heap facts are independent of where the caller
 // puts the result. In particular an intermediate read is never truth-only.
+// Predict the storage required at this store without actually allocating
+// it. The scheduler can then combine siblings before replaying the owner.
+fn collector_contract(m: &Machine, keys: Types, values: Types, item: &Value) -> Option<crate::heap_regions::Regions> {
+    use crate::heap_regions::Regions;
+    let mapped = crate::structured_lower::mapped_items(m, item).map(Regions::writable_array);
+    let arena = m.expressions.borrow();
+    Regions::collector(keys, values, mapped.as_ref().or_else(|| arena.heap_regions(item)))
+}
+
 fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, value: &Value)
     -> Result<Action, Failure>
 {
@@ -570,9 +579,9 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
             if let Some(extra) = type_with_symbol(&incoming) {
                 let previous = value_domain(&arena, &hash);
                 if !extra.subset(previous) {
-                    let prior = previous.contains(crate::heap_regions::COLLECTIONS).then(|| region.tail());
-                    let children = prior.as_ref().or_else(|| arena.heap_regions(&incoming));
-                    if let Some(next) = crate::heap_regions::Regions::collector(keys, previous.union(extra), children) {
+                    if let Some(next) = collector_contract(m, keys, extra, &incoming)
+                        .and_then(|new| region.combine_collectors(&new))
+                    {
                         return Err(Failure::NeedHashPromotion(id, Some(Box::new(next))));
                     }
                 }
@@ -655,6 +664,10 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
         promotion.scalar(m, value)?
     } else if type_with_symbol(value).is_some_and(|types| types.subset(Types::INT.union(Types::BOOL).union(Types::SYMBOL))) {
         value.clone()
+    } else if let Some(items) = crate::structured_lower::mapped_items(m, value) {
+        let (shared, allocation) = crate::structured_lower::share_map(m, value.clone(), items);
+        promotion.allocations.push(allocation);
+        shared
     } else if rekey {
         value.clone()
     } else if expr::types(value).is_none_or(|types| types.subset(value_domain(&m.expressions.borrow(), &hash))) {
@@ -2207,8 +2220,7 @@ fn discover_iterator_target(m: &Machine, receiver: &Value, name: &str, args: &[V
                         if !values.subset(Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL)
                             .union(Types::SYMBOL).union(crate::heap_regions::COLLECTIONS))
                         { return None; }
-                        let arena = m.expressions.borrow();
-                        crate::heap_regions::Regions::collector(keys, values, arena.heap_regions(&item))
+                        collector_contract(m, keys, values, &item)
                     })
                 } else { None };
                 return Err(Failure::NeedHashPromotion(*id, contract.map(Box::new)));

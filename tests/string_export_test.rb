@@ -200,6 +200,43 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_symbol_accumulator_combines_decoded_hashes_and_mapped_arrays
+    check(<<~'APP', 'lookup', <<~'JS')
+      require 'json'
+      Chiburu.export(:lookup) do |text|
+        input = JSON.parse(text)
+        index = {}
+        if Hash === input
+          input.each do |key, value|
+            if String === key
+              if Hash === value
+                index[key.to_sym] = value
+              elsif String === value
+                list = value.split(",")
+                list.map! { |v| v.to_sym }
+                index[key.to_sym] = list
+                list << key.to_sym
+              end
+            end
+          end
+        end
+        item = index[:x]
+        if Array === item
+          item[0].to_s
+        elsif Hash === item
+          "hash"
+        else
+          "-"
+        end
+      end
+    APP
+      assert.equal(app.lookup('{}'), '-');
+      assert.equal(app.lookup('{"x":{},"y":"a"}'), 'hash');
+      assert.equal(app.lookup('{"x":"猫,b","y":{"q":[1,2]}}'), '猫');
+      assert.equal(app.lookup('{"y":{},"x":""}'), 'x');
+    JS
+  end
+
   def test_symbol_accumulator_rechecks_all_arms_when_store_types_differ
     check(<<~'APP', 'lookup', <<~'JS')
       require 'json'

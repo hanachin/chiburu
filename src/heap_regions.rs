@@ -81,6 +81,8 @@ pub(crate) const COLLECTIONS: Types = Types(
     Types::ARRAY.0 | Types::HASH.0 | Types::QUERY_PARAMS.0 | Types::INDIFFERENT_HASH.0,
 );
 
+const CHILD_KINDS: [Types; 2] = [Types::ARRAY, Types(COLLECTIONS.0 & !Types::ARRAY.0)];
+
 pub(crate) const INDEX_LIMIT: usize = 16;
 
 /// A bounded summary of allocation edges. Keep the exact prefix separately
@@ -104,6 +106,9 @@ pub struct Regions {
     // An outer row collector accepts only CaptureList allocations from
     // this point on. Losing the bound at a join closes it to row pushes.
     capture_floor: Option<ExprId>,
+    // For a mixed collector, keep the exact write requirements of
+    // directly stored Arrays and Hashes. Unknown reads use the union.
+    variants: Option<Rc<[Domains; 2]>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,10 +186,39 @@ impl Regions {
         if keys != Types::SYMBOL || keys != other.whole.levels[0].hash_key_types() { return None; }
         let left = self.whole.values(Types::HASH)?;
         let right = other.whole.values(Types::HASH)?;
-        let a = left.contains(COLLECTIONS).then(|| self.tail());
-        let b = right.contains(COLLECTIONS).then(|| other.tail());
-        if a.is_some() && b.is_some() && a != b { return None; }
-        Self::collector(keys, left.union(right), a.or(b).as_ref())
+        if left != self.whole.writes(Types::HASH) || right != other.whole.writes(Types::HASH) {
+            return None;
+        }
+        let values = left.union(right);
+        // A nested Array in a stored Hash is one level deeper than a
+        // directly stored Array. Compare only like root tags here.
+        let mut variants = [Domains::default(); 2];
+        let mut child = None;
+        for (index, kind) in CHILD_KINDS.into_iter().enumerate() {
+            if !values.contains(kind) { continue; }
+            let mut layout = None;
+            for (region, tags) in [(self, left), (other, right)] {
+                if !tags.contains(kind) { continue; }
+                let shape = region.variants.as_ref().map_or_else(|| region.whole.next(), |v| v[index]);
+                if layout.replace(shape).is_some_and(|prior| prior != shape) { return None; }
+            }
+            let shape = layout?;
+            variants[index] = shape;
+            child = Some(child.map_or(shape, |prior: Domains| prior.union(shape)));
+        }
+        let mut combined = Self::collector(keys, values, child.map(Self::wide).as_ref())?;
+        if CHILD_KINDS.into_iter().all(|kind| values.contains(kind)) && variants[0] != variants[1] {
+            // At the first child level the tag selects the exact region.
+            // Deeper reads still need the union of both graphs.
+            let first = &mut combined.whole.levels[1];
+            first.arrays = variants[0].levels[0].arrays;
+            first.array_writes = variants[0].levels[0].array_writes;
+            first.hashes = variants[1].levels[0].hashes;
+            first.hash_writes = variants[1].levels[0].hash_writes;
+            first.hash_keys = variants[1].levels[0].hash_keys;
+            combined.variants = Some(Rc::new(variants));
+        }
+        Some(combined)
     }
 
     pub(crate) fn shared_scalar_array() -> Self {
@@ -223,11 +257,18 @@ impl Regions {
         let string_elements = self.string_elements.filter(|_| self.string_elements == other.string_elements);
         let capture_floor = self.capture_floor.filter(|_| self.capture_floor == other.capture_floor);
         let columns = self.columns.clone().filter(|_| self.columns == other.columns);
-        Self { whole: self.whole.union(other.whole), prefix, columns, keys, key_kinds, string_elements, capture_floor }
+        let mut whole = self.whole.union(other.whole);
+        let variants = if self.variants == other.variants {
+            self.variants.clone()
+        } else {
+            whole.levels[0].hash_writes &= !COLLECTIONS.0;
+            None
+        };
+        Self { whole, prefix, columns, keys, key_kinds, string_elements, capture_floor, variants }
     }
 
     pub(crate) fn wide(whole: Domains) -> Self {
-        Self { whole, prefix: None, columns: None, keys: None, key_kinds: None, string_elements: None, capture_floor: None }
+        Self { whole, prefix: None, columns: None, keys: None, key_kinds: None, string_elements: None, capture_floor: None, variants: None }
     }
 
     // Each store into the outer table publishes a new, independently
@@ -433,6 +474,10 @@ impl Regions {
         if self.keys.is_none() && types.contains(COLLECTIONS)
             && types.subset(self.whole.writes(Types::HASH))
         {
+            if let Some(variants) = &self.variants {
+                return CHILD_KINDS.into_iter().enumerate().all(|(i, kind)|
+                    !types.contains(kind) || children == Some(&Self::wide(variants[i])));
+            }
             return children == Some(&self.tail());
         }
         // A write with an unknown key can add an entry absent from the key
@@ -596,6 +641,26 @@ mod tests {
         let incompatible = Regions::collector(Types::SYMBOL, Types::HASH,
             Some(&Regions::writable_hash(Types::INT))).unwrap();
         assert!(combined.combine_collectors(&incompatible).is_none());
+    }
+
+    #[test]
+    fn mixed_collectors_validate_child_shapes_by_root_tag() {
+        let array = Regions::writable_array(Types::SYMBOL);
+        let map = Regions::decoded_tree(Types::OPTIONAL_BYTES, Types::BYTES);
+        let a = Regions::collector(Types::SYMBOL, Types::ARRAY, Some(&array)).unwrap();
+        let b = Regions::collector(Types::SYMBOL, Types::HASH, Some(&map)).unwrap();
+        let both = a.combine_collectors(&b).unwrap();
+        assert_eq!(both, b.combine_collectors(&a).unwrap());
+        assert_eq!(both, both.combine_collectors(&a).unwrap());
+        assert!(both.accepts_hash_store(None, Types::HASH, Some(&map)));
+        assert!(both.accepts_hash_store(None, Types::ARRAY, Some(&array)));
+        assert!(!both.accepts_hash_store(None, Types::ARRAY, Some(&map)));
+        assert!(!both.accepts_hash_store(None, Types::HASH, Some(&array)));
+        assert!(!both.accepts_hash_store(None, Types::ARRAY.union(Types::HASH), Some(&map)));
+        assert_eq!(both.tail().whole.values(Types::ARRAY), Some(Types::SYMBOL));
+        assert_eq!(both.tail().whole.values(Types::HASH), map.whole.values(Types::HASH));
+        assert_eq!(both.tail().tail(), map.tail());
+        assert!(!both.join(&b).accepts_hash_store(None, Types::HASH, Some(&map)));
     }
 
     #[test]
