@@ -25,6 +25,23 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_split_element_proof_expires_when_an_alias_writes_invalid_bytes
+    check(<<~'APP', 'check', <<~'JS')
+      Chiburu.export(:check) do |text|
+        fields = text.split(",")
+        head = fields[0]
+        head.replace(text.byteslice(0, 1) || "") if head
+        fields.map! { |field| field.valid_encoding? ? "valid" : "broken" }
+        fields[0].to_s
+      end
+    APP
+      assert.equal(app.check(""), "");
+      assert.equal(app.check("one,two"), "valid");
+      assert.equal(app.check("雪,cat"), "broken");
+      assert.equal(app.check("🍣"), "broken");
+    JS
+  end
+
   def test_inner_map_bang_updates_each_private_split_and_its_alias
     check(<<~'APP', 'normalize', <<~'JS')
       require 'json'

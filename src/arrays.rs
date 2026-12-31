@@ -56,12 +56,29 @@ pub(crate) fn returning_with_action(
     Ok(Some(action.map_or(Step::Continue, Step::IteratorHash)))
 }
 
+pub(crate) const VALID_FIELDS: &str = "valid-split-elements";
+
+fn valid_fields(arena: &expr::Expressions, array: &Value) -> Value {
+    let mut value = array;
+    while let Value::Dynamic { id, .. } = value {
+        let Expr::Snapshot { value: source, .. } = &arena.nodes[id.0 as usize] else { break };
+        value = source;
+    }
+    Value::Record(VALID_FIELDS.into(), std::rc::Rc::new(vec![value.clone()]))
+}
+
 pub(crate) fn mark_fresh_split(m: &mut Machine, result: &Value, destination: usize) {
     let (Value::Dynamic { id, .. }, Some(caller)) = (result, m.stack.last_mut()) else {
         return;
     };
     let arena = m.expressions.borrow();
     let Some(source) = arena.split_result(result) else { return };
+    // A successful split checks its input and cuts on character
+    // boundaries. Track this on the path, so a later shared write or
+    // retag through an element alias can invalidate the proof.
+    if arena.mutates_strings() && matches!(source, Expr::Split { .. }) {
+        m.state.assumptions.insert(valid_fields(&arena, result), Value::Bool(true));
+    }
     let first_pc = caller.pc + 1;
     if caller.record.instructions.get(first_pc).is_some_and(|send| {
         let selector = match (&send.op, send.args.as_ref()) {
@@ -1207,7 +1224,16 @@ fn map_runtime(
         verify(m, owner, helper, implicit)?;
     }
     let (parameter, item) = formal(m, element, encoding, valid);
-    let (body, mode) = summarize_live_map(m, &array, block, item, parameter, (element, encoding), valid)?;
+    // A pure map receives a different field each time. Transfer the
+    // owner's proof to the formal for the duration of this callback.
+    let proof = (element == Types::BYTES && valid && m.state.assumptions.contains_key(&valid_fields(&m.expressions.borrow(), &array))).then(|| {
+        let test = m.expressions.borrow_mut().apply(PureOp::ValidEncoding, vec![item.clone()], Types::BOOL);
+        m.state.assumptions.insert(test.clone(), Value::Bool(true));
+        test
+    });
+    let analysis = summarize_live_map(m, &array, block, item, parameter, (element, encoding), valid);
+    if let Some(test) = proof { m.state.assumptions.remove(&test); }
+    let (body, mode) = analysis?;
     let mut arena = m.expressions.borrow_mut();
     let mapped = arena.fresh(
         Expr::Iterate {

@@ -691,7 +691,7 @@ pub(crate) fn invalidate_except_fresh(m: &mut Machine, fresh_from: Option<crate:
     let writes = m.expressions.borrow().shared_string_writes;
     m.state.assumptions.retain(|test, _| {
         if crate::request_environment::is_text_fact(test) { return !writes; }
-        !matches!(test, Value::Record(name, _) if matches!(name.as_ref(), "observed-ascii" | "observed-string-tag" | crate::regexp::NORMALIZED))
+        !matches!(test, Value::Record(name, _) if matches!(name.as_ref(), "observed-ascii" | "observed-string-tag" | crate::regexp::NORMALIZED | crate::arrays::VALID_FIELDS))
             && !sensitive(test)
     });
     m.state.aliases.retain(|test, _| !sensitive(test));
