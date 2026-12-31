@@ -46,6 +46,8 @@ Chiburu has no Ractor support and ignores the `shareable_constant_value` magic c
 
 Regular expressions use Chiburu’s `Regexp` and `MatchData` with CRuby as the reference. When `mrbc` compiles `$1` or `$&` to a method call on `$~`, the call reads Chiburu’s saved match. The Wasm module does not include mruby’s regexp engine or promise its full feature set.
 
+A closure restored from initialization retains its captured local variables. The compiler can use `$~` and numbered captures after a supported match sets them in the restored scope. Reading match state carried across an unrepresented loop or a fresh restoration can be refused. A failed match explicitly sets `$~` to `nil`.
+
 `Regexp.escape` and `Regexp.quote` can quote runtime text. With a dynamic pattern and fixed flags, `Regexp.new` and `Regexp.compile` validate the pattern at construction, even when no match follows. Keep the generated `regexp.mjs` next to `app.mjs` when present. A call such as `Regexp.compile(pattern).match?(text)` can compile even when reading the pattern’s named captures would require metadata unavailable during analysis.
 
 The development interpreter and the Edge runtime expose different APIs. Requests have no bindings to the build machine’s environment, processes or signals through `mruby-env`, `mruby-process` or `mruby-signal`. The runtime also excludes `IO.pipe`, `Task::Queue` and the optional `mruby-string-bitops` extension. The guest’s `RUBY_VERSION` describes the CRuby compatibility target. Use the toolchain to identify the compiler version.

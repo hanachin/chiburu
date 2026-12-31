@@ -46,6 +46,8 @@ Chiburu は Ractor をサポートしないため、`shareable_constant_value` �
 
 正規表現には CRuby の挙動を基準とした Chiburu の `Regexp` と `MatchData` を使います。`mrbc` が `$1` や `$&` を `$~` へのメソッド呼び出しに展開した場合も、Chiburu が管理するマッチ結果を参照します。mruby の正規表現エンジンやその全機能を Wasm に組み込むことはありません。
 
+初期化時のクロージャを復元すると、捕捉していたローカル変数は引き継がれます。復元したスコープでマッチを実行すると、結果を `$~` や `$1` から参照できます。マッチに失敗すると `$~` は `nil` になります。復元前やループの前の回のマッチ結果を引き継ぐ必要があり、その値を表現できない場合はコンパイルを拒否します。
+
 `Regexp.escape` と `Regexp.quote` は実行時の文字列をエスケープできます。`Regexp.new` と `Regexp.compile` はオプションが確定していれば、照合しない場合も生成時に動的なパターンを検査します。`regexp.mjs` が出力された場合は `app.mjs` と同じ場所に配置してください。`Regexp.compile(pattern).match?(text)` がコンパイルできる場合も、名前付きキャプチャの一覧など、解析時に確定しない情報の取得には制約があります。
 
 開発用 mruby で利用できる拡張と Edge で利用できる API は異なります。`mruby-env`、`mruby-process`、`mruby-signal` をビルドマシンの環境変数、プロセス、シグナルに接続するリクエスト用 API はありません。`IO.pipe`、`Task::Queue`、任意拡張の `mruby-string-bitops` も対象外です。ゲストの `RUBY_VERSION` は CRuby 互換の値で、`mrbc` の版を示すものではありません。

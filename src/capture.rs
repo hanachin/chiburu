@@ -53,6 +53,10 @@ impl Machine {
             o.ivars.insert("parent".into(), parent);
             o.ivars.insert("return_home".into(), Value::Nil);
             o.ivars.insert("backref_owner".into(), frame.clone());
+            // A restored lexical environment captures cells, not the
+            // previous activation's MatchData. A new match (including
+            // failure) must define $~ before this closure can observe it.
+            o.ivars.insert("backref".into(), crate::loop_backref::unknown());
         })?;
         active.remove(&id);
         Ok(frame)
@@ -183,7 +187,10 @@ pub(crate) fn discard_restored(
             None => Value::Nil,
         };
         let method = world.capture_entries.get(saved).cloned().map(Value::Symbol);
-        if restored.kind != "Frame" || restored.ivars.len() != 3 + usize::from(method.is_some())
+        // A fresh restoration starts with an unreadable match. Its final
+        // match is private unless independently retained by a caller root.
+        if restored.kind != "Frame" || restored.ivars.len() != 4 + usize::from(method.is_some())
+            || !restored.ivars.contains_key("backref")
             || restored.ivars.get("method_entry") != method.as_ref()
             || restored.ivars.get("parent") != Some(&parent)
             || restored.ivars.get("return_home") != Some(&Value::Nil)
@@ -267,6 +274,23 @@ mod tests {
         conflicting.saved_closure(&json!({"ref":13}), 1, &Value::Nil, false).unwrap();
         assert!(discard_restored(&conflicting.world, &before, &mut conflicting.state).is_err());
         assert!(conflicting.saved_closure(&json!({"ref":14}), 2, &Value::Nil, false).is_err());
+    }
+
+    #[test]
+    fn a_freshly_restored_match_must_be_defined_in_its_own_activation() {
+        let mut m = machine();
+        let entry = m.state.clone();
+        let home = m.capture_env(11).unwrap();
+        assert!(crate::loop_backref::read(&m.state, &home).is_err());
+        let (data, state) = m.state.allocate("MatchData", "Instance", Default::default(), vec![]);
+        m.state = state.write(&home, "backref", data.clone()).unwrap();
+        assert_eq!(crate::loop_backref::read(&m.state, &home).unwrap(), data);
+        discard_restored(&m.world, &entry, &mut m.state).unwrap();
+        let next = m.capture_env(11).unwrap();
+        assert!(crate::loop_backref::read(&m.state, &next).is_err());
+        m.state = m.state.write(&next, "backref", Value::Nil).unwrap();
+        assert_eq!(crate::loop_backref::read(&m.state, &next).unwrap(), Value::Nil);
+        discard_restored(&m.world, &entry, &mut m.state).unwrap();
     }
 
     #[test]
