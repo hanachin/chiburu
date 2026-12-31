@@ -240,7 +240,10 @@ pub(crate) fn positional(
     destination: usize,
 ) -> Result<Option<Step>, Failure> {
     let percent = owner == "String" && name == "%" && args.len() == 2;
-    if !percent && (!matches!(name, "format" | "sprintf") || args.len() < 3)
+    // String#% has already expanded its Array argument on entry to
+    // __sprintf. Use the same checked format there, after Ruby has made
+    // the scalar/Array decision and resolved any overrides.
+    if !percent && (!matches!(name, "format" | "sprintf" | "__sprintf") || args.len() < 3)
         || args.len() > 32 || !m.building_graph()
     {
         return Ok(None);

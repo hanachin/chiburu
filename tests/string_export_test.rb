@@ -5,6 +5,21 @@ require 'tmpdir'
 require_relative '../validation/rack_release'
 
 class StringExportTest < Minitest::Test
+  def test_positional_string_format_with_a_local_argument_array
+    check(<<~'APP', 'describe', <<~'JS')
+      Chiburu.export(:describe) do |source|
+        items = ["input", source, 12, 4]
+        result = "(%s): %s at line %d column %d" % items
+        source.replace("changed")
+        result
+      end
+    APP
+      for (const text of ["", "100%", "猫", "a\nb"]) {
+        assert.equal(app.describe(text), "(input): " + text + " at line 12 column 4");
+      }
+    JS
+  end
+
   def test_strict_integer_conversion_reads_once_and_preserves_ruby_failures
     check(<<~'APP', 'convert', <<~'JS')
       Chiburu.export(:convert) do |source|
