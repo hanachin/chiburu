@@ -275,6 +275,22 @@ impl Machine {
                 .unwrap_or(default);
             return crate::arrays::returning(self, result, destination);
         }
+        if membership && pairs.len() > 1 {
+            // Key presence is one Boolean. Only a subsequent read of
+            // different values has to split by the identity of the key.
+            let mut present = Value::Bool(false);
+            for (candidate, _) in pairs.into_iter().rev() {
+                let test = self.expressions.borrow_mut().apply(
+                    PureOp::Equal, vec![key.clone(), candidate], Types::BOOL,
+                );
+                match crate::branch_facts::known(self, &test) {
+                    Some(true) => { present = Value::Bool(true); break; }
+                    Some(false) => {}
+                    None => present = self.expressions.borrow_mut().select(test, Value::Bool(true), present)?,
+                }
+            }
+            return crate::arrays::returning(self, present, destination);
+        }
         if types.contains(Types::NIL) {
             return Ok(Some(Step::Refine { value: key, nil_test: true }));
         }

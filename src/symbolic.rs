@@ -2544,6 +2544,29 @@ mod tests {
     }
 
     #[test]
+    fn key_presence_does_not_fork_the_remaining_activation_by_symbol() {
+        let mut m = machine();
+        enter(&mut m, 1, Value::Nil, vec![Value::Nil]);
+        let (table, mut state) = m.state.allocate("Hash", "Hash", Default::default(), vec![]);
+        Rc::make_mut(state.heap.get_mut(&table.local().unwrap()).unwrap()).pairs = vec![
+            (Value::Symbol("quiet".into()), Value::Bool(false)),
+            (Value::Symbol("absent".into()), Value::Nil),
+            (Value::Symbol("full".into()), Value::int(1)),
+        ];
+        m.state = state;
+        let key = m.expressions.borrow_mut().fresh(
+            Expr::Parameter { encoding: None, valid: false, pair: None, private_pair: false }, Types::SYMBOL,
+        );
+        let result = m.finite_hash_lookup(&table, "key?", &key, false, 1).unwrap();
+        assert!(matches!(result, Some(Step::Continue | Step::IteratorHash(_))));
+        assert_eq!(crate::expr::types(&m.stack.last().unwrap().registers[1]), Some(Types::BOOL));
+        assert_eq!(crate::branch_facts::symbol(&m, &key), None);
+        // Values have distinct identity, so a read still needs a split.
+        let read = m.finite_hash_lookup(&table, "[]", &key, false, 1).unwrap();
+        assert!(matches!(read, Some(Step::Refine { .. })));
+    }
+
+    #[test]
     fn only_a_successful_symbol_comparison_identifies_the_key() {
         let m = machine();
         let key = m.expressions.borrow_mut().fresh(
