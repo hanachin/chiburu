@@ -42,6 +42,25 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_nullable_string_and_boolean_compare_with_an_array
+    check(<<~'APP', 'compare', <<~'JS')
+      Chiburu.export(:compare) do |source|
+        fields = source.split(",")
+        text = fields[0]
+        blank = source.empty?
+        if text == fields || blank == fields
+          "equal"
+        else
+          text.to_s
+        end
+      end
+    APP
+      assert.equal(app.compare(""), "");
+      assert.equal(app.compare(","), "");
+      assert.equal(app.compare("猫,b"), "猫");
+    JS
+  end
+
   def test_map_bang_rescues_each_checked_integer_conversion
     check(<<~'APP', 'convert', <<~'JS')
       Chiburu.export(:convert) do |source|

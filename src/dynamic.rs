@@ -1387,6 +1387,28 @@ pub fn send(
             return Ok(Some(Value::Bool(name == "!=")));
         }
     }
+    // A scalar cannot equal a collection with no String conversion.
+    // Check every possible method before folding the comparison.
+    if let ("==" | "eql?" | "!=", [Value::Dynamic { types, .. }]) = (name, args) {
+        let collections = Types::ARRAY.union(Types::HASH).union(Types::QUERY_PARAMS).union(Types::INDIFFERENT_HASH);
+        if rt.0 != 0 && rt.subset(Types::OPTIONAL_BYTES.union(Types::BOOL))
+            && types.0 != 0 && types.subset(collections)
+        {
+            for (domain, _, class) in m.world.runtime_classes.clone().iter() {
+                if types.contains(domain) && crate::reflection::presence(&m.world, class, "to_str")?.0 {
+                    return Ok(None);
+                }
+            }
+            for (tag, class) in [(Types::NIL, "NilClass"), (Types::BYTES, "String"),
+                (Types::BOOL, "TrueClass"), (Types::BOOL, "FalseClass")]
+            {
+                if !rt.contains(tag) { continue; }
+                verify(m, class, name, implicit)?;
+                if name == "!=" { verify(m, class, "==", false)?; }
+            }
+            return Ok(Some(Value::Bool(name == "!=")));
+        }
+    }
     // A String literal pattern can see either a String or a collection.
     // The scalar equality helper checks the tag before reading String data.
     if let ("===", Types::BYTES, [right @ Value::Dynamic { types, .. }]) = (name, rt, args) {
