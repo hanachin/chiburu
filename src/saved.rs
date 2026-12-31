@@ -190,8 +190,15 @@ impl Machine {
     ) -> Result<Option<Step>, Failure> {
         let membership = name != "[]";
         let key = self.resolve(key);
-        if membership && expr::types(&key) != Some(Types::SYMBOL) { return Ok(None); }
-        let Value::Dynamic { types, .. } = key else { return Ok(None) };
+        let types = match &key {
+            Value::Dynamic { types, .. } => *types,
+            // Iterator guards can turn a runtime key into a literal.
+            // Keep the same snapshot checks on both paths.
+            Value::Symbol(_) if matches!(receiver, Value::Saved(_))
+                && self.native_frame.is_some() => Types::SYMBOL,
+            _ => return Ok(None),
+        };
+        if membership && types != Types::SYMBOL { return Ok(None); }
         if types == Types::BYTES {
             return self.saved_string_dispatch(receiver, &key, implicit, destination);
         }
@@ -261,6 +268,12 @@ impl Machine {
             if crate::dynamic::verify(self, &owner, "eql?", false).is_err() {
                 return Ok(None);
             }
+        }
+        if matches!(key, Value::Symbol(_)) {
+            let result = pairs.into_iter().find(|(candidate, _)| *candidate == key)
+                .map(|(_, value)| if membership { Value::Bool(true) } else { value })
+                .unwrap_or(default);
+            return crate::arrays::returning(self, result, destination);
         }
         if types.contains(Types::NIL) {
             return Ok(Some(Step::Refine { value: key, nil_test: true }));

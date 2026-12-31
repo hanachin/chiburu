@@ -788,6 +788,9 @@ class StringExportTest < Minitest::Test
           @cache = {}
         end
         def self.describe(part)
+          # A literal probe and a runtime probe see the same initialized
+          # table, even when the stored value itself is nil or false.
+          return "unexpected" if @entries.key?(:absent) || !@entries.key?(:b) || @entries[:a]
           key = part.word.to_sym
           text = @entries.key?(key) ? @entries[key].to_s : "-"
           head = TEMPLATE % text
