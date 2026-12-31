@@ -641,16 +641,20 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
     // A closed record may declare a dictionary at a specific key. A
     // later store of a fresh dictionary must use the same representation
     // as a constructor, including its key and child write contracts.
-    let child = if let (Value::Local(id), Some(end)) = (value, m.source_loop.as_ref()) {
+    let mut child = if let (Value::Local(id), Some(end)) = (value, m.source_loop.as_ref()) {
         hash_indexed(m, &hash, key).filter(|(types, _)| types.contains(Types::HASH)
             && *id >= end.first_local && !m.state.runtime_hashes.contains_key(id)
             && m.state.heap.get(id).is_some_and(|o| o.class == "Hash" && o.kind == "Hash"))
             .map(|(_, regions)| (*id, end.first_local, regions))
     } else { None };
+    let mut provisional = false;
     if child.is_none() {
         if let (Value::Local(id), Some(end)) = (value, m.source_loop.as_ref()) {
             if *id >= end.first_local && empty_collector(&m.state, *id) {
-                crate::arrays::objects::tree::Schema::include_record_store(m, &hash, key, Types::HASH)?;
+                if let Some(regions) = crate::arrays::objects::tree::Schema::discover_dictionary(m, &hash, key)? {
+                    child = Some((*id, end.first_local, regions));
+                    provisional = true;
+                }
             }
         }
     }
@@ -713,7 +717,9 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
         return Err(store_error(m, value, "iterator Hash values need shared collection lowering"));
     };
     let types = type_with_symbol(&stored).ok_or("shared Hash write needs a represented value")?;
-    if !types.subset(value_domain(&m.expressions.borrow(), &hash)) {
+    // A pending discovery invalidates the whole native body. Its replay
+    // must check both the parent store and every write through the child.
+    if !provisional && !types.subset(value_domain(&m.expressions.borrow(), &hash)) {
         // A Symbol entry can collect Strings while dynamic String keys
         // store text. Replay from the owner so preceding reads see that
         // distinction too, even when this store is inside an iterator.
@@ -750,7 +756,7 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
                 crate::heap_regions::Regions::writable_array(Types::OPTIONAL_BYTES));
         }
     }
-    let invalid_region = !rekey && partition.is_none() && {
+    let invalid_region = !provisional && !rekey && partition.is_none() && {
         let arena = m.expressions.borrow();
         arena.heap_regions(&hash).is_some_and(|regions| {
             let literal = indexed_key(&arena, key);

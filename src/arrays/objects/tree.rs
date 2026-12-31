@@ -681,17 +681,18 @@ impl Schema {
         let mut next = Self::from_layout(layout)?;
         merge_keys(&mut next.hash_fields, name, &Some(BTreeMap::from([(key, incoming)])));
         let Some(root) = shape.collector(&arena) else { return Ok(false) };
-        // A nested dictionary needs its header and element
-        // permissions before even a provisional read can run.
-        // Revisit the producer before materializing the child.
-        if incoming == Types::HASH {
-            return Err(Failure::NeedTreePromotion(root, Box::new(next)));
-        }
         // Continue only in a disposable discovery body. Every
         // successor is discarded and checked again under the
         // combined contract, including reads after this store.
         Discovery::propose(m, root, next)?;
         Ok(true)
+    }
+
+    // In a disposable body, follow the first assignment into the child
+    // so its required value layout can reach the same producer in one pass.
+    pub(crate) fn discover_dictionary(m: &Machine, hash: &Value, key: &Value) -> R<Option<Regions>> {
+        Ok(Self::include_record_store(m, hash, key, Types::HASH)?.then(||
+            Regions::decoded_tree(hash_domain(), Types::SYMBOL.union(Types::BYTES))))
     }
 
     // The first pass observes loop exits. An intermediate assignment may
@@ -1246,6 +1247,29 @@ mod tests {
         assert!(matches!(parent.finish(Ok(())), Err(Failure::NeedTreePromotion(..))));
         nested.0.borrow_mut().suspend(4, root, schema("@a")).unwrap();
         assert!(matches!(parent.finish::<()>(Err(Failure::Budget("halt".into()))), Err(Failure::Budget(_))));
+    }
+
+    #[test]
+    fn discovery_combines_a_new_dictionary_and_its_first_array_store() {
+        let root = Value::Dynamic { id: ExprId(3), types: Types::ARRAY };
+        let batch = Discovery::default();
+        let key = vec![255, b'x'];
+        let mut record = Schema {
+            class: Some("Node".into()),
+            fields: BTreeMap::from([("@record".into(), Types::HASH)]),
+            ..Schema::default()
+        };
+        let mut child = record.clone();
+        merge_keys(&mut record.hash_fields, "@record", &Some(BTreeMap::from([(key.clone(), Types::HASH)])));
+        child.collectors.entry("@record".into()).or_default().insert(key.clone());
+        batch.0.borrow_mut().suspend(4, root.clone(), Box::new(record)).unwrap();
+        let result = batch.finish::<()>(Err(Failure::NeedTreePromotion(root.clone(), Box::new(child))));
+        let Err(Failure::NeedTreePromotion(owner, merged)) = result else { panic!() };
+        assert_eq!(root, owner);
+        let layout = merged.into_contract().unwrap();
+        let (types, regions) = hash_regions(&layout, "@record").key(&key).unwrap();
+        assert!(types.contains(Types::HASH));
+        assert_eq!(regions, Regions::partitioned_collector());
     }
 
     #[test]
