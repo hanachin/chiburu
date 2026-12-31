@@ -38,6 +38,7 @@ pub enum Input {
     NestedHash(u64),
     Dictionary(u64),
     SymbolCell { id: u64, record: u64, path: Vec<String> },
+    FrozenInput(u64),
     DiscoverStores,
     PartitionedDictionary(ExprId),
     ObjectIndex { id: u64, rows: ExprId },
@@ -49,7 +50,7 @@ impl Input {
         match self {
             Self::Array(id) | Self::Cursor(id) | Self::NestedHash(id) | Self::Dictionary(id) => Some(*id),
             Self::ObjectIndex { id, .. } | Self::SymbolCell { id, .. } | Self::RowTable { root: Table::Local(id), .. } => Some(*id),
-            Self::PartitionedDictionary(_) | Self::RowTable { .. } | Self::DiscoverStores => None,
+            Self::FrozenInput(_) | Self::PartitionedDictionary(_) | Self::RowTable { .. } | Self::DiscoverStores => None,
         }
     }
 }
@@ -650,6 +651,7 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                 // must allocate it first. Rediscover younger inputs on replay
                 // rather than leaking child-local IDs to the parent.
                 let outer = inputs.iter().cloned().filter(|input| match input {
+                    Input::FrozenInput(_) => m.source_loop.is_some() || m.suspended_loop.is_some(),
                     Input::PartitionedDictionary(root) | Input::RowTable { root: Table::Published(root), .. } => !dictionaries.contains_key(root),
                     _ => m.source_loop.as_ref().map(|p| p.first_local).or(m.suspended_loop)
                         .zip(input.id()).is_some_and(|(first, id)| id < first),
@@ -720,6 +722,12 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                                 return Err("incompatible nested Hash write contracts".into());
                             }
                             arena.set_heap_regions(owner, Regions::partitioned_dictionary());
+                        }
+                        Input::FrozenInput(saved) => {
+                            let mut allocations = vec![];
+                            crate::projection_reads::collectors::published_array(m, saved, &mut allocations)?;
+                            if allocations.is_empty() { return Err("frozen Array already bound at loop entry".into()); }
+                            before.push(Action::Materialize { allocations });
                         }
                         Input::SymbolCell { id, record, path } => {
                             let allocations = crate::projection_reads::symbol_cells::prepare(m, id, record, &path)?;

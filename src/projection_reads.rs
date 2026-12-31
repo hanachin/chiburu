@@ -118,7 +118,7 @@ pub struct Demand {
     pub(crate) path: Path,
     pub(crate) writable: bool,
     pub(crate) dictionary: bool,
-    pub(crate) collector: Option<Box<crate::heap_regions::Regions>>,
+    pub(crate) storage: Option<collectors::Request>,
     pub(crate) domain: Option<crate::request_environment::Domain>,
     pub(crate) token: Rc<()>,
     // A scheduling hint for the owning activation only. It is not
@@ -174,7 +174,7 @@ impl PartialEq for Demand {
     fn eq(&self, other: &Self) -> bool {
         self.record == other.record && self.function == other.function
             && self.argument == other.argument && self.path == other.path && self.writable == other.writable && self.dictionary == other.dictionary && self.domain == other.domain
-            && self.collector == other.collector && Rc::ptr_eq(&self.token, &other.token)
+            && self.storage == other.storage && Rc::ptr_eq(&self.token, &other.token)
     }
 }
 
@@ -210,6 +210,7 @@ pub(crate) struct Graph {
     pub(crate) saved: Option<crate::recursive_methods::saved_fields::Frame>,
     // All roots use one index space, including aliases of self and cycles.
     argument_roots: Vec<(usize, usize)>,
+    frozen_inputs: BTreeMap<u64, usize>,
     objects: Vec<Object>,
     pub(crate) parameters: Vec<Kind>,
 }
@@ -474,7 +475,7 @@ impl Graph {
                 target = value;
             }
         }
-        Some((Self { objects, parameters, argument_roots, saved: None }, arguments))
+        Some((Self { objects, parameters, argument_roots, frozen_inputs: BTreeMap::new(), saved: None }, arguments))
     }
 
     pub(crate) fn integer_cells(&self) -> impl Iterator<Item = usize> + '_ {
@@ -494,7 +495,8 @@ impl Graph {
     ) -> bool {
         use crate::{expr::Types, hash_read_facts::Key, request_environment::Domain};
 
-        if self.saved != actual.saved || self.argument_roots != actual.argument_roots || self.parameters != actual.parameters || self.objects.len() != actual.objects.len() {
+        if self.saved != actual.saved || self.frozen_inputs != actual.frozen_inputs
+            || self.argument_roots != actual.argument_roots || self.parameters != actual.parameters || self.objects.len() != actual.objects.len() {
             return false;
         }
         for (formal, object) in self.objects.iter().zip(&actual.objects) {
@@ -535,7 +537,7 @@ impl Graph {
     }
 
     pub(crate) fn borrows_collection(&self) -> bool {
-        self.objects.iter().flat_map(|object| object.fields.values()).any(|field| {
+        !self.frozen_inputs.is_empty() || self.objects.iter().flat_map(|object| object.fields.values()).any(|field| {
             matches!(field, Some(Field::HashParameter(..)))
                 || matches!(field, Some(Field::Parameter(index)) if self.parameters[*index].collection())
         })
@@ -544,6 +546,11 @@ impl Graph {
     pub(crate) fn bind(
         &self, state: &mut State, record: u64, function: usize, arguments: &[Value],
     ) -> (Value, Formal) {
+        for (&saved, &slot) in &self.frozen_inputs {
+            let array = arguments[slot].clone();
+            state.frozen_arrays.insert(array.clone());
+            state.aliases.insert(Value::Saved(saved), array);
+        }
         let refs = self.objects.iter().map(|object| {
             let kind: &str = match &object.entries {
                 Some(Storage::Exact(data)) => &data.kind,
@@ -800,7 +807,7 @@ impl Formal {
         if !object.exact_collection || object.argument.is_some() || object.path.len() != 1 { return None; }
         Some(Failure::NeedProjection(Demand {
             record: self.record, function: self.function, argument: None, path: object.path.clone(),
-            dictionary: true, collector: None, writable: false, domain: None, token: self.token.clone(), following: Vec::new(), reader: None, siblings: Default::default(),
+            dictionary: true, storage: None, writable: false, domain: None, token: self.token.clone(), following: Vec::new(), reader: None, siblings: Default::default(),
         }))
     }
 
@@ -873,7 +880,7 @@ impl Formal {
         let mut path = object.path.clone();
         path.push(field.into());
         Failure::NeedProjection(Demand {
-            record: self.record, function: self.function, argument: object.argument, path, writable, dictionary: false, collector: None, domain, token: self.token.clone(), following: Vec::new(), reader: None, siblings: Default::default(),
+            record: self.record, function: self.function, argument: object.argument, path, writable, dictionary: false, storage: None, domain, token: self.token.clone(), following: Vec::new(), reader: None, siblings: Default::default(),
         })
     }
 

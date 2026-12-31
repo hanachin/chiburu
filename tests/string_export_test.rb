@@ -3183,6 +3183,8 @@ class StringExportTest < Minitest::Test
             if ch == ">"
               visit(child, @src.rest)
               @src.terminate
+            elsif ch == "!"
+              @settings[:tags] = DEFAULTS
             elsif ch == "-"
               @settings[:tags] = @src.rest.split(",")
               @src.terminate
@@ -3207,6 +3209,7 @@ class StringExportTest < Minitest::Test
       assert.equal(app.read(","), "");
       assert.equal(app.read("猫>7"), "int:7");
       assert.equal(app.read("猫>-9,8"), "9");
+      assert.equal(app.read("猫>!"), "first");
       assert.equal(app.read(">"), "first");
     JS
   end

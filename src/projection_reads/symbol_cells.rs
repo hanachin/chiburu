@@ -45,6 +45,7 @@ pub(crate) fn access(
         }
         let formal = m.native_frame.as_ref().and_then(|f| f.projection.as_ref()).map(|(formal, _)| formal);
         let value = m.resolve(value);
+        if let Some(outer) = super::collectors::frozen_input(m, &value) { return Err(outer); }
         let Some((pointer, domain)) = shared else {
             let domain = cells::collection_store_domain(m, &value)
                 .or_else(|| Domain::for_field(m, &value, &Value::Bool(true)))

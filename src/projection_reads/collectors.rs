@@ -4,6 +4,12 @@ use super::{Demand, field_value};
 use crate::{builtins::Failure, heap_regions::Regions, machine::Machine,
     runtime_hashes::{self, Allocation}, value::Value};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Request {
+    Hash(Box<Regions>),
+    FrozenArray(u64),
+}
+
 pub(crate) fn request(m: &Machine, target: &Value, contract: &Regions) -> Option<Failure> {
     let formal = &m.native_frame.as_ref()?.projection.as_ref()?.0;
     if !contract.symbol_collector() { return None; }
@@ -23,15 +29,22 @@ pub(crate) fn request(m: &Machine, target: &Value, contract: &Regions) -> Option
     if path.is_empty() { return None; }
     Some(Failure::NeedProjection(Demand {
         record: formal.record, function: formal.function, argument: None, path, writable: true,
-        dictionary: false, collector: Some(Box::new(contract.clone())), domain: None,
+        dictionary: false, storage: Some(Request::Hash(Box::new(contract.clone()))), domain: None,
         token: formal.token.clone(), following: vec![], reader: None, siblings: Default::default(),
     }))
 }
 
-pub(crate) fn prepare(m: &mut Machine, receiver: &Value, demand: Demand, pending: &mut Vec<Allocation>)
-    -> Result<(), Failure>
+pub(crate) fn prepare(m: &mut Machine, receiver: &Value, demand: Demand, pending: &mut Vec<Allocation>,
+    frozen: &mut std::collections::BTreeSet<u64>) -> Result<(), Failure>
 {
-    let contract = demand.collector.ok_or("missing projected Hash storage contract")?;
+    let contract = match demand.storage {
+        Some(Request::Hash(contract)) => contract,
+        Some(Request::FrozenArray(saved)) => {
+            if !frozen.insert(saved) { return Err("unresolved frozen Array parameter".into()); }
+            return Ok(());
+        }
+        None => return Err("missing storage demand".into()),
+    };
     let mut target = receiver;
     for name in &demand.path {
         target = field_value(m.state.object(target)?, name).ok_or("projected Hash owner is missing")?;
@@ -56,4 +69,85 @@ pub(crate) fn prepare(m: &mut Machine, receiver: &Value, demand: Demand, pending
         runtime_hashes::allocate_dictionary(m, id, *contract, pending)?;
     }
     Ok(())
+}
+
+// A frozen container can still hold mutable objects. If it escapes into
+// a shared cell, keep the caller's header even after replacing the cell.
+pub(crate) fn frozen_input(m: &Machine, value: &Value) -> Option<Failure> {
+    let formal = &m.native_frame.as_ref()?.projection.as_ref()?.0;
+    let saved = match value {
+        Value::Saved(id) => *id,
+        Value::Local(id) if m.state.frozen.contains(id)
+            && m.state.heap.get(id)?.kind == "Array" && !m.state.runtime_arrays.contains_key(id) => {
+            m.state.aliases.iter().find_map(|(key, alias)| match key {
+                Value::Saved(saved) if alias == value => Some(*saved),
+                _ => None,
+            })?
+        }
+        _ => return None,
+    };
+    let obj = m.world.objects.get(&saved)?;
+    if obj["kind"] != "Array" || obj["frozen"] != true { return None; }
+    Some(Failure::NeedProjection(Demand {
+        record: formal.record, function: formal.function, argument: None, path: vec![], writable: true,
+        dictionary: false, storage: Some(Request::FrozenArray(saved)), domain: None,
+        token: formal.token.clone(), following: vec![], reader: None, siblings: Default::default(),
+    }))
+}
+
+impl super::Formal {
+    pub(crate) fn frozen_inputs<'a>(&self, record: u64, graph: &'a super::Graph) -> impl Iterator<Item = u64> + 'a {
+        let same = self.record == record;
+        graph.frozen_inputs.keys().copied().filter(move |_| same)
+    }
+}
+
+impl super::Graph {
+    pub(crate) fn frozen_parameter(&self, index: usize) -> bool {
+        self.frozen_inputs.values().any(|&slot| slot == index)
+    }
+
+    pub(crate) fn borrow_frozen_array(&mut self, m: &mut Machine, saved: u64,
+        fields: &mut Vec<Value>, pending: &mut Vec<Allocation>) -> Result<(), Failure>
+    {
+        use crate::{expr::Types, recursive_methods::{Kind, projected_field}};
+        let pointer = published_array(m, saved, pending)?;
+        let Some((kind @ Kind::FreshHeap(Types::ARRAY, _), actual)) = projected_field(m, &pointer) else {
+            return Err("frozen Array input needs a represented layout".into());
+        };
+        self.frozen_inputs.insert(saved, self.parameters.len());
+        self.parameters.push(kind);
+        fields.push(actual);
+        Ok(())
+    }
+}
+
+pub(crate) fn published_array(m: &mut Machine, saved: u64, pending: &mut Vec<Allocation>)
+    -> Result<Value, Failure>
+{
+    use crate::expr::Types;
+    let value = m.resolve(&Value::Saved(saved));
+    if let Some(outer) = frozen_input(m, &value) { return Err(outer); }
+    let value = m.materialize(&value)?;
+    let pointer = match value {
+        Value::Local(id) if m.state.frozen.contains(&id) => {
+            if let Some(published) = m.state.runtime_arrays.get(&id) {
+                published.clone()
+            } else {
+                if m.source_loop.is_some() || m.suspended_loop.is_some() {
+                    return Err(Failure::NeedLoopInputs(vec![crate::source_while::Input::FrozenInput(saved)]));
+                }
+                if m.native_frame.is_some() {
+                    return Err("frozen Array requires a projected enclosing allocation".into());
+                }
+                let (pointer, allocations) = crate::fresh_result::share(m, &value)?
+                    .ok_or("frozen Array requires shared storage")?;
+                pending.extend(allocations);
+                pointer
+            }
+        }
+        Value::Dynamic { types: Types::ARRAY, .. } if m.state.frozen_arrays.contains(&value) => value,
+        _ => return Err("frozen input lost its original Array".into()),
+    };
+    Ok(pointer)
 }

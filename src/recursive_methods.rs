@@ -2173,6 +2173,7 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
         && m.state.object(&call.receiver).is_ok_and(|o| o.kind == "Instance");
     let mut reads = crate::projection_reads::ArgumentReads::new();
     let mut pending = Vec::new();
+    let mut frozen_inputs = BTreeSet::new();
     if projected && (
         m.source_loop.is_some() && m.stack.iter().any(|f| f.record.id == call.rid && f.receiver == call.receiver)
         || !m.suspended_methods.is_empty() && m.native_frame.as_ref().and_then(|f| f.projection.as_ref()).is_some_and(|(f, p)|
@@ -2217,6 +2218,11 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
         let saved = saved_fields::Frame::capture(m, call).or_else(|| saved_fields::Frame::inherit(m, call));
         let inherited = m.native_frame.as_ref().and_then(|f| f.projection.as_ref())
             .is_some_and(|(formal, _)| formal.is_root(&call.receiver));
+        // A recursive edge may be solved after this activation has left
+        // the stack. Forward the same constant inputs on that edge.
+        if let Some((formal, projection)) = m.native_frame.as_ref().and_then(|f| f.projection.as_ref()) {
+            frozen_inputs.extend(formal.frozen_inputs(call.rid, &projection.graph));
+        }
         if let Some(record) = m.records.get(&call.rid) {
             for row in record.instructions.iter().filter(|ins| ins.op == crate::opcode::Opcode::GetIvar) {
                 let field = &record.symbols[row.args[1] as usize];
@@ -2397,6 +2403,9 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
                 return Err(format!("recursive receiver needs represented fields {paths:?}").into());
             };
             graph.saved = saved.clone();
+            for &id in &frozen_inputs {
+                graph.borrow_frozen_array(m, id, &mut fields, &mut pending)?;
+            }
             if !cursors.is_empty() {
                 crate::string_scanner::forget_matches(m);
                 for (name, scanner) in &cursors { graph.add_cursor(m, name, scanner, &mut fields)?; }
@@ -2415,9 +2424,9 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
                 }
                 Ok(None) if !pending.is_empty() => return Err("cursor projection was not admitted".into()),
                 Err(Failure::NeedProjection(demand)) if demand.record == call.rid
-                    && demand.collector.is_some() && demand.function == m.recursive_methods.borrow().functions.len() =>
+                    && demand.storage.is_some() && demand.function == m.recursive_methods.borrow().functions.len() =>
                 {
-                    crate::projection_reads::collectors::prepare(m, &call.receiver, demand, &mut pending)?;
+                    crate::projection_reads::collectors::prepare(m, &call.receiver, demand, &mut pending, &mut frozen_inputs)?;
                 }
                 Err(Failure::NeedProjection(demand)) if demand.record == call.rid && demand.symbol_store() => {
                     let (id, writes) = crate::projection_reads::symbol_cells::learn(m, &call.receiver, demand)?;
@@ -4222,6 +4231,7 @@ fn analyze_body(
                     || matches!(k, Kind::FreshHeap(Types::HASH, region) if region.symbol_collector())))
             && projection.graph.parameters.iter().enumerate().all(|(index, k)| projection.graph.cursor_parameter(index)
                 || projection.graph.symbol_cell(index)
+                || projection.graph.frozen_parameter(index)
                 || projection.graph.shared_default(index) && matches!(k, Kind::Heap(Types::HASH, Some(types))
                     if types.subset(Types::OPTIONAL_BYTES.union(Types::BOOL).union(Types::INT)))
                 || matches!(k, Kind::TreeCollection(..) | Kind::RuntimeInstance(..) | Kind::ProjectedInt { .. } | Kind::Bool
