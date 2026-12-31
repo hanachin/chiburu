@@ -134,7 +134,13 @@ pub(crate) fn prepare(
         m.state = m.state.write(&reference, field, cells::cell(pointer.clone(), current.union(written)))?;
         return Ok(vec![]);
     }
-    let (initial, mut allocations) = cells::represented(m, &initial)?;
+    // A literal can still belong to the initialization snapshot. Bind it
+    // on the owning path so aliases keep the same mutable Ruby object.
+    let initial = m.materialize(&initial)?;
+    let (initial, mut allocations) = cells::represented(m, &initial).map_err(|failure| match failure {
+        Failure::Refusal(reason) => Failure::Refusal(format!("projected Hash {field}: {reason}")),
+        error => error,
+    })?;
     let present = Value::Bool(true);
     let seed = Domain::for_field(m, &initial, &present).ok_or("unrepresented projected Hash seed")?;
     let (binding, allocation) = cells::prepare_cell(m, &initial, present, seed.union(written));

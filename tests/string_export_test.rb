@@ -2844,8 +2844,9 @@ class StringExportTest < Minitest::Test
         end
       end
       class Reader
+        INITIAL = "start".freeze
         def initialize
-          @settings = {last: nil, all: [], active: true}
+          @settings = {last: INITIAL, all: [], active: true, mode: :initial}
           @stack = []
           @tree = @src = nil
         end
@@ -2858,6 +2859,8 @@ class StringExportTest < Minitest::Test
             if key == ">"
               parse(item, @src.rest)
               @src.terminate
+            elsif key == "!"
+              @settings[:mode] = :changed
             elsif key == "."
               @settings[:last] = nil
             else
@@ -2871,16 +2874,18 @@ class StringExportTest < Minitest::Test
         def describe(text)
           settings = @settings
           parse(Branch.new, text)
-          settings[:active] ? settings[:last].to_s : "disabled"
+          settings[:active] ? settings[:mode].to_s + "/" + settings[:last].to_s : "disabled"
         end
       end
       Chiburu.export(:convert) { |text| Reader.new.describe(text) }
     APP
-      assert.equal(app.convert(""), "");
-      assert.equal(app.convert("a>b>c"), "c");
-      assert.equal(app.convert("ab>猫"), "猫");
-      assert.equal(app.convert("a>"), "a");
-      assert.equal(app.convert("a>."), "");
+      assert.equal(app.convert(""), "initial/start");
+      assert.equal(app.convert("a>b>c"), "initial/c");
+      assert.equal(app.convert("ab>猫"), "initial/猫");
+      assert.equal(app.convert("a>"), "initial/a");
+      assert.equal(app.convert("a>."), "initial/");
+      assert.equal(app.convert("a>!"), "changed/a");
+      assert.equal(app.convert("!>b"), "changed/b");
     JS
   end
 

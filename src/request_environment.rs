@@ -57,7 +57,7 @@ impl Domain {
     }
 
     pub(crate) fn for_field(machine: &Machine, value: &Value, present: &Value) -> Option<Self> {
-        let types = crate::expr::types(value)?;
+        let types = crate::runtime_hashes::type_with_symbol(value)?;
         let arena = machine.expressions.borrow();
         let retyped = |types| match value {
             Value::Dynamic { id, .. } => Value::Dynamic { id: *id, types },
@@ -179,7 +179,7 @@ pub(crate) fn represented(
             return crate::runtime_hashes::native_value(machine, &value);
         }
     }
-    if crate::expr::types(&value).is_some_and(|types| !types.contains(crate::heap_regions::COLLECTIONS)
+    if crate::runtime_hashes::type_with_symbol(&value).is_some_and(|types| !types.contains(crate::heap_regions::COLLECTIONS)
         || crate::runtime_hashes::collection_origin(machine, &value))
     {
         return Ok((value, vec![]));

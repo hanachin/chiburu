@@ -1516,7 +1516,8 @@ fn replayable(m: &Machine, entry: &crate::state::State, action: &Action) -> bool
         // checked the domain and marked the stored reference as escaped.
         // This edge must not introduce an untracked allocation.
         Action::WriteBinding { value, tag: None, allocations, .. } if allocations.is_empty() =>
-            return expr::types(value).is_some_and(|ty| ty.subset(Types::INT.union(Types::BOOL).union(Types::OPTIONAL_BYTES))
+            return crate::runtime_hashes::type_with_symbol(value).is_some_and(|ty|
+                ty.subset(Types::INT.union(Types::BOOL).union(Types::OPTIONAL_BYTES).union(Types::SYMBOL))
                 || ty.subset(crate::heap_regions::COLLECTIONS) && crate::runtime_hashes::collection_origin(m, value)),
         // This call takes a row reference and has no hidden receiver
         // writeback. Its own projection has checked all receiver fields.

@@ -369,7 +369,7 @@ fn scalar(value: &Value) -> bool {
     expr::types(value).is_some_and(|types| types.subset(Types::OPTIONAL_BYTES))
 }
 
-fn type_with_symbol(value: &Value) -> Option<Types> {
+pub(crate) fn type_with_symbol(value: &Value) -> Option<Types> {
     if matches!(value, Value::Symbol(_)) { Some(Types::SYMBOL) } else { expr::types(value) }
 }
 
