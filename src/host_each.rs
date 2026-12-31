@@ -955,7 +955,13 @@ fn analyze_loop_with_storage(
     }
     child.effects.clear();
     child.counts = Default::default();
-    child.node_budget = 4096;
+    // A scheduled iterator suspends its enclosing source loop. Its
+    // callback has its own queue and latches, just like the loop body.
+    child.node_budget = if child.suspended_loop.is_some() {
+        m.node_budget.min(crate::source_while::BODY_LIMIT)
+    } else {
+        4096
+    };
     child.nested_analysis_visits = 0;
     child.array_callback_depth = child.array_callback_depth.checked_add(1)
         .ok_or("iterator analysis depth exceeds representation")?;
