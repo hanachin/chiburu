@@ -1800,6 +1800,22 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_integer_uniqueness_preserves_order_and_keeps_the_source
+    check(<<~'APP', 'convert', <<~'JS')
+      Chiburu.export(:convert) do |source|
+        input = source.split(",").map(&:to_i)
+        output = input.uniq
+        output.map(&:to_s).join("/") + "|" + input.length.to_s
+      end
+    APP
+      assert.equal(app.convert(""), "|0");
+      assert.equal(app.convert("3,2,3,1,3,2"), "3/2/1|6");
+      assert.equal(app.convert("-1,0,-1,63,64,0,63,64"), "-1/0/63/64|8");
+      assert.equal(app.convert("4294967296,0,4294967296,4294967297,1"), "4294967296/0/4294967297/1|5");
+      assert.equal(app.convert("64,75,86,64,86"), "64/75/86|5");
+    JS
+  end
+
   def test_tree_collector_publishes_the_split_array_in_a_hash_field
     check(<<~'APP', 'collect', <<~'JS')
       require "strscan"

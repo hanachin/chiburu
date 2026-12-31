@@ -29,3 +29,45 @@
   (call $array_copy_cells (local.get $out)(local.get $tail)
    (local.get $array)(i32.const 0)(local.get $offset))))
  (local.get $out))
+;; Integer keys compare by the full represented value, not box identity.
+;; Small nonnegative keys need no table. For all other keys use pointers to
+;; their original boxes, with zero denoting an empty slot.
+(func $array_uniq_integers (param $array i32)(result i32)
+ (local $size i32)(local $i i32)(local $out i32)(local $used i32)
+ (local $item i32)(local $key i64)(local $bits i64)(local $bit i64)
+ (local $table i32)(local $slots i32)(local $index i32)(local $old i32)
+ (local.set $array (call $array_dense (local.get $array)))
+ (local.set $size (i32.load offset=4 (local.get $array)))
+ (local.set $out (call $array_new (local.get $size)))
+ (block $done (loop $next
+  (br_if $done (i32.eq (local.get $i)(local.get $size)))
+  (local.set $item (call $array_item (local.get $array)(local.get $i)))
+  (local.set $i (i32.add (local.get $i)(i32.const 1)))
+  (local.set $key (i64.load offset=8 (local.get $item)))
+  (if (i64.lt_u (local.get $key)(i64.const 64))
+   (then
+    (local.set $bit (i64.shl (i64.const 1)(local.get $key)))
+    (br_if $next (i64.ne (i64.and (local.get $bits)(local.get $bit))(i64.const 0)))
+    (local.set $bits (i64.or (local.get $bits)(local.get $bit))))
+   (else
+    (if (i32.eqz (local.get $table))(then
+     (if (i32.gt_u (local.get $size)(i32.const 536870909))(then unreachable))
+     (local.set $slots (i32.add (i32.shl (local.get $size)(i32.const 1))(i32.const 1)))
+     (local.set $table (call $array_new (local.get $slots)))
+     (memory.fill (i32.add (local.get $table)(i32.const 8))(i32.const 0)
+      (i32.shl (local.get $slots)(i32.const 2)))))
+    (local.set $index (i32.rem_u
+     (i32.wrap_i64 (i64.xor (local.get $key)(i64.shr_u (local.get $key)(i64.const 32))))
+     (local.get $slots)))
+    (block $insert (loop $probe
+     (local.set $old (call $array_item (local.get $table)(local.get $index)))
+     (br_if $insert (i32.eqz (local.get $old)))
+     (br_if $next (i64.eq (local.get $key)(i64.load offset=8 (local.get $old))))
+     (local.set $index (i32.rem_u (i32.add (local.get $index)(i32.const 1))(local.get $slots)))
+     (br $probe)))
+    (call $array_put (local.get $table)(local.get $index)(local.get $item))))
+  (call $array_put (local.get $out)(local.get $used)(local.get $item))
+  (local.set $used (i32.add (local.get $used)(i32.const 1)))
+  (br $next)))
+ (i32.store offset=4 (local.get $out)(local.get $used))
+ (local.get $out))

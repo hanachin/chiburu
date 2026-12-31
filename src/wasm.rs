@@ -1402,6 +1402,10 @@ impl<'a> Emitter<'a> {
                         self.needs_array_transforms = true;
                         format!("(call $array_reverse {})", self.value(&array)?)
                     }
+                    ArrayEdit::UniqueIntegers => {
+                        self.needs_array_transforms = true;
+                        format!("(call $array_uniq_integers {})", self.value(&array)?)
+                    }
                     ArrayEdit::Rotate(count) => {
                         self.needs_array_transforms = true;
                         let count = match count.small() {

@@ -35,6 +35,7 @@ pub(crate) fn allocated_in_callback(arena: &expr::Expressions, scope: Option<cra
         if arena.scopes.get(id) != Some(&scope) { return false; }
         match arena.nodes.get(id.0 as usize) {
             Some(Expr::Snapshot { value: source, .. }) => value = source,
+            Some(Expr::ArrayEdit { edit, .. }) if matches!(edit.as_ref(), ArrayEdit::UniqueIntegers) => return true,
             Some(Expr::Split { .. } | Expr::SplitFields { .. } | Expr::ArrayCopy { .. }
                 | Expr::ArrayConcat { .. } | Expr::ArrayWindow { .. } | Expr::Iterate { .. }) => return true,
             _ => break,
@@ -48,7 +49,10 @@ pub(crate) fn local_mapping(arena: &expr::Expressions, scope: crate::ids::ExprId
         (key, value) else { return false };
     allocated_in_callback(arena, Some(scope), key) && (
         matches!(&arena.nodes[mapped.0 as usize], Expr::Iterate { array, .. } if array == key)
-        || (matches!(arena.nodes[id.0 as usize], Expr::Iterate { .. }) || arena.split_result(key).is_some())
+        || (matches!(arena.nodes[id.0 as usize], Expr::Iterate { .. })
+            || matches!(&arena.nodes[id.0 as usize],
+                Expr::ArrayEdit { edit, .. } if matches!(edit.as_ref(), ArrayEdit::UniqueIntegers))
+            || arena.split_result(key).is_some())
             && arena.scopes.get(mapped) == Some(&scope) && crate::array_facts::allocation(arena, value).is_some())
 }
 
@@ -76,6 +80,21 @@ pub(crate) fn rotation_count(m: &Machine, args: &[Value]) -> Result<Value, Failu
 fn transform(
     m: &mut Machine, array: &Value, name: &str, args: &[Value], destination: usize,
 ) -> Result<Option<Step>, Failure> {
+    if name == "uniq" && args.is_empty()
+        && (private_scalar(m, array) || matches!(m.expressions.borrow().ordered_result(array), Some(Expr::Iterate { .. })))
+        && m.expressions.borrow().element(array).is_some_and(|(items, _)| items == Types::INT)
+    {
+        // Blockless uniq preserves the first occurrence. Only bypass the
+        // Ruby traversal when equality and the seen-key operations are core.
+        for (owner, selector) in [("Integer", "eql?"), ("Integer", "hash"), ("Array", "each"),
+            ("Array", "<<"), ("Hash", "key?"), ("Hash", "[]=")] {
+            crate::dynamic::verify(m, owner, selector, false)?;
+        }
+        let result = m.expressions.borrow_mut().fresh(
+            Expr::ArrayEdit { array: array.clone(), edit: ArrayEdit::UniqueIntegers.into() }, Types::ARRAY,
+        );
+        return returning(m, result, destination);
+    }
     let reverse = match name {
         "reverse" | "reverse!" => true,
         "rotate" | "rotate!" => false,

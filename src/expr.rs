@@ -205,6 +205,7 @@ pub enum ArrayEdit {
     Pop,
     Reverse,
     Rotate(Value),
+    UniqueIntegers,
     Append(Value),
     Replace(Value),
     Set { index: Value, item: Value, may_gap: bool },
@@ -865,7 +866,7 @@ impl Expr {
             }
             Self::ArrayEdit { array, edit } => match edit.as_ref() {
                 ArrayEdit::Clear => {}
-                ArrayEdit::Pop | ArrayEdit::Reverse => visit(array),
+                ArrayEdit::Pop | ArrayEdit::Reverse | ArrayEdit::UniqueIntegers => visit(array),
                 ArrayEdit::Rotate(count) => {
                     visit(array);
                     visit(count);
@@ -1928,15 +1929,19 @@ impl Expressions {
 }
 
 impl Expressions {
-    pub(crate) fn split_result<'a>(&'a self, mut value: &'a Value) -> Option<&'a Expr> {
-        while let Value::Dynamic { id, .. } = value {
-            match self.nodes.get(id.0 as usize)? {
-                split @ (Expr::Split { .. } | Expr::SplitFields { .. }) => return Some(split),
-                Expr::Snapshot { value: source, .. } => value = source,
-                _ => return None,
-            }
+    pub(crate) fn split_result(&self, value: &Value) -> Option<&Expr> {
+        self.ordered_result(value).filter(|node| matches!(node, Expr::Split { .. } | Expr::SplitFields { .. }))
+    }
+
+    // A snapshot fixes execution order. Inspect the source to determine
+    // the shape, but keep using the snapshot in the generated code.
+    pub(crate) fn ordered_result(&self, value: &Value) -> Option<&Expr> {
+        let Value::Dynamic { id, .. } = value else { return None };
+        let mut node = self.nodes.get(id.0 as usize)?;
+        while let Expr::Snapshot { value: Value::Dynamic { id, .. }, .. } = node {
+            node = self.nodes.get(id.0 as usize)?;
         }
-        None
+        Some(node)
     }
 
     // The snapshot fixes execution order. Bounds and demand belong to
@@ -2208,7 +2213,7 @@ impl Expressions {
             Expr::ArrayCopy { value } | Expr::ArrayWindow { array: value, .. } => self.element_valid(value),
             Expr::ArrayEdit { array, edit } => match edit.as_ref() {
                 ArrayEdit::Clear => true,
-                ArrayEdit::Pop | ArrayEdit::Reverse | ArrayEdit::Rotate(_) =>
+                ArrayEdit::Pop | ArrayEdit::Reverse | ArrayEdit::UniqueIntegers | ArrayEdit::Rotate(_) =>
                     self.element_valid(array),
                 ArrayEdit::Append(values) => self.element_valid(array) && self.element_valid(values),
                 ArrayEdit::Replace(value) => self.element_valid(value),
@@ -2396,7 +2401,7 @@ impl Expressions {
             )),
             Expr::ArrayEdit { array, edit } => match edit.as_ref() {
                 ArrayEdit::Clear => Some((Types(0), None)),
-                ArrayEdit::Pop | ArrayEdit::Reverse | ArrayEdit::Rotate(_) => self.element(array),
+                ArrayEdit::Pop | ArrayEdit::Reverse | ArrayEdit::UniqueIntegers | ArrayEdit::Rotate(_) => self.element(array),
                 ArrayEdit::Append(values) => Some(join_element_types(self.element(array)?, self.element(values)?)),
                 ArrayEdit::Replace(value) => self.element(value),
                 ArrayEdit::Set { may_gap, item, .. } => {

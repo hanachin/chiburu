@@ -67,6 +67,11 @@ pub(crate) fn mapped_items(m: &Machine, value: &Value) -> Option<Types> {
     if m.state.frozen_arrays.contains(value) || arena.scopes.get(id).copied() != arena.scope {
         return None;
     }
+    if matches!(&arena.nodes[id.0 as usize],
+        Expr::ArrayEdit { edit, .. } if matches!(edit.as_ref(), expr::ArrayEdit::UniqueIntegers))
+    {
+        return Some(Types::INT);
+    }
     let Expr::Iterate { mode: expr::Iteration::Map | expr::Iteration::MapPrefix | expr::Iteration::MapLive(_),
         guard: None, body, .. } = &arena.nodes[id.0 as usize] else { return None; };
     let items = crate::runtime_hashes::type_with_symbol(body)?;

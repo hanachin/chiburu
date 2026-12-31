@@ -302,7 +302,7 @@ impl Slots {
                 use expr::ArrayEdit::*;
                 self.value(array)?;
                 match Rc::make_mut(edit) {
-                    Clear | Pop | Reverse => {}
+                    Clear | Pop | Reverse | UniqueIntegers => {}
                     Rotate(v) | Append(v) | Replace(v) => self.value(v)?,
                     Set { index, item, .. } => { self.value(index)?; self.value(item)?; }
                     Splice { start, count, replacement, .. } => {
