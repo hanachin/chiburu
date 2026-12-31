@@ -44,7 +44,7 @@ impl CopySite {
 // Only the fresh root can change its key set. Nested Hashes retain the
 // decoder's original key domain, including through a shallow copy.
 pub(crate) fn decoded_tree(m: &Machine, value: &Value, keys: Types) {
-    let mut regions = crate::heap_regions::Regions::decoded_tree(crate::json_host::VALUES, keys);
+    let mut regions = crate::heap_regions::Regions::wire_tree(keys);
     let mut arena = m.expressions.borrow_mut();
     if let (Some(frame), Value::Dynamic { id, .. }) = (m.stack.last(), value) {
         let site = CopySite { record: frame.record.id, pc: frame.pc, kind: CopyDomain::DecodedKeys };

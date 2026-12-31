@@ -62,7 +62,7 @@
 (func $runtime_shared_array_pop (param $array i32)(result i32)
  (local $old i32)(local $stack i32)
  (local.set $old (call $runtime_shared_array_last (local.get $array)))
- (local.set $stack (call $stack_pop (i32.load offset=8 (local.get $array))))
+ (local.set $stack (call $stack_pop (call $runtime_shared_array_stack (local.get $array))))
  (i32.store offset=8 (local.get $array)(local.get $stack))
  (i32.store offset=4 (local.get $array)(i32.load offset=4 (local.get $stack)))
  (local.get $old))
@@ -74,7 +74,7 @@
  (local.set $out (call $alloc (i32.const 12)))
  (i32.store (local.get $out)(i32.const 8))
  (i32.store offset=4 (local.get $out)(i32.load offset=4 (local.get $array)))
- (i32.store offset=8 (local.get $out)(i32.load offset=8 (local.get $array)))
+ (i32.store offset=8 (local.get $out)(call $runtime_shared_array_stack (local.get $array)))
  (local.get $out))
 
 ;; Read the entire original stack before replacing the header. This
@@ -83,8 +83,8 @@
  (local $stack i32)(local $items i32)(local $i i32)(local $count i32)
  (local.set $count (i32.load offset=4 (local.get $source)))
  (if (i32.eqz (local.get $count))(then (return)))
- (local.set $items (call $array_dense (i32.load offset=8 (local.get $source))))
- (local.set $stack (i32.load offset=8 (local.get $array)))
+ (local.set $stack (call $runtime_shared_array_stack (local.get $array)))
+ (local.set $items (call $array_dense (local.get $source)))
  (loop $append
   (local.set $stack (call $stack_push (local.get $stack)
    (call $array_item (local.get $items)(local.get $i))))
@@ -96,7 +96,7 @@
  (local $source i32)(local $count i32)(local $index i32)(local $tail i32)
  (local.set $count (i32.load offset=4 (local.get $array)))
  (if (i32.eqz (local.get $count))(then (return (i32.const 0))))
- (local.set $source (call $array_dense (i32.load offset=8 (local.get $array))))
+ (local.set $source (call $array_dense (call $runtime_shared_array_stack (local.get $array))))
  (local.set $tail (call $stack_empty))
  (local.set $index (i32.const 1))
  (block $done (loop $push
@@ -112,7 +112,7 @@
 ;; Replace one slot while retaining the shared header and the prior stack.
 (func $runtime_shared_array_set (param $array i32)(param $index i32)(param $item i32)
  (local $stack i32)(local $previous i32)(local $suffix i32)
- (local.set $stack (i32.load offset=8 (local.get $array)))
+ (local.set $stack (call $runtime_shared_array_stack (local.get $array)))
  (if (i32.ge_u (local.get $index)(i32.load offset=4 (local.get $stack)))
   (then (return)))
  (local.set $suffix (call $stack_empty))
@@ -137,7 +137,7 @@
 (func $runtime_shared_array_compact (param $array i32)(result i32)
  (local $original i32)(local $stack i32)(local $scan i32)(local $items i32)
  (local $i i32)(local $count i32)(local $item i32)
- (local.set $original (i32.load offset=8 (local.get $array)))
+ (local.set $original (call $runtime_shared_array_stack (local.get $array)))
  (local.set $scan (local.get $original))
  (block $done (loop $scan_next
   (br_if $done (i32.eqz (i32.load offset=4 (local.get $scan))))

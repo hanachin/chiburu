@@ -17,7 +17,7 @@
 (func $runtime_shared_array_join (param $array i32)(param $separator i32)(result i32)
  (local $count i32)(local $index i32)(local $item i32)(local $length i32)
  (local $mode i32)(local $first i32)(local $total i64)(local $out i32)(local $at i32)
- (local.set $array (call $array_dense (i32.load offset=8 (local.get $array))))
+ (local.set $array (call $array_dense (local.get $array)))
  (local.set $count (i32.load offset=4 (local.get $array)))
  (local.set $first (i32.const -1))
  (block $measured (loop $measure

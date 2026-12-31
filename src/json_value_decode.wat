@@ -25,7 +25,9 @@
   (local.set $ok)(local.set $p)(local.set $size)
   (br_if $bad (i32.or (i32.eqz (local.get $ok))(i32.gt_u (local.get $size)(i32.const 4096))))
   (local.set $out (if (result i32) (i32.eq (local.get $tag)(i32.const 6))
-   (then (call $array_new (local.get $size))) (else (call $runtime_hash_new))))
+   ;; A decoded Array may become a shared stack on its first edit.
+   ;; Even an empty Array needs one word for the future stack pointer.
+   (then (call $array_new (i32.or (local.get $size)(i32.eqz (local.get $size))))) (else (call $runtime_hash_new))))
   (block $done (loop $next
    (br_if $done (i32.eq (local.get $i)(local.get $size)))
    (if (i32.eq (local.get $tag)(i32.const 7))(then

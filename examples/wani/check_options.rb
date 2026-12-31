@@ -9,6 +9,8 @@ $LOAD_PATH.unshift(*paths)
 require 'kramdown'
 
 cases = {
+  link_defs: ["home: [url]", "home: [url, title]", "home: [雪]\nref: [u, v]", "home: []",
+              "home: [a, b, c]", "home: text", "home: [", "{}"],
   smart_quotes: ["lsquo,rsquo,ldquo,rdquo", "1,2,3,4", "lt,0x2019,quot,34", "雪,012,08,1_2",
                  "a,b,c", "1,2,3,4,5", "a,,c,d", ""],
   typographic_symbols: ["hellip: . . .", "hellip: foo\ndash: abc", "hellip: 雪", "foo: ...",
@@ -29,6 +31,7 @@ cases.each do |name, inputs|
   oracle = inputs.map do |source|
     value = Kramdown::Options.parse(name, source)
     value = value[:hellip] if name == :typographic_symbols
+    value = JSON.generate(value) if name == :link_defs
     value = JSON.generate(value[:item]) if name == :syntax_highlighter_opts
     value = value[0].to_s + "|" + value[1].to_s if name == :gfm_quirks
     value = value.map(&:to_s).join(",") if [:smart_quotes, :toc_levels].include?(name)
@@ -40,6 +43,7 @@ cases.each do |name, inputs|
   Dir.mktmpdir('wani-options') do |dir|
     file = File.join(dir, 'options.rb')
     result = case name
+             when :link_defs then 'JSON.generate(value)'
              when :typographic_symbols then 'value[:hellip].to_s'
              when :syntax_highlighter_opts then 'JSON.generate(value[:item])'
              when :smart_quotes, :toc_levels then 'value.map(&:to_s).join(",")'

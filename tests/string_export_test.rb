@@ -413,6 +413,29 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_decoded_arrays_keep_aliases_across_empty_and_nonempty_pushes
+    check(<<~'APP', 'append', <<~'JS')
+      require 'json'
+      Chiburu.export(:append) do |text|
+        root = JSON.parse(text)
+        if Hash === root
+          items = root["items"]
+          if Array === items
+            items << nil
+            items << 3
+          end
+        end
+        JSON.generate(root)
+      end
+    APP
+      for (const items of [[], ["猫"], [false, null, {}, [1, "雪"]], [1, 2, 3, 4, 5]]) {
+        const text = JSON.stringify({items, other: [77]});
+        assert.deepEqual(JSON.parse(app.append(text)), {items: [...items, null, 3], other: [77]});
+      }
+      assert.equal(app.append('{}'), '{}');
+    JS
+  end
+
   def test_move_mixed_decoded_values_while_changing_hash_keys
     check(<<~'APP', 'rename', <<~'JS')
       require 'json'

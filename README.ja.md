@@ -94,7 +94,7 @@ ruby examples/wani/check_codeblock.rb /path/to/wani/lib /path/to/kramdown/lib /p
 
 [属性リストの差分テスト](examples/wani/check_attributes.rb)では、CRuby と Wasm の両方で Kramdown の `parse_attribute_list` を呼び出します。属性の重複や引用符のエスケープを含む入力で、ID、クラス、タイトル、参照リストを比較します。
 
-[オプションの差分テスト](examples/wani/check_options.rb)では、Kramdown の `Options.parse` の戻り値と不正な入力の例外処理を CRuby と比較します。`typographic_symbols` と `syntax_highlighter_opts` の YAML、`footnote_nr` の整数表記、`smart_quotes` の実体参照名とコードポイントの混在、`toc_levels` の重複を含むリストと範囲が対象です。GFM のライブラリパスも渡すと、カンマ区切りの `gfm_quirks` を Symbol に変換する処理も検査します。
+[オプションの差分テスト](examples/wani/check_options.rb)では、Kramdown の `Options.parse` の戻り値と不正な入力の例外処理を CRuby と比較します。`typographic_symbols`、`syntax_highlighter_opts`、`link_defs` の YAML（URL だけの場合にタイトルとして `nil` を補う処理を含む）、`footnote_nr` の整数表記、`smart_quotes` の実体参照名とコードポイントの混在、`toc_levels` の重複を含むリストと範囲が対象です。GFM のライブラリパスも渡すと、カンマ区切りの `gfm_quirks` を Symbol に変換する処理も検査します。
 
 ```sh
 ruby examples/wani/check_list_line.rb /path/to/kramdown/lib /path/to/rexml/lib

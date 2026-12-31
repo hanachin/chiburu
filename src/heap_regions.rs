@@ -170,6 +170,17 @@ impl Regions {
         Self::wide(Domains { levels: [layer; TRACKED_DEPTH], deeper: layer })
     }
 
+    // The host transfers a fresh value tree. Appending any scalar from
+    // the wire domain preserves the shape at every depth. Appending
+    // another container could introduce a cycle or a foreign alias.
+    pub(crate) fn wire_tree(keys: Types) -> Self {
+        let mut tree = Self::decoded_tree(crate::json_host::VALUES, keys);
+        for layer in tree.whole.levels.iter_mut().chain([&mut tree.whole.deeper]) {
+            layer.array_writes = layer.hash_writes;
+        }
+        tree
+    }
+
     // A fresh target may have no entries until the callback runs. Keep
     // the contract of the stored reference intact, including child writes.
     // Reject an input whose shape cannot survive the bounded depth.
@@ -654,6 +665,21 @@ mod tests {
         assert!(!table.accepts_hash_store(None, Types::INT, None));
         assert!(Regions::collector(Types::SYMBOL, Types::ARRAY, None).is_none());
         assert!(Regions::collector(Types::SYMBOL, Types::HASH, Some(&Regions::partitioned_collector())).is_none());
+    }
+
+    #[test]
+    fn only_fresh_wire_arrays_accept_scalar_appends_at_every_depth() {
+        let mut tree = Regions::wire_tree(Types::BYTES);
+        for _ in 0..12 {
+            assert!(tree.accepts_array_push(Types::NIL, None));
+            assert!(tree.accepts_array_push(Types::INT.union(Types::BYTES), None));
+            assert!(!tree.accepts_array_push(Types::SYMBOL, None));
+            assert!(!tree.accepts_array_push(Types::HASH, Some(&tree)));
+            assert!(!tree.accepts_array_push(Types::ARRAY, Some(&tree)));
+            tree = tree.tail();
+        }
+        assert!(!Regions::decoded_tree(crate::json_host::VALUES, Types::BYTES)
+            .accepts_array_push(Types::NIL, None));
     }
 
     #[test]
