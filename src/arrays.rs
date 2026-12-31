@@ -2784,6 +2784,38 @@ pub(crate) fn captured_array(m: &Machine, block: &Value) -> R<Option<u64>> {
     captured_collection(m, block, "Array")
 }
 
+// A captured destination written with the two block arguments can be
+// represented before visiting an expensive predicate. Follow moves only
+// up to the first store. The ordinary store and effect checks still run.
+pub(crate) fn captured_pair_target(m: &Machine, block: &Value) -> R<Option<u64>> {
+    captured_collection_where(m, block, "Hash", |record, pc| {
+        let load = &record.instructions[pc];
+        let &[base, _, _] = load.args.as_ref() else { return false; };
+        // Keep uncertain targets on demand-driven discovery. In particular
+        // do not pre-bind a capture also accessed through another slot use.
+        if base <= 2 || record.instructions.iter().enumerate().any(|(at, ins)| {
+            if at == pc || ins.op == Opcode::Enter { return false; }
+            if matches!(ins.op, Opcode::GetUpvar | Opcode::SetUpvar)
+                && ins.args.get(1..) == Some(&load.args[1..]) { return true; }
+            let (_, writes) = crate::frame_liveness::operands(ins, record.nregs);
+            writes.bit(1) || writes.bit(2)
+        }) { return false; }
+        let mut key = false;
+        let mut value = false;
+        for next in &record.instructions[pc + 1..] {
+            match (&next.op, next.args.as_ref()) {
+                (Opcode::Move, [dst, src]) if *dst > 2 && *dst != base => {
+                    if *dst == base + 1 { key = *src == 1; }
+                    if *dst == base + 2 { value = *src == 2; }
+                }
+                (Opcode::SetIndex, [slot]) => return *slot == base && key && value,
+                _ => break,
+            }
+        }
+        false
+    })
+}
+
 fn passes_capture(record: &crate::flow::Record, pc: usize) -> bool {
     let Some(&slot) = record.instructions[pc].args.first() else { return false };
     for next in &record.instructions[pc + 1..] {

@@ -463,6 +463,19 @@ pub(crate) fn analyze_hash(
         m, hash.clone(), block, target, Types::ARRAY, None, false,
         receiver.clone(), method, destination, Input::Local, Default::default(),
     );
+    if method == "Hash#each" {
+        let shape = m.expressions.borrow().heap_regions(&hash)
+            .filter(|r| r.keyed_domain(Types::SYMBOL).is_some()).cloned();
+        if let Some(shape) = shape.filter(|r| *r == crate::heap_regions::Regions::partitioned_collector()) {
+            if let Some(id) = crate::arrays::captured_pair_target(m, block).ok().flatten().filter(|id|
+                crate::runtime_hashes::empty_collector(&m.state, *id)
+                    && m.iterator_local_start.is_none_or(|start| *id >= start)
+                    && m.source_loop.as_ref().is_none_or(|outer| *id >= outer.first_local))
+            {
+                return analyze(m, Some((id, Some(Box::new(shape)))));
+            }
+        }
+    }
     with_hash_collector(m, receiver, &hash, analyze)
 }
 
