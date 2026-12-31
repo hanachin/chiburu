@@ -1226,11 +1226,18 @@ impl Machine {
                         && self.state.object(&receiver).is_ok_and(|o| o.kind == "StringScanner"))
                 && self.world.lookup(&self.world.owner(&receiver, &self.state)?, name, implicit, true, false, None)?.is_none();
             let borrowed = !source_callback && !pattern_input && args.iter().any(|value| projected.contains(value));
+            // Source class methods can forward an ordinary projected instance.
+            // Keep its original identity and field checks through construction.
+            // A partial collection cannot be observed through this path.
+            let class_helper = borrowed && shared_projection && block == Value::Nil && keywords.is_empty()
+                && matches!(receiver, Value::Class(_))
+                && args.iter().filter(|v| projected.contains(v)).all(|v|
+                    projected.borrowed_operand(v) && crate::projection_reads::instance(&self.state, v));
             let forward = borrowed && shared_projection && block == Value::Nil && keywords.is_empty()
                 // A recursive activation can lend its projected objects to
                 // a source helper on self. Keep the helper in this projection:
                 // missing fields demand their original paths on self or an argument.
-                && (projection.object_inputs || projection.graph.saved.is_some()
+                && (class_helper || projection.object_inputs || projection.graph.saved.is_some()
                     && implicit && projected.is_root(&receiver)
                     && args.iter().all(|v| !projected.contains(v) || projected.borrowed_operand(v)))
                 && (projected.contains(&receiver) || crate::projection_reads::instance(&self.state, &receiver)
@@ -1310,7 +1317,8 @@ impl Machine {
                         // made from the block.
                         let constructor = !forward && implicit && local_block && keywords.is_empty()
                             && matches!(name, "proc" | "lambda");
-                        let target = self.world.lookup(&owner, name, implicit, conversion || constructor, false, None)?;
+                        let source_constructor = class_helper && name == "new";
+                        let target = self.world.lookup(&owner, name, implicit, conversion || constructor || source_constructor, false, None)?;
                         if target.is_none() && !forward && block == Value::Nil && !matches!(name, "string=" | "concat" | "<<")
                             && self.state.object(&receiver).is_ok_and(|obj| obj.kind == "StringScanner")
                         {
@@ -1328,6 +1336,17 @@ impl Machine {
                             if let Some(step) = crate::proc_support::send(
                                 self, &receiver, &owner, name, &args, &block, implicit, destination,
                             )? { return Ok(step); }
+                        } else if source_constructor {
+                            let Value::Class(target) = &receiver else { unreachable!() };
+                            crate::saved_instance::plain_layout(&self.world, target, "Instance")?;
+                            let Some((rid, init, entry)) = self.world.lookup(target, "initialize", true, true, false, None)? else {
+                                return Err("borrowed constructor needs a source initializer".into());
+                            };
+                            if !init.is_null() || self.world.snapshot["core_methods"][&entry].as_u64() == Some(rid) {
+                                return Err("borrowed constructor needs a source initializer".into());
+                            }
+                            if let Some(c) = &mut self.contracts { c.intrinsic(&mut self.world, &owner, name, implicit)?; }
+                            return self.construct(target, name, args, block, keywords, destination);
                         } else if conversion {
                             if let Some(step) = crate::conversions::send(
                                 self, &owner, name, &args, &keywords, implicit, destination,

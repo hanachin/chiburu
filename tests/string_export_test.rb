@@ -4029,6 +4029,92 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_projected_argument_passes_through_a_source_constructor
+    app = projected_formatter("Labels.new(text)", "@labels.a + @labels.b + @labels.c")
+    check(app, 'visit', <<~'JS')
+      assert.equal(app.visit(""), "");
+      assert.equal(app.visit("+"), "++:+!");
+      assert.equal(app.visit("ab"), "abab:ab!");
+      assert.equal(app.visit("雪"), "雪雪:雪!");
+    JS
+  end
+
+  def test_projection_cannot_lend_an_incomplete_hash_to_a_constructor
+    app = projected_formatter('{a: text, b: "b"}', '@labels.keys.map(&:to_s).join(",")')
+    error = assert_raises(RackRelease::BuildFailed) do
+      build(app) { flunk 'enumerated an incomplete projected Hash' }
+    end
+    assert_includes error.message, 'native binding receiver escapes its projection'
+  end
+
+  def projected_formatter(labels, render)
+    <<~APP
+      require 'strscan'
+      class Tree
+        attr_reader :children
+        def initialize
+          @children = []
+        end
+      end
+      class Labels
+        attr_reader :a, :b, :c
+        def initialize(text)
+          @a = text
+          @b = text + ":"
+          @c = text + "!"
+        end
+      end
+      class Formatter
+        def self.render(labels)
+          new(labels).render
+        end
+
+        def initialize(labels)
+          @labels = labels
+        end
+
+        def render
+          #{render}
+        end
+      end
+      class Walker
+        def initialize(text)
+          @stack = []
+          @trace = false
+          @diagnostic = ->(s) { raise s }
+          @current = nil
+          @prefix = ""
+          @labels = #{labels}
+        end
+        def visit(node, prefix)
+          @diagnostic.call(prefix) if @trace
+          @stack.push([@current, @prefix])
+          @current, @prefix = node, prefix
+          child = @current.children.last
+          text = child ? visit(child, prefix + ".") : Formatter.render(@labels)
+          @current, @prefix = *@stack.pop
+          text
+        end
+      end
+      Chiburu.export(:visit) do |text|
+        roots = []
+        scan = StringScanner.new(text)
+        until scan.eos?
+          n = Tree.new
+          roots << n
+          if scan.getch == "+"
+            c = Tree.new
+            n.children << c
+            c.children << Tree.new
+          end
+        end
+        node = roots.last
+        node ? Walker.new(text).visit(node, "x") : ""
+      end
+    APP
+  end
+  private :projected_formatter
+
   def test_recursive_helper_reads_consecutive_receiver_fields
     check(<<~'APP', 'visit', <<~'JS')
       require 'strscan'
