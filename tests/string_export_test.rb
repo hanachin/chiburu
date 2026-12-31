@@ -31,6 +31,97 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_outer_loop_owns_the_symbol_index_written_in_a_nested_callback
+    check(<<~'APP', 'lookup', <<~'JS')
+      require 'json'
+      require 'strscan'
+      Chiburu.export(:lookup) do |text|
+        input = JSON.parse(text)
+        index = {}
+        if Hash === input
+          sequence = input["order"]
+          if String === sequence
+            scan = StringScanner.new(sequence)
+            until scan.eos?
+              mode = scan.getch
+              input.each do |key, value|
+                if String === key && Hash === value
+                  if mode == "x"
+                    index[key.to_sym] = value
+                  else
+                    index[key.to_sym] = false
+                  end
+                end
+              end
+            end
+          end
+        end
+        item = index[:key]
+        Hash === item ? "hash" : item.nil? ? "absent" : "false"
+      end
+    APP
+      assert.equal(app.lookup('{"order":"","key":{}}'), 'absent');
+      assert.equal(app.lookup('{"order":"xy","key":{}}'), 'false');
+      assert.equal(app.lookup('{"order":"yx","key":{}}'), 'hash');
+      assert.equal(app.lookup('{"order":"xx","other":{}}'), 'absent');
+    JS
+  end
+
+  def test_symbol_accumulator_rechecks_all_arms_when_store_types_differ
+    check(<<~'APP', 'lookup', <<~'JS')
+      require 'json'
+      Chiburu.export(:lookup) do |text|
+        input = JSON.parse(text)
+        index = {}
+        if Hash === input
+          input.each do |key, value|
+            if String === key
+              if Hash === value
+                index[key.to_sym] = value
+              else
+                index[key.to_sym] = false
+              end
+            end
+          end
+        end
+        item = index[:x]
+        Hash === item ? "hash" : item.nil? ? "absent" : "false"
+      end
+    APP
+      assert.equal(app.lookup('{}'), 'absent');
+      assert.equal(app.lookup('{"x":{},"a":1}'), 'hash');
+      assert.equal(app.lookup('{"x":null,"a":{}}'), 'false');
+      assert.equal(app.lookup('{"a":false,"x":{}}'), 'hash');
+    JS
+  end
+
+  def test_hash_iterator_learns_a_symbol_index_and_keeps_the_stored_hash
+    check(<<~'APP', 'index', <<~'JS')
+      require 'json'
+      Chiburu.export(:index) do |text|
+        source = JSON.parse(text)
+        result = {}
+        if Hash === source
+          source.each do |key, item|
+            if String === key && Hash === item
+              result[key.to_sym] = item
+            end
+          end
+          original = source["x"]
+          original["name"] = "x" if Hash === original
+        end
+        item = result[:x]
+        name = item && item["name"]
+        String === name ? name : "-"
+      end
+    APP
+      assert.equal(app.index('{}'), '-');
+      assert.equal(app.index('{"a":{}}'), '-');
+      assert.equal(app.index('{"x":{},"y":{}}'), 'x');
+      assert.equal(app.index('{"x":null}'), '-');
+    JS
+  end
+
   def test_decoded_hash_key_changes_preserve_aliases_and_prior_key_snapshots
     check(<<~'APP', 'rename', <<~'JS')
       require 'json'

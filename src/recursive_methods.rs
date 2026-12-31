@@ -1283,7 +1283,7 @@ fn heap_argument(m: &mut Machine, value: &Value) -> Result<(Kind, Value, Vec<All
         {
             // Materialize a captured Hash once at the loop boundary. A
             // per-iteration promotion would replace the caller's identity.
-            return Err(Failure::NeedHashPromotion(*id));
+            return Err(Failure::NeedHashPromotion(*id, None));
         }
     }
     if let Some(domains) = m.expressions.borrow().heap_regions(value) {
@@ -3112,7 +3112,7 @@ fn invoke_with_encoding(
     };
     if needs_build && !attempt.as_ref().is_some_and(|(_, start, _)| retry::restore(m, id, *start)) {
         if let Err(error) = build(m, id) {
-            if matches!(error, Failure::NeedTreePromotion(..) | Failure::NeedArrayPromotion(_) | Failure::NeedLoopInputs(_) | Failure::NeedHashPromotion(_)) {
+            if matches!(error, Failure::NeedTreePromotion(..) | Failure::NeedArrayPromotion(_) | Failure::NeedLoopInputs(_) | Failure::NeedHashPromotion(..)) {
                 // The enclosing loop may retry with a broader layout without
                 // restarting this pass. Discard the unfinished call graph.
                 m.recursive_methods.borrow_mut().functions.truncate(id);

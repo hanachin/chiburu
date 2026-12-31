@@ -1448,7 +1448,7 @@ fn drain_queue(
                     domains.collect(error)?;
                     break;
                 }
-                Err(error @ (Failure::DiscoveryBranches(_) | Failure::Budget(_) | Failure::SharedArrayDomain | Failure::NeedSharedStringWrites | Failure::NeedSharedStringRetags | Failure::NeedSharedCollectionFreeze | Failure::NeedSharedSavedArray(_) | Failure::NeedSharedSavedHash(..) | Failure::NeedHashCopyDomain | Failure::NeedHashPromotion(_) | Failure::NeedArrayPromotion(_) | Failure::NeedLoopInputs(_) | Failure::NeedNativeBoundary(_) | Failure::NeedProjection(_))) => return Err(error),
+                Err(error @ (Failure::DiscoveryBranches(_) | Failure::Budget(_) | Failure::SharedArrayDomain | Failure::NeedSharedStringWrites | Failure::NeedSharedStringRetags | Failure::NeedSharedCollectionFreeze | Failure::NeedSharedSavedArray(_) | Failure::NeedSharedSavedHash(..) | Failure::NeedHashCopyDomain | Failure::NeedHashPromotion(..) | Failure::NeedArrayPromotion(_) | Failure::NeedLoopInputs(_) | Failure::NeedNativeBoundary(_) | Failure::NeedProjection(_))) => return Err(error),
                 Err(Failure::Refusal(e)) => {
                     // A completed callback can be rejected by the caller's
                     // projection check. Account for that work on failure too.

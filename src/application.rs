@@ -724,9 +724,9 @@ mod callback_recursion_tests {
                     hints.callback_inputs.set(inputs);
                     hints.producer_sites.set(producers);
                 }
-                Err(Failure::NeedHashPromotion(3))
+                Err(Failure::NeedHashPromotion(3, None))
             });
-            assert!(matches!(result, Err(Failure::NeedHashPromotion(3))));
+            assert!(matches!(result, Err(Failure::NeedHashPromotion(3, None))));
             assert_eq!(calls, 1 + usize::from(callbacks + resumed + inputs + producers > 0));
         }
     }

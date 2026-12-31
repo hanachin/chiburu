@@ -540,6 +540,7 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
     let scope = m.expressions.borrow().scope;
     let mut state = m.state.clone();
     let mut before = Vec::new();
+    let mut collectors = std::collections::BTreeMap::<u64, Value>::new();
     let mut header_fields = crate::arrays::objects::field_versions::Versions::default();
     let mut new_trees = std::collections::BTreeSet::new();
     let mut dictionaries = std::collections::BTreeMap::new();
@@ -742,7 +743,28 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                 state = m.state.clone();
                 continue;
             }
-            Err(Failure::NeedHashPromotion(id)) if crate::runtime_hashes::nested::candidate(m, &state, id)
+            Err(Failure::NeedHashPromotion(id, Some(contract))) if collectors.contains_key(&id) => {
+                // Only the preheader that created this reference can revise
+                // its region. Keep the identity and recheck the entire body.
+                let hash = &collectors[&id];
+                let mut arena = m.expressions.borrow_mut();
+                let old = crate::runtime_hashes::value_domain(&arena, hash);
+                if !contract.whole.values(Types::HASH).is_some_and(|new| old != new && old.subset(new)) {
+                    return Err("loop Hash collector did not widen".into());
+                }
+                arena.set_heap_regions(hash, *contract);
+                continue;
+            }
+            Err(Failure::NeedHashPromotion(id, Some(contract))) if crate::runtime_hashes::empty_collector(&state, id)
+                && m.source_loop.as_ref().is_none_or(|parent| id >= parent.first_local) =>
+            {
+                m.state = state.clone();
+                before.push(crate::runtime_hashes::collector(m, id, *contract)?);
+                collectors.insert(id, m.state.runtime_hashes[&id].clone());
+                state = m.state.clone();
+                continue;
+            }
+            Err(Failure::NeedHashPromotion(id, None)) if crate::runtime_hashes::nested::candidate(m, &state, id)
                 && m.source_loop.as_ref().is_none_or(|parent| id >= parent.first_local) =>
             {
                 m.state = state.clone();
@@ -750,7 +772,7 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                 state = m.state.clone();
                 continue;
             }
-            Err(Failure::NeedHashPromotion(id)) if (crate::runtime_hashes::empty_collector(&state, id)
+            Err(Failure::NeedHashPromotion(id, None)) if (crate::runtime_hashes::empty_collector(&state, id)
                 || crate::runtime_hashes::callback_collector(&state, id)) && !state.frozen.contains(&id) =>
             {
                 m.state = state.clone();

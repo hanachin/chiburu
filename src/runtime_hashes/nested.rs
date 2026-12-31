@@ -119,7 +119,7 @@ pub(crate) fn send(m: &mut Machine, receiver: &Value, name: &str, args: &[Value]
     if let (Value::Local(id), "[]", [key @ (Value::Local(_) | Value::Saved(_))]) = (receiver, name, args) {
         if plain && candidate(m, &m.state, *id) && m.world.owner(key, &m.state)? == "Regexp" {
             if m.source_loop.as_ref().is_some_and(|stop| *id < stop.first_local) {
-                return Err(Failure::NeedHashPromotion(*id));
+                return Err(Failure::NeedHashPromotion(*id, None));
             }
             // A loop may be discovered at its first backedge. When the
             // first lookup has already run, keep that prefix on the same

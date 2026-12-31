@@ -196,7 +196,9 @@ pub enum Action {
 pub(crate) fn value_domain(arena: &Expressions, hash: &Value) -> Types {
     let Value::Dynamic { id, types } = hash else { return Types::OPTIONAL_BYTES };
     if matches!(arena.nodes[id.0 as usize], Expr::EachHash { .. })
-        || arena.heap_regions(hash).is_some_and(|r| r.columns().is_some())
+        || arena.heap_regions(hash).is_some_and(|r| r.columns().is_some()
+            || matches!(arena.nodes[id.0 as usize], Expr::CollectionSlot { .. })
+                && r.whole.levels[0].hash_key_types() == Types::SYMBOL)
     {
         if let Some(values) = arena.heap_regions(hash).and_then(|regions| regions.whole.values(Types::HASH)) {
             return values;
@@ -242,8 +244,12 @@ fn local_default(m: &Machine, receiver: &Value) -> Option<Value> {
 }
 
 pub(crate) fn dictionary(m: &mut Machine, id: u64) -> Result<Action, Failure> {
+    collector(m, id, crate::heap_regions::Regions::dictionary())
+}
+
+pub(crate) fn collector(m: &mut Machine, id: u64, regions: crate::heap_regions::Regions) -> Result<Action, Failure> {
     let mut allocations = Vec::new();
-    allocate_dictionary(m, id, crate::heap_regions::Regions::dictionary(), &mut allocations)?;
+    allocate_dictionary(m, id, regions, &mut allocations)?;
     Ok(Action::Materialize { allocations })
 }
 
@@ -554,7 +560,25 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
     check_frozen(m, &hash, "Hash")?;
     native_write_target(m, &hash)?;
     verify_key(m, key)?;
-    check_key_store(m, &hash, type_with_symbol(key).unwrap())?;
+    let keys = type_with_symbol(key).unwrap();
+    check_key_store(m, &hash, keys)?;
+    let owner = receiver.local().ok().or(m.iterator_append_target);
+    if let Some(id) = owner.filter(|id| m.state.runtime_hashes.get(id) == Some(&hash)) {
+        let arena = m.expressions.borrow();
+        if let Some(region) = arena.heap_regions(&hash).filter(|r| r.whole.levels[0].hash_key_types() == Types::SYMBOL) {
+            let incoming = m.resolve(value);
+            if let Some(extra) = type_with_symbol(&incoming) {
+                let previous = value_domain(&arena, &hash);
+                if !extra.subset(previous) {
+                    let prior = previous.contains(crate::heap_regions::COLLECTIONS).then(|| region.tail());
+                    let children = prior.as_ref().or_else(|| arena.heap_regions(&incoming));
+                    if let Some(next) = crate::heap_regions::Regions::collector(keys, previous.union(extra), children) {
+                        return Err(Failure::NeedHashPromotion(id, Some(Box::new(next))));
+                    }
+                }
+            }
+        }
+    }
     let current_key = if let Some((source, parameter)) = &m.iterator_hash_source {
         let arena = m.expressions.borrow();
         let is_current = |value: &Value| arena.hash_pair_origin(value, 0) == Some(*parameter);
@@ -2162,7 +2186,21 @@ fn discover_iterator_target(m: &Machine, receiver: &Value, name: &str, args: &[V
                 {
                     return Err("iterator cannot promote this Hash write target".into());
                 }
-                return Err(Failure::NeedHashPromotion(*id));
+                let contract = if let ([key, item], true) = (args, empty_collector(&m.state, *id)) {
+                    // The callback may be the first observation of the
+                    // destination. A Symbol key does not inherit the String
+                    // key domain (or the value type) of the source table.
+                    type_with_symbol(key).filter(|ty| *ty == Types::SYMBOL).and_then(|keys| {
+                        let item = m.resolve(item);
+                        let values = type_with_symbol(&item)?;
+                        if !values.subset(Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL)
+                            .union(Types::SYMBOL).union(crate::heap_regions::COLLECTIONS))
+                        { return None; }
+                        let arena = m.expressions.borrow();
+                        crate::heap_regions::Regions::collector(keys, values, arena.heap_regions(&item))
+                    })
+                } else { None };
+                return Err(Failure::NeedHashPromotion(*id, contract.map(Box::new)));
             }
         }
     }
@@ -2380,7 +2418,7 @@ pub(crate) fn send(
                         || callback_collector(&m.state, *id) && scalar(&args[1]))
                     {
                         mutable(m, receiver)?;
-                        return Err(Failure::NeedHashPromotion(*id));
+                        return Err(Failure::NeedHashPromotion(*id, None));
                     }
                 }
             }

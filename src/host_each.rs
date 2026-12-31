@@ -459,32 +459,37 @@ pub(crate) fn analyze_hash(
     if !matches!(block, Value::Block { strict: false, .. }) {
         return Err("runtime Hash iterator requires a local block".into());
     }
-    let analyze = |m: &mut Machine, target| analyze_loop(
+    let analyze = |m: &mut Machine, target| analyze_loop_with_storage(
         m, hash.clone(), block, target, Types::ARRAY, None, false,
-        receiver.clone(), method, destination,
+        receiver.clone(), method, destination, Input::Local, Default::default(),
     );
     with_hash_collector(m, receiver, &hash, analyze)
 }
 
+type Target = (u64, Option<Box<crate::heap_regions::Regions>>);
+
 fn with_hash_collector(
     m: &mut Machine, receiver: &Value, source: &Value,
-    analyze: impl Fn(&mut Machine, Option<u64>) -> R<Step>,
+    analyze: impl Fn(&mut Machine, Option<Target>) -> R<Step>,
 ) -> R<Step> {
     let first = m.expressions.borrow().nodes.len();
     let functions = m.recursive_methods.borrow().functions.len();
     let string_facts = m.heap_strings.borrow().clone();
     match analyze(m, None) {
-        Err(Failure::NeedHashPromotion(id)) => {
+        Err(Failure::NeedHashPromotion(id, contract)) => {
             m.recursive_methods.borrow_mut().functions.truncate(functions);
             m.expressions.borrow_mut().truncate(first);
             *m.heap_strings.borrow_mut() = string_facts;
             crate::load_hints::inputs::heap_rollback();
+            if contract.is_some() && m.source_loop.as_ref().is_some_and(|outer| id < outer.first_local) {
+                return Err(Failure::NeedHashPromotion(id, contract));
+            }
             if m.iterator_local_start.is_some_and(|start| id < start) {
                 // Allocate the header outside the outermost iteration that
                 // can see this local. Nested callbacks must update the same
                 // table, including across zero trips of either iterator.
                 if crate::runtime_hashes::empty_collector(&m.state, id) {
-                    return Err(Failure::NeedHashPromotion(id));
+                    return Err(Failure::NeedHashPromotion(id, contract));
                 }
                 return Err("nested Hash iteration needs a collector local to its enclosing block".into());
             }
@@ -494,9 +499,27 @@ fn with_hash_collector(
                 || (receiver.local().is_err() && existing.is_some()) {
                 return Err("runtime Hash iteration may modify its source".into());
             }
-            match analyze(m, Some(id)) {
-                Err(Failure::NeedHashPromotion(_)) => Err("runtime Hash iteration needs multiple write targets".into()),
-                result => result,
+            // Revisit just this iterator, including reads before the store.
+            // Each retry adds at least one tag, so the sequence is finite.
+            let mut contract = contract;
+            loop {
+                let before = m.heap_strings.borrow().clone();
+                let prior = contract.as_ref().and_then(|r| r.whole.values(Types::HASH));
+                match analyze(m, Some((id, contract))) {
+                    Err(Failure::NeedHashPromotion(target, Some(next))) if id == target
+                        && prior.zip(next.whole.values(Types::HASH))
+                            .is_some_and(|(old, new)| old != new && old.subset(new)) =>
+                    {
+                        m.recursive_methods.borrow_mut().functions.truncate(functions);
+                        m.expressions.borrow_mut().truncate(first);
+                        *m.heap_strings.borrow_mut() = before;
+                        crate::load_hints::inputs::heap_rollback();
+                        contract = Some(next);
+                    }
+                    Err(Failure::NeedHashPromotion(..)) =>
+                        return Err("runtime Hash iteration needs multiple write targets".into()),
+                    result => return result,
+                }
             }
         }
         result => result,
@@ -536,7 +559,7 @@ pub(crate) fn yield_pairs(
         "Array#each", destination, Input::YieldPairs, Default::default(),
     );
     let step = if target.is_some() {
-        analyze(m, target)?
+        analyze(m, target.map(|id| (id, None)))?
     } else {
         with_hash_collector(m, &pairs, &pairs, analyze)?
     };
@@ -666,7 +689,7 @@ fn analyze_loop(
     method: &str,
     destination: usize,
 ) -> R<Step> {
-    analyze_loop_with_storage(m, array, block, target, input_type, encoding, valid,
+    analyze_loop_with_storage(m, array, block, target.map(|id| (id, None)), input_type, encoding, valid,
         result, method, destination, Input::Local, Default::default())
 }
 
@@ -754,10 +777,11 @@ fn writes_symbol_array(record: &crate::flow::Record) -> bool {
 }
 
 fn analyze_loop_with_storage(
-    m: &mut Machine, array: Value, block: &Value, target: Option<u64>, input_type: Types,
+    m: &mut Machine, array: Value, block: &Value, collector: Option<Target>, input_type: Types,
     encoding: Option<Encoding>, valid: bool, result: Value, method: &str, destination: usize,
     input: Input, mut carry: carry::Carry,
 ) -> R<Step> {
+    let target = collector.as_ref().map(|(id, _)| *id);
     let shared_array_input = input != Input::Local;
     let hash_input = matches!(method, "Hash#each" | "Hash#each_key" | "Hash#each_value");
     let reverse = shared_array_input && method == "Array#reverse_each";
@@ -916,13 +940,13 @@ fn analyze_loop_with_storage(
             let key = arena.apply(expr::PureOp::ArrayAt, vec![pair.clone(), Value::int(0)], types);
             child.state.frozen_bytes.insert(key);
         }
+        // Block argument destructuring interns this same positional
+        // read. Both forms must retain a nested value's write contract.
+        let item = arena.apply(expr::PureOp::ArrayAt, vec![pair.clone(), Value::int(1)], values);
+        arena.inherit_heap_regions(&array, &item);
         let argument = match method {
             "Hash#each_key" => arena.apply(expr::PureOp::ArrayAt, vec![pair, Value::int(0)], keys),
-            "Hash#each_value" => {
-                let value = arena.apply(expr::PureOp::ArrayAt, vec![pair, Value::int(1)], values);
-                arena.inherit_heap_regions(&array, &value);
-                value
-            }
+            "Hash#each_value" => item,
             _ => pair,
         };
         (parameter, argument)
@@ -935,6 +959,10 @@ fn analyze_loop_with_storage(
         heap_strings::annotate(&mut arena, &argument, Slot::Array);
     }
     child.iterator_hash_source = hash_input.then(|| (array.clone(), parameter));
+    let contract = collector.as_ref().and_then(|(_, hint)| hint.as_deref());
+    if contract.is_some() && !matches!(&initializer, Some(HashInitializer::New(pairs)) if pairs.is_empty()) {
+        return Err("typed iterator target requires a fresh empty Hash".into());
+    }
     let hash_value = initializer.as_ref().map(|initializer| {
         let mut arena = m.expressions.borrow_mut();
         let values = match initializer {
@@ -943,7 +971,8 @@ fn analyze_loop_with_storage(
             HashInitializer::NewIndifferent(_) => input_values
                 .filter(|types| types.subset(Types::OPTIONAL_BYTES))
                 .unwrap_or(crate::runtime_hashes::INDIFFERENT_VALUE),
-            HashInitializer::New(_) => input_values.unwrap_or(Types::OPTIONAL_BYTES),
+            HashInitializer::New(_) => contract.and_then(|r| r.whole.values(Types::HASH))
+                .or(input_values).unwrap_or(Types::OPTIONAL_BYTES),
         };
         let types = match initializer {
             HashInitializer::NewIndifferent(_) => Types::INDIFFERENT_HASH,
@@ -953,7 +982,9 @@ fn analyze_loop_with_storage(
         };
         let fresh = !matches!(initializer, HashInitializer::Existing(_));
         let value = arena.fresh(Expr::EachHash { event: parameter, values: Some(values), fresh }, types);
-        if !hash_input && matches!(initializer, HashInitializer::New(pairs) if pairs.is_empty())
+        if let Some(regions) = contract {
+            arena.set_heap_regions(&value, regions.clone());
+        } else if !hash_input && matches!(initializer, HashInitializer::New(pairs) if pairs.is_empty())
             && writes_symbol_array(&m.records[&rid])
         {
             // Try a split domain for an empty collector. All writes, even
@@ -1072,7 +1103,7 @@ fn analyze_loop_with_storage(
                 // this block. Publish its empty prefix even on zero trips.
                 let prepared = Changes::tree(id, *schema).prepare(m)?;
                 carry.add_storage(prepared);
-                return analyze_loop_with_storage(m, array, block, target, input_type, encoding,
+                return analyze_loop_with_storage(m, array, block, collector, input_type, encoding,
                     valid, result, method, destination, input, carry);
             }
             result => result?,
@@ -1090,7 +1121,7 @@ fn analyze_loop_with_storage(
                 } else if !changes.extend_collections(m, &mut carry)? {
                     return Err("callback collector has no stable caller storage".into());
                 }
-                return analyze_loop_with_storage(m, array, block, target, input_type, encoding,
+                return analyze_loop_with_storage(m, array, block, collector, input_type, encoding,
                     valid, result, method, destination, input, carry);
             }
         }
@@ -1122,7 +1153,7 @@ fn analyze_loop_with_storage(
             if replaced {
                 m.nested_analysis_visits += plan.instruction_visits;
                 m.state = m.state.write(&block_self, name, Value::Record(UNREADABLE_FIELD.into(), Rc::default()))?;
-                return analyze_loop_with_storage(m, array, block, target, input_type, encoding,
+                return analyze_loop_with_storage(m, array, block, collector, input_type, encoding,
                     valid, result, method, destination, input, carry);
             }
         }

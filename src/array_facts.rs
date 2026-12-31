@@ -184,7 +184,7 @@ pub(crate) fn returned_shape(
             }
             HashOrigin::Live(roots) if roots.iter().all(|root| match root {
                 Root::Allocation(event) | Root::NativeReturn(event) => *event as usize >= first_expression,
-                Root::Collector(_) => false,
+                Root::Collector(_) | Root::Decoded => false,
             }) => {
                 *origin = HashOrigin::Fresh;
                 true

@@ -207,6 +207,10 @@ pub(crate) enum Root {
     Allocation(u32),
     NativeReturn(u32),
     Collector(ExprId),
+    // The host transfers a value tree. Its decoder constructs new Ruby
+    // containers and cannot return a reference to a local allocation.
+    // Deliberately treat all such replies as potentially aliasing.
+    Decoded,
 }
 
 #[derive(Debug)]
@@ -303,7 +307,7 @@ impl Provenance {
             if !origins.iter().all(|root| match root {
                 Root::Allocation(event) => self.allocations.contains(event),
                 Root::NativeReturn(event) => self.calls.contains(event),
-                Root::Collector(_) => false,
+                Root::Collector(_) | Root::Decoded => false,
             }) {
                 return None;
             }
@@ -311,6 +315,9 @@ impl Provenance {
             return Some(());
         }
         match arena.nodes.get(id.0 as usize)? {
+            Expr::HostSlot { kind: crate::host::Scalar::JsonValue(_) | crate::host::Scalar::JsonSymbolized, .. } => {
+                roots.insert(Root::Decoded);
+            }
             Expr::CollectionSlot { event, .. } if self.allocations.contains(event) => {
                 roots.insert(Root::Allocation(*event));
             }
@@ -423,6 +430,23 @@ mod tests {
         iteration.array = as_hash(&items[0]);
         iteration.nodes = vec![write(other)];
         assert!(prove(&iteration, &machine.expressions.borrow(), &[], &Provenance::collect(&nodes)).is_err());
+    }
+
+    #[test]
+    fn decoded_trees_are_disjoint_from_local_allocations_but_not_from_each_other() {
+        let mut arena = Expressions::default();
+        let source = arena.fresh(Expr::HostSlot {
+            event: 0, slot: 0, kind: crate::host::Scalar::JsonValue(0),
+        }, Types::HASH);
+        let reply = arena.fresh(Expr::HostSlot {
+            event: 1, slot: 0, kind: crate::host::Scalar::JsonSymbolized,
+        }, Types::HASH);
+        let local = arena.fresh(Expr::CollectionSlot { event: 2, values: None }, Types::HASH);
+        let mut provenance = Provenance::default();
+        provenance.allocations.insert(2);
+        let source = provenance.roots(&arena, &source, 32).unwrap();
+        assert!(!source.is_disjoint(&provenance.roots(&arena, &reply, 32).unwrap()));
+        assert!(source.is_disjoint(&provenance.roots(&arena, &local, 32).unwrap()));
     }
 
     #[test]

@@ -16,7 +16,7 @@ pub enum Failure {
     NeedSharedSavedArray(u64),
     NeedSharedSavedHash(u64, Box<crate::runtime_hashes::snapshot::Layout>),
     NeedHashCopyDomain,
-    NeedHashPromotion(u64),
+    NeedHashPromotion(u64, Option<Box<crate::heap_regions::Regions>>),
     NeedArrayPromotion(u64),
     NeedLoopInputs(Vec<crate::source_while::Input>),
     NeedTreePromotion(Value, Box<crate::arrays::objects::tree::Schema>),

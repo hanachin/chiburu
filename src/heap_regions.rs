@@ -86,7 +86,7 @@ pub(crate) const INDEX_LIMIT: usize = 16;
 /// A bounded summary of allocation edges. Keep the exact prefix separately
 /// so reads through different child allocations do not share one schema.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Regions {
+pub struct Regions {
     pub(crate) whole: Domains,
     prefix: Option<Rc<[Indexed]>>,
     // A String-key table can retain the same positional proof for
@@ -156,6 +156,21 @@ impl Regions {
         let layer = Layer { arrays: values.0, hashes: values.0, hash_keys: keys.0,
             hash_writes: values.0 & !COLLECTIONS.0, ..Layer::default() };
         Self::wide(Domains { levels: [layer; TRACKED_DEPTH], deeper: layer })
+    }
+
+    // A fresh target may have no entries until the callback runs. Keep
+    // the contract of the stored reference intact, including child writes.
+    // Reject an input whose shape cannot survive the bounded depth.
+    pub(crate) fn collector(keys: Types, values: Types, children: Option<&Self>) -> Option<Self> {
+        let mut result = Self::writable_hash(values.union(Types::NIL));
+        result.whole.levels[0].hash_keys = keys.0;
+        if values.contains(COLLECTIONS) {
+            let child = children?;
+            result.whole.levels[1..].copy_from_slice(&child.whole.levels[..TRACKED_DEPTH - 1]);
+            result.whole.deeper = child.whole.deeper;
+            if result.tail() != *child { return None; }
+        }
+        Some(result)
     }
 
     pub(crate) fn shared_scalar_array() -> Self {
@@ -401,6 +416,11 @@ impl Regions {
         if types == Types::HASH && self.is_dictionary() || types == Types::ARRAY && self.columns.is_some() {
             return children == Some(&self.tail());
         }
+        if self.keys.is_none() && types.contains(COLLECTIONS)
+            && types.subset(self.whole.writes(Types::HASH))
+        {
+            return children == Some(&self.tail());
+        }
         // A write with an unknown key can add an entry absent from the key
         // schema. Preserve its completeness so shallow merge can reuse it.
         !types.contains(COLLECTIONS) && types.subset(self.whole.writes(Types::HASH))
@@ -516,6 +536,23 @@ mod tests {
         assert!(!a.join(&b).accepts_string_row(ExprId(6), None));
         assert_eq!(a.join(&b).capture_floor(), None);
         assert_eq!(a.tail().capture_floor(), None);
+    }
+
+    #[test]
+    fn callback_target_preserves_the_child_write_contract() {
+        let values = Types::INT.union(Types::HASH).union(Types::NIL);
+        let child = Regions::decoded_tree(values, Types::BYTES);
+        let mut symbolized = child.clone();
+        symbolized.whole.levels[0].hash_keys |= Types::SYMBOL.0;
+        let table = Regions::collector(Types::SYMBOL, Types::HASH, Some(&symbolized)).unwrap();
+        assert_eq!(table.whole.levels[0].hash_key_types(), Types::SYMBOL);
+        assert_eq!(table.tail(), symbolized);
+        assert!(table.accepts_hash_store(None, Types::HASH, Some(&symbolized)));
+        assert!(!table.accepts_hash_store(None, Types::HASH, Some(&child)));
+        assert!(!table.accepts_hash_store(None, Types::HASH, None));
+        assert!(!table.accepts_hash_store(None, Types::INT, None));
+        assert!(Regions::collector(Types::SYMBOL, Types::ARRAY, None).is_none());
+        assert!(Regions::collector(Types::SYMBOL, Types::HASH, Some(&Regions::partitioned_collector())).is_none());
     }
 
     #[test]
