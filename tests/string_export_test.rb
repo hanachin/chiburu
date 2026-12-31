@@ -5,6 +5,63 @@ require 'tmpdir'
 require_relative '../validation/rack_release'
 
 class StringExportTest < Minitest::Test
+  def test_strict_integer_conversion_reads_once_and_preserves_ruby_failures
+    check(<<~'APP', 'convert', <<~'JS')
+      Chiburu.export(:convert) do |source|
+        number = Integer(source)
+        source.replace("0")
+        number.to_s
+      rescue ArgumentError
+        "invalid"
+      rescue RangeError
+        "overflow"
+      end
+    APP
+      for (const [input, expected] of [
+        ["42", "42"], [" +0D1_2\t", "12"], ["\n-0xFf ", "-255"],
+        ["0b10_01", "9"], ["0O77", "63"], ["012", "10"], ["-0", "0"],
+        ["1152921504606846975", "1152921504606846975"],
+        ["-1152921504606846976", "-1152921504606846976"],
+        ["1152921504606846976", "overflow"], ["-1152921504606846977", "overflow"],
+        ["9".repeat(1000), "overflow"], ["9".repeat(1000) + "x", "invalid"]
+      ]) assert.equal(app.convert(input), expected, input);
+      for (const input of ["", " ", "+", "08", "12x", "0o", "0x_F", "_1", "1_", "1__2", "a", "12\0", "２"]) {
+        assert.equal(app.convert(input), "invalid", input);
+      }
+    JS
+  end
+
+  def test_explicit_integer_radix_requires_the_entire_input
+    check(<<~'APP', 'convert', <<~'JS')
+      Chiburu.export(:convert) do |source|
+        Integer(source, 16).to_s
+      rescue ArgumentError
+        "invalid"
+      end
+    APP
+      assert.equal(app.convert('  -f_F '), '-255');
+      assert.equal(app.convert('0Xff'), '255');
+      assert.equal(app.convert('010'), '16');
+      assert.equal(app.convert('fg'), 'invalid');
+    JS
+  end
+
+  def test_negative_integer_radix_is_a_default_for_unprefixed_digits
+    check(<<~'APP', 'convert', <<~'JS')
+      Chiburu.export(:convert) do |source|
+        Integer(source, -16).to_s
+      rescue ArgumentError
+        "invalid"
+      end
+    APP
+      assert.equal(app.convert('12'), '18');
+      assert.equal(app.convert('077'), '63');
+      assert.equal(app.convert('0b10'), '2');
+      assert.equal(app.convert('0d9'), '9');
+      assert.equal(app.convert('08'), 'invalid');
+    JS
+  end
+
   def test_store_singleton_texts_while_rewriting_a_runtime_dictionary
     check(<<~'APP', 'normalize', <<~'JS')
       require 'json'

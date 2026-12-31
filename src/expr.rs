@@ -136,6 +136,7 @@ pub enum PureOp {
     UnicodeCase { upper: bool },
     Reverse,
     IntegerParse,
+    StrictInteger(i8),
     ExactDecimal,
     ValidEncoding,
     AsciiOnly,

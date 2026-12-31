@@ -225,6 +225,7 @@ pub(crate) struct Emitter<'a> {
     collection_array_hash_domains: BTreeSet<u16>,
     needs_string_edits: bool,
     needs_integer_limits: bool,
+    needs_strict_integer: bool,
     needs_checked_join: bool,
     needs_concat_encoding: bool,
     needs_string_encoding_error: bool,
@@ -390,6 +391,7 @@ impl<'a> Emitter<'a> {
             collection_array_hash_domains: BTreeSet::new(),
             needs_string_edits: false,
             needs_integer_limits: false,
+            needs_strict_integer: false,
             needs_checked_join: false,
             needs_concat_encoding: false,
             needs_string_encoding_error: false,
@@ -2094,6 +2096,10 @@ impl<'a> Emitter<'a> {
                     PureOp::Int61Fits => {
                         self.needs_integer_limits = true;
                         format!("(call $bool (call $int61_fits (i64.load offset=8 {a})))")
+                    }
+                    PureOp::StrictInteger(radix) => {
+                        self.needs_strict_integer = true;
+                        format!("(call $strict_integer {a} (i32.const {radix}))")
                     }
                     PureOp::ExactDecimal => {
                         format!("(call $integer (call $decimal_compare_value {a}))")
@@ -4605,6 +4611,7 @@ fn lower_with_facts<'a>(
  {byte_comparison}{string_search}{string_edits}{string_hash}
  {collection_integer_hash}{collection_array_hash}
  {integer_limits}
+ {strict_integer}
  {base64_codec}{binary_integer_codec}
  {checked_join}
  {concat_encoding}
@@ -4651,6 +4658,7 @@ fn lower_with_facts<'a>(
         } else {
             Code::new()
         },
+        strict_integer = if e.needs_strict_integer { include_str!("strict_integer.wat") } else { Code::new() },
         integer_limits = if e.needs_integer_limits {
             include_str!("integer_limits.wat")
         } else {

@@ -81,6 +81,10 @@ The [compatibility checks](../validation/js-strings/check.mjs) pass the same inp
 
 Static AOT can compile interpolated regular expressions when the pattern and its options are known during analysis. For example, given `LOWER = /[a-z]+/`, the expression `/\A#{LOWER}\.test\z/i` matches `a.TEST` and rejects `A.test`. The nested pattern keeps its own case sensitivity. A pattern supplied by the request cannot be precompiled.
 
+### Integer strings
+
+`Integer(text)` and `Integer(text, base)` accept runtime strings when the base is known at compile time. The conversion checks the entire string, including any radix prefix, digit separators and surrounding ASCII whitespace. Invalid input raises `ArgumentError`. A valid number outside the signed 61-bit runtime range raises `RangeError`. Error messages may differ from CRuby.
+
 ### HTML escaping
 
 Ruby 4 ships Ruby implementations in `erb/util.rb` and `cgi/escape.rb` for environments without their optional C extensions. Chiburu raises `LoadError` at these two standard library import sites so it can compile the libraries' own Ruby implementations. Direct application requires and project files with the same feature names keep their usual resolution.

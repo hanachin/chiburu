@@ -49,7 +49,24 @@ pub(crate) fn send(
         "Array" => to_array(m, value)?,
         "Hash" => to_hash(m, value)?,
         "String" => to_string(m, value)?,
-        "Integer" => to_integer(m, value, argv.get(1))?,
+        "Integer" => {
+            let radix = integer_radix(m, argv.get(1))?;
+            if expr::types(&value) == Some(Types::BYTES) && m.expressions.borrow().literal_bytes(&value).is_none() {
+                if matches!(radix, 0 | 10) && decimal_spelling(m, &value) {
+                    // A prefix of a known int61 spelling cannot increase its magnitude.
+                    m.expressions.borrow_mut().apply(expr::PureOp::ExactDecimal, vec![value], Types::INT)
+                } else {
+                    if radix == 1 || radix > 36 {
+                        return Err(error("ArgumentError", &format!("illegal radix {radix}")));
+                    }
+                    // Negative bases still auto-detect a leading zero. All other
+                    // inputs with a default radix beyond 36 are invalid.
+                    return parse_integer(m, value, radix.max(-37) as i8, destination);
+                }
+            } else {
+                to_integer(m, value, radix)?
+            }
+        }
         "Float" => to_float(m, value)?,
         _ => unreachable!("checked conversion selector"),
     };
@@ -193,8 +210,33 @@ pub(crate) fn decimal_spelling(m: &Machine, value: &Value) -> bool {
     proven(&m.expressions.borrow(), value, &mut 64)
 }
 
-fn to_integer(m: &mut Machine, value: Value, base: Option<&Value>) -> R<Value> {
-    let radix = match base {
+// Evaluate once, before any later mutation of the source. Keep the two
+// failure tags internal to the send and use the ordinary Ruby unwind path.
+fn parse_integer(m: &mut Machine, source: Value, radix: i8, destination: usize) -> R<Option<Step>> {
+    use crate::expr::PureOp;
+    let raw = m.expressions.borrow_mut().fresh(expr::Expr::Apply {
+        op: PureOp::StrictInteger(radix), args: vec![source],
+    }, Types::INT.union(Types::BOOL).union(Types::NIL));
+    let (saved, action) = crate::predicate_values::snapshot(m, raw)?;
+    let Value::Dynamic { id, .. } = saved else { unreachable!() };
+    let mut arena = m.expressions.borrow_mut();
+    let test = arena.apply(PureOp::Truth, vec![saved.clone()], Types::BOOL);
+    let invalid = arena.apply(PureOp::IsNil, vec![saved], Types::BOOL);
+    let status = arena.select(invalid, Value::int(1), Value::int(2))?;
+    let error = crate::exception_union::Alternatives::errors(status, vec![
+        Value::error_with_message("ArgumentError", Value::text("invalid string for number")),
+        crate::integer_limits::range_error(),
+    ]);
+    let result = arena.apply(PureOp::BoundedInteger {
+        low: crate::integer_limits::MINIMUM as i64, high: crate::integer_limits::MAXIMUM as i64,
+    }, vec![Value::Dynamic { id, types: Types::INT }], Types::INT);
+    Ok(Some(Step::CheckedHash {
+        action, test, result, failure: crate::machine::Completion::Raise(error), destination,
+    }))
+}
+
+fn integer_radix(m: &Machine, base: Option<&Value>) -> R<i64> {
+    Ok(match base {
         None => 0,
         Some(Value::Integer(base)) => base.to_i64().ok_or("Integer radix out of range")?,
         Some(Value::Float(bits)) => {
@@ -204,15 +246,11 @@ fn to_integer(m: &mut Machine, value: Value, base: Option<&Value>) -> R<Value> {
         }
         Some(base) if represented(m, base)? => return Err(type_error(m, base, "Integer")?),
         Some(_) => return Err("Integer conversion needs a known radix".into()),
-    };
+    })
+}
+
+fn to_integer(m: &mut Machine, value: Value, radix: i64) -> R<Value> {
     if expr::types(&value) == Some(Types::BYTES) {
-        if matches!(radix, 0 | 10) && m.expressions.borrow().literal_bytes(&value).is_none()
-            && decimal_spelling(m, &value)
-        {
-            // Taking a prefix of an int61 spelling cannot increase its
-            // magnitude. This value is already exact, even across a join.
-            return Ok(m.expressions.borrow_mut().apply(expr::PureOp::ExactDecimal, vec![value], Types::INT));
-        }
         let bytes = known_bytes(m, &value)?;
         return integer(&bytes, radix)?.map(|number| Value::Integer(number.into()))
             .ok_or_else(|| invalid_number(m, &value, "number"));

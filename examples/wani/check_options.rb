@@ -8,39 +8,46 @@ paths = ARGV.map { |path| File.realpath(path) }
 $LOAD_PATH.unshift(*paths)
 require 'kramdown'
 
-# Exercise the real Kramdown validator, including key conversion, value
-# normalization, and translation of a YAML parse error to Kramdown::Error.
-inputs = ["hellip: . . .", "hellip: foo\ndash: abc", "hellip: 雪", "foo: ...",
-          "hellip: 42", "hellip: [", "hellip: yes", "hello"]
-oracle = inputs.map do |source|
-  [source, Kramdown::Options.parse(:typographic_symbols, source)[:hellip].to_s]
-rescue Kramdown::Error
-  [source, "invalid"]
-end
+cases = {
+  typographic_symbols: ["hellip: . . .", "hellip: foo\ndash: abc", "hellip: 雪", "foo: ...",
+                        "hellip: 42", "hellip: [", "hellip: yes", "hello"],
+  footnote_nr: ["12", "0x2a", "-0b11", " 1_2 ", "010", "+", "08", "", "12x", "１"]
+}
 
-Dir.mktmpdir('wani-options') do |dir|
-  file = File.join(dir, 'options.rb')
-  File.write(file, <<~'APP')
-    require 'chiburu/yaml'
-    require 'kramdown'
+cases.each do |name, inputs|
+  oracle = inputs.map do |source|
+    value = Kramdown::Options.parse(name, source)
+    value = value[:hellip] if name == :typographic_symbols
+    [source, value.to_s]
+  rescue Kramdown::Error
+    [source, "invalid"]
+  end
 
-    Chiburu.export(:option) do |source|
-      Kramdown::Options.parse(:typographic_symbols, source)[:hellip].to_s
-    rescue Kramdown::Error
-      "invalid"
-    end
-  APP
-  options = JSON.generate(capture: {load_path: paths})
-  release = RackRelease.build(file, File.join(dir, 'build'), environment: {'CHIBURU_BUILD_OPTIONS' => options})
-  output, status = Open3.capture2e(ENV.fetch('NODE', 'node'), '--input-type=module', '-e', <<~'JS', stdin_data: JSON.generate(oracle), chdir: release)
-    import assert from 'node:assert/strict';
-    import {readFileSync} from 'node:fs';
-    import {instantiate} from './app.mjs';
-    const {option} = await instantiate(readFileSync('app.wasm'));
-    for (const [input, expected] of JSON.parse(readFileSync(0, 'utf8'))) {
-      assert.equal(option(input), expected, JSON.stringify(input));
-    }
-  JS
-  abort output unless status.success?
-  puts "Matched CRuby on #{oracle.length} Kramdown option values."
+  Dir.mktmpdir('wani-options') do |dir|
+    file = File.join(dir, 'options.rb')
+    File.write(file, <<~APP)
+      require 'chiburu/yaml'
+      require 'kramdown'
+
+      Chiburu.export(:option) do |source|
+        value = Kramdown::Options.parse(#{name.inspect}, source)
+        #{name == :typographic_symbols ? 'value[:hellip]' : 'value'}.to_s
+      rescue Kramdown::Error
+        "invalid"
+      end
+    APP
+    options = JSON.generate(capture: {load_path: paths})
+    release = RackRelease.build(file, File.join(dir, 'build'), environment: {'CHIBURU_BUILD_OPTIONS' => options})
+    output, status = Open3.capture2e(ENV.fetch('NODE', 'node'), '--input-type=module', '-e', <<~'JS', stdin_data: JSON.generate(oracle), chdir: release)
+      import assert from 'node:assert/strict';
+      import {readFileSync} from 'node:fs';
+      import {instantiate} from './app.mjs';
+      const {option} = await instantiate(readFileSync('app.wasm'));
+      for (const [input, expected] of JSON.parse(readFileSync(0, 'utf8'))) {
+        assert.equal(option(input), expected, JSON.stringify(input));
+      }
+    JS
+    abort output unless status.success?
+    puts "Matched CRuby on #{oracle.length} Kramdown #{name} values."
+  end
 end
