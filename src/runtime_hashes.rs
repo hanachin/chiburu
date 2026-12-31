@@ -1574,7 +1574,11 @@ pub(crate) fn class_refinement(m: &Machine, value: &Value) -> Option<Step> {
     let (first, _, _) = expr::CLASS_DOMAINS
         .into_iter()
         .find(|(domain, _, _)| types.contains(*domain))?;
-    let accepted = expr::CLASS_DOMAINS.into_iter().filter(|(domain, ..)| *domain == first)
+    Some(refine_as(m, value, first))
+}
+
+pub(crate) fn refine_as(m: &Machine, value: &Value, kind: Types) -> Step {
+    let accepted = expr::CLASS_DOMAINS.into_iter().filter(|(domain, ..)| *domain == kind)
         .fold(0, |mask, (_, tag, _)| mask | tag);
     let test = m.expressions.borrow_mut().intern(
         Expr::TypeTest {
@@ -1583,10 +1587,7 @@ pub(crate) fn class_refinement(m: &Machine, value: &Value) -> Option<Step> {
         },
         Types::BOOL,
     );
-    Some(Step::Refine {
-        value: test,
-        nil_test: false,
-    })
+    Step::Refine { value: test, nil_test: false }
 }
 
 pub(crate) fn union_empty(

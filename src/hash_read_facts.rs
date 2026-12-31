@@ -6,6 +6,9 @@ pub(crate) enum Key {
     Literal(native_postconditions::Key),
     Expression(Value),
     Binding,
+    // A bound on the Symbol part only, even with arbitrary String keys.
+    // Like a lookup it expires on any possibly aliasing table write.
+    OnlySymbol,
 }
 
 impl Key {
@@ -87,7 +90,7 @@ impl Facts {
         let written = self.reads.keys().any(|(_, k)| *k == Key::Binding).then(||
             crate::argument_writes::Writes::collect(functions, id, args.len(), crate::argument_writes::Family::Cell)).flatten();
         let tables = (!self.possible_keys.is_empty() ||
-            self.reads.keys().any(|(_, key)| matches!(key, Key::Literal(_)))).then(||
+            self.reads.keys().any(|(_, key)| matches!(key, Key::Literal(_) | Key::OnlySymbol))).then(||
             crate::argument_writes::Writes::collect(functions, id, args.len(), crate::argument_writes::Family::Hash)).flatten();
         let separate = |pointer: &Value, slots: &Option<std::collections::BTreeSet<usize>>|
             slots.as_ref().is_some_and(|slots| slots.iter().all(|i|
@@ -114,6 +117,7 @@ impl Facts {
                     // A callback can mutate a stored String even when it
                     // cannot change this table. Retain only scalar results.
                     Key::Literal(_) => immutable && keeps_table(pointer),
+                    Key::OnlySymbol => keeps_table(pointer),
                     _ => false,
                 }
             });
@@ -149,8 +153,9 @@ impl Facts {
 
     pub(crate) fn forget_string_reads(&mut self) {
         // runtime_hash_put preserves the bytes of each stored String key.
-        // A changed lookup String may select a different entry.
-        self.reads.clear();
+        // A changed lookup String may select a different entry. Symbol
+        // spellings do not depend on mutable String content.
+        self.reads.retain(|(_, key), _| *key == Key::OnlySymbol);
     }
 
     pub(crate) fn forget_keys(&mut self) { self.possible_keys.clear(); }
@@ -564,6 +569,22 @@ mod tests {
         facts.clear();
         facts.include_joined_read_types(&left, std::iter::once(&right), |_| true, |_, value| value.clone());
         assert_eq!(facts.postcondition(&hash, &key), None);
+    }
+
+    #[test]
+    fn singleton_symbol_bound_is_lost_on_possible_alias_writes_and_divergent_paths() {
+        let mut facts = Facts::default();
+        let table = Value::Local(1);
+        let tag = Value::Symbol("items".into());
+        facts.observe(table.clone(), Key::OnlySymbol, false, tag.clone());
+        facts.forget_string_reads();
+        let mut alternative = facts.clone();
+        alternative.observe(table.clone(), Key::OnlySymbol, false, Value::Symbol("other".into()));
+        alternative.intersect(&facts);
+        assert!(alternative.get(&table, &Key::OnlySymbol, false).is_none());
+        assert_eq!(facts.get(&table, &Key::OnlySymbol, false), Some(&tag));
+        facts.edit(Value::Local(2), Key::Expression(Value::Symbol("other".into())), Value::Nil, true);
+        assert!(facts.get(&table, &Key::OnlySymbol, false).is_none());
     }
 
     #[test]

@@ -597,6 +597,38 @@ fn collects_pairs(arena: &expr::Expressions, plan: &[EachNode], root: crate::ids
     false
 }
 
+// A fresh collector may combine arbitrary String keys with one Symbol.
+// Inspect every write, including alternative paths, before relying on the
+// spelling. A call with unknown insertions leaves the key unconstrained.
+fn only_symbol(arena: &expr::Expressions, nodes: &[EachNode]) -> Option<Value> {
+    use crate::effect_properties::{writes, Writes};
+    let mut found = None;
+    let mut record = |node: &EachNode| {
+        let EachNode::Hash { action, .. } = node else { return Some(()) };
+        if !matches!(writes(action), Some(Writes::Hash)) { return Some(()); }
+        let Action::Write { pair: Value::Dynamic { id, .. }, .. } = action.as_ref() else { return None; };
+        let Expr::ArrayLiteral { items } = &arena.nodes[id.0 as usize] else { return None; };
+        let key = items.first()?;
+        if expr::types(key).is_some_and(|t| t.subset(Types::OPTIONAL_BYTES)) { return Some(()); }
+        if !matches!(key, Value::Symbol(_)) || found.as_ref().is_some_and(|v| v != key) {
+            return None;
+        }
+        found = Some(key.clone());
+        Some(())
+    };
+    for node in nodes {
+        record(node)?;
+        if let EachNode::Loop { iteration, .. } = node {
+            let mut complete = Some(());
+            iteration.walk_nodes(&mut |node| {
+                if complete.is_some() { complete = record(node); }
+            });
+            complete?;
+        }
+    }
+    found
+}
+
 // Induction over an initially empty Hash. A non-array read of this
 // collector is a scalar if all writes store scalars or fresh arrays of
 // scalars. Unknown effects or arrays with another origin end the proof.
@@ -759,6 +791,41 @@ pub(crate) fn discard_terminal_scratch(
 fn local_cursor(state: &State, value: &Value, first: u64) -> bool {
     matches!(value, Value::Local(id) if *id >= first &&
         state.heap.get(id).is_some_and(|o| o.kind == "StringScanner"))
+}
+
+// Converting both kinds to Symbol erases the key tag. Keep the split
+// only when another field of the same pair depends on that tag.
+pub(crate) fn partitioned_key(m: &Machine, key: &Value) -> bool {
+    let Some((hash, parameter)) = &m.iterator_hash_source else { return false; };
+    let arena = m.expressions.borrow();
+    arena.hash_pair_origin(key, 0) == Some(*parameter)
+        && arena.heap_regions(hash).is_some_and(|r| r.keyed_domain(Types::SYMBOL).is_some())
+}
+
+// Both fields of the current yielded pair are snapshots. Refining the
+// key also refines the value if the original table enforces a partition.
+pub(crate) fn refine_pair(m: &mut Machine, key: Value) -> Value {
+    let Some((hash, parameter)) = &m.iterator_hash_source else { return key; };
+    let Value::Dynamic { types, .. } = &key else { return key; };
+    let mut arena = m.expressions.borrow_mut();
+    if arena.hash_pair_origin(&key, 0) != Some(*parameter) { return key; }
+    let Some(domain) = arena.heap_regions(hash).and_then(|r| r.keyed_domain(*types)) else { return key; };
+    let Expr::HashPairParameter { values, .. } = arena.nodes[parameter.0 as usize] else { return key; };
+    let pair = Value::Dynamic { id: *parameter, types: Types::ARRAY };
+    let item = arena.apply(expr::PureOp::ArrayAt, vec![pair.clone(), Value::int(1)], values);
+    let current = m.resolve(&item);
+    if let Value::Dynamic { id, types } = current {
+        let restricted = Types(types.0 & domain.0);
+        if restricted.0 != 0 && restricted != types {
+            m.state.aliases.insert(current, Value::Dynamic { id, types: restricted });
+        }
+    }
+    if *types == Types::SYMBOL {
+        if let Some(symbol) = m.iterator_hash_reads.get(&pair, &crate::hash_read_facts::Key::OnlySymbol, false) {
+            return symbol.clone();
+        }
+    }
+    key
 }
 
 // Propose a domain from the operands of a store, including the write
@@ -934,6 +1001,9 @@ fn analyze_loop_with_storage(
         });
         let keys = crate::runtime_hashes::key_domain(&arena, &array);
         let pair = arena.fresh(Expr::HashPairParameter { values, ascii_keys, keys }, Types::ARRAY);
+        if let Some(symbol) = m.iterator_hash_reads.get(&array, &crate::hash_read_facts::Key::OnlySymbol, false) {
+            child.iterator_hash_reads.observe(pair.clone(), crate::hash_read_facts::Key::OnlySymbol, false, symbol.clone());
+        }
         let slot = heap_strings::hash_slot(&arena, &array);
         heap_strings::annotate(&mut arena, &pair, slot);
         for types in [Types::OPTIONAL_BYTES, Types::BYTES] {
@@ -1310,6 +1380,7 @@ fn analyze_loop_with_storage(
                 exit.state.aliases.retain(|key, value| {
                     entry.aliases.contains_key(key)
                         || !(private_string(&arena, key, first_expression, &public, 0)
+                            || matches!(value, Value::Symbol(_)) && arena.hash_pair_origin(key, 0) == Some(parameter)
                             // The caller cannot name a private Array allocated by
                             // this iteration. Its users already see the new version.
                             || matches!(key, Value::Dynamic { id, .. } if id.0 as usize >= first_expression
@@ -1796,10 +1867,15 @@ fn analyze_loop_with_storage(
             _ => output,
         };
         if matches!(&initializer, Some(HashInitializer::New(pairs) | HashInitializer::NewParams(pairs)
-            | HashInitializer::NewIndifferent(pairs)) if pairs.is_empty()) && exits.is_empty()
+            | HashInitializer::NewIndifferent(pairs)) if pairs.is_empty())
         {
             let mut arena = m.expressions.borrow_mut();
-            if let Some(regions) = scalar_array_collector(&arena, &output, &nodes).filter(|_| arena.heap_regions(&output).is_none()) {
+            if arena.heap_regions(&output).is_some_and(|r| r.keyed_domain(Types::SYMBOL).is_some()) {
+                if let Some(key) = only_symbol(&arena, &nodes) {
+                    m.iterator_hash_reads.observe(output.clone(), crate::hash_read_facts::Key::OnlySymbol, false, key);
+                }
+            }
+            if let Some(regions) = scalar_array_collector(&arena, &output, &nodes).filter(|_| exits.is_empty() && arena.heap_regions(&output).is_none()) {
                 arena.set_heap_regions(&output, regions);
             }
         }

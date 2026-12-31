@@ -200,6 +200,61 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_pair_refinement_keeps_string_and_symbol_values_separate
+    check(<<~'APP', 'convert', <<~'JS')
+      Chiburu.export(:convert) do |text|
+        pairs = {}
+        text.scan(/([a-z]+):([^;]+);?/).each do |key, value|
+          if key == "ref"
+            (pairs[:ids] ||= []) << value
+          else
+            pairs[key] = value
+          end
+        end
+        result = +""
+        pairs.each do |key, value|
+          next unless key && key.to_sym == :tags
+          values = Array === value ? value : value.to_s.split(",")
+          values.map! { |item| item.to_s.to_sym }
+          result << values[0].to_s
+        end
+        result
+      end
+    APP
+      assert.equal(app.convert(""), "");
+      assert.equal(app.convert("ref:foo;tags:猫,犬;ref:bar"), "猫");
+      assert.equal(app.convert("tags:first;ref:abc;tags:final"), "final");
+      assert.equal(app.convert("ref:tags;ids:tags"), "");
+    JS
+  end
+
+  def test_pair_refinement_does_not_assume_all_symbols_have_one_spelling
+    check(<<~'APP', 'describe', <<~'JS')
+      Chiburu.export(:describe) do |text|
+        pairs = {}
+        text.scan(/([a-z]+):([^;]+);?/).each do |key, value|
+          if key == "ref"
+            (pairs[:ids] ||= []) << value
+          elsif key == "list"
+            (pairs[:tags] ||= []) << value
+          else
+            pairs[key] = value
+          end
+        end
+        result = +""
+        pairs.each do |key, value|
+          next unless key && key.to_sym == :tags
+          result << (Array === value ? "list" : "text")
+        end
+        result
+      end
+    APP
+      assert.equal(app.describe("ref:x;list:y;tags:z"), "listtext");
+      assert.equal(app.describe("tags:z;ref:x;list:y"), "textlist");
+      assert.equal(app.describe("ref:tags"), "");
+    JS
+  end
+
   def test_symbol_accumulator_combines_decoded_hashes_and_mapped_arrays
     check(<<~'APP', 'lookup', <<~'JS')
       require 'json'

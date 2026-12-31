@@ -2486,6 +2486,7 @@ pub(crate) fn refine(m: &mut Machine, value: &Value, test: &Value, nil_test: boo
             }
         };
         if let Some((before, after)) = narrowed {
+            let after = crate::host_each::refine_pair(m, after);
             m.state.aliases.insert(before, after);
         }
     }

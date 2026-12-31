@@ -1410,6 +1410,11 @@ impl Machine {
             && (crate::expr::types(&receiver) == Some(crate::expr::Types::BYTES)
                 || crate::dynamic::verify(self, "Symbol", name, implicit).is_ok())
         {
+            if crate::expr::types(&receiver) != Some(crate::expr::Types::BYTES)
+                && crate::host_each::partitioned_key(self, &receiver)
+            {
+                return Ok(crate::runtime_hashes::refine_as(self, &receiver, crate::expr::Types::SYMBOL));
+            }
             if let Some(step) = crate::string_encoding::validate_bytes(self, &receiver)? {
                 return Ok(step);
             }
