@@ -122,6 +122,8 @@ pub struct Demand {
     // A scheduling hint for the owning activation only. It is not
     // part of the field identity or the persistent input contract.
     pub(crate) following: Vec<Path>,
+    // Additional writes reached by sibling paths in the same activation.
+    pub(crate) siblings: BTreeMap<String, crate::request_environment::Domain>,
 }
 
 /// Collect a read group while the inlined reader still has its register
@@ -793,7 +795,7 @@ impl Formal {
         if !object.exact_collection || object.argument.is_some() || object.path.len() != 1 { return None; }
         Some(Failure::NeedProjection(Demand {
             record: self.record, function: self.function, argument: None, path: object.path.clone(),
-            dictionary: true, writable: false, domain: None, token: self.token.clone(), following: Vec::new(),
+            dictionary: true, writable: false, domain: None, token: self.token.clone(), following: Vec::new(), siblings: Default::default(),
         }))
     }
 
@@ -866,7 +868,7 @@ impl Formal {
         let mut path = object.path.clone();
         path.push(field.into());
         Failure::NeedProjection(Demand {
-            record: self.record, function: self.function, argument: object.argument, path, writable, dictionary: false, domain, token: self.token.clone(), following: Vec::new(),
+            record: self.record, function: self.function, argument: object.argument, path, writable, dictionary: false, domain, token: self.token.clone(), following: Vec::new(), siblings: Default::default(),
         })
     }
 

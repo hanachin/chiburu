@@ -106,7 +106,7 @@ mod tests {
             verified.field_domains.entry(17).or_default().insert(key.clone(), Some(old));
             let mut speculative = verified.clone();
             speculative.learn(&Demand { record: 17, function: 0, argument: None, path: key.clone(),
-                writable: true, domain: None, dictionary: false, token: Rc::new(()), following: Vec::new() }).unwrap();
+                writable: true, domain: None, dictionary: false, token: Rc::new(()), following: Vec::new(), siblings: Default::default() }).unwrap();
             speculative.field_domains.get_mut(&17).unwrap().insert(key.clone(), Some(new));
             speculative.select_binding(17, &crate::projection_reads::Capture::summary());
             if !same_tags { speculative.binding_error_shapes.push(Shape::Alternatives(Vec::new())); }

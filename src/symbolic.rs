@@ -522,8 +522,9 @@ fn run_queue(
     region: Option<&mut Region<'_>>, frontier: Option<&mut crate::source_while::Frontier<'_>>,
 ) -> R<()> {
     let mut promotions = crate::arrays::objects::tree::Promotions::default();
-    let result = drain_queue(plan, root, initial, profile, forks, region, frontier, &mut promotions);
-    promotions.finish(result)
+    let mut stores = crate::projection_reads::symbol_cells::Stores::default();
+    let result = drain_queue(plan, root, initial, profile, forks, region, frontier, &mut promotions, &mut stores);
+    promotions.finish(stores.finish(result))
 }
 
 fn drain_queue(
@@ -531,6 +532,7 @@ fn drain_queue(
     profile: &mut Option<crate::analysis_profile::Profile>, forks: &mut Branches,
     mut region: Option<&mut Region<'_>>, mut frontier: Option<&mut crate::source_while::Frontier<'_>>,
     promotions: &mut crate::arrays::objects::tree::Promotions,
+    stores: &mut crate::projection_reads::symbol_cells::Stores,
 ) -> R<()> {
     let first_expression = initial.expressions.borrow().nodes.len();
     let limits = analysis_limits::QueueLimits::for_machine(&initial);
@@ -1441,6 +1443,13 @@ fn drain_queue(
                     plan.instruction_visits += nested;
                     plan.outlined_visits += nested;
                     promotions.suspend(first_expression, array, schema)?;
+                    break;
+                }
+                Err(Failure::NeedProjection(demand)) if m.iterator_local_start.is_some() && demand.symbol_store() => {
+                    let nested = m.nested_analysis_visits - nested_before;
+                    plan.instruction_visits += nested;
+                    plan.outlined_visits += nested;
+                    stores.suspend(demand)?;
                     break;
                 }
                 Err(error @ (Failure::NeedEnvironment(_) | Failure::NeedEnvironmentBatch(_))) => {

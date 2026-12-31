@@ -2413,18 +2413,17 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
                     return Ok(Some(invocation));
                 }
                 Ok(None) if !pending.is_empty() => return Err("cursor projection was not admitted".into()),
-                Err(Failure::NeedProjection(demand)) if demand.record == call.rid && demand.writable
-                    && demand.argument.is_none() && demand.domain.is_some()
-                    && matches!(demand.path.as_slice(), [_, field] if field.starts_with(':')) =>
-                {
-                    let id = crate::projection_reads::symbol_cells::learn(m, &call.receiver, &demand)?;
+                Err(Failure::NeedProjection(demand)) if demand.record == call.rid && demand.symbol_store() => {
+                    let (id, writes) = crate::projection_reads::symbol_cells::learn(m, &call.receiver, demand)?;
                     if m.source_loop.as_ref().is_some_and(|stop| id < stop.first_local) {
-                        return Err(Failure::NeedLoopInputs(vec![Input::SymbolCell {
-                            id, record: call.rid, path: demand.path,
-                        }]));
+                        return Err(Failure::NeedLoopInputs(writes.into_iter().map(|path| Input::SymbolCell {
+                            id, record: call.rid, path,
+                        }).collect()));
                     }
-                    pending.extend(crate::projection_reads::symbol_cells::prepare(m, id, call.rid, &demand.path)?);
-                    paths.insert(demand.path);
+                    for path in writes {
+                        pending.extend(crate::projection_reads::symbol_cells::prepare(m, id, call.rid, &path)?);
+                        paths.insert(path);
+                    }
                 }
                 // The solver has rolled back the speculative group. A
                 // demand on a removed sibling belongs to its own record,
