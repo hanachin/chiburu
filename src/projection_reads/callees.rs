@@ -365,9 +365,106 @@ pub(crate) fn helper_fields(m: &Machine, call: &Call) -> (BTreeSet<String>, bool
     (fields, indirect)
 }
 
+/// On an actual miss at a.b[:key], seed the whole read for the next
+/// invocation. Keep the original call, branch, and Hash lookup in the
+/// proof. A different dispatch or an incomplete object just loses the hint.
+pub(crate) fn chained_input(m: &Machine, receiver: &Value, demand: &super::Demand) -> Option<Path> {
+    use Opcode::*;
+    let [root] = demand.path.as_slice() else { return None };
+    let (rid, pc) = demand.reader?;
+    let record = m.records.get(&rid)?;
+    let [load, call, rest @ ..] = record.instructions.get(pc..)? else { return None };
+    let ([reg, field], [dst, selector]) = (load.args.as_ref(), call.args.as_ref()) else { return None };
+    if load.op != GetIvar || call.op != SendZero || dst != reg
+        || record.symbols.get(*field as usize)? != root || !plain(call) { return None; }
+    let object = m.state.object(receiver).ok()?.ivars.get(root)?;
+    if !instance(&m.state, object) || &m.resolve(object) != object { return None; }
+    let owner = m.world.owner(object, &m.state).ok()?;
+    let selector = record.symbols.get(*selector as usize)?;
+    let (method, closure, _) = m.world.clone().lookup(&owner, selector, false, true, false, None).ok()??;
+    if !closure.is_null() { return None; }
+    let code = m.records.get(&method)?;
+    let [enter, get, next, ..] = code.instructions.as_slice() else { return None };
+    if !code.catch_handlers.is_empty() || enter.op != Enter || enter.args.as_ref() != [0]
+        || get.op != GetIvar || ![enter, get, next].into_iter().all(plain) { return None; }
+    let [result, member] = get.args.as_ref() else { return None };
+    let field = code.symbols.get(*member as usize)?;
+    let table = m.state.object(object).ok()?.ivars.get(field)?;
+    if !super::recursive_symbol_hash(&m.state, table) { return None; }
+    // A known non-nil Hash can also be the fast arm of an ||= getter.
+    let ret = if next.op == JumpIf && next.args.first() == Some(result) {
+        let target = m.flow_for(code).targets[2]?;
+        if target <= 2 { return None; }
+        code.instructions.get(target)?
+    } else { next };
+    if ret.op != Return || ret.args.as_ref() != [*result] || !plain(ret) { return None; }
+    let key = literal_index(record, rest, *dst)?;
+    let object = m.state.object(table).ok()?;
+    let slot = format!(":{key}");
+    if object.kind != "Hash" { return None; }
+    if let Some(value) = super::field_value(object, &slot) {
+        if !matches!(value, Value::Nil | Value::Bool(_) | Value::Integer(_) | Value::Symbol(_))
+            && !super::literal_collection(&m.state, value) { return None; }
+    }
+    Some(vec![root.clone(), field.clone(), slot])
+}
+
+fn plain(row: &flow::Instruction) -> bool {
+    row.aot_jump_target.is_none() && row.core_fixed.is_none() && row.core_operation.is_none()
+}
+
+fn literal_index<'a>(record: &'a Record, tail: &[flow::Instruction], base: i64) -> Option<&'a str> {
+    use Opcode::*;
+    #[derive(Clone, Copy)]
+    enum Source { Table, Symbol(usize) }
+    let mut regs = vec![None; record.nregs];
+    *regs.get_mut(base as usize)? = Some(Source::Table);
+    for op in tail {
+        if !plain(op) { return None; }
+        let index = match (&op.op, op.args.as_ref()) {
+            (LoadSymbol, [dst, symbol]) => {
+                *regs.get_mut(*dst as usize)? = Some(Source::Symbol(*symbol as usize));
+                continue;
+            }
+            (Move, [dst, src]) => {
+                let source = *regs.get(*src as usize)?;
+                *regs.get_mut(*dst as usize)? = source;
+                continue;
+            }
+            (GetIndex, [dst]) => *dst as usize,
+            (Send, [dst, name, 1]) if record.symbols.get(*name as usize)? == "[]" => *dst as usize,
+            _ => return None,
+        };
+        let [Some(Source::Table), Some(Source::Symbol(key)), ..] = regs.get(index..)? else { return None };
+        return record.symbols.get(*key).map(String::as_str);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_reader_tracks_both_operands_and_stops_before_unknown_effects() {
+        let mut record: Record = serde_json::from_value(serde_json::json!({
+            "id": 7, "nregs": 7, "ilen": 4, "symbols": ["flags", "[]"],
+            "instructions": [
+                {"pc":0, "op":"LOADSYM", "args":[2,0]},
+                {"pc":1, "op":"MOVE", "args":[4,1]},
+                {"pc":2, "op":"MOVE", "args":[5,2]},
+                {"pc":3, "op":"SEND", "args":[4,1,1]}
+            ]
+        })).unwrap();
+        let lookup = |record: &Record, reg| literal_index(record, &record.instructions, reg).map(str::to_owned);
+        assert_eq!(lookup(&record, 1).as_deref(), Some("flags"));
+        assert_eq!(lookup(&record, 2), None);
+        record.instructions[2].op = Opcode::JumpIf;
+        assert_eq!(lookup(&record, 1), None);
+        record.instructions[2].op = Opcode::Move;
+        record.instructions[1].op = Opcode::LoadSymbol;
+        assert_eq!(lookup(&record, 1), None);
+    }
 
     #[test]
     fn transitive_reads_follow_slots_fields_and_recursive_edges() {

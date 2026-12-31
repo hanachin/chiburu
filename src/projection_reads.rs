@@ -122,6 +122,9 @@ pub struct Demand {
     // A scheduling hint for the owning activation only. It is not
     // part of the field identity or the persistent input contract.
     pub(crate) following: Vec<Path>,
+    // Resolve a directly chained reader on the caller's original object.
+    // The projected callee does not yet have the missing field's class.
+    pub(crate) reader: Option<(u64, usize)>,
     // Additional writes reached by sibling paths in the same activation.
     pub(crate) siblings: BTreeMap<String, crate::request_environment::Domain>,
 }
@@ -795,7 +798,7 @@ impl Formal {
         if !object.exact_collection || object.argument.is_some() || object.path.len() != 1 { return None; }
         Some(Failure::NeedProjection(Demand {
             record: self.record, function: self.function, argument: None, path: object.path.clone(),
-            dictionary: true, writable: false, domain: None, token: self.token.clone(), following: Vec::new(), siblings: Default::default(),
+            dictionary: true, writable: false, domain: None, token: self.token.clone(), following: Vec::new(), reader: None, siblings: Default::default(),
         }))
     }
 
@@ -868,7 +871,7 @@ impl Formal {
         let mut path = object.path.clone();
         path.push(field.into());
         Failure::NeedProjection(Demand {
-            record: self.record, function: self.function, argument: object.argument, path, writable, dictionary: false, domain, token: self.token.clone(), following: Vec::new(), siblings: Default::default(),
+            record: self.record, function: self.function, argument: object.argument, path, writable, dictionary: false, domain, token: self.token.clone(), following: Vec::new(), reader: None, siblings: Default::default(),
         })
     }
 

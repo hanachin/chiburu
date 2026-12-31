@@ -80,7 +80,7 @@ mod tests {
         let write = Demand {
             record: 1, function: 0, token: Rc::new(()), argument: None,
             path: vec!["@a".into(), ":n".into()], writable: true, dictionary: false,
-            domain: Some(Domain::cursor()), following: Vec::new(), siblings: Default::default(),
+            domain: Some(Domain::cursor()), following: Vec::new(), reader: None, siblings: Default::default(),
         };
         let mut batch = Stores::default();
         batch.suspend(write.clone()).unwrap();

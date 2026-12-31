@@ -831,6 +831,7 @@ impl Frame {
         let Some((formal, projection)) = &self.projection else { return };
         let Some(saved) = &projection.graph.saved else { return };
         if !formal.owns(demand) || !formal.is_root(&reader.receiver) { return; }
+        demand.reader = Some((reader.record.id, pc));
         demand.following = crate::projection_reads::following(reader, pc).into_iter()
             .filter(|key| !saved.synthetic_read(key)).map(|key| vec![key]).collect();
     }
@@ -2439,12 +2440,18 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
                 {
                     m.native_admission.borrow_mut().learn_binding(&demand)?;
                 }
-                Err(Failure::NeedProjection(demand)) if demand.record == call.rid && !demand.writable
+                Err(Failure::NeedProjection(mut demand)) if demand.record == call.rid && !demand.writable
                     && demand.argument.is_none() && (paths.insert(demand.path.clone()) || demand.dictionary
                         // A speculative edge in this activation does not
                         // establish the read for a recursive sibling.
                         || !m.native_admission.borrow().fields.paths(call.rid).any(|path| path == &demand.path)) =>
                 {
+                    if let Some(path) = crate::projection_reads::callees::chained_input(m, &call.receiver, &demand) {
+                        // An outer allocation can interrupt this replay.
+                        // Carry the access paths across that suspension,
+                        // never the selected method or the values.
+                        demand.following.push(path);
+                    }
                     m.native_admission.borrow_mut().learn_binding(&demand)?;
                     paths.extend(demand.following);
                 }
