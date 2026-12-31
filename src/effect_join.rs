@@ -1147,6 +1147,10 @@ impl Boundary {
             } else {
                 continue;
             };
+            joined.iterator_hash_reads.include_common_symbols(
+                &edges[0].iterator_hash_reads, edges[1..].iter().map(|edge| &edge.iterator_hash_reads),
+                |hash| joined.state.runtime_hashes.values().any(|v| v == hash),
+            );
             if !same || matches!(projection, Projection::Continuation(..)) {
                 self.record_extended_join(true);
             }

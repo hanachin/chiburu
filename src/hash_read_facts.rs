@@ -233,6 +233,21 @@ impl Facts {
         }
     }
 
+    // An earlier rendezvous can include paths that never reach this
+    // continuation. Reconsider a bound for a carried handle only if
+    // every incoming path in the final group proved the same spelling.
+    pub(crate) fn include_common_symbols<'a>(
+        &mut self, first: &Self, others: impl Iterator<Item = &'a Self> + Clone,
+        carried: impl Fn(&Value) -> bool,
+    ) {
+        for (key, read) in &first.reads {
+            if key.1 != Key::OnlySymbol || self.reads.contains_key(key) { continue; }
+            if carried(&key.0) && others.clone().all(|arm| arm.reads.get(key) == Some(read)) {
+                self.reads.insert(key.clone(), read.clone());
+            }
+        }
+    }
+
     pub(crate) fn roots(&self, out: &mut Vec<Value>) {
         out.extend(self.possible_keys.keys().cloned());
         for ((hash, key), read) in &self.reads {
@@ -585,6 +600,24 @@ mod tests {
         assert_eq!(facts.get(&table, &Key::OnlySymbol, false), Some(&tag));
         facts.edit(Value::Local(2), Key::Expression(Value::Symbol("other".into())), Value::Nil, true);
         assert!(facts.get(&table, &Key::OnlySymbol, false).is_none());
+    }
+
+    #[test]
+    fn coalesced_successors_recover_only_common_symbol_bounds_on_live_handles() {
+        let table = Value::Local(4);
+        let tag = Value::Symbol("items".into());
+        let mut left = Facts::default();
+        left.observe(table.clone(), Key::OnlySymbol, false, tag.clone());
+        let right = left.clone();
+        let mut other = left.clone();
+        other.observe(table.clone(), Key::OnlySymbol, false, Value::Symbol("other".into()));
+        let mut merged = Facts::default();
+        merged.include_common_symbols(&left, [&right].into_iter(), |_| false);
+        assert!(merged.get(&table, &Key::OnlySymbol, false).is_none());
+        merged.include_common_symbols(&left, [&other].into_iter(), |_| true);
+        assert!(merged.get(&table, &Key::OnlySymbol, false).is_none());
+        merged.include_common_symbols(&left, [&right].into_iter(), |t| t == &table);
+        assert_eq!(merged.get(&table, &Key::OnlySymbol, false), Some(&tag));
     }
 
     #[test]
