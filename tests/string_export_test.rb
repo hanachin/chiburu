@@ -42,6 +42,22 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_map_bang_rescues_each_checked_integer_conversion
+    check(<<~'APP', 'convert', <<~'JS')
+      Chiburu.export(:convert) do |source|
+        fields = source.split(",")
+        saved = fields
+        fields.map! { |v| Integer(v) rescue v }
+        saved[0].to_s + "/" + fields[1].to_s
+      end
+    APP
+      assert.equal(app.convert("0x10,lsquo"), "16/lsquo");
+      assert.equal(app.convert("犬,+012"), "犬/10");
+      assert.equal(app.convert("1152921504606846976,-0"), "1152921504606846976/0");
+      assert.equal(app.convert("1_2,3.5"), "12/3.5");
+    JS
+  end
+
   def test_inner_map_bang_updates_each_private_split_and_its_alias
     check(<<~'APP', 'normalize', <<~'JS')
       require 'json'

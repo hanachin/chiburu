@@ -217,7 +217,14 @@ fn parse_integer(m: &mut Machine, source: Value, radix: i8, destination: usize) 
     let raw = m.expressions.borrow_mut().fresh(expr::Expr::Apply {
         op: PureOp::StrictInteger(radix), args: vec![source],
     }, Types::INT.union(Types::BOOL).union(Types::NIL));
-    let (saved, action) = crate::predicate_values::snapshot(m, raw)?;
+    // A pure iterator evaluates the guard and value against the same
+    // element. Its expression body cannot contain an ordered snapshot.
+    let (saved, action) = if m.pure_array_callback {
+        (raw, None)
+    } else {
+        let (saved, action) = crate::predicate_values::snapshot(m, raw)?;
+        (saved, Some(action))
+    };
     let Value::Dynamic { id, .. } = saved else { unreachable!() };
     let mut arena = m.expressions.borrow_mut();
     let test = arena.apply(PureOp::Truth, vec![saved.clone()], Types::BOOL);
@@ -230,8 +237,10 @@ fn parse_integer(m: &mut Machine, source: Value, radix: i8, destination: usize) 
     let result = arena.apply(PureOp::BoundedInteger {
         low: crate::integer_limits::MINIMUM as i64, high: crate::integer_limits::MAXIMUM as i64,
     }, vec![Value::Dynamic { id, types: Types::INT }], Types::INT);
-    Ok(Some(Step::CheckedHash {
-        action, test, result, failure: crate::machine::Completion::Raise(error), destination,
+    let failure = crate::machine::Completion::Raise(error);
+    Ok(Some(match action {
+        Some(action) => Step::CheckedHash { action, test, result, failure, destination },
+        None => Step::Checked { test, result, failure, destination, success_alias: None },
     }))
 }
 
