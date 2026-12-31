@@ -57,6 +57,9 @@ impl Input {
 
 type Contracts = Rc<Vec<Rc<crate::arrays::objects::Layout>>>;
 
+// Local to one loop proof. A stale hint can only permute pending jobs.
+type RetryArm = Rc<std::cell::RefCell<Option<(u64, usize, Rc<str>)>>>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Stop {
     pub frame: Value,
@@ -69,7 +72,7 @@ pub(crate) struct Stop {
     pub(crate) first_local: u64,
     // If an unrepresented receiver blocks recursion, try producer
     // branches first once, without changing the input contract.
-    pub(crate) discover_stores: bool,
+    pub(crate) store_discovery: Option<RetryArm>,
     pub(crate) contracts: Contracts,
 }
 
@@ -82,7 +85,7 @@ impl Stop {
     pub(crate) fn with_latch(frame: Value, latch: usize) -> Self {
         Self {
             frame, header: 0, wait: Rc::from([]), latches: Rc::from([latch]), resume: true, slots: vec![],
-            boundary: 0, first_local: 0, discover_stores: false, contracts: Default::default(),
+            boundary: 0, first_local: 0, store_discovery: None, contracts: Default::default(),
         }
     }
 
@@ -571,7 +574,7 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
     let mut cursors = if m.native_frame.is_some() {
         m.recursive_methods.borrow().loop_demands.cursors(m, rid, header)
     } else { None };
-    let mut discover_stores = false;
+    let mut store_discovery = None;
     let mut rebind = m.native_frame.is_some();
     // All type masks grow monotonically and every integer endpoint
     // has a finite chain. A register may depend on many other slots.
@@ -593,7 +596,7 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
         } else if let Some((extra, changes)) = seed {
             Ok(Attempt::Discover(extra, changes, vec![]))
         } else {
-            iteration(m, contracts.clone(), discover_stores, header, latches.clone(), &slots, &mut assumed, &initial, &home, ordinary,
+            iteration(m, contracts.clone(), store_discovery.clone(), header, latches.clone(), &slots, &mut assumed, &initial, &home, ordinary,
                 &fields, &patterns, &mut assumed_fields, &before, remaining.saturating_sub(*visits), &mut effort)
         };
         m.expressions.borrow_mut().scope = scope;
@@ -693,7 +696,7 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                         dictionaries.insert(*id, hash.clone());
                     }
                     match input {
-                        Input::DiscoverStores => discover_stores = true,
+                        Input::DiscoverStores => store_discovery = Some(RetryArm::default()),
                         Input::Array(id) => promote_array(m, id, &mut before)?,
                         Input::Cursor(id) => {
                             if m.native_frame.is_some() {
@@ -968,7 +971,7 @@ fn empty_header(entry: &crate::state::State, state: &crate::state::State, value:
 }
 
 fn iteration(
-    m: &mut Machine, contracts: Contracts, discover_stores: bool, header: usize, latches: Rc<[usize]>, slots: &[usize], types: &mut [Operand],
+    m: &mut Machine, contracts: Contracts, store_discovery: Option<RetryArm>, header: usize, latches: Rc<[usize]>, slots: &[usize], types: &mut [Operand],
     initial: &[Value], home: &Value, ordinary: usize, fields: &[Location], patterns: &[(usize, usize)],
     header_fields: &mut crate::arrays::objects::field_versions::Versions, before: &[Action],
     remaining: u64, visits: &mut u64,
@@ -998,7 +1001,7 @@ fn iteration(
             .any(|(pc, target)| target.is_some_and(|to| to < pc));
     child.source_loop = Some(Stop {
         frame: home.clone(), header, latches, wait: Rc::from([]), resume, slots: slots.to_vec(), boundary: m.stack.len() - 1,
-        first_local: m.state.next_id, discover_stores, contracts,
+        first_local: m.state.next_id, store_discovery, contracts,
     });
     child.iterator_return = None;
     let lexical = m.state.object(home)?.ivars.get("backref_owner").ok_or("loop lexical scope")?.clone();

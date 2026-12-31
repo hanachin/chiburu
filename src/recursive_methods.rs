@@ -2385,7 +2385,7 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
                 // Give other producers a turn once. The next attempt still
                 // needs a complete projection and must verify every store.
                 if let Some(stop) = m.source_loop.as_ref().filter(|stop|
-                    m.native_frame.is_none() && !stop.discover_stores)
+                    m.native_frame.is_none() && stop.store_discovery.is_none())
                 {
                     for path in &paths {
                         let value = path.iter().try_fold(call.receiver.clone(), |at, name| {

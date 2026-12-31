@@ -1430,6 +1430,9 @@ fn drain_queue(
             let depth = m.stack.len();
             if let Some(trace) = &m.trace_log { trace.sample(&m); }
             let result = m.step();
+            if matches!(&result, Err(Failure::NeedHashPromotion(_, None) | Failure::NeedLoopInputs(_))) {
+                scheduler::remember_store(&m);
+            }
             // Child queues can suspend the caller or refuse before producing
             // a Step. Include that work in the pass on every exit.
             let nested = m.nested_analysis_visits - nested_before;

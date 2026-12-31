@@ -66,13 +66,19 @@ struct Frontier {
     measurement: Option<(u64, Site)>,
 }
 
+fn reflective(record: &crate::flow::Record, ins: &crate::flow::Instruction) -> bool {
+    use crate::opcode::Opcode::*;
+    matches!(ins.op, SendSelf | SendSelfZero | Send | SendZero)
+        && matches!(record.symbols[ins.args[1] as usize].as_str(), "send" | "__send__" | "public_send")
+}
+
 // A guard on a reflective send often separates a cheap continuation
 // from an entire subtree. Keep the literal return as a separate job so
 // it can discover later input demands before entering the callee.
 fn guard_continuation(m: &Machine, yes: usize, no: usize) -> bool {
     use crate::opcode::Opcode::*;
     let Some(stop) = &m.source_loop else { return false };
-    if yes >= no || m.native_frame.is_none() && !stop.discover_stores { return false; }
+    if yes >= no || m.native_frame.is_none() && stop.store_discovery.is_none() { return false; }
     let Some(frame) = m.stack.last() else { return false };
     let code = &frame.record.instructions;
     let Some(arm) = code.get(yes..no) else { return false };
@@ -83,8 +89,34 @@ fn guard_continuation(m: &Machine, yes: usize, no: usize) -> bool {
             && ret.op == Return && load.args[0] == ret.args[0],
         _ => false,
     };
-    literal && arm.iter().any(|ins| matches!(ins.op, SendSelf | SendSelfZero | Send | SendZero)
-        && matches!(frame.record.symbols[ins.args[1] as usize].as_str(), "send" | "__send__" | "public_send"))
+    literal && arm.iter().any(|ins| reflective(&frame.record, ins))
+}
+
+// A guard may dispatch on each successive Symbol in a finite set. When a
+// store inside the call forced this loop to replay, give that alternative
+// the first turn at this guard. Never skip the other arm or carry a result.
+pub(super) fn remember_store(m: &Machine) {
+    let Some(stop) = &m.source_loop else { return };
+    let Some(hint) = &stop.store_discovery else { return };
+    for frame in m.stack.iter().rev() {
+        if frame.frame == stop.frame { break; }
+        let Some(row) = frame.record.instructions.get(frame.pc) else { continue };
+        if !reflective(&frame.record, row) { continue; }
+        // Register 1 is the first argument. A different value at the
+        // guard loses the preference, never a proof about the dispatch.
+        if let Some(crate::value::Value::Symbol(name)) = frame.registers.get(1) {
+            hint.replace(Some((frame.record.id, frame.pc, name.clone())));
+            break;
+        }
+    }
+}
+
+fn retry_guard(m: &Machine, yes: usize, no: usize) -> bool {
+    let Some(frame) = m.stack.last() else { return false };
+    let Some(hint) = m.source_loop.as_ref().and_then(|s| s.store_discovery.as_ref()) else { return false };
+    hint.borrow().as_ref().is_some_and(|(rid, pc, name)|
+        frame.record.id == *rid && (yes..no).contains(pc)
+        && matches!(frame.registers.get(1), Some(crate::value::Value::Symbol(arg)) if arg == name))
 }
 
 impl Frontier {
@@ -277,8 +309,9 @@ impl Scheduler {
         // Private boundaries can disappear when their producers coalesce.
         let stop = self.cuts.iter().filter_map(|cut| cut.stop(&m)).chain(region_stop).min();
         if let Some(p) = profile { p.fork(site, "condition"); }
-        let tail_first = guard_continuation(&m, yes_pc, no_pc);
-        if tail_first {
+        let guarded = guard_continuation(&m, yes_pc, no_pc);
+        let tail_first = guarded && !retry_guard(&m, yes_pc, no_pc);
+        if guarded {
             self.protect(&m, plan, stop);
         } else {
             self.fork(&m, plan, stop, site, profile);
@@ -385,10 +418,12 @@ mod tests {
     use crate::{machine::Call, value::Value, world::World};
     use serde_json::json;
 
-    fn caller() -> Machine {
+    fn caller() -> Machine { caller_with_selector("probe") }
+
+    fn caller_with_selector(selector: &str) -> Machine {
         let mut m = Machine::new(World::new(json!({
             "classes": {}, "methods": {}, "objects": [],
-            "ireps": [{"id": 1, "nregs": 3, "ilen": 2, "symbols": ["probe"], "instructions": [
+            "ireps": [{"id": 1, "nregs": 3, "ilen": 2, "symbols": [selector], "instructions": [
                 {"pc": 0, "op": "SEND0", "args": [1, 0]},
                 {"pc": 1, "op": "RETURN", "args": [1]}
             ]}]
@@ -398,6 +433,24 @@ mod tests {
             keywords: vec![], entry: None, destination: 1,
         }).unwrap();
         m
+    }
+
+    #[test]
+    fn store_retry_prefers_the_same_guard_and_symbol_in_one_loop_only() {
+        let mut m = caller_with_selector("send");
+        m.stack[0].registers[1] = Value::Symbol("left".into());
+        let mut stop = crate::source_while::Stop::with_latch(Value::Local(900), 1);
+        stop.store_discovery = Some(Default::default());
+        m.source_loop = Some(stop);
+        let mut replay = m.clone();
+        assert!(!retry_guard(&replay, 0, 1));
+        remember_store(&m);
+        assert!(retry_guard(&replay, 0, 1));
+        assert!(!retry_guard(&replay, 1, 2));
+        replay.stack[0].registers[1] = Value::Symbol("right".into());
+        assert!(!retry_guard(&replay, 0, 1));
+        m.source_loop.as_mut().unwrap().store_discovery = Some(Default::default());
+        assert!(!retry_guard(&m, 0, 1));
     }
 
     #[test]
