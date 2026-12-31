@@ -173,6 +173,20 @@ impl Regions {
         Some(result)
     }
 
+    // These are obligations for a fresh allocation, not aliases of
+    // existing heaps. Give the owner all observed tags, but never merge
+    // incompatible child permissions or change a key partition.
+    pub(crate) fn combine_collectors(&self, other: &Self) -> Option<Self> {
+        let keys = self.whole.levels[0].hash_key_types();
+        if keys != Types::SYMBOL || keys != other.whole.levels[0].hash_key_types() { return None; }
+        let left = self.whole.values(Types::HASH)?;
+        let right = other.whole.values(Types::HASH)?;
+        let a = left.contains(COLLECTIONS).then(|| self.tail());
+        let b = right.contains(COLLECTIONS).then(|| other.tail());
+        if a.is_some() && b.is_some() && a != b { return None; }
+        Self::collector(keys, left.union(right), a.or(b).as_ref())
+    }
+
     pub(crate) fn shared_scalar_array() -> Self {
         Self::writable_array(Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL))
     }
@@ -567,6 +581,21 @@ mod tests {
         assert!(parent.accepts_hash_store(None, Types::HASH, Some(&child)));
         assert!(!parent.accepts_hash_store(None, Types::HASH, Some(&Regions::dictionary().tail())));
         assert_eq!(parent.join(&Regions::dictionary()).tail().keyed_domain(Types::SYMBOL), None);
+    }
+
+    #[test]
+    fn collector_discovery_is_order_independent_and_preserves_the_child_contract() {
+        let child = Regions::writable_hash(Types::BYTES);
+        let table = Regions::collector(Types::SYMBOL, Types::HASH, Some(&child)).unwrap();
+        let text = Regions::collector(Types::SYMBOL, Types::BYTES, None).unwrap();
+        let number = Regions::collector(Types::SYMBOL, Types::INT, None).unwrap();
+        let combined = text.combine_collectors(&number).unwrap().combine_collectors(&table).unwrap();
+        assert_eq!(combined, table.combine_collectors(&number).unwrap().combine_collectors(&text).unwrap());
+        assert!(combined.accepts_hash_store(None, Types::INT, None));
+        assert!(combined.accepts_hash_store(None, Types::HASH, Some(&child)));
+        let incompatible = Regions::collector(Types::SYMBOL, Types::HASH,
+            Some(&Regions::writable_hash(Types::INT))).unwrap();
+        assert!(combined.combine_collectors(&incompatible).is_none());
     }
 
     #[test]

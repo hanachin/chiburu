@@ -19,40 +19,6 @@ impl Demand {
     }
 }
 
-// Only suspend the failed arm. Reachable siblings can require other
-// fields of this very same projection. The discarded arm has no result
-// and therefore contributes no values to a join or following statement.
-#[derive(Default)]
-pub(crate) struct Stores(Option<Demand>);
-
-impl Stores {
-    pub(crate) fn suspend(&mut self, demand: Demand) -> Result<(), Failure> {
-        let Some(first) = &mut self.0 else { self.0 = Some(demand); return Ok(()) };
-        if !std::rc::Rc::ptr_eq(&first.token, &demand.token)
-            || first.path[0] != demand.path[0] || first.record != demand.record
-        {
-            return Err(Failure::NeedProjection(demand));
-        }
-        let mut add = |key: &str, domain: Domain| {
-            if key == first.path[1] {
-                first.domain = first.domain.map(|d| d.union(domain));
-            } else {
-                first.siblings.entry(key.to_owned()).and_modify(|d| *d = d.union(domain)).or_insert(domain);
-            }
-        };
-        add(&demand.path[1], demand.domain.expect("typed Symbol store"));
-        for (key, domain) in demand.siblings { add(&key, domain); }
-        Ok(())
-    }
-
-    pub(crate) fn finish(self, result: Result<(), Failure>) -> Result<(), Failure> {
-        match self.0 {
-            Some(first) if !matches!(result, Err(Failure::Budget(_))) => Err(Failure::NeedProjection(first)),
-            _ => result,
-        }
-    }
-}
-
 pub(crate) fn access(
     m: &mut Machine, receiver: &Value, name: &str, args: &[Value], implicit: bool, destination: usize,
 ) -> Result<Step, Failure> {
@@ -187,35 +153,4 @@ pub(crate) fn prepare(
         table.ivars.insert(field.clone(), binding);
     })?;
     Ok(allocations)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::rc::Rc;
-
-    #[test]
-    fn suspended_stores_share_only_a_live_projection_and_hash_owner() {
-        let write = Demand {
-            record: 1, function: 0, token: Rc::new(()), argument: None,
-            path: vec!["@a".into(), ":n".into()], writable: true, dictionary: false,
-            domain: Some(Domain::cursor()), following: Vec::new(), siblings: Default::default(),
-        };
-        let mut batch = Stores::default();
-        batch.suspend(write.clone()).unwrap();
-        let mut sibling = write.clone();
-        sibling.path[1] = ":x".into();
-        batch.suspend(sibling.clone()).unwrap();
-        let string = Domain::from(crate::expr::Encoding::Utf8);
-        sibling.domain = Some(string);
-        batch.suspend(sibling.clone()).unwrap();
-        assert!(batch.suspend(Demand { token: Rc::new(()), ..sibling.clone() }).is_err());
-        sibling.path[0] = "@b".into();
-        assert!(batch.suspend(sibling).is_err());
-        let Err(Failure::NeedProjection(found)) = batch.finish(Ok(())) else { panic!() };
-        assert_eq!(found.path, write.path);
-        assert_eq!(found.domain, write.domain);
-        assert_eq!(found.siblings.len(), 1);
-        assert_eq!(found.siblings[":x"], Domain::cursor().union(string));
-    }
 }

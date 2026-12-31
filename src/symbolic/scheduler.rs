@@ -2,6 +2,7 @@
 //! reduce their exits before publishing them to the enclosing queue. An edge
 //! can also leave the group by returning, raising or reaching an outer join.
 mod decisions;
+pub(super) mod stores;
 pub(super) mod span;
 pub(super) use decisions::Test;
 use decisions::{Pending, Wave};
