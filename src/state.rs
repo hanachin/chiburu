@@ -405,8 +405,16 @@ impl State {
                 references.value(value, &mut todo)
             }
         }
-        for (k, v) in self.env.iter().chain(self.env_presence.iter()).chain(self.aliases.iter())
-            .chain(self.exception_pointers.iter()).chain(self.exception_causes.iter()) {
+        for (k, v) in self.env.iter().chain(self.env_presence.iter()).chain(self.aliases.iter()) {
+            references.value(k, &mut todo);
+            references.value(v, &mut todo)
+        }
+        // The side tables describe edges *from* exception identities.
+        // A callback-private rescue must not retain the exception just
+        // because its cause was set. Caller objects are already roots.
+        // A runtime pointer may be shared, so keep its edges as before.
+        for (k, v) in self.exception_pointers.iter().chain(self.exception_causes.iter()) {
+            if matches!(k, Value::Local(id) if !entry.heap.contains_key(id)) { continue; }
             references.value(k, &mut todo);
             references.value(v, &mut todo)
         }
@@ -449,6 +457,13 @@ impl State {
             for value in self.runtime_arrays.get(&id).into_iter().chain(self.runtime_hashes.get(&id)) {
                 references.value(value, &mut todo);
             }
+            for edges in [&self.exception_pointers, &self.exception_causes] {
+                if !edges.is_empty() {
+                    if let Some(value) = edges.get(&Value::Local(id)) {
+                        references.value(value, &mut todo);
+                    }
+                }
+            }
         }
         let mut out = self.clone();
         // A continuation usually drops a few temporaries from a large
@@ -464,6 +479,9 @@ impl State {
         out.runtime_hashes.retain(|id, _| live.contains(id));
         out.next_id = next_id;
         out.frozen.retain(|id| live.contains(id));
+        for edges in [&mut out.exception_pointers, &mut out.exception_causes] {
+            edges.retain(|key, _| !matches!(key, Value::Local(id) if !live.contains(id)));
+        }
         if handler {
             out.assumptions = self
                 .assumptions
@@ -485,6 +503,30 @@ impl State {
 #[cfg(test)]
 mod register_spill_tests {
     use super::*;
+
+    #[test]
+    fn private_exception_links_follow_only_retained_identities() {
+        let entry = State::default();
+        let make = |s: &State| s.allocate("RuntimeError", "ExceptionIdentity", Default::default(), vec![]);
+        let (outer, state) = make(&entry);
+        let (middle, state) = make(&state);
+        let (inner, mut state) = make(&state);
+        state.exception_causes.insert(outer.clone(), middle.clone());
+        state.exception_causes.insert(middle.clone(), inner.clone());
+        state.exception_pointers.insert(inner.clone(), Value::Saved(42));
+        assert_eq!(state.project(&[], &entry, false), entry);
+        assert_eq!(state.project(&[outer.clone()], &entry, false), state);
+        let rescued = state.project(&[middle.clone()], &entry, true);
+        assert!(!rescued.exception_causes.contains_key(&outer));
+        assert_eq!(rescued.exception_causes.get(&middle), Some(&inner));
+        assert!(rescued.exception_pointers.contains_key(&inner));
+        assert_eq!(rescued.heap.len(), 2);
+
+        let (_, caller) = make(&entry);
+        assert_eq!(state.project(&[], &caller, false), state);
+        state.exception_causes.insert(Value::Saved(4), outer);
+        assert_eq!(state.project(&[], &entry, false), state);
+    }
 
     #[test]
     fn remapped_branches_share_only_matching_facts() {

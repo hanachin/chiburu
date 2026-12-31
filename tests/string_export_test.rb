@@ -61,6 +61,37 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_an_iterator_can_rescue_with_a_private_cause_per_yield
+    check(<<~'APP', 'classify', <<~'JS')
+      require 'chiburu/yaml'
+      class Convert
+        def self.parse(word)
+          YAML.safe_load(word)
+        rescue Psych::SyntaxError
+          raise RuntimeError.new("invalid word")
+        end
+      end
+      Chiburu.export(:classify) do |text|
+        pairs = {}
+        text.scan(/([a-z]+):([^;]+);?/).each { |key, value| pairs[key] = value }
+        valid = pairs.select do |key, word|
+          begin
+            next false unless String === word
+            Convert.parse(word)
+            true
+          rescue RuntimeError => error
+            !(Psych::SyntaxError === error.cause)
+          end
+        end
+        valid["x"].to_s
+      end
+    APP
+      assert.equal(app.classify(""), "");
+      assert.equal(app.classify("a:[;x:32;b:雪"), "32");
+      assert.equal(app.classify("x:[;a:12"), "");
+    JS
+  end
+
   def test_map_bang_rescues_each_checked_integer_conversion
     check(<<~'APP', 'convert', <<~'JS')
       Chiburu.export(:convert) do |source|
