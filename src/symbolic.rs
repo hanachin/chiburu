@@ -1429,7 +1429,12 @@ fn drain_queue(
             let getters_before = m.inlined_getters;
             let depth = m.stack.len();
             if let Some(trace) = &m.trace_log { trace.sample(&m); }
-            let step = match m.step() {
+            let result = m.step();
+            // Child queues can suspend the caller or refuse before producing
+            // a Step. Include that work in the pass on every exit.
+            let nested = m.nested_analysis_visits - nested_before;
+            plan.instruction_visits += nested;
+            let step = match result {
                 Ok(Step::Call(call)) => {
                     match crate::recursive_methods::exception_argument_case(&m, &call)
                     {
@@ -1442,8 +1447,6 @@ fn drain_queue(
                 Err(Failure::Refine(value)) => Step::Refine { value, nil_test: false },
                 Err(Failure::Control(v)) => Step::Complete(Completion::Control(v)),
                 Err(Failure::NeedTreePromotion(array, schema)) => {
-                    let nested = m.nested_analysis_visits - nested_before;
-                    plan.instruction_visits += nested;
                     plan.outlined_visits += nested;
                     promotions.suspend(first_expression, array, schema)?;
                     break;
@@ -1451,34 +1454,24 @@ fn drain_queue(
                 Err(Failure::NeedHashPromotion(owner, Some(contract)))
                     if m.iterator_local_start.is_some_and(|first| owner < first) =>
                 {
-                    let nested = m.nested_analysis_visits - nested_before;
-                    plan.instruction_visits += nested;
                     plan.outlined_visits += nested;
                     stores.collector(owner, contract)?;
                     break;
                 }
                 Err(Failure::NeedProjection(demand)) if m.iterator_local_start.is_some() && demand.symbol_store() => {
-                    let nested = m.nested_analysis_visits - nested_before;
-                    plan.instruction_visits += nested;
                     plan.outlined_visits += nested;
                     stores.suspend(demand)?;
                     break;
                 }
                 Err(error @ (Failure::NeedEnvironment(_) | Failure::NeedEnvironmentBatch(_))) => {
+                    plan.outlined_visits += nested;
                     let Some(domains) = &mut domains else { return Err(error) };
                     domains.collect(error)?;
                     break;
                 }
                 Err(error @ (Failure::DiscoveryBranches(_) | Failure::Budget(_) | Failure::SharedArrayDomain | Failure::NeedSharedStringWrites | Failure::NeedSharedStringRetags | Failure::NeedSharedCollectionFreeze | Failure::NeedSharedSavedArray(_) | Failure::NeedSharedSavedHash(..) | Failure::NeedHashCopyDomain | Failure::NeedHashPromotion(..) | Failure::NeedArrayPromotion(_) | Failure::NeedLoopInputs(_) | Failure::NeedNativeBoundary(_) | Failure::NeedProjection(_))) => return Err(error),
-                Err(Failure::Refusal(e)) => {
-                    // A completed callback can be rejected by the caller's
-                    // projection check. Account for that work on failure too.
-                    plan.instruction_visits += m.nested_analysis_visits - nested_before;
-                    return Err(crate::analysis_refusal::at(&m, e))
-                }
+                Err(Failure::Refusal(e)) => return Err(crate::analysis_refusal::at(&m, e)),
             };
-            let nested = m.nested_analysis_visits - nested_before;
-            plan.instruction_visits += nested;
             // An ordered block owns a separate queue and has already
             // checked its direct-work limit. Charge it to total work,
             // just like an outlined source loop, without charging each

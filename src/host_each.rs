@@ -1084,7 +1084,7 @@ fn analyze_loop_with_storage(
         }
     }
     let mut pair_binding = None;
-    let mut analyze = |m: &Machine, mut child: Machine, argument: Value, receiver: Value, carry: &carry::Carry| {
+    let mut analyze = |m: &mut Machine, mut child: Machine, argument: Value, receiver: Value, carry: &carry::Carry| {
         // The line has a distinct String identity in each callback.
         let (mut argument, input_position) = if input_lines {
             let mut arena = m.expressions.borrow_mut();
@@ -1143,7 +1143,12 @@ fn analyze_loop_with_storage(
             child.iterator_return = Some((activation.frame.local()?, index + 1, register));
             child.flush()?;
         }
-        Ok::<_, Failure>((crate::symbolic::analyze(child)?, entry, input_position, snapshot))
+        // Charge the attempt once, including paths that suspend to request
+        // new storage. Their plan is discarded, but the work already ran.
+        let mut visits = 0;
+        let plan = crate::symbolic::analyze_with_log(child, &mut None, &mut visits);
+        m.nested_analysis_visits += visits;
+        Ok::<_, Failure>((plan?, entry, input_position, snapshot))
     };
     // Object and String iterators enter the ordered path directly. The
     // first analysis discovers locals that carry state between yields.
@@ -1185,7 +1190,6 @@ fn analyze_loop_with_storage(
             let mut changes = Changes::default();
             changes.observe(m, &attempt.1, &attempt.0, Some(parameter));
             if changes.has_collections() {
-                m.nested_analysis_visits += attempt.0.instruction_visits;
                 if carry.before.is_empty() && discover_collections {
                     carry = changes.prepare(m)?;
                 } else if !changes.extend_collections(m, &mut carry)? {
@@ -1203,13 +1207,11 @@ fn analyze_loop_with_storage(
                 &m.recursive_methods.borrow().functions,
             )
         {
-            m.nested_analysis_visits += result.0.instruction_visits;
             original.0.array_facts.fields = Default::default();
             inputs = original;
             continue;
         }
         if !carry.widen(m, &result.1, &result.0, (local_each || matches!(input_type, Types::ARRAY | Types::INSTANCE)).then_some(parameter))? { break result; }
-        m.nested_analysis_visits += result.0.instruction_visits;
         inputs = original;
     };
     if let Ok(object) = entry.object(&block_self) {
@@ -1221,7 +1223,6 @@ fn analyze_loop_with_storage(
                     .is_some_and(|v| local_cursor(&exit.state, v, entry.next_id))
             });
             if replaced {
-                m.nested_analysis_visits += plan.instruction_visits;
                 m.state = m.state.write(&block_self, name, Value::Record(UNREADABLE_FIELD.into(), Rc::default()))?;
                 return analyze_loop_with_storage(m, array, block, collector, input_type, encoding,
                     valid, result, method, destination, input, carry);
@@ -1249,7 +1250,6 @@ fn analyze_loop_with_storage(
             m.array_facts.forget_elements();
         }
     }
-    m.nested_analysis_visits += plan.instruction_visits;
     let impossible_ranges: std::collections::HashSet<_> = plan
         .nodes
         .iter()
