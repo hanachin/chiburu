@@ -2046,6 +2046,8 @@ fn drain_queue(
                             plan.nodes[r.0 as usize] = if crate::rack_response::mode(&range).is_some() {
                                 plan.rack_responses.insert(r.0 as usize, None);
                                 Node::Response
+                            } else if range.at_entry() && range.entry_result == Some(crate::application::EntryResult::Text) {
+                                Node::TextResult(None)
                             } else if range.array_callback_depth == 1 && range.native_frame.is_some()
                                 || region.is_none() && range.source_loop.is_some()
                             {

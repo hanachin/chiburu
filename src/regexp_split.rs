@@ -13,11 +13,19 @@ fn delimiters(pattern: &[u8]) -> Option<(Vec<u8>, u8)> {
     let mut table = vec![0; 256];
     let spaces = pattern.strip_suffix(b" *");
     let pattern = spaces.unwrap_or(pattern);
-    let repeat = pattern.ends_with(b"]+");
+    // Ruby's whitespace shorthand matches the six ASCII separators.
+    // The byte table also works for UTF-8 because no continuation byte
+    // can occur in this set. Keep the receiver tag on every field.
+    let whitespace = |table: &mut [u8]| {
+        for &byte in b" \t\r\n\x0b\x0c" { table[byte as usize] = 1; }
+    };
+    let repeat = pattern.ends_with(b"]+") || pattern == br"\s+";
     if repeat && spaces.is_some() {
         return None;
     }
-    if let Some(mut bytes) = pattern
+    if matches!(pattern, br"\s" | br"\s+") {
+        whitespace(&mut table);
+    } else if let Some(mut bytes) = pattern
         .strip_prefix(b"[")
         .and_then(|pattern| pattern.strip_suffix(if repeat { &b"]+"[..] } else { &b"]"[..] }))
     {
@@ -31,6 +39,7 @@ fn delimiters(pattern: &[u8]) -> Option<(Vec<u8>, u8)> {
                     let (&escaped, rest) = bytes.split_first()?;
                     bytes = rest;
                     match escaped {
+                        b's' => { whitespace(&mut table); continue; }
                         b't' => b'\t',
                         b'n' => b'\n',
                         b'r' => b'\r',
@@ -141,18 +150,25 @@ fn host_split(
     split_yield: Option<SplitYield>,
     destination: usize,
 ) -> Result<Option<Step>, Failure> {
-    let mode = |value: &Value| {
-        m.expressions.borrow().encoding(value).map(|mode| match mode {
-            Encoding::Utf8 => (mode, 0),
-            Encoding::Binary => (mode, 4),
-            Encoding::Ascii => (mode, 8),
-        })
+    let mode = |mode| match mode {
+        Encoding::Utf8 => (mode, 0),
+        Encoding::Binary => (mode, 4),
+        Encoding::Ascii => (mode, 8),
     };
-    let (encoding, input_mode) = mode(receiver).ok_or("Regexp split input encoding")?;
+    let (encoding, input_mode) = mode(match crate::heap_strings::replacement_mode(m, receiver)? {
+        Some(encoding) => encoding,
+        None => match crate::string_encoding::resolve_mode(m, receiver) {
+            Ok(encoding) => encoding,
+            Err(step) => return Ok(Some(step)),
+        },
+    });
     if encoding == Encoding::Binary {
         return Err("Regexp split binary input needs a native delimiter".into());
     }
-    let (_, source_mode) = mode(&source).ok_or("Regexp split source encoding")?;
+    let (_, source_mode) = match crate::string_encoding::resolve_mode(m, &source) {
+        Ok(tag) => mode(tag),
+        Err(step) => return Ok(Some(step)),
+    };
     let (mut call, fields, spans) = host_state(
         m,
         &[source, Value::int(flags), receiver.clone(), Value::int(i64::from(limit)),

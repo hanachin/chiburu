@@ -92,6 +92,48 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_regexp_split_uses_ruby_whitespace_on_optional_hash_values
+    check(<<~'APP', 'fields', <<~'JS')
+      require 'json'
+      Chiburu.export(:fields) do |text|
+        attrs = {}
+        text.scan(/([a-z]+):([^;]+);?/).each { |key, value| attrs[key] = value }
+        JSON.generate(attrs["type"].to_s.split(/\s+/))
+      end
+    APP
+      assert.deepEqual(JSON.parse(app.fields('other:foo')), []);
+      assert.deepEqual(JSON.parse(app.fields('type: \t雪\r\n\v\f犬 ')), ["", "雪", "犬"]);
+      assert.deepEqual(JSON.parse(app.fields('type:a\u00a0b\u3000c d')), ['a\u00a0b\u3000c', 'd']);
+      assert.deepEqual(JSON.parse(app.fields('type:\t   ')), []);
+    JS
+  end
+
+  def test_host_regexp_split_resolves_the_selected_text_encoding
+    check(<<~'APP', 'fields', <<~'JS')
+      Chiburu.export(:fields) do |text|
+        attrs = {}
+        text.scan(/([a-z]+):([^;]+);?/).each { |key, value| attrs[key] = value }
+        attrs["type"].to_s.split(/2|:/, 2).join("|")
+      end
+    APP
+      assert.equal(app.fields(""), "");
+      assert.equal(app.fields("type:1234"), "1|34");
+      assert.equal(app.fields("type:雪:犬:猫"), "雪|犬:猫");
+    JS
+  end
+
+  def test_split_with_early_conditional
+    check(<<~'APP', 'fields', <<~'JS')
+      Chiburu.export(:fields) do |text|
+        value = text.empty? ? 1234.to_s : text
+        value.split(/2|:/, 2).join("|")
+      end
+    APP
+      assert.equal(app.fields(""), "1|34");
+      assert.equal(app.fields("雪:猫"), "雪|猫");
+    JS
+  end
+
   def test_map_bang_rescues_each_checked_integer_conversion
     check(<<~'APP', 'convert', <<~'JS')
       Chiburu.export(:convert) do |source|
