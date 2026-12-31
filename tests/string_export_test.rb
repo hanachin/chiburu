@@ -3075,12 +3075,44 @@ class StringExportTest < Minitest::Test
           end
         end
         entries.map do |entry|
-          props = entry.properties[:info]
-          props ? props["text"].to_s : "-"
+          info = entry.properties[:info]
+          info ? info["text"].to_s : "-"
         end.join
       end
     APP
       for (const [text, result] of [["", ""], ["a", ""], ["+", "-"], ["+a+猫", "a猫"], ["+ab++雪", "b-雪"]]) {
+        assert.equal(app.entries(text), result);
+      }
+    JS
+  end
+
+  def test_backedge_uses_the_published_dictionary_when_a_local_survives
+    check(<<~'APP', 'entries', <<~'JS')
+      require "strscan"
+      class Entry
+        attr_reader :properties
+        def initialize
+          @properties = { kind: "word" }
+        end
+      end
+      Chiburu.export(:entries) do |source|
+        entries = []
+        scanner = StringScanner.new(source)
+        info = nil
+        until scanner.eos?
+          ch = scanner.getch
+          if ch == "+"
+            entries << Entry.new
+          elsif (last = entries.last)
+            info = last.properties[:info] ||= {}
+            info["text"] = ch
+            info[:text] = "sym"
+          end
+        end
+        info ? info["text"].to_s + ":" + info[:text].to_s : "-"
+      end
+    APP
+      for (const [text, result] of [["", "-"], ["a", "-"], ["+", "-"], ["+a+猫", "猫:sym"], ["+ab++雪", "雪:sym"], ["+a+", "a:sym"]]) {
         assert.equal(app.entries(text), result);
       }
     JS

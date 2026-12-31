@@ -128,7 +128,22 @@ impl Stop {
         backedge.then(|| Value::Record(
             "while backedge".into(),
             self.slots.iter().map(|&slot| {
-                let value = m.resolve(&frame.registers[slot]);
+                let mut value = m.resolve(&frame.registers[slot]);
+                // A fresh nested dictionary may already be stored in a row.
+                // The Ruby local and that row must carry the same header.
+                if let Value::Local(id) = value {
+                    if let Some(hash @ Value::Dynamic { id: header, types: Types::HASH }) =
+                        m.state.runtime_hashes.get(&id).filter(|_| id >= self.first_local)
+                    {
+                        let arena = m.expressions.borrow();
+                        if arena.record_children.contains_key(header)
+                            && arena.heap_regions(hash).is_some_and(|r| r.whole.values(Types::HASH)
+                                .is_some_and(|v| !v.contains(crate::heap_regions::COLLECTIONS)))
+                        {
+                            value = hash.clone();
+                        }
+                    }
+                }
                 let bound = crate::integer_limits::loop_interval(m, &value);
                 if let (Value::Dynamic { types: Types::INT, .. }, Some((low, high))) = (&value, bound) {
                     m.expressions.borrow_mut().apply(PureOp::BoundedInteger { low, high }, vec![value], Types::INT)
@@ -149,6 +164,7 @@ struct Operand {
     integer: Option<(i64, i64)>,
     array_items: Types,
     hash_items: Types,
+    hash_keys: Types,
     shape: Option<crate::arrays::objects::live::Shape>,
 }
 
@@ -183,7 +199,11 @@ impl Operand {
         let shape = crate::arrays::objects::live::shape(&m.expressions.borrow(), value);
         if types.contains(Types::INSTANCE) && shape.is_none() { return None; }
         let modes = crate::heap_strings::expression_modes(&m.expressions.borrow(), value, 32);
-        Some(Self { types, modes, integer, array_items, hash_items, shape })
+        let hash_keys = if hash_items == Types(0) { Types(0) } else {
+            m.expressions.borrow().heap_regions(value).map_or(Types::OPTIONAL_BYTES,
+                |r| r.whole.levels[0].hash_key_types())
+        };
+        Some(Self { types, modes, integer, array_items, hash_items, hash_keys, shape })
     }
 
     fn add(&mut self, value: Self) {
@@ -192,6 +212,7 @@ impl Operand {
         self.types = self.types.union(value.types);
         self.array_items = self.array_items.union(value.array_items);
         self.hash_items = self.hash_items.union(value.hash_items);
+        self.hash_keys = self.hash_keys.union(value.hash_keys);
         self.integer = match (self.integer, value.integer) {
             (Some((low, high)), Some((a, b))) => Some((low.min(a), high.max(b))),
             (bound, None) | (None, bound) => bound,
@@ -921,7 +942,9 @@ fn formal(arena: &mut expr::Expressions, event: u32, field: usize, domain: Opera
         encoding, modes, element: None,
     }, domain.types);
     if domain.array_items != Types(0) || domain.hash_items != Types(0) {
-        arena.set_heap_regions(&read, crate::heap_regions::Regions::shared(domain.array_items, domain.hash_items));
+        let mut region = crate::heap_regions::Regions::shared(domain.array_items, domain.hash_items);
+        region.whole.levels[0].hash_keys = domain.hash_keys.0;
+        arena.set_heap_regions(&read, region);
     }
     if let Some(shape) = domain.shape {
         crate::arrays::objects::live::bind(arena, &read, shape);
@@ -1690,7 +1713,7 @@ mod tests {
     fn a_private_buffer_can_lose_tag_precision_without_changing_type() {
         let mut input = Operand {
             types: Types::BYTES, modes: Modes::one(expr::Encoding::Utf8), integer: None,
-            array_items: Types(0), hash_items: Types(0), shape: None,
+            array_items: Types(0), hash_items: Types(0), hash_keys: Types(0), shape: None,
         };
         let initial = input;
         input.add(initial);
@@ -1708,7 +1731,7 @@ mod tests {
         let mut arena = expr::Expressions::default();
         let mut domain = Operand {
             types: Types::NIL, modes: Modes::EMPTY, integer: None,
-            array_items: Types(0), hash_items: Types(0), shape: None,
+            array_items: Types(0), hash_items: Types(0), hash_keys: Types(0), shape: None,
         };
         let text = move |mode| Operand { types: Types::BYTES, modes: Modes::one(mode), ..domain };
         domain.add(text(Encoding::Utf8));
@@ -1736,7 +1759,7 @@ mod tests {
     #[test]
     fn join_every_latch_before_widening_both_integer_endpoints() {
         let range = |a, b| Operand {
-            types: Types::INT, modes: Modes::default(), integer: Some((a, b)), array_items: Types(0), hash_items: Types(0), shape: None,
+            types: Types::INT, modes: Modes::default(), integer: Some((a, b)), array_items: Types(0), hash_items: Types(0), hash_keys: Types(0), shape: None,
         };
         let start = range(0, 0);
         let mut joined = start;
