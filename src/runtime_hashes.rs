@@ -647,6 +647,13 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
             && m.state.heap.get(id).is_some_and(|o| o.class == "Hash" && o.kind == "Hash"))
             .map(|(_, regions)| (*id, end.first_local, regions))
     } else { None };
+    if child.is_none() {
+        if let (Value::Local(id), Some(end)) = (value, m.source_loop.as_ref()) {
+            if *id >= end.first_local && empty_collector(&m.state, *id) {
+                crate::arrays::objects::tree::Schema::include_record_store(m, &hash, key, Types::HASH)?;
+            }
+        }
+    }
     let fresh = match (value, m.source_loop.as_ref()) {
         (Value::Local(id), Some(end)) if *id >= end.first_local && empty_collector(&m.state, *id) =>
             m.expressions.borrow().heap_regions(&hash)

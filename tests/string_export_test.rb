@@ -2941,6 +2941,39 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_loop_updates_the_previous_rows_nested_dictionary
+    check(<<~'APP', 'entries', <<~'JS')
+      require "strscan"
+      class Entry
+        attr_reader :properties
+        def initialize
+          @properties = { kind: "word" }
+        end
+      end
+      Chiburu.export(:entries) do |source|
+        entries = []
+        scanner = StringScanner.new(source)
+        until scanner.eos?
+          ch = scanner.getch
+          if ch == "+"
+            entries << Entry.new
+          elsif (last = entries.last)
+            info = last.properties[:info] ||= {}
+            info["text"] = ch
+          end
+        end
+        entries.map do |entry|
+          props = entry.properties[:info]
+          props ? props["text"].to_s : "-"
+        end.join
+      end
+    APP
+      for (const [text, result] of [["", ""], ["a", ""], ["+", "-"], ["+a+猫", "a猫"], ["+ab++雪", "b-雪"]]) {
+        assert.equal(app.entries(text), result);
+      }
+    JS
+  end
+
   def test_tree_collector_adds_a_nested_dictionary_after_append
     check(<<~'APP', 'collect', <<~'JS')
       require "strscan"

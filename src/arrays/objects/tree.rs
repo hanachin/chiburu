@@ -624,7 +624,7 @@ impl Schema {
     // its first keys. Replay the owning allocation with the new key and
     // value domain, just as for an ivar first written through a row.
     pub(crate) fn include_record_store(m: &Machine, hash: &Value, key: &Value, incoming: Types) -> R<bool> {
-        if !incoming.subset(hash_domain()) { return Ok(false); }
+        if incoming != Types::HASH && !incoming.subset(hash_domain()) { return Ok(false); }
         let arena = m.expressions.borrow();
         let Some(key) = runtime_hashes::indexed_key(&arena, key) else { return Ok(false) };
         let mut current = hash;
@@ -644,6 +644,12 @@ impl Schema {
                     let mut next = Self::from_layout(layout)?;
                     merge_keys(&mut next.hash_fields, name, &Some(BTreeMap::from([(key, incoming)])));
                     let Some(root) = shape.collector(&arena) else { return Ok(false) };
+                    // A nested dictionary needs its header and element
+                    // permissions before even a provisional read can run.
+                    // Revisit the producer before materializing the child.
+                    if incoming == Types::HASH {
+                        return Err(Failure::NeedTreePromotion(root, Box::new(next)));
+                    }
                     // Continue only in a disposable discovery body. Every
                     // successor is discarded and checked again under the
                     // combined contract, including reads after this store.
