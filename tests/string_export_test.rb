@@ -2895,6 +2895,58 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_recursive_projection_keeps_symbol_arrays_in_a_shared_setting
+    check(<<~'APP', 'convert', <<~'JS')
+      require 'strscan'
+      class Branch
+        attr_reader :children
+        def initialize
+          @children = []
+        end
+      end
+
+      class Reader
+        INITIAL = [:first].freeze
+        def initialize
+          @settings = {tags: INITIAL, metadata: []}
+          @stack = []
+          @tree = @src = nil
+        end
+        def parse(parent, text)
+          @stack.push([@tree, @src])
+          @tree, @src = parent, StringScanner.new(text)
+          until @src.eos?
+            key = @src.getch
+            item = Branch.new
+            if key == ">"
+              parse(item, @src.rest)
+              @src.terminate
+            else
+              values = key.to_s.split(",")
+              values.map! { |v| v.to_sym }
+              @settings[:tags] = values
+              values << key.to_sym
+            end
+            @tree.children << item
+          end
+          @tree, @src = *@stack.pop
+          nil
+        end
+        def call(text)
+          settings = @settings
+          parse(Branch.new, text)
+          settings[:tags][0].to_s
+        end
+      end
+      Chiburu.export(:convert) { |text| Reader.new.call(text) }
+    APP
+      assert.equal(app.convert(""), "first");
+      assert.equal(app.convert(">"), "first");
+      assert.equal(app.convert("a>b>猫"), "猫");
+      assert.equal(app.convert("x>,"), ",");
+    JS
+  end
+
   def test_recursive_symbol_writes_preserve_the_owner_and_sibling_keys
     check(<<~'APP', 'convert', <<~'JS')
       require 'strscan'

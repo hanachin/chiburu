@@ -2028,12 +2028,12 @@ pub(crate) fn array_send(
                     .or_else(|| m.native_frame.as_ref().map(|f| f.first_local))
                     .or_else(|| m.stack.last()?.frame.local().ok()).unwrap_or(m.state.next_id);
                 crate::arrays::objects::tree::pack(m, &array, item, &mut promotion.allocations, first)?
-            } else if expr::types(item).is_some_and(|types| types.subset(Types::INT.union(Types::BOOL))) {
+            } else if type_with_symbol(item).is_some_and(|types| types.subset(Types::INT.union(Types::BOOL).union(Types::SYMBOL))) {
                 item.clone()
             } else {
                 promotion.item(m, item)?
             };
-            let types = expr::types(&stored).ok_or("shared Array write needs a represented value")?;
+            let types = type_with_symbol(&stored).ok_or("shared Array write needs a represented value")?;
             if !types.subset(domain) {
                 return Err("shared Array write exceeds its value domain".into());
             }

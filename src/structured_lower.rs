@@ -43,6 +43,28 @@ pub(crate) fn return_collected(
     Some((pointer, Allocation::SplitArray { event, source }))
 }
 
+// A pure map builds a dense vector. At the first escape, publish one
+// shared header for its private version. Immediate elements have no
+// additional storage or lifetime requirements.
+pub(crate) fn mapped_items(m: &Machine, value: &Value) -> Option<Types> {
+    let Value::Dynamic { id, types: Types::ARRAY } = value else { return None; };
+    let arena = m.expressions.borrow();
+    if m.state.frozen_arrays.contains(value) || arena.scopes.get(id).copied() != arena.scope {
+        return None;
+    }
+    let Expr::Iterate { mode: expr::Iteration::Map | expr::Iteration::MapPrefix | expr::Iteration::MapLive(_),
+        guard: None, body, .. } = &arena.nodes[id.0 as usize] else { return None; };
+    let items = crate::runtime_hashes::type_with_symbol(body)?;
+    items.subset(Types::INT.union(Types::BOOL).union(Types::NIL).union(Types::SYMBOL)).then_some(items)
+}
+
+pub(crate) fn share_map(m: &mut Machine, source: Value, items: Types) -> (Value, Allocation) {
+    let (event, shared) = crate::runtime_hashes::collection_slot(m, Types::ARRAY, Some(items));
+    m.expressions.borrow_mut().set_heap_regions(&shared, crate::heap_regions::Regions::writable_array(items));
+    m.state.aliases.insert(source.clone(), shared.clone());
+    (shared, Allocation::SplitArray { event, source })
+}
+
 fn share_split(m: &mut Machine, value: &Value, native_exit: bool) -> Option<(Value, Allocation)> {
     let Value::Dynamic { id, types: Types::ARRAY } = value else { return None };
     let mut arena = m.expressions.borrow_mut();

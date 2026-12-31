@@ -699,7 +699,8 @@ fn write_with_learning(
 ) -> Result<Action, Failure> {
     let value = machine.resolve(input);
     let error = crate::native_arguments::exception(&value);
-    let mut candidate = (error || matches!(value, Value::Local(_))).then(|| machine.clone());
+    let mapped = crate::structured_lower::mapped_items(machine, &value);
+    let mut candidate = (error || mapped.is_some() || matches!(value, Value::Local(_))).then(|| machine.clone());
     let target = candidate.as_mut().unwrap_or(machine);
     let (value, actual, tag, allocations) = if error {
         let mut allocations = Vec::new();
@@ -730,7 +731,12 @@ fn write_with_learning(
         actual.errors = mask;
         (pointer, actual, Some(tag), allocations)
     } else {
-        let (value, allocations) = represented(target, &value)?;
+        let (value, allocations) = if let Some(items) = mapped {
+            let (shared, allocation) = crate::structured_lower::share_map(target, value, items);
+            (shared, vec![allocation])
+        } else {
+            represented(target, &value)?
+        };
         let present = Value::Bool(!domain.types.contains(Types::NIL));
         let actual = Domain::for_field(target, &value, &present)
             .ok_or("shared binding value exceeds the native representation")?;

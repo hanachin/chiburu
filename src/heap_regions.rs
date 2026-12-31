@@ -515,7 +515,7 @@ impl Regions {
             let mut result = Regions::wide(walk(value));
             if depth > 0 {
                 let mut indexed = |item: &Value| {
-                    let types = crate::expr::types(item).expect("represented collection value");
+                    let types = crate::runtime_hashes::type_with_symbol(item).expect("represented collection value");
                     let children = if types.contains(COLLECTIONS) {
                         shape(item, depth - 1, sites, inherited, walk, shapes)
                     } else {

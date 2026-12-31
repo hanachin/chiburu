@@ -1312,11 +1312,8 @@ fn analyze_loop_with_storage(
                         || !(private_string(&arena, key, first_expression, &public, 0)
                             // The caller cannot name a private Array allocated by
                             // this iteration. Its users already see the new version.
-                            || matches!((key, value), (Value::Dynamic { id, types: Types::ARRAY },
-                                Value::Dynamic { id: mapped, types: Types::ARRAY })
-                                if id.0 as usize >= first_expression
-                                    && crate::array_edits::allocated_in_callback(&arena, Some(parameter), key)
-                                    && matches!(&arena.nodes[mapped.0 as usize], Expr::Iterate { array, .. } if array == key))
+                            || matches!(key, Value::Dynamic { id, .. } if id.0 as usize >= first_expression
+                                && crate::array_edits::local_mapping(&arena, parameter, key, value))
                             || (matches!(key, Value::Dynamic { id, .. }
                                 if arena.scopes.get(id) == Some(&parameter))
                                 && crate::string_mutability::freeze_snapshot(&arena, key, value)))

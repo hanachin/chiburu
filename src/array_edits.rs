@@ -43,6 +43,15 @@ pub(crate) fn allocated_in_callback(arena: &expr::Expressions, scope: Option<cra
     false
 }
 
+pub(crate) fn local_mapping(arena: &expr::Expressions, scope: crate::ids::ExprId, key: &Value, value: &Value) -> bool {
+    let (Value::Dynamic { id, types: Types::ARRAY }, Value::Dynamic { id: mapped, types: Types::ARRAY }) =
+        (key, value) else { return false };
+    allocated_in_callback(arena, Some(scope), key) && (
+        matches!(&arena.nodes[mapped.0 as usize], Expr::Iterate { array, .. } if array == key)
+        || matches!(arena.nodes[id.0 as usize], Expr::Iterate { .. })
+            && arena.scopes.get(mapped) == Some(&scope) && crate::array_facts::allocation(arena, value).is_some())
+}
+
 fn frozen(m: &Machine, array: &Value) -> bool {
     m.state.frozen_arrays.contains(array)
         || array.local().is_ok_and(|id| m.state.frozen.contains(&id))

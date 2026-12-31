@@ -140,7 +140,7 @@ impl Graph<'_> {
         } else {
             value
         };
-        let types = expr::types(&value);
+        let types = crate::runtime_hashes::type_with_symbol(&value);
         let fail = || Failure::from(format!(
             "native collection result needs fresh plain storage and represented elements (depth {depth}, types {types:?})"
         ));
@@ -154,7 +154,7 @@ impl Graph<'_> {
             }
             return Ok(value);
         }
-        if types.is_some_and(|types| types.subset(Types::NIL.union(Types::BOOL))) {
+        if types.is_some_and(|types| types.subset(Types::NIL.union(Types::BOOL).union(Types::SYMBOL))) {
             return Ok(value);
         }
         if types.is_some_and(|types| types.subset(Types::OPTIONAL_BYTES)) {
@@ -217,7 +217,7 @@ impl Graph<'_> {
         let mut children = Vec::new();
         let mut known_keys = Vec::new();
         let mut observe = |item: &Value| -> Result<(), Failure> {
-            let types = expr::types(item).ok_or_else(fail)?;
+            let types = crate::runtime_hashes::type_with_symbol(item).ok_or_else(fail)?;
             elements = elements.union(types);
             if types.contains(COLLECTIONS) {
                 children.push(item.clone());
@@ -270,7 +270,7 @@ impl Graph<'_> {
         // complete schema for a shallow merge.
         let array_writes = items.as_ref().map_or(values.0, |items| {
             items.iter().fold(values.0, |allowed, item| {
-                allowed & expr::types(item).expect("represented array element").union(Types::NIL).0
+                allowed & crate::runtime_hashes::type_with_symbol(item).expect("represented array element").union(Types::NIL).0
             })
         });
         let hash_writes = if pairs.is_some() { Types::NIL.0 } else { values.0 };

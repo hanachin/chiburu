@@ -1222,6 +1222,7 @@ fn iteration(
                             !sources.contains(id) && {
                                 let arena = m.expressions.borrow();
                                 private_copy(&arena, key, parameter)
+                                    || crate::array_edits::local_mapping(&arena, parameter, key, value)
                                     || crate::return_region::private_string(&arena, key, parameter.0 as usize, &[], 0)
                                     || arena.scopes.get(id) == Some(&parameter)
                                         && crate::string_mutability::freeze_snapshot(&arena, key, value)
@@ -1515,7 +1516,8 @@ fn replayable(m: &Machine, entry: &crate::state::State, action: &Action) -> bool
         // The binding owns a stable header. write_cell has already
         // checked the domain and marked the stored reference as escaped.
         // This edge must not introduce an untracked allocation.
-        Action::WriteBinding { value, tag: None, allocations, .. } if allocations.is_empty() =>
+        Action::WriteBinding { value, tag: None, allocations, .. } if allocations.is_empty()
+            || matches!(allocations.as_slice(), [crate::runtime_hashes::Allocation::SplitArray { .. }]) =>
             return crate::runtime_hashes::type_with_symbol(value).is_some_and(|ty|
                 ty.subset(Types::INT.union(Types::BOOL).union(Types::OPTIONAL_BYTES).union(Types::SYMBOL))
                 || ty.subset(crate::heap_regions::COLLECTIONS) && crate::runtime_hashes::collection_origin(m, value)),
