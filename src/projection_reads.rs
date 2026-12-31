@@ -127,8 +127,9 @@ pub struct Demand {
     // Resolve a directly chained reader on the caller's original object.
     // The projected callee does not yet have the missing field's class.
     pub(crate) reader: Option<(u64, usize)>,
-    // Additional writes reached by sibling paths in the same activation.
-    pub(crate) siblings: BTreeMap<String, crate::request_environment::Domain>,
+    // The innermost queue groups stores once. Some(empty) means it
+    // finished with one key. Rebasing must preserve that boundary too.
+    pub(crate) siblings: Option<BTreeMap<String, crate::request_environment::Domain>>,
 }
 
 /// Collect a read group while the inlined reader still has its register

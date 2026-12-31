@@ -4,7 +4,6 @@ use crate::{
     builtins::Failure,
     heap_regions::Regions,
     projection_reads::Demand,
-    request_environment::Domain,
 };
 
 // Only suspend the failed arm. Reachable siblings can require other
@@ -20,6 +19,10 @@ pub(crate) enum Stores {
 
 impl Stores {
     pub(crate) fn suspend(&mut self, demand: Demand) -> Result<(), Failure> {
+        // A nested callback has already drained its siblings. Pass the
+        // completed request back to its owner without exploring unrelated
+        // alternatives in every enclosing queue.
+        if demand.siblings.is_some() { return Err(Failure::NeedProjection(demand)); }
         let first = match self {
             Self::Empty => { *self = Self::Fields(Box::new(demand)); return Ok(()) }
             Self::Fields(first) => first,
@@ -30,15 +33,14 @@ impl Stores {
         {
             return Err(Failure::NeedProjection(demand));
         }
-        let mut add = |key: &str, domain: Domain| {
-            if key == first.path[1] {
-                first.domain = first.domain.map(|d| d.union(domain));
-            } else {
-                first.siblings.entry(key.to_owned()).and_modify(|d| *d = d.union(domain)).or_insert(domain);
-            }
-        };
-        add(&demand.path[1], demand.domain.expect("typed Symbol store"));
-        for (key, domain) in demand.siblings { add(&key, domain); }
+        let key = &demand.path[1];
+        let domain = demand.domain.expect("typed Symbol store");
+        if key == &first.path[1] {
+            first.domain = first.domain.map(|d| d.union(domain));
+        } else {
+            first.siblings.get_or_insert_with(Default::default).entry(key.clone())
+                .and_modify(|d| *d = d.union(domain)).or_insert(domain);
+        }
         Ok(())
     }
 
@@ -64,7 +66,10 @@ impl Stores {
         if matches!(result, Err(Failure::Budget(_))) { return result; }
         match self {
             Self::Empty => result,
-            Self::Fields(first) => Err(Failure::NeedProjection(*first)),
+            Self::Fields(mut first) => {
+                first.siblings.get_or_insert_with(Default::default);
+                Err(Failure::NeedProjection(*first))
+            }
             Self::Collector(id, contract) => Err(Failure::NeedHashPromotion(id, Some(contract))),
         }
     }
@@ -74,6 +79,7 @@ impl Stores {
 mod tests {
     use super::*;
     use std::rc::Rc;
+    use crate::request_environment::Domain;
 
     #[test]
     fn suspended_stores_share_only_a_live_projection_and_hash_owner() {
@@ -96,7 +102,18 @@ mod tests {
         let Err(Failure::NeedProjection(found)) = batch.finish(Ok(())) else { panic!() };
         assert_eq!(found.path, write.path);
         assert_eq!(found.domain, write.domain);
-        assert_eq!(found.siblings.len(), 1);
-        assert_eq!(found.siblings[":x"], Domain::cursor().union(string));
+        let siblings = found.siblings.as_ref().unwrap();
+        assert_eq!(siblings.len(), 1);
+        assert_eq!(siblings[":x"], Domain::cursor().union(string));
+        let mut outer = Stores::default();
+        assert!(outer.suspend(found).is_err());
+        assert!(!outer.pending());
+
+        let mut inner = Stores::default();
+        inner.suspend(write).unwrap();
+        let Err(Failure::NeedProjection(single)) = inner.finish(Ok(())) else { panic!() };
+        assert!(single.siblings.as_ref().unwrap().is_empty());
+        assert!(outer.suspend(single).is_err());
+        assert!(!outer.pending());
     }
 }

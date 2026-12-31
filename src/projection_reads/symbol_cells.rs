@@ -109,7 +109,7 @@ pub(crate) fn learn(
     let id = table.local()?;
     let mut pass = m.native_admission.borrow_mut();
     let mut paths = Vec::new();
-    let siblings = std::mem::take(&mut demand.siblings);
+    let siblings = demand.siblings.take().unwrap_or_default();
     for (field, domain) in std::iter::once((field.clone(), domain)).chain(siblings) {
         demand.path[1] = field;
         demand.domain = Some(domain);
