@@ -87,7 +87,7 @@ mod tests {
         Key {
             record: 9, entry: None, projection: None, environment_receiver: Some(Value::Saved(1)),
             environment: false, source_arity: 0, environment_inputs: vec![], assignment: None,
-            string_producer: false, value_producer: true, throw_targets: Default::default(), arguments: vec![],
+            string_producer: false, value_producer: true, transfer_targets: Default::default(), arguments: vec![],
             active_exception: None, distinct_exception_roots: true, ambient_independent: true,
             excluded_objects: im_rc::hashset![Value::Saved(id)],
         }

@@ -185,7 +185,7 @@ pub(super) fn restore(m: &Machine, id: usize) -> bool {
             || i.strings != strings(m)
             || i.admission.recursive_byte_sharing_used && !admission.recursive_byte_sharing_used
             || !i.speculation.accounted_for(&admission)
-            || !admission.satisfies_summary_reads(&i.admission, &t.reads.admission)
+            || !admission.satisfies_transfer(&i.admission, &t.reads.admission, i.journal.as_ref())
             || t.reads.discovered.iter().any(|(rid, v)| m.discovered_native_methods.contains(rid) != *v)
         {
             continue;
@@ -295,7 +295,7 @@ mod tests {
                 admission: pass.clone(), speculation: restart::Speculation::capture(&pass),
             },
             effect: Rc::new(Effect {
-                reads: restart::Reads { admission: BTreeSet::new(), discovered: BTreeMap::new(), array_domain: false },
+                reads: restart::Reads { representations: None, admission: BTreeSet::new(), discovered: BTreeMap::new(), array_domain: false },
                 before: Default::default(), after: Default::default(), writes: None,
                 result: Summary { types: 1, ..Default::default() }, visits: 12,
             }),

@@ -1128,6 +1128,11 @@ pub fn send(
                     }
                     continue;
                 }
+                if expr::types(&value) == Some(Types::BYTES) && matches!(&args[0], Value::Symbol(_))
+                    && !crate::reflection::presence(&m.world, "Symbol", "to_str")?.0
+                {
+                    continue;
+                }
                 // The same Symbol equality as a direct == call. Literal
                 // symbols do not have a dynamic expression type.
                 let symbol = matches!(&value, Value::Symbol(_))
@@ -1389,8 +1394,17 @@ pub fn send(
     }
     // A scalar cannot equal a collection with no String conversion.
     // Check every possible method before folding the comparison.
-    if let ("==" | "eql?" | "!=", [Value::Dynamic { types, .. }]) = (name, args) {
+    if let ("==" | "eql?" | "!=", [other]) = (name, args) {
         let collections = Types::ARRAY.union(Types::HASH).union(Types::QUERY_PARAMS).union(Types::INDIFFERENT_HASH);
+        let types = match other {
+            Value::Dynamic { types, .. } => *types,
+            Value::Local(id) => match m.state.heap.get(id) {
+                Some(o) if o.class == o.kind && o.site.is_empty() && o.class == "Array" => Types::ARRAY,
+                Some(o) if o.class == o.kind && o.site.is_empty() && o.class == "Hash" => Types::HASH,
+                _ => Types(0),
+            },
+            _ => Types(0),
+        };
         if rt.0 != 0 && rt.subset(Types::OPTIONAL_BYTES.union(Types::BOOL))
             && types.0 != 0 && types.subset(collections)
         {

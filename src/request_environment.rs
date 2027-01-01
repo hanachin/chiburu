@@ -1001,7 +1001,7 @@ pub(crate) fn clear(machine: &mut Machine) {
 // At a write, split only if the new key might alias an existing binding.
 // Distinct stored keys are therefore disjoint on every subsequent path.
 pub(crate) fn overlay_key(machine: &Machine, key: &Value, writing: bool) -> Result<Option<Value>, Failure> {
-    let prefix = key_prefix(machine, key);
+    let prefix = machine.expressions.borrow().literal_prefix(key);
     let mut fields = machine.state.env.keys().filter(|field|
         matches!(field, Value::Dynamic { .. }) || writing && matches!(field, Value::Bytes(b) if b.starts_with(&prefix)))
         .collect::<Vec<_>>();
@@ -1023,20 +1023,6 @@ pub(crate) fn overlay_key(machine: &Machine, key: &Value, writing: bool) -> Resu
     Ok(None)
 }
 
-fn key_prefix(machine: &Machine, key: &Value) -> Vec<u8> {
-    let arena = machine.expressions.borrow();
-    let mut current = key;
-    while !arena.mutable_string_content(current) {
-        let Value::Dynamic { id, .. } = current else { break };
-        match &arena.nodes[id.0 as usize] {
-            Expr::Apply { op: crate::expr::PureOp::Concat, args } => current = &args[0],
-            Expr::Copy { value } | Expr::Encoded { value, .. } | Expr::Snapshot { value, .. } => current = value,
-            _ => break,
-        }
-    }
-    arena.literal_bytes(current).unwrap_or_default()
-}
-
 /// A computed String may alias a prior Ruby assignment or deletion. Resolve
 /// these in the same order as literal reads, before consulting the wire.
 pub(crate) fn computed_read(machine: &Machine, key: &Value, membership: bool) -> Result<Value, Failure> {
@@ -1046,7 +1032,7 @@ pub(crate) fn computed_read(machine: &Machine, key: &Value, membership: bool) ->
     }
     let encoding = if machine.rack_binary { Encoding::Binary } else { Encoding::Utf8 };
     let closed = machine.expressions.borrow().request_field_names.clone();
-    let prefix = key_prefix(machine, key);
+    let prefix = machine.expressions.borrow().literal_prefix(key);
     let mut names = closed.clone().unwrap_or_default();
     for field in machine.state.env.keys() {
         if let Value::Bytes(bytes) = field {

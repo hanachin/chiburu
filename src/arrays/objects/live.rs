@@ -42,29 +42,46 @@ pub(crate) fn bind(arena: &mut expr::Expressions, value: &Value, shape: Shape) {
 // Regexp rows share a field contract, but a lookup must
 // still return the actual stored identity, including a possible miss.
 pub(crate) fn pattern_row(m: &Machine, table: &Value, row: &Value) -> Vec<FieldKey> {
+    indexed_row(m, table, row, "Regexp", [("@source", Types::BYTES), ("@options", Types::INT)])
+}
+
+// The owning table identifies a layout, not an individual instance.
+pub(crate) fn indexed_row<'a>(m: &Machine, table: &Value, row: &Value, class: &str,
+    columns: impl IntoIterator<Item = (&'a str, Types)>) -> Vec<FieldKey>
+{
     let Value::Dynamic { id: rows, .. } = table else { unreachable!() };
     let mut arena = m.expressions.borrow_mut();
     let layout = arena.object_rows.entry(*rows).or_insert_with(|| {
-        let fields = [("@source", Types::BYTES), ("@options", Types::INT)].into_iter()
-            .map(|(name, ty)| (name.into(), Field::Column {
-                key: FieldKey::ivar("Regexp", name), source: None, ty, encoding: None, bound: None,
-            })).collect();
+        let fields = columns.into_iter().map(|(name, ty)| (name.into(), Field::Column {
+            key: FieldKey::ivar(class, name), source: None, ty, encoding: None, bound: None,
+        })).collect();
         Rc::new(Layout {
-            objects: vec![Object { class: "Regexp".into(), frozen: false, fields }],
+            objects: vec![Object { class: class.into(), frozen: false, fields }],
             producers: Default::default(), variants: Default::default(), array_fields: Default::default(),
             hash_fields: Default::default(), string_maps: Default::default(), collectors: Default::default(),
-            symbol_fields: Default::default(), column: None,
+            symbol_fields: Default::default(), record_fields: Default::default(), column: None,
         })
     });
-    let keys = layout.objects[0].fields.iter().map(|(name, _)| FieldKey::ivar("Regexp", name)).collect();
+    let keys = layout.objects[0].fields.iter().map(|(name, _)| FieldKey::ivar(class, name)).collect();
     bind(&mut arena, row, Shape { rows: *rows, member: 0 });
     keys
 }
 
-pub(crate) fn root(m: &Machine, rows: &Value, value: &Value) {
+pub(crate) fn root_shape(arena: &expr::Expressions, rows: &Value) -> Shape {
     let Value::Dynamic { id, .. } = rows else { unreachable!() };
+    arena.instance_refs.get(id).copied().unwrap_or(Shape { rows: *id, member: 0 })
+}
+
+pub(crate) fn element_class(m: &Machine, rows: &Value) -> R<String> {
+    let arena = m.expressions.borrow();
+    let shape = root_shape(&arena, rows);
+    let layout = arena.object_rows.get(&shape.rows).ok_or("missing array element layout")?;
+    Ok(layout.objects[shape.member].class.clone())
+}
+
+pub(crate) fn root(m: &Machine, rows: &Value, value: &Value) {
     let mut arena = m.expressions.borrow_mut();
-    let reference = arena.instance_refs.get(id).copied().unwrap_or(Shape { rows: *id, member: 0 });
+    let reference = root_shape(&arena, rows);
     bind(&mut arena, value, reference);
 }
 
@@ -259,6 +276,28 @@ pub(crate) fn call(m: &mut Machine, receiver: Value, name: &str, args: Vec<Value
                 m.world.ancestors(owner)?.iter().any(|x| x == class.as_ref())
             })
         }
+        ("==" | "eql?", [other]) if m.world.classes.get(owner).is_some_and(|c| c["struct_members"].is_array()) => {
+            // Struct equality observes the members. Identity remains a
+            // pointer comparison, including for two rows with equal data.
+            if m.pure_array_callback { return Err("Struct comparison needs an ordered read".into()); }
+            if expr::types(other) != Some(Types::INSTANCE) {
+                return Err("Struct comparison needs a represented instance".into());
+            }
+            if class(m, other)? != *owner { Value::Bool(false) } else {
+                let width = m.world.classes[owner]["struct_members"].as_array().unwrap().len();
+                let mut equal = Value::Bool(true);
+                for index in 0..width {
+                    let slot = format!("$struct:{index}");
+                    let left = borrowed_field(m, &receiver, &slot)?;
+                    let right = borrowed_field(m, other, &slot)?;
+                    let same = crate::collection_equality::known(m, &left, &right, name)?;
+                    equal = m.expressions.borrow_mut().select(same, equal, Value::Bool(false))?;
+                }
+                let (result, action) = crate::predicate_values::snapshot(m, equal)?;
+                return crate::arrays::returning_with_action(m, result, destination, Some(action))?
+                    .ok_or("missing Struct comparison continuation".into());
+            }
+        }
         ("equal?" | "==" | "eql?", [other]) => {
             let rhs = shape(&m.expressions.borrow(), other);
             if rhs.is_none() && expr::types(other).is_some_and(|t| t.contains(Types::INSTANCE)) {
@@ -300,13 +339,13 @@ pub(crate) fn field(m: &mut Machine, receiver: Value, name: &str, write: Option<
     let (reference, layout) = resolve(m, &receiver)?;
     let object = &layout.objects[reference.member];
     let field = object.fields.iter().find(|(key, _)| key == name).map(|(_, value)| value);
+    // A projected Struct slot may hold a reference whose identity
+    // cannot be represented. It is never an absent Ruby ivar.
+    if name.starts_with("$struct:") && field.is_none() {
+        return Err("Struct member needs shared reference storage".into());
+    }
     if let Some(value) = write {
         if object.frozen { return Err(Failure::Ruby(Value::error("FrozenError"))); }
-        if let Some(Some(symbols)) = layout.symbol_fields.get(name) {
-            if !matches!(&value, Value::Symbol(key) if symbols.contains(key)) && value != Value::Nil {
-                return Err("instance write changes its Symbol domain".into());
-            }
-        }
         let Some(Field::Column { key, ty, .. }) = field else {
             if field.is_none() && !m.pure_array_callback {
                 if let Some(domain) = expr::types(&value).filter(|ty| ty.subset(tree::hash_domain())) {
@@ -331,6 +370,7 @@ pub(crate) fn field(m: &mut Machine, receiver: Value, name: &str, write: Option<
                 let (event, hash) = crate::runtime_hashes::collection_slot(m, Types::HASH, Some(tree::field_hash_domain(&layout, name)));
                 tree::annotate(m, &hash, reference, Types::HASH, name);
                 m.state.runtime_hashes.insert(id, hash.clone());
+                m.iterator_hash_reads.set_bound(hash.clone(), Default::default());
                 value = hash;
                 allocations.push(crate::runtime_hashes::Allocation::Hash {
                     event, pairs: Vec::new(), types: Types::HASH, frozen: false,
@@ -339,12 +379,24 @@ pub(crate) fn field(m: &mut Machine, receiver: Value, name: &str, write: Option<
                 // A materialized list can have an empty compile-time prefix
                 // even though its runtime header already contains children.
                 && !m.state.runtime_arrays.contains_key(&id)
-                && (!o.data.is_empty() || layout.array_fields.get(name) == Some(&Types::OPTIONAL_BYTES))
                 && o.ivars.is_empty() && o.site.is_empty() && o.default == Value::Nil
                 && !m.state.frozen.contains(&id) && !m.state.escaped_arrays.contains(&id)
                 && id >= first)
             {
-                if o.data.iter().all(|v| expr::types(&m.resolve(v)).is_some_and(|t| t.subset(Types::OPTIONAL_BYTES))) {
+                if o.data.is_empty() && ty.contains(Types::ARRAY)
+                    && layout.array_fields.get(name).is_none_or(|kind| *kind == Types::INSTANCE)
+                {
+                    // The replacement owns a fresh header even when the
+                    // previous list was also empty and is still aliased.
+                    let (event, array) = crate::runtime_hashes::collection_slot(m, Types::ARRAY, Some(Types::INSTANCE));
+                    tree::annotate(m, &array, reference, Types::ARRAY, name);
+                    m.state.runtime_arrays.insert(id, array.clone());
+                    m.array_facts.set_shape(&array, crate::array_facts::Shape::default());
+                    allocations.push(crate::runtime_hashes::Allocation::Array { event, items: vec![], frozen: false });
+                    value = array;
+                } else if (!o.data.is_empty() || layout.array_fields.get(name) == Some(&Types::OPTIONAL_BYTES))
+                    && o.data.iter().all(|v| expr::types(&m.resolve(v)).is_some_and(|t| t.subset(Types::OPTIONAL_BYTES)))
+                {
                     tree::Schema::include_write(m, &receiver, reference, &layout, name, Types::ARRAY, &value, Some(Types::OPTIONAL_BYTES))?;
                     if ty.contains(Types::ARRAY) && layout.array_fields.get(name) == Some(&Types::OPTIONAL_BYTES) {
                         value = tree::pack_strings(m, id, reference, name, &mut allocations)?;
@@ -372,20 +424,31 @@ pub(crate) fn field(m: &mut Machine, receiver: Value, name: &str, write: Option<
         {
             return Err("instance write changes the collector field layout".into());
         }
-        let incoming = expr::types(&value);
+        let incoming = tree::scalar(&value);
         let changes_tag = incoming.is_some_and(|t| t.contains(Types::BYTES)) && {
             let arena = m.expressions.borrow();
             tree::encoding(&arena, &receiver, key).is_some_and(|mode| arena.encoding(&value) != Some(mode))
         };
-        if let Some(domain) = incoming.filter(|t| (changes_tag || !t.subset(*ty)) && t.subset(tree::hash_domain())) {
+        let changes_symbols = tree::changes_symbols(m, &layout, name, &value);
+        let permitted = incoming.is_some_and(|t| tree::write_permitted(m, &receiver, &layout, name, t, &value));
+        if let Some(domain) = incoming.filter(|t| (changes_tag || changes_symbols || !permitted || !t.subset(*ty))
+            && t.subset(tree::hash_domain()))
+        {
             tree::Schema::include_write(m, &receiver, reference, &layout, name, domain, &value, None)?;
         }
-        if !expr::types(&value).is_some_and(|t| t.subset(*ty) && tree::write_permitted(m, &receiver, &layout, name, t)) {
-            return Err("instance write escapes the represented field domain".into());
+        if changes_symbols || !permitted || !incoming.is_some_and(|t| t.subset(*ty)) {
+            return Err(format!("instance write escapes the represented field domain for {}{name}: {incoming:?} into {ty:?}", object.class).into());
         }
         if changes_tag { return Err("instance write changes the represented field encoding".into()); }
+        if name.starts_with("$struct:") && incoming == Some(Types::INT)
+            && crate::instance_projection::integer_value(m, &value).is_none()
+        {
+            return Err("Struct slot needs a bounded Integer".into());
+        }
+        tree::check_record(m, &layout, name, &value)?;
         tree::check_integer(m, reference, *ty, &value)?;
         crate::runtime_hashes::mark_escape(m, &value);
+        crate::array_contents::publish(&mut m.expressions.borrow_mut(), &value);
         m.array_facts.fields.store(&m.expressions.borrow(), &receiver, key, &value);
         return Ok((value.clone(), Some(Action::StoreField { row: receiver, field: key.clone(), value, allocations })));
     }
@@ -394,21 +457,52 @@ pub(crate) fn field(m: &mut Machine, receiver: Value, name: &str, write: Option<
         Some(Field::Constant(value)) => value.clone(),
         Some(Field::Link(index)) => member(m, &receiver, *index)?,
         Some(Field::Column { key, ty, .. }) => {
-            let checked = *ty == Types::INT && m.expressions.borrow().tuple_layouts.contains_key(&reference.rows);
+            let checked = *ty == Types::INT && (name.starts_with("$struct:")
+                || m.expressions.borrow().tuple_layouts.contains_key(&reference.rows));
             let ty = tree::refine_field(m, &layout, &receiver, name, *ty);
             let ty = m.array_facts.fields.read(reference.rows, &receiver, key, ty);
+            // This row can have a known tag even when other rows have
+            // changed theirs. The reaching definition is killed by a
+            // potentially aliased store and intersected at joins.
+            if ty == Types::SYMBOL {
+                if let Some(tag) = m.array_facts.fields.tag(&receiver, &object.class, name) {
+                    return Ok((Value::Symbol(tag.into()), None));
+                }
+            }
             let source = m.array_facts.fields.array_source(&receiver, key);
             let modes = m.array_facts.fields.modes(&m.expressions.borrow(), &receiver, key);
             let item = m.expressions.borrow_mut().fresh(Expr::LoadField {
-                row: receiver, field: key.clone(), modes,
+                row: receiver.clone(), field: key.clone(), modes,
             }, ty);
             // Reassignment can change the encoding or the integer range.
             // Do not reuse the initial column's more precise facts here.
+            if ty.contains(Types::INSTANCE) && !ty.contains(Types::ARRAY) {
+                if let Some(&owner) = layout.record_fields.get(name) {
+                    let seed = crate::saved::records::Seed::find(m, owner)?.ok_or("lost Struct table")?;
+                    let pool = m.expressions.borrow_mut().intern(
+                        Expr::SavedHash(expr::HashPartition::Records(owner)), Types::HASH);
+                    seed.bind(m, &pool, &item);
+                }
+            }
             if !m.pure_array_callback {
                 let (value, action) = crate::predicate_values::snapshot(m, item)?;
                 tree::annotate(m, &value, reference, ty, name);
-                if let Some(shape) = source.and_then(|id| m.expressions.borrow().instance_refs.get(&id).copied()) {
-                    bind(&mut m.expressions.borrow_mut(), &value, shape);
+                if let Some(id) = source {
+                    crate::array_contents::record(&mut m.expressions.borrow_mut(), &value, id);
+                    let shape = m.expressions.borrow().instance_refs.get(&id).copied();
+                    if let Some(shape) = shape { bind(&mut m.expressions.borrow_mut(), &value, shape); }
+                    // Keep the ordered read. Only transfer the empty
+                    // length while both the header and the field survive.
+                    if m.array_facts.length(&Value::Dynamic { id, types: Types::ARRAY }) == Some(0) {
+                        m.array_facts.set_shape(&value, crate::array_facts::Shape::default());
+                    }
+                }
+                if (source.is_none() && ty == Types::ARRAY)
+                    || ty.contains(Types::SYMBOL) && ty.subset(Types::SYMBOL.union(Types::NIL))
+                {
+                    if let Value::Dynamic { id, .. } = &value {
+                        m.array_facts.fields.remember_load(&receiver, key, *id, ty);
+                    }
                 }
                 let value = if checked {
                     m.expressions.borrow_mut().apply(PureOp::BoundedInteger {

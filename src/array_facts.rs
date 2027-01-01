@@ -115,6 +115,11 @@ impl Shape {
         Some(Self { length: self.length, integers, hashes, hash_origins })
     }
 
+    pub(crate) fn after_append(mut self, count: usize) -> Self {
+        self.length += count;
+        self
+    }
+
     pub(crate) fn after_remove(mut self, first: bool) -> Self {
         if first {
             self.integers.retain_mut(|(index, _)| {
@@ -141,7 +146,9 @@ impl Shape {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Facts {
     pub(crate) fields: crate::arrays::objects::field_versions::Versions,
-    pub(crate) lasts: HashMap<Value, Value>,
+    // A stable index denotes the same object until a possible write.
+    // The -1 entry also serves Array#last and an immediately preceding push.
+    pub(crate) indexed_reads: HashMap<(Value, i64), Value>,
     pub(crate) positions: HashMap<Value, Regions>,
     shapes: HashMap<Value, Shape>,
 }
@@ -154,6 +161,21 @@ pub(crate) fn allocation(arena: &Expressions, value: &Value) -> Option<u32> {
         Expr::CollectionSlot { event, .. } if *event == id.0 => Some(*event),
         _ => None,
     }
+}
+
+pub(crate) fn disjoint(arena: &Expressions, value: &Value, target: &Value) -> bool {
+    let (Value::Dynamic { id: read, .. }, Value::Dynamic { id: write, .. }) = (value, target)
+        else { return false };
+    // A captured field read or a different element contract can have a
+    // different expression id while denoting the very same allocation.
+    // This does not make the later expression a fresh allocation.
+    let origin = |v: &Value| {
+        let id = crate::array_contents::identity(arena, v)?;
+        allocation(arena, &crate::array_contents::pointer(id))
+    };
+    origin(value).zip(origin(target)).is_some_and(|(a, b)| a != b)
+        || arena.array_copy_sources.get(read) == Some(write)
+        || arena.array_copy_sources.get(write) == Some(read)
 }
 
 pub(crate) fn returned_shape(
@@ -197,6 +219,7 @@ pub(crate) fn returned_shape(
 
 impl Facts {
     pub(crate) fn forget_elements(&mut self) {
+        self.fields.forget_members();
         *self = Self { fields: std::mem::take(&mut self.fields), ..Self::default() };
     }
 
@@ -304,20 +327,14 @@ impl Facts {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.lasts.is_empty() && self.positions.is_empty() && self.shapes.is_empty() && self.fields.is_empty()
+        self.indexed_reads.is_empty() && self.positions.is_empty() && self.shapes.is_empty() && self.fields.is_empty()
     }
 
     pub(crate) fn write(&mut self, arena: &Expressions, target: &Value) {
         if self.is_empty() { return; }
-        let target_site = allocation(arena, target);
-        let disjoint = |value: &Value| {
-            let (Value::Dynamic { id: read, .. }, Value::Dynamic { id: write, .. }) = (value, target)
-                else { return false };
-            target_site.zip(allocation(arena, value)).is_some_and(|(a, b)| a != b)
-                || arena.array_copy_sources.get(read) == Some(write)
-                || arena.array_copy_sources.get(write) == Some(read)
-        };
-        self.lasts.retain(|value, _| disjoint(value));
+        self.fields.forget_members();
+        let disjoint = |value: &Value| disjoint(arena, value, target);
+        self.indexed_reads.retain(|(array, _), _| disjoint(array));
         self.positions.retain(|value, _| disjoint(value));
         self.shapes.retain(|value, _| disjoint(value));
     }
@@ -326,8 +343,8 @@ impl Facts {
     /// on the shared continuation. Exceptional exits retain their own machine.
     pub(crate) fn intersect(&mut self, other: &Self) {
         self.fields.intersect(&other.fields);
-        if !self.lasts.ptr_eq(&other.lasts) {
-            self.lasts.retain(|value, fact| other.lasts.get(value) == Some(fact));
+        if !self.indexed_reads.ptr_eq(&other.indexed_reads) {
+            self.indexed_reads.retain(|value, fact| other.indexed_reads.get(value) == Some(fact));
         }
         if !self.positions.ptr_eq(&other.positions) {
             self.positions.retain(|value, fact| other.positions.get(value) == Some(fact));
@@ -369,14 +386,14 @@ mod tests {
 
     fn observe(facts: &mut Facts, value: &Value) {
         facts.set_shape(value, Shape { length: 3, ..Shape::default() });
-        facts.lasts.insert(value.clone(), Value::int(9));
+        facts.indexed_reads.insert((value.clone(), -1), Value::int(9));
         facts.positions.insert(value.clone(), Regions::shared(Types::INT, Types::NIL));
     }
 
     fn check(facts: &Facts, value: &Value, present: bool) {
         assert_eq!(facts.shapes.contains_key(value), present);
         assert_eq!(facts.positions.contains_key(value), present);
-        assert_eq!(facts.lasts.contains_key(value), present);
+        assert_eq!(facts.indexed_reads.contains_key(&(value.clone(), -1)), present);
     }
 
     #[test]

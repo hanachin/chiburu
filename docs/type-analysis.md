@@ -629,6 +629,20 @@ For example, `rows.first.note = "!"` after a loop can introduce `@note` on an ob
 
 A subsequent `each` can use the [producer’s exit facts](../src/arrays/objects/field_versions.rs) for its current argument if each position received a distinct fresh object and earlier visits cannot modify unvisited objects. This lets the block read a completed payload and then clear it. A repeated reference or a possible write through another alias invalidates this reasoning. For example, `left.concat(right)` copies references. Changing a row through `right` is visible through `left`, while popping it from `right` leaves the length of `left` unchanged. The [array operation](../src/runtime_hashes.rs) checks the element contracts and drops the proof of distinct rows.
 
+For arrays stored in fields, the analyzer tracks [array identity and the element types on each path](../src/array_contents.rs) separately.
+
+```ruby
+list = parent.children
+parent.children.map! { |child| [child, child] }
+list.flatten!
+```
+
+When both reads refer to the same array, `list` sees the replacements made by `map!`. [Loop analysis](../src/host_each/in_place.rs) takes the next block argument from the unvisited suffix. After normal completion every element is an array. A `break` or exception leaves a prefix of arrays followed by the original elements from the current position onward. In either case, `flatten!` restores the child element type. Assigning `parent.children = []` redirects subsequent field reads while `list` keeps its original reference. The history of element types exists only during analysis.
+
+When a node holds a nested hash, the same key can refer to different arrays on different paths. [The heap analysis](../src/heap_regions.rs) takes the union of readable element types and the intersection of permitted writes. For example, a lookup may yield an array of integers or an array of strings. Both support a length query. Appending an integer requires proof that the reference points to an array that can hold integers.
+
+For example, after a guard on `parent.children.first.kind == :text`, the analyzer matches the array reference and index when it sees `parent.children.first.value`. A possible write to the array through any alias invalidates that observation.
+
 A recursive method can receive both an element loaded from an array and a temporary object awaiting insertion. Suppose it reads `node.options[:start]` on the temporary object. The analyzer records the [argument position and field path](../src/projection_reads.rs). On replay it follows that path on the actual argument. The two calls can use different object identities and storage locations.
 
 The residual program names each instance variable by class and name. [Wasm storage selection](../src/wasm/instance_storage.rs) assigns offsets when emission starts. Constructors and methods for the same class agree on the offsets of all read fields. A field with no reads can lose its storage while evaluation of its initializer and later writes stays ordered. Each allocation keeps its own identity even when no fields need storage. For an object backed by an existing `map` projection, the emitter resolves each field against the corresponding member of the projected graph.

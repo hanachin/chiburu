@@ -1094,6 +1094,13 @@ pub(crate) fn scan_shared(
     }
     if matches!(mode, Some(Iteration::Compact | Iteration::Select | Iteration::Reject)) {
         verify(m, "Array", "<<", false)?;
+        // An object predicate may update captured state or observe a tag
+        // written by a preceding call. Analyze it in Ruby evaluation order.
+        if element == Types::INSTANCE && !m.pure_array_callback
+            && matches!(mode, Some(Iteration::Select | Iteration::Reject))
+        {
+            return crate::host_each::analyze_shared_array(m, array.clone(), block, &array, name, destination).map(Some);
+        }
     }
     if include {
         for (types, _, class) in m.world.runtime_classes.clone().iter() {
@@ -2058,10 +2065,15 @@ fn fold_with(
         let item = if let Some((low, high)) = item_bounds {
             operation(m, PureOp::BoundedInteger { low, high }, vec![item], Types::INT)
         } else { item };
-        if matches!(&array, Value::Dynamic { id, .. }
-            if matches!(m.expressions.borrow().nodes[id.0 as usize], Expr::SharedArrayContents { .. }))
-        {
-            crate::heap_strings::annotate(&mut m.expressions.borrow_mut(), &item, crate::heap_strings::Slot::Array);
+        if let Value::Dynamic { id, .. } = &array {
+            let source = match &m.expressions.borrow().nodes[id.0 as usize] {
+                Expr::SharedArrayContents { array, .. } => Some(array.clone()),
+                _ => None,
+            };
+            if let Some(source) = source {
+                if element == Types::INSTANCE { objects::live::root(m, &source, &item); }
+                crate::heap_strings::annotate(&mut m.expressions.borrow_mut(), &item, crate::heap_strings::Slot::Array);
+            }
         }
         let body = step(m, parameter, carried, item, params)?;
         let types = expr::types(&body.value).ok_or("reduce result type unknown")?;
@@ -2506,35 +2518,14 @@ fn pure_result(
                     crate::loop_backref::restore_for_projection(entry, &mut state, widened)?;
                     projected = project_caller(entry, &state, scan);
                 }
-                if projected == *entry {
+                let transfer = crate::symbolic::join::Transition::new(entry, &projected);
+                if transfer.unchanged() {
                     drop(arena);
                     let mut body = CallbackBody::returned(&plan.expressions, value, mode);
                     body.captured = captured;
                     return Ok(body);
                 }
-                let fields = [
-                    ("heap", projected.heap != entry.heap),
-                    ("aliases", projected.aliases != entry.aliases),
-                    (
-                        "frozen strings",
-                        projected.frozen_bytes != entry.frozen_bytes,
-                    ),
-                    (
-                        "captured cells",
-                        projected.capture_cells != entry.capture_cells,
-                    ),
-                    (
-                        "runtime arrays",
-                        projected.runtime_arrays != entry.runtime_arrays,
-                    ),
-                    (
-                        "environment",
-                        projected.env != entry.env || projected.env_presence != entry.env_presence,
-                    ),
-                ]
-                .into_iter()
-                .filter_map(|(name, changed)| changed.then_some(name))
-                .collect::<Vec<_>>();
+                let fields = transfer.differences();
                 return Err(format!(
                     "runtime iterator writes caller state ({})",
                     fields.join(", ")

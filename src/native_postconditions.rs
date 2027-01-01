@@ -119,8 +119,8 @@ impl Writes {
             }
             Action::NativeCall { .. } | Action::Delete { .. } | Action::ShiftHash { .. } | Action::Clear { .. }
             | Action::WriteBinding { .. } | Action::DeleteBinding { .. }
-            | Action::Merge { .. } | Action::ConcatArray { .. } | Action::PushArray { .. } | Action::PopArray { .. } | Action::ShiftArray { .. }
-            | Action::CompactArray { .. } => self.0.clear(),
+            | Action::Merge { .. } | Action::ClearArray { .. } | Action::ConcatArray { .. } | Action::PushArray { .. } | Action::PopArray { .. } | Action::ShiftArray { .. }
+            | Action::EditArray { .. } => self.0.clear(),
             _ => {}
         }
     }

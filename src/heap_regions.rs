@@ -92,6 +92,55 @@ const CHILD_KINDS: [Types; 2] = [Types::ARRAY, Types(COLLECTIONS.0 & !Types::ARR
 
 pub(crate) const INDEX_LIMIT: usize = 16;
 
+/// Obligations for one nested dictionary. String keys hold text. Symbol
+/// keys may retain Arrays allocated on different paths. Their headers
+/// remain independent, so a read through the dictionary must see the
+/// union of the elements and can only write what *all* headers allow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Partition {
+    symbols: Types,
+    elements: Layer,
+}
+
+impl Partition {
+    pub(crate) fn strings() -> Self {
+        Self { symbols: Types::ARRAY.union(Types::NIL),
+            elements: Regions::writable_array(Types::OPTIONAL_BYTES).whole.levels[0] }
+    }
+
+    pub(crate) fn array(child: &Regions) -> Option<Self> {
+        (child.whole.scalar_array() && *child == Regions::wide(child.whole)).then(||
+            Self { elements: child.whole.levels[0], ..Self::strings() })
+    }
+
+    pub(crate) fn include_value(mut self, ty: Types) -> Option<Self> {
+        if !ty.subset(Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL).union(Types::SYMBOL)) {
+            return None;
+        }
+        self.symbols = self.symbols.union(ty);
+        Some(self)
+    }
+
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.symbols = self.symbols.union(other.symbols);
+        self.elements = self.elements.union(other.elements);
+    }
+
+    pub(crate) fn admits(self, child: Self) -> bool {
+        self.elements.union(child.elements) == self.elements
+    }
+
+    fn region(self) -> Regions {
+        let mut region = Regions::scalar_array_hash();
+        region.whole.levels[0].hash_keys = Types::SYMBOL.union(Types::OPTIONAL_BYTES).0;
+        region.whole.levels[0].hashes = self.symbols.union(Types::OPTIONAL_BYTES).0;
+        region.whole.levels[0].hash_writes = Types::NIL.0;
+        region.whole.levels[1] = self.elements;
+        region.key_kinds = Some((0, self.symbols, Types::OPTIONAL_BYTES));
+        region
+    }
+}
+
 /// A bounded summary of allocation edges. Keep the exact prefix separately
 /// so reads through different child allocations do not share one schema.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -368,11 +417,13 @@ impl Regions {
     }
 
     pub(crate) fn partitioned_collector() -> Self {
-        let mut region = Self::scalar_array_hash();
-        region.whole.levels[0].hash_keys = Types::SYMBOL.union(Types::OPTIONAL_BYTES).0;
-        region.whole.levels[0].hash_writes = Types::NIL.0;
-        region.key_kinds = Some((0, Types::ARRAY.union(Types::NIL), Types::OPTIONAL_BYTES));
-        region
+        Partition::strings().region()
+    }
+
+    pub(crate) fn partition(&self) -> Option<Partition> {
+        let (0, symbols, _) = self.key_kinds? else { return None };
+        let p = Partition { symbols, elements: self.whole.levels[1] };
+        (*self == p.region()).then_some(p)
     }
 
     pub(crate) fn keyed_domain(&self, keys: Types) -> Option<Types> {
@@ -454,20 +505,20 @@ impl Regions {
     }
 
     pub(crate) fn index_values(&mut self, keys: &BTreeMap<Vec<u8>, Types>,
-        collectors: Option<&std::collections::BTreeSet<Vec<u8>>>,
+        collectors: Option<&BTreeMap<Vec<u8>, Partition>>,
     ) {
         self.keys = Some(Rc::new(keys.iter().map(|(key, types)| {
-            let children = if collectors.is_some_and(|set| set.contains(key)) {
-                Self::partitioned_collector()
+            let children = if let Some(partition) = collectors.and_then(|map| map.get(key)) {
+                partition.region()
             } else if types.contains(Types::ARRAY) && !types.contains(Types::HASH) {
                 Self::writable_array(Types::OPTIONAL_BYTES)
             } else { self.tail() };
             (key.clone(), Indexed { types: *types, children })
         }).collect()));
-        if collectors.is_some_and(|set| !set.is_empty()) {
+        for partition in collectors.into_iter().flat_map(|map| map.values()) {
             // Unknown-key reads cannot use a particular child's partition.
             // Widen the possible reads and intersect write permissions.
-            let child = Self::partitioned_collector().whole;
+            let child = partition.region().whole;
             for (layer, other) in self.whole.levels[1..].iter_mut().zip(child.levels) {
                 *layer = layer.union(other);
             }
@@ -683,6 +734,23 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_child_read_unions_elements_and_intersects_write_permissions() {
+        let text = Partition::strings();
+        let number = Partition::array(&Regions::writable_array(Types::INT)).unwrap();
+        assert!(!text.admits(number));
+        let mut both = text;
+        both.merge(number);
+        assert!(both.admits(text) && both.admits(number));
+        let nested = both.include_value(Types::BOOL).unwrap().region();
+        assert_eq!(nested.keyed_domain(Types::BYTES), Some(Types::OPTIONAL_BYTES));
+        assert_eq!(nested.keyed_domain(Types::SYMBOL), Some(Types::ARRAY.union(Types::BOOL).union(Types::NIL)));
+        let child = nested.tail();
+        assert_eq!(child.whole.values(Types::ARRAY), Some(Types::OPTIONAL_BYTES.union(Types::INT)));
+        assert_eq!(child.whole.writes(Types::ARRAY), Types(0));
+        assert!(Partition::array(&Regions::writable_array(Types::ARRAY)).is_none());
+    }
+
+    #[test]
     fn dictionary_partitions_apply_to_the_child_only() {
         let parent = Regions::partitioned_dictionary();
         let child = parent.tail();
@@ -786,7 +854,7 @@ mod tests {
         let plain = b"plain".to_vec();
         outer.index_values(&BTreeMap::from([
             (indexed.clone(), Types::HASH), (plain.clone(), Types::HASH),
-        ]), Some(&std::collections::BTreeSet::from([indexed.clone()])));
+        ]), Some(&BTreeMap::from([(indexed.clone(), Partition::strings())])));
         let (_, nested) = outer.key(&indexed).unwrap();
         let (_, scalar) = outer.key(&plain).unwrap();
         assert_eq!(nested.keyed_domain(Types::SYMBOL), Some(Types::ARRAY.union(Types::NIL)));

@@ -64,6 +64,7 @@ pub(crate) struct Inputs {
     pub(crate) header_plans: BTreeSet<(u64, Rc<str>, bool)>,
     pub(crate) forwarding: BTreeSet<(u64, u64)>,
     pub(crate) objects: BTreeSet<u64>,
+    pub(crate) representations: crate::symbolic::join::Dependencies,
     sites: BTreeSet<(u64, u64)>,
     constant_names: BTreeSet<String>,
     features: BTreeSet<String>,
@@ -195,6 +196,12 @@ pub(crate) fn throw_targets() { note(|inputs| inputs.throw_targets = true); }
 pub(crate) fn inline_policy() { note(|inputs| inputs.inline_policy = true); }
 pub(crate) fn binding_tags(mask: u64) { note(|inputs| inputs.binding_tags |= mask); }
 pub(crate) fn opaque() { note_all(|inputs| inputs.opaque = true); }
+pub(crate) fn hash_copy(site: crate::runtime_hashes::CopySite) {
+    note(|inputs| { inputs.representations.copies.insert(site); });
+}
+pub(crate) fn array_policy() {
+    note(|inputs| inputs.representations.array_policy = true);
+}
 pub(crate) fn object(id: u64) { note(|inputs| { inputs.objects.insert(id); }); }
 pub(crate) fn objects(ids: &BTreeSet<u64>) {
     note(|inputs| inputs.objects.extend(ids));
@@ -382,6 +389,7 @@ impl Inputs {
         outer.header_plans.extend(self.header_plans.iter().cloned());
         outer.forwarding.extend(&self.forwarding);
         outer.objects.extend(&self.objects);
+        outer.representations.include(&self.representations);
         outer.classes.extend(self.classes.iter().cloned());
         outer.presence.extend(self.presence.iter().cloned());
         outer.methods.extend(self.methods.iter().cloned());
@@ -400,6 +408,7 @@ impl Inputs {
 
     pub(crate) fn translate(&mut self, links: &links::Links) -> Result<(), &'static str> {
         self.projections.relink(links)?;
+        self.representations.relink(links)?;
         self.observed_bounds = self.observed_bounds.iter().map(|s| s.relink(links)).collect::<Result<_, _>>()?;
         self.heap_writes = self.heap_writes.iter().map(|s| s.relink(links)).collect::<Result<_, _>>()?;
         self.records = self.records.iter().map(|&id| links.current(id)).collect::<Result<_, _>>()?;

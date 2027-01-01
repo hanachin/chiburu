@@ -504,7 +504,7 @@ mod tests {
         let mut nodes = vec![Node::ArrayEach {
             iteration: ArrayEach {
                 array: array.clone(), hash_input: false, shared_array_input: false, reverse: false,
-                map_in_place: false, indexed: false, input_start: None, hash: None, collect: false,
+                in_place: None, indexed: false, input_start: None, hash: None, collect: false,
                 shared_output: false, parameter: *parameter, root: NodeId(0), nodes: vec![],
             }.into(),
             next: NodeId(0), failures: vec![],
@@ -691,7 +691,7 @@ pub(crate) fn invalidate_except_fresh(m: &mut Machine, fresh_from: Option<crate:
     let writes = m.expressions.borrow().shared_string_writes;
     m.state.assumptions.retain(|test, _| {
         if crate::request_environment::is_text_fact(test) { return !writes; }
-        !matches!(test, Value::Record(name, _) if matches!(name.as_ref(), "observed-ascii" | "observed-string-tag" | crate::regexp::NORMALIZED | crate::arrays::VALID_FIELDS))
+        !matches!(test, Value::Record(name, _) if matches!(name.as_ref(), "observed-ascii" | "observed-string-tag" | crate::branch_facts::MEMBERSHIP | crate::regexp::NORMALIZED | crate::arrays::VALID_FIELDS))
             && !sensitive(test)
     });
     m.state.aliases.retain(|test, _| !sensitive(test));

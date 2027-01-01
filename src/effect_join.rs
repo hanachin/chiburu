@@ -904,7 +904,7 @@ impl Boundary {
             let all_prior = shared.stack.last().unwrap().registers.iter().all(|value| self.prior(value));
             let group = all_prior.then(|| resumed.iter_mut().find(|arrival| {
                 arrival.projected.as_ref().is_some_and(|prior| {
-                    shared.same_forward_continuation(prior) && shared.state == prior.state
+                    crate::symbolic::join::forward(&shared, prior)
                 })
             })).flatten();
             if let Some(group) = group {
@@ -1117,7 +1117,7 @@ impl Boundary {
             let first = machines[0];
             let same = (matches!(projection, Projection::Continuation(..))
                 || first.stack.last().unwrap().registers.iter().all(|v| self.prior(v)))
-                && machines[1..].iter().all(|m| first.same_forward_continuation(m) && first.state == m.state);
+                && machines[1..].iter().all(|m| crate::symbolic::join::forward(first, m));
             let (mut joined, actions) = if same {
                 let mut m = first.clone();
                 m.array_facts.fields = crate::arrays::objects::field_versions::Versions::merge(&edges);

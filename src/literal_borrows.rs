@@ -289,7 +289,7 @@ impl Uses {
                 self.store(hash, std::slice::from_ref(pair));
                 allocations
             }
-            Merge { hash, inputs, allocations } => {
+            Merge { hash, inputs, allocations, .. } => {
                 for input in inputs {
                     let values = match input { MergeInput::Hash(source) | MergeInput::StoredEntries(source) => std::slice::from_ref(source),
                                                MergeInput::Pairs(pairs) => pairs.as_slice() };
@@ -298,6 +298,7 @@ impl Uses {
                 allocations
             }
             StoreField { row, value, allocations, .. } => { self.store(row, std::slice::from_ref(value)); allocations }
+            ClearArray { array } => { self.store(array, &[]); return; }
             ConcatArray { array, source } => {
                 self.store(array, std::slice::from_ref(source));
                 return;
@@ -324,7 +325,7 @@ impl Uses {
             ReadBinding { event, binding, .. } | ReadExceptionBinding { event, binding }
             | DeleteBinding { event, binding } => { self.event_value(*event, binding); return; }
             LastArray { event, array } | ArrayAt { event, array, .. } | PopArray { event, array }
-            | ShiftArray { event, array } | CompactArray { event, array } => {
+            | ShiftArray { event, array } | EditArray { event, array, .. } => {
                 self.event_value(*event, array);
                 return;
             }
@@ -337,7 +338,7 @@ impl Uses {
         let result = self.iteration(each.parameter);
         self.parameter(each.parameter, &each.array);
         self.add(result, &each.array);
-        if each.map_in_place { self.bind(result, &each.array); }
+        if each.in_place.is_some() { self.bind(result, &each.array); }
         match &each.hash {
             Some(HashInitializer::New(pairs) | HashInitializer::NewParams(pairs) | HashInitializer::NewIndifferent(pairs)) => {
                 for pair in pairs { self.add(result, pair); }

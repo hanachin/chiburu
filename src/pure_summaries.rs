@@ -41,6 +41,7 @@ pub(crate) struct Summaries {
     pub(crate) predicate_hits: usize,
     pub(crate) iteration_hits: usize,
     pub(crate) guard_hits: usize,
+    pub(crate) saved_records: HashMap<u64, Option<Rc<crate::saved::records::Seed>>>,
     pub(crate) saved_hashes: HashMap<u64, Option<crate::saved::HashIndex>>,
     pub(crate) hash_key_normalizers: HashMap<u64, Option<std::rc::Rc<crate::hash_delegate_prefix::Normalizer>>>,
     pub(crate) hits: u64,

@@ -150,6 +150,21 @@ module ChiburuPrototype
         unless globals.empty?
           @data['global_variables'] = globals.transform_values { |id| value(id) }
         end
+        # Share the visible names inherited from an initialized superclass.
+        # A missing parent in the core image (e.g. BasicObject) needs no
+        # synthetic class. The child has a complete list in that case.
+        @nodes.each_value do |row|
+          names = row['instance_names']
+          next unless names && (entry = @classes[class_name(row)])
+          parent = node(row['superclass']) if row['superclass']
+          base = class_name(parent) if parent && parent['instance_names']
+          if base && @classes.key?(base) && @classes[base]['id'] == entry['super']
+            inherited = parent.fetch('instance_names')
+            entry['instance_names'] = {'base'=>base, 'add'=>names - inherited, 'hide'=>inherited - names}
+          else
+            entry['instance_names'] = {'add'=>names}
+          end
+        end
         ProgramDraft.new(@data)
       end
 

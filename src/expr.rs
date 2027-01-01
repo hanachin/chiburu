@@ -126,6 +126,7 @@ pub enum PureOp {
     Base64Decode { mode: u8 },
     Base64End,
     PackInteger { width: u8, big: bool },
+    PackUnicode,
     UnpackIntegers { width: u8, big: bool, signed: bool, count: i32 },
     StringRepeat,
     StringReverseShort,
@@ -136,7 +137,7 @@ pub enum PureOp {
     UnicodeCase { upper: bool },
     Reverse,
     IntegerParse,
-    StrictInteger(i8),
+    ParseInteger { radix: i8, strict: bool },
     ExactDecimal,
     ValidEncoding,
     AsciiOnly,
@@ -227,6 +228,15 @@ impl FieldKey {
     }
 }
 
+/// Physical indices of the same initialized Hash. Neither can be
+/// observed as a Ruby Hash. Allocate only indices used by the program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum HashPartition {
+    Strings(u64),
+    Integers(u64),
+    Records(u64),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Expr {
     /// Ruby created a String containing a heap address. Its type is known,
@@ -268,7 +278,7 @@ pub enum Expr {
     Body,
     TextInput,
     SavedArray(u64),
-    SavedHash(u64),
+    SavedHash(HashPartition),
     ClassName {
         class: Rc<str>,
         display: Rc<str>,
@@ -1060,6 +1070,9 @@ pub struct Expressions {
     pub(crate) frozen_strings: std::collections::BTreeSet<ExprId>,
     #[serde(skip)]
     pub(crate) saved_strings: std::collections::BTreeSet<ExprId>,
+    /// A request initializes each live saved Array once, before invoking Ruby.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) saved_array_seeds: BTreeMap<u64, Vec<Value>>,
     #[serde(skip)]
     // Domain trees are immutable. Consecutive checkpoints typically
     // refer to the same trees for almost the entire caller prefix.
@@ -1067,6 +1080,8 @@ pub struct Expressions {
     // Block formals and ordered reads inherit immutable wire shapes.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) row_shapes: BTreeMap<ExprId, crate::host::Scalar>,
+    #[serde(skip)]
+    pub(crate) array_headers: BTreeMap<ExprId, ExprId>,
     #[serde(skip)]
     pub(crate) array_copy_sources: BTreeMap<ExprId, ExprId>,
     #[serde(skip)]
@@ -1108,6 +1123,7 @@ pub(crate) struct PrefixFacts {
     backtraces: Vec<ExprId>,
     source_frames: Vec<ExprId>,
     regions: Vec<(ExprId, Rc<crate::heap_regions::Regions>)>,
+    array_headers: Vec<(ExprId, ExprId)>,
     array_copy_sources: Vec<(ExprId, ExprId)>,
     array_child_hash_origins: Vec<(ExprId, Rc<std::collections::BTreeSet<crate::hash_iteration_effects::Root>>)>,
     hash_copy_sites: Vec<(ExprId, crate::runtime_hashes::CopySite)>,
@@ -1201,6 +1217,7 @@ impl Expressions {
         self.backtraces = facts.backtraces.iter().copied().collect();
         self.source_frames = facts.source_frames.iter().copied().collect();
         self.heap_regions = facts.regions.iter().cloned().collect();
+        self.array_headers = facts.array_headers.iter().copied().collect();
         self.array_copy_sources = facts.array_copy_sources.iter().copied().collect();
         self.array_child_hash_origins = facts.array_child_hash_origins.iter().cloned().collect();
         self.hash_copy_sites = facts.hash_copy_sites.iter().copied().collect();
@@ -1237,6 +1254,7 @@ impl Expressions {
             backtraces: self.backtraces.range(..end).copied().collect(),
             source_frames: self.source_frames.range(..end).copied().collect(),
             regions: self.heap_regions.range(..end).map(|(&id, region)| (id, region.clone())).collect(),
+            array_headers: self.array_headers.range(..end).map(|(&id, &source)| (id, source)).collect(),
             array_copy_sources: self.array_copy_sources.range(..end).map(|(&id, &source)| (id, source)).collect(),
             array_child_hash_origins: self.array_child_hash_origins.range(..end)
                 .map(|(&id, origins)| (id, origins.clone())).collect(),
@@ -1277,6 +1295,7 @@ impl Expressions {
             self.escaped_strings.remove(&id);
             self.heap_regions.remove(&id);
             self.row_shapes.remove(&id);
+            self.array_headers.remove(&id);
             self.array_copy_sources.remove(&id);
             self.array_child_hash_origins.remove(&id);
             self.hash_copy_sites.remove(&id);
@@ -1541,6 +1560,16 @@ impl Expressions {
                 }
             }
             if op == PureOp::Equal {
+                // This primitive already has built-in equality semantics.
+                // Disjoint scalar tags decide it before predicate interning
+                // erases the tags. In particular, do not force a deferred
+                // decimal just to compare it with a String.
+                if let (Some(a), Some(b)) = (self::types(left), self::types(right)) {
+                    let scalars = Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL).union(Types::SYMBOL);
+                    if a.0 != 0 && b.0 != 0 && !a.contains(b) && a.union(b).subset(scalars) {
+                        return Value::Bool(false);
+                    }
+                }
                 match (left, right) {
                     (Value::Class(_), other) | (other, Value::Class(_))
                         if self::types(other).is_some_and(|domain| domain.0 != 0) => return Value::Bool(false),
@@ -1623,6 +1652,7 @@ impl Expressions {
                 | PureOp::Base64Encode { .. }
                 | PureOp::Base64Decode { .. }
                 | PureOp::PackInteger { .. }
+                | PureOp::PackUnicode
                 | PureOp::UnpackIntegers { .. }
                 | PureOp::StringRepeat
                 | PureOp::LStrip
@@ -1851,6 +1881,19 @@ impl Expressions {
         false
     }
 
+    pub(crate) fn literal_prefix(&self, key: &Value) -> Vec<u8> {
+        let mut current = key;
+        while !self.mutable_string_content(current) {
+            let Value::Dynamic { id, .. } = current else { break };
+            match &self.nodes[id.0 as usize] {
+                Expr::Apply { op: PureOp::Concat, args } => current = &args[0],
+                Expr::Copy { value } | Expr::Encoded { value, .. } | Expr::Snapshot { value, .. } => current = value,
+                _ => break,
+            }
+        }
+        self.literal_bytes(current).unwrap_or_default()
+    }
+
     pub fn literal_bytes(&self, value: &Value) -> Option<Vec<u8>> {
         self.literal_bytes_at(value, &mut 1024)
     }
@@ -1981,7 +2024,7 @@ impl Expressions {
         match value {
             Value::Bytes(_) => Some(Encoding::Utf8),
             Value::Dynamic { id, .. } => match &self.nodes[id.0 as usize] {
-                Expr::Apply { op: PureOp::Sha256Hex | PureOp::Base64Encode { .. }, .. } => Some(Encoding::Utf8),
+                Expr::Apply { op: PureOp::Sha256Hex | PureOp::Base64Encode { .. } | PureOp::PackUnicode, .. } => Some(Encoding::Utf8),
                 Expr::Apply { op: PureOp::PackInteger { .. } | PureOp::Base64Decode { mode: 3 }, .. } =>
                     Some(Encoding::Binary),
                 Expr::LoadField { row, field, modes } => match modes {

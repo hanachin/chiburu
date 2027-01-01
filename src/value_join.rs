@@ -118,42 +118,12 @@ pub(crate) fn compatible_store(base: &State, end: &State) -> bool {
 // Two exits can supply different runtime references to a private field.
 // An entry-vs-exit check has no such edge assignment.
 fn same_store(base: &State, end: &State, arena: Option<&expr::Expressions>) -> bool {
-    if base == end {
-        return true;
-    }
-    if base.heap.len() != end.heap.len() {
-        return false;
-    }
-    let mut normalized = end.clone();
-    for (id, old) in &base.heap {
-        let Some(new) = end.heap.get(id) else { return false };
-        if Rc::ptr_eq(old, new) {
-            continue;
-        }
-        if !old.ivars.keys().eq(new.ivars.keys()) {
-            return false;
-        }
-        if old == new {
-            continue;
-        }
-        if old.kind != "Instance"
-            || !old.ivars.values().zip(new.ivars.values()).all(|(a, b)| {
-                compatible_value(a, b, false, false) || arena.is_some_and(|arena| {
-                    compatible_value(a, b, true, false)
-                        && [a, b].iter().all(|v| **v == Value::Nil || stored_reference(arena, v))
-                })
-            })
-        {
-            return false;
-        }
-        let mut shape = new.as_ref().clone();
-        shape.ivars = old.ivars.clone();
-        if &shape != old.as_ref() {
-            return false;
-        }
-        normalized.heap.insert(*id, old.clone());
-    }
-    &normalized == base
+    crate::symbolic::join::Transition::new(base, end).fields_only(|a, b| {
+        compatible_value(a, b, false, false) || arena.is_some_and(|arena| {
+            compatible_value(a, b, true, false)
+                && [a, b].iter().all(|v| **v == Value::Nil || stored_reference(arena, v))
+        })
+    })
 }
 
 impl Slot {

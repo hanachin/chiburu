@@ -146,8 +146,8 @@ pub(crate) fn raise(
     })))
 }
 
-pub(crate) fn capture_cause(stack: &[crate::machine::Activation], error: &mut Value) {
-    let Value::Error { cause, cause_explicit, identity, .. } = error else { return };
+pub(crate) fn capture_cause(m: &mut Machine, error: &mut Value) {
+    let Value::Error { class, cause, cause_explicit, identity, .. } = error else { return };
     let fresh = match identity.as_ref() {
         Value::Nil => true,
         Value::Record(kind, _) => kind.as_ref() == "host-error",
@@ -156,10 +156,18 @@ pub(crate) fn capture_cause(stack: &[crate::machine::Activation], error: &mut Va
     if *cause_explicit || !fresh {
         return;
     }
-    let active = crate::control_context::active(stack);
+    let active = crate::control_context::active(&m.stack);
     if matches!(active, Value::Error { .. })
         || crate::exception_union::Alternatives::exception(&active).is_some()
     {
+        // Built-in failures can start without a Ruby object. Give each
+        // fresh chained exception an identity before a handler, iterator
+        // or native call can keep a reference to it.
+        if **identity == Value::Nil {
+            let (key, state) = m.state.allocate(class, "ExceptionIdentity", Default::default(), Vec::new());
+            m.state = state;
+            **identity = key;
+        }
         *cause = Box::new(active);
     }
     *cause_explicit = true;

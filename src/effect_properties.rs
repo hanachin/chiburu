@@ -1,5 +1,5 @@
 //! Ordered effects and the collection read facts they invalidate.
-use crate::{plan::{EachNode, Node}, runtime_hashes::Action};
+use crate::{plan::{EachNode, Node}, runtime_hashes::Action, value::Value};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Writes<'a> {
@@ -14,8 +14,8 @@ pub(crate) fn writes(action: &Action) -> Option<Writes<'_>> {
         Action::Materialize { .. } | Action::FreshCollection { .. } | Action::HandlerValues { .. } | Action::ExceptionCause { .. } | Action::FreezeString { .. } | Action::ReplaceString { .. } | Action::RetagString { .. } => None,
         Action::Write { .. } | Action::Delete { .. } | Action::ShiftHash { .. } | Action::Clear { .. } | Action::FreezeCollection { .. }
         | Action::Merge { .. } | Action::WriteBinding { .. } | Action::DeleteBinding { .. } => Some(Writes::Hash),
-        Action::StoreField { row: array, .. } | Action::PushArray { array, .. } | Action::ConcatArray { array, .. } | Action::PopArray { array, .. }
-        | Action::ShiftArray { array, .. } | Action::CompactArray { array, .. } => Some(Writes::Array(array)),
+        Action::StoreField { row: array, .. } | Action::PushArray { array, .. } | Action::ConcatArray { array, .. } | Action::ClearArray { array } | Action::PopArray { array, .. }
+        | Action::ShiftArray { array, .. } | Action::EditArray { array, .. } => Some(Writes::Array(array)),
         Action::Snapshot { .. } | Action::Count { .. } | Action::Read { .. }
         | Action::Copy { .. } | Action::LastArray { .. } | Action::ArrayAt { .. }
         | Action::InspectCollection { .. } | Action::JoinArray { .. }
@@ -46,16 +46,153 @@ pub(crate) fn callback_writes(nodes: &[Node]) -> (bool, bool) {
         }
     }
     let maps = |iteration: &crate::plan::ArrayEach| {
-        let mut writes = iteration.map_in_place;
+        let mut writes = iteration.in_place.is_some();
         iteration.walk_nodes(&mut |node| {
             if let EachNode::Loop { iteration, .. } = node {
-                writes |= iteration.map_in_place;
+                writes |= iteration.in_place.is_some();
             }
         });
         writes
     };
     (hash, array || nodes.iter().any(|node| matches!(node,
         Node::ArrayEach { iteration, .. } if maps(iteration))))
+}
+
+fn separate_header(
+    arena: &crate::expr::Expressions, array: &Value, first: usize, target: &Value, operation: &str,
+) -> Result<(), String> {
+    use crate::{array_facts, expr::{self, Types}};
+    if expr::types(target).is_some_and(|ty| !ty.contains(Types::ARRAY))
+        || array_facts::allocation(arena, target).is_some_and(|site| site as usize >= first)
+        || array_facts::disjoint(arena, array, target)
+    {
+        return Ok(());
+    }
+    Err(format!("{operation} on {} header", if array == target { "the same" } else { "a possibly aliased" }))
+}
+
+/// A candidate body may call itself or a sibling that has no plan yet.
+/// Revisit those edges together, before publishing any body in the group.
+/// A call inside nested walks must satisfy every enclosing cursor.
+pub(crate) fn check_recursive_walks(
+    plan: &crate::plan::Plan, functions: &[crate::recursive_methods::Function],
+    group: &std::collections::BTreeMap<usize, Option<crate::argument_writes::Writes>>,
+) -> Result<(), String> {
+    use crate::{argument_writes::Writes as Arguments, plan::ArrayEach};
+    let arena = plan.expressions.borrow();
+    let check = |iteration: &ArrayEach| {
+        if iteration.in_place.is_none() && !iteration.reverse { return Ok(()); }
+        let mut result = Ok(());
+        iteration.walk_nodes(&mut |node| {
+            if result.is_err() { return; }
+            let EachNode::Hash { action, .. } = node else { return };
+            let Action::NativeCall { function, args, .. } = action.as_ref() else { return };
+            let Some(callee) = functions.get(*function) else {
+                result = Err(format!("unknown callee {function}"));
+                return;
+            };
+            let writes = Arguments::collect_with(*function, args.len(), |id| {
+                if let Some(summary) = group.get(&id) { return summary.as_ref(); }
+                let f = functions.get(id)?;
+                f.body.as_ref()?;
+                f.array_writes.as_ref()
+            });
+            let Some(slots) = writes else {
+                result = Err(format!("unresolved recursive writes in {}, irep {}",
+                    callee.entry.as_deref().unwrap_or("native method"), callee.rid));
+                return;
+            };
+            for slot in slots {
+                result = separate_header(&arena, &iteration.array, iteration.parameter.0 as usize,
+                    &args[slot], "recursive write");
+                if result.is_err() { break; }
+            }
+        });
+        result
+    };
+    for node in &plan.nodes {
+        if let Node::ArrayEach { iteration, .. } = node {
+            check(iteration)?;
+            let mut result = Ok(());
+            iteration.walk_nodes(&mut |node| {
+                if let EachNode::Loop { iteration, .. } = node {
+                    if result.is_ok() { result = check(iteration); }
+                }
+            });
+            result?;
+        }
+    }
+    Ok(())
+}
+
+/// A callback can build another collection or edit a field of an element
+/// without moving the cursor's source. Only disjoint *headers* suffice here:
+/// a shallow copy still shares the elements it contains.
+pub(crate) fn check_array_writes(
+    arena: &crate::expr::Expressions, array: &Value, first: usize,
+    nodes: &[Node], functions: &[crate::recursive_methods::Function], in_candidate: bool,
+) -> Result<(), String> {
+    use crate::argument_writes::{Family, Writes as Arguments};
+    let separate = |target: &Value, operation: &str| separate_header(arena, array, first, target, operation);
+    let check = |action: &Action| match action {
+        Action::NativeCall { function, args, .. } => {
+            if in_candidate && functions.get(*function).is_some_and(|f| f.body.is_none()) {
+                return Ok(());
+            }
+            let slots = Arguments::collect(functions, *function, args.len(), Family::Array)
+                .ok_or_else(|| {
+                    let Some(callee) = functions.get(*function) else {
+                        return format!("unknown callee {function}");
+                    };
+                    let reason = if callee.body.is_none() {
+                        "body still being analyzed"
+                    } else if callee.array_writes.is_none() {
+                        "unknown destination"
+                    } else {
+                        "unresolved transitive write"
+                    };
+                    let entry = callee.entry.as_deref().unwrap_or("native method");
+                    format!("{reason} in {entry}, irep {}", callee.rid)
+                })?;
+            for i in slots { separate(&args[i], "callee write")?; }
+            Ok(())
+        }
+        Action::StoreField { .. } => Ok(()),
+        Action::FreezeCollection { value } => separate(value, "freeze"),
+        _ => match writes(action) {
+            Some(Writes::Array(target)) => separate(target, match action {
+                Action::PushArray { .. } => "append",
+                Action::ConcatArray { .. } => "concat",
+                Action::ClearArray { .. } => "clear",
+                Action::PopArray { .. } => "pop",
+                Action::ShiftArray { .. } => "shift",
+                _ => "Array edit",
+            }),
+            _ => Ok(()),
+        },
+    };
+    for node in nodes {
+        match node {
+            Node::IteratorHash { action, .. } => check(action)?,
+            Node::ArrayEach { iteration, .. } => {
+                if iteration.in_place.is_some() { separate(&iteration.array, "nested Array edit")?; }
+                let mut result = Ok(());
+                iteration.walk_nodes(&mut |node| {
+                    if result.is_err() { return; }
+                    result = match node {
+                        EachNode::Hash { action, .. } => check(action),
+                        EachNode::Loop { iteration, .. } if iteration.in_place.is_some() => separate(&iteration.array, "nested Array edit"),
+                        _ => Ok(()),
+                    };
+                });
+                result?;
+            }
+            Node::Exit(exit) if !exit.effects.is_empty() => return Err("unresolved block exit effects".into()),
+            Node::LoopNext { effects, .. } if !effects.is_empty() => return Err("unresolved loop exit effects".into()),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -108,10 +245,10 @@ impl HeapWrites {
             match node {
                 Node::IteratorHash { action, .. } => self.action(action, calls),
                 Node::ArrayEach { iteration, .. } => {
-                    self.arrays |= iteration.map_in_place;
+                    self.arrays |= iteration.in_place.is_some();
                     iteration.walk_nodes(&mut |node| match node {
                         EachNode::Hash { action, .. } => self.action(action, calls),
-                        EachNode::Loop { iteration, .. } => self.arrays |= iteration.map_in_place,
+                        EachNode::Loop { iteration, .. } => self.arrays |= iteration.in_place.is_some(),
                         _ => {}
                     });
                 }
@@ -156,10 +293,10 @@ pub(crate) fn join_effects(nodes: &[Node]) -> Option<JoinEffects> {
                 // Allocations stay on the incoming edge. The conservative
                 // write case rechecks the projected store and surviving values.
                 Action::Scanner { .. } | Action::Write { .. } | Action::Merge { .. } | Action::WriteBinding { .. }
-                | Action::PushArray { .. } | Action::ConcatArray { .. } | Action::NativeCall { .. }
+                | Action::PushArray { .. } | Action::ClearArray { .. } | Action::ConcatArray { .. } | Action::NativeCall { .. }
                 | Action::Materialize { .. } | Action::FreshCollection { .. }
                 | Action::Delete { .. } | Action::ShiftHash { .. } | Action::DeleteBinding { .. } | Action::Clear { .. } | Action::PopArray { .. }
-                | Action::CompactArray { .. } | Action::ShiftArray { .. } | Action::ReplaceString { .. } | Action::RetagString { .. }
+                | Action::EditArray { .. } | Action::ShiftArray { .. } | Action::ReplaceString { .. } | Action::RetagString { .. }
                 | Action::FreezeString { .. } | Action::FreezeCollection { .. } => {
                     effects = JoinEffects::Writes;
                 }

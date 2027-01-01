@@ -4,7 +4,7 @@
 (func $integer_space (param $c i32) (result i32)
  (i32.or (i32.eq (local.get $c)(i32.const 32))
          (i32.le_u (i32.sub (local.get $c)(i32.const 9))(i32.const 4))))
-(func $strict_integer (param $v i32) (param $base i32) (result i32)
+(func $parse_integer (param $v i32) (param $base i32) (param $strict i32) (result i32)
  (local $p i32)(local $end i32)(local $negative i32)(local $c i32)(local $prefix i32)
  (local $previous i32)(local $overflow i32)(local $digit i64)(local $n i64)
  (local $radix i64)(local $threshold i64)(local $remainder i64)(local $limit i64)
@@ -15,9 +15,9 @@
   (local.set $c (i32.load8_u (local.get $p)))
   (br_if $start (i32.eqz (call $integer_space (local.get $c))))
   (local.set $p (i32.add (local.get $p)(i32.const 1)))(br $leading)))
- (block $stop (loop $trailing
+ (if (local.get $strict)(then (block $stop (loop $trailing
   (br_if $stop (i32.eqz (call $integer_space (i32.load8_u (i32.sub (local.get $end)(i32.const 1))))))
-  (local.set $end (i32.sub (local.get $end)(i32.const 1)))(br $trailing)))
+  (local.set $end (i32.sub (local.get $end)(i32.const 1)))(br $trailing)))))
  (local.set $negative (i32.eq (local.get $c)(i32.const 45)))
  (if (i32.or (local.get $negative)(i32.eq (local.get $c)(i32.const 43)))
   (then (local.set $p (i32.add (local.get $p)(i32.const 1)))
@@ -47,16 +47,16 @@
   (local.set $c (i32.load8_u (local.get $p)))
   (local.set $p (i32.add (local.get $p)(i32.const 1)))
   (if (i32.eq (local.get $c)(i32.const 95))(then
-   (if (i32.eqz (local.get $previous))(then (return (i32.const 0))))
+   (if (i32.eqz (local.get $previous))(then (br_if $done (i32.eqz (local.get $strict)))(return (i32.const 0))))
    (local.set $previous (i32.const 0))(br $digits)))
   (local.set $previous (i32.const 1))
   (if (i32.le_u (i32.sub (local.get $c)(i32.const 48))(i32.const 9))
    (then (local.set $c (i32.sub (local.get $c)(i32.const 48))))
    (else
     (local.set $c (i32.sub (i32.or (local.get $c)(i32.const 32))(i32.const 97)))
-    (if (i32.ge_u (local.get $c)(i32.const 26))(then (return (i32.const 0))))
+    (if (i32.ge_u (local.get $c)(i32.const 26))(then (br_if $done (i32.eqz (local.get $strict)))(return (i32.const 0))))
     (local.set $c (i32.add (local.get $c)(i32.const 10)))))
-  (if (i32.ge_u (local.get $c)(local.get $base))(then (return (i32.const 0))))
+  (if (i32.ge_u (local.get $c)(local.get $base))(then (br_if $done (i32.eqz (local.get $strict)))(return (i32.const 0))))
   ;; Continue checking syntax after overflow so an invalid suffix still raises ArgumentError.
   (br_if $digits (local.get $overflow))
   (local.set $digit (i64.extend_i32_u (local.get $c)))
@@ -65,6 +65,6 @@
    (then (local.set $overflow (i32.const 1)))
    (else (local.set $n (i64.add (i64.mul (local.get $n)(local.get $radix))(local.get $digit)))))
   (br $digits)))
- (if (i32.eqz (local.get $previous))(then (return (i32.const 0))))
+ (if (i32.and (local.get $strict)(i32.eqz (local.get $previous)))(then (return (i32.const 0))))
  (if (local.get $overflow)(then (return (i32.const 8))))
  (call $integer (select (i64.sub (i64.const 0)(local.get $n))(local.get $n)(local.get $negative))))

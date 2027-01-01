@@ -2,21 +2,39 @@
 use crate::{expr::{Encoding, Types}, machine::{Machine, ReturnTo}, value::Value};
 use std::{collections::{BTreeMap, BTreeSet}, rc::Rc};
 
-pub(crate) fn targets(machine: &Machine) -> BTreeSet<Rc<str>> {
+/// The dynamic caller determines whether a non-local exit can resume.
+/// Keep this in the native signature so that an uncaught exit is never
+/// reused in a call whose rescue or ensure can inspect the edited array.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Targets {
+    pub(crate) tags: BTreeSet<Rc<str>>,
+    pub(crate) terminal_raise: bool,
+}
+
+pub(crate) fn raises_terminate(machine: &Machine) -> bool {
     crate::load_hints::inputs::throw_targets();
-    let mut targets = machine.native_frame.as_ref().map(|frame| frame.throw_targets.clone()).unwrap_or_default();
-    targets.extend(machine.stack.iter().filter_map(|frame| match &frame.return_to {
+    let terminal = match &machine.native_frame {
+        Some(frame) => frame.transfer_targets.terminal_raise,
+        None => matches!(machine.entry_result, Some(crate::application::EntryResult::Text)),
+    };
+    terminal && !machine.may_resume_on_raise()
+}
+
+pub(crate) fn targets(machine: &Machine) -> Targets {
+    let terminal_raise = raises_terminate(machine);
+    let mut tags = machine.native_frame.as_ref().map(|frame| frame.transfer_targets.tags.clone()).unwrap_or_default();
+    tags.extend(machine.stack.iter().filter_map(|frame| match &frame.return_to {
         ReturnTo::Catch(Value::Symbol(tag)) => Some(tag.clone()),
         _ => None,
     }));
-    targets
+    Targets { tags, terminal_raise }
 }
 
 pub(crate) fn has_target(machine: &Machine, tag: &str) -> bool {
     crate::load_hints::inputs::throw_targets();
     machine.stack.iter().rev().any(|frame| matches!(
         &frame.return_to, ReturnTo::Catch(Value::Symbol(name)) if name.as_ref() == tag
-    )) || machine.native_frame.as_ref().is_some_and(|frame| frame.throw_targets.contains(tag))
+    )) || machine.native_frame.as_ref().is_some_and(|frame| frame.transfer_targets.tags.contains(tag))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

@@ -97,6 +97,9 @@ pub(crate) fn shared_send(
     let mut operands = Vec::new();
     for item in [left, right] {
         let value = if let Some(shared) = crate::runtime_hashes::shared_array(m, item) {
+            if !m.state.array_contents.is_empty() {
+                m.state.array_contents.check_read(&m.expressions.borrow(), &shared)?;
+            }
             shared
         } else if expr::types(item) == Some(Types::ARRAY) ||
             m.state.object(item).is_ok_and(|o| o.class == "Array" && o.kind == "Array") {

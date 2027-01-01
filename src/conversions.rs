@@ -61,7 +61,7 @@ pub(crate) fn send(
                     }
                     // Negative bases still auto-detect a leading zero. All other
                     // inputs with a default radix beyond 36 are invalid.
-                    return parse_integer(m, value, radix.max(-37) as i8, destination);
+                    return parse_integer(m, value, radix.max(-37) as i8, true, destination);
                 }
             } else {
                 to_integer(m, value, radix)?
@@ -212,10 +212,10 @@ pub(crate) fn decimal_spelling(m: &Machine, value: &Value) -> bool {
 
 // Evaluate once, before any later mutation of the source. Keep the two
 // failure tags internal to the send and use the ordinary Ruby unwind path.
-fn parse_integer(m: &mut Machine, source: Value, radix: i8, destination: usize) -> R<Option<Step>> {
+pub(crate) fn parse_integer(m: &mut Machine, source: Value, radix: i8, strict: bool, destination: usize) -> R<Option<Step>> {
     use crate::expr::PureOp;
     let raw = m.expressions.borrow_mut().fresh(expr::Expr::Apply {
-        op: PureOp::StrictInteger(radix), args: vec![source],
+        op: PureOp::ParseInteger { radix, strict }, args: vec![source],
     }, Types::INT.union(Types::BOOL).union(Types::NIL));
     // A pure iterator evaluates the guard and value against the same
     // element. Its expression body cannot contain an ordered snapshot.
@@ -225,15 +225,20 @@ fn parse_integer(m: &mut Machine, source: Value, radix: i8, destination: usize) 
         let (saved, action) = crate::predicate_values::snapshot(m, raw)?;
         (saved, Some(action))
     };
-    let Value::Dynamic { id, .. } = saved else { unreachable!() };
     let mut arena = m.expressions.borrow_mut();
+    let invalid = arena.apply(PureOp::IsNil, vec![saved.clone()], Types::BOOL);
+    let (saved, error) = if strict {
+        let status = arena.select(invalid, Value::int(1), Value::int(2))?;
+        (saved, crate::exception_union::Alternatives::errors(status, vec![
+            Value::error_with_message("ArgumentError", Value::text("invalid string for number")),
+            crate::integer_limits::range_error(),
+        ]))
+    } else {
+        // String#to_i returns zero for an empty numeric prefix.
+        (arena.select(invalid, Value::int(0), saved)?, crate::integer_limits::range_error())
+    };
+    let Value::Dynamic { id, .. } = saved else { unreachable!() };
     let test = arena.apply(PureOp::Truth, vec![saved.clone()], Types::BOOL);
-    let invalid = arena.apply(PureOp::IsNil, vec![saved], Types::BOOL);
-    let status = arena.select(invalid, Value::int(1), Value::int(2))?;
-    let error = crate::exception_union::Alternatives::errors(status, vec![
-        Value::error_with_message("ArgumentError", Value::text("invalid string for number")),
-        crate::integer_limits::range_error(),
-    ]);
     let result = arena.apply(PureOp::BoundedInteger {
         low: crate::integer_limits::MINIMUM as i64, high: crate::integer_limits::MAXIMUM as i64,
     }, vec![Value::Dynamic { id, types: Types::INT }], Types::INT);

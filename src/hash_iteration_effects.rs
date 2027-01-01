@@ -430,7 +430,7 @@ mod tests {
         };
         let mut iteration = ArrayEach {
             array: as_hash(&items[0]), hash_input: true, shared_array_input: false, reverse: false,
-            map_in_place: false, indexed: false, input_start: None, hash: None, collect: false, shared_output: false,
+            in_place: None, indexed: false, input_start: None, hash: None, collect: false, shared_output: false,
             parameter: ExprId(20), root: NodeId(0), nodes: vec![],
         };
         let write = |hash| EachNode::Hash {

@@ -23,7 +23,7 @@ const PARAMS_ARRAY_ITEM: Types = Types(Types::OPTIONAL_BYTES.0 | Types::QUERY_PA
 const COPY_SCALAR_VALUES: Types = Types(Types::OPTIONAL_BYTES.0 | Types::INT.0 | Types::BOOL.0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct CopySite {
+pub struct CopySite {
     record: u64,
     pc: usize,
     kind: CopyDomain,
@@ -48,6 +48,7 @@ pub(crate) fn decoded_tree(m: &Machine, value: &Value, keys: Types) {
     let mut arena = m.expressions.borrow_mut();
     if let (Some(frame), Value::Dynamic { id, .. }) = (m.stack.last(), value) {
         let site = CopySite { record: frame.record.id, pc: frame.pc, kind: CopyDomain::DecodedKeys };
+        crate::load_hints::inputs::hash_copy(site);
         if let Some(extra) = m.native_admission.borrow().hash_copy_domains.get(&site) {
             regions.whole.levels[0].hash_keys |= extra.0;
         }
@@ -64,7 +65,7 @@ fn check_key_store(m: &Machine, hash: &Value, keys: Types) -> Result<(), Failure
             // Replay the producer. An alias or loop backedge may have
             // observed the older key set before this store was reached.
             if m.native_admission.borrow_mut().widen_hash_copy(site, keys) {
-                return Err(Failure::NeedHashCopyDomain);
+                return Err(Failure::NeedHashCopyDomain(site));
             }
         }
     }
@@ -79,8 +80,8 @@ fn copy_domain_failure(m: &Machine, hash: &Value, incoming: Types, reason: &str)
     }
     let site = arena.hash_copy_sites.get(id).copied().filter(|s| matches!(s.kind, CopyDomain::Values(_)));
     drop(arena);
-    if site.is_some_and(|site| m.native_admission.borrow_mut().widen_hash_copy(site, incoming)) {
-        return Failure::NeedHashCopyDomain;
+    if let Some(site) = site.filter(|s| m.native_admission.borrow_mut().widen_hash_copy(*s, incoming)) {
+        return Failure::NeedHashCopyDomain(site);
     }
     reason.into()
 }
@@ -104,6 +105,9 @@ pub enum MergeInput {
     /// Flat, ordered key/value array. The keys are already the source Hash's stored keys.
     StoredEntries(Value),
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ArrayEdit { Compact, Flatten }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
@@ -153,6 +157,7 @@ pub enum Action {
         types: Types,
     },
     Merge {
+        replace: bool,
         hash: Value,
         inputs: Vec<MergeInput>,
         allocations: Vec<Allocation>,
@@ -163,6 +168,7 @@ pub enum Action {
         current_key: Option<crate::ids::ExprId>,
         allocations: Vec<Allocation>,
     },
+    ClearArray { array: Value },
     ConcatArray { array: Value, source: Value },
     PushArray {
         array: Value,
@@ -187,7 +193,8 @@ pub enum Action {
         event: u32,
         array: Value,
     },
-    CompactArray {
+    EditArray {
+        edit: ArrayEdit,
         event: u32,
         array: Value,
     },
@@ -293,6 +300,11 @@ pub(crate) fn mutable(m: &Machine, receiver: &Value) -> Result<(), Failure> {
 
 fn frozen(m: &Machine, storage: &Value) -> Value {
     let mut arena = m.expressions.borrow_mut();
+    // Entry initialization freezes these headers before the first Ruby
+    // activation. There is no writable arm, even inside a nested callback.
+    if matches!(arena.ordered_result(storage), Some(Expr::SavedArray(id)) if arena.saved_array_seeds.contains_key(id)) {
+        return Value::Bool(true);
+    }
     if !arena.shared_collection_freeze {
         return Value::Bool(false);
     }
@@ -346,6 +358,17 @@ pub(crate) fn native_write_target(m: &Machine, value: &Value) -> Result<(), Fail
     let Some(receiver) = m.native_frame.as_ref().and_then(|frame| frame.receiver.as_ref()) else {
         return Ok(());
     };
+    // A typed view of an older header is not a new allocation in
+    // this activation. Check the physical origin against the parameter.
+    let physical = if let Value::Dynamic { id, types: Types::ARRAY } = value {
+        let arena = m.expressions.borrow();
+        match arena.nodes[id.0 as usize] {
+            Expr::CollectionSlot { event, .. } if event != id.0 =>
+                Some(crate::array_contents::pointer(crate::ids::ExprId(event))),
+            _ => None,
+        }
+    } else { None };
+    let value = physical.as_ref().unwrap_or(value);
     if receiver == value {
         return Ok(());
     }
@@ -557,7 +580,9 @@ fn write_to(
 // it. The scheduler can then combine siblings before replaying the owner.
 fn collector_contract(m: &Machine, keys: Types, values: Types, item: &Value) -> Option<crate::heap_regions::Regions> {
     use crate::heap_regions::Regions;
-    let mapped = crate::structured_lower::mapped_items(m, item).map(Regions::writable_array);
+    let mapped = crate::structured_lower::mapped_items(m, item)
+        .or_else(|| crate::structured_lower::storable_split(m, item).then_some(Types::OPTIONAL_BYTES))
+        .map(Regions::writable_array);
     let arena = m.expressions.borrow();
     Regions::collector(keys, values, mapped.as_ref().or_else(|| arena.heap_regions(item)))
 }
@@ -705,18 +730,59 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
         promotion.scalar(m, value)?
     } else if type_with_symbol(value).is_some_and(|types| types.subset(Types::INT.union(Types::BOOL).union(Types::SYMBOL))) {
         value.clone()
+    } else if let Some((shared, allocation)) = crate::structured_lower::stored_split(m, value) {
+        // Publish a single header and bind subsequent uses of the split
+        // to it, including when a second table receives the same value.
+        promotion.allocations.push(allocation);
+        shared
     } else if let Some(items) = crate::structured_lower::mapped_items(m, value) {
         let (shared, allocation) = crate::structured_lower::share_map(m, value.clone(), items);
         promotion.allocations.push(allocation);
         shared
     } else if rekey || forwarded {
         value.clone()
+    } else if let Some(shared) = shared_array(m, value) {
+        if !m.state.array_contents.is_empty() {
+            m.state.array_contents.check_read(&m.expressions.borrow(), &shared)?;
+        }
+        shared
     } else if expr::types(value).is_none_or(|types| types.subset(value_domain(&m.expressions.borrow(), &hash))) {
         promotion.value(m, value)?
     } else {
-        return Err(store_error(m, value, "iterator Hash values need shared collection lowering"));
+        let reason = match m.expressions.borrow().ordered_result(value) {
+            Some(Expr::Iterate { .. }) => "Hash store requires a shared iterator output",
+            Some(Expr::ArrayEdit { .. }) => "Hash store requires a shared edited Array",
+            Some(Expr::Split { .. } | Expr::SplitFields { .. }) => "Hash store cannot republish a borrowed split",
+            Some(Expr::Select { .. }) => "Hash store requires a shared result on every incoming path",
+            Some(Expr::ArrayLiteral { .. }) => "Hash store requires a header for a literal Array",
+            Some(Expr::NativeValue { dense_array: true, .. }) => "Hash store requires a shared header for a dense return value",
+            Some(Expr::NativeValue { .. }) => "Hash store requires a represented native collection result",
+            Some(Expr::EachArray { .. }) => "Hash store requires a shared collector result",
+            Some(Expr::ArrayCopy { .. }) => "Hash store requires a shared header for a copied Array",
+            Some(Expr::RegionValue { .. }) => "Hash store requires compatible region bounds",
+            Some(Expr::HashReadSlot { .. }) => "Hash store requires a represented collection read",
+            _ => "Hash store requires a represented collection header",
+        };
+        return Err(store_error(m, value, reason));
     };
     let types = type_with_symbol(&stored).ok_or("shared Hash write needs a represented value")?;
+    // Give a fresh literal its element contract before requesting a replay.
+    // An existing header must retain the bounds of its original producer.
+    use crate::heap_regions::{Partition, Regions};
+    let array_child = if types == Types::ARRAY && type_with_symbol(key) == Some(Types::SYMBOL) {
+        if let [Allocation::Array { event, items, frozen: false }] = promotion.allocations.as_slice() {
+            if items.iter().all(scalar) && matches!(&stored, Value::Dynamic { id, .. } if id.0 == *event) {
+                m.expressions.borrow_mut().set_heap_regions(&stored, Regions::writable_array(Types::OPTIONAL_BYTES));
+            }
+        }
+        m.expressions.borrow().heap_regions(&stored).and_then(Partition::array)
+    } else { None };
+    let partition = m.expressions.borrow().heap_regions(&hash).and_then(Regions::partition);
+    if !provisional && !forwarded && type_with_symbol(key) == Some(Types::SYMBOL) {
+        if let Some(observed) = array_child.or_else(|| partition?.include_value(types)) {
+            crate::arrays::objects::tree::Schema::request_partition(m, &hash, observed)?;
+        }
+    }
     // A pending discovery invalidates the whole native body. Its replay
     // must check both the parent store and every write through the child.
     if !provisional && !types.subset(value_domain(&m.expressions.borrow(), &hash)) {
@@ -724,7 +790,6 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
         // store text. Replay from the owner so preceding reads see that
         // distinction too, even when this store is inside an iterator.
         if types == Types::ARRAY && type_with_symbol(key) == Some(Types::SYMBOL) {
-            crate::arrays::objects::tree::Schema::request_partition(m, &hash)?;
             if let Value::Dynamic { id, .. } = &hash {
                 let arena = m.expressions.borrow();
                 if let Some(shape) = arena.instance_refs.get(id) {
@@ -740,23 +805,17 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
         }
         return Err(store_error(m, &stored, "runtime Hash store exceeds its value domain"));
     }
-    let partition = m.expressions.borrow().heap_regions(&hash)
+    let keyed = m.expressions.borrow().heap_regions(&hash)
         .and_then(|r| r.keyed_domain(type_with_symbol(key)?));
-    if let Some(expected) = partition.filter(|_| !forwarded) {
+    if let Some(expected) = keyed.filter(|_| !forwarded) {
         if !types.subset(expected) || type_with_symbol(key).is_none_or(|k| k.contains(Types::SYMBOL) && k != Types::SYMBOL) {
             return Err("Hash collector write crosses the inferred key domains".into());
         }
-        if types.contains(Types::ARRAY) {
-            let [Allocation::Array { event, items, frozen: false }] = promotion.allocations.as_slice()
-                else { return Err("Hash collector needs a fresh Array".into()) };
-            if !items.iter().all(scalar) || !matches!(&stored, Value::Dynamic { id, .. } if id.0 == *event) {
-                return Err("Hash collector needs a scalar Array".into());
-            }
-            m.expressions.borrow_mut().set_heap_regions(&stored,
-                crate::heap_regions::Regions::writable_array(Types::OPTIONAL_BYTES));
+        if types.contains(Types::ARRAY) && !partition.zip(array_child).is_some_and(|(p, c)| p.admits(c)) {
+            return Err("Hash collector needs compatible Array element and write domains".into());
         }
     }
-    let invalid_region = !provisional && !rekey && partition.is_none() && {
+    let invalid_region = !provisional && !rekey && keyed.is_none() && {
         let arena = m.expressions.borrow();
         arena.heap_regions(&hash).is_some_and(|regions| {
             let literal = indexed_key(&arena, key);
@@ -781,6 +840,9 @@ fn store_entry(m: &mut Machine, receiver: &Value, hash: Value, key: &Value, valu
     }
     let slot = heap_strings::hash_class(&m.world, &m.world.owner(receiver, &m.state)?);
     heap_strings::store(m, slot, &stored);
+    if types == Types::ARRAY {
+        crate::array_contents::publish(&mut m.expressions.borrow_mut(), &stored);
+    }
     let pair = pair(m, key.clone(), stored);
     let cache_key = Key::new(&m.expressions.borrow(), key);
     m.iterator_hash_reads.edit(hash.clone(), cache_key, value.clone(), true);
@@ -952,6 +1014,7 @@ fn merge_shared_copy(
     m.state.runtime_hashes.insert(copy.local()?, hash.clone());
     returning(m, copy, destination)?;
     Ok(Some(Step::IteratorHash(Action::Merge {
+        replace: false,
         hash,
         inputs: inputs.into_iter().map(MergeInput::Hash).collect(),
         allocations: vec![Allocation::HashCopy { event, source }],
@@ -1143,6 +1206,7 @@ pub(crate) fn merge(
     if !fresh { m.iterator_hash_reads.clear(); }
     let allocations = promotion.allocations;
     let action = Action::Merge {
+        replace: false,
         hash,
         inputs,
         allocations,
@@ -1212,6 +1276,7 @@ fn budgeted_local_merge(
     m.state.runtime_hashes.insert(receiver.local()?, hash.clone());
     returning(m, receiver.clone(), destination)?;
     Ok(Some(Step::IteratorHash(Action::Merge {
+        replace: false,
         hash, inputs,
         allocations: vec![Allocation::Hash { event, pairs: vec![], types: Types::HASH, frozen: false }],
     })))
@@ -1335,10 +1400,21 @@ impl<'a> Promotion<'a> {
             if m.world.runtime_classes.represented_hash(&class) && &hash != self.root {
                 return Ok(hash);
             }
-            return Err("iterator Hash values need shared collection lowering".into());
+            return Err("Hash promotion cannot publish the root or an unrepresented dictionary".into());
         }
         let Value::Local(id) = value else {
-            return Err("iterator Hash values need shared collection lowering".into());
+            if matches!(value, Value::Saved(_)) {
+                return Err("Hash store needs a shared header for a saved collection".into());
+            }
+            let reason = match m.expressions.borrow().ordered_result(value) {
+                Some(Expr::Iterate { .. }) => "Hash promotion cannot reuse this iterator output",
+                Some(Expr::Split { .. } | Expr::SplitFields { .. }) => "Hash promotion cannot reuse this split",
+                Some(Expr::ArrayEdit { .. }) => "Hash promotion cannot reuse this Array edit",
+                Some(Expr::ArrayLiteral { .. }) => "Hash promotion cannot reuse this dense literal",
+                Some(Expr::NativeValue { .. }) => "Hash promotion needs a shared native result",
+                _ => "Hash promotion requires a local or shared collection",
+            };
+            return Err(format!("{reason} (value domain {:?})", type_with_symbol(value)).into());
         };
         crate::saved::require_shared_array(m, value)?;
         if self.active.contains(id) {
@@ -1354,7 +1430,7 @@ impl<'a> Promotion<'a> {
                 .is_none_or(|first| *id < first)
                 && !(m.world.runtime_classes.represented_hash(&object.class) && object.pairs.is_empty())
         {
-            return Err("iterator Hash values need shared collection lowering".into());
+            return Err(format!("Hash store cannot allocate another header for {} {}", if frozen { "frozen" } else { "an outer" }, object.class).into());
         }
         if frozen && !m.expressions.borrow().shared_collection_freeze {
             return Err(Failure::NeedSharedCollectionFreeze);
@@ -1364,13 +1440,25 @@ impl<'a> Promotion<'a> {
         let slot = match (object.kind.as_str(), object.class.as_str()) {
             ("Array", "Array") if !m.state.escaped_arrays.contains(id) => {
                 let mut items = Vec::with_capacity(object.data.len());
+                let mut domain = Types(0);
+                let immediate = Types::NIL.union(Types::INT).union(Types::BOOL).union(Types::SYMBOL);
                 for item in &object.data {
                     let item = m.materialize(item)?;
-                    let item = self.item(m, &item)?;
+                    let item = if type_with_symbol(&item).is_some_and(|t| t.subset(immediate)) {
+                        item
+                    } else { self.item(m, &item)? };
+                    domain = domain.union(type_with_symbol(&item).ok_or("Array promotion needs represented elements")?);
                     heap_strings::store(m, Slot::Array, &item);
                     items.push(item);
                 }
-                let (event, slot) = collection_slot(m, Types::ARRAY, None);
+                let typed = !domain.subset(Types::OPTIONAL_BYTES) && domain.subset(immediate.union(Types::BYTES));
+                if domain.contains(Types::INT.union(Types::BOOL).union(Types::SYMBOL)) && !typed {
+                    return Err("Array promotion cannot mix immediate and nested collection elements".into());
+                }
+                let (event, slot) = collection_slot(m, Types::ARRAY, typed.then_some(domain));
+                if typed {
+                    m.expressions.borrow_mut().set_heap_regions(&slot, crate::heap_regions::Regions::writable_array(domain));
+                }
                 m.state.runtime_arrays.insert(*id, slot.clone());
                 self.allocations.push(Allocation::Array { event, items, frozen });
                 slot
@@ -1399,7 +1487,8 @@ impl<'a> Promotion<'a> {
                 self.allocations.push(Allocation::Hash { event, pairs, types, frozen });
                 slot
             }
-            _ => return Err("iterator Hash values need shared collection lowering".into()),
+            ("Array", "Array") => return Err("Hash promotion cannot replace an escaped Array header".into()),
+            _ => return Err("Hash promotion requires an ordinary Array or represented Hash".into()),
         };
         self.active.pop();
         Ok(slot)
@@ -1433,6 +1522,7 @@ fn copy(
         record: activation.record.id, pc: activation.pc, kind: CopyDomain::Values(domain.0),
     });
     let original = value_domain(&m.expressions.borrow(), &hash);
+    if let Some(site) = site { crate::load_hints::inputs::hash_copy(site); }
     let widened = site.and_then(|site| m.native_admission.borrow().hash_copy_domains.get(&site).copied())
         .filter(|incoming| original.union(*incoming).subset(COPY_SCALAR_VALUES));
     let values = original.union(widened.unwrap_or(Types(0)));
@@ -1566,7 +1656,9 @@ pub(crate) fn shared_array(m: &Machine, value: &Value) -> Option<Value> {
         Value::Local(id) => m.state.runtime_arrays.get(id)?,
         _ => value,
     };
-    shared_slot(m, value, Types::ARRAY).then(|| value.clone())
+    if !shared_slot(m, value, Types::ARRAY) { return None; }
+    if m.state.array_contents.is_empty() { return Some(value.clone()); }
+    Some(m.state.array_contents.read(&m.expressions.borrow(), value).clone())
 }
 
 fn shared_slot(m: &Machine, value: &Value, domain: Types) -> bool {
@@ -1674,8 +1766,12 @@ fn count(m: &mut Machine, value: Value, name: &str, destination: usize) -> Resul
     let result = arena.fresh(Expr::HashReadSlot { event, types, encoding: None, environment_string: false, owned_string: false }, types);
     let result = if name == "any?" {
         arena.apply(PureOp::Not, vec![result], Types::BOOL)
-    } else {
+    } else if empty {
         result
+    } else {
+        // Count reads the unsigned length of this particular header.
+        // Keep that bound on the captured integer after the next write.
+        arena.apply(PureOp::BoundedInteger { low: 0, high: u32::MAX as i64 }, vec![result], Types::INT)
     };
     drop(arena);
     returning(m, result, destination)?;
@@ -1824,13 +1920,30 @@ fn detect(
     }))
 }
 
+// Separate snapshots of a field can reach the same Array. Key row
+// observations by its address, retaining the ordered receiver on the
+// generated read. Facts::write invalidates all possibly aliased keys.
+fn indexed_source(m: &Machine, array: &Value) -> Value {
+    crate::array_contents::identity(&m.expressions.borrow(), array)
+        .map(crate::array_contents::pointer).unwrap_or_else(|| array.clone())
+}
+
 fn array_at(
     m: &mut Machine,
     array: Value,
     index: Value,
     destination: usize,
 ) -> Result<Option<Step>, Failure> {
+    let key = index.small().ok().filter(|_| array_domain(m, &array) == Types::INSTANCE)
+        .map(|i| {
+            let tail = i >= 0 && m.array_facts.length(&array) == Some(i as usize + 1);
+            (indexed_source(m, &array), if tail { -1 } else { i })
+        });
+    if let Some(value) = key.as_ref().and_then(|k| m.array_facts.indexed_reads.get(k)) {
+        return returning(m, m.resolve(value), destination);
+    }
     let (value, read) = array_read(m, array, index);
+    if let Some(key) = key { m.array_facts.indexed_reads.insert(key, value.clone()); }
     crate::arrays::returning_with_action(m, value, destination, Some(read))
 }
 
@@ -1852,6 +1965,11 @@ fn shared_concat(m: &mut Machine, receiver: &Value, source: &Value, implicit: bo
     let source = m.resolve(source);
     let empty = plain_empty_array(m, receiver);
     let shared = shared_array(m, &source);
+    if !m.state.array_contents.is_empty() {
+        for array in target.iter().chain(shared.iter()) {
+            m.state.array_contents.check_read(&m.expressions.borrow(), array)?;
+        }
+    }
     if target.is_none() && (empty.is_none() || shared.is_none())
         || shared.is_none() && plain_empty_array(m, &source).is_none()
     { return Ok(None); }
@@ -1901,6 +2019,111 @@ fn shared_concat(m: &mut Machine, receiver: &Value, source: &Value, implicit: bo
     Ok(Some(Step::IteratorHash(action)))
 }
 
+// Copies have independent headers, but mutating an element must be
+// visible through either Array. Keep the same instance layout owner.
+pub(crate) fn copy_shared_array(m: &mut Machine, array: Value) -> (Value, Action) {
+    let values = array_domain(m, &array);
+    let (event, copy) = collection_slot(m, Types::ARRAY, Some(values));
+    let mut arena = m.expressions.borrow_mut();
+    if let (Value::Dynamic { id: source, .. }, Value::Dynamic { id, .. }) = (&array, &copy) {
+        // Record distinct headers only for materialized pointers. A deferred
+        // lookup can refer to a different object after its container changes.
+        if matches!(&arena.nodes[source.0 as usize], Expr::HeapParameter { .. } | Expr::Parameter { .. }
+            | Expr::CollectionSlot { .. } | Expr::NativeValue { .. } | Expr::HashReadSlot { .. }
+            | Expr::HandlerValue { .. } | Expr::RegionValue { .. })
+        {
+            arena.array_copy_sources.insert(*id, *source);
+        }
+    }
+    let regions = m.array_facts.positions.get(&array).or_else(|| arena.heap_regions(&array)).cloned();
+    if let Some(regions) = regions {
+        arena.set_heap_regions(&copy, crate::heap_regions::Regions::wide(regions.whole));
+        if regions.has_indexed_prefix() {
+            // Positions on this fresh header are path-local. A later
+            // shift moves them without changing the shared element domains.
+            m.array_facts.positions.insert(copy.clone(), regions);
+        }
+    }
+    drop(arena);
+    if values == Types::INSTANCE {
+        crate::arrays::objects::live::root(m, &array, &copy);
+        m.array_facts.fields.forget_collectors(&m.expressions.borrow());
+    }
+    if let Some(shape) = m.array_facts.shape(&array).cloned() {
+        m.array_facts.set_shape(&copy, shape);
+    }
+    let length = m.array_facts.length(&array);
+    (copy, Action::FreshCollection {
+        allocations: vec![Allocation::ArrayCopy { event, length, source: array }],
+    })
+}
+
+/// The represented Array has a closed, acyclic element domain. Array#flatten!
+/// cannot invoke user conversion in this case. Check the leaves including
+/// instance classes, since even a scalar can implement #to_ary.
+fn flatten_shared(
+    m: &mut Machine, receiver: &Value, array: &Value, implicit: bool, destination: usize,
+) -> Result<Option<Step>, Failure> {
+    use crate::heap_regions::{Regions, COLLECTIONS};
+    let Value::Dynamic { id, .. } = array else { return Ok(None) };
+    // A flat domain proves a no-op regardless of how the header was
+    // obtained. Only the mutating case needs a known backing allocation.
+    let (domain, rows) = {
+        let arena = m.expressions.borrow();
+        let Some(shape) = arena.heap_regions(array) else { return Ok(None) };
+        if shape.has_indexed_prefix() { return Ok(None); }
+        (shape.whole, arena.instance_refs.get(id).copied())
+    };
+    let Some(items) = domain.values(Types::ARRAY) else { return Ok(None) };
+    let mut leaves = Types(items.0 & !Types::ARRAY.0);
+    if items.contains(Types::ARRAY) {
+        // Only a mapped version proves that every child is a fresh,
+        // one-level shared Array, including a literal with no elements.
+        if !matches!(m.expressions.borrow().nodes[id.0 as usize],
+            Expr::CollectionSlot { event, .. } if event != id.0) {
+            return Ok(None);
+        }
+        leaves = leaves.union(domain.next().values(Types::ARRAY).unwrap_or(Types(0)));
+    }
+    if leaves.contains(COLLECTIONS) { return Ok(None); }
+    for (name, private) in [("flatten!", implicit), ("__core_frozen", true),
+        ("__array_flatten_into", true), ("each", false), ("<<", false), ("__core_array_replace", true)] {
+        verify(m, "Array", name, private)?;
+    }
+    verify(m, "Integer", "__to_int", false)?;
+    let check = |m: &mut Machine, class: &str| -> Result<(), Failure> {
+        verify(m, class, "__array_try_to_ary", true)?;
+        if crate::reflection::presence(&m.world, class, "to_ary")?.0 {
+            return Err("Array flatten! needs analyzed to_ary dispatch".into());
+        }
+        Ok(())
+    };
+    for (ty, _, class) in m.world.runtime_classes.clone().iter() {
+        if leaves.contains(ty) { check(m, class)?; }
+    }
+    if leaves.contains(Types::INSTANCE) {
+        check(m, &crate::arrays::objects::live::element_class(m, array)?)?;
+    }
+    crate::array_edits::mutable(m, array)?;
+    check_frozen(m, array, "Array")?;
+    if !items.contains(Types::ARRAY) { return returning(m, Value::Nil, destination); }
+    let header = crate::array_contents::Header::resolve(m, receiver, array)?;
+    native_write_target(m, array)?;
+    let flat = crate::host_each::in_place::version(m, header.event, Regions::writable_array(leaves).whole, rows.as_slice())?;
+    m.array_facts.write(&m.expressions.borrow(), array);
+    if leaves == Types(0) { m.array_facts.set_shape(&flat, Default::default()); }
+    header.flatten(m, flat, leaves, rows)?;
+    let mut arena = m.expressions.borrow_mut();
+    let event = arena.nodes.len() as u32;
+    let types = Types::ARRAY.union(Types::NIL);
+    let result = arena.fresh(Expr::HashReadSlot { event, types, encoding: None, environment_string: false, owned_string: false }, types);
+    arena.set_heap_regions(&result, Regions::writable_array(leaves));
+    if let Some(shape) = rows { crate::arrays::objects::live::bind(&mut arena, &result, shape); }
+    drop(arena);
+    returning(m, result, destination)?;
+    Ok(Some(Step::IteratorHash(Action::EditArray { event, array: array.clone(), edit: ArrayEdit::Flatten })))
+}
+
 pub(crate) fn array_send(
     m: &mut Machine,
     receiver: &Value,
@@ -1918,12 +2141,99 @@ pub(crate) fn array_send(
     let Some(array) = shared_array(m, receiver) else {
         return Ok(None);
     };
+    if let ("equal?" | "==" | "eql?", [other], Value::Nil) = (name, args, block) {
+        let other = m.resolve(other);
+        if let Some(rhs) = shared_array(m, &other) {
+            // Identity proves value equality, but distinct addresses do
+            // not prove inequality. Keep element comparison separate.
+            let identical = {
+                let arena = m.expressions.borrow();
+                crate::array_contents::identity(&arena, &array).is_some_and(|key|
+                    Some(key) == crate::array_contents::identity(&arena, &rhs))
+            };
+            if identical || name == "equal?" {
+                verify(m, "Array", name, implicit)?;
+                let result = if identical { Value::Bool(true) } else {
+                    m.expressions.borrow_mut().intern(Expr::SamePointer { left: array, right: rhs }, Types::BOOL)
+                };
+                return returning(m, result, destination);
+            }
+        } else if matches!(type_with_symbol(&other),
+            Some(Types::BYTES | Types::NIL | Types::BOOL | Types::INT | Types::SYMBOL))
+            || matches!(&other, Value::Saved(id) if m.world.objects.get(id).is_some_and(|object|
+                object["kind"] == "String" && object["singleton_class"].is_null()))
+        {
+            verify(m, "Array", name, implicit)?;
+            if name == "==" {
+                let owner = m.world.owner(&other, &m.state)?;
+                if crate::reflection::response_hook(&mut m.world, &owner)?.is_some() {
+                    return Err("Array equality needs the other operand's conversion hook".into());
+                }
+                crate::collection_equality::non_collection(m, "Array", &other)?;
+            }
+            return returning(m, Value::Bool(false), destination);
+        }
+    }
+    if !m.state.array_contents.is_empty() {
+        m.state.array_contents.check_read(&m.expressions.borrow(), &array)?;
+    }
     if matches!(name, "index" | "rindex") && args.len() > 1 {
         verify(m, "Array", name, implicit)?;
         let message = Value::text(&format!(
             "wrong number of arguments (given {}, expected 0..1)", args.len(),
         ));
         return Err(Failure::Ruby(Value::error_with_message("ArgumentError", message)));
+    }
+    // An empty shared Array cannot yield. Preserve the receiver and
+    // frozen checks for destructive methods, and allocate a fresh result
+    // for filters even if their block is unreachable.
+    if args.is_empty() && matches!(name, "clear" | "delete_if" | "keep_if" | "flatten!" | "select" | "filter"
+        | "reject" | "all?" | "any?" | "count") && m.array_facts.length(&array) == Some(0) {
+        match (name, block) {
+            ("clear", Value::Nil) => {
+                verify(m, "Array", name, implicit)?;
+                check_frozen(m, &array, "Array")?;
+                return returning(m, receiver.clone(), destination);
+            }
+            ("delete_if" | "keep_if", Value::Block { .. }) => {
+                verify(m, "Array", name, implicit)?;
+                for op in ["__core_block_given", "__core_frozen", "__core_ruby_array_empty", "__core_array_replace"] {
+                    verify(m, "Array", op, true)?;
+                }
+                verify(m, "Integer", "<", false)?;
+                check_frozen(m, &array, "Array")?;
+                return returning(m, receiver.clone(), destination);
+            }
+            ("flatten!", Value::Nil) => {
+                verify(m, "Array", name, implicit)?;
+                for op in ["__core_frozen", "__array_flatten_into", "each", "block_given?", "length"] {
+                    verify(m, "Array", op, true)?;
+                }
+                for op in ["__to_int", "==", "<"] { verify(m, "Integer", op, false)?; }
+                check_frozen(m, &array, "Array")?;
+                return returning(m, Value::Nil, destination);
+            }
+            ("all?" | "any?" | "count", Value::Block { .. }) => {
+                verify(m, "Array", name, implicit)?;
+                verify(m, "Array", "each", false)?;
+                verify(m, "Array", "block_given?", true)?;
+                verify(m, "Array", "length", true)?;
+                verify(m, "Integer", "<", false)?;
+                let value = if name == "count" { Value::int(0) } else { Value::Bool(name == "all?") };
+                return returning(m, value, destination);
+            }
+            ("select" | "filter" | "reject", Value::Block { .. }) => {
+                verify(m, "Array", name, implicit)?;
+                for op in ["__core_block_given", "each", "block_given?", "length"] {
+                    verify(m, "Array", op, true)?;
+                }
+                verify(m, "Integer", "<", false)?;
+                let (empty, state) = m.state.allocate("Array", "Array", Default::default(), vec![]);
+                m.state = state;
+                return returning(m, empty, destination);
+            }
+            _ => {}
+        }
     }
     if name == "each_with_index" && args.is_empty() {
         verify(m, "Array", name, implicit)?;
@@ -1934,6 +2244,17 @@ pub(crate) fn array_send(
         if matches!(block, Value::Block { .. }) {
             return crate::host_each::indexed(m, array, receiver.clone(), block, false, destination).map(Some);
         }
+    }
+    if matches!((name, args, block), ("inject" | "reduce", [_], Value::Block { .. }))
+        && array_domain(m, &array) == Types::INSTANCE
+    {
+        verify(m, "Array", name, implicit)?;
+        let entry = format!("Enumerable#{name}");
+        let rid = m.world.snapshot["core_methods"][&entry].as_u64().ok_or("missing Enumerable fold")?;
+        return Ok(Some(Step::Call(Call {
+            rid, receiver: receiver.clone(), args: args.to_vec(), closure: Value::Nil,
+            block: block.clone(), entry: Some(entry), keywords: vec![], destination,
+        })));
     }
     if let Some(step) = crate::arrays::scan_shared(
         m, array.clone(), name, args, block, implicit, destination,
@@ -1961,37 +2282,8 @@ pub(crate) fn array_send(
         verify(m, "Array", name, implicit)?;
         verify(m, "Array", "initialize_dup", true)?;
         verify(m, "Array", "initialize_copy", true)?;
-        let values = array_domain(m, &array);
-        let (event, copy) = collection_slot(m, Types::ARRAY, Some(values));
-        let mut arena = m.expressions.borrow_mut();
-        if let (Value::Dynamic { id: source, .. }, Value::Dynamic { id, .. }) = (&array, &copy) {
-            // Record distinct headers only for materialized pointers. A deferred
-            // lookup can refer to a different object after its container changes.
-            if matches!(&arena.nodes[source.0 as usize], Expr::HeapParameter { .. } | Expr::Parameter { .. }
-                | Expr::CollectionSlot { .. } | Expr::NativeValue { .. } | Expr::HashReadSlot { .. }
-                | Expr::HandlerValue { .. } | Expr::RegionValue { .. })
-            {
-                arena.array_copy_sources.insert(*id, *source);
-            }
-        }
-        let regions = m.array_facts.positions.get(&array).or_else(|| arena.heap_regions(&array)).cloned();
-        if let Some(regions) = regions {
-            arena.set_heap_regions(&copy, crate::heap_regions::Regions::wide(regions.whole));
-            if regions.has_indexed_prefix() {
-                // Positions on this fresh header are path-local. A later
-                // shift moves them without changing the shared element domains.
-                m.array_facts.positions.insert(copy.clone(), regions);
-            }
-        }
-        drop(arena);
-        if let Some(shape) = m.array_facts.shape(&array).cloned() {
-            m.array_facts.set_shape(&copy, shape);
-        }
-        let length = m.array_facts.length(&array);
-        returning(m, copy, destination)?;
-        return Ok(Some(Step::IteratorHash(Action::FreshCollection {
-            allocations: vec![Allocation::ArrayCopy { event, length, source: array }],
-        })));
+        let (copy, action) = copy_shared_array(m, array);
+        return crate::arrays::returning_with_action(m, copy, destination, Some(action));
     }
     if matches!((name, args, block), ("freeze" | "frozen?", [], Value::Nil)) {
         verify(m, "Array", name, implicit)?;
@@ -2007,6 +2299,17 @@ pub(crate) fn array_send(
         }
         return crate::host_each::analyze_shared_array(m, array, block, receiver, name, destination).map(Some);
     }
+    if let ("delete_if" | "keep_if", [], Value::Block { .. }) = (name, args, block) {
+        verify(m, "Array", name, implicit)?;
+        for selector in ["__core_block_given", "__core_frozen", "__core_ruby_array_empty",
+            "__core_array_length", "__core_array_get", "__core_array_replace"] {
+            verify(m, "Array", selector, true)?;
+        }
+        verify(m, "Array", "<<", false)?;
+        check_frozen(m, &array, "Array")?;
+        native_write_target(m, &array)?;
+        return crate::host_each::analyze_shared_array(m, array, block, receiver, name, destination).map(Some);
+    }
     if let ("map!" | "collect!", [], Value::Block { .. }) = (name, args, block) {
         verify(m, "Array", name, implicit)?;
         for selector in ["__core_block_given", "__core_frozen", "__core_array_length",
@@ -2014,6 +2317,10 @@ pub(crate) fn array_send(
             verify(m, "Array", selector, true)?;
         }
         check_frozen(m, &array, "Array")?;
+        if m.array_facts.length(&array) == Some(0) {
+            verify(m, "Integer", "<", false)?;
+            return returning(m, receiver.clone(), destination);
+        }
         native_write_target(m, &array)?;
         return crate::host_each::analyze_shared_array(m, array, block, receiver, name, destination).map(Some);
     }
@@ -2055,14 +2362,15 @@ pub(crate) fn array_send(
         || matches!(name, "[]" | "at") && matches!(args, [index] if *index == Value::int(-1)))
     {
         verify(m, "Array", name, implicit)?;
-        if let Some(value) = m.array_facts.lasts.get(&array) {
+        let key = (indexed_source(m, &array), -1);
+        if let Some(value) = m.array_facts.indexed_reads.get(&key) {
             return returning(m, m.resolve(value), destination);
         }
         let length = m.array_facts.length(&array);
         if length == Some(0) { return returning(m, Value::Nil, destination); }
         let index = length.map(|length| Value::int((length - 1) as i64));
         let (event, value) = array_read_slot(m, &array, index.as_ref());
-        m.array_facts.lasts.insert(array.clone(), value.clone());
+        m.array_facts.indexed_reads.insert(key, value.clone());
         returning(m, value, destination)?;
         return Ok(Some(Step::IteratorHash(Action::LastArray { event, array })));
     }
@@ -2125,8 +2433,14 @@ pub(crate) fn array_send(
         {
             m.array_facts.fields.forget_collectors(&m.expressions.borrow());
         }
+        let shape = m.array_facts.shape(&array).filter(|_| domain == Types::INSTANCE).cloned();
         m.array_facts.write(&m.expressions.borrow(), &array);
-        m.array_facts.lasts.insert(array.clone(), if domain == Types::INSTANCE { items.last().unwrap().clone() } else { last.clone() });
+        if let Some(shape) = shape {
+            m.array_facts.set_shape(&array, shape.after_append(items.len()));
+        }
+        let stored = if domain == Types::INSTANCE { items.last().unwrap().clone() } else { last.clone() };
+        let key = (indexed_source(m, &array), -1);
+        m.array_facts.indexed_reads.insert(key, stored);
         returning(m, receiver.clone(), destination)?;
         return Ok(Some(Step::IteratorHash(Action::PushArray {
             array,
@@ -2159,6 +2473,21 @@ pub(crate) fn array_send(
         if let Some(index) = index {
             verify(m, "Array", name, implicit)?;
             return array_at(m, array, index, destination);
+        }
+        if name == "clear" && args.is_empty() {
+            verify(m, "Array", name, implicit)?;
+            crate::array_edits::mutable(m, &array)?;
+            check_frozen(m, &array, "Array")?;
+            native_write_target(m, &array)?;
+            if m.expressions.borrow().heap_regions(&array)
+                .is_some_and(crate::heap_regions::Regions::has_indexed_prefix)
+            {
+                return Err("shared Array clear would change an indexed allocation bound".into());
+            }
+            m.array_facts.write(&m.expressions.borrow(), &array);
+            m.array_facts.set_shape(&array, Default::default());
+            returning(m, receiver.clone(), destination)?;
+            return Ok(Some(Step::IteratorHash(Action::ClearArray { array })));
         }
         if matches!(name, "pop" | "shift") && args.is_empty() {
             verify(m, "Array", name, implicit)?;
@@ -2193,6 +2522,11 @@ pub(crate) fn array_send(
             // The action already captures the value before the Array changes.
             return crate::arrays::returning_with_action(m, result, destination, Some(action));
         }
+        if name == "flatten!" && args.is_empty() {
+            if let Some(step) = flatten_shared(m, receiver, &array, implicit, destination)? {
+                return Ok(Some(step));
+            }
+        }
         if name == "compact!" && args.is_empty() {
             for (selector, implicit) in [(name, implicit), ("compact", false), ("each", false),
                 ("<<", false), ("length", false), ("__core_frozen", true),
@@ -2218,7 +2552,7 @@ pub(crate) fn array_send(
             drop(arena);
             m.array_facts.write(&m.expressions.borrow(), &array);
             returning(m, result, destination)?;
-            return Ok(Some(Step::IteratorHash(Action::CompactArray { event, array })));
+            return Ok(Some(Step::IteratorHash(Action::EditArray { event, array, edit: ArrayEdit::Compact })));
         }
         if m.iterator_append_target.is_none() && args.is_empty()
             && matches!(name, "length" | "size" | "empty?")
@@ -2235,12 +2569,7 @@ pub(crate) fn array_send(
                 let value = m.expressions.borrow_mut().apply(op, vec![array], types);
                 return returning(m, value, destination);
             }
-            let mut arena = m.expressions.borrow_mut();
-            let event = arena.nodes.len() as u32;
-            let value = arena.fresh(Expr::HashReadSlot { event, types, encoding: None, environment_string: false, owned_string: false }, types);
-            drop(arena);
-            returning(m, value, destination)?;
-            return Ok(Some(Step::IteratorHash(Action::Count { event, hash: array, empty })));
+            return count(m, array, name, destination).map(Some);
         }
     }
     Err(format!("shared Array operation needs ordered lowering: {name}").into())
@@ -2267,6 +2596,17 @@ fn discover_iterator_target(m: &Machine, receiver: &Value, name: &str, args: &[V
                     || m.state.aliases.values().any(|value| value == receiver)
                 {
                     return Err("iterator cannot promote this Hash write target".into());
+                }
+                if let [key, _] = args {
+                    let table = &m.state.heap[id];
+                    if crate::symbolic::join::field_table(table)
+                        && crate::branch_facts::symbol(m, key).is_some_and(|k|
+                            table.pairs.iter().any(|(key, _)| matches!(key, Value::Symbol(name) if name == &k)))
+                    {
+                        // The ordinary store can update a known entry.
+                        // Discover the precise changed fields at the exit.
+                        return Ok(());
+                    }
                 }
                 let contract = if let ([key, item], true) = (args, empty_collector(&m.state, *id)) {
                     // The callback may be the first observation of the
@@ -2624,6 +2964,52 @@ pub(crate) fn send(
     if matches!(name, "keys" | "values") {
         return crate::collection_ports::hash_members(m, &class, &hash, name, args, implicit, destination);
     }
+    if let ("replace", [source]) = (name, args) {
+        verify(m, &class, name, implicit)?;
+        if class != "Hash" || m.pure_array_callback || local_default(m, receiver).is_some() {
+            return Err("Hash replacement requires an ordered plain Hash".into());
+        }
+        mutable(m, receiver)?;
+        check_frozen(m, &hash, "Hash")?;
+        if identity(m, source).is_some_and(|(_, other)| other == hash) {
+            return returning(m, receiver.clone(), destination);
+        }
+        // A plain local source has a known order and does not alias the
+        // destination. Copy the entries, never the destination identity.
+        let Value::Local(id) = source else { return Err("Hash replacement requires known entries".into()) };
+        let origin = &m.state.heap[id];
+        if origin.kind != "Hash" || origin.class != "Hash" || origin.default != Value::Nil
+            || m.state.runtime_hashes.contains_key(id)
+        {
+            return Err("Hash replacement needs a plain source with nil default".into());
+        }
+        let mut entries = origin.pairs.clone();
+        // Resolve deferred decimal conversions before clearing the
+        // destination. An overflow must leave all aliases unchanged.
+        for (_, value) in &mut entries {
+            if let std::ops::ControlFlow::Break(step) =
+                crate::decimal_integer::exact_values(m, std::slice::from_mut(value))?
+            {
+                return Ok(Some(step));
+            }
+        }
+        native_write_target(m, &hash)?;
+        m.iterator_hash_reads.clear();
+        let mut allocations = Vec::new();
+        let mut pairs = Vec::with_capacity(entries.len());
+        for (key, value) in entries {
+            let Action::Write { pair, allocations: extra, current_key: None, .. } =
+                store_entry(m, receiver, hash.clone(), &key, &value)? else {
+                    return Err("Hash replacement during iteration".into());
+                };
+            allocations.extend(extra);
+            pairs.push(pair);
+        }
+        returning(m, receiver.clone(), destination)?;
+        return Ok(Some(Step::IteratorHash(Action::Merge {
+            replace: true, hash, inputs: vec![MergeInput::Pairs(pairs)], allocations,
+        })));
+    }
     if matches!(name, "merge" | "merge!" | "update") {
         return merge_body(m, receiver, &class, name, args, block, implicit, destination).map(Some);
     }
@@ -2849,11 +3235,18 @@ mod tests {
             copy_domain_failure(&m, &narrow, Types::ARRAY, "shared child"),
             Failure::Refusal("shared child".into()),
         );
-        assert_eq!(
-            copy_domain_failure(&m, &narrow, Types::BYTES, "cannot widen"),
-            Failure::NeedHashCopyDomain,
-        );
-        assert!(m.native_admission.borrow().dirty);
+        let prior = m.native_admission.borrow().clone();
+        let Failure::NeedHashCopyDomain(site) = copy_domain_failure(&m, &narrow, Types::BYTES, "cannot widen")
+            else { panic!("missing producer demand") };
+        assert!(crate::symbolic::join::owns_copy(&m, 0, site));
+        let end = m.expressions.borrow().nodes.len();
+        assert!(!crate::symbolic::join::owns_copy(&m, end, site));
+        let mut deps = crate::load_hints::inputs::Inputs::default();
+        let pass = m.native_admission.borrow();
+        assert!(crate::symbolic::join::compatible(&pass, &prior, Some(&deps)));
+        deps.representations.copies.insert(site);
+        assert!(!crate::symbolic::join::compatible(&pass, &prior, Some(&deps)));
+        drop(pass);
 
         m.native_admission.borrow_mut().begin();
         m.stack.last_mut().unwrap().pc = 0;

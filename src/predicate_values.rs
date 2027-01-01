@@ -10,6 +10,9 @@ use std::collections::HashSet;
 
 pub(crate) fn capture(m: &mut Machine, value: &Value) -> Result<Option<(Value, Action)>, Failure> {
     let result = capture_result(m, value, false)?;
+    if matches!(value, Value::Dynamic { types: Types::BOOL, .. }) {
+        crate::branch_facts::observe_membership(m, value, result.as_ref().map_or(value, |(saved, _)| saved));
+    }
     // A snapshot preserves a Boolean even across a later String write.
     // Keep its relation to the current bytes only until that write.
     if let (Some((saved, _)), Value::Dynamic { id, types: Types::BOOL }) = (&result, value) {
@@ -83,6 +86,15 @@ pub(crate) fn capture_split(m: &Machine, value: &Value) -> Result<Option<(Value,
 }
 
 pub(crate) fn snapshot(m: &Machine, value: Value) -> Result<(Value, Action), Failure> {
+    // Ruby observes the original bytes when #to_i runs. A deferred
+    // decimal is not an int61 until a later use has checked its range.
+    let decimal = crate::decimal_integer::source(&m.expressions.borrow(), &value).cloned();
+    if let Some(source) = decimal {
+        let bytes = m.expressions.borrow_mut().fresh_copy(source);
+        let (saved, action) = snapshot(m, bytes)?;
+        let parsed = m.expressions.borrow_mut().apply(PureOp::IntegerParse, vec![saved], Types::INT);
+        return Ok((parsed, action));
+    }
     let types = expr::types(&value).ok_or("ordered result needs a represented type")?;
     let ascii = types.contains(Types::BYTES) && types.subset(Types::OPTIONAL_BYTES)
         && crate::branch_facts::ascii_content(m, &value);

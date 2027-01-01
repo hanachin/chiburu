@@ -953,7 +953,7 @@ fn analyze_passes(
                 true
             }
             Err(error) if admission.borrow().budget(error) => true,
-            Err(Failure::NeedHashCopyDomain) => admission.borrow().dirty,
+            Err(Failure::NeedHashCopyDomain(_)) => true,
             Err(Failure::SharedArrayDomain) if !nested_shared_arrays => {
                 nested_shared_arrays = true;
                 true
@@ -1058,17 +1058,15 @@ fn analyze_passes(
             // Shared headers can widen value domains and multiply branches.
             // Rebuild the analysis from the initialization image so every
             // alias is materialized consistently in the inline analysis.
+            // The array domain depends on the chosen headers. String write,
+            // encoding and freeze capabilities are monotone obligations of
+            // the program, even if an earlier discovery used other headers.
             nested_shared_arrays = false;
-            shared_string_writes = false;
-            // Recover the narrower analysis when abandoning shared arrays.
-            // A later encoding demand can widen it again.
-            shared_string_retags = false;
-            shared_collection_freeze = false;
             value_producers = true;
             environment_projections = true;
-            native_methods.clear();
-            *heap_strings.borrow_mut() = Default::default();
-            *reuse.borrow_mut() = Default::default();
+            // Keep independently verified groups, never the old heap or
+            // the entry proof. Each replay checks its actual read set.
+            reuse.borrow_mut().change_headers();
         }
         let mut restart = source_restart || reuse_restart || sharing_restart || inline_saved_array_restart;
         if restart || matches!(&result, Err(Failure::Budget(_))) {
@@ -1198,9 +1196,9 @@ fn analyze_entry(
     m.expressions.borrow_mut().shared_collection_freeze = shared_collection_freeze;
     m.discovered_native_methods = native_methods;
     m.expressions.borrow_mut().binding_error_shapes = admission.borrow().binding_error_shapes.clone();
-    crate::saved::bind_shared_arrays(&mut m, &admission.borrow().shared_saved_arrays);
     m.native_admission = admission.clone();
     m.heap_strings = heap_strings.clone();
+    crate::saved::bind_shared_arrays(&mut m, &admission.borrow().shared_saved_arrays)?;
     m.restart_reuse = Some(restart_reuse.clone());
     m.value_producers = value_producers;
     m.environment_projections = environment_projections;

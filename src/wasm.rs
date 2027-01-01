@@ -130,7 +130,7 @@ pub(crate) struct Emitter<'a> {
     direct_conditions: usize,
     data: Vec<u8>,
     saved_arrays: BTreeMap<u64, u32>,
-    saved_hashes: BTreeMap<u64, u32>,
+    saved_hashes: BTreeMap<crate::expr::HashPartition, u32>,
     constants: HashMap<Value, u32>,
     frozen_literals: FrozenLiterals,
     request_index: Option<request_index::Index>,
@@ -206,6 +206,7 @@ pub(crate) struct Emitter<'a> {
     needs_string_web: bool,
     needs_base64_codec: bool,
     needs_binary_integer_codec: bool,
+    needs_pack_unicode: bool,
     needs_hash_format: bool,
     needs_hash_compare: bool,
     needs_string_split: bool,
@@ -372,6 +373,7 @@ impl<'a> Emitter<'a> {
             needs_string_web: false,
             needs_base64_codec: false,
             needs_binary_integer_codec: false,
+            needs_pack_unicode: false,
             needs_hash_format: false,
             needs_hash_compare: false,
             needs_string_split: false,
@@ -1955,7 +1957,7 @@ impl<'a> Emitter<'a> {
                 return Ok(definition);
             }
             Expr::SavedHash(object) => self.value(&Value::Dynamic { id: ExprId(id), types: Types::HASH })
-                .map_err(|error| format!("saved Hash {object}: {error}"))?,
+                .map_err(|error| format!("saved Hash {object:?}: {error}"))?,
             Expr::SavedArray(object) => self.value(&Value::Dynamic { id: ExprId(id), types: Types::ARRAY })
                 .map_err(|error| format!("saved Array {object}: {error}"))?,
             Expr::KnownBytes { value, .. } => self.value(&value)?,
@@ -2055,7 +2057,8 @@ impl<'a> Emitter<'a> {
                     args[0] = source;
                     self.scalar_header_loads += count;
                 }
-                let v = args.iter().map(|a| self.value(a)).collect::<R<Vec<_>>>()?;
+                let v = args.iter().map(|a| self.value(a)).collect::<R<Vec<_>>>()
+                    .map_err(|error| format!("{error} in {op:?}"))?;
                 let a = &v[0];
                 let b = v.get(1).cloned().unwrap_or_default();
                 match op {
@@ -2101,9 +2104,9 @@ impl<'a> Emitter<'a> {
                         self.needs_integer_limits = true;
                         format!("(call $bool (call $int61_fits (i64.load offset=8 {a})))")
                     }
-                    PureOp::StrictInteger(radix) => {
+                    PureOp::ParseInteger { radix, strict } => {
                         self.needs_strict_integer = true;
-                        format!("(call $strict_integer {a} (i32.const {radix}))")
+                        format!("(call $parse_integer {a} (i32.const {radix}) (i32.const {}))", i32::from(strict))
                     }
                     PureOp::ExactDecimal => {
                         format!("(call $integer (call $decimal_compare_value {a}))")
@@ -2167,6 +2170,10 @@ impl<'a> Emitter<'a> {
                     PureOp::Base64End => {
                         self.needs_base64_codec = true;
                         format!("(call $codec_base64_end {a} (i32.wrap_i64 (i64.load offset=8 {b})))")
+                    }
+                    PureOp::PackUnicode => {
+                        self.needs_pack_unicode = true;
+                        format!("(call $pack_unicode (i32.load offset=8 {a}))")
                     }
                     PureOp::PackInteger { width, big } => {
                         self.needs_arrays = true;
@@ -2816,6 +2823,7 @@ impl<'a> Emitter<'a> {
             }
             Node::ArrayEach { iteration, next, failures } => {
                 locals.push_str("(local $array i32)(local $length i32)(local $i i32)(local $s i32)");
+                if iteration.in_place == Some(crate::plan::InPlace::Filter) { locals.push_str("(local $kept i32)"); }
                 locals.push_str(&format!("(local $p{} i32)", iteration.parameter.0));
                 self.array_each(iteration, *next, failures, transfers)?
             }
@@ -3416,10 +3424,14 @@ impl<'a> Emitter<'a> {
                 self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))\n"));
                 Ok(format!("(global.set $hr{event} (call $runtime_hash_copy {hash} (i32.const {tag})))"))
             }
-            Action::Merge { hash, inputs, allocations } => {
+            Action::Merge { hash, inputs, allocations, replace } => {
                 use crate::runtime_hashes::MergeInput;
                 let hash = self.value(hash)?;
                 let mut code = self.collection_allocations(allocations, false)?;
+                if *replace {
+                    self.needs_hash_edits = true;
+                    code.push_str(&format!("(call $runtime_hash_clear {hash})"));
+                }
                 for input in inputs {
                     match input {
                         MergeInput::Hash(source) => {
@@ -3447,6 +3459,10 @@ impl<'a> Emitter<'a> {
                 let write = self.hash_put_pair(&hash, pair)?;
                 let allocate = self.collection_allocations(allocations, false)?;
                 Ok(format!("{allocate}{write}"))
+            }
+            Action::ClearArray { array } => {
+                // Only the header changes. A dup may still use every old cell.
+                Ok(format!("(call $runtime_shared_array_init {})", self.value(array)?))
             }
             Action::ConcatArray { array, source } => {
                 self.needs_hash_edits = true;
@@ -3490,11 +3506,15 @@ impl<'a> Emitter<'a> {
                 self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))\n"));
                 Ok(format!("(global.set $hr{event} (call $runtime_shared_array_{operation} {array}))"))
             }
-            Action::CompactArray { event, array } => {
+            Action::EditArray { event, array, edit } => {
+                let operation = match edit {
+                    crate::runtime_hashes::ArrayEdit::Compact => "compact",
+                    crate::runtime_hashes::ArrayEdit::Flatten => "flatten",
+                };
                 self.needs_hash_edits = true;
                 let array = self.value(array)?;
                 self.host_functions.push_str(&format!("(global $hr{event} (mut i32)(i32.const 0))\n"));
-                Ok(format!("(global.set $hr{event} (call $runtime_shared_array_compact {array}))"))
+                Ok(format!("(global.set $hr{event} (call $runtime_shared_array_{operation} {array}))"))
             }
             Action::LastArray { event, array } => {
                 let array = self.value(array)?;
@@ -3519,6 +3539,12 @@ impl<'a> Emitter<'a> {
     fn array_each_targets(&mut self, iteration: &ArrayEach, next: Code, failures: Vec<Code>, invalid: Code) -> R<Code> {
         self.needs_arrays = true;
         self.needs_runtime_hashes |= iteration.hash.is_some() || iteration.hash_input;
+        let edit_slots = crate::host_each::in_place::private_slots(iteration);
+        let filtering = iteration.in_place == Some(crate::plan::InPlace::Filter);
+        if edit_slots || filtering {
+            self.needs_hash_edits = true;
+            self.needs_runtime_hashes = true;
+        }
         let p = iteration.parameter.0;
         let source_loop = iteration.source_loop_initial();
         let input = if source_loop.is_some() { "(i32.const 0)".into() } else { self.value(&iteration.array)? };
@@ -3588,6 +3614,13 @@ impl<'a> Emitter<'a> {
                          {}", branch(root)
                     ));
                 }
+                if edit_slots {
+                    return Ok(format!(
+                        "(br_if $cfg{done} (i32.eq (local.get $i)(local.get $length)))
+                         (local.set $p{p} (i32.load offset=12 (call $array_item (local.get $array)(local.get $i))))
+                         {}", branch(root)
+                    ));
+                }
                 if iteration.shared_array_input {
                     let guard = if iteration.reverse {
                         format!("(br_if $cfg{done} (i32.eqz (local.get $i)))
@@ -3615,14 +3648,21 @@ impl<'a> Emitter<'a> {
             let mut push = |item: &Option<Value>| -> R<Code> {
                 let Some(item) = item else { return Ok(Code::new()) };
                 let item = self.value(item)?;
-                Ok(if iteration.map_in_place {
+                let index = if filtering { "$kept" } else { "$i" };
+                let write = if edit_slots {
+                    format!("(i32.store offset=12 (call $array_item (local.get $array)(local.get {index})) {item})")
+                } else if iteration.in_place.is_some() {
                     self.needs_hash_edits = true;
-                    format!("(call $runtime_shared_array_set (local.get $array) (local.get $i) {item})")
+                    format!("(call $runtime_shared_array_set (local.get $array) (local.get {index}) {item})")
                 } else if iteration.shared_output {
                     format!("(call $runtime_shared_array_push (global.get $each{p}_array) {item})")
                 } else {
                     format!("(global.set $each{p}_array (call $stack_push (global.get $each{p}_array) {item}))")
-                })
+                };
+                Ok(if filtering {
+                    format!("(if (i32.ne (local.get $kept)(local.get $i))(then {write}))
+                        (local.set $kept (i32.add (local.get $kept)(i32.const 1)))")
+                } else { write })
             };
             let cursor_update = |emitter: &mut Self, cursor: &Option<Value>| -> R<Code> {
                 let Some(cursor) = cursor else { return Ok(Code::new()) };
@@ -3667,10 +3707,11 @@ impl<'a> Emitter<'a> {
                         .collect();
                     let code = self.array_each_targets(iteration, "(return (i32.const 0))".into(),
                         targets, "(i32.const 1)".into())?;
+                    let kept = if iteration.in_place == Some(crate::plan::InPlace::Filter) { "(local $kept i32)" } else { Code::new() };
                     self.host_functions.push_str(&format!(
                         "(func $nested_each{p} {params}(result i32)
                          (local $array i32)(local $length i32)(local $i i32)(local $s i32)
-                         (local $host_reply i32)(local $p{p} i32){code})"
+                         {kept}(local $host_reply i32)(local $p{p} i32){code})"
                     ));
                     let mut dispatch = format!(
                         "(local.set $s (call $nested_each{p} {args}))
@@ -3758,6 +3799,9 @@ impl<'a> Emitter<'a> {
              format!("(i32.wrap_i64 (i64.load offset=8 {start}))"))
         } else if iteration.hash_input {
             (Code::new(), format!("(i32.load offset=16 {input})"))
+        } else if edit_slots {
+            (format!("(local.set $array (call $runtime_shared_array_edit_slots {input}))
+                (local.set $length (i32.load offset=4 (local.get $array)))"), "(i32.const 0)".into())
         } else if iteration.shared_array_input {
             let index = if iteration.reverse {
                 "(i32.load offset=4 (local.get $array))"
@@ -3780,9 +3824,13 @@ impl<'a> Emitter<'a> {
         } else {
             Code::new()
         };
+        let (reset, finish) = if filtering {
+            ("(local.set $kept (i32.const 0))", format!(
+                "(call $runtime_shared_array_finish_filter {input} (local.get $i)(local.get $kept))"))
+        } else { (Code::new(), Code::new()) };
         let mut code = format!(
-            "{source}(local.set $s (i32.const 0))(local.set $i {index}){init}
-             {carry_init}{loop_code}{cursor}
+            "{source}(local.set $s (i32.const 0))(local.set $i {index}){init}{reset}
+             {carry_init}{loop_code}{cursor}{finish}
              (if (i32.eqz (local.get $s))(then {}))",
             next
         );
@@ -4171,6 +4219,27 @@ fn lower_with_facts<'a>(
     // Reserve a single suffix byte after the header for a nonresident body.
     let request_body_bytes = if lazy_input { 24 } else if e.needs_request_body { 16 } else { 0 };
     let string_view_tail = needs_views.then_some(lookup_scratch + table_bytes + env_values_bytes + request_body_bytes + reply_scratch + case_bytes);
+    // Establish request-local identities before any Ruby activation. Seed
+    // constants must be laid out before the end of immutable data is fixed.
+    let mut saved_collection_initializers = Code::new();
+    for address in e.saved_hashes.values() {
+        writeln!(saved_collection_initializers, "(call $runtime_hash_init (i32.const {address}))").unwrap();
+    }
+    for (id, address) in e.saved_arrays.clone() {
+        writeln!(saved_collection_initializers, "(call $runtime_shared_array_init (i32.const {address}))").unwrap();
+        let seeds = e.expressions().saved_array_seeds.get(&id).cloned();
+        if let Some(items) = seeds {
+            for item in items {
+                let pointer = e.constant(&item)?;
+                let value = if matches!(item, Value::Bytes(_)) {
+                    format!("(call $copy (i32.const {pointer}))")
+                } else { format!("(i32.const {pointer})") };
+                writeln!(saved_collection_initializers,
+                    "(call $runtime_shared_array_push (i32.const {address}) {value})").unwrap();
+            }
+            writeln!(saved_collection_initializers, "(call $freeze_collection (i32.const {address}))").unwrap();
+        }
+    }
     // String payloads in this prefix are immutable compiler data. Finalize
     // the bound before laying out lazy frames and writable view slots.
     let literal_end = e.data.len();
@@ -4536,13 +4605,6 @@ fn lower_with_facts<'a>(
     } else {
         arrays.into()
     };
-    let mut saved_collection_initializers = Code::new();
-    for address in e.saved_hashes.values() {
-        writeln!(saved_collection_initializers, "(call $runtime_hash_init (i32.const {address}))").unwrap();
-    }
-    for address in e.saved_arrays.values() {
-        writeln!(saved_collection_initializers, "(call $runtime_shared_array_init (i32.const {address}))").unwrap();
-    }
     functions.parts.push(crate::wasm_commands::Part::Functions);
     // The graph uses a common status and two result words. A text entry
     // owns its input header in RubyState and returns the JS reference directly.
@@ -4608,7 +4670,7 @@ fn lower_with_facts<'a>(
  {table_substitution}
  {hex_substitution}
  {ascii_string_ops}{string_boundaries}{string_repeat}
- {unicode_case}
+ {utf8_encode}{pack_unicode}{unicode_case}
  {string_dump}{string_inspect}{ascii_case_variants}{sha256}{string_units}{string_unit_array}{string_web}{string_split}
  {non_ascii_octet}
  {string_padding}
@@ -4625,6 +4687,10 @@ fn lower_with_facts<'a>(
  {entry}
 )"#,
         runtime = runtime,
+        utf8_encode = if e.needs_pack_unicode || e.needs_string_successor || e.unicode_case_modes.contains(&true) {
+            include_str!("utf8_encode.wat")
+        } else { Code::new() },
+        pack_unicode = if e.needs_pack_unicode { include_str!("pack_unicode.wat") } else { Code::new() },
         unicode_case = if e.needs_string_successor || e.unicode_case_modes.contains(&true) { include_str!("string_case.wat") } else { Code::new() },
         non_ascii_octet = if e.needs_non_ascii_octet {
             include_str!("non_ascii_octet.wat")

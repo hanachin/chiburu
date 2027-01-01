@@ -9,15 +9,14 @@ use crate::arrays::objects::tree;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layout {
-    key: Types,
     value: Types,
     rows: Option<(usize, tree::Schema)>,
 }
 
 impl Layout {
-    fn observe(m: &Machine, key: Types, value: &Value) -> Result<Self, Failure> {
+    fn observe(m: &Machine, value: &Value) -> Result<Self, Failure> {
         if let Some(ty) = type_with_symbol(value).filter(|ty| ty.subset(COPY_SCALAR_VALUES) || *ty == Types::SYMBOL) {
-            return Ok(Self { key, value: ty, rows: None });
+            return Ok(Self { value: ty, rows: None });
         }
         let object = m.state.object(value)?;
         if object.kind != "Array" || object.class != "Array" || object.data.is_empty() {
@@ -25,7 +24,7 @@ impl Layout {
         }
         let mut rows = tree::Schema::default();
         for item in &object.data { rows.observe(m, &m.state, 0, item); }
-        Ok(Self { key, value: Types::ARRAY, rows: Some((object.data.len(), rows)) })
+        Ok(Self { value: Types::ARRAY, rows: Some((object.data.len(), rows)) })
     }
 
     fn annotate(&self, m: &Machine, owner: u64, value: &Value) -> Result<(), Failure> {
@@ -136,53 +135,71 @@ pub(crate) fn send(m: &mut Machine, id: u64, name: &str, args: &[Value], implici
     let callback = m.world.decode(&object["default_proc"])?;
     m.generated_code.borrow_mut().staging.observe(id)?;
     verify(m, "Hash", name, implicit)?;
-    let key = m.resolve(&args[0]);
+    let mut key = m.resolve(&args[0]);
+    // Decimal parsing may have been deferred by String#to_i. Check its
+    // range before deriving a lookup token or invoking the default proc.
+    if let std::ops::ControlFlow::Break(step) =
+        crate::decimal_integer::exact_values(m, std::slice::from_mut(&mut key))?
+    {
+        return Ok(Some(step));
+    }
     let key_type = expr::types(&key).ok_or("saved Hash needs a scalar key")?;
-    // Keep immutable initial entries in the module. Writes, including
-    // those from the default block, shadow this table in RubyState.
-    // The operations handled here never delete or enumerate a key.
-    let initial = if seeded {
-        if !key_type.subset(Types::OPTIONAL_BYTES) { return Ok(None); }
-        let Some(lookup) = m.saved_symbol_entries(id, &key) else { return Ok(None) };
-        Some(lookup)
-    } else { None };
-    // The backing table is private to this key domain. Decimal conversion
-    // is injective for represented Integers. Ruby still sees the original key.
-    let token = if key_type == Types::INT {
+    // A key maps to one physical index. Its decimal spelling can
+    // never shadow a real String, including one written in another
+    // activation. Ruby sees the original key and the same Hash in
+    // both branches, including inside the default proc.
+    use crate::expr::HashPartition;
+    let (partition, token) = if key_type == Types::INT {
         verify(m, "Integer", "hash", false)?;
         verify(m, "Integer", "eql?", false)?;
-        m.expressions.borrow_mut().apply(PureOp::ToString, vec![key.clone()], Types::BYTES)
+        // This is an internal comparison token with no Ruby identity.
+        // A replay at the same lookup must see the same predicate.
+        let token = m.expressions.borrow_mut().intern(Expr::Apply {
+            op: PureOp::ToString, args: vec![key.clone()],
+        }, Types::BYTES);
+        (HashPartition::Integers(id), token)
     } else if key_type.subset(Types::OPTIONAL_BYTES) {
         verify_key(m, &key)?;
-        key.clone()
+        (HashPartition::Strings(id), key.clone())
     } else {
         return Err("saved Hash needs String or Integer keys".into());
     };
-    let key_type = if key_type == Types::INT { Types::INT } else { Types::OPTIONAL_BYTES };
+    // A private index only holds changes since initialization. Misses
+    // must consult the matching part of the immutable snapshot first.
+    let records = if seeded { crate::saved::records::Seed::find(m, id)? } else { None };
+    let pool = records.as_ref().map(|_| m.expressions.borrow_mut()
+        .intern(Expr::SavedHash(HashPartition::Records(id)), Types::HASH));
+    let initial = if let Some(records) = &records {
+        Some(records.select(m, partition, &token))
+    } else if seeded {
+        let Some(lookup) = m.saved_symbol_entries(partition, &token) else { return Ok(None) };
+        Some(lookup)
+    } else { None };
     let learned = m.native_admission.borrow().shared_saved_hashes.get(&id).cloned();
     // saved_symbol_entries checked every initial key and value. Use
     // the same domain on *all* reads, including those before a default
     // block is first reached. A different first write discards the
     // provisional plan and supplies the usual independently checked layout.
-    let inferred = learned.is_none() && seeded;
+    let inferred = learned.is_none() && seeded && records.is_none();
     let layout = learned.or_else(|| seeded.then_some(Layout {
-        key: key_type, value: Types::SYMBOL, rows: None,
+        value: if records.is_some() { Types::INSTANCE } else { Types::SYMBOL }, rows: None,
     }));
-    if layout.as_ref().is_some_and(|layout| layout.key != key_type) {
-        return Err("saved Hash key changed its layout".into());
-    }
-    let hash = m.expressions.borrow_mut().intern(Expr::SavedHash(id), Types::HASH);
+    let hash = m.expressions.borrow_mut().intern(Expr::SavedHash(partition), Types::HASH);
     let cache_key = Key::new(&m.expressions.borrow(), &key);
     if let [_, value] = args {
         let value = m.resolve(value);
         let Some(layout) = layout.filter(|_| !inferred || type_with_symbol(&value) == Some(Types::SYMBOL)) else {
-            return Err(Failure::NeedSharedSavedHash(id, Box::new(Layout::observe(m, key_type, &value)?)));
+            return Err(Failure::NeedSharedSavedHash(id, Box::new(Layout::observe(m, &value)?)));
         };
         let mut allocations = vec![];
-        let stored = layout.store(m, id, &hash, &value, &mut allocations)?;
+        let stored = if let (Some(records), Some(pool)) = (&records, &pool) {
+            records.store(m, pool, &value, &mut allocations)?
+        } else {
+            layout.store(m, id, &hash, &value, &mut allocations)?
+        };
         let pair = pair(m, token, stored.clone());
         m.iterator_hash_reads.edit(hash.clone(), cache_key, stored, true);
-        returning(m, value, destination)?;
+        returning(m, m.resolve(&value), destination)?;
         return Ok(Some(Step::IteratorHash(Action::Write { hash, pair, current_key: None, allocations })));
     }
     if let Some(layout) = layout {
@@ -199,7 +216,11 @@ pub(crate) fn send(m: &mut Machine, id: u64, name: &str, args: &[Value], implici
                     return returning(m, layout.expose(m.resolve(&value)), destination);
                 }
                 let (value, action) = load_entry(m, hash, &token, cache_key, layout.value, false, None);
-                layout.annotate(m, id, &value)?;
+                if let (Some(records), Some(pool)) = (&records, &pool) {
+                    records.bind(m, pool, &value);
+                } else {
+                    layout.annotate(m, id, &value)?;
+                }
                 let step = returning(m, layout.expose(value), destination)?;
                 return Ok(action.map(Step::IteratorHash).or(step));
             }
@@ -213,6 +234,9 @@ pub(crate) fn send(m: &mut Machine, id: u64, name: &str, args: &[Value], implici
             None => return Ok(Some(Step::Refine { value: test, nil_test: false })),
             Some(true) => {
                 let Value::Dynamic { id, .. } = original else { unreachable!() };
+                if let (Some(records), Some(pool)) = (records, pool) {
+                    return initial_record(m, &records, pool, Value::Dynamic { id, types: Types::BYTES }, destination);
+                }
                 return returning(m, Value::Dynamic { id, types: Types::SYMBOL }, destination);
             }
             Some(false) => {}
@@ -231,4 +255,33 @@ pub(crate) fn send(m: &mut Machine, id: u64, name: &str, args: &[Value], implici
         rid, receiver: bound.as_ref().clone(), args: vec![receiver, key],
         closure, block: Value::Nil, entry: None, keywords: vec![], destination,
     })))
+}
+
+// This index is private. Reassigning a Ruby key shadows only that key,
+// whereas mutating a member is visible from all keys naming the row.
+fn initial_record(m: &mut Machine, seed: &crate::saved::records::Seed, pool: Value, token: Value,
+    destination: usize) -> Result<Option<Step>, Failure>
+{
+    let key = Key::new(&m.expressions.borrow(), &token);
+    let present = match presence(m, &pool, &token, &key) {
+        Err(action) => return Ok(Some(Step::IteratorHash(action))),
+        Ok(value) => value,
+    };
+    match crate::branch_facts::known(m, &present) {
+        None => Ok(Some(Step::Refine { value: present, nil_test: false })),
+        Some(true) => {
+            let (row, action) = load_entry(m, pool.clone(), &token, key, Types::INSTANCE, false, None);
+            seed.bind(m, &pool, &row);
+            let step = returning(m, row, destination)?;
+            Ok(action.map(Step::IteratorHash).or(step))
+        }
+        Some(false) => {
+            let mut allocations = vec![];
+            let row = seed.initial(m, &pool, &token, &mut allocations);
+            let pair = pair(m, token, row.clone());
+            m.iterator_hash_reads.edit(pool.clone(), key, row.clone(), true);
+            returning(m, row, destination)?;
+            Ok(Some(Step::IteratorHash(Action::Write { hash: pool, pair, current_key: None, allocations })))
+        }
+    }
 }

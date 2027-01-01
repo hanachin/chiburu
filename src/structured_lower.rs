@@ -21,13 +21,17 @@ pub(crate) fn return_split(m: &mut Machine, value: &Value) -> Option<(Value, All
 
 // A private split can be published with the object that stores it. A
 // borrowed outer vector cannot acquire a new header on every iteration.
-pub(crate) fn stored_split(m: &mut Machine, value: &Value) -> Option<(Value, Allocation)> {
-    {
-        let arena = m.expressions.borrow();
-        if arena.scope.is_some() && !crate::array_edits::allocated_in_callback(&arena, arena.scope, value) {
-            return None;
-        }
+pub(crate) fn storable_split(m: &Machine, value: &Value) -> bool {
+    if !matches!(value, Value::Dynamic { types: Types::ARRAY, .. }) || m.state.frozen_arrays.contains(value) {
+        return false;
     }
+    let arena = m.expressions.borrow();
+    arena.split_result(value).is_some()
+        && (arena.scope.is_none() || crate::array_edits::allocated_in_callback(&arena, arena.scope, value))
+}
+
+pub(crate) fn stored_split(m: &mut Machine, value: &Value) -> Option<(Value, Allocation)> {
+    if !storable_split(m, value) { return None; }
     let (shared, allocation) = share_split(m, value, true)?;
     m.expressions.borrow_mut().set_heap_regions(&shared,
         crate::heap_regions::Regions::writable_array(Types::OPTIONAL_BYTES));

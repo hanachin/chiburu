@@ -73,6 +73,11 @@ impl Writes {
                 (Family::Hash, Action::Write { hash, .. } | Action::Delete { hash, .. }
                     | Action::ShiftHash { hash, .. } | Action::Clear { hash } | Action::Merge { hash, .. }) =>
                     self.write(hash, bindings)?,
+                // Record fields have separate invalidation. Freezing the
+                // header can affect a later destructive operation on it.
+                (Family::Array, Action::StoreField { .. }) => {}
+                (Family::Array, Action::FreezeCollection { value }) if crate::expr::types(value)
+                    .is_none_or(|ty| ty.contains(crate::expr::Types::ARRAY)) => self.write(value, bindings)?,
                 (Family::Array, action) => {
                     if let Some(crate::effect_properties::Writes::Array(target)) = crate::effect_properties::writes(action) {
                         self.write(target, bindings)?;
@@ -85,7 +90,7 @@ impl Writes {
     }
 
     fn iteration(&mut self, iteration: &ArrayEach, bindings: &Bindings<'_>) -> Option<()> {
-        if bindings.family == Family::Array && iteration.map_in_place { self.write(&iteration.array, bindings)?; }
+        if bindings.family == Family::Array && iteration.in_place.is_some() { self.write(&iteration.array, bindings)?; }
         for node in &iteration.nodes {
             match node {
                 EachNode::Hash { action, .. } => self.action(action, bindings)?,
@@ -118,18 +123,26 @@ impl Writes {
     }
 
     pub(crate) fn collect(functions: &[Function], root: usize, arity: usize, family: Family) -> Option<BTreeSet<usize>> {
+        Self::collect_with(root, arity, |id| {
+            let f = functions.get(id)?;
+            f.body.as_ref()?;
+            match family {
+                Family::Array => &f.array_writes,
+                Family::Cell => &f.cell_writes,
+                Family::Hash => &f.hash_writes,
+            }.as_ref()
+        })
+    }
+
+    pub(crate) fn collect_with<'a>(root: usize, arity: usize,
+        summary: impl Fn(usize) -> Option<&'a Self>,
+    ) -> Option<BTreeSet<usize>> {
         let mut summaries = BTreeMap::new();
         let mut callers = BTreeMap::<usize, Vec<(usize, Vec<Origin>)>>::new();
         let mut pending = vec![root];
         while let Some(id) = pending.pop() {
             if summaries.contains_key(&id) { continue; }
-            let f = functions.get(id)?;
-            if f.body.is_none() { return None; }
-            let writes = match family {
-                Family::Array => &f.array_writes,
-                Family::Cell => &f.cell_writes,
-                Family::Hash => &f.hash_writes,
-            }.as_ref()?;
+            let writes = summary(id)?;
             for (callee, actuals) in &writes.calls {
                 callers.entry(*callee).or_default().push((id, actuals.clone()));
                 pending.push(*callee);

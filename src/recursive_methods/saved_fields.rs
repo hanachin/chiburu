@@ -162,12 +162,7 @@ impl Frame {
         // This flag participates in projection equality. An exception may
         // abandon the saved slots only if it terminates the export, including
         // across all recursive callers. A rescue or ensure needs real state.
-        let terminal = match &m.native_frame {
-            None => matches!(m.entry_result, Some(crate::application::EntryResult::Text)),
-            Some(native) => native.projection.as_ref().and_then(|(_, p)| p.graph.saved.as_ref())
-                .is_some_and(|caller| caller.terminal_raise),
-        };
-        frame.terminal_raise = terminal && !m.may_resume_on_raise();
+        frame.terminal_raise = crate::native_transfers::raises_terminate(m);
         let flow = m.flow_for(record);
         if !flow.valid || !flow.context_known || flow.targets.iter().flatten().any(|pc|
             [frame.save, frame.restore].iter().any(|(start, end, _)| start < pc && pc < end))

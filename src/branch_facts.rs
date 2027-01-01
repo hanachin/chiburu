@@ -284,8 +284,8 @@ pub(crate) fn symbol(m: &Machine, key: &Value) -> Option<std::rc::Rc<str>> {
     let Value::Dynamic { id: key, types: crate::expr::Types::SYMBOL } = key else { return None };
     let arena = m.expressions.borrow();
     m.state.assumptions.iter().find_map(|(test, truth)| {
-        let (Value::Dynamic { id, .. }, Value::Bool(true)) = (test, truth) else { return None };
-        let Expr::Apply { op: PureOp::Equal, args } = arena.nodes.get(id.0 as usize)? else { return None };
+        if *truth != Value::Bool(true) { return None; }
+        let Expr::Apply { op: PureOp::Equal, args } = arena.ordered_result(test)? else { return None };
         // Predicates deliberately erase their operands' refined type tags.
         match args.as_slice() {
             [Value::Dynamic { id, .. }, Value::Symbol(name)]
@@ -295,13 +295,30 @@ pub(crate) fn symbol(m: &Machine, key: &Value) -> Option<std::rc::Rc<str>> {
     })
 }
 
-// An affirmative membership test is a disjunction of Symbol equalities.
+/// Local and projected Hash operations can both use a checked Symbol
+/// without changing the value of the caller's register. Split the send
+/// before performing the first write, never midway through a merge.
+pub(crate) fn checked_symbol(m: &Machine, key: &Value) -> Result<Option<std::rc::Rc<str>>, crate::builtins::Failure> {
+    if let Some(name) = symbol(m, key) { return Ok(Some(name)); }
+    let Some(choices) = symbol_choices(m, key) else { return Ok(None) };
+    if choices.len() > 1 { return Err(crate::builtins::Failure::Refine(choices[0].0.clone())); }
+    Ok(Some(choices[0].1.clone()))
+}
+
+// An affirmative membership test is a disjunction of equalities.
 // Reuse it only when every arm tests this same operand and the final arm
 // is itself an equality. A fallback of true proves no finite domain.
 pub(crate) fn symbol_choices(m: &Machine, key: &Value) -> Option<Vec<(Value, std::rc::Rc<str>)>> {
     use crate::expr::Types;
-    let Value::Dynamic { id: key, types: Types::SYMBOL } = key else { return None };
+    if !matches!(key, Value::Dynamic { types: Types::SYMBOL, .. }) { return None; }
+    name_choices(m, key)
+}
+
+pub(crate) fn name_choices(m: &Machine, key: &Value) -> Option<Vec<(Value, std::rc::Rc<str>)>> {
+    use crate::expr::Types;
+    let Value::Dynamic { id: key_id, types } = key else { return None };
     let arena = m.expressions.borrow();
+    if arena.mutable_string_content(key) { return None; }
     m.state.assumptions.iter().filter_map(|(fact, truth)| {
         if *truth != Value::Bool(true) { return None; }
         let mut next = fact;
@@ -313,13 +330,21 @@ pub(crate) fn symbol_choices(m: &Machine, key: &Value) -> Option<Vec<(Value, std
                 _ => return None,
             };
             let Expr::Apply { op: PureOp::Equal, args } = arena.ordered_result(test)? else { return None; };
-            let name = match args.as_slice() {
-                [Value::Dynamic { id, .. }, Value::Symbol(name)]
-                | [Value::Symbol(name), Value::Dynamic { id, .. }] if id == key => name,
+            let literal = match args.as_slice() {
+                [Value::Dynamic { id, .. }, other] | [other, Value::Dynamic { id, .. }]
+                    if id == key_id => other,
                 _ => return None,
             };
-            if m.resolve(test) != Value::Bool(false) {
-                values.push((test.clone(), name.clone()));
+            let name = match (*types, literal) {
+                (Types::SYMBOL, Value::Symbol(name)) => name.clone(),
+                (Types::BYTES, Value::Bytes(bytes)) =>
+                    std::rc::Rc::from(std::str::from_utf8(bytes).ok()?),
+                _ => return None,
+            };
+            match m.resolve(test) {
+                Value::Bool(false) => {}
+                Value::Bool(true) => return Some(vec![(test.clone(), name)]),
+                _ => values.push((test.clone(), name)),
             }
             let Some(tail) = tail else { break };
             next = tail;
@@ -366,6 +391,44 @@ pub(crate) fn field_implication(m: &Machine, arena: &Expressions, test: &Value) 
 /// Expression IDs retain the original bytes even after aliases are updated.
 pub(crate) fn ascii_observation(id: ExprId) -> Value {
     Value::Record("observed-ascii".into(), vec![Value::Dynamic { id, types: crate::expr::Types::BYTES }].into())
+}
+
+// A positive lookup constrains the bytes at that read. A String write
+// kills this association, but cannot change an already interned Symbol.
+pub(crate) const MEMBERSHIP: &str = "observed-membership";
+
+fn observation(kind: &str, id: ExprId) -> Value {
+    Value::Record(kind.into(), vec![Value::Dynamic { id, types: crate::expr::Types(0) }].into())
+}
+
+pub(crate) fn observe_membership(m: &mut Machine, value: &Value, saved: &Value) {
+    let arena = m.expressions.borrow();
+    let Some(Expr::Apply { op: PureOp::Truth, args }) = arena.ordered_result(value) else { return };
+    let [table] = args.as_slice() else { return };
+    if let Some(Expr::FiniteStringLookup { key: Value::Dynamic { id, .. }, .. }) = arena.ordered_result(table) {
+        m.state.assumptions.insert(observation(MEMBERSHIP, *id), saved.clone());
+    }
+}
+
+pub(crate) fn interned(m: &mut Machine, string: &Value, symbol: &Value) {
+    let (Value::Dynamic { id, .. }, Value::Dynamic { id: result, .. }) = (string, symbol) else { return };
+    let Some(guard) = m.state.assumptions.get(&observation(MEMBERSHIP, *id)) else { return };
+    if m.state.assumptions.get(guard) == Some(&Value::Bool(true)) {
+        m.state.assumptions.insert(observation("interned-membership", *result), guard.clone());
+    }
+}
+
+pub(crate) fn interned_names(m: &Machine, state: &crate::state::State, value: &Value) -> Option<std::collections::BTreeSet<std::rc::Rc<str>>> {
+    let arena = m.expressions.borrow();
+    let Value::Dynamic { id, .. } = value else { return None };
+    let mut id = id;
+    while let Expr::Snapshot { value: Value::Dynamic { id: inner, .. }, .. } = &arena.nodes[id.0 as usize] {
+        id = inner;
+    }
+    let guard = state.assumptions.get(&observation("interned-membership", *id))?;
+    let Expr::Apply { op: PureOp::Truth, args } = arena.ordered_result(guard)? else { return None };
+    let Expr::FiniteStringLookup { entries, .. } = arena.ordered_result(args.first()?)? else { return None };
+    entries.iter().map(|(key, _)| Some(std::rc::Rc::from(std::str::from_utf8(key).ok()?))).collect()
 }
 
 pub(crate) fn ascii_content(m: &Machine, value: &Value) -> bool {
@@ -466,6 +529,42 @@ pub(crate) fn valid_content(m: &Machine, arena: &Expressions, value: &Value) -> 
 mod tests {
     use super::*;
     use crate::expr::Types;
+
+    #[test]
+    fn an_interned_name_survives_a_write_but_the_observed_string_does_not() {
+        let world = crate::world::World::new(serde_json::json!({
+            "objects":[], "ireps":[], "classes":{}, "methods":{},
+        })).unwrap();
+        let mut m = Machine::new(world).unwrap();
+        let (key, test) = {
+            let mut arena = m.expressions.borrow_mut();
+            arena.shared_string_writes = true;
+            let key = arena.fresh(Expr::TextInput, Types::BYTES);
+            let lookup = arena.fresh(Expr::FiniteStringLookup {
+                key: key.clone(), entries: vec![
+                    (b"a".to_vec(), Value::text("")), (b"b".to_vec(), Value::text("")),
+                ].into(), encoding: Some(crate::expr::Encoding::Utf8),
+            }, Types::OPTIONAL_BYTES);
+            (key, arena.apply(PureOp::Truth, vec![lookup], Types::BOOL))
+        };
+        let guard = crate::predicate_values::capture(&mut m, &test).unwrap().map_or(test, |(saved, _)| saved);
+        let convert = |m: &mut Machine| {
+            let name = m.expressions.borrow_mut().fresh(Expr::Apply {
+                op: PureOp::StringSymbol, args: vec![key.clone()],
+            }, Types::SYMBOL);
+            interned(m, &key, &name);
+            name
+        };
+        let before = convert(&mut m);
+        assert!(interned_names(&m, &m.state, &before).is_none());
+        m.state.assume(guard.clone(), true);
+        let checked = convert(&mut m);
+        crate::string_replace::invalidate(&mut m);
+        m.state.assume(guard, true);
+        let after = convert(&mut m);
+        assert!(interned_names(&m, &m.state, &after).is_none());
+        assert_eq!(interned_names(&m, &m.state, &checked), Some(["a".into(), "b".into()].into()));
+    }
 
     #[test]
     fn immutable_wire_lists_prove_index_presence_in_order() {

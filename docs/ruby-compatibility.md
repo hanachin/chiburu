@@ -56,6 +56,21 @@ The development interpreter and the Edge runtime expose different APIs. Requests
 
 Run `nix develop .#validation -c rake check:native_rite check:mruby41` to exercise initialization and request handling. The request tests compare Rack responses from generated Wasm with mruby 4.1.1 and CRuby. CRuby supplies the expected regexp results.
 
+## Computed method names
+
+When the method table of an initialized class or module is known, Chiburu can narrow the names for which `method_defined?` returns true.
+
+```ruby
+name = "render_#{tag}"
+if self.class.method_defined?(name)
+  send(name, value)
+end
+```
+
+Here the candidates are visible public and protected methods starting with `render_`, including inherited methods. Private definitions and `undef` shadow ancestor entries. If the name is still the same at the call, `send`, `__send__` and `public_send` use ordinary lookup for each candidate on the actual receiver. This preserves aliases, overrides and the visibility check for `public_send`.
+
+Each possible implementation must compile. A write to the name after the check can leave the selector unknown, in which case compilation stops.
+
 ## Object lifetime and GC
 
 Static AOT [keeps objects from the initialization image alive for each RubyState](architecture.md#object-lifetime-in-rubystate). Mutations stay local to the request even when other requests share the Wasm instance.
@@ -88,6 +103,12 @@ Static AOT can compile interpolated regular expressions when the pattern and its
 ### Integer strings
 
 `Integer(text)` and `Integer(text, base)` accept runtime strings when the base is known at compile time. The conversion checks the entire string, including any radix prefix, digit separators and surrounding ASCII whitespace. Invalid input raises `ArgumentError`. A valid number outside the signed 61-bit runtime range raises `RangeError`. Error messages may differ from CRuby.
+
+`String#to_i(base)` and `String#hex` consume the numeric prefix after leading whitespace and a sign. The base must be a compile-time constant of 0 or 2 through 36. No digits gives zero. Overflow of the runtime integer range raises `RangeError`.
+
+### Packing code points
+
+When the array length is known during analysis, `[code_point].pack("U*")` accepts runtime integers. As in mruby, values outside 0 through 0x10FFFF raise `RangeError`. A surrogate code point produces a string tagged UTF-8 for which `valid_encoding?` returns false.
 
 ### HTML escaping
 
@@ -267,11 +288,37 @@ In the fourth validation report, `evidence/mruby-4.0.0/official-core-after.json`
 
 The earlier public release runs RITE using a Rust VM and reports its own selected cases. Check both the execution mode and the cases before comparing counts. See the [earlier compatibility report](https://github.com/hanachin/chiburu/blob/7a42405a191e164747a5310eaa7d28652dda73dd/docs/whole-coverage.md).
 
+## Frozen arrays created during initialization
+
+An array can be frozen while its elements remain mutable. When a frozen array such as `%w[a a].freeze` escapes into a runtime collection, Chiburu can initialize it once per RubyState. All references to the array share the same header. Appending `"!"` to the first string gives `["a!", "a"]` through every reference. The next RubyState starts with the original two strings.
+
+This representation accepts plain arrays of immediate values and plain mutable UTF-8 strings. Each string must belong to just one slot in the initialization graph. If another constant or slot also references the string, the compiler cannot use this representation to recreate that graph.
+
+## Replacing elements during array iteration
+
+`Array#map!` and `collect!` replace each element when the block returns a value. If the block exits with `break` or raises an exception, aliases of the array see the replacements already made. The current and subsequent slots retain their original references. Changes the block made to the objects themselves remain visible.
+
+Static AOT can compile a block that appends to a separate array when it can prove that the write leaves the input array intact. For recursive calls, the compiler checks the possible write targets once analysis of the mutually recursive methods has converged.
+
+The block can return a mix of original elements and newly allocated arrays. A subsequent `flatten!` can expand one level of nesting. If there are no arrays to expand, `flatten!` returns `nil`.
+
+The compiler tracks element types across reads of an instance variable when it can prove that those reads refer to the same array. For example, after `list = row.children`, a call to `row.children.map!` can replace each child with an array. A subsequent `list.flatten!` expands those new elements. Assigning `row.children = []` in between leaves `list` pointing to the original array.
+
+`delete_if` and `keep_if` move retained items toward the front as the block returns. If the block breaks or raises, the current item and the unvisited suffix follow the retained prefix.
+
+When the element type changes, the compiler must be able to track the input array. It can reject a block that reads partially transformed elements through an alias or calls a method that may append to the input.
+
+## Replacing a shared Hash
+
+When a plain Hash is stored in a field and shared at runtime, `hash.replace(entries)` keeps the original Hash object. Other references see the old keys disappear and the new entries appear in insertion order. Chiburu can compile this operation when the source is a plain local Hash with known entries, both defaults are `nil`, and each write fits the shared storage. The values can depend on the input.
+
 ## Hashes with a default block
 
 A mutable Hash created during initialization can retain its Ruby default block. Each RubyState starts with the original entries. A lookup reads the most recent write, then the initial entry. On a miss, the block runs with the Hash and key as arguments. The lookup returns the block result. Only an explicit write, such as `table[key] = value`, changes the table.
 
-The initial table can be empty or contain frozen ASCII String keys and Symbol values. The compiler checks the original keys and their insertion hashes. The supported operations are lookup, membership tests and assignment. Keys share one representation, either Integers or Strings (including `nil` in the latter case). All writes must have a common representation. Values can include scalars and fixed-length arrays of objects with the same fields when the array is unpacked by splat.
+The initial table can be empty or contain Symbols or instances of a single Struct class keyed by Integers and frozen ASCII Strings. The compiler checks the original keys and their insertion hashes. Lookup, membership tests and assignment can mix Integer and String keys in the same Hash when the compiler knows the key type at each access. Integer `1` and String `"1"` are distinct. The default block receives the original key, including `nil` when present. All writes must have a common representation. Values can include scalars and fixed-length arrays of objects with the same fields when the array is unpacked by splat.
+
+Chiburu can compile mutable Structs whose only references at initialization come from that table. If two keys point to the same Struct, a member update is visible through both keys. Replacing the value under one key leaves the other key pointing to the original object. Members holding Integers, booleans, Symbols and `nil` can be accessed within their inferred domains. Members holding references such as Strings or Arrays may be present if the program never accesses them.
 
 ## Regular expression replacement
 

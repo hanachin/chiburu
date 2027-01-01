@@ -106,9 +106,15 @@ ruby examples/wani/check_options.rb /path/to/kramdown/lib /path/to/rexml/lib /pa
 
 [定義の差分テスト](examples/wani/check_definitions.rb)では、脚注・リンク・略語の定義と段落を組み合わせ、インライン解析前のブロックの種類、値、子の並びを CRuby と比較します。脚注内に別の定義がある場合も含みます。
 
+[要素変換の差分テスト](examples/wani/check_element_converter.rb)では、Kramdown の変換器に空の HTML 要素を渡します。別名や同じタグの繰り返し、該当するメソッドがない場合も含め、変換後の要素の種類と並びを CRuby と比較します。本文を含む `<code>` 要素では、文字参照を展開した結果も照合します。複数のテキストを子に持つリンクでは、文字参照の変換後に残る子要素の種類と順序を照合します。
+
+[文字参照の差分テスト](examples/wani/check_entities.rb)では、Kramdown のすべての名前付き文字参照と数値文字参照の例を使います。コードポイント、変換後の文字、番号で引き直したときのオブジェクトの同一性を CRuby と比較します。
+
 ```sh
 ruby examples/wani/check_blockquotes.rb --html /path/to/wani/lib /path/to/kramdown/lib /path/to/kramdown-parser-gfm/lib /path/to/rexml/lib /path/to/rouge/lib
 ruby examples/wani/check_definitions.rb /path/to/kramdown/lib /path/to/rexml/lib
+ruby examples/wani/check_element_converter.rb /path/to/kramdown/lib /path/to/rexml/lib
+ruby examples/wani/check_entities.rb /path/to/kramdown/lib /path/to/rexml/lib
 ```
 
 `examples/wani/build/app/static/release/` の `app.mjs` と `app.wasm` を同じディレクトリで配信します。ブラウザーの ES モジュールから次のように呼べます。

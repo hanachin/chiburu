@@ -418,8 +418,8 @@ pub(crate) fn continuation_roots(machine: &Machine) -> Vec<Value> {
         frame.continuation_values(&mut |value| { roots.push(value.clone()); true });
     }
     machine.iterator_hash_reads.roots(&mut roots);
-    for (array, last) in &machine.array_facts.lasts {
-        roots.extend([array.clone(), last.clone()]);
+    for ((array, _), item) in &machine.array_facts.indexed_reads {
+        roots.extend([array.clone(), item.clone()]);
     }
     roots.extend(machine.active_enumerators.iter().cloned());
     roots.extend(machine.iterator_hash_source.iter().map(|(hash, _)| hash.clone()));
@@ -652,12 +652,12 @@ mod tests {
         let key = Key::new(&left.expressions.borrow(), &Value::text("k"));
         left.iterator_hash_reads.observe(hash.clone(), key.clone(), true, Value::Bool(true));
         let mut right = left.clone();
-        right.array_facts.lasts.insert(array.clone(), Value::int(5));
+        right.array_facts.indexed_reads.insert((array.clone(), -1), Value::int(5));
         let mut queue = Queue::default();
         queue.suspend(NodeId(0), 0, 1, left.clone());
         queue.suspend(NodeId(1), 0, 1, right.clone());
         let joined = share(&queue.0[1], &queue.0[0]).unwrap();
-        assert!(joined.array_facts.lasts.is_empty());
+        assert!(joined.array_facts.indexed_reads.is_empty());
         assert_eq!(joined.iterator_hash_reads.get(&hash, &key, true), Some(&Value::Bool(true)));
 
         left.iterator_hash_reads.clear();

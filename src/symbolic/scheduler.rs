@@ -3,6 +3,7 @@
 //! can also leave the group by returning, raising or reaching an outer join.
 mod decisions;
 pub(super) mod stores;
+pub(crate) mod join;
 pub(super) mod span;
 pub(super) use decisions::Test;
 use decisions::{Pending, Wave};

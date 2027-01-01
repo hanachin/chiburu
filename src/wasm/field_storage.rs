@@ -226,7 +226,7 @@ impl Uses {
     }
 
     fn iteration(&mut self, plan: &Graph, arena: &Expressions, each: &ArrayEach) {
-        if !each.shared_array_input && !each.hash_input && !each.map_in_place && each.input_start.is_none() {
+        if !each.shared_array_input && !each.hash_input && each.in_place.is_none() && each.input_start.is_none() {
             self.element(&each.array, each.parameter);
         } else {
             self.escape(&each.array);
@@ -287,7 +287,7 @@ impl Uses {
                 allocations
             }
             ExceptionCause { target, value, allocations } => { self.escape(target); self.escape(value); allocations }
-            Merge { hash, inputs, allocations } => {
+            Merge { hash, inputs, allocations, .. } => {
                 self.escape(hash);
                 for input in inputs {
                     match input {
@@ -316,7 +316,7 @@ impl Uses {
             FreezeString { value, .. } | FreezeCollection { value } | RetagString { target: value, .. }
             | InspectCollection { value, .. } | Snapshot { value, .. } | Clear { hash: value } | Count { hash: value, .. }
             | ShiftHash { hash: value, .. } | Copy { hash: value, .. } | LastArray { array: value, .. }
-            | PopArray { array: value, .. } | ShiftArray { array: value, .. } | CompactArray { array: value, .. } =>
+            | ClearArray { array: value } | PopArray { array: value, .. } | ShiftArray { array: value, .. } | EditArray { array: value, .. } =>
                 return self.escape(value),
         };
         for alloc in allocations {

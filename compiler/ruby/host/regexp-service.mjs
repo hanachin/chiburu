@@ -17,7 +17,8 @@ export function createRegexpService(){
     for(let i=0;i<s.length;i++){
       if(s[i]==='\\'){
         const escaped=s[++i];
-        if(!escaped||(/[a-zA-Z0-9]/u.test(escaped)&&!'nrtfvdswDSWAZz'.includes(escaped)))unsupported();
+        const digit=/[1-9]/u.test(escaped)&&!/[0-9]/u.test(s[i+1]);
+        if(!escaped||(/[a-zA-Z0-9]/u.test(escaped)&&!digit&&!'nrtfvdswDSWAZz'.includes(escaped)))unsupported();
       }else if(s[i]==='('&&s[i+1]==='?'){
         if(!['?:','?!','?=','?-mix:','?m-ix:'].some(prefix=>s.startsWith(prefix,i+1)))unsupported();
       }else if(s[i]==='['&&':.='.includes(s[i+1]))unsupported();

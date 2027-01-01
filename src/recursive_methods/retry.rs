@@ -204,7 +204,8 @@ pub(super) fn restore(m: &Machine, first: usize, formals: usize) -> bool {
         Some("dispatch")
     } else if !saved.speculation.accounted_for(&pass) {
         Some("continuation_replay")
-    } else if !pass.satisfies_reads(&saved.admission, &saved.reads.admission) {
+    } else if pass.binding_error_shapes != saved.admission.binding_error_shapes
+        || !pass.satisfies_transfer(&saved.admission, &saved.reads.admission, saved.source.as_ref()) {
         Some("admission")
     } else if registry.rejected_projections.len() != saved.rejections {
         Some("rejections")

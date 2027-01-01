@@ -62,7 +62,7 @@ fn active(site: &indexmap::IndexMap<String, Value>) -> bool {
 
 pub(crate) fn send(m: &mut Machine, receiver: &Value, owner: &str, name: &str,
     args: &[Value], block: &Value, implicit: bool, dest: usize) -> Result<Option<Step>, Failure> {
-    if let ("chr", Value::Integer(code)) = (name, receiver) {
+    if name == "chr" && crate::expr::types(receiver) == Some(crate::expr::Types::INT) {
         verify(m, owner, name, implicit)?;
         let unicode = match args {
             [] => false,
@@ -76,6 +76,12 @@ pub(crate) fn send(m: &mut Machine, receiver: &Value, owner: &str, name: &str,
                 else { return Err(Failure::Ruby(Value::error("ArgumentError"))); }
             }
             _ => return Err(crate::exceptions::wrong_arguments(args.len(), "0..1")),
+        };
+        let Value::Integer(code) = receiver else {
+            return match crate::binary_codecs::runtime_character(m, receiver.clone(), unicode, "out of char range")? {
+                std::ops::ControlFlow::Break(step) => Ok(Some(step)),
+                std::ops::ControlFlow::Continue(value) => returning(m, value, dest),
+            };
         };
         let limit = if unicode { 0x10ffff } else { 255 };
         let number = code.to_i64().filter(|number| (0..=limit).contains(number)).ok_or_else(|| {

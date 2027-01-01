@@ -1987,7 +1987,12 @@ fn byte_compatible_pattern(mut pattern: &[u8], flags: i64) -> bool {
         match byte {
             b'\\' => {
                 let Some((&escape, tail)) = pattern.split_first() else { return false };
-                if escape.is_ascii_alphanumeric() && !b"nrtfvdswDSWAZz".contains(&escape) {
+                // One mapped character represents exactly one input byte.
+                // Backreferences compare those characters for equality.
+                // In a class a single octal digit still denotes ASCII.
+                // Longer escapes may instead spell a non-ASCII byte.
+                let digit = matches!(escape, b'1'..=b'9') && !tail.first().is_some_and(u8::is_ascii_digit);
+                if escape.is_ascii_alphanumeric() && !digit && !b"nrtfvdswDSWAZz".contains(&escape) {
                     return false;
                 }
                 pattern = tail;

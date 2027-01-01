@@ -1,7 +1,7 @@
 //! Reaching field definitions on a symbolic path. A physical row keeps its
 //! identity when the value in a column changes. The version is an analysis
 //! fact only: a join still loads from the row, with no runtime version tag.
-use crate::{expr::{self, Expr, Expressions, FieldKey, Types}, heap_strings::Modes, ids::ExprId, value::Value};
+use crate::{expr::{Expr, Expressions, FieldKey, Types}, heap_strings::Modes, ids::ExprId, value::Value};
 use im_rc::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,7 +16,7 @@ impl Definition {
 
     fn new(arena: &Expressions, value: &Value) -> Option<Self> {
         let source = match value { Value::Dynamic { id, .. } => Some(*id), _ => None };
-        Some(Self { source, types: expr::types(value)?, modes: crate::heap_strings::expression_modes(arena, value, 32) })
+        Some(Self { source, types: super::tree::scalar(value)?, modes: crate::heap_strings::expression_modes(arena, value, 32) })
     }
 
     fn join(self, other: Self) -> Self {
@@ -32,6 +32,9 @@ impl Definition {
 pub(crate) struct Versions {
     rows: HashMap<(ExprId, FieldKey), Definition>,
     tags: HashMap<(ExprId, FieldKey), std::rc::Rc<str>>,
+    // Entries here describe a particular header, not all the rows that
+    // share its class layout. A possible edit kills these facts.
+    members: HashMap<(ExprId, FieldKey), (ExprId, Value)>,
 }
 
 fn fresh(arena: &Expressions, id: ExprId) -> bool {
@@ -39,7 +42,7 @@ fn fresh(arena: &Expressions, id: ExprId) -> bool {
 }
 
 impl Versions {
-    pub(crate) fn is_empty(&self) -> bool { self.rows.is_empty() && self.tags.is_empty() }
+    pub(crate) fn is_empty(&self) -> bool { self.rows.is_empty() && self.tags.is_empty() && self.members.is_empty() }
 
     pub(crate) fn tag(&self, row: &Value, class: &str, name: &str) -> Option<&str> {
         self.tags.get(&(row_id(row)?, FieldKey::ivar(class, name))).map(AsRef::as_ref)
@@ -75,6 +78,11 @@ impl Versions {
             *self = Self::default();
             return;
         };
+        // A write to the parent cannot change a child made by a
+        // different allocation instruction. Loaded aliases still kill it.
+        self.members.retain(|(_, field), (producer, _)| {
+            field != key || (*producer != *id && fresh(arena, *id) && fresh(arena, *producer))
+        });
         // Distinct fresh allocations in this iteration cannot alias each
         // other. A loaded reference may denote any of them.
         if !self.tags.is_empty() && self.tags.keys().any(|(_, field)| field == key) {
@@ -85,6 +93,26 @@ impl Versions {
             if field != key || (*other != *id && fresh(arena, *id) && fresh(arena, *other)) { continue; }
             *prior = if other == id { def } else { prior.join(def) };
         }
+        if let Value::Symbol(symbol) = value {
+            self.tags.insert((*id, key.clone()), symbol.clone());
+        }
+        if matches!(def.types, Types::ARRAY | Types::HASH) {
+            self.rows.insert((*id, key.clone()), def);
+        }
+    }
+
+    // The value of an assignment (e.g. row.options ||= {}) is the fresh
+    // allocation itself. It need not have been loaded back from the row.
+    // This proof only identifies the owner to replay on a failed write.
+    pub(super) fn assigned_hash(&self, arena: &Expressions, hash: ExprId) -> Option<(super::live::Shape, &str)> {
+        if !matches!(arena.nodes[hash.0 as usize], Expr::CollectionSlot { event, .. } if event == hash.0) {
+            return None;
+        }
+        self.rows.iter().find_map(|((id, key), def)| {
+            if def.types != Types::HASH || def.source != Some(hash) { return None; }
+            let FieldKey::Ivar { name, .. } = key else { return None };
+            Some((*arena.instance_refs.get(id)?, name.as_ref()))
+        })
     }
 
     // A primitive may suspend on a validation predicate and retry the
@@ -119,6 +147,19 @@ impl Versions {
         def.source.filter(|_| def.types == Types::ARRAY)
     }
 
+    // Until a store invalidates this definition, a later snapshot of
+    // the same field on the same object still names the same header.
+    pub(crate) fn current_load(&self, row: &Value, key: &FieldKey, source: ExprId) -> bool {
+        row_id(row).is_some_and(|id| self.rows.get(&(id, key.clone())).is_some_and(|d| d.source == Some(source)))
+    }
+
+    pub(crate) fn remember_load(&mut self, row: &Value, key: &FieldKey, source: ExprId, types: Types) {
+        let Some(id) = row_id(row) else { return };
+        self.rows.insert((id, key.clone()), Definition {
+            source: Some(source), types, modes: Modes::EMPTY,
+        });
+    }
+
     // The column describes all stores. A particular load can have fewer
     // reaching definitions. Only narrow its tag if aliases cannot retag it.
     pub(crate) fn modes(&self, arena: &Expressions, row: &Value, key: &FieldKey) -> Option<Modes> {
@@ -141,7 +182,7 @@ impl Versions {
     // Copy the producer's exit facts only to the current element.
     // Which definitions reach other references depends on the effects of
     // earlier visits. The consumer must check preserves_unvisited below.
-    pub(crate) fn for_element(&self, arena: &Expressions, argument: &Value) -> Self {
+    pub(crate) fn for_element(&self, arena: &Expressions, array: &Value, argument: &Value) -> Self {
         let mut result = Self::default();
         let Some(id) = row_id(argument) else { return result };
         let Some(shape) = arena.instance_refs.get(&id) else { return result };
@@ -151,16 +192,105 @@ impl Versions {
                 result.rows.insert((id, field.clone()), *def);
             }
         }
+        // A single producer filling a fresh array can establish a much
+        // narrower payload than the union of all rows in the layout.
+        // Transfer types, never the producer's per-iteration addresses.
+        if !self.members.is_empty() {
+            if let Some(header) = self.header(arena, array) {
+                for ((owner, field), (_, value)) in &self.members {
+                    if *owner != header { continue; }
+                    if let Value::Symbol(tag) = value {
+                        result.tags.insert((id, field.clone()), tag.clone());
+                    }
+                    if let Some(mut def) = Definition::new(arena, value) {
+                        def.source = None;
+                        result.rows.insert((id, field.clone()), def);
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    fn header(&self, arena: &Expressions, array: &Value) -> Option<ExprId> {
+        let Value::Dynamic { id, types: Types::ARRAY } = array else { return None };
+        // A snapshot denotes the address observed at its load, even
+        // after a later store into the same field on the same row.
+        if let Some(header) = arena.array_headers.get(id) { return Some(*header); }
+        match &arena.nodes[id.0 as usize] {
+            Expr::LoadField { row, field, .. } => self.array_source(row, field),
+            Expr::CollectionSlot { event, .. } | Expr::Snapshot { event, .. } => Some(ExprId(*event)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn forget_members(&mut self) { self.members.clear(); }
+
+    // One append instruction, executed at most once per trip, allocates
+    // the row it stores. With an empty input, every visited element came
+    // from this producer, including when the loop left early.
+    pub(crate) fn appended_members(m: &crate::machine::Machine, nodes: &[crate::plan::Node]) -> Self {
+        use crate::plan::Node;
+        if m.array_facts.is_empty() { return Self::default(); }
+        let arena = m.expressions.borrow();
+        let mut result = Self::default();
+        let mut seen = false;
+        for node in nodes {
+            let action = match node {
+                Node::IteratorHash { action, .. } => action.as_ref(),
+                Node::ArrayEach { .. } | Node::Host { .. } | Node::Loop { .. } => return Self::default(),
+                Node::Exit(exit) if !exit.effects.is_empty() => return Self::default(),
+                _ => continue,
+            };
+            let Action::PushArray { array, items, allocations } = action else {
+                if matches!(action, Action::NativeCall { .. } | Action::StoreField { .. })
+                    || matches!(crate::effect_properties::writes(action), Some(crate::effect_properties::Writes::Array(_))) {
+                    return Self::default();
+                }
+                continue;
+            };
+            if seen { return Self::default(); }
+            seen = true;
+            let [Value::Dynamic { id, types: Types::INSTANCE }] = items.as_slice() else { return Self::default() };
+            // A callback starts without any observations of mutable fields.
+            // Resolve the append against the preheader only if no field
+            // store in the body could redirect it to a different array.
+            let header = match array {
+                Value::Dynamic { id, .. } => match &arena.nodes[id.0 as usize] {
+                    Expr::Snapshot { value: Value::Dynamic { id: load, .. }, .. }
+                        if !arena.array_headers.contains_key(id) => {
+                        let Expr::LoadField { row, field, .. } = &arena.nodes[load.0 as usize]
+                            else { return Self::default() };
+                        m.array_facts.fields.array_source(row, field)
+                    }
+                    _ => m.array_facts.fields.header(&arena, array),
+                },
+                _ => None,
+            };
+            let Some(header) = header else { return Self::default() };
+            if m.array_facts.length(&Value::Dynamic { id: header, types: Types::ARRAY }) != Some(0) {
+                return Self::default();
+            }
+            for allocation in allocations {
+                let Allocation::Instance { event, fields, items } = allocation else { continue };
+                if *event != id.0 { continue; }
+                for (field, item) in fields.iter().zip(items) {
+                    result.members.insert((header, field.clone()), (*id, item.clone()));
+                }
+            }
+        }
         result
     }
 
     // An append of an existing row can introduce a second visit to it.
     // Retain the definitions of individual references but drop summaries.
     pub(crate) fn forget_collectors(&mut self, arena: &Expressions) {
+        self.forget_members();
         self.rows.retain(|(id, _), _| !arena.object_rows.contains_key(id));
     }
 
     pub(crate) fn install(&mut self, other: &Self) {
+        self.members.extend(other.members.iter().map(|(key, tag)| (key.clone(), tag.clone())));
         self.tags.extend(other.tags.iter().map(|(key, tag)| (key.clone(), tag.clone())));
         self.rows.extend(other.rows.iter().map(|(key, def)| (key.clone(), *def)));
     }
@@ -175,6 +305,9 @@ impl Versions {
     }
 
     pub(crate) fn intersect(&mut self, other: &Self) {
+        if !self.members.ptr_eq(&other.members) {
+            self.members.retain(|key, symbol| other.members.get(key) == Some(symbol));
+        }
         if !self.tags.ptr_eq(&other.tags) {
             self.tags.retain(|key, symbol| other.tags.get(key) == Some(symbol));
         }
@@ -216,7 +349,8 @@ pub(crate) fn preserves_unvisited(
             !effects.fields && !effects.arrays
         }
         _ => match writes(action) {
-            Some(Writes::Array(array)) => arena.heap_regions(array).and_then(|r| r.whole.values(Types::ARRAY))
+            Some(Writes::Array(array)) => crate::array_facts::allocation(arena, array)
+                .is_some_and(|site| site as usize >= first) || arena.heap_regions(array).and_then(|r| r.whole.values(Types::ARRAY))
                 .is_some_and(|values| !values.contains(Types::INSTANCE)),
             _ => true,
         }
@@ -224,10 +358,10 @@ pub(crate) fn preserves_unvisited(
     nodes.iter().all(|node| match node {
         Node::IteratorHash { action, .. } => safe(action),
         Node::ArrayEach { iteration, .. } => {
-            let mut ok = !iteration.map_in_place;
+            let mut ok = iteration.in_place.is_none();
             iteration.walk_nodes(&mut |inside| match inside {
                 EachNode::Hash { action, .. } => ok &= safe(action),
-                EachNode::Loop { iteration, .. } => ok &= !iteration.map_in_place,
+                EachNode::Loop { iteration, .. } => ok &= iteration.in_place.is_none(),
                 _ => {}
             });
             ok
@@ -364,12 +498,12 @@ pub(crate) fn summarize(
     if columns.is_empty() { return Default::default(); }
     for node in body {
         match node {
-            EachNode::Hash { action, .. } if matches!(action.as_ref(), Action::NativeCall { .. } | Action::ConcatArray { .. }) => return Default::default(),
+            EachNode::Hash { action, .. } if matches!(action.as_ref(), Action::NativeCall { .. } | Action::ClearArray { .. } | Action::ConcatArray { .. }) => return Default::default(),
             EachNode::Loop { iteration, .. } => {
                 let mut affects = false;
                 iteration.walk_nodes(&mut |inner| {
                     if let EachNode::Hash { action, .. } = inner {
-                        affects |= matches!(action.as_ref(), Action::NativeCall { .. } | Action::ConcatArray { .. } | Action::StoreField { .. })
+                        affects |= matches!(action.as_ref(), Action::NativeCall { .. } | Action::ClearArray { .. } | Action::ConcatArray { .. } | Action::StoreField { .. })
                             || matches!(action.as_ref(), Action::PushArray { allocations, .. } if !allocations.is_empty());
                     }
                 });
@@ -516,7 +650,7 @@ mod tests {
         let row = ExprId(3);
         let body = ArrayEach {
             array: Value::Nil, hash_input: false, shared_array_input: false, reverse: false,
-            map_in_place: false, indexed: false, input_start: None, hash: None, collect: false,
+            in_place: None, indexed: false, input_start: None, hash: None, collect: false,
             shared_output: false, parameter: ExprId(1), root: NodeId(0),
             nodes: vec![
                 EachNode::Branch { test: Value::Nil, yes: NodeId(1), no: NodeId(2) },

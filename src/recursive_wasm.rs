@@ -546,7 +546,7 @@ fn native_action_globals(action: &crate::runtime_hashes::Action, globals: &mut B
             }
             (Some(*event), allocations)
         }
-        Action::ConcatArray { .. } => (None, &[]),
+        Action::ClearArray { .. } | Action::ConcatArray { .. } => (None, &[]),
         Action::Materialize { allocations }
         | Action::FreshCollection { allocations }
         | Action::ExceptionCause { allocations, .. }
@@ -573,7 +573,7 @@ fn native_action_globals(action: &crate::runtime_hashes::Action, globals: &mut B
         | Action::LastArray { event, .. }
         | Action::ArrayAt { event, .. }
         | Action::InspectCollection { event, .. } | Action::JoinArray { event, .. }
-        | Action::PopArray { event, .. } | Action::ShiftArray { event, .. } | Action::CompactArray { event, .. } => (Some(*event), &[]),
+        | Action::PopArray { event, .. } | Action::ShiftArray { event, .. } | Action::EditArray { event, .. } => (Some(*event), &[]),
         Action::FreezeString { event, .. } => (*event, &[]),
         Action::ReplaceString { .. } | Action::RetagString { .. }
         | Action::Clear { .. } | Action::FreezeCollection { .. } => (None, &[]),

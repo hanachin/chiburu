@@ -27,14 +27,8 @@ pub(crate) fn access(
         ("[]=", [key, value]) => (key, Some(value)),
         _ => return Err("projected Hash requires a checked Symbol lookup or assignment".into()),
     };
-    let key = if let Some(name) = crate::branch_facts::symbol(m, key) {
-        name
-    } else {
-        let choices = crate::branch_facts::symbol_choices(m, key)
-            .ok_or("projected Hash needs a known Symbol key")?;
-        if choices.len() > 1 { return Err(Failure::Refine(choices[0].0.clone())); }
-        choices[0].1.clone()
-    };
+    let key = crate::branch_facts::checked_symbol(m, key)?
+        .ok_or("projected Hash needs a known Symbol key")?;
     for (owner, method, private) in [
         ("Hash", name, implicit), ("Symbol", "hash", false), ("Symbol", "eql?", false),
     ] {

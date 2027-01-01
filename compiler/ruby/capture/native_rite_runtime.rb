@@ -553,6 +553,9 @@ module ::NativeRiteRuntime
         # callbacks. Keep history in events, only live bindings in the graph.
         private_names = PRIVATE_METHODS.bind_call(obj,false)
         protected_names = PROTECTED_METHODS.bind_call(obj,false)
+        # Use the live public/protected names, including inherited visibility
+        # changes, prepends and undef. An implementation can still be opaque.
+        node[:instance_names] = METHODS.bind_call(obj).sort
         names = METHODS.bind_call(obj,false) + private_names
         node[:visibility] = private_names.to_h { |k| [k,:private] }
         protected_names.each { |k| node[:visibility][k] = :protected }

@@ -109,8 +109,8 @@ fn flatten(
         } else {
             receiver.clone()
         };
-        if !mutating && depth != 0 && !m.pure_array_callback {
-            if let Some(step) = flatten_shared_child(m, &source, depth, destination)? {
+        if depth != 0 && !m.pure_array_callback {
+            if let Some(step) = flatten_shared_child(m, &source, depth, mutating, destination)? {
                 return Ok(Some(step));
             }
         }
@@ -184,15 +184,20 @@ fn flatten(
 
 /// A one-element wrapper around a shared Array can flatten to a shallow copy.
 /// Snapshot its current elements together before later writes through any alias.
-fn flatten_shared_child(m: &mut Machine, source: &Value, depth: i64, destination: usize)
+fn flatten_shared_child(m: &mut Machine, source: &Value, depth: i64, mutating: bool, destination: usize)
     -> Result<Option<Step>, Failure>
 {
     let [child] = m.state.object(source)?.data.as_slice() else { return Ok(None) };
     let child = m.resolve(child);
     let Some(array) = runtime_hashes::shared_array(m, &child) else { return Ok(None) };
     if m.world.owner(&child, &m.state)? != "Array" { return Ok(None); }
-    if depth != 1 {
-        let elements = runtime_hashes::array_domain(m, &array);
+    let elements = runtime_hashes::array_domain(m, &array);
+    if depth != 1 && elements == Types::INSTANCE {
+        let class = crate::arrays::objects::live::element_class(m, &array)?;
+        verify(m, &class, "__array_try_to_ary", true)?;
+        if m.world.ancestors(&class)?.iter().any(|name| name == "Array")
+            || crate::reflection::presence(&m.world, &class, "to_ary")?.0 { return Ok(None); }
+    } else if depth != 1 {
         if !elements.subset(Types(15)) { return Ok(None); }
         for (domain, _, class) in m.world.runtime_classes.clone().iter() {
             if elements.contains(domain) {
@@ -200,6 +205,16 @@ fn flatten_shared_child(m: &mut Machine, source: &Value, depth: i64, destination
                 if crate::reflection::presence(&m.world, class, "to_ary")?.0 { return Ok(None); }
             }
         }
+    }
+    if mutating || elements == Types::INSTANCE {
+        // One nested Array always changes flatten!, even if it was empty.
+        // Promote the original outer header so that aliases follow the edit.
+        let (copy, action) = runtime_hashes::copy_shared_array(m, array);
+        let result = if mutating {
+            m.state.runtime_arrays.insert(source.local()?, copy);
+            source.clone()
+        } else { copy };
+        return crate::arrays::returning_with_action(m, result, destination, Some(action));
     }
     if let Some(count) = m.array_facts.length(&array).filter(|n| *n <= usize::from(u8::MAX) + 1) {
         let (items, read) = runtime_hashes::destructure(m, array, count);

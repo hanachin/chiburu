@@ -22,6 +22,7 @@ pub(crate) struct Layout {
     string_maps: BTreeSet<String>,
     collectors: tree::Collectors,
     symbol_fields: tree::SymbolFields,
+    record_fields: BTreeMap<String, u64>,
     // A single, non-null column can stand in for the entire object graph
     // regardless of which positions Ruby later observes.
     column: Option<(Types, Option<Encoding>)>,
@@ -55,6 +56,7 @@ impl Layout {
         self.objects == other.objects && self.column == other.column && self.variants == other.variants
             && self.array_fields == other.array_fields && self.hash_fields == other.hash_fields
             && self.string_maps == other.string_maps && self.collectors == other.collectors && self.symbol_fields == other.symbol_fields
+            && self.record_fields == other.record_fields
     }
 
     pub(super) fn scan_field(&self) -> Option<(&str, &str, Option<PureOp>)> {
@@ -121,7 +123,7 @@ impl Layout {
             }
             nodes.push(Object { class: obj.class.clone(), frozen: state.frozen.contains(&id), fields });
         }
-        Some((Self { objects: nodes, producers: Default::default(), column: None, variants: Default::default(), array_fields: Default::default(), hash_fields: Default::default(), string_maps: Default::default(), collectors: Default::default(), symbol_fields: Default::default() }, cells))
+        Some((Self { objects: nodes, producers: Default::default(), column: None, variants: Default::default(), array_fields: Default::default(), hash_fields: Default::default(), string_maps: Default::default(), collectors: Default::default(), symbol_fields: Default::default(), record_fields: Default::default() }, cells))
     }
 
     fn element(&self, arena: &mut expr::Expressions, rows: &Value, index: &Value) -> Value {

@@ -1,6 +1,6 @@
 //! Static work queue. Its input contains symbols and type domains, never requests.
 mod scheduler;
-pub(crate) use scheduler::span::Span;
+pub(crate) use scheduler::{join, span::Span};
 use crate::return_region::{self, Region, Target};
 use crate::{
     analysis_limits::{self, Branches, DiscoveryEdge},
@@ -244,7 +244,7 @@ fn schedule_array_each(
     region: &mut Option<&mut Region<'_>>,
     unwind: &impl Fn(&mut Machine, Completion) -> R<Option<Completion>>,
 ) -> R<()> {
-    let crate::host_each::EachStep { before, iteration, exits, receiver, destination, after } = step;
+    let crate::host_each::EachStep { versions, before, iteration, exits, receiver, destination, after } = step;
     let (_, fields) = crate::arrays::objects::field_versions::loop_summary(
         &m.expressions.borrow(), &before, &iteration, exits.len(),
     );
@@ -277,6 +277,9 @@ fn schedule_array_each(
         }
         let target = plan.push(Node::Response);
         let mut branch = m.clone();
+        if let Some(v) = &versions {
+            v.header.install(&mut branch.state, v.interrupted.clone());
+        }
         if let Some(summary) = fields.get(index) {
             branch.array_facts.fields.install(summary);
         }
@@ -329,6 +332,9 @@ fn schedule_array_each(
             }
         }
         failures.push(target);
+    }
+    if let Some(v) = versions {
+        v.header.install(&mut m.state, v.complete);
     }
     plan.nodes[slot.0 as usize] = Node::ArrayEach {
         iteration: Rc::new(iteration),
@@ -1454,6 +1460,9 @@ fn drain_queue(
                     promotions.suspend(first_expression, array, schema)?;
                     break;
                 }
+                // Drain siblings at the innermost callback only. A request
+                // escaping to a source loop must suspend its owner now,
+                // before speculating through unrelated nested callbacks.
                 Err(Failure::NeedHashPromotion(owner, Some(contract)))
                     if m.iterator_local_start.is_some_and(|first| owner < first) =>
                 {
@@ -1472,7 +1481,7 @@ fn drain_queue(
                     domains.collect(error)?;
                     break;
                 }
-                Err(error @ (Failure::DiscoveryBranches(_) | Failure::Budget(_) | Failure::SharedArrayDomain | Failure::NeedSharedStringWrites | Failure::NeedSharedStringRetags | Failure::NeedSharedCollectionFreeze | Failure::NeedSharedSavedArray(_) | Failure::NeedSharedSavedHash(..) | Failure::NeedHashCopyDomain | Failure::NeedHashPromotion(..) | Failure::NeedArrayPromotion(_) | Failure::NeedLoopInputs(_) | Failure::NeedNativeBoundary(_) | Failure::NeedProjection(_))) => return Err(error),
+                Err(error @ (Failure::DiscoveryBranches(_) | Failure::Budget(_) | Failure::SharedArrayDomain | Failure::NeedSharedStringWrites | Failure::NeedSharedStringRetags | Failure::NeedSharedCollectionFreeze | Failure::NeedSharedSavedArray(_) | Failure::NeedSharedSavedHash(..) | Failure::NeedHashCopyDomain(_) | Failure::NeedHashPromotion(..) | Failure::NeedHashBatch(_) | Failure::NeedArrayPromotion(_) | Failure::NeedLoopInputs(_) | Failure::NeedNativeBoundary(_) | Failure::NeedProjection(_))) => return Err(error),
                 Err(Failure::Refusal(e)) => return Err(crate::analysis_refusal::at(&m, e)),
             };
             // An ordered block owns a separate queue and has already
@@ -2342,6 +2351,7 @@ pub fn each(mut m: Machine, array: Value, block: Value, reverse: bool, id: LoopI
                 || projected.env_presence != entry.env_presence
                 || projected.env != entry.env
                 || projected.aliases != entry.aliases
+                || projected.array_contents != entry.array_contents
                 || projected.frozen_bytes != entry.frozen_bytes
                 || projected.frozen_arrays != entry.frozen_arrays
                 || projected

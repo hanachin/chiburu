@@ -32,7 +32,7 @@ struct Shape {
     active_exception: Option<usize>,
     distinct_roots: bool,
     ambient_independent: bool,
-    throw_targets: BTreeSet<Rc<str>>,
+    transfer_targets: crate::native_transfers::Targets,
 }
 
 pub(super) struct Sample {
@@ -45,7 +45,7 @@ impl Sample {
         m: &mut Machine, call: &Call, projection: &mut Projection, fields: &mut Vec<Value>,
         fresh: &[Fresh], kinds: &mut [Kind], args: &[Value], environment: &[Input],
         active_exception: Option<usize>, distinct_roots: bool,
-        ambient_independent: bool, throw_targets: &BTreeSet<Rc<str>>,
+        ambient_independent: bool, transfer_targets: &crate::native_transfers::Targets,
     ) -> Result<Option<Self>, Failure> {
         {
             let pass = m.native_admission.borrow();
@@ -86,7 +86,7 @@ impl Sample {
         let shape = Shape {
             entry: call.entry.clone(), projection: skeleton, columns, arguments, kinds: signature,
             environment: environment.to_vec(), active_exception,
-            distinct_roots, ambient_independent, throw_targets: throw_targets.clone(),
+            distinct_roots, ambient_independent, transfer_targets: transfer_targets.clone(),
         };
         let admission = m.native_admission.borrow();
         let assigned = admission.input_sets.get(&call.rid)

@@ -58,7 +58,7 @@ impl Group {
             // A recursive step was proved under its original signature.
             let independent = self.steps.is_empty() && inputs.projections.is_empty() && external.is_empty();
             if independent && !inputs.throw_targets && leaf.summary.throws().next().is_none() {
-                leaf.throw_targets.clone_from(&root.throw_targets);
+                leaf.transfer_targets.tags.clone_from(&root.transfer_targets.tags);
             }
             if independent && leaf.excluded_objects.is_subset(&root.excluded_objects)
                 && leaf.snapshot_reads.permits(&leaf.excluded_objects, &root.excluded_objects)
@@ -402,7 +402,7 @@ impl Slots {
             Action::Count { event, hash, .. } | Action::Copy { event, hash, .. }
             | Action::ShiftHash { event, hash } | Action::LastArray { event, array: hash }
             | Action::ShiftArray { event, array: hash } | Action::PopArray { event, array: hash }
-            | Action::CompactArray { event, array: hash } => {
+            | Action::EditArray { event, array: hash, .. } => {
                 self.event(event)?;
                 self.value(hash)?;
             }
@@ -432,13 +432,14 @@ impl Slots {
                 if let Some(key) = current_key { *key = self.slot(*key)?; }
                 self.allocations(allocations)?;
             }
+            Action::ClearArray { array } => { self.value(array)?; }
             Action::ConcatArray { array, source } => { self.value(array)?; self.value(source)?; }
             Action::PushArray { array, items, allocations } => {
                 self.value(array)?;
                 self.values(items)?;
                 self.allocations(allocations)?;
             }
-            Action::Merge { hash, inputs, allocations } => {
+            Action::Merge { hash, inputs, allocations, .. } => {
                 use crate::runtime_hashes::MergeInput;
                 self.value(hash)?;
                 for input in inputs {
@@ -680,7 +681,7 @@ mod tests {
         assert_eq!(retained, block(10, 9));
         let mut iter = ArrayEach {
             array: item(3), hash_input: false, shared_array_input: false, reverse: false,
-            map_in_place: false, indexed: false, input_start: None, hash: None, collect: true, shared_output: false,
+            in_place: None, indexed: false, input_start: None, hash: None, collect: true, shared_output: false,
             parameter: ExprId(4), root: NodeId(0),
             nodes: vec![EachNode::Advance { append: Some(item(5)), cursor: None }],
         };

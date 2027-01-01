@@ -7,7 +7,7 @@
     "host/generated/regexp.rb": "963dba96c559679a4bd0576d9fe52588abdfc2ef74c50fb38d9b164773373e67",
     "host/codec.mjs": "d7a35677339ccc0fadbc24864bff51e88dd808e13bf1f1adc5504224cf27f16c",
     "host/binding.mjs": "4b29386a84dbb593dc7ca98fce43715fc616ee36428f28f3beb02a01bf05e0d8",
-    "host/regexp-service.mjs": "4144594b2328b05cf63999e0b05b6537d4f50028a81f5b4a32228f9874d05688",
+    "host/regexp-service.mjs": "0697eb49cce7d47fe993b6b207aa7c0550fff5852c0b3697fe065431f3b8b615",
     "host/regexp-algorithms.mjs": "8768cf2836532849ba86ae0d6467d8a9b4ff08816d14d0e86cf68da7582dcb16",
     "chiburu/lib/core/parity/regexp.rb": "2ab5c21aefa91d32945639e294abcd2a3da1b2d7aebd8f377e0b942996cd458e",
     "chiburu/lib/backref_ir.rb": "e797babfed60e99f397c9758df6ab183459c97dd41fb9a0ace2aafed322d04da",

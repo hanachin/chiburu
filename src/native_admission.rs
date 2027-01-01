@@ -157,10 +157,7 @@ impl Pass {
         if self.instance_contracts != recorded.instance_contracts { return false; }
         // Relinking can renumber an unrelated shared Array. The raw
         // object rows (and the sharing choice) must match for every read.
-        if inputs.objects.iter().any(|id| self.shared_saved_hashes.get(id) != recorded.shared_saved_hashes.get(id)
-            || self.shared_saved_arrays.contains(id) != recorded.shared_saved_arrays.contains(id)) {
-            return false;
-        }
+        if !crate::symbolic::join::compatible(self, recorded, Some(inputs)) { return false; }
         // Only edges used by this transfer matter. Check that installing
         // them cannot widen a caller, including a caller outside the group.
         if !inputs.forwarding.is_empty() {
@@ -196,10 +193,14 @@ impl Pass {
     // A summary contains no arena-local error cells. An existing domain
     // names tags by bit position, so appended tags cannot affect its reads.
     pub(crate) fn satisfies_summary_reads(&self, recorded: &Self, records: &BTreeSet<u64>) -> bool {
+        self.satisfies_transfer(recorded, records, None)
+    }
+
+    pub(crate) fn satisfies_transfer(&self, recorded: &Self, records: &BTreeSet<u64>,
+        journal: Option<&crate::load_hints::inputs::Inputs>) -> bool {
         // Previously installed forwarding edges make the same calls no-ops.
         // A new edge elsewhere does not change a recorded method's input.
-        self.shared_saved_arrays == recorded.shared_saved_arrays
-            && self.shared_saved_hashes == recorded.shared_saved_hashes
+        crate::symbolic::join::compatible(self, recorded, journal)
             && self.binding_error_shapes.starts_with(&recorded.binding_error_shapes)
             && recorded.environment_callers.iter().all(|(callee, callers)| {
                 self.environment_callers.get(callee).is_some_and(|actual| callers.is_subset(actual))
@@ -208,9 +209,7 @@ impl Pass {
     }
 
     fn satisfies_record_reads(&self, recorded: &Self, records: &BTreeSet<u64>, environments: &BTreeSet<u64>, headers_checked: bool) -> bool {
-        self.hash_copy_domains == recorded.hash_copy_domains
-            && self.shared_saved_arrays_disabled == recorded.shared_saved_arrays_disabled
-            && self.recursive_byte_sharing_disabled == recorded.recursive_byte_sharing_disabled
+        self.recursive_byte_sharing_disabled == recorded.recursive_byte_sharing_disabled
             && self.recursive_saved_sharing_disabled == recorded.recursive_saved_sharing_disabled
             && environments.iter().all(|id| self.environment.get(id) == recorded.environment.get(id))
             && records.iter().all(|&id| {
@@ -300,6 +299,15 @@ impl Pass {
         }
         *self = Self {
             shared_saved_arrays_disabled: true,
+            // Field paths name logical observations. Every actual is rebound
+            // and every write checked again, including on the first trip.
+            // The domains keep their exception-tag table, never old cells.
+            fields: self.fields.clone(),
+            field_domains: self.field_domains.clone(),
+            binding_error_shapes: self.binding_error_shapes.clone(),
+            // Source-site bounds are rechecked at every store. Keep them
+            // across unrelated changes of initial Array representation.
+            hash_copy_domains: self.hash_copy_domains.clone(),
             callback_input_hints: self.callback_input_hints.clone(),
             producer_site_hints: self.producer_site_hints.clone(),
             hash_merge_budget: self.hash_merge_budget.clone(),
@@ -317,8 +325,9 @@ impl Pass {
             return false;
         }
         *values = values.union(incoming);
+        // A request is returned to the producer's owner. Its successful
+        // replay closes the proof without dirtying the entire application.
         self.revision += 1;
-        self.dirty = true;
         true
     }
 
@@ -776,7 +785,7 @@ mod tests {
                 Node::ArrayEach {
                     iteration: Rc::new(crate::plan::ArrayEach {
                         array: Value::Nil, hash_input: false, shared_array_input: false, reverse: false,
-                        map_in_place: false,
+                        in_place: None,
                         indexed: false, input_start: None, hash: None, collect: false,
                         shared_output: false, parameter: crate::ids::ExprId(0), root: NodeId(0),
                         nodes: vec![EachNode::Hash {

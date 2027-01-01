@@ -1,4 +1,5 @@
 //! Lazy request-local materialization preserves aliases and cycles from the initialization image.
+pub(crate) mod records;
 use crate::{
     builtins::Failure,
     expr::{self, Encoding, PureOp, Types},
@@ -19,6 +20,51 @@ fn empty_plain_array(world: &crate::world::World, id: u64) -> bool {
     })
 }
 
+// Array#freeze is shallow. A mutable String may be constructed at the
+// entry point only if that slot is the unique owner in the initial image.
+// The Array itself may have any number of references, including constants.
+fn array_seed(m: &Machine, id: u64) -> Option<(Vec<Value>, Types)> {
+    let world = &m.world;
+    let array = world.objects.get(&id)?;
+    if array["kind"] != "Array" || array["frozen"] != true || !array["singleton_class"].is_null()
+        || array.get("class").is_some_and(|s| s != "Array")
+        || !array["ivars"].is_null() && !array["ivars"].as_object().is_some_and(|v| v.is_empty())
+    { return None; }
+    let items = array["elements"].as_array()?;
+    if items.is_empty() { return None; }
+    crate::load_hints::inputs::opaque();
+    let mut owned = BTreeSet::new();
+    let mut values = Vec::with_capacity(items.len());
+    let mut types = Types(0);
+    for raw in items {
+        let item = match world.decode(raw).ok()? {
+            Value::Saved(child) => {
+                let string = world.objects.get(&child)?;
+                if string["kind"] != "String" || string["frozen"] != false
+                    || string.get("class").is_some_and(|s| s != "String")
+                    || !string["singleton_class"].is_null()
+                    || !string["ivars"].is_null() && !string["ivars"].as_object().is_some_and(|v| v.is_empty())
+                    || !owned.insert(child)
+                { return None; }
+                let (bytes, mode) = string_content(string).ok()?;
+                if mode != Encoding::Utf8 { return None; }
+                Value::Bytes(bytes.into())
+            }
+            value @ (Value::Nil | Value::Bool(_) | Value::Symbol(_)) => value,
+            value @ Value::Integer(_) if crate::instance_projection::integer_value(m, &value).is_some() => value,
+            _ => return None,
+        };
+        types = types.union(crate::runtime_hashes::type_with_symbol(&item)?);
+        values.push(item);
+    }
+    if !owned.is_empty() && (records::reaches(&world.snapshot, &owned)
+        || world.classes.values().any(|v| records::reaches(v, &owned))
+        || world.records.values().any(|v| records::reaches(v, &owned))
+        || world.objects.iter().any(|(&other, v)| other != id && records::reaches(v, &owned)))
+    { return None; }
+    Some((values, types))
+}
+
 /// A native allocation of initialized storage would give aliases in other
 /// activations a different header. Restart with a request-owned header at
 /// every use of that snapshot ID, including uses before the first escape.
@@ -28,7 +74,12 @@ pub(crate) fn require_shared_array(m: &Machine, value: &Value) -> Result<(), Fai
         for (saved, alias) in m.state.aliases.iter() {
             if alias != value { continue; }
             let Value::Saved(id) = saved else { continue };
-            if empty_plain_array(&m.world, *id) && !m.native_admission.borrow().shared_saved_arrays_disabled {
+            crate::load_hints::inputs::array_policy();
+            if m.native_admission.borrow().shared_saved_arrays_disabled { continue; }
+            // Discovery runs during Ruby execution. Only an unchanged
+            // graph may request a seed. Binding then rechecks ownership
+            // on the fresh image before the first Ruby call.
+            if empty_plain_array(&m.world, *id) || m.world.dispatch_unchanged() && array_seed(m, *id).is_some() {
                 return Err(Failure::NeedSharedSavedArray(*id));
             }
         }
@@ -36,15 +87,31 @@ pub(crate) fn require_shared_array(m: &Machine, value: &Value) -> Result<(), Fai
     Ok(())
 }
 
-pub(crate) fn bind_shared_arrays(m: &mut Machine, ids: &BTreeSet<u64>) {
-    let mut arena = m.expressions.borrow_mut();
-    m.shared_saved_arrays = Rc::new(ids.iter().map(|&id| {
-        debug_assert!(empty_plain_array(&m.world, id));
-        let array = arena.intern(expr::Expr::SavedArray(id), Types::ARRAY);
-        arena.set_heap_regions(&array, crate::heap_regions::Regions::shared_scalar_array());
-        m.array_facts.set_shape(&array, crate::array_facts::Shape::default());
-        (id, array)
-    }).collect());
+pub(crate) fn bind_shared_arrays(m: &mut Machine, ids: &BTreeSet<u64>) -> Result<(), Failure> {
+    let mut bindings = std::collections::BTreeMap::new();
+    for &id in ids {
+        let array = m.expressions.borrow_mut().intern(expr::Expr::SavedArray(id), Types::ARRAY);
+        let regions = if empty_plain_array(&m.world, id) {
+            m.array_facts.set_shape(&array, crate::array_facts::Shape::default());
+            crate::heap_regions::Regions::shared_scalar_array()
+        } else {
+            if !m.expressions.borrow().shared_collection_freeze {
+                return Err(Failure::NeedSharedCollectionFreeze);
+            }
+            let (items, types) = array_seed(m, id).ok_or("saved Array has an unrepresented initial alias")?;
+            if types.contains(Types::BYTES) {
+                crate::heap_strings::store_unfrozen(m, crate::heap_strings::Slot::Array, Some(Encoding::Utf8));
+            }
+            m.expressions.borrow_mut().saved_array_seeds.insert(id, items);
+            let mut regions = crate::heap_regions::Regions::writable_array(types);
+            regions.whole.levels[0].array_writes = 0;
+            regions
+        };
+        m.expressions.borrow_mut().set_heap_regions(&array, regions);
+        bindings.insert(id, array);
+    }
+    m.shared_saved_arrays = Rc::new(bindings);
+    Ok(())
 }
 
 #[derive(Debug, Eq, Hash, PartialEq)]
@@ -53,6 +120,7 @@ enum Key {
     // can therefore only miss, after checking the default contract.
     Nil,
     Symbol(Rc<str>),
+    Integer(i64),
     Ascii(Vec<u8>),
 }
 
@@ -70,7 +138,12 @@ impl HashIndex {
             Some(value) if !value.is_null() => Some(value.as_array()?),
             _ => None,
         };
-        if entries.len() > 1024 || hashes.is_some_and(|hashes| hashes.len() != entries.len()) {
+        let partitioned = !hash["default_proc"].is_null();
+        // Bound each generated index independently. Default-proc Hashes
+        // can have one index per key domain.
+        const LIMIT: usize = 1024;
+        let capacity = if partitioned { 2 * LIMIT } else { LIMIT };
+        if entries.len() > capacity || hashes.is_some_and(|hashes| hashes.len() != entries.len()) {
             return None;
         }
         let mut index = std::collections::HashMap::with_capacity(entries.len());
@@ -78,6 +151,10 @@ impl HashIndex {
         for (position, row) in entries.iter().enumerate() {
             let [key, value] = row.as_array()?.as_slice() else { return None };
             let (key, hash) = match world.decode(key).ok()? {
+                number @ Value::Integer(_) if partitioned => {
+                    let n = number.small().ok()?;
+                    (Key::Integer(n), ((n as u64) << 3) | 1)
+                }
                 Value::Symbol(name) => (Key::Symbol(name), (key["symbol"].as_u64()? << 3) | 3),
                 Value::Saved(id) => {
                     let object = world.objects.get(&id)?;
@@ -104,6 +181,7 @@ impl HashIndex {
             let value = world.decode(value).ok()?;
             index.entry(key).or_insert(value);
         }
+        if string_keys.len() > LIMIT || entries.len() - string_keys.len() > LIMIT { return None; }
         Some(Self { entries: index, default: world.decode(&hash["default"]).ok()?, string_keys })
     }
 
@@ -119,11 +197,20 @@ impl HashIndex {
         })
     }
 
-    fn symbol_lookup(&self, m: &Machine, probe: &Value) -> Option<Value> {
+    fn symbol_lookup(&self, m: &Machine, probe: &Value, partition: Option<expr::HashPartition>) -> Option<Value> {
+        use expr::HashPartition::*;
         let mut entries = Vec::with_capacity(self.entries.len());
         for (key, value) in &self.entries {
-            let (Key::Ascii(bytes), Value::Symbol(_)) = (key, value) else { return None };
-            entries.push((bytes.clone(), value.clone()));
+            // Check the entire value domain even when this read only
+            // observes one partition. Both share a single write layout.
+            if !matches!(value, Value::Symbol(_)) { return None; }
+            let bytes = match (key, partition) {
+                (Key::Ascii(bytes), None | Some(Strings(_))) => bytes.clone(),
+                (Key::Integer(n), Some(Integers(_))) => n.to_string().into_bytes(),
+                (Key::Ascii(_), Some(Integers(_))) | (Key::Integer(_), Some(Strings(_))) => continue,
+                _ => return None,
+            };
+            entries.push((bytes, value.clone()));
         }
         if entries.is_empty() { return Some(Value::Nil); }
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -135,10 +222,11 @@ impl HashIndex {
 }
 
 impl Machine {
-    pub(crate) fn saved_symbol_entries(&self, id: u64, key: &Value) -> Option<Value> {
+    pub(crate) fn saved_symbol_entries(&self, partition: expr::HashPartition, key: &Value) -> Option<Value> {
+        let (expr::HashPartition::Integers(id) | expr::HashPartition::Strings(id)) = partition else { return None };
         let index = HashIndex::from_snapshot(&self.world, &self.world.objects[&id])?;
         if !index.valid_keys(self) { return None; }
-        index.symbol_lookup(self, key)
+        index.symbol_lookup(self, key, Some(partition))
     }
 
     // When a value has a Ruby identity, a finite selection must return
@@ -196,13 +284,18 @@ impl Machine {
             // Keep the same snapshot checks on both paths.
             Value::Symbol(_) if matches!(receiver, Value::Saved(_))
                 && self.native_frame.is_some() => Types::SYMBOL,
+            Value::Nil if matches!(receiver, Value::Saved(_))
+                && self.native_frame.is_some() => Types::NIL,
             _ => return Ok(None),
         };
         if membership && types != Types::SYMBOL { return Ok(None); }
         if types == Types::BYTES {
             return self.saved_string_dispatch(receiver, &key, implicit, destination);
         }
-        let symbols = types == Types::SYMBOL;
+        // A nullable tag can select an actual nil key. Split at the read
+        // and preserve the saved table's own default on either miss.
+        let nil_key = key == Value::Nil;
+        let symbols = nil_key || types == Types::SYMBOL || types == Types::SYMBOL.union(Types::NIL);
         if !symbols && (!types.contains(Types::INT) || !types.subset(Types::INT.union(Types::NIL))) {
             return Ok(None);
         }
@@ -251,8 +344,10 @@ impl Machine {
         let default = if membership { Value::Bool(false) } else { table.default.clone() };
         let owners = table.pairs.iter().map(|(candidate, _)| self.world.owner(candidate, &self.state))
             .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
-        let owner = if symbols { "Symbol" } else { "Integer" };
-        let pairs = table.pairs.iter().filter(|(candidate, _)| if symbols {
+        let owner = if nil_key { "NilClass" } else if symbols { "Symbol" } else { "Integer" };
+        let pairs = table.pairs.iter().filter(|(candidate, _)| if nil_key {
+            *candidate == Value::Nil
+        } else if symbols {
             matches!(candidate, Value::Symbol(_))
         } else { expr::types(candidate) == Some(Types::INT) })
             .cloned().collect::<Vec<_>>();
@@ -269,7 +364,7 @@ impl Machine {
                 return Ok(None);
             }
         }
-        if matches!(key, Value::Symbol(_)) {
+        if nil_key || matches!(key, Value::Symbol(_)) {
             let result = pairs.into_iter().find(|(candidate, _)| *candidate == key)
                 .map(|(_, value)| if membership { Value::Bool(true) } else { value })
                 .unwrap_or(default);
@@ -387,7 +482,7 @@ impl Machine {
                 };
                 (value, miss, matches!(key, Key::Ascii(_)))
             } else if index.default == Value::Nil {
-                let Some(value) = index.symbol_lookup(self, &probe) else { return Ok(None) };
+                let Some(value) = index.symbol_lookup(self, &probe, None) else { return Ok(None) };
                 (value, true, true)
             } else {
                 // Only keys whose value differs from the default affect
@@ -437,8 +532,10 @@ impl Machine {
         -> Result<Option<Value>, Failure>
     {
         let Value::Saved(id) = receiver else { return Ok(None) };
-        let strings = expr::types(key).is_some_and(|t| t.subset(Types::OPTIONAL_BYTES))
-            && self.native_frame.is_some();
+        let strings = expr::types(key).is_some_and(|t|
+            t.subset(Types::OPTIONAL_BYTES.union(Types::SYMBOL).union(Types::INSTANCE)))
+            && (self.native_frame.is_some() || self.array_callback_depth != 0
+                && self.world.objects.get(id).is_some_and(|o| o["frozen"] == true));
         if !strings && expr::types(key) != Some(Types::SYMBOL) { return Ok(None); }
         let untouched = |value: &Value| self.resolve(value) == *value
             && !self.state.forbidden_saved_reads.contains(value) && !self.state.world_ivars.contains_key(value);
@@ -449,7 +546,9 @@ impl Machine {
             || !strings && object["frozen"] != true
         { return Ok(None); }
         let items = saved_contents(&self.world, object, "Array")?.data;
-        if strings {
+        let symbols = expr::types(key) == Some(Types::SYMBOL) && object["frozen"] == true
+            && items.iter().all(|v| matches!(v, Value::Symbol(_)));
+        if strings && !symbols {
             if items.is_empty() || items.len() > 1024 { return Ok(None); }
             let mut keys = BTreeSet::new();
             for item in &items {
@@ -465,6 +564,34 @@ impl Machine {
             }
             crate::dynamic::verify(self, "Array", "include?", implicit)?;
             crate::dynamic::verify(self, "String", "==", false)?;
+            // Array#include? dispatches == on the elements. The saved
+            // Strings can only match a non-String via implicit conversion.
+            // Test that protocol before ruling out other variants of a row.
+            if let Value::Dynamic { id, types } = key {
+                if types.contains(Types::INSTANCE) {
+                    let class = crate::arrays::objects::live::class(self, key)?;
+                    if crate::reflection::presence(&self.world, &class, "to_str")?.0
+                        || crate::reflection::response_hook(&mut self.world, &class)?.is_some()
+                    { return Ok(None); }
+                }
+                for (tag, owner) in [(Types::SYMBOL, "Symbol"), (Types::NIL, "NilClass")] {
+                    if types.contains(tag) && crate::reflection::presence(&self.world, owner, "to_str")?.0 {
+                        return Ok(None);
+                    }
+                }
+                if !types.subset(Types::OPTIONAL_BYTES) {
+                    if !types.contains(Types::BYTES) { return Ok(Some(Value::Bool(false))); }
+                    let test = self.expressions.borrow_mut().intern(expr::Expr::TypeTest {
+                        value: key.clone(), accepted: 8,
+                    }, Types::BOOL);
+                    match crate::branch_facts::known(self, &test) {
+                        Some(false) => return Ok(Some(Value::Bool(false))),
+                        Some(true) => return Ok(Some(self.string_membership(
+                            &Value::Dynamic { id: *id, types: Types::BYTES }, keys, false))),
+                        None => return Err(Failure::Refine(test)),
+                    }
+                }
+            }
             if *key == Value::Nil { return Ok(Some(Value::Bool(false))); }
             if expr::types(key).is_some_and(|t| t.contains(Types::NIL)) {
                 let test = self.expressions.borrow_mut().apply(PureOp::IsNil, vec![key.clone()], Types::BOOL);
@@ -476,7 +603,7 @@ impl Machine {
             }
             return Ok(Some(self.string_membership(key, keys, false)));
         }
-        if !items.iter().all(|v| matches!(v, Value::Symbol(_))) { return Ok(None); }
+        if !symbols { return Ok(None); }
         crate::dynamic::verify(self, "Array", "include?", implicit)?;
         crate::dynamic::verify(self, "Symbol", "==", false)?;
         let mut arena = self.expressions.borrow_mut();
@@ -682,7 +809,7 @@ mod tests {
         }
 
         let mut caller = Machine::new(world).unwrap();
-        bind_shared_arrays(&mut caller, &BTreeSet::from([1, 2]));
+        bind_shared_arrays(&mut caller, &BTreeSet::from([1, 2])).unwrap();
         let mut callee = caller.clone();
         callee.state = Default::default();
         let caller_array = caller.materialize(&Value::Saved(1)).unwrap();
@@ -719,6 +846,60 @@ mod tests {
         }
         m.materialize(&Value::Saved(10)).unwrap();
         assert_eq!(lookup(&mut m), None);
+    }
+
+    #[test]
+    fn frozen_array_seeds_preserve_the_identity_of_each_mutable_element() {
+        let mut image = serde_json::json!({
+            "classes": {"String":{"id":1},"Array":{"id":2}}, "methods": {}, "ireps": [],
+            "objects":[
+                {"id":10,"kind":"Array","frozen":true,"elements":[{"ref":11},{"ref":12}]},
+                {"id":11,"kind":"String","frozen":false,"bytes":"6162"},
+                {"id":12,"kind":"String","frozen":false,"bytes":"6162"}
+            ]
+        });
+        let machine = |snapshot| Machine::new(crate::world::World::new(snapshot).unwrap()).unwrap();
+        let mut first = machine(image.clone());
+        first.world.cache_analysis();
+        let saved = Value::Saved(10);
+        let local = first.materialize(&saved).unwrap();
+        assert!(matches!(require_shared_array(&first, &local), Err(Failure::NeedSharedSavedArray(10))));
+        let mut caller = machine(image.clone());
+        caller.expressions.borrow_mut().shared_collection_freeze = true;
+        bind_shared_arrays(&mut caller, &BTreeSet::from([10])).unwrap();
+        let mut callee = caller.clone();
+        callee.state = Default::default();
+        let header = caller.resolve(&saved);
+        assert_eq!(callee.resolve(&saved), header);
+        let arena = caller.expressions.borrow();
+        assert_eq!(arena.saved_array_seeds[&10].len(), 2);
+        assert_eq!(arena.heap_regions(&header).unwrap().whole.writes(Types::ARRAY), Types(0));
+        image["objects"][0]["elements"][1]["ref"] = 11.into();
+        assert!(array_seed(&machine(image.clone()), 10).is_none());
+        image["objects"][0]["elements"][1]["ref"] = 12.into();
+        image["classes"]["Array"]["constants"] = serde_json::json!({"EXTERNAL": {"ref":11}});
+        assert!(array_seed(&machine(image), 10).is_none());
+    }
+
+    #[test]
+    fn the_non_string_arm_of_a_membership_test_stays_a_miss() {
+        let world = crate::world::World::new(serde_json::json!({
+            "classes": {"String":{"id":1},"Array":{"id":2},"Symbol":{"id":3},"NilClass":{"id":4}},
+            "methods": {}, "ireps": [], "objects": [
+                {"id":10,"kind":"Array","frozen":true,"elements":[{"ref":11}]},
+                {"id":11,"kind":"String","frozen":true,"bytes":"6162"}
+            ]
+        })).unwrap();
+        let mut m = Machine::new(world.clone()).unwrap();
+        m.contracts = Some(crate::admission::Contracts::new(world));
+        m.array_callback_depth = 1;
+        for types in [Types::SYMBOL.union(Types::NIL), Types::SYMBOL] {
+            let key = m.expressions.borrow_mut().fresh(expr::Expr::HashReadSlot {
+                event: 0, types, encoding: None, environment_string: false, owned_string: false,
+            }, types);
+            assert_eq!(m.saved_array_member(&Value::Saved(10), &key, false).unwrap(), Some(Value::Bool(false)));
+        }
+        assert!(m.state.aliases.is_empty());
     }
 
     #[test]

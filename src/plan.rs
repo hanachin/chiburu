@@ -76,13 +76,18 @@ pub enum Node {
         effects: Vec<Effect>,
     },
 }
+/// Where a successful yield stores its result. A filter can lag behind
+/// the read cursor, leaving the as-yet unvisited suffix intact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InPlace { Map, Filter }
+
 #[derive(Clone, Debug)]
 pub struct ArrayEach {
     pub array: Value,
     pub hash_input: bool,
     pub shared_array_input: bool,
     pub reverse: bool,
-    pub map_in_place: bool,
+    pub in_place: Option<InPlace>,
     pub indexed: bool,
     pub input_start: Option<Value>,
     pub hash: Option<HashInitializer>,
@@ -440,7 +445,7 @@ fn rename_hash_action(
             rename_value(hash, labels);
             rename_value(key, labels);
         }
-        Action::Merge { hash, inputs, allocations } => {
+        Action::Merge { hash, inputs, allocations, .. } => {
             rename_value(hash, labels);
             for input in inputs {
                 match input {
@@ -464,6 +469,7 @@ fn rename_hash_action(
             rename_value(key, labels);
             rename_allocations(allocations);
         }
+        Action::ClearArray { array } => { rename_value(array, labels); }
         Action::ConcatArray { array, source } => { rename_value(array, labels); rename_value(source, labels); }
         Action::PushArray { array, items, allocations } => {
             rename_value(array, labels);
@@ -473,7 +479,7 @@ fn rename_hash_action(
             rename_allocations(allocations);
         }
         Action::LastArray { array, .. } | Action::PopArray { array, .. } | Action::ShiftArray { array, .. }
-        | Action::CompactArray { array, .. } => rename_value(array, labels),
+        | Action::EditArray { array, .. } => rename_value(array, labels),
         Action::StoreField { row, value, allocations, .. } => {
             rename_value(row, labels);
             rename_value(value, labels);

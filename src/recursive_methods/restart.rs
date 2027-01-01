@@ -60,11 +60,15 @@ pub(super) struct Reads {
     pub(super) discovered: BTreeMap<u64, bool>,
     pub(super) admission: BTreeSet<u64>,
     pub(super) array_domain: bool,
+    // Same-world groups only need the representation queries. A source
+    // extension instead uses its complete, relinkable journal.
+    pub(super) representations: Option<Rc<Inputs>>,
 }
 
 impl Reads {
     pub(super) fn recorded(m: &Machine) -> Self {
         Self {
+            representations: None,
             discovered: m.restart_reads.as_ref().expect("cache dependencies").borrow().clone(),
             admission: m.restart_admission_reads.as_ref().expect("recorded admission").borrow().clone(),
             array_domain: m.restart_array_domain_read.as_ref().is_some_and(|read| read.get()),
@@ -109,7 +113,7 @@ pub(super) fn test_function() -> Function {
     Function {
         id: 0, incarnation: 1, rid: 5, receiver: Value::Saved(1), receiver_kind: None, projection: None,
         environment: false, source_arity: 0, environment_inputs: vec![], environment_used: Default::default(),
-        assignment: None, string_producer: false, value_producer: false, throw_targets: Default::default(),
+        assignment: None, string_producer: false, value_producer: false, transfer_targets: Default::default(),
         entry: None, kinds: vec![], active_exception: None, distinct_exception_roots: true,
         ambient_independent: true, excluded_objects: Default::default(), snapshot_reads: Default::default(),
         parameters: vec![], arguments: vec![], trace: Value::Nil, summary: Default::default(),
@@ -322,7 +326,7 @@ pub(super) fn same_contract(first: &Function, second: &Function) -> bool {
     }
     equal!(
         rid, entry, kinds, receiver, receiver_kind, projection, environment,
-        source_arity, environment_inputs, assignment, string_producer, value_producer, throw_targets, active_exception,
+        source_arity, environment_inputs, assignment, string_producer, value_producer, transfer_targets, active_exception,
         distinct_exception_roots, ambient_independent, excluded_objects,
     )
 }
@@ -613,6 +617,9 @@ impl Group {
         let admission = m.native_admission.borrow();
         let valid = if let Some(inputs) = &self.input.extension {
             admission.satisfies_capture_reads(&self.input.admission, &self.reads.admission, inputs)
+        } else if let Some(queries) = &self.reads.representations {
+            admission.binding_error_shapes == self.input.admission.binding_error_shapes
+                && admission.satisfies_transfer(&self.input.admission, &self.reads.admission, Some(queries))
         } else {
             admission.satisfies_reads(&self.input.admission, &self.reads.admission)
         };

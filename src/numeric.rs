@@ -20,6 +20,12 @@ pub(crate) fn byte_width(arena: &Expressions, value: &Value) -> Option<u32> {
             Value::Dynamic { id, .. } => match arena.nodes.get(id.0 as usize)? {
                 Expr::Field(_) | Expr::TextInput | Expr::Body => Some(1_048_576),
                 Expr::StringCharacter { .. } => Some(4),
+                Expr::StringRange { start, end, inclusive, bytes, .. } if !arena.mutable_string_content(value) => {
+                    let (first, last) = (start.small().ok()?, end.small().ok()?);
+                    if first < 0 || last < 0 { return None; }
+                    let count = (last - first).checked_add(i64::from(*inclusive))?.max(0);
+                    u32::try_from(count).ok()?.checked_mul(if *bytes { 1 } else { 4 })
+                }
                 Expr::HostSlot { kind: crate::host::Scalar::Bytes { .. }, .. }
                 | Expr::WireField { kind: crate::host::Scalar::Bytes { .. }, .. } => Some(1_048_576),
                 Expr::ClassName { display, .. } => u32::try_from(display.len()).ok(),

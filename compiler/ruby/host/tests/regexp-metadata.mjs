@@ -101,4 +101,8 @@ assert.throws(() => ops.metadata('\\u{110000}', 16));
   for (const source of ["猫", "(?i:abc)", "[[:alpha:]]", "\\p{L}", "\\xFF", "\\uE080"])
     assert.throws(() => replace(source), /unsupported binary Regexp pattern/);
   assert.throws(() => replace(".", 1n), /unsupported binary Regexp pattern/);
+  assert.throws(() => replace(String.raw`\377`), /unsupported binary Regexp pattern/);
+  const same = String.raw`(.)\1`;
+  assert.deepEqual(service["search-bytes"](Buffer.from(same), 0n, Uint8Array.of(0x81, 0xff, 0xff), 0n).ok,
+    [{start: 1n, end: 3n}, {start: 1n, end: 2n}]);
 }

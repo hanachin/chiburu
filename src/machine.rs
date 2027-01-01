@@ -1447,6 +1447,7 @@ impl Machine {
             let symbol = self.expressions.borrow_mut().fresh(crate::expr::Expr::Apply {
                 op: crate::expr::PureOp::StringSymbol, args: vec![receiver.clone()],
             }, crate::expr::Types::SYMBOL);
+            crate::branch_facts::interned(self, &receiver, &symbol);
             return crate::arrays::returning(self, symbol, destination)?
                 .ok_or("missing Symbol conversion continuation".into());
         }
@@ -2036,15 +2037,15 @@ impl Machine {
             let Some((selector, args)) = args.split_first() else {
                 return Err(crate::exceptions::wrong_arguments(0, "1+"));
             };
-            let selector = match selector {
-                Value::Symbol(name) => name.to_string(),
-                value => String::from_utf8(
-                    self.expressions
-                        .borrow()
-                        .literal_bytes(value)
-                        .ok_or("send selector needs a source-known Symbol or String")?,
-                )
-                .map_err(|_| "send selector encoding")?,
+            let selector = if let Value::Symbol(name) = selector {
+                name.to_string()
+            } else if let Some(bytes) = self.expressions.borrow().literal_bytes(selector) {
+                String::from_utf8(bytes).map_err(|_| "send selector encoding")?
+            } else {
+                let choices = crate::branch_facts::name_choices(self, selector)
+                    .ok_or("send selector needs a source-known Symbol or String")?;
+                if choices.len() > 1 { return Err(Failure::Refine(choices[0].0.clone())); }
+                choices[0].1.to_string()
             };
             if name == "public_send" && matches!(crate::reflection::presence(&self.world, &class, &selector)?,
                 (true, visibility) if visibility != "public") {
@@ -2496,6 +2497,19 @@ impl Machine {
             return crate::reflection::missing(self, receiver, &class, name, args, block, keywords, destination);
         }
         if block == Value::Nil && keywords.is_empty() {
+            if let ("to_i", [base @ Value::Integer(_)]) = (name, args.as_slice()) {
+                if crate::expr::types(&receiver) == Some(crate::expr::Types::BYTES)
+                    && self.expressions.borrow().literal_bytes(&receiver).is_none()
+                {
+                    if let Ok(radix @ (0 | 2..=36)) = base.small() {
+                        crate::dynamic::verify(self, "String", name, implicit)?;
+                        crate::dynamic::verify(self, "Integer", "__to_int", false)?;
+                        if let Some(step) = crate::conversions::parse_integer(self, receiver.clone(), radix as i8, false, destination)? {
+                            return Ok(step);
+                        }
+                    }
+                }
+            }
             if name == "to_i" && args.is_empty() {
                 if let Some(step) = crate::numeric::snapshot_decimal(
                     self, &receiver, implicit, destination,
@@ -5236,7 +5250,7 @@ impl Machine {
     ) -> Result<Option<Completion>, Failure> {
         self.handler_arrival = None;
         if let Completion::Raise(error) = &mut completion {
-            crate::exceptions::capture_cause(&self.stack, error);
+            crate::exceptions::capture_cause(self, error);
             crate::backtrace_values::capture(self, error)?;
         }
         loop {
@@ -5351,7 +5365,7 @@ impl Machine {
                         }
                         Ok(Step::Continue) => return Ok(None),
                         Err(Failure::Ruby(mut error)) => {
-                            crate::exceptions::capture_cause(&self.stack, &mut error);
+                            crate::exceptions::capture_cause(self, &mut error);
                             crate::backtrace_values::capture(self, &mut error)?;
                             Completion::Raise(error)
                         }
@@ -5367,7 +5381,7 @@ impl Machine {
                         Ok(Some(value)) => Completion::Return(value),
                         Ok(None) => return Ok(None),
                         Err(Failure::Ruby(mut error)) => {
-                            crate::exceptions::capture_cause(&self.stack, &mut error);
+                            crate::exceptions::capture_cause(self, &mut error);
                             crate::backtrace_values::capture(self, &mut error)?;
                             Completion::Raise(error)
                         }
@@ -5383,7 +5397,7 @@ impl Machine {
                     match sub.finish(self, value, emit.take()) {
                         Ok(value) => Completion::Return(value),
                         Err(Failure::Ruby(mut error)) => {
-                            crate::exceptions::capture_cause(&self.stack, &mut error);
+                            crate::exceptions::capture_cause(self, &mut error);
                             crate::backtrace_values::capture(self, &mut error)?;
                             Completion::Raise(error)
                         }
@@ -5404,7 +5418,7 @@ impl Machine {
                         Ok(Some(value)) => Completion::Return(value),
                         Ok(None) => return Ok(None),
                         Err(Failure::Ruby(mut error)) => {
-                            crate::exceptions::capture_cause(&self.stack, &mut error);
+                            crate::exceptions::capture_cause(self, &mut error);
                             crate::backtrace_values::capture(self, &mut error)?;
                             Completion::Raise(error)
                         }

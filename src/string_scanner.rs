@@ -76,6 +76,13 @@ fn effect(m: &Machine, op: Op, args: Vec<Value>, types: Types, encoding: Option<
 
 fn retain_source(m: &mut Machine, source: &Value) {
     let encoding = m.expressions.borrow().encoding(source);
+    // Retaining a source makes its contents mutable through another
+    // reference. Carry an observed empty string only up to the next
+    // potential content write, using the ordinary byte assumptions.
+    let empty = m.expressions.borrow().literal_bytes(source).is_some_and(|b| b.is_empty());
+    if empty && m.expressions.borrow().shared_string_writes {
+        crate::request_environment::assume_text(m, source, Default::default());
+    }
     crate::runtime_hashes::mark_escape(m, source);
     if let Some(encoding) = encoding {
         crate::string_encoding::assume_retag(m, source, encoding);
@@ -240,6 +247,15 @@ pub(crate) fn send(m: &mut Machine, receiver: &Value, name: &str, args: &[Value]
             return returning_with_action(m, test, destination, None);
         }
         ("pos" | "pointer", []) => (Op::Pos, Types::INT),
+        // A cursor cannot precede the beginning of its input. Ask for
+        // the current content each time, since aliases may append or
+        // replace the source between reads of the same scanner.
+        ("eos?", []) if m.expressions.borrow().literal_bytes(&m.resolve(&source))
+            .is_some_and(|bytes| bytes.is_empty())
+            || crate::request_environment::text_bytes(m, &m.resolve(&source)).is_some_and(|b| b.is_empty()) =>
+        {
+            return returning_with_action(m, Value::Bool(true), destination, None);
+        }
         ("eos?", []) => (Op::Eos, Types::BOOL),
         ("reset", []) => (Op::Reset, Types::NIL),
         ("matched?", []) => (Op::Matched, Types::BOOL),

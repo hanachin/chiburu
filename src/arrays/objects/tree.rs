@@ -3,8 +3,9 @@
 //! of all the rows seen so far. Discovery proposes a layout. Every actual
 //! store in the ordered pass must then fit it.
 use super::*;
-use crate::heap_regions::Regions;
+use crate::heap_regions::{Partition, Regions};
 use crate::runtime_hashes::{self, Allocation, collection_slot};
+pub(super) use crate::runtime_hashes::type_with_symbol as scalar;
 
 // A column with a finite set of Symbol values is a useful discriminant
 // for Ruby case statements. An unknown producer opens the domain.
@@ -14,6 +15,55 @@ fn merge_symbols(fields: &mut SymbolFields, name: &str, incoming: &Option<BTreeS
     let current = fields.entry(name.to_owned()).or_insert_with(|| Some(BTreeSet::new()));
     let Some(values) = incoming else { *current = None; return };
     if let Some(current) = current { current.extend(values.iter().cloned()); }
+}
+
+// A missing lookup returns nil. It cannot introduce another Symbol into
+// the column. Track every actual setter destination so that a different
+// constructor-only tag can still discriminate the payload.
+fn assigned_symbols(m: &Machine, value: &Value) -> Option<BTreeSet<Rc<str>>> {
+    assigned_symbols_in(m, &m.state, value)
+}
+
+fn assigned_symbols_in(m: &Machine, state: &State, value: &Value) -> Option<BTreeSet<Rc<str>>> {
+    fn visit(arena: &expr::Expressions, value: &Value, out: &mut BTreeSet<Rc<str>>,
+        seen: &mut BTreeSet<crate::ids::ExprId>,
+    ) -> Option<()> {
+        match value {
+            Value::Nil => {}
+            Value::Symbol(key) => { out.insert(key.clone()); }
+            Value::Dynamic { id, types } if types.subset(Types::SYMBOL.union(Types::NIL)) => {
+                if !seen.insert(*id) { return Some(()); }
+                match &arena.nodes[id.0 as usize] {
+                    Expr::Snapshot { value, .. } => visit(arena, value, out, seen)?,
+                    Expr::Select { yes, no, .. } => {
+                        visit(arena, yes, out, seen)?;
+                        visit(arena, no, out, seen)?;
+                    }
+                    Expr::FiniteStringLookup { entries, .. } => {
+                        for (_, result) in entries.iter() { visit(arena, result, out, seen)?; }
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+    if let Value::Dynamic { .. } = value {
+        if let Some(names) = crate::branch_facts::interned_names(m, state, value) { return Some(names); }
+    }
+    let mut result = BTreeSet::new();
+    visit(&m.expressions.borrow(), value, &mut result, &mut BTreeSet::new())?;
+    Some(result)
+}
+
+pub(super) fn changes_symbols(m: &Machine, layout: &Layout, name: &str, value: &Value) -> bool {
+    let Some(Some(known)) = layout.symbol_fields.get(name) else { return false };
+    match value {
+        Value::Nil => false,
+        Value::Symbol(symbol) => !known.contains(symbol),
+        _ => assigned_symbols(m, value).is_none_or(|keys| !keys.is_subset(known)),
+    }
 }
 
 pub(crate) fn symbol_test(arena: &expr::Expressions, value: &Value, name: &str) -> Option<bool> {
@@ -33,18 +83,32 @@ pub(crate) fn symbol_test(arena: &expr::Expressions, value: &Value, name: &str) 
 // Keep a separate type union per literal Symbol tag. This refines
 // guarded field loads without changing the storage or object identity.
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
-pub(super) struct Variants(BTreeMap<String, BTreeMap<Rc<str>, BTreeMap<String, Types>>>);
+pub(super) struct Variants(BTreeMap<String, BTreeMap<Rc<str>, Option<BTreeMap<String, Types>>>>);
 
 impl Variants {
     fn observe(&mut self, tag: &str, symbol: &Rc<str>, name: &str, ty: Types) {
-        self.0.entry(tag.into()).or_default().entry(symbol.clone()).or_default()
-            .entry(name.into()).and_modify(|t| *t = t.union(ty)).or_insert(ty);
+        let fields = self.0.entry(tag.into()).or_default().entry(symbol.clone())
+            .or_insert_with(|| Some(BTreeMap::new()));
+        if let Some(fields) = fields {
+            fields.entry(name.into()).and_modify(|t| *t = t.union(ty)).or_insert(ty);
+        }
+    }
+
+    // A setter can change the tag without replacing the payload. That
+    // destination no longer implies anything about the other fields. Tags
+    // reached only at construction retain their own payload constraints.
+    fn assign(&mut self, tag: &str, symbol: &Rc<str>) -> bool {
+        self.0.entry(tag.into()).or_default().insert(symbol.clone(), None) != Some(None)
     }
 
     fn extend(&mut self, other: &Self) {
         for (tag, variants) in &other.0 {
             for (symbol, fields) in variants {
-                for (name, ty) in fields { self.observe(tag, symbol, name, *ty); }
+                if let Some(fields) = fields {
+                    for (name, ty) in fields { self.observe(tag, symbol, name, *ty); }
+                } else {
+                    self.assign(tag, symbol);
+                }
             }
         }
     }
@@ -56,27 +120,32 @@ fn mixed(ty: Types) -> bool {
     ty.contains(Types::ARRAY.union(Types::SYMBOL)) && ty.contains(Types::BYTES)
 }
 
-// A mixed payload is guarded by its constructor tag. write_permitted
-// rejects changing that tag, except for nil on an optional column. Only
-// the non-null case remains invariant when a loop visits another alias.
+// Only non-null tags without a setter destination survive an arbitrary
+// trip around the loop. Other tags need a reaching field observation.
 pub(super) fn invariant_tag(layout: &Layout, tag: &str) -> bool {
     let [object] = layout.objects.as_slice() else { return false };
-    matches!(layout.symbol_fields.get(tag), Some(Some(_))) && layout.variants.0.contains_key(tag)
+    matches!(layout.symbol_fields.get(tag), Some(Some(_))) && layout.variants.0.get(tag).is_some_and(|cases| cases.values().all(Option::is_some))
         && object.fields.iter().any(|(name, field)| name == tag
             && matches!(field, Field::Column { ty: Types::SYMBOL, .. }))
         && object.fields.iter().any(|(_, field)| matches!(field, Field::Column { ty, .. } if mixed(*ty)))
 }
 
-pub(super) fn write_permitted(m: &Machine, row: &Value, layout: &Layout, name: &str, ty: Types) -> bool {
+pub(super) fn write_permitted(m: &Machine, row: &Value, layout: &Layout, name: &str, ty: Types, value: &Value) -> bool {
     if ty == Types::NIL { return true; }
     for (tag, cases) in &layout.variants.0 {
         if !matches!(layout.symbol_fields.get(tag), Some(Some(_))) { continue; }
         for (column, field) in &layout.objects[0].fields {
             if !matches!(field, Field::Column { ty, .. } if mixed(*ty)) { continue; }
             let known = m.array_facts.fields.tag(row, &layout.objects[0].class, tag);
-            if name == tag || name == column && cases.iter().any(|(symbol, fields)|
-                known.is_none_or(|key| key == symbol.as_ref())
-                    && !fields.get(name).is_some_and(|allowed| ty.subset(allowed.union(Types::NIL)))) { return false; }
+            if name == tag && !assigned_symbols(m, value).is_some_and(|keys|
+                keys.iter().all(|key| cases.get(key) == Some(&None))) {
+                return false;
+            }
+            if name == column && cases.iter().any(|(symbol, fields)|
+                known.is_none_or(|key| key == symbol.as_ref()) && fields.as_ref().is_some_and(|fields|
+                    !fields.get(name).is_some_and(|allowed| ty.subset(allowed.union(Types::NIL))))) {
+                return false;
+            }
         }
     }
     true
@@ -86,12 +155,13 @@ pub(super) fn refine_field(m: &Machine, layout: &Layout, row: &Value, name: &str
     if !mixed(ty) { return ty; }
     for (tag, cases) in &layout.variants.0 {
         let Some(symbol) = m.array_facts.fields.tag(row, &layout.objects[0].class, tag) else { continue };
-        if !invariant_tag(layout, tag) { continue; }
-        if let Some(domain) = cases.get(symbol).and_then(|fields| fields.get(name)) {
+        if !matches!(layout.symbol_fields.get(tag), Some(Some(_))) { continue; }
+        if let Some(domain) = cases.get(symbol).and_then(Option::as_ref).and_then(|fields| fields.get(name)) {
             return if ty.contains(Types::NIL) { domain.union(Types::NIL) } else { *domain };
         }
     }
     let arena = m.expressions.borrow();
+    let mut excluded = BTreeMap::<&str, BTreeSet<&str>>::new();
     for (test, truth) in m.state.assumptions.iter() {
         let (Value::Dynamic { id, .. }, Value::Bool(result)) = (test, truth) else { continue };
         let (mut test_id, mut result) = (*id, *result);
@@ -106,7 +176,6 @@ pub(super) fn refine_field(m: &Machine, layout: &Layout, row: &Value, name: &str
                 _ => break,
             }
         }
-        if !result { continue; }
         let Expr::Apply { op: PureOp::Equal, args } = &arena.nodes[test_id.0 as usize] else { continue };
         let ([key, Value::Symbol(symbol)] | [Value::Symbol(symbol), key]) = args.as_slice() else { continue };
         let Value::Dynamic { id, .. } = key else { continue };
@@ -119,14 +188,44 @@ pub(super) fn refine_field(m: &Machine, layout: &Layout, row: &Value, name: &str
         let FieldKey::Ivar { name: tag, .. } = field else { continue };
         let tag = tag.as_ref();
         if !matches!(layout.symbol_fields.get(tag), Some(Some(_))) { continue; }
-        if let Some(domain) = layout.variants.0.get(tag).and_then(|v| v.get(symbol)).and_then(|f| f.get(name)) {
+        if !result {
+            if invariant_tag(layout, tag) {
+                excluded.entry(tag).or_default().insert(symbol.as_ref());
+            }
+            continue;
+        }
+        // A guard on a mutable tag is useful only as long as its load
+        // reaches this read. A possibly aliased setter kills the proof.
+        if !invariant_tag(layout, tag) && !m.array_facts.fields.current_load(row, field, *id) {
+            continue;
+        }
+        if let Some(domain) = layout.variants.0.get(tag).and_then(|v| v.get(symbol))
+            .and_then(Option::as_ref).and_then(|f| f.get(name)) {
             return if ty.contains(Types::NIL) { domain.union(Types::NIL) } else { *domain };
+        }
+    }
+    // Several when labels can join before the payload is read. They
+    // still share the tests that ruled out all preceding alternatives.
+    for (tag, rejected) in excluded {
+        let Some(Some(symbols)) = layout.symbol_fields.get(tag) else { continue };
+        let cases = &layout.variants.0[tag];
+        let domain = symbols.iter().filter(|key| !rejected.contains(key.as_ref()))
+            .try_fold(Types(0), |out, key| Some(out.union(*cases.get(key)?.as_ref()?.get(name)?)));
+        if let Some(domain) = domain.filter(|d| d.0 != 0 && d.subset(ty)) {
+            return if ty.contains(Types::NIL) { domain.union(Types::NIL) } else { domain };
         }
     }
     ty
 }
 
-pub(super) type Collectors = BTreeMap<String, BTreeSet<Vec<u8>>>;
+pub(super) type Collectors = BTreeMap<String, BTreeMap<Vec<u8>, Partition>>;
+
+fn merge_partition(collectors: &mut Collectors, name: &str, key: Vec<u8>, incoming: Partition) -> bool {
+    let entries = collectors.entry(name.to_owned()).or_default();
+    let old = entries.get(&key).copied();
+    let updated = entries.entry(key).and_modify(|p| p.merge(incoming)).or_insert(incoming);
+    old != Some(*updated)
+}
 pub(super) type HashFields = BTreeMap<String, Option<BTreeMap<Vec<u8>, Types>>>;
 
 fn merge_keys(fields: &mut HashFields, name: &str, incoming: &Option<BTreeMap<Vec<u8>, Types>>) {
@@ -157,6 +256,9 @@ pub struct Schema {
     string_maps: BTreeSet<String>,
     collectors: Collectors,
     symbol_fields: SymbolFields,
+    // An embedded reference names its original pool across analysis
+    // retries. Expression IDs from a discarded body are never retained.
+    record_fields: BTreeMap<String, u64>,
     invalid: bool,
 }
 
@@ -234,10 +336,6 @@ impl Promotions {
     }
 }
 
-fn scalar(value: &Value) -> Option<Types> {
-    if matches!(value, Value::Symbol(_)) { Some(Types::SYMBOL) } else { expr::types(value) }
-}
-
 impl Schema {
     pub(crate) fn observe(&mut self, m: &Machine, state: &State, first: u64, item: &Value) {
         let mut todo = vec![item];
@@ -295,9 +393,9 @@ impl Schema {
                                     _ => continue,
                                 };
                                 let arena = m.expressions.borrow();
-                                if arena.heap_regions(child) == Some(&Regions::partitioned_collector()) {
+                                if let Some(partition) = arena.heap_regions(child).and_then(Regions::partition) {
                                     if let Some(key) = runtime_hashes::indexed_key(&arena, key) {
-                                        self.collectors.entry(name.clone()).or_default().insert(key);
+                                        merge_partition(&mut self.collectors, name, key, partition);
                                     }
                                 }
                             }
@@ -330,11 +428,22 @@ impl Schema {
                         self.variants.observe(tag, symbol, name, ty);
                     }
                 }
+                if ty.contains(Types::INSTANCE) {
+                    if let Some(owner) = record_owner(m, value) {
+                        if self.record_fields.insert(name.clone(), owner).is_some_and(|old| old != owner) {
+                            self.invalid = true;
+                        }
+                    }
+                }
                 if ty.contains(Types::SYMBOL) {
-                    let values = match value {
-                        Value::Symbol(symbol) => Some(BTreeSet::from([symbol.clone()])),
-                        _ => None,
-                    };
+                    let values = assigned_symbols_in(m, state, value);
+                    // A non-literal constructor tag has no corresponding
+                    // per-tag payload proof. Disable only its destinations.
+                    if !matches!(value, Value::Symbol(_)) {
+                        for symbol in values.iter().flatten() {
+                            self.variants.assign(name, symbol);
+                        }
+                    }
                     merge_symbols(&mut self.symbol_fields, name, &values);
                 }
                 if ty.contains(Types::BYTES) {
@@ -522,11 +631,17 @@ impl Schema {
         self.string_maps.extend(layout.string_maps.iter().cloned());
         changed |= self.string_maps != layout.string_maps;
         for (name, keys) in &layout.collectors {
-            self.collectors.entry(name.clone()).or_default().extend(keys.iter().cloned());
+            for (key, partition) in keys { merge_partition(&mut self.collectors, name, key.clone(), *partition); }
         }
         changed |= self.collectors != layout.collectors;
         for (name, values) in &layout.symbol_fields { merge_symbols(&mut self.symbol_fields, name, values); }
         changed |= self.symbol_fields != layout.symbol_fields;
+        for (name, &owner) in &layout.record_fields {
+            if self.record_fields.insert(name.clone(), owner).is_some_and(|old| old != owner) {
+                return Err("incompatible record sources in object field".into());
+            }
+        }
+        changed |= self.record_fields != layout.record_fields;
         Ok(changed)
     }
 
@@ -572,6 +687,34 @@ impl Schema {
             return Some(Failure::NeedTreePromotion(Value::Local(*id), Box::new(proposal)));
         }
         None
+    }
+
+    // Only the read contract changes when two producers reach the same
+    // consumer. Both retain their original identities and named ivar slots.
+    pub(crate) fn bind_join(arena: &mut expr::Expressions, array: &Value, rows: &[live::Shape]) -> R<()> {
+        let Some((&first, others)) = rows.split_first() else { return Ok(()); };
+        if others.iter().all(|shape| *shape == first) {
+            live::bind(arena, array, first);
+            return Ok(());
+        }
+        if rows.iter().any(|shape| shape.member != 0) {
+            return Err("array elements use incompatible graph members".into());
+        }
+        let mut schema = Self::from_layout(arena.object_rows.get(&first.rows).ok_or("missing array element contract")?)?;
+        for shape in others {
+            let layout = arena.object_rows.get(&shape.rows).ok_or("missing array element contract")?;
+            // A late join cannot add storage to producers that have already
+            // been lowered. Every possible read must name an existing field.
+            if !layout.objects.first().is_some_and(|object| object.fields.len() == schema.fields.len()
+                && object.fields.iter().all(|(name, _)| schema.fields.contains_key(name))) {
+                return Err("array elements need matching named fields".into());
+            }
+            schema.include(layout)?;
+        }
+        let Value::Dynamic { id, .. } = array else { unreachable!() };
+        arena.object_rows.insert(*id, schema.into_contract()?);
+        live::bind(arena, array, live::Shape { rows: *id, member: 0 });
+        Ok(())
     }
 
     pub(crate) fn connect(m: &Machine, parent: live::Shape, child: live::Shape) -> R<()> {
@@ -647,7 +790,7 @@ impl Schema {
         arena.record_children.insert(*id, (*parent, key));
     }
 
-    pub(crate) fn request_partition(m: &Machine, hash: &Value) -> R<()> {
+    pub(crate) fn request_partition(m: &Machine, hash: &Value, partition: Partition) -> R<()> {
         let arena = m.expressions.borrow();
         let mut source = hash;
         while let Value::Dynamic { id, .. } = source {
@@ -655,7 +798,7 @@ impl Schema {
                 let Some((shape, name)) = Self::record_field(&arena, *parent) else { break };
                 let Some(root) = shape.collector(&arena) else { break };
                 let mut next = Self::from_layout(&arena.object_rows[&shape.rows])?;
-                if next.collectors.entry(name.to_owned()).or_default().insert(key.clone()) {
+                if merge_partition(&mut next.collectors, name, key.clone(), partition) {
                     return Err(Failure::NeedTreePromotion(root, Box::new(next)));
                 }
                 break;
@@ -674,7 +817,8 @@ impl Schema {
         let arena = m.expressions.borrow();
         let Some(key) = runtime_hashes::indexed_key(&arena, key) else { return Ok(false) };
         let Value::Dynamic { id, .. } = hash else { return Ok(false) };
-        let Some((shape, name)) = Self::record_field(&arena, *id) else { return Ok(false) };
+        let Some((shape, name)) = Self::record_field(&arena, *id)
+            .or_else(|| m.array_facts.fields.assigned_hash(&arena, *id)) else { return Ok(false) };
         let layout = &arena.object_rows[&shape.rows];
         let Some(Some(entries)) = layout.hash_fields.get(name) else { return Ok(false) };
         if entries.get(&key).is_some_and(|ty| incoming.subset(*ty)) { return Ok(false); }
@@ -709,6 +853,7 @@ impl Schema {
             producers: layout.producers.clone(),
             array_fields: layout.array_fields.clone(), hash_fields: layout.hash_fields.clone(), string_maps: layout.string_maps.clone(),
             collectors: layout.collectors.clone(), symbol_fields: layout.symbol_fields.clone(),
+            record_fields: layout.record_fields.clone(),
             ..Self::default()
         };
         for (key, field) in &object.fields {
@@ -718,8 +863,19 @@ impl Schema {
         }
         let new_field = !next.fields.contains_key(name);
         let ty = next.fields.entry(name.to_owned()).or_insert(Types::NIL);
-        if ty.contains(Types::HASH) || next.symbol_fields.contains_key(name) { return Ok(()); }
+        if ty.contains(Types::HASH) { return Ok(()); }
         let mut changed = new_field || !incoming.subset(*ty);
+        if let Some(domain @ Some(_)) = next.symbol_fields.get_mut(name) {
+            if let Some(keys) = assigned_symbols(m, value) {
+                for symbol in keys {
+                    changed |= domain.as_mut().unwrap().insert(symbol.clone());
+                    changed |= next.variants.assign(name, &symbol);
+                }
+            } else {
+                *domain = None;
+                changed = true;
+            }
+        }
         if incoming.contains(Types::BYTES) {
             let observed = m.expressions.borrow().encoding(value);
             let prior = next.encodings.entry(name.to_owned()).or_insert(observed);
@@ -742,6 +898,7 @@ impl Schema {
                 let known = m.array_facts.fields.tag(row, &object.class, tag);
                 for (symbol, fields) in variants {
                     if known.is_some_and(|key| key != symbol.as_ref()) { continue; }
+                    let Some(fields) = fields else { continue };
                     let column = fields.entry(name.to_owned()).or_insert(Types::NIL);
                     changed |= !incoming.subset(*column);
                     *column = column.union(incoming);
@@ -797,7 +954,7 @@ impl Schema {
             let encoding = self.encodings.get(&name).copied().flatten();
             (name, Field::Column { key, source: None, ty, encoding, bound: None })
         }).collect();
-        let layout = Layout { producers: self.producers, objects: vec![Object { class, frozen: false, fields }], column: None, variants: self.variants, array_fields: self.array_fields, hash_fields: self.hash_fields, string_maps: self.string_maps, collectors: self.collectors, symbol_fields: self.symbol_fields };
+        let layout = Layout { producers: self.producers, objects: vec![Object { class, frozen: false, fields }], column: None, variants: self.variants, array_fields: self.array_fields, hash_fields: self.hash_fields, string_maps: self.string_maps, collectors: self.collectors, symbol_fields: self.symbol_fields, record_fields: self.record_fields };
         Ok(Rc::new(layout))
     }
 }
@@ -857,6 +1014,25 @@ pub(super) fn field_hash_domain(layout: &Layout, name: &str) -> Types {
         }
     }
     domain
+}
+
+fn record_owner(m: &Machine, value: &Value) -> Option<u64> {
+    let arena = m.expressions.borrow();
+    let reference = live::shape(&arena, value)?;
+    match arena.nodes[reference.rows.0 as usize] {
+        Expr::SavedHash(expr::HashPartition::Records(owner)) if reference.member == 0 => Some(owner),
+        _ => None,
+    }
+}
+
+pub(super) fn check_record(m: &Machine, layout: &Layout, name: &str, item: &Value) -> R<()> {
+    if scalar(item).is_some_and(|ty| ty.contains(Types::INSTANCE)) {
+        let owner = record_owner(m, item);
+        if owner.as_ref() != layout.record_fields.get(name) {
+            return Err("instance field changes record source".into());
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn annotate(m: &Machine, value: &Value, reference: live::Shape, ty: Types, name: &str) {
@@ -937,7 +1113,7 @@ pub(crate) fn pack_dictionary(m: &mut Machine, id: u64, first: u64,
         return Err("collector needs a fresh plain nested dictionary".into());
     }
     if regions != Regions::decoded_tree(hash_domain(), Types::SYMBOL.union(Types::BYTES))
-        && regions != Regions::partitioned_collector()
+        && regions.partition().is_none()
     {
         return Err("unknown nested dictionary layout".into());
     }
@@ -1027,7 +1203,10 @@ pub(crate) fn pack(m: &mut Machine, array: &Value, item: &Value, allocations: &m
     let new_symbol = layout.symbol_fields.iter().any(|(name, known)| matches!(
         (known, node.ivars.get(name)), (Some(symbols), Some(Value::Symbol(value))) if !symbols.contains(value)
     ));
-    if m.source_loop.is_some() || extra || new_symbol || node.ivars.values().any(|v|
+    // Both source loops and iterators can append a row before a lazy
+    // reader or setter changes it. Check the state at publication as
+    // well as the exit observations, including keys removed by replace.
+    if m.source_loop.is_some() || m.iterator_local_start.is_some() || extra || new_symbol || node.ivars.values().any(|v|
         matches!(v, Value::Local(id) if m.state.runtime_hashes.contains_key(id)))
     {
         if let Some(proposal) = Schema::broaden(m, reference, &item, first, object)? {
@@ -1072,6 +1251,9 @@ pub(crate) fn pack(m: &mut Machine, array: &Value, item: &Value, allocations: &m
                         m.state.runtime_arrays.insert(child, children.clone());
                         let mut nested = Vec::new();
                         for v in &o.data { nested.push(pack(m, &children, v, allocations, first)?); }
+                        if nested.is_empty() {
+                            m.array_facts.set_shape(&children, crate::array_facts::Shape::default());
+                        }
                         allocations.push(Allocation::Array { event: e, items: nested, frozen: false });
                         children
                     }
@@ -1152,18 +1334,17 @@ pub(crate) fn pack(m: &mut Machine, array: &Value, item: &Value, allocations: &m
                 _ => return Err(format!("unrepresented {} collector field {name} ({ty:?})", o.kind).into()),
             };
         }
-        if let Some(Some(symbols)) = layout.symbol_fields.get(name) {
-            if scalar(&value).is_some_and(|ty| ty.contains(Types::SYMBOL))
-                && !matches!(&value, Value::Symbol(key) if symbols.contains(key))
-            {
-                return Err("collector changes its Symbol domain".into());
-            }
+        if scalar(&value).is_some_and(|ty| ty.contains(Types::SYMBOL))
+            && changes_symbols(m, &layout, name, &value)
+        {
+            return Err("collector changes its Symbol domain".into());
         }
         if mixed(*ty) && value != Value::Nil {
             for (tag, cases) in &layout.variants.0 {
                 if !matches!(layout.symbol_fields.get(tag), Some(Some(_))) { continue; }
                 if let Some(Value::Symbol(key)) = node.ivars.get(tag).map(|v| m.resolve(v)) {
-                    let allowed = cases.get(&key).and_then(|f| f.get(name));
+                    if cases.get(&key) == Some(&None) { continue; }
+                    let allowed = cases.get(&key).and_then(Option::as_ref).and_then(|f| f.get(name));
                     if !allowed.is_some_and(|expected| scalar(&value).is_some_and(|actual| actual.subset(*expected))) {
                         return Err("collector changes a tagged payload".into());
                     }
@@ -1174,11 +1355,13 @@ pub(crate) fn pack(m: &mut Machine, array: &Value, item: &Value, allocations: &m
             || encoding.is_none() || *encoding == m.expressions.borrow().encoding(&value))) {
             return Err(format!("collector changes the domain of {name}").into());
         }
+        check_record(m, &layout, name, &value)?;
         check_integer(m, reference, *ty, &value)?;
         runtime_hashes::mark_escape(m, &value);
         crate::heap_strings::store(m, crate::heap_strings::Slot::Array, &value);
         if ty.contains(Types::ARRAY.union(Types::BYTES)) || ty.contains(Types::NIL) && ty.contains(Types::HASH)
             || layout.variants.0.contains_key(name) {
+            crate::array_contents::publish(&mut m.expressions.borrow_mut(), &value);
             m.array_facts.fields.define(&m.expressions.borrow(), reference.rows, &result, key, &value);
         }
         fields.push(key.clone());
@@ -1221,7 +1404,7 @@ mod tests {
             m.array_facts.fields.inherit_invariant_tags(&m.expressions.borrow(), &entry);
             assert_eq!(refine_field(&m, &layout, &row, "@body", mixed),
                 if nullable { mixed } else { Types::OPTIONAL_BYTES });
-            assert!(!write_permitted(&m, &row, &layout, "@kind", Types::SYMBOL));
+            assert!(!write_permitted(&m, &row, &layout, "@kind", Types::SYMBOL, &Value::Symbol("list".into())));
         }
     }
 
@@ -1261,7 +1444,7 @@ mod tests {
         };
         let mut child = record.clone();
         merge_keys(&mut record.hash_fields, "@record", &Some(BTreeMap::from([(key.clone(), Types::HASH)])));
-        child.collectors.entry("@record".into()).or_default().insert(key.clone());
+        merge_partition(&mut child.collectors, "@record", key.clone(), Partition::strings());
         batch.0.borrow_mut().suspend(4, root.clone(), Box::new(record)).unwrap();
         let result = batch.finish::<()>(Err(Failure::NeedTreePromotion(root.clone(), Box::new(child))));
         let Err(Failure::NeedTreePromotion(owner, merged)) = result else { panic!() };

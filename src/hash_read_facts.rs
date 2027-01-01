@@ -432,6 +432,7 @@ impl Insertions {
                 let [key, _] = items(pair)? else { return None };
                 record(key)?;
             }
+            Action::Merge { hash, replace: true, .. } if !fresh(hash) => return None,
             Action::Merge { hash, inputs, .. } if !fresh(hash) => {
                 for input in inputs {
                     match input {

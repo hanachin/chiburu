@@ -146,12 +146,22 @@ pub(crate) fn send(
         "method_defined?" => {
             verify(m, owner, name, implicit)?;
             let [selector_arg] = args else { return Err(error("ArgumentError")); };
+            if matches!(selector_arg, Value::Dynamic { types: Types::BYTES | Types::SYMBOL, .. })
+                && m.expressions.borrow().literal_bytes(selector_arg).is_none()
+            {
+                let value = computed_method_defined(m, target, selector_arg)?;
+                return returning(m, value, destination);
+            }
             let selector = selector(m, selector_arg)?;
-            let present = crate::reflection::presence(&m.world, target, &selector)?.0;
+            if m.world.dispatch_unchanged() && m.world.classes[target.as_ref()]["instance_names"].is_object() {
+                let present = initialized_names(m, target, selector.as_bytes())?.contains(selector.as_str());
+                return returning(m, Value::Bool(present), destination);
+            }
+            let (present, visibility) = crate::reflection::presence(&m.world, target, &selector)?;
             if !present && !crate::namespaces::is_local(m, target) && selector != "new" {
                 return Err("absence of an initialized method needs a complete method table".into());
             }
-            returning(m, Value::Bool(present), destination)
+            returning(m, Value::Bool(present && visibility != "private"), destination)
         }
         "module_function" if crate::namespaces::is_local(m, target) => {
             verify(m, owner, name, implicit)?;
@@ -619,6 +629,91 @@ fn register_closure(m: &mut Machine, owner: &str, block: Value) -> R<Json> {
     m.state.world_ivars.insert(owner.clone(), fields);
     m.world.request_closures.insert(id, (owner, key));
     Ok(json!({"request_closure": id}))
+}
+
+// Each captured row describes effective visibility relative to its parent.
+// Record all rows on the path, including misses, for incremental relinking.
+fn initialized_names<'a>(m: &'a Machine, target: &str, prefix: &[u8]) -> R<std::collections::BTreeSet<&'a str>> {
+    if !m.world.dispatch_unchanged() {
+        return Err("computed method_defined? needs a stable method table".into());
+    }
+    let mut names = std::collections::BTreeSet::new();
+    let mut hidden = std::collections::BTreeSet::new();
+    let mut owner = target;
+    let mut seen = std::collections::BTreeSet::new();
+    loop {
+        if !seen.insert(owner) { return Err("cyclic method inventory".into()); }
+        let class = m.world.classes.get(owner).ok_or("missing method owner")?;
+        let row = &class["instance_names"];
+        let added = row["add"].as_array().ok_or_else(|| format!("missing initialized method names for {owner}"))?;
+        for name in added {
+            let name = name.as_str().ok_or("invalid method spelling")?;
+            if name.as_bytes().starts_with(prefix) && !hidden.contains(name) {
+                names.insert(name);
+            }
+        }
+        let Some(base) = row["base"].as_str() else { break };
+        for name in row["hide"].as_array().ok_or("missing hidden names")? {
+            hidden.insert(name.as_str().ok_or("invalid hidden name")?);
+        }
+        if class["super"].as_u64().and_then(|id| m.world.names.get(&id)).map(String::as_str) != Some(base) {
+            return Err("initialized superclass changed".into());
+        }
+        owner = base;
+    }
+    Ok(names)
+}
+
+// Discard a spelling only when the immutable pieces rule it out. The
+// budget bounds inspection of shared expression DAGs, never the set of
+// possible names. An unknown fragment can match any remaining bytes.
+fn possible_name(arena: &crate::expr::Expressions, value: &Value, name: &[u8], fuel: &mut u32) -> bool {
+    use crate::expr::{Expr, PureOp};
+    if *fuel == 0 || arena.mutable_string_content(value) { return true; }
+    *fuel -= 1;
+    if let Value::Symbol(symbol) = value { return symbol.as_bytes() == name; }
+    if let Some(bytes) = arena.literal_bytes(value) { return bytes == name; }
+    match arena.ordered_result(value) {
+        Some(Expr::Select { yes, no, .. }) =>
+            possible_name(arena, yes, name, fuel) || possible_name(arena, no, name, fuel),
+        Some(Expr::Copy { value } | Expr::Encoded { value, .. }) =>
+            possible_name(arena, value, name, fuel),
+        Some(Expr::Apply { op: PureOp::StringSymbol, args }) =>
+            possible_name(arena, &args[0], name, fuel),
+        Some(Expr::Apply { op: PureOp::Concat, args }) => {
+            if let Some(left) = arena.literal_bytes(&args[0]) {
+                name.strip_prefix(left.as_slice()).is_some_and(|rest| possible_name(arena, &args[1], rest, fuel))
+            } else if let Some(right) = arena.literal_bytes(&args[1]) {
+                name.strip_suffix(right.as_slice()).is_some_and(|rest| possible_name(arena, &args[0], rest, fuel))
+            } else { true }
+        }
+        _ => true,
+    }
+}
+
+// A visible name is not evidence that its implementation is supported.
+// Only prove membership here. send re-enters ordinary lookup on its actual
+// receiver, with the original spelling, arguments, visibility and block.
+fn computed_method_defined(m: &Machine, target: &str, key: &Value) -> R<Value> {
+    use crate::expr::{Expr, PureOp};
+    let mut arena = m.expressions.borrow_mut();
+    let symbol = matches!(key, Value::Dynamic { types: Types::SYMBOL, .. });
+    let text = match arena.ordered_result(key) {
+        Some(Expr::Apply { op: PureOp::StringSymbol, args }) => &args[0],
+        _ => key,
+    };
+    let prefix = arena.literal_prefix(text);
+    let names = initialized_names(m, target, &prefix)?;
+    // Keep the disjunction as data until a consumer actually needs a
+    // concrete name. The false arm has no positive name fact.
+    let mut result = Value::Bool(false);
+    for name in names.into_iter().rev() {
+        if !possible_name(&arena, key, name.as_bytes(), &mut 64) { continue; }
+        let literal = if symbol { Value::Symbol(name.into()) } else { Value::text(name) };
+        let test = arena.apply(PureOp::Equal, vec![key.clone(), literal], Types::BOOL);
+        result = arena.select(test, Value::Bool(true), result)?;
+    }
+    Ok(result)
 }
 
 pub(crate) fn selector(m: &Machine, value: &Value) -> R<String> {

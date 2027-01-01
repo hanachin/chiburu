@@ -36,6 +36,7 @@ inputs = [
   "# Table\n\n| **Name** | Size |\n| --- | ---: |\n| File | 1 |\n",
   "a[^x]\n\n[^x]: a note", "A &amp; B &#124; &#x1f600;", "a &lt; &#x27; <strong>x</strong>",
   "[foo][x]\n\n[x]: https://example.org \"Title\"", "### heading\n\n**強調**と*斜体*、`コード`。",
+  %Q[{::options html_to_native="true" /}\n\nX <code>&amp;&#x1f600;&bogus;</code> <b>text</b> <a href="x">x</a>],
   "- [ ] example\n- [x] finish\n", "> a\n> b\n", "~~deleted~~", '![bg left Dog](x.png)',
   "[link](https://example.org/?a=1&b=2)", "![unsafe](javascript:alert%281%29)",
   "<script>alert(1)</script>\n\n<img src=x onerror=alert(1)>",

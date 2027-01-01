@@ -14,7 +14,7 @@ pub(crate) enum Stores {
     #[default]
     Empty,
     Fields(Box<Demand>),
-    Collector(u64, Box<Regions>),
+    Collector(std::collections::BTreeMap<u64, Box<Regions>>),
 }
 
 impl Stores {
@@ -45,15 +45,19 @@ impl Stores {
     }
 
     pub(crate) fn collector(&mut self, owner: u64, next: Box<Regions>) -> Result<(), Failure> {
-        match self {
-            Self::Empty => *self = Self::Collector(owner, next),
-            Self::Collector(id, prior) if *id == owner => {
+        if matches!(self, Self::Empty) { *self = Self::Collector(Default::default()); }
+        let Self::Collector(owners) = self else {
+            return Err(Failure::NeedHashPromotion(owner, Some(next)));
+        };
+        if let Some(prior) = owners.get_mut(&owner) {
+            if prior != &next {
                 let Some(merged) = prior.combine_collectors(&next) else {
                     return Err(Failure::NeedHashPromotion(owner, Some(next)));
                 };
                 **prior = merged;
             }
-            _ => return Err(Failure::NeedHashPromotion(owner, Some(next))),
+        } else {
+            owners.insert(owner, next);
         }
         Ok(())
     }
@@ -70,7 +74,11 @@ impl Stores {
                 first.siblings.get_or_insert_with(Default::default);
                 Err(Failure::NeedProjection(*first))
             }
-            Self::Collector(id, contract) => Err(Failure::NeedHashPromotion(id, Some(contract))),
+            Self::Collector(mut owners) if owners.len() == 1 => {
+                let (id, contract) = owners.pop_first().unwrap();
+                Err(Failure::NeedHashPromotion(id, Some(contract)))
+            }
+            Self::Collector(owners) => Err(Failure::NeedHashBatch(owners)),
         }
     }
 }
@@ -116,4 +124,24 @@ mod tests {
         assert!(outer.suspend(single).is_err());
         assert!(!outer.pending());
     }
+}
+
+#[test]
+fn sibling_demands_are_batched_by_logical_owner_regardless_of_visit_order() {
+    use crate::expr::Types;
+    let gather = |requests: [(u64, Types); 3]| {
+        let mut stores = Stores::default();
+        for (id, ty) in requests {
+            let region = Regions::collector(Types::SYMBOL, ty, None).unwrap();
+            stores.collector(id, Box::new(region)).unwrap();
+        }
+        let Err(Failure::NeedHashBatch(batch)) = stores.finish(Ok(())) else { panic!() };
+        batch
+    };
+    let mut requests = [(11, Types::INT), (9, Types::BOOL), (11, Types::BYTES)];
+    let first = gather(requests);
+    requests.reverse();
+    assert_eq!(first, gather(requests));
+    assert_eq!(first[&11].whole.values(Types::HASH), Some(Types::OPTIONAL_BYTES.union(Types::INT)));
+    assert_eq!(first[&9].whole.values(Types::HASH), Some(Types::BOOL.union(Types::NIL)));
 }

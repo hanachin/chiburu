@@ -18,7 +18,7 @@ struct Arm {
 
 fn arm(plan: &Plan, id: NodeId) -> Option<Arm> {
     let Node::IteratorHash { action, next } = plan.get(id) else { return None };
-    let Action::Merge { hash, inputs, allocations } = action.as_ref() else { return None };
+    let Action::Merge { hash, inputs, allocations, replace: false } = action.as_ref() else { return None };
     let [Allocation::Hash { event, types: Types::HASH, pairs, frozen: false }] = allocations.as_slice()
         else { return None };
     let Value::Dynamic { id, types: Types::HASH } = hash else { return None };
@@ -92,6 +92,7 @@ pub(crate) fn share(plan: &mut Plan) -> Result<(), String> {
         drop(arena);
         plan.nodes[id] = Node::IteratorHash { action: Rc::new(Action::Snapshot { event: guard, value: test }), next: first };
         plan.nodes[first.0 as usize] = Node::IteratorHash { action: Rc::new(Action::Merge {
+            replace: false,
             hash: a.hash, inputs, allocations: vec![Allocation::Hash {
                 event: a.event, pairs: vec![], types: Types::HASH, frozen: false,
             }],
@@ -125,6 +126,7 @@ mod tests {
         plan.push(Node::Branch { test: condition, yes: NodeId(2), no: NodeId(3) });
         for (event, hash) in hashes {
             let action = Action::Merge {
+                replace: false,
                 hash, inputs: vec![MergeInput::StoredEntries(item.clone())],
                 allocations: vec![Allocation::Hash { event, types: Types::HASH, pairs: vec![], frozen: false }],
             };

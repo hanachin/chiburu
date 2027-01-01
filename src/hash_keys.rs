@@ -292,6 +292,8 @@ pub(crate) fn send(
     if !track_growth && !dispatch_default && !special_key(key) && !custom(object) {
         return Ok(None);
     }
+    let literal = crate::branch_facts::checked_symbol(m, key)?.map(Value::Symbol);
+    let key = literal.as_ref().unwrap_or(key);
     verify(m, owner, name, implicit)?;
     // These Ruby methods can compare the same key twice. Keep the calls to
     // their predicates, lookups, and fallback blocks in source order.
@@ -392,6 +394,8 @@ fn supported_key(m: &Machine, key: &Value) -> bool {
 }
 
 pub(crate) fn find(m: &mut Machine, receiver: &Value, key: &Value) -> R<Option<usize>> {
+    let literal = crate::branch_facts::symbol(m, key).map(Value::Symbol);
+    let key = literal.as_ref().unwrap_or(key);
     let code = lookup_code(m, receiver, key)?;
     find_with_code(m, receiver, key, code)
 }
@@ -421,7 +425,7 @@ fn find_in_index(
 
 fn find_with_code(m: &mut Machine, receiver: &Value, key: &Value, code: Option<u32>) -> R<Option<usize>> {
     if !supported_key(m, key) {
-        return Err("inline Hash key requires a modeled Ruby value".into());
+        return Err(format!("inline Hash key requires a modeled Ruby value ({:?})", expr::types(key)).into());
     }
     let object = m.state.object_ref(receiver)?.clone();
     if let (Some(index), Some(code)) = (&object.hash_index, code) {
@@ -450,6 +454,8 @@ fn find_with_code(m: &mut Machine, receiver: &Value, key: &Value, code: Option<u
 
 pub(crate) fn insert(m: &mut Machine, receiver: &Value, key: &Value, value: Value) -> R<()> {
     crate::runtime_hashes::mutable(m, receiver)?;
+    let literal = crate::branch_facts::symbol(m, key).map(Value::Symbol);
+    let key = literal.as_ref().unwrap_or(key);
     prepare_insert(m, receiver)?;
     let mut code = lookup_code(m, receiver, key)?;
     let mut pos = find_with_code(m, receiver, key, code)?;

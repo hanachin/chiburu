@@ -105,9 +105,15 @@ The [recursive block check](examples/wani/check_blockquotes.rb) runs Kramdown’
 
 The [definition check](examples/wani/check_definitions.rb) combines footnotes, links, abbreviations and paragraphs. It compares block types, values and children before inline parsing, including definitions nested inside footnotes.
 
+The [element conversion check](examples/wani/check_element_converter.rb) sends empty HTML elements to Kramdown’s converter. It checks the types and order of elements after conversion against CRuby, including aliases, repeated tags and names without a conversion method. For `<code>` elements with text, it also compares the decoded content. For links with multiple text children, it checks the child types and their order after character references expand.
+
+The [character reference check](examples/wani/check_entities.rb) compares every named Kramdown entity and a sample of numeric references with CRuby. It checks the code point, the decoded character and whether a lookup by that number returns the same object.
+
 ```sh
 ruby examples/wani/check_blockquotes.rb --html /path/to/wani/lib /path/to/kramdown/lib /path/to/kramdown-parser-gfm/lib /path/to/rexml/lib /path/to/rouge/lib
 ruby examples/wani/check_definitions.rb /path/to/kramdown/lib /path/to/rexml/lib
+ruby examples/wani/check_element_converter.rb /path/to/kramdown/lib /path/to/rexml/lib
+ruby examples/wani/check_entities.rb /path/to/kramdown/lib /path/to/rexml/lib
 ```
 
 Serve `app.mjs` and `app.wasm` from `examples/wani/build/app/static/release/` together. Call the function from a browser ES module.

@@ -156,6 +156,8 @@ pub struct State {
     pub heap: im_rc::HashMap<u64, Rc<Instance>>,
     #[serde(default)]
     pub runtime_arrays: im_rc::HashMap<u64, Value>,
+    #[serde(skip)]
+    pub(crate) array_contents: crate::array_contents::Contents,
     #[serde(default)]
     pub runtime_hashes: im_rc::HashMap<u64, Value>,
     pub next_id: u64,

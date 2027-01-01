@@ -231,6 +231,13 @@ fn pack(
                 for value in items.by_ref().take(repeat(count)) {
                     let value = m.resolve(&value);
                     if !pack_operand(&value, Types::INT)? { return Ok(None); }
+                    if matches!(spec, Spec::Unicode(_)) && matches!(value, Value::Dynamic { .. }) {
+                        match runtime_character(m, value, true, "pack(U): value out of range")? {
+                            std::ops::ControlFlow::Break(step) => return Ok(Some(step)),
+                            std::ops::ControlFlow::Continue(piece) => pieces.push(piece),
+                        }
+                        continue;
+                    }
                     let number = value.small().map_err(|_| "pack requires a known bounded Integer")?;
                     let bytes = if matches!(spec, Spec::Unicode(_)) {
                         binary_literals::encode_unicode(number)?
@@ -262,6 +269,42 @@ fn pack(
         return crate::arrays::returning_with_action(m, saved, destination, Some(action));
     }
     returning(m, result, destination)
+}
+
+pub(crate) fn runtime_character(
+    m: &Machine, mut cp: Value, unicode: bool, error: &str,
+) -> Result<std::ops::ControlFlow<Step, Value>, Failure> {
+    use std::ops::ControlFlow::{Break, Continue};
+    if let Break(step) = crate::decimal_integer::exact_values(m, std::slice::from_mut(&mut cp))? {
+        return Ok(Break(step));
+    }
+    let limit = if unicode { 0x10ffff } else { 255 };
+    let mut arena = m.expressions.borrow_mut();
+    let (low, high) = arena.integer_interval(&cp, 64).ok_or("character needs a represented Integer")?;
+    if low < i128::from(i64::MIN) || high > i128::from(i64::MAX) {
+        return Err("character exceeds the represented Integer range".into());
+    }
+    if low < 0 || high > i128::from(limit) {
+        let min = arena.apply(PureOp::GreaterEqual, vec![cp.clone(), Value::int(0)], Types::BOOL);
+        let max = arena.apply(PureOp::LessEqual, vec![cp.clone(), Value::int(limit)], Types::BOOL);
+        let test = arena.select(min, max, Value::Bool(false))?;
+        drop(arena);
+        match branch_facts::known(m, &test) {
+            Some(false) => return Err(binary_literals::error("RangeError", error)),
+            None => return Ok(Break(Step::Refine { value: test, nil_test: false })),
+            Some(true) => {}
+        }
+        arena = m.expressions.borrow_mut();
+    }
+    // Match the tag of the literal path. Neither a raw byte nor a
+    // surrogate code point establishes that the bytes are valid UTF-8.
+    let result = if unicode {
+        arena.apply(PureOp::PackUnicode, vec![cp], Types::BYTES)
+    } else {
+        let byte = arena.apply(PureOp::PackInteger { width: 1, big: false }, vec![cp], Types::BYTES);
+        arena.encoded(byte, Encoding::Utf8, Types::BYTES)
+    };
+    Ok(Continue(result))
 }
 
 fn pack_operand(value: &Value, expected: Types) -> Result<bool, Failure> {

@@ -109,6 +109,45 @@
  (i32.store offset=8 (local.get $array)(local.get $tail))
  (call $array_item (local.get $source)(i32.const 0)))
 
+;; Detach once from copies made before map!. The dense scratch vector
+;; becomes an index of private stack cells. A store through this index is
+;; immediately visible to aliases, even on the last trip before a raise.
+(func $runtime_shared_array_edit_slots (param $array i32)(result i32)
+ (local $cells i32)(local $stack i32)(local $i i32)
+ (local.set $cells (call $array_dense (call $runtime_shared_array_stack (local.get $array))))
+ (local.set $stack (call $stack_empty))
+ (block $done (loop $copy
+  (br_if $done (i32.eq (local.get $i)(i32.load offset=4 (local.get $cells))))
+  (local.set $stack (call $stack_push (local.get $stack)
+   (call $array_item (local.get $cells)(local.get $i))))
+  (call $array_put (local.get $cells)(local.get $i)(local.get $stack))
+  (local.set $i (i32.add (local.get $i)(i32.const 1)))
+  (br $copy)))
+ (i32.store offset=8 (local.get $array)(local.get $stack))
+ (local.get $cells))
+
+;; A filter overwrites the prefix during iteration. On a break or
+;; exception the item whose block did not return and the entire suffix
+;; follow that prefix. Normal completion only trims the stack.
+(func $runtime_shared_array_finish_filter (param $array i32)(param $read i32)(param $kept i32)
+ (local $stack i32)(local $items i32)(local $count i32)
+ (if (i32.eq (local.get $kept)(local.get $read))(then (return)))
+ (local.set $stack (call $runtime_shared_array_stack (local.get $array)))
+ (local.set $count (i32.load offset=4 (local.get $stack)))
+ (if (i32.lt_u (local.get $read)(local.get $count))
+  (then (local.set $items (call $array_dense (local.get $stack)))))
+ (loop $trim
+  (local.set $stack (call $stack_pop (local.get $stack)))
+  (br_if $trim (i32.gt_u (i32.load offset=4 (local.get $stack))(local.get $kept))))
+ (block $done (loop $suffix
+  (br_if $done (i32.ge_u (local.get $read)(local.get $count)))
+  (local.set $stack (call $stack_push (local.get $stack)
+   (call $array_item (local.get $items)(local.get $read))))
+  (local.set $read (i32.add (local.get $read)(i32.const 1)))
+  (br $suffix)))
+ (i32.store offset=8 (local.get $array)(local.get $stack))
+ (i32.store offset=4 (local.get $array)(i32.load offset=4 (local.get $stack))))
+
 ;; Replace one slot while retaining the shared header and the prior stack.
 (func $runtime_shared_array_set (param $array i32)(param $index i32)(param $item i32)
  (local $stack i32)(local $previous i32)(local $suffix i32)
@@ -158,4 +197,36 @@
   (br $copy_next)))
  (i32.store offset=8 (local.get $array)(local.get $stack))
  (i32.store offset=4 (local.get $array)(i32.load offset=4 (local.get $stack)))
+ (local.get $array))
+
+;; A one-level expansion of proven Array and scalar leaves. Publish only
+;; after the walk: a dup may still retain the old stack. An empty child
+;; counts as a change even when no element is appended for it.
+(func $runtime_shared_array_flatten (param $array i32)(result i32)
+ (local $source i32)(local $out i32)(local $i i32)(local $j i32)
+ (local $item i32)(local $child i32)(local $changed i32)
+ (local.set $source (call $array_dense (local.get $array)))
+ (local.set $out (call $stack_empty))
+ (block $done (loop $walk
+  (br_if $done (i32.eq (local.get $i)(i32.load offset=4 (local.get $source))))
+  (local.set $item (call $array_item (local.get $source)(local.get $i)))
+  ;; Instance rows have private dense storage. Only an actual shared
+  ;; Array header, including the empty Array, is eligible for expansion.
+  (if (i32.eq (i32.load8_u (local.get $item))(i32.const 8))
+   (then
+    (local.set $changed (i32.const 1))
+    (local.set $child (call $array_dense (local.get $item)))
+    (local.set $j (i32.const 0))
+    (block $next (loop $append
+     (br_if $next (i32.eq (local.get $j)(i32.load offset=4 (local.get $child))))
+     (local.set $out (call $stack_push (local.get $out)(call $array_item (local.get $child)(local.get $j))))
+     (local.set $j (i32.add (local.get $j)(i32.const 1)))
+     (br $append))))
+   (else (local.set $out (call $stack_push (local.get $out)(local.get $item)))))
+  (local.set $i (i32.add (local.get $i)(i32.const 1)))
+  (br $walk)))
+ (if (i32.eqz (local.get $changed))(then (return (i32.const 0))))
+ (i32.store8 (local.get $array)(i32.const 8))
+ (i32.store offset=8 (local.get $array)(local.get $out))
+ (i32.store offset=4 (local.get $array)(i32.load offset=4 (local.get $out)))
  (local.get $array))

@@ -217,7 +217,7 @@ impl<'a> Scan<'a> {
             | Action::FreezeString { value: target, .. } | Action::FreezeCollection { value: target }
             | Action::Clear { hash: target } | Action::Delete { hash: target, .. } | Action::ShiftHash { hash: target, .. }
             | Action::PopArray { array: target, .. } | Action::ShiftArray { array: target, .. }
-            | Action::CompactArray { array: target, .. } | Action::DeleteBinding { binding: target, .. }
+            | Action::EditArray { array: target, .. } | Action::DeleteBinding { binding: target, .. }
             | Action::Snapshot { value: target, .. } => self.value(target),
             Action::WriteBinding { binding, value, tag, allocations } => {
                 self.values([binding, value]);
@@ -229,7 +229,7 @@ impl<'a> Scan<'a> {
                 self.values([target, value]);
                 self.allocations(allocations);
             }
-            Action::Merge { hash, inputs, allocations } => {
+            Action::Merge { hash, inputs, allocations, .. } => {
                 self.value(hash);
                 self.allocations(allocations);
                 for input in inputs {
@@ -244,6 +244,7 @@ impl<'a> Scan<'a> {
                 self.value(row);
                 self.value(value);
             }
+            Action::ClearArray { array } => { self.value(array); }
             Action::ConcatArray { array, source } => { self.value(array); self.value(source); }
             Action::PushArray { array, items, allocations } => {
                 self.value(array);
@@ -330,7 +331,7 @@ mod tests {
         let (_, saved) = formal(&plan);
         let iteration = ArrayEach {
             array: Value::Local(12), hash_input: false, shared_array_input: false,
-            reverse: false, map_in_place: false, indexed: false, input_start: None, hash: None,
+            reverse: false, in_place: None, indexed: false, input_start: None, hash: None,
             collect: false, shared_output: false, parameter, root: NodeId(0),
             nodes: vec![EachNode::Stop { index: 0, value: Some(saved.clone()), append: None, cursor: None }],
         };

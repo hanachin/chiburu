@@ -121,6 +121,7 @@ mod rack_multipart;
 mod rack_query;
 mod runtime_hashes;
 
+mod array_contents;
 mod array_edits;
 mod array_slices;
 mod array_symbol;

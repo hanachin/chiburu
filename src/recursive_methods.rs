@@ -213,7 +213,7 @@ pub(crate) struct Function {
     assignment: Option<crate::assignment_prefix::Prefix>,
     string_producer: bool,
     value_producer: bool,
-    throw_targets: BTreeSet<Rc<str>>,
+    transfer_targets: crate::native_transfers::Targets,
     pub entry: Option<String>,
     kinds: Vec<Kind>,
     active_exception: Option<usize>,
@@ -311,6 +311,14 @@ pub(crate) struct RestartCache {
 }
 
 impl RestartCache {
+    pub(crate) fn change_headers(&mut self) {
+        self.entry = None;
+        self.declined_outlines.clear();
+        self.outline_work.clear();
+        self.declined_borrowed_writes.clear();
+        self.observed_exception_arguments.clear();
+    }
+
     pub(crate) fn advance_pass(&mut self, profile: &crate::analysis_profile::Run) {
         self.groups.advance(profile);
         self.transitions.advance();
@@ -351,7 +359,7 @@ struct RestartEntry {
     receiver: Value,
     kinds: Vec<Kind>,
     excluded_objects: im_rc::HashSet<Value>,
-    throw_targets: BTreeSet<Rc<str>>,
+    transfer_targets: crate::native_transfers::Targets,
     limits: (u64, usize),
     nested_arrays: bool,
     heap: heap_strings::Facts,
@@ -388,7 +396,7 @@ impl RestartEntry {
             receiver: function.receiver.clone(),
             kinds: function.kinds.clone(),
             excluded_objects: function.excluded_objects.clone(),
-            throw_targets: function.throw_targets.clone(),
+            transfer_targets: function.transfer_targets.clone(),
             limits: (caller.node_budget, caller.branch_budget),
             nested_arrays: caller.nested_shared_arrays,
             heap: caller.heap_strings.borrow().clone(),
@@ -421,7 +429,7 @@ impl RestartEntry {
             || function.string_producer || function.value_producer || function.assignment.is_some() || function.receiver_kind.is_some()
             || self.entry != function.entry || self.receiver != function.receiver
             || self.kinds != function.kinds || self.excluded_objects != function.excluded_objects
-            || self.throw_targets != function.throw_targets
+            || self.transfer_targets != function.transfer_targets
             || self.before != *caller.expressions.borrow()
         {
             return false;
@@ -654,7 +662,7 @@ pub(crate) struct RejectedProjection {
     assignment: Option<crate::assignment_prefix::Prefix>,
     string_producer: bool,
     value_producer: bool,
-    throw_targets: BTreeSet<Rc<str>>,
+    transfer_targets: crate::native_transfers::Targets,
     arguments: Vec<Kind>,
     active_exception: Option<usize>,
     distinct_exception_roots: bool,
@@ -819,7 +827,7 @@ pub(crate) struct Frame {
     pub(crate) environment_learning: Option<Rc<RefCell<request_environment::DemandBatch>>>,
     pub(crate) string_producer: bool,
     pub(crate) value_producer: bool,
-    pub(crate) throw_targets: BTreeSet<Rc<str>>,
+    pub(crate) transfer_targets: crate::native_transfers::Targets,
     pub(crate) assignment: Option<(crate::assignment_prefix::Prefix, Value)>,
 }
 
@@ -937,7 +945,7 @@ pub(crate) fn observed_exception_arguments(registry: &Registry) -> ExceptionGrou
                 || wide.source_arity != narrow.source_arity || wide.kinds.len() != narrow.kinds.len()
                 || wide.receiver_kind != narrow.receiver_kind || wide.active_exception != narrow.active_exception
                 || wide.distinct_exception_roots != narrow.distinct_exception_roots
-                || wide.ambient_independent != narrow.ambient_independent || wide.throw_targets != narrow.throw_targets
+                || wide.ambient_independent != narrow.ambient_independent || wide.transfer_targets != narrow.transfer_targets
                 || !narrow.excluded_objects.is_subset(&wide.excluded_objects)
             {
                 continue;
@@ -2089,7 +2097,9 @@ fn queued_tree_call(m: &Machine, call: &Call) -> bool {
 }
 
 pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>, Failure> {
-    if m.world.request_dispatch_changed {
+    // An inlined call sees the current Array contracts. A separately
+    // specialized body would start from the older field schema.
+    if m.world.request_dispatch_changed || !m.state.array_contents.is_empty() {
         return Ok(None);
     }
     // A helper borrowing the recursive caller's projected arguments must
@@ -2606,7 +2616,7 @@ fn invoke_with_encoding(
     let assignment = match &target { Target::Assignment(prefix, ..) => Some(*prefix), _ => None };
     let string_producer = matches!(target, Target::StringProducer(..)) || assignment.is_some();
     let value_producer = matches!(target, Target::ValueProducer(..));
-    let throw_targets = crate::native_transfers::targets(m);
+    let transfer_targets = crate::native_transfers::targets(m);
     let implicit_environment = matches!(&target, Target::ProjectedEnvironment(p, ..) if p.environment_argument);
     let source_arity = if projected_environment && !implicit_environment { call.args.len() } else { 0 };
     let mut environment_inputs = Vec::new();
@@ -2702,9 +2712,11 @@ fn invoke_with_encoding(
             let (kind, argument, allocate) = argument(m, value, projected_environment.then_some((call.rid, index)))?;
             heap_strings::store(m, Slot::Argument(call.rid, index), &argument);
             // The native parameter uses the original runtime String header.
-            // A checked retag needs that identity even when the input encoding is known.
+            // Appending a non-ASCII suffix can change the encoding of an
+            // ASCII prefix just as force_encoding can. Both operations need
+            // a borrowed header, including across recursive calls.
             let uses_retag = m.records.get(&call.rid).is_some_and(|record|
-                record.symbols.iter().any(|symbol| symbol == "force_encoding"));
+                record.symbols.iter().any(|symbol| matches!(symbol.as_str(), "force_encoding" | "<<" | "concat")));
             let kind = match kind {
                 Kind::Bytes { types, .. } | Kind::BytesWithRuntimeEncoding { types, .. }
                     if recursive && !m.pure_array_callback && uses_retag
@@ -2743,7 +2755,7 @@ fn invoke_with_encoding(
     let sample = if let Some(p) = projection.as_mut().filter(|_| projected_environment && receiver_kind.is_none()) {
         input_sets::Sample::prepare(m, call, p, &mut field_arguments, &fresh, &mut kinds, &args,
             &environment_inputs, active_exception, distinct_exception_roots,
-            !exception_arguments || ambient_independent, &throw_targets)?
+            !exception_arguments || ambient_independent, &transfer_targets)?
     } else { None };
     let field_inputs = args.len()..args.len() + field_arguments.len();
     let mut incoming_cases = None;
@@ -2866,7 +2878,7 @@ fn invoke_with_encoding(
             && f.assignment == assignment
             && f.string_producer == string_producer
             && f.value_producer == value_producer
-            && f.throw_targets == throw_targets
+            && f.transfer_targets == transfer_targets
             && (receiver_kind.is_some() || projection.is_some() || f.receiver == call.receiver)
             && f.active_exception == active_exception
             && f.distinct_exception_roots == distinct_exception_roots
@@ -2965,7 +2977,7 @@ fn invoke_with_encoding(
                     "projection_matches": f.projection == projection,
                     "inherited_matches": f.active_exception == active_exception,
                     "ambient_matches": f.ambient_independent == ambient_independent,
-                    "throw_matches": f.throw_targets == throw_targets,
+                    "throw_matches": f.transfer_targets == transfer_targets,
                     "changed_arguments": f.kinds.iter().zip(&kinds).enumerate()
                         .filter_map(|(index, (old, new))| (old != new).then_some(index)).collect::<Vec<_>>(),
                     "inputs_match": f.environment_inputs == environment_inputs,
@@ -3000,7 +3012,7 @@ fn invoke_with_encoding(
                 assignment,
                 string_producer,
                 value_producer,
-                throw_targets: throw_targets.clone(),
+                transfer_targets: transfer_targets.clone(),
                 arguments: kinds.clone(),
                 active_exception,
                 distinct_exception_roots,
@@ -3099,7 +3111,7 @@ fn invoke_with_encoding(
             assignment,
             string_producer,
             value_producer,
-            throw_targets,
+            transfer_targets,
             entry: call.entry.clone(),
             kinds,
             active_exception,
@@ -3132,7 +3144,7 @@ fn invoke_with_encoding(
     };
     if needs_build && !attempt.as_ref().is_some_and(|(_, start, _)| retry::restore(m, id, *start)) {
         if let Err(error) = build(m, id) {
-            if matches!(error, Failure::NeedTreePromotion(..) | Failure::NeedArrayPromotion(_) | Failure::NeedLoopInputs(_) | Failure::NeedHashPromotion(..)) {
+            if matches!(error, Failure::NeedTreePromotion(..) | Failure::NeedArrayPromotion(_) | Failure::NeedLoopInputs(_) | Failure::NeedHashPromotion(..) | Failure::NeedHashBatch(_) | Failure::NeedHashCopyDomain(_)) {
                 // The enclosing loop may retry with a broader layout without
                 // restarting this pass. Discard the unfinished call graph.
                 m.recursive_methods.borrow_mut().functions.truncate(id);
@@ -3700,13 +3712,29 @@ fn build(caller: &mut Machine, first: usize) -> Result<(), Failure> {
         caller.restart_admission_reads = Some(Rc::new(RefCell::new(BTreeSet::from([record]))));
         caller.restart_array_domain_read = Some(Rc::new(std::cell::Cell::new(false)));
     }
+    // Even an ordinary AOT build (no source edit or autoload session)
+    // needs negative reads to tell an unrelated widening from a changed
+    // input. Nested bodies forward their reads into the enclosing solve.
+    let tracking = extension.is_none() && (local.is_some() || checkpoint.is_some());
+    if tracking { crate::load_hints::inputs::start(record, first); }
     let was_solving = std::mem::replace(&mut caller.recursive_methods.borrow_mut().solving, true);
     let result = solve(caller, first, reuse);
     caller.recursive_methods.borrow_mut().solving = was_solving;
     let charged = caller.recursive_methods.borrow().visits.saturating_sub(visits);
     let array_domain = caller.restart_array_domain_read.as_ref().is_some_and(|read| read.get());
     let forward = extension.is_some() || local.is_some();
-    let source = if local.is_some() && extension.is_some() { crate::load_hints::inputs::current() } else { None };
+    let retain = checkpoint.is_some() && result.is_ok() && charged >= restart::MIN_VISITS;
+    let source = if tracking {
+        Some(crate::load_hints::inputs::finish())
+    } else if extension.is_some() && (local.is_some() || retain) {
+        crate::load_hints::inputs::current()
+    } else { None };
+    let representations = source.as_ref().filter(|s| retain && !s.opaque).map(|s| {
+        let mut queries = crate::load_hints::inputs::Inputs::default();
+        queries.objects.clone_from(&s.objects);
+        queries.representations.clone_from(&s.representations);
+        Rc::new(queries)
+    });
     if let Some(extension) = extension {
         extension.end(caller, charged, result.is_ok());
     }
@@ -3722,7 +3750,9 @@ fn build(caller: &mut Machine, first: usize) -> Result<(), Failure> {
         capture.finish(caller, charged, result.is_ok(), source);
     }
     if let Some((cache, input)) = groups.zip(checkpoint).filter(|_| result.is_ok()) {
-        let decision = cache.borrow_mut().groups.store(caller, input, charged, restart::Reads::recorded(caller));
+        let mut reads = restart::Reads::recorded(caller);
+        reads.representations = representations;
+        let decision = cache.borrow_mut().groups.store(caller, input, charged, reads);
         caller.profile_run.restart_build(record, decision, charged);
     } else if let Some(reason) = ineligible {
         if charged >= restart::MIN_VISITS || !matches!(reason, "nested solve" | "outside analysis entry") {
@@ -3914,10 +3944,19 @@ fn solve(caller: &mut Machine, first: usize, reuse: bool) -> Result<(), Failure>
         }
         if !work.advance() {
             let mut registry = caller.recursive_methods.borrow_mut();
+            // Array slots precede the optional exception-store tag and trace.
+            // Their indices are already final, even for a self-recursive call.
+            let mut array_writes = plans.iter().map(|(&id, body)| {
+                let writes = crate::argument_writes::Writes::from_body(&body.plan,
+                    &registry.functions[id].parameters, body.entry_expression, crate::argument_writes::Family::Array);
+                (id, writes)
+            }).collect::<BTreeMap<_, _>>();
             // Check the converged group together. A missing external body
             // still refuses admission, and no body is published on failure.
             for (&id, body) in &plans {
                 let function = &registry.functions[id];
+                crate::effect_properties::check_recursive_walks(&body.plan, &registry.functions, &array_writes)
+                    .map_err(|reason| format!("shared Array callback may modify its source Array ({reason})"))?;
                 let literal = function.kinds[..function.source_arity].iter()
                     .any(|kind| matches!(kind, Kind::LiteralBytes { .. }));
                 // A field String passed alongside a writable collector is
@@ -3980,7 +4019,7 @@ fn solve(caller: &mut Machine, first: usize, reuse: bool) -> Result<(), Failure>
                 function.returns_by_input.take();
                 function.hash_writes = crate::argument_writes::Writes::from_body(&plan, &function.parameters, entry_expression, crate::argument_writes::Family::Hash);
                 function.hash_insertions = crate::hash_read_facts::Insertions::from_body(&plan, entry_expression);
-                function.array_writes = crate::argument_writes::Writes::from_body(&plan, &function.parameters, entry_expression, crate::argument_writes::Family::Array);
+                function.array_writes = array_writes.remove(&id).expect("converged Array write summary");
                 function.cell_writes = crate::argument_writes::Writes::from_body(&plan, &function.parameters, entry_expression, crate::argument_writes::Family::Cell);
                 function.postconditions = crate::native_postconditions::Writes::collect(&plan, &function.parameters);
                 let body = crate::sealed_body::publish(plan);
@@ -4154,7 +4193,7 @@ fn analyze_body(
         environment_learning: environment_learning.clone(),
         string_producer: f.string_producer,
         value_producer: f.value_producer,
-        throw_targets: f.throw_targets.clone(),
+        transfer_targets: f.transfer_targets.clone(),
         assignment: f.assignment.map(|prefix| (prefix, receiver.clone())),
     });
     let keywords = if let Some(projection) = &f.projection {
@@ -4594,7 +4633,7 @@ fn writes_receiver(plan: &Plan, receiver: &Value) -> bool {
         Action::Write { hash, .. } | Action::Delete { hash, .. } | Action::ShiftHash { hash, .. }
         | Action::Clear { hash } | Action::Merge { hash, .. }
         | Action::FreezeCollection { value: hash } => hash == receiver,
-        Action::CompactArray { array, .. } | Action::ConcatArray { array, .. } => array == receiver,
+        Action::EditArray { array, .. } | Action::ClearArray { array } | Action::ConcatArray { array, .. } => array == receiver,
         Action::NativeCall { receiver: Some(_), writes_receiver: true, args, .. } =>
             args.first() == Some(receiver),
         _ => false,
@@ -4620,6 +4659,12 @@ pub(crate) fn finish(
     mut m: Machine,
     mut completion: Completion,
 ) -> Result<(), Failure> {
+    if !m.state.array_contents.is_empty() {
+        if !matches!(completion, Completion::Raise(_)) || !crate::native_transfers::raises_terminate(&m) {
+            return Err("native return exposes a changed Array element contract".into());
+        }
+        m.state.array_contents = Default::default();
+    }
     if !m.effects.is_empty() {
         return Err("recursive call has unrepresented effects".into());
     }
@@ -4976,7 +5021,7 @@ mod tests {
             first_expression: m.expressions.borrow().nodes.len(),
             exception_arrays: vec![], projection: None, environment: false,
             tree_learning: None, environment_learning: None, string_producer: false, value_producer: false,
-            throw_targets: Default::default(), assignment: None,
+            transfer_targets: Default::default(), assignment: None,
         });
         assert!(native_write_target(&m, &receiver).is_ok());
         assert!(native_write_target(&m, &older).is_err());
@@ -5007,7 +5052,7 @@ mod tests {
             distinct_exception_roots: false, trace: Value::Nil, first_local: 0, first_expression: 0,
             exception_arrays: vec![], projection: Some((formal, projection)), environment: false,
             tree_learning: None, environment_learning: None, string_producer: false, value_producer: false,
-            throw_targets: Default::default(), assignment: None,
+            transfer_targets: Default::default(), assignment: None,
         });
         for (key, expected) in [(Value::text("ab"), true), (Value::Nil, false)] {
             let reads = crate::state::snapshot::Reads::default();
@@ -5040,7 +5085,7 @@ mod tests {
             distinct_exception_roots: false, trace: Value::Nil, first_local: 0, first_expression: 0,
             exception_arrays: vec![], projection: Some((formal, projection)), environment: false,
             tree_learning: None, environment_learning: None, string_producer: false, value_producer: false,
-            throw_targets: Default::default(), assignment: None,
+            transfer_targets: Default::default(), assignment: None,
         });
 
         // Observe on the probe's heap, then bind the same access log to
