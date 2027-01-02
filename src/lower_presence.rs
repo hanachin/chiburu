@@ -95,9 +95,7 @@ impl Facts {
                     // There may be several non-nil classes, including both
                     // Boolean tags. Only replace an unambiguous class test.
                     let types = expr::types(value)?;
-                    let classes = expr::CLASS_DOMAINS.iter().filter(|(kind, _, _)| {
-                        *kind != Types::NIL && types.contains(*kind)
-                    }).fold(0, |bits, (_, bit, _)| bits | bit);
+                    let classes = types.tag_mask() & !Types::NIL.tag_mask();
                     if classes == 0 || classes & accepted != 0 && classes & !accepted != 0 {
                         return None;
                     }

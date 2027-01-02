@@ -76,10 +76,13 @@ pub(crate) fn mapped_items(m: &Machine, value: &Value) -> Option<Types> {
     {
         return Some(Types::INT);
     }
+    let immediate = Types::INT.union(Types::BOOL).union(Types::NIL).union(Types::SYMBOL);
+    if let Expr::EachArray { shared: false, element, .. } = &arena.nodes[id.0 as usize] {
+        return (element.0 != 0 && element.subset(immediate)).then_some(*element);
+    }
     let Expr::Iterate { mode: expr::Iteration::Map | expr::Iteration::MapPrefix | expr::Iteration::MapLive(_),
         guard: None, body, array, parameter } = &arena.nodes[id.0 as usize] else { return None; };
     let items = crate::runtime_hashes::type_with_symbol(body)?;
-    let immediate = Types::INT.union(Types::BOOL).union(Types::NIL).union(Types::SYMBOL);
     if items.subset(immediate) { return Some(items); }
     if !items.subset(immediate.union(Types::BYTES)) || arena.split_result(array).is_none() {
         return None;

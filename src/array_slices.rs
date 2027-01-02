@@ -207,6 +207,51 @@ fn window(m: &Machine, array: &Value, start: Value, count: Value, nullable: bool
     m.expressions.borrow_mut().fresh(Expr::ArrayWindow { array: array.clone(), start, count: count.into() }, types)
 }
 
+/// Multiple assignment makes a fresh Array even if the prefix exhausted
+/// the input. A short suffix is filled left to right, then padded with nil.
+pub(crate) fn rest_assignment(
+    m: &Machine, input: &Value, pre: usize, post: usize,
+) -> Result<(Value, Vec<Value>, Option<crate::runtime_hashes::Action>), Failure> {
+    let shared = crate::runtime_hashes::shared_array(m, input);
+    let array = shared.as_ref().or_else(|| match input {
+        Value::Local(id) => m.state.runtime_arrays.get(id),
+        _ => None,
+    }).unwrap_or(input);
+    let Some((items, _)) = m.expressions.borrow().element(array) else {
+        return Err("rest destructuring needs a known Array layout".into());
+    };
+    if expr::types(array) != Some(Types::ARRAY) || !items.subset(Types(15))
+        || shared.is_some() && (post != 0 || !m.building_graph() || m.pure_array_callback)
+    {
+        return Err("rest destructuring needs a known Array layout".into());
+    }
+    let size = length(m, array);
+    let prefix = Value::int(pre as i64);
+    let enough = op(m, PureOp::GreaterEqual, size.clone(), prefix.clone(), Types::BOOL);
+    let start = m.expressions.borrow_mut().select(enough, prefix, size.clone())?;
+    let available = op(m, PureOp::Subtract, size, start.clone(), Types::INT);
+    let count = if post == 0 { available } else {
+        let rest = op(m, PureOp::Subtract, available, Value::int(post as i64), Types::INT);
+        let positive = nonnegative(m, &rest);
+        m.expressions.borrow_mut().select(positive, rest, Value::int(0))?
+    };
+    let rest = window(m, array, start.clone(), count.clone(), false);
+    if shared.is_some() {
+        // Copy the slots now, before a later instruction can mutate an alias.
+        let (copy, read) = crate::predicate_values::snapshot(m, rest)?;
+        return Ok((copy, vec![], Some(read)));
+    }
+    let mut suffix = Vec::with_capacity(post);
+    if post > 0 {
+        let end = op(m, PureOp::Add, start, count, Types::INT);
+        for offset in 0..post {
+            let index = op(m, PureOp::Add, end.clone(), Value::int(offset as i64), Types::INT);
+            suffix.push(op(m, PureOp::ArrayAt, array.clone(), index, items.union(Types::NIL)));
+        }
+    }
+    Ok((rest, suffix, None))
+}
+
 fn update(
     m: &mut Machine,
     array: &Value,

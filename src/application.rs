@@ -825,6 +825,7 @@ fn analyze_passes(
     // Allow shared Strings to carry their runtime encoding from the first
     // pass. Otherwise the first encoding demand restarts the whole entry.
     let mut shared_string_retags = initial_string_retags;
+    let mut pin_string_copies = false;
     let mut shared_collection_freeze = false;
     let mut value_producers = true;
     let mut environment_projections = true;
@@ -914,7 +915,7 @@ fn analyze_passes(
             .then(crate::method_resume::Discovery::default);
         total_work.begin("admission");
         let mut result = analyze_entry(
-            pass_policy, total_work, pass_profile, &prepared_source, contracts.clone(), receiver.clone(), rack_binary, nested_shared_arrays, shared_string_writes, shared_string_retags, row_encodings, shared_collection_freeze,
+            pass_policy, total_work, pass_profile, &prepared_source, contracts.clone(), receiver.clone(), rack_binary, nested_shared_arrays, shared_string_writes, shared_string_retags, pin_string_copies, row_encodings, shared_collection_freeze,
             std::rc::Rc::new(native_methods.clone()), admission.clone(), heap_strings.clone(), reuse.clone(), value_producers, environment_projections, resume.clone(), &mut log,
         );
         if crate::load_hints::pending() { return Err("capture interrupted".into()); }
@@ -962,8 +963,9 @@ fn analyze_passes(
                 shared_string_writes = true;
                 true
             }
-            Err(Failure::NeedSharedStringRetags) if !shared_string_retags => {
+            Err(Failure::NeedSharedStringRetags) if !pin_string_copies => {
                 shared_string_retags = true;
+                pin_string_copies = true;
                 true
             }
             Err(Failure::NeedSharedCollectionFreeze) if !shared_collection_freeze => {
@@ -991,6 +993,7 @@ fn analyze_passes(
                 }
             }
             Err(Failure::NeedSharedSavedArray(id)) => admission.borrow_mut().shared_saved_arrays.insert(*id),
+            Err(Failure::NeedSharedSavedCollections(headers)) => headers.install(&mut admission.borrow_mut()),
             Err(Failure::NeedNativeBoundary(rid)) => {
                 let first = native_methods.is_empty();
                 let changed = world.records.contains_key(rid) && native_methods.insert(*rid);
@@ -1087,7 +1090,7 @@ fn analyze_passes(
             crate::load_hints::remember(&admission.borrow(), &native_methods, nested_shared_arrays);
             let next = rounds.next(pass as usize, false, || (
                 AdmissionState(admission.borrow().clone()), native_methods.clone(),
-                [nested_shared_arrays, shared_string_writes, shared_string_retags, shared_collection_freeze,
+                [nested_shared_arrays, shared_string_writes, shared_string_retags, pin_string_copies, shared_collection_freeze,
                  value_producers, environment_projections, reuse_restart],
             ));
             if let Err(reason) = next {
@@ -1138,7 +1141,7 @@ fn analyze_passes(
                     let candidate = crate::analysis_log::phase(reporter, phase, || analyze_entry(
                         replay_policy, total_work, profiles.for_pass(pass, phase),
                         &prepared_source, contracts.clone(), receiver.clone(), rack_binary, nested_shared_arrays,
-                        shared_string_writes, shared_string_retags, row_encodings, shared_collection_freeze,
+                        shared_string_writes, shared_string_retags, pin_string_copies, row_encodings, shared_collection_freeze,
                         Rc::new(native_methods.clone()), replay.clone(), narrowed.clone(), reuse.clone(),
                         value_producers, environment_projections, None, &mut None,
                     ));
@@ -1175,7 +1178,7 @@ fn analyze_entry(
     rack_binary: bool,
     nested_shared_arrays: bool,
     shared_string_writes: bool,
-    shared_string_retags: bool, row_encodings: bool,
+    shared_string_retags: bool, pin_string_copies: bool, row_encodings: bool,
     shared_collection_freeze: bool,
     native_methods: std::rc::Rc<std::collections::BTreeSet<u64>>,
     admission: std::rc::Rc<std::cell::RefCell<crate::native_admission::Pass>>,
@@ -1192,13 +1195,14 @@ fn analyze_entry(
     m.method_resume = method_resume;
     m.expressions.borrow_mut().shared_string_writes = shared_string_writes;
     m.expressions.borrow_mut().shared_string_retags = shared_string_retags;
+    m.expressions.borrow_mut().pin_string_copies = pin_string_copies;
     m.expressions.borrow_mut().row_encodings = row_encodings;
     m.expressions.borrow_mut().shared_collection_freeze = shared_collection_freeze;
     m.discovered_native_methods = native_methods;
     m.expressions.borrow_mut().binding_error_shapes = admission.borrow().binding_error_shapes.clone();
     m.native_admission = admission.clone();
     m.heap_strings = heap_strings.clone();
-    crate::saved::bind_shared_arrays(&mut m, &admission.borrow().shared_saved_arrays)?;
+    crate::saved::bind_shared_collections(&mut m, &admission.borrow().shared_saved_arrays)?;
     m.restart_reuse = Some(restart_reuse.clone());
     m.value_producers = value_producers;
     m.environment_projections = environment_projections;

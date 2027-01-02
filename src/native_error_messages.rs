@@ -75,6 +75,8 @@ pub(crate) fn receiver_type(m: &Machine, receiver: &Value, owner: &str) -> Optio
         Value::Bool(false) => Some("FalseClass"),
         Value::Float(_) => Some("Float"),
         Value::Dynamic { types: Types::BYTES, .. } => Some("String"),
+        Value::Dynamic { types: Types::INSTANCE, .. } =>
+            return crate::namespaces::display_name(&m.world, &crate::arrays::objects::live::class(m, receiver).ok()?),
         _ => instance_class(m, receiver, owner),
     }?;
     crate::namespaces::display_name(&m.world, class)
@@ -87,7 +89,7 @@ fn instance_class<'a>(m: &'a Machine, receiver: &Value, owner: &'a str) -> Optio
         | Value::Symbol(_)
         | Value::Local(_)
         | Value::Dynamic {
-            types: Types::BYTES | Types::INT | Types::ARRAY | Types::HASH
+            types: Types::BYTES | Types::INT | Types::ARRAY | Types::HASH | Types::SYMBOL
                 | Types::QUERY_PARAMS | Types::INDIFFERENT_HASH,
             ..
         } => Some(owner),

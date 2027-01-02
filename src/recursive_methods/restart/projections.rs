@@ -76,7 +76,7 @@ impl ProjectionReads {
 // scalar kinds and domains checked against the admission facts.
 fn portable(key: &Key) -> bool {
     let stable = |v: &Value| matches!(v, Value::Saved(_) | Value::Class(_));
-    key.environment_receiver.as_ref().is_none_or(stable) && key.excluded_objects.iter().all(stable)
+    key.saved_arrays.is_empty() && key.environment_receiver.as_ref().is_none_or(stable) && key.excluded_objects.iter().all(stable)
 }
 
 #[cfg(test)]
@@ -85,7 +85,7 @@ mod tests {
 
     fn key(id: u64) -> Key {
         Key {
-            record: 9, entry: None, projection: None, environment_receiver: Some(Value::Saved(1)),
+            record: 9, saved_arrays: Default::default(), entry: None, projection: None, environment_receiver: Some(Value::Saved(1)),
             environment: false, source_arity: 0, environment_inputs: vec![], assignment: None,
             string_producer: false, value_producer: true, transfer_targets: Default::default(), arguments: vec![],
             active_exception: None, distinct_exception_roots: true, ambient_independent: true,

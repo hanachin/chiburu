@@ -211,6 +211,10 @@ fn inspect(source: &[u8], flags: i64, found: &mut bool) -> Option<Metadata> {
                         return None;
                     }
                     references.push(name);
+                } else if class_depth == 0 && matches!(escaped, b'b' | b'B') {
+                    // Both word-boundary assertions are zero-width and
+                    // contribute no group. Continue counting later groups.
+                    continue;
                 } else if matches!(escaped, b'u' | b'x') {
                     unicode |= codepoint_escape(source, &mut at, escaped)? > 127;
                 } else if matches!(escaped, b'p' | b'P') {

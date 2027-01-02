@@ -171,7 +171,12 @@ pub(crate) fn disjoint(arena: &Expressions, value: &Value, target: &Value) -> bo
     // This does not make the later expression a fresh allocation.
     let origin = |v: &Value| {
         let id = crate::array_contents::identity(arena, v)?;
-        allocation(arena, &crate::array_contents::pointer(id))
+        // Snapshot identities and fresh allocation events have separate
+        // namespaces. A view remains tied to its original allocation.
+        match arena.nodes.get(id.0 as usize)? {
+            Expr::SavedArray(saved) => Some((true, *saved)),
+            _ => allocation(arena, &crate::array_contents::pointer(id)).map(|event| (false, u64::from(event))),
+        }
     };
     origin(value).zip(origin(target)).is_some_and(|(a, b)| a != b)
         || arena.array_copy_sources.get(read) == Some(write)
@@ -322,6 +327,34 @@ impl Facts {
         hashes.bound(handle).cloned()
     }
 
+    // Promotion can allocate a collector before entering a loop whose
+    // reachable body never appends. Its layout may allow many elements,
+    // but the next iterator cannot observe even one. Check every edge
+    // before exporting this fact to all exits, including early returns.
+    pub(crate) fn empty_collectors(&mut self, before: &[crate::runtime_hashes::Action], body: &crate::plan::ArrayEach) {
+        use crate::{plan::EachNode, runtime_hashes::Action};
+        if before.is_empty() || body.source_loop_initial().is_none() { return; }
+        let can_fill = |a: &Action| matches!(a, Action::NativeCall { .. } | Action::PushArray { .. }
+            | Action::ConcatArray { .. } | Action::EditArray { .. });
+        if before.iter().any(can_fill) { return; }
+        let mut may_write = false;
+        body.walk_nodes(&mut |node| match node {
+            EachNode::Hash { action, .. } => may_write |= can_fill(action),
+            EachNode::Loop { iteration, .. } => may_write |= iteration.in_place.is_some(),
+            _ => {}
+        });
+        if may_write { return; }
+        for action in before {
+            let Action::Materialize { allocations } = action else { continue };
+            for allocation in allocations {
+                let Allocation::Array { event, items, .. } = allocation else { continue };
+                if items.is_empty() {
+                    self.set_shape(&Value::Dynamic { id: ExprId(*event), types: Types::ARRAY }, Shape::default());
+                }
+            }
+        }
+    }
+
     pub(crate) fn set_shape(&mut self, value: &Value, shape: Shape) {
         if let Some(key) = Self::array_key(value) { self.shapes.insert(key, shape); }
     }
@@ -394,6 +427,37 @@ mod tests {
         assert_eq!(facts.shapes.contains_key(value), present);
         assert_eq!(facts.positions.contains_key(value), present);
         assert_eq!(facts.indexed_reads.contains_key(&(value.clone(), -1)), present);
+    }
+
+    #[test]
+    fn empty_promoted_arrays_skip_the_consumer_only_if_no_edge_can_fill_them() {
+        use crate::{ids::NodeId, plan::{ArrayEach, EachNode}, runtime_hashes::Action};
+        let mut arena = Expressions::default();
+        let collector = array(&mut arena);
+        let Value::Dynamic { id, .. } = collector else { unreachable!() };
+        let before = [Action::Materialize { allocations: vec![Allocation::Array {
+            event: id.0, items: vec![], frozen: false,
+        }] }];
+        let mut body = ArrayEach {
+            array: Value::Record("while initial registers".into(), vec![].into()),
+            hash_input: false, shared_array_input: false, reverse: false,
+            in_place: None, indexed: false, input_start: None, hash: None, collect: false,
+            shared_output: false, parameter: ExprId(1), root: NodeId(0),
+            nodes: vec![EachNode::Stop { index: 0, value: None, append: None, cursor: None }],
+        };
+        let length = |body: &ArrayEach| {
+            let mut facts = Facts::default();
+            facts.empty_collectors(&before, body);
+            facts.length(&collector)
+        };
+        assert_eq!(length(&body), Some(0));
+        let alias = arena.fresh(Expr::HeapParameter { values: Types::INT }, Types::ARRAY);
+        body.nodes.push(EachNode::Hash { action: Rc::new(Action::PushArray {
+            array: alias, items: vec![Value::int(1)], allocations: vec![],
+        }), next: NodeId(0) });
+        body.nodes.push(EachNode::Branch { test: Value::Nil, yes: NodeId(0), no: NodeId(1) });
+        body.root = NodeId(2);
+        assert_eq!(length(&body), None);
     }
 
     #[test]

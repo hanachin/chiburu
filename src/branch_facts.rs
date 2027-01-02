@@ -281,17 +281,31 @@ fn native_status_truth(m: &Machine, arena: &Expressions, status: &Value, accepte
 /// when a continuation joins the result with a literal default.
 pub(crate) fn symbol(m: &Machine, key: &Value) -> Option<std::rc::Rc<str>> {
     if let Value::Symbol(name) = key { return Some(name.clone()); }
+    symbol_proof(m, key).map(|(_, _, name)| name)
+}
+
+/// Predicates erase the refined type tags of their operands. The expression
+/// identity and the literal are sufficient to interpret the comparison.
+pub(crate) fn symbol_guard<'a>(arena: &'a Expressions, test: &Value, mut truth: bool)
+    -> Option<(&'a Value, &'a std::rc::Rc<str>, bool)>
+{
+    let mut node = arena.ordered_result(test)?;
+    while let Expr::Apply { op: PureOp::Not, args } = node {
+        truth = !truth;
+        node = arena.ordered_result(args.first()?)?;
+    }
+    let Expr::Apply { op: PureOp::Equal, args } = node else { return None };
+    let ([key, Value::Symbol(name)] | [Value::Symbol(name), key]) = args.as_slice() else { return None };
+    Some((key, name, truth))
+}
+
+pub(crate) fn symbol_proof<'a>(m: &'a Machine, key: &Value) -> Option<(&'a Value, bool, std::rc::Rc<str>)> {
     let Value::Dynamic { id: key, types: crate::expr::Types::SYMBOL } = key else { return None };
     let arena = m.expressions.borrow();
     m.state.assumptions.iter().find_map(|(test, truth)| {
-        if *truth != Value::Bool(true) { return None; }
-        let Expr::Apply { op: PureOp::Equal, args } = arena.ordered_result(test)? else { return None };
-        // Predicates deliberately erase their operands' refined type tags.
-        match args.as_slice() {
-            [Value::Dynamic { id, .. }, Value::Symbol(name)]
-            | [Value::Symbol(name), Value::Dynamic { id, .. }] if id == key => Some(name.clone()),
-            _ => None,
-        }
+        let Value::Bool(truth) = truth else { return None };
+        let (Value::Dynamic { id, .. }, name, true) = symbol_guard(&arena, test, *truth)? else { return None };
+        (id == key).then(|| (test, *truth, name.clone()))
     })
 }
 

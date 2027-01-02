@@ -32,6 +32,7 @@ impl Slot {
         let Value::Block { frame: parent, .. } = frame.closure else { return None };
         let (owner, cell) = capture::slot(&m.state, parent, self.depth, self.index).ok()??;
         let value = capture::read(&m.state, parent, self.depth, self.index).ok()?;
+        if crate::request_environment::shared(&value).is_some() { return None; }
         let object = m.state.object(&owner).ok()?;
         // Distinct coordinates must be independent. In particular two
         // restored lexical environments can refer to the same saved Cell.

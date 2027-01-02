@@ -48,7 +48,7 @@ fn portable(s: &Summary) -> bool {
 pub(super) fn eligible(m: &Machine, id: usize) -> bool {
     let registry = m.recursive_methods.borrow();
     let f = &registry.functions[id];
-    !f.environment && f.projection.is_none() && f.receiver_kind.is_none()
+    f.lexical.is_none() && f.saved_arrays.is_empty() && !f.environment && f.projection.is_none() && f.receiver_kind.is_none()
         && f.assignment.is_none() && !f.string_producer && !f.value_producer
         && matches!(f.receiver, Value::Saved(_) | Value::Class(_))
         && f.active_exception.is_none()
@@ -67,7 +67,7 @@ struct Input {
     journal: Option<crate::load_hints::inputs::Inputs>,
     function: Function,
     options: restart::Options,
-    strings: (bool, bool, bool),
+    strings: (bool, bool, bool, bool),
     world: Rc<serde_json::Value>,
     source: im_rc::HashMap<u64, Rc<serde_json::Value>>,
     admission: native_admission::Pass,
@@ -99,9 +99,9 @@ pub(super) struct Capture {
     visits: u64,
 }
 
-fn strings(m: &Machine) -> (bool, bool, bool) {
+fn strings(m: &Machine) -> (bool, bool, bool, bool) {
     let arena = m.expressions.borrow();
-    (arena.shared_string_writes, arena.shared_string_retags, arena.shared_collection_freeze)
+    (arena.shared_string_writes, arena.shared_string_retags, arena.pin_string_copies, arena.shared_collection_freeze)
 }
 
 impl Capture {
@@ -219,7 +219,7 @@ pub(super) struct SavedStep {
     offset: usize,
     initial: Summary,
     options: restart::Options,
-    strings: (bool, bool, bool),
+    strings: (bool, bool, bool, bool),
     journal: crate::load_hints::inputs::Inputs,
     effect: Rc<Effect>,
 }

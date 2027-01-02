@@ -47,6 +47,10 @@ pub(crate) fn allocated_in_callback(arena: &expr::Expressions, scope: Option<cra
 pub(crate) fn local_mapping(arena: &expr::Expressions, scope: crate::ids::ExprId, key: &Value, value: &Value) -> bool {
     let (Value::Dynamic { id, types: Types::ARRAY }, Value::Dynamic { id: mapped, types: Types::ARRAY }) =
         (key, value) else { return false };
+    if matches!(arena.nodes[id.0 as usize], Expr::EachArray { shared: false, .. }) {
+        return arena.scopes.get(id) == Some(&scope) && arena.scopes.get(mapped) == Some(&scope)
+            && crate::array_facts::allocation(arena, value).is_some();
+    }
     allocated_in_callback(arena, Some(scope), key) && (
         matches!(&arena.nodes[mapped.0 as usize], Expr::Iterate { array, .. } if array == key)
         || (matches!(arena.nodes[id.0 as usize], Expr::Iterate { .. })

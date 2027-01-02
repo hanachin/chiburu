@@ -77,7 +77,7 @@ fn class_test(m: &Machine, value: &Value, target: &str) -> R<Value> {
             .any(|ancestor| ancestor == target))
     };
     if let Value::Dynamic { types, .. } = value {
-        if types.contains(Types::INSTANCE) {
+        if types.contains(Types::INSTANCE) && types.subset(Types::INSTANCE.union(Types::NIL)) {
             let accepted = matches(&crate::arrays::objects::live::class(m, value)?)?;
             if !types.contains(Types::NIL) || matches("NilClass")? == accepted {
                 return Ok(Value::Bool(accepted));
@@ -95,6 +95,14 @@ fn class_test(m: &Machine, value: &Value, target: &str) -> R<Value> {
                     accepted |= tag;
                 }
             }
+        }
+        if types.contains(Types::INSTANCE) {
+            let instance = matches(&crate::arrays::objects::live::class(m, value)?)?;
+            if types.contains(Types::ARRAY) && instance != (accepted & Types::ROW_TAG != 0) {
+                return Err("class test cannot distinguish an instance from an Array header".into());
+            }
+            possible |= Types::ROW_TAG;
+            if instance { accepted |= Types::ROW_TAG; }
         }
         if possible == 0 {
             return Err("empty dynamic class domain".into());

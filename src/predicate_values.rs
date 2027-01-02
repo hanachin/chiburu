@@ -62,7 +62,13 @@ pub(crate) fn needs_snapshot(m: &Machine, value: &Value, fused: bool) -> bool {
                         ..
                     }
             ));
-        scoped_character_operation || text_dependency(&arena, value, fused)
+        // A shared write can reach a copy through another reference.
+        // Pin that header across uses. Merely allowing runtime encoding
+        // tags does not require an ordered effect for every copy.
+        let copied_header = (arena.pin_string_copies || arena.shared_string_writes && arena.shared_string_retags)
+            && matches!(value, Value::Dynamic { id, .. }
+                if matches!(arena.nodes[id.0 as usize], Expr::Copy { value: Value::Dynamic { .. } }));
+        copied_header || scoped_character_operation || text_dependency(&arena, value, fused)
     };
     save_string_result || !m.state.runtime_hashes.is_empty() && reads_current_heap(&m.expressions.borrow(), value)
 }

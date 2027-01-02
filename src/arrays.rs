@@ -355,6 +355,16 @@ pub fn send(
         verify(m, "Array", name, implicit)?;
         return returning(m, Value::Bool(true), destination);
     }
+    // Total nested predicates can consume a field without materializing
+    // its header in a separate action. Use the live row schema to bind
+    // their elements, including the case where the field is empty.
+    if m.pure_array_callback && matches!(name, "all?" | "any?") && args.is_empty()
+        && matches!(receiver, Value::Dynamic { id, types: Types::ARRAY }
+            if matches!(m.expressions.borrow().nodes[id.0 as usize], Expr::LoadField { .. }))
+        && m.expressions.borrow().heap_regions(receiver).is_some()
+    {
+        return scan_shared(m, receiver.clone(), name, args, block, implicit, destination);
+    }
     if let Some(step) =
         crate::runtime_hashes::array_send(m, receiver, name, args, block, implicit, destination)?
     {
@@ -658,6 +668,12 @@ pub fn send(
     if matches!(name, "map!" | "collect!") && args.is_empty() && !no_block {
         return map_runtime(m, r, block, name, (element, encoding), destination);
     }
+    if name == "each_with_index" && args.is_empty() && matches!(block, Value::Block { strict: false, .. })
+        && m.building_graph() && !m.pure_array_callback && crate::array_edits::private_scalar(m, receiver)
+    {
+        let valid = m.expressions.borrow().element_valid(receiver);
+        return crate::host_each::indexed_local(m, r, block, element, encoding, valid, destination).map(Some);
+    }
     if name == "each_index" && args.is_empty() && matches!(block, Value::Block { strict: false, .. })
         && !m.pure_array_callback && crate::array_edits::private_scalar(m, receiver)
     {
@@ -881,7 +897,10 @@ pub fn send(
             }
             if name == "each" && m.building_graph() {
                 if writes_collection(m, block) {
-                    let target = captured_collection(m, block, "Hash")?;
+                    // An existing Symbol record is not a String dictionary.
+                    // Discover its modified slots from the actual stores.
+                    let target = captured_collection(m, block, "Hash")?
+                        .filter(|id| !crate::symbolic::join::field_table(&m.state.heap[id]));
                     return crate::host_each::analyze(
                         m, r, block, target, element, encoding, valid, destination,
                     ).map(Some);
@@ -955,10 +974,15 @@ pub fn send(
             };
             let retain = mode == Iteration::Map && m.building_graph() && !m.pure_array_callback
                 && m.array_callback_depth == 0 && !crate::runtime_hashes::collection_origin(m, &r);
+            // A nested map can raise even when none of its writes escape.
+            // Keep the exception in the ordered callback if it cannot be
+            // summarized as a value with one static failure.
+            let nested_map = m.array_callback_depth != 0 && mode == Iteration::Map
+                && crate::array_edits::private_scalar(m, &r);
             let ordered = m.building_graph() && !m.pure_array_callback
                 && matches!(name, "map" | "collect" | "each")
                 && matches!(block, Value::Block { strict: false, .. })
-                && (name == "each" || m.array_callback_depth == 0 || crate::return_region::native_body(m));
+                && (name == "each" || nested_map || m.array_callback_depth == 0 || crate::return_region::native_body(m));
             let mut changes = crate::host_each::Changes::default();
             let summary = summarize_result(m, block, vec![argument], parameter, None, callback_mode,
                 retain, ordered.then_some(&mut changes));
@@ -971,7 +995,7 @@ pub fn send(
             // operation before a pure callback has even reached its exit.
             // Only a refused analysis can retry here. Propagate effects
             // asking the enclosing analysis to widen its inputs.
-            if ordered && name == "each" && matches!(summary, Err(Failure::Refusal(_))) {
+            if ordered && (name == "each" || nested_map) && matches!(summary, Err(Failure::Refusal(_))) {
                 return crate::host_each::ordered(m, r, block, name, element, encoding, valid,
                     destination, changes).map(Some);
             }
@@ -1024,6 +1048,53 @@ pub(crate) fn scan_shared(
     m: &mut Machine, array: Value, name: &str, args: &[Value], block: &Value,
     implicit: bool, destination: usize,
 ) -> R<Option<Step>> {
+    if matches!((name, args, block), ("max" | "min", [], Value::Nil)) {
+        let element = crate::runtime_hashes::array_domain(m, &array);
+        if matches!(element, Types::BYTES | Types::INT) {
+            verify(m, "Array", name, implicit)?;
+            let order = if name == "max" { PureOp::Greater } else { PureOp::Less };
+            for (owner, selector, implicit) in [
+                ("Array", "each", false), ("Array", "__core_block_given", true),
+                ("Array", "__core_array_length", true), ("Array", "__core_array_get", false),
+                ("Array", "__svalue", false), ("Integer", "==", false),
+                ("Integer", "+", false), ("Integer", "<", false),
+                (if element == Types::INT { "Integer" } else { "String" }, "<=>", false),
+                ("Integer", if name == "max" { ">" } else { "<" }, false),
+            ] {
+                verify(m, owner, selector, implicit)?;
+            }
+            // Each element is non-nil. A nil accumulator marks the first
+            // trip, and is also the result for an empty input. Select is
+            // lazy, so the comparison never sees that sentinel. Keep the
+            // first object on ties, just like Enumerable's strict test.
+            let domain = element.union(Types::NIL);
+            let mode = if element == Types::BYTES {
+                crate::heap_strings::element_mode(m, &array)
+            } else { None };
+            let (accumulator, best) = formal(m, domain, mode, false);
+            let (parameter, item) = formal(m, element, mode, false);
+            let mut arena = m.expressions.borrow_mut();
+            let first = arena.apply(PureOp::IsNil, vec![best], Types::BOOL);
+            let prior = Value::Dynamic { id: accumulator, types: element };
+            let operands = vec![item.clone(), prior.clone()];
+            let args = if element == Types::BYTES {
+                vec![arena.apply(PureOp::StringOrder, operands, Types::INT), Value::int(0)]
+            } else { operands };
+            let better = arena.apply(order, args, Types::BOOL);
+            let winner = arena.select(better, item.clone(), prior)?;
+            let body = arena.select(first, item, winner)?;
+            let contents = arena.fresh(Expr::SharedArrayContents { array: array.clone(), element }, Types::ARRAY);
+            let result = arena.fresh(Expr::Fold {
+                array: contents, initial: Value::Nil, parameter, accumulator,
+                body: body.into(), halt_on_false: false, halt_on_nil: false,
+            }, domain);
+            if element == Types::BYTES {
+                crate::heap_strings::annotate_element(&mut arena, &array, &result);
+            }
+            drop(arena);
+            return ordered_fold(m, result, destination);
+        }
+    }
     if let ("reduce" | "inject", [initial, Value::Symbol(selector)], Value::Nil) = (name, args, block) {
         let element = crate::runtime_hashes::array_domain(m, &array);
         if selector.as_ref() == "+" && expr::types(initial) == Some(Types::BYTES)
@@ -1031,12 +1102,10 @@ pub(crate) fn scan_shared(
         {
             verify(m, "Array", name, implicit)?;
             crate::array_symbol::verify_reduce(m, name, "String")?;
+            let encoding = crate::heap_strings::element_mode(m, &array);
             let contents = m.expressions.borrow_mut().fresh(
                 Expr::SharedArrayContents { array, element }, Types::ARRAY,
             );
-            let (_, item) = formal(m, Types::BYTES, None, false);
-            crate::heap_strings::annotate(&mut m.expressions.borrow_mut(), &item, crate::heap_strings::Slot::Array);
-            let encoding = crate::heap_strings::replacement_mode(m, &item)?;
             let failure = if element.contains(Types::NIL) {
                 match crate::native_error_messages::nil_string_add::<()>(m, false) {
                     Err(Failure::Ruby(error)) => Some(Completion::Raise(error)),
@@ -1072,10 +1141,17 @@ pub(crate) fn scan_shared(
     };
     let element = crate::runtime_hashes::array_domain(m, &array);
     let include = name == "include?";
-    if include && (!element.subset(Types::OPTIONAL_BYTES)
-        || !expr::types(&args[0]).is_some_and(|types| types.subset(Types::OPTIONAL_BYTES)))
-    {
-        return Err("shared Array include? needs String or nil operands".into());
+    if include {
+        // The runtime's scalar equality compares symbol names and nil
+        // directly. Verify each possible element's == below, including
+        // the nil arm of a partially completed destructive walk.
+        let supported = crate::runtime_hashes::type_with_symbol(&args[0]).is_some_and(|needle| {
+            let both = element.union(needle);
+            both.subset(Types::OPTIONAL_BYTES) || both.subset(Types::SYMBOL.union(Types::NIL))
+        });
+        if !supported {
+            return Err("shared Array include? needs compatible String or Symbol operands, possibly nil".into());
+        }
     }
     verify(m, "Array", name, implicit)?;
     for helper in ["each", "length", "[]"] {
@@ -1124,8 +1200,7 @@ pub(crate) fn scan_shared(
         Some(mode) => {
             let (parameter, argument) = formal(m, element, None, false);
             if element == Types::INSTANCE { objects::live::root(m, &array, &argument); }
-            crate::heap_strings::annotate(&mut m.expressions.borrow_mut(), &argument,
-                crate::heap_strings::Slot::Array);
+            crate::heap_strings::annotate_element(&mut m.expressions.borrow_mut(), &array, &argument);
             let callback = if *block == Value::Nil {
                 CallbackBody::total(argument)
             } else {
@@ -1160,8 +1235,7 @@ pub(crate) fn scan_shared(
             // effect plan. Count at the send, before later mutations.
             let (parameter, item) = formal(m, element, None, false);
             if element == Types::INSTANCE { objects::live::root(m, &array, &item); }
-            crate::heap_strings::annotate(&mut m.expressions.borrow_mut(), &item,
-                crate::heap_strings::Slot::Array);
+            crate::heap_strings::annotate_element(&mut m.expressions.borrow_mut(), &array, &item);
             let predicate = summarize(m, block, vec![item], parameter, None, CallbackMode::Total)?;
             let (accumulator, carried) = formal(m, Types::INT, None, false);
             let mut arena = m.expressions.borrow_mut();
@@ -1194,6 +1268,9 @@ pub(crate) fn scan_shared(
         let shape = m.expressions.borrow().instance_refs.get(&id).copied().ok_or("missing input row shape")?;
         let value = objects::live::collection(m, value, shape)?;
         return returning_with_action(m, value, destination, Some(action));
+    }
+    if m.pure_array_callback && matches!(mode, Some(Iteration::All | Iteration::Any)) {
+        return returning(m, result, destination);
     }
     ordered_fold(m, result, destination)
 }
@@ -2072,7 +2149,7 @@ fn fold_with(
             };
             if let Some(source) = source {
                 if element == Types::INSTANCE { objects::live::root(m, &source, &item); }
-                crate::heap_strings::annotate(&mut m.expressions.borrow_mut(), &item, crate::heap_strings::Slot::Array);
+                crate::heap_strings::annotate_element(&mut m.expressions.borrow_mut(), &source, &item);
             }
         }
         let body = step(m, parameter, carried, item, params)?;
@@ -2254,10 +2331,17 @@ fn summarize_entry(
             Value::Block { rid, receiver, .. } => {
                 // Keep a break from the active iterator as a transfer. The
                 // expression-only probe has no physical yielding frame.
-                if changes.is_some() && m.stack.last().is_some_and(|caller|
+                if matches!(mode, CallbackMode::Total) && args.len() == 1
+                    && expr::types(&args[0]) == Some(Types::INSTANCE)
+                {
+                    if child.iterator_blocks.contains(&crate::machine::iterator_body(block, *rid)) {
+                        return Err("recursive array predicate needs a native call boundary".into());
+                    }
+                    child.iterator_blocks.push(crate::machine::iterator_body(block, *rid));
+                } else if changes.is_some() && m.stack.last().is_some_and(|caller|
                     crate::proc_support::break_target(&caller.frame, block, block))
                 {
-                    child.iterator_blocks.push(*rid);
+                    child.iterator_blocks.push(crate::machine::iterator_body(block, *rid));
                 }
                 child.enter(Call {
                     rid: *rid,
@@ -2512,12 +2596,12 @@ fn pure_result(
                 // A lookup in a callback can annotate a String from the heap.
                 // The expression retains that provenance without modifying caller state.
                 discard_read_guards(&mut state, entry, &arena);
-                prune_private_frozen_copies(&mut state, entry, &value, &arena, arena.scope);
                 let mut projected = project_caller(entry, &state, scan);
                 if projected.heap != entry.heap {
                     crate::loop_backref::restore_for_projection(entry, &mut state, widened)?;
                     projected = project_caller(entry, &state, scan);
                 }
+                crate::symbolic::join::project_callback_freezes(entry, &mut projected, &arena, arena.scope, &value);
                 let transfer = crate::symbolic::join::Transition::new(entry, &projected);
                 if transfer.unchanged() {
                     drop(arena);
@@ -2644,42 +2728,6 @@ fn pure_result(
 fn discard_read_guards(state: &mut State, entry: &State, arena: &expr::Expressions) {
     state.escaped_bytes.retain(|value| entry.escaped_bytes.contains(value) ||
         !matches!(value, Value::Dynamic { id, .. } if matches!(arena.nodes[id.0 as usize], Expr::HashLookup { .. })));
-}
-
-pub(crate) fn prune_private_frozen_copies(
-    state: &mut State,
-    entry: &State,
-    result: &Value,
-    arena: &expr::Expressions,
-    scope: Option<ExprId>,
-) {
-    if state.frozen_bytes.len() == entry.frozen_bytes.len() || expr::types(result).is_none() {
-        return;
-    }
-    // The rest of the caller state is still compared by invariant(). Keep
-    // allocations on which the returned value can depend, including choices.
-    let mut reachable = std::collections::HashSet::new();
-    let mut pending = Vec::new();
-    let push = |pending: &mut Vec<ExprId>, value: &Value| {
-        if let Value::Dynamic { id, .. } = value {
-            pending.push(*id);
-        }
-    };
-    push(&mut pending, result);
-    while let Some(id) = pending.pop() {
-        if reachable.insert(id) {
-            arena.nodes[id.0 as usize].visit_inputs(|value| push(&mut pending, value));
-        }
-    }
-    state.frozen_bytes.retain(|value| {
-        let Value::Dynamic { id, .. } = value else {
-            return true;
-        };
-        entry.frozen_bytes.contains(value)
-            || reachable.contains(id)
-            || arena.scopes.get(id) != scope.as_ref()
-            || !matches!(arena.nodes[id.0 as usize], Expr::Copy { .. })
-    });
 }
 
 fn overlay_send(

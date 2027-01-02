@@ -36,13 +36,33 @@ impl Types {
     pub fn subset(self, other: Self) -> bool {
         self.0 & !other.0 == 0
     }
+
+    // A represented instance has its own Ruby class but uses the same
+    // header as a private Array. TypeTest inspects that physical tag. A
+    // test of the tag can never distinguish these two representations.
+    fn storage_tags(self) -> impl Iterator<Item = (Types, u16)> {
+        CLASS_DOMAINS.into_iter().map(|(kind, bit, _)| (kind, bit))
+            .chain([(Self::INSTANCE, Self::ROW_TAG)])
+            .filter(move |(kind, _)| self.contains(*kind))
+    }
+
+    pub(crate) const ROW_TAG: u16 = 16;
+
+    pub(crate) fn tag_mask(self) -> u16 {
+        self.storage_tags().fold(0, |all, (_, bit)| all | bit)
+    }
+
+    pub(crate) fn with_tags(self, mask: u16) -> Self {
+        self.storage_tags().filter(|(_, bit)| mask & bit != 0)
+            .fold(Self(0), |all, (kind, _)| all.union(kind))
+    }
 }
 pub(crate) const CLASS_DOMAINS: [(Types, u16, &str); 10] = [
     (Types::NIL, 1, "NilClass"),
     (Types::INT, 2, "Integer"),
     (Types::BOOL, 4, "FalseClass"),
     (Types::BYTES, 8, "String"),
-    (Types::ARRAY, 16, "Array"),
+    (Types::ARRAY, Types::ROW_TAG, "Array"),
     (Types::BOOL, 32, "TrueClass"),
     (Types::HASH, 64, "Hash"),
     (Types::QUERY_PARAMS, 128, "<nested Hash subclass>"),
@@ -228,10 +248,11 @@ impl FieldKey {
     }
 }
 
-/// Physical indices of the same initialized Hash. Neither can be
-/// observed as a Ruby Hash. Allocate only indices used by the program.
+/// A request-owned Hash header. A plain table is directly observable.
+/// The three indices for a default-proc table are internal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum HashPartition {
+    Whole(u64),
     Strings(u64),
     Integers(u64),
     Records(u64),
@@ -654,6 +675,8 @@ pub enum Expr {
         pair: Option<PairShape>,
         #[serde(default)]
         private_pairs: bool,
+        #[serde(default)]
+        private_strings: bool,
     },
     #[serde(alias = "EachMessage")]
     EachValue {
@@ -711,6 +734,9 @@ pub enum Expr {
         field: u8,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         joined_string: bool,
+        // Every incoming String with a different tag is permanently ASCII.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        non_ascii: Option<Encoding>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         shared_heap_read: bool,
         encoding: Option<Encoding>,
@@ -1012,6 +1038,23 @@ impl Expr {
         }
     }
 }
+
+/// Old snapshots encode a nonempty frozen Array directly as its elements.
+/// A mutable header has the same element initialization, with no final freeze.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ArraySeed {
+    Frozen(Vec<Value>),
+    Mutable { items: Vec<Value> },
+}
+
+impl ArraySeed {
+    pub(crate) fn frozen(&self) -> bool { matches!(self, Self::Frozen(_)) }
+    pub(crate) fn items(&self) -> &[Value] {
+        match self { Self::Frozen(items) | Self::Mutable { items } => items }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Expressions {
     /// The wire decoder validates these bytes before executing any Ruby code.
@@ -1059,6 +1102,9 @@ pub struct Expressions {
     pub(crate) shared_string_writes: bool,
     #[serde(skip)]
     pub(crate) shared_string_retags: bool,
+    // A changing shared header needs a stable pointer for earlier copies.
+    // A runtime encoding input alone does not imply such a change.
+    pub(crate) pin_string_copies: bool,
     #[serde(skip)]
     pub(crate) row_encodings: bool,
     pub(crate) shared_collection_freeze: bool,
@@ -1072,7 +1118,7 @@ pub struct Expressions {
     pub(crate) saved_strings: std::collections::BTreeSet<ExprId>,
     /// A request initializes each live saved Array once, before invoking Ruby.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) saved_array_seeds: BTreeMap<u64, Vec<Value>>,
+    pub(crate) saved_array_seeds: BTreeMap<u64, ArraySeed>,
     #[serde(skip)]
     // Domain trees are immutable. Consecutive checkpoints typically
     // refer to the same trees for almost the entire caller prefix.
@@ -1175,6 +1221,7 @@ impl Expressions {
             && self.binding_error_shapes == old.binding_error_shapes
             && self.shared_string_writes == old.shared_string_writes
             && self.shared_string_retags == old.shared_string_retags
+            && self.pin_string_copies == old.pin_string_copies
             && self.row_encodings == old.row_encodings
             && self.shared_collection_freeze == old.shared_collection_freeze
     }
@@ -1237,6 +1284,7 @@ impl Expressions {
             binding_error_shapes: std::mem::take(&mut self.binding_error_shapes),
             shared_string_writes: self.shared_string_writes,
             shared_string_retags: self.shared_string_retags,
+            pin_string_copies: self.pin_string_copies,
             row_encodings: self.row_encodings,
             shared_collection_freeze: self.shared_collection_freeze,
             ..Self::default()
@@ -2228,8 +2276,13 @@ impl Expressions {
                 }
             }
             Expr::TranslateAscii { unicode: true, .. } => Some(Encoding::Utf8),
+            // nil.to_s has a distinct tag, but its empty bytes cannot
+            // select a different encoding when appended to a String.
+            Expr::Apply { op: PureOp::ToString, args }
+                if types(&args[0]) == Some(Types::OPTIONAL_BYTES) =>
+                    self.non_ascii_encoding(&args[0]),
             Expr::Copy { value } => self.non_ascii_encoding(value),
-            Expr::ScanRead { non_ascii, .. } => *non_ascii,
+            Expr::ScanRead { non_ascii, .. } | Expr::HandlerValue { non_ascii, .. } => *non_ascii,
             Expr::Select { .. } => self.string_facts(value).non_ascii_tag(),
             _ => None,
         }
@@ -2644,6 +2697,7 @@ impl Expressions {
                 args,
             } => self.private_pairs(&args[0]),
             Expr::HashPairs { .. } | Expr::Flatten { .. } => true,
+            Expr::EachArray { shared: false, private_strings: true, .. } => true,
             Expr::ArrayEdit { .. } | Expr::ArrayWindow { .. } | Expr::ArrayConcat { .. } | Expr::Split { .. }
             | Expr::SplitFields { .. } | Expr::Iterate { .. } | Expr::ArrayWithPrefix { .. }
             | Expr::ArrayParameter { .. } => true,
@@ -2921,6 +2975,35 @@ mod tests {
         assert_eq!(second, expected);
         assert_eq!(second.intern(field, Types::BYTES), cached);
         assert_eq!(second.intern(Expr::Body, Types::BYTES), original);
+    }
+
+    #[test]
+    fn narrowing_a_physical_row_tag_preserves_ruby_instance_types() {
+        let values = Types::INSTANCE.union(Types::OPTIONAL_BYTES).union(Types::SYMBOL);
+        let tag = Types::INSTANCE.tag_mask();
+        assert_eq!(values.with_tags(tag), Types::INSTANCE);
+        assert_eq!(values.with_tags(!tag), Types::OPTIONAL_BYTES.union(Types::SYMBOL));
+        let ambiguous = Types::INSTANCE.union(Types::ARRAY);
+        assert_eq!(ambiguous.with_tags(tag), ambiguous);
+        assert_eq!(values.with_tags(values.tag_mask()), values);
+    }
+
+    #[test]
+    fn optional_string_conversion_preserves_only_the_non_ascii_alternative() {
+        for tag in [Encoding::Utf8, Encoding::Binary] {
+            let mut arena = Expressions::default();
+            let source = arena.fresh(Expr::Parameter {
+                encoding: Some(tag), valid: false, pair: None, private_pair: false,
+            }, Types::OPTIONAL_BYTES);
+            let suffix = arena.apply(PureOp::ToString, vec![source.clone()], Types::BYTES);
+            assert_eq!(arena.encoding(&suffix), None);
+            assert_eq!(arena.non_ascii_encoding(&suffix), Some(tag));
+            let result = arena.apply(PureOp::Concat, vec![Value::text(""), suffix.clone()], Types::BYTES);
+            assert_eq!(arena.encoding(&result), (tag == Encoding::Utf8).then_some(tag));
+            arena.shared_string_retags = true;
+            arena.note_string_escape(&source);
+            assert_eq!(arena.non_ascii_encoding(&suffix), None);
+        }
     }
 
     #[test]

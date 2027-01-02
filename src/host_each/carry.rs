@@ -36,7 +36,7 @@ impl Changes {
             if m.source_loop.as_ref().is_some_and(|outer| id < outer.first_local)
                 && items.subset(Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL))
                 && m.state.heap[&id].kind == "Array"
-            { return Err(crate::builtins::Failure::NeedArrayPromotion(id)); }
+            { return Err(crate::builtins::Failure::NeedArrayPromotion(id, *items)); }
         }
         self.slots.clear();
         let extra = self.prepare(m)?;
@@ -54,6 +54,20 @@ impl Changes {
         let mut carry = Carry::default();
         let mut allocations = Vec::new();
         for (id, items) in self.collections {
+            // A virtual Hash seen after a probe has the same storage
+            // obligations as one observed directly at the assignment.
+            if self.key_domains.get(&id) == Some(&Types::SYMBOL) {
+                if let Some(Some(shape)) = self.nested_collectors.remove(&id) {
+                    let scalar = Types(items.0 & !Types::ARRAY.union(Types::HASH).0);
+                    let base = crate::heap_regions::Regions::collector(Types::SYMBOL, scalar, None)
+                        .ok_or("unsupported scalar collector")?;
+                    let regions = shape.combine_collectors(&base).ok_or("incompatible nested collector domains")?;
+                    if items.subset(regions.whole.writes(Types::HASH)) {
+                        crate::runtime_hashes::allocate_dictionary(m, id, regions, &mut allocations)?;
+                        continue;
+                    }
+                }
+            }
             let rows = items == Types::ARRAY && m.state.heap[&id].kind == "Array"
                 && m.state.heap[&id].data.iter().all(|v| crate::runtime_hashes::capture_list(m, &m.resolve(v)));
             if items == Types(0) || !rows && items != Types::INSTANCE && !items.subset(Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL)) {
@@ -65,6 +79,10 @@ impl Changes {
                 // shared identity, not a second private loop-carried buffer.
                 let mut prefix: Vec<_> = m.state.heap[&id].data.iter().map(|item| m.resolve(item)).collect();
                 let (event, array) = collection_slot(m, Types::ARRAY, Some(items));
+                if items.contains(Types::BYTES) && items.subset(Types::OPTIONAL_BYTES) {
+                    crate::heap_strings::annotate(&mut m.expressions.borrow_mut(), &array,
+                        crate::heap_strings::Slot::StoredArray);
+                }
                 if items == Types::INSTANCE {
                     self.trees.remove(&id).ok_or("collector has no instance schema")?.install(m, &array)?;
                     for item in &mut prefix {
@@ -160,16 +178,19 @@ impl Changes {
 }
 
 fn operand(m: &Machine, event: u32, field: usize, domain: Domain, shared_heap_read: bool) -> R<Value> {
-    let Domain { types, modes, shape } = domain;
+    let Domain { types, modes, shape, collection } = domain;
     if types.contains(Types::INSTANCE) && (!types.subset(Types::INSTANCE.union(Types::NIL)) || shape.is_none()) {
         return Err("iterator needs a stable instance layout".into());
     }
     let mut arena = m.expressions.borrow_mut();
     let value = arena.fresh(Expr::HandlerValue {
         event, field: field.try_into().map_err(|_| "too many iterator state slots")?,
-        joined_string: false, shared_heap_read, encoding: modes.singleton(),
-        modes: types.contains(Types::BYTES).then_some(modes), element: None,
+        non_ascii: None, joined_string: false, shared_heap_read, encoding: modes.singleton(),
+        modes: types.contains(Types::BYTES).then_some(modes), element: collection.and_then(|r| r.values(types)).filter(|_| types == Types::ARRAY).map(|items| (items, None)),
     }, types);
+    if let Some(regions) = collection {
+        arena.set_heap_regions(&value, crate::heap_regions::Regions::wide(regions));
+    }
     if let Some(shape) = shape { live::bind(&mut arena, &value, shape); }
     if types == Types::INT {
         // check_integers discharges this assumption on every outgoing edge.
@@ -180,9 +201,41 @@ fn operand(m: &Machine, event: u32, field: usize, domain: Domain, shared_heap_re
     Ok(value)
 }
 
-const PRESENCE: Domain = Domain { types: Types::BOOL, modes: Modes::EMPTY, shape: None };
+const PRESENCE: Domain = Domain { types: Types::BOOL, modes: Modes::EMPTY, shape: None, collection: None };
 
 impl Field {
+    // Both source loops and block callbacks need the zero-trip header.
+    // The callback may also have saved its entry state before this step.
+    pub(crate) fn prepare_initial(&mut self, m: &mut Machine, location: &Location,
+        allocations: &mut Vec<Allocation>) -> R<Option<(u64, Value)>>
+    {
+        let mut binding = None;
+        let Some(bounds) = &mut self.domain.collection else { return Ok(None) };
+        let types = self.domain.types;
+        if types == Types::ARRAY.union(Types::NIL) && self.initial == Value::Nil { return Ok(None); }
+        if let Value::Local(id) = self.initial {
+            let owned = m.iterator_local_start.is_none_or(|first| id >= first)
+                && m.native_frame.as_ref().is_none_or(|frame| id >= frame.first_local)
+                && m.source_loop.as_ref().map(|stop| stop.first_local).or(m.suspended_loop)
+                    .is_none_or(|first| id >= first)
+                && !m.state.aliases.values().any(|v| v == &self.initial);
+            if types == Types::HASH && owned && crate::runtime_hashes::empty_collector(&m.state, id) {
+                let initial = crate::runtime_hashes::allocate_dictionary(m, id,
+                    crate::heap_regions::Regions::writable_hash(Types::OPTIONAL_BYTES), allocations)?;
+                binding = Some((id, initial));
+            }
+        }
+        let (pointer, initial) = crate::symbolic::join::collection_operand(m, &m.state, &self.initial)
+            .filter(|(pointer, _)| expr::types(pointer) == Some(types))
+            .ok_or_else(|| format!("iterator needs a shared initial collection at {location:?} ({:?})", self.initial))?;
+        *bounds = bounds.carried(initial);
+        self.initial = pointer;
+        if types == Types::ARRAY {
+            crate::array_contents::publish(&mut m.expressions.borrow_mut(), &self.initial);
+        }
+        Ok(binding)
+    }
+
     // Keep the two projections independent. Unobserved presence can be
     // removed by dead-value elimination, including its initialization.
     fn bind(&self, m: &Machine, location: &Location, event: u32, values: &mut Vec<Value>, source: Option<u32>) -> R<Value> {
@@ -215,6 +268,9 @@ pub(super) struct Carry {
     pub arrays: Vec<Value>,
     event: u32,
     slots: BTreeMap<Location, Field>,
+    // Allocations made after the probe saved the callback's entry state.
+    // The ordered replay must see the same bindings as its caller.
+    initial_hashes: BTreeMap<u64, Value>,
 }
 
 impl Carry {
@@ -222,12 +278,24 @@ impl Carry {
         // Widening can replace the initial scalar transfer on the next
         // retry. Keep it last, after all of the collector allocations.
         debug_assert!(!storage.has_fields());
-        let at = self.before.len() - usize::from(self.has_fields());
-        self.before.splice(at..at, storage.before);
+        self.add_inputs(storage.before);
         self.arrays.extend(storage.arrays);
     }
 
+    pub(super) fn add_inputs(&mut self, actions: Vec<Action>) {
+        let at = self.before.len() - usize::from(self.has_fields());
+        self.before.splice(at..at, actions);
+    }
+
     fn initialize(&mut self, m: &mut Machine) -> R<()> {
+        crate::saved::Headers::require(m, self.slots.values())?;
+        let mut allocations = vec![];
+        for (location, field) in &mut self.slots {
+            if let Some((id, header)) = field.prepare_initial(m, location, &mut allocations)? {
+                self.initial_hashes.insert(id, header);
+            }
+        }
+        if !allocations.is_empty() { self.before.push(Action::Materialize { allocations }); }
         self.event = m.expressions.borrow().nodes.len() as u32;
         let mut values = vec![];
         // A literal may have a known encoding while a shared HandlerValue
@@ -265,6 +333,12 @@ impl Carry {
             // slot below. A private copy made on a replay cannot be an input.
             if initialized && matches!(location, Location::Buffer(_)) { continue; }
             if let Some(field) = self.slots.get_mut(&location) {
+                if let Some(incoming) = observed.domain.collection {
+                    let prior = field.domain.collection.ok_or("iterator field changes representation")?;
+                    let joined = prior.carried(incoming);
+                    changed |= joined != prior;
+                    field.domain.collection = Some(joined);
+                }
                 let types = field.domain.types.union(observed.domain.types);
                 field.domain.shape = field.domain.shape.or(observed.domain.shape);
                 changed |= types != field.domain.types;
@@ -307,6 +381,11 @@ impl Carry {
         let store_argument = self.before.iter().any(|action| matches!(action, Action::Materialize { .. }))
             && expr::types(argument) == Some(Types::BYTES);
         if !store_argument && self.slots.is_empty() { return Ok(None); }
+        for (&id, pointer) in &self.initial_hashes {
+            if child.state.runtime_hashes.insert(id, pointer.clone()).is_some_and(|prior| &prior != pointer) {
+                return Err("iterator changed an initial Hash binding".into());
+            }
+        }
         let event = child.expressions.borrow().nodes.len() as u32;
         let mut values = Vec::new();
         for (location, field) in &self.slots {
@@ -315,7 +394,7 @@ impl Carry {
         }
         if store_argument {
             let modes = expression_modes(&child.expressions.borrow(), argument, 32);
-            let input = operand(child, event, values.len(), Domain { types: Types::BYTES, modes, shape: None }, true)?;
+            let input = operand(child, event, values.len(), Domain { types: Types::BYTES, modes, shape: None, collection: None }, true)?;
             values.push(std::mem::replace(argument, input));
             crate::runtime_hashes::mark_escape(child, argument);
             // Saving the block argument does not change its current tag.
@@ -356,11 +435,108 @@ impl Carry {
         Ok(None)
     }
 
+    // A local Array can reach the same slot as a previously shared one.
+    // Allocate it on the edge that publishes it. Going through the exit
+    // state keeps one header even when multiple slots return the same Array.
+    pub(super) fn publish_arrays(&self, m: &Machine, entry: &State, plan: &mut Plan, first: usize) -> R<()> {
+        let arrays = self.slots.iter().filter_map(|(location, field)|
+            (field.domain.types == Types::ARRAY && field.domain.collection.is_some()).then_some(location)
+        ).collect::<Vec<_>>();
+        if arrays.is_empty() { return Ok(()); }
+        for index in 0..plan.nodes.len() {
+            let Node::Exit(exit) = &mut plan.nodes[index] else { continue };
+            let mut allocations = Vec::new();
+            for location in &arrays {
+                let field = location.read(&exit.state)?;
+                let Value::Local(id) = *exit.state.resolve_alias(slot_value(&field)) else { continue };
+                if id < entry.next_id || exit.state.runtime_arrays.contains_key(&id)
+                    || exit.state.heap.get(&id).is_none_or(|o| o.kind != "Array")
+                { continue; }
+                let mut owner = m.clone();
+                owner.state = exit.state.clone();
+                let Some((array, added)) = crate::fresh_result::collection(&owner, &Value::Local(id), entry.next_id, first)?
+                    else { continue };
+                if !m.expressions.borrow().heap_regions(&array).is_some_and(|r| r.whole.scalar_array()) {
+                    return Err("iterator result needs a scalar Array layout".into());
+                }
+                std::rc::Rc::make_mut(exit).state.runtime_arrays.insert(id, array);
+                allocations.extend(added);
+            }
+            if allocations.is_empty() { continue; }
+            let next = plan.push(Node::Response);
+            plan.nodes[next.0 as usize] = std::mem::replace(&mut plan.nodes[index], Node::IteratorHash {
+                action: Action::Materialize { allocations }.into(), next,
+            });
+            if let Some(saved) = plan.iterator_materializations.remove(&index) {
+                plan.iterator_materializations.insert(next.0 as usize, saved);
+            }
+        }
+        Ok(())
+    }
+
+    // A block can preserve its argument on one edge and replace it on
+    // another. Separate a result from a changed header only when its
+    // initial value and every replacement are independently separate.
+    pub(super) fn project_headers(&self, m: &mut Machine, entry: &State, plan: &Plan) -> R<()> {
+        use crate::array_contents::{identity, Relation};
+        if entry.array_contents.is_empty() { return Ok(()); }
+        let arena = m.expressions.borrow();
+        for (location, field) in &self.slots {
+            if field.domain.types != Types::ARRAY || field.domain.collection.is_none() { continue; }
+            let output = location.read(&m.state)?;
+            let Some(key) = identity(&arena, slot_value(&output)) else { continue };
+            if !matches!(arena.nodes.get(key.0 as usize), Some(Expr::HandlerValue { event, .. }) if *event == self.event) {
+                continue;
+            }
+            let parameter = location.read(entry)?;
+            for header in entry.array_contents.headers() {
+                let separate = |state: &State, value: &Value| {
+                    let value = state.resolve_alias(value);
+                    let pointer = match value {
+                        Value::Local(id) => state.runtime_arrays.get(id),
+                        Value::Saved(id) => m.shared_saved_collections.get(id),
+                        other => Some(other),
+                    };
+                    pointer.is_some_and(|v| state.array_contents.relation(&arena, header, v) == Some(Relation::Separate))
+                };
+                if !separate(entry, &field.initial) { continue; }
+                let mut valid = true;
+                for node in &plan.nodes {
+                    let Node::Exit(exit) = node else { continue };
+                    let next = location.read(&exit.state)?;
+                    let value = exit.state.resolve_alias(slot_value(&next));
+                    if value != slot_value(&parameter) && !separate(&exit.state, value) {
+                        valid = false;
+                        break;
+                    }
+                }
+                if valid { m.state.array_contents.separate(header, key); }
+            }
+        }
+        Ok(())
+    }
+
     pub fn leave(&self, m: &mut Machine, entry: &State, state: &mut State, first: usize) -> R<Option<Action>> {
         let mut values = Vec::new();
         for (location, Field { domain, presence, .. }) in &self.slots {
             let field = location.read(state)?;
-            let value = slot_value(&field).clone();
+            let raw = slot_value(&field);
+            let value = if domain.types == Types::ARRAY && domain.collection.is_some()
+                && entry.array_contents == state.array_contents
+                && slot_value(&location.read(entry)?) == raw
+                && entry.resolve_alias(raw) == raw && state.resolve_alias(raw) == raw
+            {
+                // Passing the identical header back is not an element read.
+                raw.clone()
+            } else if domain.types == Types::ARRAY.union(Types::NIL) && slot_value(&field) == &Value::Nil {
+                Value::Nil
+            } else if let Some(domain) = domain.collection {
+                let (pointer, actual) = crate::symbolic::join::collection_operand(m, state, slot_value(&field))
+                    .ok_or_else(|| format!("iterator lost a shared collection reference at {location:?} ({:?})", slot_value(&field)))?;
+                if domain.carried(actual) != domain { return Err("iterator changed its collection bounds".into()); }
+                if expr::types(&pointer) == Some(Types::ARRAY) { crate::array_contents::publish(&mut m.expressions.borrow_mut(), &pointer); }
+                pointer
+            } else { slot_value(&field).clone() };
             if matches!(location, Location::Buffer(_)) {
                 if state.escaped_bytes.iter().chain(&state.frozen_bytes)
                     .any(|other| state.resolve_alias(other) == &value)
@@ -375,12 +551,18 @@ impl Carry {
                     }
                 }
             }
-            if !expr::types(&value).is_some_and(|ty| ty.subset(domain.types))
+            if !crate::runtime_hashes::type_with_symbol(&value).is_some_and(|ty| ty.subset(domain.types))
                 || !expression_modes(&m.expressions.borrow(), &value, 32).subset(domain.modes)
                 || (value != Value::Nil && live::shape(&m.expressions.borrow(), &value) != domain.shape)
                 || !unchanged_operand(state, &value)
             {
-                return Err("iterator state escapes its carried domain".into());
+                let arena = m.expressions.borrow();
+                return Err(format!(
+                    "iterator state escapes its carried domain at {location:?} (types {:?} vs {:?}, modes {:?} vs {:?}, shape {:?} vs {:?}, aliased {})",
+                    crate::runtime_hashes::type_with_symbol(&value), domain.types,
+                    expression_modes(&arena, &value, 32), domain.modes,
+                    live::shape(&arena, &value), domain.shape, !unchanged_operand(state, &value),
+                ).into());
             }
             if matches!(&value, Value::Dynamic { id, .. } if (id.0 as usize) < first) {
                 crate::runtime_hashes::mark_escape(m, &value);

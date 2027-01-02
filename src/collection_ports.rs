@@ -44,6 +44,11 @@ pub(crate) fn hash_members(
     if !args.is_empty() {
         return Err(crate::exceptions::wrong_arguments(args.len(), 0));
     }
+    if m.iterator_hash_reads.bound(hash).is_some_and(|keys| keys.is_empty()) {
+        let (array, state) = m.state.allocate("Array", "Array", Default::default(), vec![]);
+        m.state = state;
+        return returning(m, array, destination);
+    }
     let result = {
         let mut arena = m.expressions.borrow_mut();
         let keys = name == "keys";

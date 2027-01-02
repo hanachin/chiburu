@@ -411,6 +411,8 @@ fn equivalent(left: &Machine, right: &Machine, entry: &State, scan: &mut Scan, g
     *failure = Difference::State;
     handler_flow::common_predicates(&mut shared.state, &right.state);
     handler_flow::common_predicates(&mut other.state, &left.state);
+    crate::symbolic::join::retain_keys(left, &mut shared);
+    crate::symbolic::join::retain_keys(right, &mut other);
     let next_id = shared.state.next_id.max(other.state.next_id);
     if shared.state.heap != other.state.heap || shared.state.next_id != other.state.next_id {
         for m in [&mut shared, &mut other] {

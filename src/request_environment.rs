@@ -52,6 +52,16 @@ impl Domain {
         Self { types: Types::INT, encoding: None, collections: Domains::default(), errors: 0, integers: Some(ANY_INTEGER) }
     }
 
+    // A candidate read-only view of a captured Array. Every store
+    // must independently establish this contract, including nested calls.
+    pub(crate) fn optional_scalar_array() -> Self {
+        let scalar = Types::INT.union(Types::BOOL).union(Types::SYMBOL).union(Types::OPTIONAL_BYTES);
+        let mut collections = Domains::default();
+        collections.levels[0].arrays = scalar.0;
+        Self { types: Types::ARRAY.union(Types::NIL), encoding: None,
+            collections, errors: 0, integers: None }
+    }
+
     pub(crate) fn of(machine: &Machine, value: &Value) -> Option<Self> {
         Self::for_field(machine, value, &Value::Bool(false))
     }
@@ -59,6 +69,11 @@ impl Domain {
     pub(crate) fn for_field(machine: &Machine, value: &Value, present: &Value) -> Option<Self> {
         let types = crate::runtime_hashes::type_with_symbol(value)?;
         let arena = machine.expressions.borrow();
+        // A zero-iteration binding can still point at the original header.
+        // Project its current elements, including changes through aliases.
+        let value = if types == Types::ARRAY && !machine.state.array_contents.is_empty() {
+            machine.state.array_contents.read(&arena, value)
+        } else { value };
         let retyped = |types| match value {
             Value::Dynamic { id, .. } => Value::Dynamic { id: *id, types },
             value => value.clone(),
@@ -556,7 +571,7 @@ fn read_error_cell(
     crate::load_hints::inputs::binding_tags(domain.errors);
     let mut field = |field, types: Types, encoding| arena.fresh(
         Expr::HandlerValue { event, field, encoding, modes: None,
-            element: None, shared_heap_read: false, joined_string: types.contains(Types::BYTES) }, types,
+            element: None, shared_heap_read: false, non_ascii: None, joined_string: types.contains(Types::BYTES) }, types,
     );
     let regular = field(0, domain.types, domain.encoding);
     let error = field(0, Types(0), None);

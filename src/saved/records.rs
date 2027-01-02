@@ -159,7 +159,7 @@ impl Seed {
         let entries = match partition {
             HashPartition::Strings(_) => &self.strings,
             HashPartition::Integers(_) => &self.integers,
-            HashPartition::Records(_) => unreachable!(),
+            HashPartition::Whole(_) | HashPartition::Records(_) => unreachable!(),
         };
         lookup(m, key, entries, Types::OPTIONAL_BYTES)
     }

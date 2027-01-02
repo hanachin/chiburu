@@ -65,7 +65,7 @@ pub(crate) fn residual_array(
     let elements = m.expressions.borrow().element(&left)
         .zip(m.expressions.borrow().element(&right));
     let Some(((left_types, _), (right_types, _))) = elements else { return Ok(None); };
-    if !left_types.union(right_types).subset(Types(15)) {
+    if !left_types.union(right_types).subset(Types(15).union(Types::SYMBOL)) {
         return Ok(None);
     }
     verify(m, "Array", selector, implicit)?;
@@ -98,7 +98,7 @@ pub(crate) fn shared_send(
     for item in [left, right] {
         let value = if let Some(shared) = crate::runtime_hashes::shared_array(m, item) {
             if !m.state.array_contents.is_empty() {
-                m.state.array_contents.check_read(&m.expressions.borrow(), &shared)?;
+                crate::array_contents::check_access(m, &shared)?;
             }
             shared
         } else if expr::types(item) == Some(Types::ARRAY) ||
@@ -106,7 +106,9 @@ pub(crate) fn shared_send(
             crate::arrays::scalar_array(m, item)?
         } else { return Ok(None); };
         let types = crate::runtime_hashes::array_domain(m, &value);
-        if !types.subset(Types(15)) { return Ok(None); }
+        // Symbols use the same payload comparison as strings with a
+        // distinct storage tag. Check the element methods below as usual.
+        if !types.subset(Types(15).union(Types::SYMBOL)) { return Ok(None); }
         if operands.is_empty() {
             let selector = if name == "!=" { "==" } else { name };
             verify(m, "Array", selector, implicit && selector == name)?;

@@ -684,6 +684,7 @@ fn current_reference(m: &Machine, input: &Input) -> Option<Value> {
         return plain_field(m, receiver, field);
     }
     let value = read(m, input).ok()?;
+    if crate::request_environment::shared(&value).is_some() { return None; }
     (m.resolve(&value) == value).then_some(value)
 }
 
@@ -733,7 +734,7 @@ pub(crate) fn finish_writes(
     }
     let program = m.source_transfers.borrow_mut().get(&frame.record, &frame.flow);
     let stable_resolution = m.state.aliases.is_empty() && m.state.assumptions.is_empty()
-        && m.shared_saved_arrays.is_empty();
+        && m.shared_saved_collections.is_empty();
     let mut copied = 0;
     let mut loaded = 0;
     let mut resolved_constants = 0;
@@ -809,6 +810,13 @@ fn execute(m: &mut Machine, limit: usize, stop: Option<usize>, project_inside: b
         let a = m.stack.last().unwrap();
         let Some(operation) = program.operations.get(pc).and_then(Option::as_ref) else { break; };
         if matches!(operation, Operation::Write(_, Input::Ivar(_) | Input::Namespace { .. })) { break; }
+        // Native lexical cells require an ordered read. They cannot be
+        // copied into a Ruby register as plain capture values.
+        if let Operation::Write(_, input @ Input::Cell { .. }) = operation {
+            // Invalid coordinates still fail at the ordinary instruction,
+            // after the visit and budget have been accounted for.
+            if read(m, input).is_ok_and(|value| crate::request_environment::shared(&value).is_some()) { break; }
+        }
         // An unknown branch leaves the machine untouched for the work queue.
         let destination = if let Operation::Branch(branch) = operation {
             let Some(destination) = branch.destination(|slot| a.registers.get(slot).map(|value| m.resolve(value)), pc) else { break; };

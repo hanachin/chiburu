@@ -73,9 +73,7 @@ fn class_facts(
 ) -> Option<Facts> {
     let value = m.resolve(value);
     let Some(types) = expr::types(&value) else { return Some(Facts::default()) };
-    let possible = CLASS_DOMAINS.iter()
-        .filter(|(domain, tag, _)| types.contains(*domain) && mask & tag != 0)
-        .fold(Types(0), |all, (domain, _, _)| all.union(*domain));
+    let possible = types.with_tags(mask);
     if possible == Types(0) {
         return None;
     }

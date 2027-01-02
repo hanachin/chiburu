@@ -3,6 +3,7 @@
 //! of all the rows seen so far. Discovery proposes a layout. Every actual
 //! store in the ordered pass must then fit it.
 use super::*;
+use crate::heap_strings::Modes;
 use crate::heap_regions::{Partition, Regions};
 use crate::runtime_hashes::{self, Allocation, collection_slot};
 pub(super) use crate::runtime_hashes::type_with_symbol as scalar;
@@ -80,17 +81,91 @@ pub(crate) fn symbol_test(arena: &expr::Expressions, value: &Value, name: &str) 
     if !values.contains(name) { Some(false) } else { (values.len() == 1).then_some(true) }
 }
 
-// Keep a separate type union per literal Symbol tag. This refines
-// guarded field loads without changing the storage or object identity.
+// A payload carries both its possible Ruby types and the encodings of
+// its String alternatives. A Symbol or nil adds no String encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Payload {
+    types: Types,
+    modes: Modes,
+}
+
+impl Payload {
+    fn new(arena: &expr::Expressions, value: &Value, types: Types) -> Self {
+        let modes = if types.contains(Types::BYTES) {
+            crate::heap_strings::expression_modes(arena, value, 32)
+        } else { Modes::EMPTY };
+        Self { types, modes }
+    }
+
+    fn include(&mut self, other: Self) {
+        self.types = self.types.union(other.types);
+        self.modes = self.modes.union(other.modes);
+    }
+
+    fn admits(self, arena: &expr::Expressions, value: &Value, types: Types) -> bool {
+        types.subset(self.types.union(Types::NIL))
+            && (!types.contains(Types::BYTES) || Self::new(arena, value, types).modes.subset(self.modes))
+    }
+}
+
+// Each literal tag has its own join. None indicates a tag that can
+// be assigned independently of its payload.
+type Cases = BTreeMap<Rc<str>, Option<BTreeMap<String, Payload>>>;
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
-pub(super) struct Variants(BTreeMap<String, BTreeMap<Rc<str>, Option<BTreeMap<String, Types>>>>);
+pub(super) struct Variants(BTreeMap<String, Cases>);
 
 impl Variants {
-    fn observe(&mut self, tag: &str, symbol: &Rc<str>, name: &str, ty: Types) {
+    // A shared layout describes every legal future store. Only freshly
+    // allocated rows appended in this loop can reach the first consumer.
+    // Include all append sites, including paths that terminate early.
+    pub(super) fn produced(arena: &expr::Expressions, owner: ExprId, body: &[crate::plan::EachNode]) -> Option<Self> {
+        use crate::{plan::EachNode, runtime_hashes::Action};
+        let layout = arena.object_rows.get(&owner)?;
+        let [object] = layout.objects.as_slice() else { return None };
+        if layout.variants.0.is_empty() || !object.fields.iter().any(|(_, field)|
+            matches!(field, Field::Column { ty, .. } if mixed(*ty))) { return None; }
+        let mut result = Self::default();
+        for node in body {
+            let EachNode::Hash { action, .. } = node else { continue };
+            let Action::PushArray { array, items, allocations } = action.as_ref() else {
+                if matches!(action.as_ref(), Action::StoreField { .. } | Action::EditArray { .. }) { return None; }
+                continue;
+            };
+            if !matches!(array, Value::Dynamic { id, .. } if *id == owner) {
+                if !crate::array_facts::disjoint(arena, array, &Value::Dynamic { id: owner, types: Types::ARRAY }) {
+                    return None;
+                }
+                continue;
+            }
+            let mut seen = BTreeSet::new();
+            for value in items {
+                let Value::Dynamic { id, types: Types::INSTANCE } = value else { return None };
+                if !seen.insert(*id) { return None; }
+                let (fields, values) = allocations.iter().find_map(|a| match a {
+                    Allocation::Instance { event, fields, items } if *event == id.0 => Some((fields, items)),
+                    _ => None,
+                })?;
+                let get = |name: &str| values.get(fields.iter().position(|f| f == &FieldKey::ivar(&object.class, name))?);
+                for tag in layout.variants.0.keys() {
+                    if !matches!(layout.symbol_fields.get(tag), Some(Some(_))) { continue; }
+                    let Value::Symbol(symbol) = get(tag)? else { return None };
+                    for (name, field) in &object.fields {
+                        if matches!(field, Field::Column { ty, .. } if mixed(*ty)) {
+                            let value = get(name)?;
+                            result.observe(tag, symbol, name, Payload::new(arena, value, scalar(value)?));
+                        }
+                    }
+                }
+            }
+        }
+        (!result.0.is_empty()).then_some(result)
+    }
+
+    fn observe(&mut self, tag: &str, symbol: &Rc<str>, name: &str, ty: Payload) {
         let fields = self.0.entry(tag.into()).or_default().entry(symbol.clone())
             .or_insert_with(|| Some(BTreeMap::new()));
         if let Some(fields) = fields {
-            fields.entry(name.into()).and_modify(|t| *t = t.union(ty)).or_insert(ty);
+            fields.entry(name.into()).and_modify(|t| t.include(ty)).or_insert(ty);
         }
     }
 
@@ -143,12 +218,60 @@ pub(super) fn write_permitted(m: &Machine, row: &Value, layout: &Layout, name: &
             }
             if name == column && cases.iter().any(|(symbol, fields)|
                 known.is_none_or(|key| key == symbol.as_ref()) && fields.as_ref().is_some_and(|fields|
-                    !fields.get(name).is_some_and(|allowed| ty.subset(allowed.union(Types::NIL))))) {
+                    !fields.get(name).is_some_and(|allowed| allowed.admits(&m.expressions.borrow(), value, ty)))) {
                 return false;
             }
         }
     }
     true
+}
+
+// A successful discriminator test constrains the current payload, even
+// when the tag itself dies at a shared case body. Project the constraint
+// onto the reaching definition. The join unions the possible types and
+// discards definitions absent on any edge. Stores still kill or widen it.
+pub(crate) fn guard_fields(m: &mut Machine, test: &Value, truth: bool) {
+    let arena = m.expressions.borrow();
+    if arena.object_rows.is_empty() { return; }
+    let Some((key, symbol, true)) = crate::branch_facts::symbol_guard(&arena, test, truth) else { return };
+    let Value::Dynamic { id: source, .. } = key else { return };
+    let Some(Expr::LoadField { row, field, .. }) = arena.ordered_result(key) else { return };
+    let FieldKey::Ivar { name, .. } = field else { return };
+    let Some(shape) = live::shape(&arena, row) else { return };
+    if shape.member != 0 { return; }
+    let Some(layout) = arena.object_rows.get(&shape.rows) else { return };
+    if !matches!(layout.symbol_fields.get(name.as_ref()), Some(Some(_))) { return; }
+    if !m.array_facts.fields.current_load(row, field, *source) && !invariant_tag(layout, name) { return; }
+    let Some(fields) = layout.variants.0.get(name.as_ref()).and_then(|cases| cases.get(symbol))
+        .and_then(Option::as_ref) else { return };
+    for (column, field) in &layout.objects[0].fields {
+        let Field::Column { key, ty, .. } = field else { continue };
+        if !mixed(*ty) { continue; }
+        let Some(domain) = fields.get(column) else { continue };
+        let storage = if ty.contains(Types::NIL) { domain.types.union(Types::NIL) } else { domain.types };
+        let selected = m.array_facts.fields.variants(row)
+            .and_then(|v| v.0.get(name.as_ref())?.get(symbol)?.as_ref()?.get(column))
+            .map(|p| p.types).filter(|t| t.subset(storage)).unwrap_or(storage);
+        if selected.subset(*ty) && (selected != *ty || domain.modes.singleton().is_some()) {
+            m.array_facts.fields.constrain_payload(row, key, selected, domain.modes);
+        }
+    }
+}
+
+// A callee can share the physical layout without accepting every
+// payload type ever stored in it. Pass only type constraints, never a
+// caller's row identity, load expression, or path-local guard.
+pub(crate) fn input_fields(m: &Machine, row: &Value, shape: live::Shape, layout: &Layout)
+    -> Rc<[(FieldKey, Types)]>
+{
+    if shape.member != 0 || layout.variants.0.is_empty() { return Rc::from([]); }
+    layout.objects[0].fields.iter().filter_map(|(name, field)| {
+        let Field::Column { key, ty, .. } = field else { return None };
+        if !mixed(*ty) { return None; }
+        let guarded = refine_field(m, layout, row, name, *ty);
+        let current = m.array_facts.fields.read(shape.rows, row, key, guarded);
+        (current != *ty && current.subset(*ty)).then(|| (key.clone(), current))
+    }).collect()
 }
 
 pub(super) fn refine_field(m: &Machine, layout: &Layout, row: &Value, name: &str, ty: Types) -> Types {
@@ -157,33 +280,16 @@ pub(super) fn refine_field(m: &Machine, layout: &Layout, row: &Value, name: &str
         let Some(symbol) = m.array_facts.fields.tag(row, &layout.objects[0].class, tag) else { continue };
         if !matches!(layout.symbol_fields.get(tag), Some(Some(_))) { continue; }
         if let Some(domain) = cases.get(symbol).and_then(Option::as_ref).and_then(|fields| fields.get(name)) {
-            return if ty.contains(Types::NIL) { domain.union(Types::NIL) } else { *domain };
+            return if ty.contains(Types::NIL) { domain.types.union(Types::NIL) } else { domain.types };
         }
     }
     let arena = m.expressions.borrow();
     let mut excluded = BTreeMap::<&str, BTreeSet<&str>>::new();
     for (test, truth) in m.state.assumptions.iter() {
-        let (Value::Dynamic { id, .. }, Value::Bool(result)) = (test, truth) else { continue };
-        let (mut test_id, mut result) = (*id, *result);
-        loop {
-            match &arena.nodes[test_id.0 as usize] {
-                Expr::Snapshot { value: Value::Dynamic { id, .. }, .. } => test_id = *id,
-                Expr::Apply { op: PureOp::Not, args } if matches!(args.as_slice(), [Value::Dynamic { .. }]) => {
-                    let Value::Dynamic { id, .. } = args[0] else { unreachable!() };
-                    result = !result;
-                    test_id = id;
-                }
-                _ => break,
-            }
-        }
-        let Expr::Apply { op: PureOp::Equal, args } = &arena.nodes[test_id.0 as usize] else { continue };
-        let ([key, Value::Symbol(symbol)] | [Value::Symbol(symbol), key]) = args.as_slice() else { continue };
+        let Value::Bool(truth) = truth else { continue };
+        let Some((key, symbol, result)) = crate::branch_facts::symbol_guard(&arena, test, *truth) else { continue };
         let Value::Dynamic { id, .. } = key else { continue };
-        let source = match &arena.nodes[id.0 as usize] {
-            Expr::Snapshot { value: Value::Dynamic { id, .. }, .. } => *id,
-            _ => *id,
-        };
-        let Expr::LoadField { row: tested, field, .. } = &arena.nodes[source.0 as usize] else { continue };
+        let Some(Expr::LoadField { row: tested, field, .. }) = arena.ordered_result(key) else { continue };
         if !matches!((tested, row), (Value::Dynamic { id: a, .. }, Value::Dynamic { id: b, .. }) if a == b) { continue; }
         let FieldKey::Ivar { name: tag, .. } = field else { continue };
         let tag = tag.as_ref();
@@ -201,7 +307,7 @@ pub(super) fn refine_field(m: &Machine, layout: &Layout, row: &Value, name: &str
         }
         if let Some(domain) = layout.variants.0.get(tag).and_then(|v| v.get(symbol))
             .and_then(Option::as_ref).and_then(|f| f.get(name)) {
-            return if ty.contains(Types::NIL) { domain.union(Types::NIL) } else { *domain };
+            return if ty.contains(Types::NIL) { domain.types.union(Types::NIL) } else { domain.types };
         }
     }
     // Several when labels can join before the payload is read. They
@@ -210,7 +316,7 @@ pub(super) fn refine_field(m: &Machine, layout: &Layout, row: &Value, name: &str
         let Some(Some(symbols)) = layout.symbol_fields.get(tag) else { continue };
         let cases = &layout.variants.0[tag];
         let domain = symbols.iter().filter(|key| !rejected.contains(key.as_ref()))
-            .try_fold(Types(0), |out, key| Some(out.union(*cases.get(key)?.as_ref()?.get(name)?)));
+            .try_fold(Types(0), |out, key| Some(out.union(cases.get(key)?.as_ref()?.get(name)?.types)));
         if let Some(domain) = domain.filter(|d| d.0 != 0 && d.subset(ty)) {
             return if ty.contains(Types::NIL) { domain.union(Types::NIL) } else { domain };
         }
@@ -284,11 +390,15 @@ impl Eq for Discovery {}
 
 impl Discovery {
     fn propose(m: &Machine, root: Value, schema: Schema) -> R<()> {
-        let Some((first, batch)) = m.native_frame.as_ref().and_then(|f|
-            Some((f.first_expression, f.tree_learning.as_ref()?))) else {
+        let scope = if let Some(f) = &m.native_frame {
+            f.tree_learning.as_ref().map(|batch| (f.first_expression, batch))
+        } else {
+            m.source_loop.as_ref().and_then(|s| s.tree_learning.as_ref()).map(|(first, batch)| (*first, batch))
+        };
+        let Some((first, batch)) = scope else {
             return Err(Failure::NeedTreePromotion(root, Box::new(schema)));
         };
-        batch.0.borrow_mut().suspend(first, root, Box::new(schema))
+        batch.0.borrow_mut().suspend(first, root, Box::new(schema)).map(|_| ())
     }
 
     pub(crate) fn pending(&self) -> bool { self.0.borrow().0.is_some() }
@@ -309,7 +419,10 @@ impl Discovery {
 }
 
 impl Promotions {
-    pub(crate) fn suspend(&mut self, first: usize, array: Value, schema: Box<Schema>) -> R<()> {
+    // Return whether this arm contributed a new requirement. Repeating
+    // the same requirement is a natural boundary for the speculative
+    // walk. Replaying checks every arm against the combined contract.
+    pub(crate) fn suspend(&mut self, first: usize, array: Value, schema: Box<Schema>) -> R<bool> {
         if !matches!(array, Value::Dynamic { id, types: Types::ARRAY } if (id.0 as usize) < first)
             || schema.invalid || schema.linked()
         {
@@ -320,11 +433,12 @@ impl Promotions {
             let layout = schema.into_contract()?;
             let mut merged = prior.clone();
             merged.include(&layout)?;
+            if *prior == merged { return Ok(false); }
             *prior = merged;
         } else {
             self.0 = Some((array, schema));
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn finish(self, result: R<()>) -> R<()> {
@@ -425,7 +539,7 @@ impl Schema {
                 };
                 for (tag, key) in &node.ivars {
                     if let Value::Symbol(symbol) = state.resolve_alias(key) {
-                        self.variants.observe(tag, symbol, name, ty);
+                        self.variants.observe(tag, symbol, name, Payload::new(&m.expressions.borrow(), value, ty));
                     }
                 }
                 if ty.contains(Types::INSTANCE) {
@@ -679,7 +793,7 @@ impl Schema {
             let Some(Expr::CollectionSlot { event, values: Some(items) }) = arena.nodes.get(rows.0 as usize) else { continue };
             if *event != rows.0 { continue; }
             if items.subset(Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL)) {
-                return Some(Failure::NeedArrayPromotion(*id));
+                return Some(Failure::NeedArrayPromotion(*id, Types(15)));
             }
             if *items != Types::INSTANCE { continue; }
             let Some(layout) = arena.object_rows.get(rows) else { continue };
@@ -774,7 +888,7 @@ impl Schema {
                         return None;
                     }
                     let entries = layout.hash_fields.get(name.as_ref())?.as_ref()?;
-                    return indexed(entries).then_some((shape, name.as_ref()));
+                    return (entries.is_empty() || indexed(entries)).then_some((shape, name.as_ref()));
                 }
                 _ => return None,
             }
@@ -788,6 +902,27 @@ impl Schema {
         if !types.contains(Types::HASH) || Self::record_field(arena, *parent).is_none() { return; }
         let Some(key) = runtime_hashes::indexed_key(arena, key) else { return };
         arena.record_children.insert(*id, (*parent, key));
+    }
+
+    // A scalar array stored directly under a record key has its own
+    // element bounds. Ask the owner to replay all reads and writes
+    // before publishing the header, including reads through aliases.
+    pub(crate) fn request_record_array(m: &Machine, hash: &Value, key: &Value, partition: Partition) -> R<()> {
+        let arena = m.expressions.borrow();
+        let Some(key) = runtime_hashes::indexed_key(&arena, key) else { return Ok(()) };
+        let Value::Dynamic { id, .. } = hash else { return Ok(()) };
+        let Some((shape, name)) = Self::record_field(&arena, *id)
+            .or_else(|| m.array_facts.fields.assigned_hash(&arena, *id)) else { return Ok(()) };
+        let layout = &arena.object_rows[&shape.rows];
+        let Some(Some(entries)) = layout.hash_fields.get(name) else { return Ok(()) };
+        if entries.get(&key).is_some_and(|ty| ty.contains(Types::HASH)) { return Ok(()); }
+        let Some(root) = shape.collector(&arena) else { return Ok(()) };
+        let mut next = Self::from_layout(layout)?;
+        if merge_partition(&mut next.collectors, name, key.clone(), partition) {
+            merge_keys(&mut next.hash_fields, name, &Some(BTreeMap::from([(key, Types::ARRAY)])));
+            return Err(Failure::NeedTreePromotion(root, Box::new(next)));
+        }
+        Ok(())
     }
 
     pub(crate) fn request_partition(m: &Machine, hash: &Value, partition: Partition) -> R<()> {
@@ -899,9 +1034,10 @@ impl Schema {
                 for (symbol, fields) in variants {
                     if known.is_some_and(|key| key != symbol.as_ref()) { continue; }
                     let Some(fields) = fields else { continue };
-                    let column = fields.entry(name.to_owned()).or_insert(Types::NIL);
-                    changed |= !incoming.subset(*column);
-                    *column = column.union(incoming);
+                    let column = fields.entry(name.to_owned()).or_insert(Payload { types: Types::NIL, modes: Modes::EMPTY });
+                    let previous = *column;
+                    column.include(Payload::new(&m.expressions.borrow(), value, incoming));
+                    changed |= *column != previous;
                 }
             }
         }
@@ -1033,6 +1169,16 @@ pub(super) fn check_record(m: &Machine, layout: &Layout, name: &str, item: &Valu
         }
     }
     Ok(())
+}
+
+/// A String array held directly in a collector field is installed by
+/// pack_strings, both at construction and on replacement. It always
+/// allocates a fresh header. Bulk results cannot alias this allocation.
+pub(crate) fn packed_string_array(arena: &expr::Expressions, array: &Value) -> bool {
+    let Some(Expr::LoadField { row, field: FieldKey::Ivar { name, .. }, .. }) =
+        arena.ordered_result(array) else { return false };
+    live::shape(arena, row).is_some_and(|shape| shape.collector(arena).is_some()
+        && arena.object_rows[&shape.rows].array_fields.get(name.as_ref()) == Some(&Types::OPTIONAL_BYTES))
 }
 
 pub(super) fn annotate(m: &Machine, value: &Value, reference: live::Shape, ty: Types, name: &str) {
@@ -1179,6 +1325,39 @@ fn pack_string_items(m: &mut Machine, child: u64, allocations: &mut Vec<Allocati
     Ok(array)
 }
 
+// Existing headers are writable through both the old owner and the new
+// field. Check the element contract in both directions before reusing one.
+pub(super) fn shared_children(m: &Machine, reference: live::Shape, value: &Value) -> R<Option<Value>> {
+    let Some(array @ Value::Dynamic { id, .. }) = runtime_hashes::shared_array(m, value) else { return Ok(None) };
+    let arena = m.expressions.borrow();
+    let Some(&source) = arena.instance_refs.get(&id) else { return Ok(None) };
+    if arena.heap_regions(&array).is_none_or(|r| r.whole.writes(Types::ARRAY) != Types::INSTANCE) {
+        return Ok(None);
+    }
+    Schema::connect(m, reference, source)?;
+    Ok(Some(array))
+}
+
+// A fresh child list has the same contract whether it first becomes
+// visible through a constructor or a later replacement of the field.
+pub(super) fn pack_children(m: &mut Machine, child: u64, reference: live::Shape, name: &str,
+    allocations: &mut Vec<Allocation>, first: u64) -> R<Value>
+{
+    let data = m.state.heap[&child].data.clone();
+    let (event, array) = collection_slot(m, Types::ARRAY, Some(Types::INSTANCE));
+    annotate(m, &array, reference, Types::ARRAY, name);
+    m.state.runtime_arrays.insert(child, array.clone());
+    let mut items = Vec::with_capacity(data.len());
+    for item in &data {
+        items.push(pack(m, &array, item, allocations, first)?);
+    }
+    if items.is_empty() {
+        m.array_facts.set_shape(&array, crate::array_facts::Shape::default());
+    }
+    allocations.push(Allocation::Array { event, items, frozen: false });
+    Ok(array)
+}
+
 pub(crate) fn pack(m: &mut Machine, array: &Value, item: &Value, allocations: &mut Vec<Allocation>, first: u64) -> R<Value> {
     let Value::Dynamic { id, .. } = array else { unreachable!() };
     let reference = *m.expressions.borrow().instance_refs.get(id).ok_or("missing collector reference")?;
@@ -1222,7 +1401,11 @@ pub(crate) fn pack(m: &mut Machine, array: &Value, item: &Value, allocations: &m
     for (name, field) in &object.fields {
         let Field::Column { key, ty, encoding, .. } = field else { return Err("collector requires writable fields".into()); };
         let mut value = m.resolve(node.ivars.get(name).unwrap_or(&Value::Nil));
-        if scalar(&value).is_some_and(|t| t.contains(Types::ARRAY.union(Types::HASH))) {
+        if scalar(&value) == Some(Types::ARRAY) && ty.contains(Types::ARRAY)
+            && layout.array_fields.get(name).is_none_or(|kind| *kind == Types::INSTANCE)
+        {
+            value = shared_children(m, reference, &value)?.ok_or("child Array needs a compatible instance layout")?;
+        } else if scalar(&value).is_some_and(|t| t.contains(Types::ARRAY.union(Types::HASH))) {
             return Err("collector field requires a verified local collection".into());
         }
         if let Value::Local(child) = value {
@@ -1236,26 +1419,10 @@ pub(crate) fn pack(m: &mut Machine, array: &Value, item: &Value, allocations: &m
                     pack_strings(m, child, reference, name, allocations)?
                 }
                 "Array" if ty.contains(Types::ARRAY) => {
-                    if let Some(array) = m.state.runtime_arrays.get(&child) {
-                        let Value::Dynamic { id, .. } = array else { unreachable!() };
-                        let shape = m.expressions.borrow().instance_refs.get(id).copied()
-                            .ok_or("child Array needs an instance schema")?;
-                        Schema::connect(m, reference, shape)?;
-                        if m.expressions.borrow().heap_regions(array)
-                            .is_none_or(|r| r.whole.writes(Types::ARRAY) != Types::INSTANCE)
-                        { return Err("child Array has incompatible writes".into()); }
-                        array.clone()
+                    if m.state.runtime_arrays.contains_key(&child) {
+                        shared_children(m, reference, &value)?.ok_or("child Array has incompatible writes")?
                     } else {
-                        let (e, children) = collection_slot(m, Types::ARRAY, Some(Types::INSTANCE));
-                        annotate(m, &children, reference, Types::ARRAY, name);
-                        m.state.runtime_arrays.insert(child, children.clone());
-                        let mut nested = Vec::new();
-                        for v in &o.data { nested.push(pack(m, &children, v, allocations, first)?); }
-                        if nested.is_empty() {
-                            m.array_facts.set_shape(&children, crate::array_facts::Shape::default());
-                        }
-                        allocations.push(Allocation::Array { event: e, items: nested, frozen: false });
-                        children
+                        pack_children(m, child, reference, name, allocations, first)?
                     }
                 }
                 "Hash" if ty.contains(Types::HASH) && m.state.runtime_hashes.contains_key(&child) => {
@@ -1345,7 +1512,7 @@ pub(crate) fn pack(m: &mut Machine, array: &Value, item: &Value, allocations: &m
                 if let Some(Value::Symbol(key)) = node.ivars.get(tag).map(|v| m.resolve(v)) {
                     if cases.get(&key) == Some(&None) { continue; }
                     let allowed = cases.get(&key).and_then(Option::as_ref).and_then(|f| f.get(name));
-                    if !allowed.is_some_and(|expected| scalar(&value).is_some_and(|actual| actual.subset(*expected))) {
+                    if !allowed.is_some_and(|expected| scalar(&value).is_some_and(|actual| expected.admits(&m.expressions.borrow(), &value, actual))) {
                         return Err("collector changes a tagged payload".into());
                     }
                 }
@@ -1358,7 +1525,9 @@ pub(crate) fn pack(m: &mut Machine, array: &Value, item: &Value, allocations: &m
         check_record(m, &layout, name, &value)?;
         check_integer(m, reference, *ty, &value)?;
         runtime_hashes::mark_escape(m, &value);
-        crate::heap_strings::store(m, crate::heap_strings::Slot::Array, &value);
+        // The collector stores an instance reference. Its String fields
+        // are checked by the column contract above. Only actual Array
+        // elements (including those in pack_string_items) reach Array#[].
         if ty.contains(Types::ARRAY.union(Types::BYTES)) || ty.contains(Types::NIL) && ty.contains(Types::HASH)
             || layout.variants.0.contains_key(name) {
             crate::array_contents::publish(&mut m.expressions.borrow_mut(), &value);
@@ -1374,6 +1543,138 @@ pub(crate) fn pack(m: &mut Machine, array: &Value, item: &Value, allocations: &m
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shared_layout_does_not_add_later_stores_to_an_empty_collectors_first_visit() {
+        use super::super::field_versions::summarize;
+        use crate::{ids::NodeId, plan::EachNode, runtime_hashes::Action};
+        let mut m = Machine::new(crate::world::World::new(serde_json::json!({
+            "classes": {}, "objects": [], "methods": {}, "ireps": []
+        })).unwrap()).unwrap();
+        let (event, array) = collection_slot(&mut m, Types::ARRAY, Some(Types::INSTANCE));
+        let rows = ExprId(event);
+        let shape = live::Shape { rows, member: 0 };
+        live::bind(&mut m.expressions.borrow_mut(), &array, shape);
+        let payload = Types::BYTES.union(Types::SYMBOL);
+        let kind = FieldKey::ivar("Node", "@kind");
+        let body = FieldKey::ivar("Node", "@body");
+        let mut schema = Schema {
+            class: Some("Node".into()),
+            fields: BTreeMap::from([("@kind".into(), Types::SYMBOL), ("@body".into(), payload)]),
+            symbol_fields: BTreeMap::from([("@kind".into(), Some(BTreeSet::from(["a".into(), "b".into()])))]),
+            ..Schema::default()
+        };
+        for name in ["a", "b"] {
+            schema.variants.observe("@kind", &name.into(), "@body", Payload { types: payload, modes: Modes::ALL });
+        }
+        m.expressions.borrow_mut().object_rows.insert(rows, schema.into_contract().unwrap());
+        let before = [Action::Materialize { allocations: vec![Allocation::Array {
+            event, items: vec![], frozen: false,
+        }] }];
+        let mut push = |label: &str, value: Value, next| {
+            let (event, row) = collection_slot(&mut m, Types::INSTANCE, None);
+            live::bind(&mut m.expressions.borrow_mut(), &row, shape);
+            EachNode::Hash { next: NodeId(next), action: Rc::new(Action::PushArray {
+                array: array.clone(), items: vec![row], allocations: vec![Allocation::Instance {
+                    event, fields: vec![kind.clone(), body.clone()], items: vec![Value::Symbol(label.into()), value],
+                }],
+            }) }
+        };
+        let nodes = [
+            push("a", Value::Symbol("name".into()), 1),
+            push("b", Value::text("text"), 2),
+            EachNode::Advance { append: None, cursor: None },
+        ];
+        let (latch, exits) = summarize(&m.expressions.borrow(), &before, &nodes, 1);
+        let (_, row) = collection_slot(&mut m, Types::INSTANCE, None);
+        live::bind(&mut m.expressions.borrow_mut(), &row, shape);
+        let read = |facts: &super::super::field_versions::Versions| {
+            let mut edge = m.clone();
+            edge.array_facts.fields = facts.for_element(&edge.expressions.borrow(), &array, &row);
+            let mut arena = edge.expressions.borrow_mut();
+            let tag = arena.fresh(Expr::LoadField { row: row.clone(), field: kind.clone(), modes: None }, Types::SYMBOL);
+            let test = arena.apply(PureOp::Equal, vec![Value::Symbol("a".into()), tag], Types::BOOL);
+            drop(arena);
+            guard_fields(&mut edge, &test, true);
+            edge.array_facts.fields.read(rows, &row, &body, payload)
+        };
+        assert_eq!(read(&latch), payload);
+        assert_eq!(read(&exits[0]), Types::SYMBOL);
+        let mut changed = exits[0].clone();
+        changed.store(&m.expressions.borrow(), &row, &body, &Value::text("replacement"));
+        assert_eq!(read(&changed), payload);
+    }
+
+    #[test]
+    fn a_shared_case_body_sees_only_payloads_of_the_arriving_labels() {
+        use super::super::field_versions::Versions;
+        let mut m = Machine::new(crate::world::World::new(serde_json::json!({
+            "classes": {}, "objects": [], "methods": {}, "ireps": []
+        })).unwrap()).unwrap();
+        let (event, _) = collection_slot(&mut m, Types::ARRAY, Some(Types::INSTANCE));
+        let rows = ExprId(event);
+        let (_, row) = collection_slot(&mut m, Types::INSTANCE, None);
+        live::bind(&mut m.expressions.borrow_mut(), &row, live::Shape { rows, member: 0 });
+        let payload = Types::BYTES.union(Types::SYMBOL).union(Types::INT);
+        let mut schema = Schema {
+            class: Some("Node".into()),
+            fields: BTreeMap::from([("@kind".into(), Types::SYMBOL), ("@body".into(), payload)]),
+            symbol_fields: BTreeMap::from([("@kind".into(), Some(BTreeSet::from([
+                "word".into(), "name".into(), "number".into(), "changed".into(),
+            ])))]),
+            ..Schema::default()
+        };
+        for (name, ty) in [("word", Types::BYTES), ("name", Types::SYMBOL), ("number", Types::INT)] {
+            let modes = if ty == Types::BYTES { Modes::one(Encoding::Utf8) } else { Modes::EMPTY };
+            schema.variants.observe("@kind", &name.into(), "@body", Payload { types: ty, modes });
+        }
+        schema.variants.assign("@kind", &"changed".into());
+        m.expressions.borrow_mut().object_rows.insert(rows, schema.into_contract().unwrap());
+        let kind = FieldKey::ivar("Node", "@kind");
+        let body = FieldKey::ivar("Node", "@body");
+        let key = m.expressions.borrow_mut().fresh(Expr::LoadField {
+            row: row.clone(), field: kind.clone(), modes: None,
+        }, Types::SYMBOL);
+        let Value::Dynamic { id, .. } = key else { unreachable!() };
+        m.array_facts.fields.remember_load(&row, &kind, id, Types::SYMBOL);
+        let arm = |m: &Machine, name: &str| {
+            let mut edge = m.clone();
+            let test = edge.expressions.borrow_mut().apply(PureOp::Equal,
+                vec![key.clone(), Value::Symbol(name.into())], Types::BOOL);
+            crate::symbolic::refine(&mut edge, &test, &test, false, true);
+            edge
+        };
+        let word = arm(&m, "word");
+        let name = arm(&m, "name");
+        let mut common = Versions::merge(&[&word, &name]);
+        assert_eq!(common.read(rows, &row, &body, payload), Types::BYTES.union(Types::SYMBOL));
+        let mode = |fields: &Versions| fields.modes(&m.expressions.borrow(), &row, &body);
+        assert_eq!(mode(&word.array_facts.fields), Some(Modes::one(Encoding::Utf8)));
+        assert_eq!(mode(&common), Some(Modes::one(Encoding::Utf8)));
+        assert_eq!(mode(&arm(&m, "changed").array_facts.fields), None);
+        let binary = m.expressions.borrow_mut().encoded(Value::text("b"), Encoding::Binary, Types::BYTES);
+        assert!(!write_permitted(&word, &row, &m.expressions.borrow().object_rows[&rows], "@body", Types::BYTES, &binary));
+        let arguments = |edge: &Machine| {
+            let arena = edge.expressions.borrow();
+            input_fields(edge, &row, live::Shape { rows, member: 0 }, &arena.object_rows[&rows])
+        };
+        assert!(arguments(&m).is_empty());
+        assert_eq!(arguments(&word).as_ref(), &[(body.clone(), Types::BYTES)]);
+        let mut joined = m.clone();
+        joined.array_facts.fields = common.clone();
+        assert_eq!(arguments(&joined).as_ref(), &[(body.clone(), Types::BYTES.union(Types::SYMBOL))]);
+        assert_eq!(Versions::merge(&[&word, &m]).read(rows, &row, &body, payload), payload);
+        let unknown = m.expressions.borrow_mut().fresh(Expr::Field(b"alias".to_vec()), Types::INSTANCE);
+        common.store(&m.expressions.borrow(), &unknown, &body, &Value::int(1));
+        assert_eq!(common.read(rows, &row, &body, payload), payload);
+        // A possible Integer store widens the Ruby types, but only a
+        // different String encoding invalidates the UTF-8 proof.
+        assert_eq!(mode(&common), Some(Modes::one(Encoding::Utf8)));
+        common.store(&m.expressions.borrow(), &unknown, &body, &binary);
+        assert_eq!(mode(&common), Some(Modes::one(Encoding::Utf8).union(Modes::one(Encoding::Binary))));
+        m.array_facts.fields.store(&m.expressions.borrow(), &unknown, &kind, &Value::Symbol("changed".into()));
+        assert_eq!(arm(&m, "word").array_facts.fields.read(rows, &row, &body, payload), payload);
+    }
 
     #[test]
     fn a_loop_can_keep_a_constructor_tag_only_when_aliases_cannot_change_it() {
@@ -1396,8 +1697,8 @@ mod tests {
                 symbol_fields: BTreeMap::from([("@kind".into(), Some(BTreeSet::from(["word".into(), "list".into()])))]),
                 ..Schema::default()
             };
-            schema.variants.observe("@kind", &"word".into(), "@body", Types::BYTES);
-            schema.variants.observe("@kind", &"list".into(), "@body", Types::ARRAY);
+            schema.variants.observe("@kind", &"word".into(), "@body", Payload { types: Types::BYTES, modes: Modes::ALL });
+            schema.variants.observe("@kind", &"list".into(), "@body", Payload { types: Types::ARRAY, modes: Modes::ALL });
             let layout = schema.into_contract().unwrap();
             m.expressions.borrow_mut().object_rows.insert(rows, layout.clone());
             m.array_facts.fields = Default::default();
@@ -1405,6 +1706,34 @@ mod tests {
             assert_eq!(refine_field(&m, &layout, &row, "@body", mixed),
                 if nullable { mixed } else { Types::OPTIONAL_BYTES });
             assert!(!write_permitted(&m, &row, &layout, "@kind", Types::SYMBOL, &Value::Symbol("list".into())));
+        }
+    }
+
+    #[test]
+    fn loop_rechecks_proposals_from_siblings_without_retaining_loop_local_ids() {
+        let mut m = Machine::new(crate::world::World::new(serde_json::json!({
+            "classes": {}, "objects": [], "methods": {}, "ireps": []
+        })).unwrap()).unwrap();
+        let root = Value::Dynamic { id: ExprId(3), types: Types::ARRAY };
+        let field = |name: &str| Schema {
+            class: Some("Item".into()),
+            fields: BTreeMap::from([(name.to_string(), Types::INT)]),
+            ..Schema::default()
+        };
+        let mut stop = crate::source_while::Stop::with_latch(Value::Local(1), 2);
+        let batch = Discovery::default();
+        stop.tree_learning = Some((4, batch.clone()));
+        m.source_loop = Some(stop);
+        Discovery::propose(&m, root.clone(), field("@left")).unwrap();
+        Discovery::propose(&m.clone(), root.clone(), field("@right")).unwrap();
+        let local = Value::Dynamic { id: ExprId(4), types: Types::ARRAY };
+        assert!(matches!(Discovery::propose(&m, local.clone(), field("@temp")),
+            Err(Failure::NeedTreePromotion(id, _)) if id == local));
+        let Err(Failure::NeedTreePromotion(owner, merged)) = batch.finish(Ok(())) else { panic!() };
+        assert_eq!(owner, root);
+        assert_eq!(merged.fields.len(), 2);
+        for key in ["@left", "@right"] {
+            assert_eq!(merged.fields[key], Types::INT.union(Types::NIL));
         }
     }
 
@@ -1486,8 +1815,9 @@ mod tests {
         });
         for (a, b) in [(Encoding::Binary, Encoding::Utf8), (Encoding::Utf8, Encoding::Binary)] {
             let mut pending = Promotions::default();
-            pending.suspend(4, array.clone(), schema(a)).unwrap();
-            pending.suspend(4, array.clone(), schema(b)).unwrap();
+            assert!(pending.suspend(4, array.clone(), schema(a)).unwrap());
+            assert!(pending.suspend(4, array.clone(), schema(b)).unwrap());
+            assert!(!pending.suspend(4, array.clone(), schema(a)).unwrap());
             let Err(Failure::NeedTreePromotion(target, combined)) = pending.finish(Ok(())) else { panic!() };
             assert_eq!(target, array);
             assert_eq!(combined.encodings["@word"], None);

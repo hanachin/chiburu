@@ -111,11 +111,11 @@ pub(super) struct Options {
 pub(super) fn test_function() -> Function {
     use crate::value::Value;
     Function {
-        id: 0, incarnation: 1, rid: 5, receiver: Value::Saved(1), receiver_kind: None, projection: None,
+        id: 0, incarnation: 1, rid: 5, lexical: None, receiver: Value::Saved(1), receiver_kind: None, projection: None,
         environment: false, source_arity: 0, environment_inputs: vec![], environment_used: Default::default(),
         assignment: None, string_producer: false, value_producer: false, transfer_targets: Default::default(),
         entry: None, kinds: vec![], active_exception: None, distinct_exception_roots: true,
-        ambient_independent: true, excluded_objects: Default::default(), snapshot_reads: Default::default(),
+        ambient_independent: true, saved_arrays: Default::default(), excluded_objects: Default::default(), snapshot_reads: Default::default(),
         parameters: vec![], arguments: vec![], trace: Value::Nil, summary: Default::default(),
         returns_by_input: Default::default(), body: None, body_entry_expression: None,
         private_string_parameters: Default::default(), cell_demands: Default::default(),
@@ -325,9 +325,9 @@ pub(super) fn same_contract(first: &Function, second: &Function) -> bool {
         ($($field:ident),+ $(,)?) => { $(first.$field == second.$field)&&+ };
     }
     equal!(
-        rid, entry, kinds, receiver, receiver_kind, projection, environment,
+        rid, lexical, entry, kinds, receiver, receiver_kind, projection, environment,
         source_arity, environment_inputs, assignment, string_producer, value_producer, transfer_targets, active_exception,
-        distinct_exception_roots, ambient_independent, excluded_objects,
+        distinct_exception_roots, ambient_independent, excluded_objects, saved_arrays,
     )
 }
 
@@ -366,6 +366,7 @@ impl Input {
         // A source outline can open the same independent native solve as the
         // entry queue. analyze_body builds a fresh frame and resets its
         // region materializations before binding the native arguments.
+        if !m.state.array_contents.is_empty() { return Err("borrowed array inputs"); }
         if !extension && !m.at_entry()
             || !m.world.dispatch_unchanged()
             || !extension && m.region_materializations.is_some() && (first != 0 || m.source_loop.is_some())
@@ -523,13 +524,18 @@ impl Group {
     fn link(&mut self, world: &crate::world::World, links: &Rc<Links>, batch: &mut Observations<'_>) -> Result<(), &'static str> {
         let deps = self.input.extension.as_mut().unwrap();
         self.evidence.as_ref().unwrap().check(&deps.observe_in(batch)?)?;
-        for f in &mut self.functions { f.rid = links.current(f.rid)?; }
+        let rebind = |f: &mut Function| -> Result<(), &'static str> {
+            f.rid = links.current(f.rid)?;
+            if let Some(env) = &mut f.lexical { env.relink(links)?; }
+            Ok(())
+        };
+        for f in &mut self.functions { rebind(f)?; }
         // Once definition numbers move, only relocation is possible.
         // Its imports name verified publications, never a caller prefix.
         if links.moved() {
             for &id in deps.pending.keys() {
                 let f = Rc::make_mut(&mut self.previous_functions[id]);
-                f.rid = links.current(f.rid)?;
+                rebind(f)?;
             }
             if deps.pending.is_empty() { self.previous_functions.clear(); }
         }

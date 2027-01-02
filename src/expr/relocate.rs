@@ -61,6 +61,7 @@ impl Expressions {
         if slot(ExprId(entry.len as u32)) != Some(ExprId(start as u32))
             || self.shared_string_writes != old.shared_string_writes
             || self.shared_string_retags != old.shared_string_retags
+            || self.pin_string_copies != old.pin_string_copies
             || self.shared_collection_freeze != old.shared_collection_freeze
             || self.row_encodings != old.row_encodings
         { return Err("arena_mode"); }

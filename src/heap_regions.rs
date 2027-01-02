@@ -59,11 +59,42 @@ impl Domains {
         }
     }
 
-    fn scalar_array(self) -> bool {
+    // Union readable values. A key permitted by only one incoming
+    // dictionary is not safe to insert through the loop parameter.
+    pub(crate) fn carried(self, other: Self) -> Self {
+        let mut result = self.union(other);
+        for (layer, (left, right)) in result.levels.iter_mut().chain([&mut result.deeper])
+            .zip(self.levels.into_iter().chain([self.deeper]).zip(other.levels.into_iter().chain([other.deeper])))
+        {
+            if left.hashes != 0 && right.hashes != 0 && left.hash_key_types() != right.hash_key_types() {
+                layer.hash_writes = 0;
+            }
+        }
+        result
+    }
+
+    pub(crate) fn scalar_array(self) -> bool {
         let root = self.levels[0];
         root.arrays != 0 && !Types(root.arrays).contains(COLLECTIONS.union(Types::INSTANCE))
             && root.hashes == 0 && root.hash_keys == 0 && root.hash_writes == 0
             && self.next() == Self::default()
+    }
+
+    // Two dictionaries can contain the same values but permit different
+    // keys (for example one may have converted its keys to Symbols).
+    // Reads must include either key set. A store through this merged
+    // reference must not add a new key type to an existing alias.
+    fn join_hash_keys(mut self, mut other: Self) -> Option<Self> {
+        if self == other { return Some(self); }
+        let a = &mut self.levels[0];
+        let b = &mut other.levels[0];
+        if a.hashes == 0 || b.hashes == 0 { return None; }
+        let keys = a.hash_key_types().union(b.hash_key_types());
+        for root in [a, b] {
+            root.hash_keys = keys.0;
+            root.hash_writes = 0;
+        }
+        (self == other).then_some(self)
     }
 
     pub(crate) fn next(mut self) -> Self {
@@ -128,6 +159,14 @@ impl Partition {
 
     pub(crate) fn admits(self, child: Self) -> bool {
         self.elements.union(child.elements) == self.elements
+    }
+
+    fn child(self, types: Types) -> Regions {
+        if types.contains(Types::ARRAY) && !types.contains(Types::HASH) {
+            let mut domain = Domains::default();
+            domain.levels[0] = self.elements;
+            Regions::wide(domain)
+        } else { self.region() }
     }
 
     fn region(self) -> Regions {
@@ -277,6 +316,8 @@ impl Regions {
                     // possible tags, writes must be safe for every alias.
                     Some(prior) if kind == Types::ARRAY && prior.scalar_array() && shape.scalar_array() =>
                         prior.union(shape),
+                    Some(prior) if kind != Types::ARRAY && values.0 & kind.0 == Types::HASH.0 =>
+                        prior.join_hash_keys(shape)?,
                     Some(prior) if prior != shape => return None,
                     _ => shape,
                 });
@@ -509,16 +550,16 @@ impl Regions {
     ) {
         self.keys = Some(Rc::new(keys.iter().map(|(key, types)| {
             let children = if let Some(partition) = collectors.and_then(|map| map.get(key)) {
-                partition.region()
+                partition.child(*types)
             } else if types.contains(Types::ARRAY) && !types.contains(Types::HASH) {
                 Self::writable_array(Types::OPTIONAL_BYTES)
             } else { self.tail() };
             (key.clone(), Indexed { types: *types, children })
         }).collect()));
-        for partition in collectors.into_iter().flat_map(|map| map.values()) {
+        for (key, partition) in collectors.into_iter().flatten() {
             // Unknown-key reads cannot use a particular child's partition.
             // Widen the possible reads and intersect write permissions.
-            let child = partition.region().whole;
+            let child = partition.child(keys.get(key).copied().unwrap_or(Types::HASH)).whole;
             for (layer, other) in self.whole.levels[1..].iter_mut().zip(child.levels) {
                 *layer = layer.union(other);
             }
@@ -574,6 +615,13 @@ impl Regions {
                 {
                     return true;
                 }
+            }
+            if types == Types::HASH && self.whole.levels[0].hash_key_types() == Types::SYMBOL
+                && self.key_kinds.is_none() && self.string_elements.is_none() && self.capture_floor.is_none()
+            {
+                let expected = self.variants.as_ref().map_or_else(|| self.whole.next(), |v| v[1]);
+                return children.is_some_and(|child| *child == Self::wide(child.whole)
+                    && expected.join_hash_keys(child.whole) == Some(expected));
             }
             if let Some(variants) = &self.variants {
                 return CHILD_KINDS.into_iter().enumerate().all(|(i, kind)|
@@ -844,6 +892,23 @@ mod tests {
         assert_eq!(both.tail().whole.values(Types::HASH), map.whole.values(Types::HASH));
         assert_eq!(both.tail().tail(), map.tail());
         assert!(!both.join(&b).accepts_hash_store(None, Types::HASH, Some(&map)));
+    }
+
+    #[test]
+    fn child_hash_key_union_never_grants_a_write_through_an_alias() {
+        let text = Regions::wire_tree(Types::BYTES);
+        let mut mixed = text.clone();
+        mixed.whole.levels[0].hash_keys |= Types::SYMBOL.0;
+        let wrap = |child| Regions::collector(Types::SYMBOL, Types::HASH, Some(child)).unwrap();
+        let combined = wrap(&text).combine_collectors(&wrap(&mixed)).unwrap();
+        assert_eq!(combined, wrap(&mixed).combine_collectors(&wrap(&text)).unwrap());
+        assert_eq!(combined, combined.combine_collectors(&wrap(&mixed)).unwrap());
+        assert!(combined.accepts_hash_store(None, Types::HASH, Some(&text)));
+        assert!(combined.accepts_hash_store(None, Types::HASH, Some(&mixed)));
+        assert!(!wrap(&text).accepts_hash_store(None, Types::HASH, Some(&mixed)));
+        assert_eq!(combined.tail().whole.levels[0].hash_key_types(), Types::BYTES.union(Types::SYMBOL));
+        assert!(!combined.tail().accepts_hash_store(None, Types::BYTES, None));
+        assert_eq!(combined.tail().tail(), text.tail());
     }
 
     #[test]

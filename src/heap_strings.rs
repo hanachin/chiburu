@@ -13,6 +13,9 @@ pub(crate) enum Slot {
     Params,
     IndifferentHash,
     Array,
+    // Explicit element stores, including writes through unknown aliases.
+    // Excludes initial contents of independently allocated bulk results.
+    StoredArray,
     Argument(u64, usize),
     Return(u64),
 }
@@ -25,6 +28,23 @@ impl Slot {
             other => other,
         })
     }
+}
+
+pub(crate) fn array_slot(arena: &Expressions, array: &Value) -> Slot {
+    // A promoted collector was seeded with explicit stores. A split
+    // or mapping result has no such guarantee, even with the same types.
+    let collector = crate::array_contents::identity(arena, array)
+        .is_some_and(|id| arena.heap_strings.get(&id) == Some(&Slot::StoredArray));
+    if collector || crate::arrays::objects::tree::packed_string_array(arena, array) {
+        Slot::StoredArray
+    } else { Slot::Array }
+}
+
+// A callback observes the same stores as an indexed read. Derive the
+// producer from the actual header before its elements become parameters.
+pub(crate) fn annotate_element(arena: &mut Expressions, array: &Value, item: &Value) {
+    let slot = array_slot(arena, array);
+    annotate(arena, item, slot);
 }
 
 pub(crate) fn hash_slot(arena: &Expressions, hash: &Value) -> Slot {
@@ -407,7 +427,7 @@ fn filtered_origin(arena: &Expressions, value: &Value, depth: u8) -> Option<Slot
     }
     let Value::Dynamic { id, .. } = value else { return None };
     match &arena.nodes[id.0 as usize] {
-        Expr::SharedArrayContents { .. } => Some(Slot::Array),
+        Expr::SharedArrayContents { array, .. } => Some(array_slot(arena, array)),
         Expr::Snapshot { value, .. } | Expr::ArrayCopy { value }
         | Expr::ArrayWindow { array: value, .. }
         | Expr::Iterate { array: value, mode: crate::expr::Iteration::Select
@@ -440,9 +460,51 @@ pub(crate) fn store(m: &Machine, target: Slot, value: &Value) {
 }
 
 pub(crate) fn store_with(m: &Machine, state: &crate::state::State, target: Slot, value: &Value) {
+    record_store(m, state, target, value, false);
+}
+
+fn independent_array(m: &Machine, array: &Value) -> bool {
+    let arena = m.expressions.borrow();
+    // A fresh header has its own write contract. A projected Array
+    // carries the intersection of the write permissions of all its
+    // inputs. A header accepting other scalars cannot be an alias
+    // of a field limited to String and nil.
+    // Readable types alone do not establish this. A destructive
+    // transformation with an older view also needs the full union.
+    m.state.array_contents.is_empty()
+        && matches!(arena.ordered_result(array),
+            Some(Expr::Parameter { .. } | Expr::CollectionSlot { .. }))
+        && arena.heap_regions(array).is_some_and(|region| {
+            let writes = region.whole.writes(Types::ARRAY);
+            !writes.subset(Types::OPTIONAL_BYTES)
+        })
+}
+
+pub(crate) fn append_strings(m: &Machine, array: &Value, mode: Option<Encoding>) {
+    // Bulk and individual writes must invalidate the same readers.
+    let target = if independent_array(m, array) { Slot::Array } else {
+        flow(m, Slot::StoredArray, Slot::Array);
+        Slot::StoredArray
+    };
+    store_unfrozen(m, target, mode);
+}
+
+pub(crate) fn append(m: &Machine, array: &Value, value: &Value) {
+    let independent = independent_array(m, array);
+    record_store(m, &m.state, Slot::Array, &m.resolve(value), independent);
+}
+
+fn record_store(m: &Machine, state: &crate::state::State, target: Slot, value: &Value, independent: bool) {
     if !expr::types(value).is_some_and(|types| types.contains(Types::BYTES)) {
         return;
     }
+    // A push or indexed store may reach a packed field even if the
+    // writer lost the allocation provenance. All other Array reads
+    // see these writes as well as independently allocated results.
+    let target = if target == Slot::Array && !independent {
+        flow(m, Slot::StoredArray, Slot::Array);
+        Slot::StoredArray
+    } else { target };
     let arena = m.expressions.borrow();
     note_store(m, target);
     let mut facts = m.heap_strings.borrow_mut();
@@ -461,7 +523,10 @@ pub(crate) fn store_with(m: &Machine, state: &crate::state::State, target: Slot,
                 continue;
             }
         }
-        let source = origin(&arena, value, 32);
+        // A collection read can carry a stricter guarantee than the
+        // union of the collection's stores (e.g. a capture column).
+        // Transfer that guarantee, not every unrelated Array's tag.
+        let source = origin(&arena, value, 32).filter(|_| arena.encoding(value).is_none());
         let mutable = source.is_none() && !crate::string_mutability::definitely_frozen(&arena, value, state, 64);
         if let Some(source) = source {
             if source != target {
@@ -580,7 +645,7 @@ pub(crate) fn tracked(arena: &Expressions, value: &Value) -> bool {
 
 pub(crate) fn collection_value(arena: &Expressions, value: &Value) -> bool {
     matches!(origin(arena, value, 32),
-        Some(Slot::Hash | Slot::Params | Slot::IndifferentHash | Slot::Array))
+        Some(Slot::Hash | Slot::Params | Slot::IndifferentHash | Slot::Array | Slot::StoredArray))
 }
 
 pub(crate) fn unchanged_retag(m: &Machine, value: &Value, encoding: Encoding) -> Result<bool, Failure> {
@@ -623,15 +688,23 @@ pub(crate) fn replacement_mode(m: &Machine, value: &Value) -> Result<Option<Enco
         origin(&arena, value, 32)
     };
     let Some(slot) = slot else { return Ok(None) };
-    let Answer::Modes(domain) = Query::Domain(slot).observe(m, &m.heap_strings.borrow()) else { unreachable!() };
-    let mode = domain.and_then(|modes| {
-        let mut choices = modes.iter();
-        choices.next().filter(|_| choices.next().is_none())
-    });
-    if let Some(mode) = mode {
-        require(m, value, mode)?;
-    }
-    Ok(mode)
+    Ok(exact_mode(m, slot))
+}
+
+fn exact_mode(m: &Machine, slot: Slot) -> Option<Encoding> {
+    let mut facts = m.heap_strings.borrow_mut();
+    let Answer::Modes(domain) = Query::Domain(slot).observe(m, &facts) else { unreachable!() };
+    let mode = domain?.singleton()?;
+    facts.required.insert((slot, bit(mode)));
+    Some(mode)
+}
+
+// A reduction selecting an existing element preserves its tag on every
+// non-nil exit. Use the same read and replay obligation as an indexed load.
+pub(crate) fn element_mode(m: &Machine, array: &Value) -> Option<Encoding> {
+    let arena = m.expressions.borrow();
+    if arena.shared_string_retags { return None; }
+    exact_mode(m, array_slot(&arena, array))
 }
 
 pub(crate) fn require(
@@ -657,6 +730,121 @@ pub(crate) fn require(
 #[cfg(test)]
 mod replay_tests {
     use super::*;
+
+    fn machine() -> Machine {
+        let world = crate::world::World::new(serde_json::json!({
+            "classes": {}, "objects": [], "methods": {},
+            "ireps": [{"id": 1, "nregs": 2, "nlocals": 1, "ilen": 1,
+                "symbols": [], "children": [], "pool": [],
+                "instructions": [{"pc": 0, "op": "RETURN", "args": [0]}]}]
+        })).unwrap();
+        Machine::new(world).unwrap()
+    }
+
+    #[test]
+    fn a_wide_read_does_not_imply_a_separate_write_target() {
+        use crate::heap_regions::Regions;
+        let m = machine();
+        let mut arena = m.expressions.borrow_mut();
+        let fields = Regions::writable_array(Types::OPTIONAL_BYTES);
+        let wide = Regions::shared_scalar_array();
+        let mixed = fields.join(&wide);
+        assert_eq!(mixed.whole.values(Types::ARRAY), wide.whole.values(Types::ARRAY));
+        assert_eq!(mixed.whole.writes(Types::ARRAY), Types::OPTIONAL_BYTES);
+        let binary = arena.encoded(Value::text("x"), Encoding::Binary, Types::BYTES);
+        let mut parameter = |region| {
+            let param = arena.fresh(Expr::Parameter {
+                encoding: None, valid: false, pair: None, private_pair: false,
+            }, Types::ARRAY);
+            arena.set_heap_regions(&param, region);
+            param
+        };
+        let separate = parameter(wide);
+        let possible_alias = parameter(mixed);
+        drop(arena);
+        store(&m, Slot::Array, &Value::text("猫"));
+        append(&m, &separate, &binary);
+        assert_eq!(m.heap_strings.borrow().domains()[&Slot::StoredArray].singleton(), Some(Encoding::Utf8));
+        append(&m, &possible_alias, &binary);
+        assert_eq!(m.heap_strings.borrow().domains()[&Slot::StoredArray].singleton(), None);
+    }
+
+    #[test]
+    fn independent_array_initializers_do_not_hide_writes_through_aliases() {
+        let m = machine();
+        store(&m, Slot::Array, &Value::text("猫"));
+        store_unfrozen(&m, Slot::Array, Some(Encoding::Ascii));
+        let domains = m.heap_strings.borrow().domains();
+        assert_eq!(domains[&Slot::Array], Modes::TEXT);
+        assert_eq!(domains[&Slot::StoredArray], Modes::one(Encoding::Utf8));
+
+        // Destructuring the capture of a UTF-8 subject gives the
+        // element a narrower encoding than the general collection.
+        let mut arena = m.expressions.borrow_mut();
+        let capture = arena.fresh(Expr::HandlerValue {
+            event: 0, field: 0, shared_heap_read: true, non_ascii: None, joined_string: false,
+            encoding: Some(Encoding::Utf8), modes: None, element: None,
+        }, Types::BYTES);
+        annotate(&mut arena, &capture, Slot::Array);
+        drop(arena);
+        store(&m, Slot::Array, &capture);
+        assert_eq!(m.heap_strings.borrow().domains()[&Slot::StoredArray], Modes::one(Encoding::Utf8));
+
+        // A reader of an arbitrary Array can store its element into
+        // the field. This real transfer must widen the field again.
+        let mut arena = m.expressions.borrow_mut();
+        let element = arena.fresh(Expr::HashReadSlot {
+            event: 1, types: Types::BYTES, encoding: None, owned_string: false, environment_string: false,
+        }, Types::BYTES);
+        annotate(&mut arena, &element, Slot::Array);
+        drop(arena);
+        store(&m, Slot::Array, &element);
+        assert_eq!(m.heap_strings.borrow().domains()[&Slot::StoredArray], Modes::TEXT);
+    }
+
+    #[test]
+    fn a_reduction_rechecks_the_contributing_array_stores() {
+        let m = machine();
+        let mut arena = m.expressions.borrow_mut();
+        let array = arena.fresh(Expr::CollectionSlot {
+            event: 0, values: Some(Types::BYTES),
+        }, Types::ARRAY);
+        annotate(&mut arena, &array, Slot::StoredArray);
+        drop(arena);
+        append_strings(&m, &array, Some(Encoding::Utf8));
+        // A separate bulk result must not widen the selected element.
+        store_unfrozen(&m, Slot::Array, Some(Encoding::Ascii));
+        assert_eq!(element_mode(&m, &array), Some(Encoding::Utf8));
+        m.heap_strings.borrow().validate().unwrap();
+        // A subsequent concat into this collector invalidates the proof.
+        append_strings(&m, &array, Some(Encoding::Binary));
+        assert_eq!(element_mode(&m, &array), None);
+        assert!(m.heap_strings.borrow().validate().is_err());
+    }
+
+    #[test]
+    fn array_callback_preserves_the_header_store_domain_for_projected_scanners() {
+        let m = machine();
+        store(&m, Slot::Array, &Value::text("猫"));
+        store_unfrozen(&m, Slot::Array, Some(Encoding::Ascii));
+        let mut arena = m.expressions.borrow_mut();
+        let event = arena.nodes.len() as u32;
+        let array = arena.fresh(Expr::CollectionSlot {
+            event, values: Some(Types::OPTIONAL_BYTES),
+        }, Types::ARRAY);
+        annotate(&mut arena, &array, Slot::StoredArray);
+        let item = arena.fresh(Expr::Parameter {
+            encoding: None, valid: false, pair: None, private_pair: false,
+        }, Types::BYTES);
+        annotate_element(&mut arena, &array, &item);
+        drop(arena);
+        assert_eq!(crate::string_scanner::string_result(&m, &item, Types::BYTES).unwrap(), Some(Encoding::Utf8));
+        m.heap_strings.borrow().validate().unwrap();
+        // A write through an unknown alias still widens the same contract.
+        store_unfrozen(&m, Slot::StoredArray, Some(Encoding::Binary));
+        assert_eq!(replacement_mode(&m, &item).unwrap(), None);
+        assert!(m.heap_strings.borrow().validate().is_err());
+    }
 
     #[test]
     fn swapping_definition_numbers_preserves_heap_flow() {

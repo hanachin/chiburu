@@ -245,6 +245,7 @@ fn schedule_array_each(
     unwind: &impl Fn(&mut Machine, Completion) -> R<Option<Completion>>,
 ) -> R<()> {
     let crate::host_each::EachStep { versions, before, iteration, exits, receiver, destination, after } = step;
+    m.array_facts.empty_collectors(&before, &iteration);
     let (_, fields) = crate::arrays::objects::field_versions::loop_summary(
         &m.expressions.borrow(), &before, &iteration, exits.len(),
     );
@@ -430,6 +431,15 @@ fn schedule_native(
     let first = plan.push(Node::Response);
     plan.nodes[slot.0 as usize] = Node::IteratorHash { action: action.into(), next: first };
     let mut tail = first;
+    for (frame, index, pointer, domain) in invocation.reload {
+        let (target, cell) = crate::capture::slot(&machine.state, frame, 0, index)?.ok_or("missing capture home")?;
+        let (value, action) = crate::request_environment::read_cell(&machine, pointer, domain);
+        crate::capture::write(&mut machine.state, &target, index, cell, value)?;
+        if machine.stack.last().is_some_and(|f| f.frame == target) { machine.reload()?; }
+        let next = plan.push(Node::Response);
+        plan.nodes[tail.0 as usize] = Node::IteratorHash { action: action.into(), next };
+        tail = next;
+    }
     if terminal_errors {
         let mut tests = errors.drain(..).map(|(test, _, _)| test);
         let initial = tests.next().expect("at least one native error");
@@ -877,6 +887,18 @@ fn drain_queue(
         });
     let shapes = entry_queue.then(|| profile.as_ref()?.shapes.clone()).flatten();
     let _shape_scope = shapes.as_ref().map(crate::observed_shapes::Method::scope);
+    // An unresolved input can surface either at the recursive call or
+    // when an iterator containing it returns. During store discovery,
+    // discard just this path and let its siblings propose a representation.
+    // No result from this queue can be used until every path is verified.
+    let discovering = initial.source_loop.as_ref().is_some_and(|s| s.store_discovery.is_some());
+    // Only the queue owned by this source loop may sample a selector.
+    // Nested calls and regions can publish summaries independently.
+    let retry = initial.source_loop.as_ref().filter(|stop|
+        region.is_none() && plan.root == Some(root)
+            && initial.stack.last().is_some_and(|frame| frame.frame == stop.frame))
+        .and_then(|s| s.store_discovery.as_ref()?.take());
+    let mut deferred = None;
     let mut entering_loop = initial.source_loop.is_some();
     let base = if entry_queue && root.0 != 0 { 1 } else { initial.stack.len() };
     let mut schedule = scheduler::Scheduler::new(base, entry_queue, native_queue);
@@ -954,7 +976,7 @@ fn drain_queue(
                 waiting.suspend(slot, m);
                 break;
             }
-            if let Some(result) = m.source_loop.as_ref().and_then(|stop| stop.result(&m, std::mem::take(&mut entering_loop))) {
+            if let Some(result) = m.source_loop.as_ref().and_then(|stop| stop.result(&m, std::mem::take(&mut entering_loop))).transpose()? {
                 finish(plan, slot, m, Completion::Return(result), &mut region)?;
                 break;
             }
@@ -966,6 +988,7 @@ fn drain_queue(
                 let step = crate::source_while::outline(&mut m, budget.saturating_sub(plan.instruction_visits), &mut cost);
                 plan.instruction_visits += cost;
                 plan.outlined_visits += cost;
+                if let Err(failure) = &step { scheduler::remember_demand(&m, failure); }
                 if let Some(step) = step? {
                     schedule_array_each(plan, &mut work, slot, root, m, step, forks, &mut region, &unwind)?;
                     break;
@@ -1351,6 +1374,17 @@ fn drain_queue(
                         }
                         continue;
                     }
+                    // During loop input discovery, reach the suspended
+                    // call before rebuilding earlier alternatives. As for
+                    // entry sampling, discard success and ordinary refusal.
+                    if let Some(yes) = retry.as_ref().and_then(|hint|
+                        scheduler::retry_edge(&m, yes_pc, no_pc, hint))
+                    {
+                        forks.deferred += 1;
+                        refine(&mut m, &value, &test, op == JumpNil, yes);
+                        m.stack.last_mut().unwrap().pc = if yes { yes_pc } else { no_pc };
+                        continue;
+                    }
                     // A changed admission contract already requires another full entry pass.
                     // Nested bodies and regions may publish proofs, so always analyze both edges there.
                     if entry_queue && m.native_admission.borrow().dirty
@@ -1370,6 +1404,13 @@ fn drain_queue(
                             refine(&mut m, &value, &test, op == JumpNil, yes);
                             m.stack.last_mut().unwrap().pc = if yes { yes_pc } else { no_pc };
                             continue;
+                        }
+                    }
+                    // Keep only the fact that this condition needed a
+                    // runtime test, never its result on either edge.
+                    if let Some(frame) = m.stack.last_mut() {
+                        if !frame.flow.loop_headers.is_empty() || !frame.flow.unwind_headers.is_empty() {
+                            frame.visits.observe_test(frame.pc);
                         }
                     }
                     let branch = scheduler::Test {
@@ -1436,9 +1477,7 @@ fn drain_queue(
             let depth = m.stack.len();
             if let Some(trace) = &m.trace_log { trace.sample(&m); }
             let result = m.step();
-            if matches!(&result, Err(Failure::NeedHashPromotion(_, None) | Failure::NeedLoopInputs(_))) {
-                scheduler::remember_store(&m);
-            }
+            if let Err(failure) = &result { scheduler::remember_demand(&m, failure); }
             // Child queues can suspend the caller or refuse before producing
             // a Step. Include that work in the pass on every exit.
             let nested = m.nested_analysis_visits - nested_before;
@@ -1457,12 +1496,18 @@ fn drain_queue(
                 Err(Failure::Control(v)) => Step::Complete(Completion::Control(v)),
                 Err(Failure::NeedTreePromotion(array, schema)) => {
                     plan.outlined_visits += nested;
-                    promotions.suspend(first_expression, array, schema)?;
+                    if !promotions.suspend(first_expression, array, schema)? { return Ok(()); }
                     break;
                 }
                 // Drain siblings at the innermost callback only. A request
                 // escaping to a source loop must suspend its owner now,
                 // before speculating through unrelated nested callbacks.
+                Err(Failure::NeedSharedStringRetags) if nested == 0 && m.iterator_local_start.is_some()
+                    && !m.expressions.borrow().shared_string_retags =>
+                {
+                    stores.retag();
+                    break;
+                }
                 Err(Failure::NeedHashPromotion(owner, Some(contract)))
                     if m.iterator_local_start.is_some_and(|first| owner < first) =>
                 {
@@ -1481,7 +1526,13 @@ fn drain_queue(
                     domains.collect(error)?;
                     break;
                 }
-                Err(error @ (Failure::DiscoveryBranches(_) | Failure::Budget(_) | Failure::SharedArrayDomain | Failure::NeedSharedStringWrites | Failure::NeedSharedStringRetags | Failure::NeedSharedCollectionFreeze | Failure::NeedSharedSavedArray(_) | Failure::NeedSharedSavedHash(..) | Failure::NeedHashCopyDomain(_) | Failure::NeedHashPromotion(..) | Failure::NeedHashBatch(_) | Failure::NeedArrayPromotion(_) | Failure::NeedLoopInputs(_) | Failure::NeedNativeBoundary(_) | Failure::NeedProjection(_))) => return Err(error),
+                Err(error @ (Failure::DiscoveryBranches(_) | Failure::Budget(_) | Failure::SharedArrayDomain | Failure::NeedSharedStringWrites | Failure::NeedSharedStringRetags | Failure::NeedSharedCollectionFreeze | Failure::NeedSharedSavedArray(_) | Failure::NeedSharedSavedHash(..) | Failure::NeedSharedSavedCollections(_) | Failure::NeedHashCopyDomain(_) | Failure::NeedHashPromotion(..) | Failure::NeedHashBatch(_) | Failure::NeedArrayPromotion(..) | Failure::NeedLoopInputs(_) | Failure::NeedNativeBoundary(_) | Failure::NeedProjection(_))) => return Err(error),
+                Err(Failure::Refusal(reason)) if discovering => {
+                    plan.outlined_visits += nested;
+                    if let Some(trace) = &m.trace_log { trace.representation_demand(&m, &reason); }
+                    deferred.get_or_insert_with(|| crate::analysis_refusal::at(&m, reason));
+                    break;
+                }
                 Err(Failure::Refusal(e)) => return Err(crate::analysis_refusal::at(&m, e)),
             };
             // An ordered block owns a separate queue and has already
@@ -1558,7 +1609,13 @@ fn drain_queue(
                     }
                     let native = match native {
                         Ok(invocation) => invocation,
+                        Err(Failure::Refusal(reason)) if discovering => {
+                            if let Some(trace) = &m.trace_log { trace.representation_demand(&m, &reason); }
+                            deferred.get_or_insert(Failure::Refusal(reason));
+                            break;
+                        }
                         Err(error) => {
+                            scheduler::remember_demand(&m, &error);
                             let Some(domains) = &mut domains else { return Err(error) };
                             domains.collect(error)?;
                             break;
@@ -2211,6 +2268,7 @@ fn drain_queue(
     if let Some(domains) = domains.filter(|domains| !domains.keys.is_empty()) {
         return Err(Failure::NeedEnvironmentBatch(domains));
     }
+    if let Some(failure) = deferred { return Err(failure); }
     Ok(())
 }
 
@@ -2465,8 +2523,9 @@ pub(crate) fn condition(m: &Machine, value: &Value, nil_test: bool) -> Value {
 }
 
 pub(crate) fn refine(m: &mut Machine, value: &Value, test: &Value, nil_test: bool, yes: bool) {
-    use crate::expr::{Expr, Types, CLASS_DOMAINS};
+    use crate::expr::{Expr, Types};
     crate::predicate_type_phi::refine(m, test, yes);
+    crate::arrays::objects::tree::guard_fields(m, test, yes);
     m.state.assume(test.clone(), yes);
     if let Value::Dynamic { id, .. } = test {
         let narrowed = {
@@ -2475,10 +2534,7 @@ pub(crate) fn refine(m: &mut Machine, value: &Value, test: &Value, nil_test: boo
                 let value = m.resolve(value);
                 if let Value::Dynamic { id, types } = value {
                     let mask = if yes { *accepted } else { !*accepted };
-                    let selected = CLASS_DOMAINS
-                        .iter()
-                        .filter(|(domain, tag, _)| types.contains(*domain) && mask & tag != 0)
-                        .fold(Types(0), |set, (domain, _, _)| set.union(*domain));
+                    let selected = types.with_tags(mask);
                     (selected != Types(0) && selected != types).then_some((
                         value,
                         Value::Dynamic {
@@ -2531,6 +2587,9 @@ mod tests {
             "classes": {"Integer":{"id":1}, "Time":{"id":2}, "Class":{"id":3}, "SingletonClass:Time":{"id":4}},
             "methods": {}, "objects": [],
             "ireps": [
+                {"id":3, "nregs":3, "ilen":2, "symbols":["convert"], "instructions":[
+                    {"pc":0, "op":"SEND0", "args":[0,0]}, {"pc":1, "op":"RETURN", "args":[1]}
+                ]},
                 {"id":1, "nregs":3, "ilen":5, "instructions":[
                     {"pc":0, "op":"JMPIF", "args":[1,2]},
                     {"pc":1, "op":"LOADI_1", "args":[2]}, {"pc":2, "op":"RETURN", "args":[2]},
@@ -2549,6 +2608,67 @@ mod tests {
             rid, receiver, args, block: Value::Nil, closure: Value::Nil,
             keywords: vec![], entry: None, destination: 0,
         }).unwrap();
+    }
+
+    #[test]
+    fn live_symbol_evidence_partitions_a_join_until_the_last_use_of_the_key() {
+        let mut base = machine();
+        let key = base.expressions.borrow_mut().fresh(
+            Expr::Parameter { encoding: None, valid: false, pair: None, private_pair: false }, Types::SYMBOL,
+        );
+        enter(&mut base, 1, Value::Nil, vec![key.clone()]);
+        base.stack.last_mut().unwrap().registers[1] = key.clone();
+        let project = |name: &str, keep: bool, truth: bool| {
+            let mut edge = base.clone();
+            let test = edge.expressions.borrow_mut().apply(
+                crate::expr::PureOp::Equal, vec![key.clone(), Value::Symbol(name.into())], Types::BOOL,
+            );
+            refine(&mut edge, &test, &test, false, truth);
+            let mut projected = base.clone();
+            if !keep { projected.stack.last_mut().unwrap().registers[1] = Value::Nil; }
+            join::retain_keys(&edge, &mut projected);
+            projected
+        };
+        let left = project("color", true, true);
+        let right = project("count", true, true);
+        assert!(!join::forward(&left, &right));
+        assert_eq!(crate::branch_facts::symbol(&left, &key).as_deref(), Some("color"));
+        assert_eq!(left.resolve(&key), key);
+        assert!(join::forward(&left, &project("color", true, true)));
+        assert!(join::forward(&project("count", false, true), &project("color", false, true)));
+        assert_eq!(crate::branch_facts::symbol(&project("count", true, false), &key), None);
+    }
+
+    #[test]
+    fn the_callee_can_finish_using_a_key_before_its_caller() {
+        let mut edge = machine();
+        let key = edge.expressions.borrow_mut().fresh(
+            Expr::Parameter { encoding: None, valid: false, pair: None, private_pair: false }, Types::SYMBOL,
+        );
+        // The caller uses r1 at its next instruction. The callee returns
+        // through r0 and has already discarded its local copy of the key.
+        enter(&mut edge, 3, Value::Nil, vec![key.clone()]);
+        edge.stack[0].registers[1] = key.clone();
+        enter(&mut edge, 1, Value::Nil, vec![Value::Nil]);
+        let mut projected = edge.clone();
+        let test = edge.expressions.borrow_mut().apply(
+            crate::expr::PureOp::Equal, vec![Value::Symbol("color".into()), key.clone()], Types::BOOL,
+        );
+        refine(&mut edge, &test, &test, false, true);
+        join::retain_keys(&edge, &mut projected);
+        assert_eq!(crate::branch_facts::symbol(&projected, &key).as_deref(), Some("color"));
+        projected.state.assumptions.clear();
+        edge.state.assumptions.clear();
+        let negated = edge.expressions.borrow_mut().fresh(
+            Expr::Apply { op: crate::expr::PureOp::Not, args: vec![test.clone()] }, Types::BOOL,
+        );
+        refine(&mut edge, &negated, &negated, false, false);
+        join::retain_keys(&edge, &mut projected);
+        assert_eq!(projected.state.assumptions.get(&negated), Some(&Value::Bool(false)));
+        projected.state.assumptions.clear();
+        projected.stack[1].destination = Some(1);
+        join::retain_keys(&edge, &mut projected);
+        assert!(crate::branch_facts::symbol(&projected, &key).is_none());
     }
 
     #[test]

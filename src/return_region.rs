@@ -283,7 +283,7 @@ pub(crate) struct DeclinedOutline {
     owner: String,
     kind: &'static str,
     with_block: bool,
-    modes: (bool, bool, bool, bool, bool, bool),
+    modes: (bool, bool, bool, bool, bool, bool, bool),
 }
 
 pub(crate) fn outline(
@@ -313,7 +313,7 @@ pub(crate) fn outline(
             owner: caller.world.owner(&call.receiver, &caller.state).ok()?,
             kind: if joining_returns { "return join" } else { kind },
             with_block: call.block != Value::Nil,
-            modes: (caller.nested_array_domain(), arena.shared_string_writes, arena.shared_string_retags,
+            modes: (caller.nested_array_domain(), arena.shared_string_writes, arena.shared_string_retags, arena.pin_string_copies,
                 arena.shared_collection_freeze, caller.environment_projections, caller.value_producers),
         })
     });
@@ -371,7 +371,7 @@ pub(crate) fn outline(
     let before = plan.instruction_visits;
     let result =
         crate::symbolic::analyze_work(plan, entry, callee, profile, forks, Some(&mut region));
-    if let Err(error @ (Failure::Budget(_) | Failure::SharedArrayDomain | Failure::NeedSharedStringWrites | Failure::NeedSharedStringRetags | Failure::NeedSharedCollectionFreeze | Failure::NeedSharedSavedArray(_) | Failure::NeedSharedSavedHash(..) | Failure::NeedHashCopyDomain(_) | Failure::NeedHashPromotion(..) | Failure::NeedHashBatch(_) | Failure::NeedTreePromotion(..) | Failure::NeedArrayPromotion(_) | Failure::NeedLoopInputs(_) | Failure::NeedNativeBoundary(_) | Failure::NeedProjection(_) | Failure::NeedEnvironment(_) | Failure::NeedEnvironmentBatch(_))) = result {
+    if let Err(error @ (Failure::Budget(_) | Failure::SharedArrayDomain | Failure::NeedSharedStringWrites | Failure::NeedSharedStringRetags | Failure::NeedSharedCollectionFreeze | Failure::NeedSharedSavedArray(_) | Failure::NeedSharedSavedHash(..) | Failure::NeedSharedSavedCollections(_) | Failure::NeedHashCopyDomain(_) | Failure::NeedHashPromotion(..) | Failure::NeedHashBatch(_) | Failure::NeedTreePromotion(..) | Failure::NeedArrayPromotion(..) | Failure::NeedLoopInputs(_) | Failure::NeedNativeBoundary(_) | Failure::NeedProjection(_) | Failure::NeedEnvironment(_) | Failure::NeedEnvironmentBatch(_))) = result {
         return Err(error);
     }
     {

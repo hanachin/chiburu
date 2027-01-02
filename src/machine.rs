@@ -78,6 +78,15 @@ pub(crate) enum SourceRun {
     Complete(Completion),
     Yield(Vec<Value>, usize),
 }
+/// A yielding wrapper can occur at multiple levels of a finite nest.
+/// Distinguish the source callback it received, keeping the recursion
+/// key finite even when each call creates fresh frames and closures.
+pub(crate) fn iterator_body(block: &Value, fallback: u64) -> (u64, Option<u64>) {
+    let Value::Block { rid, incoming, .. } = block else { return (fallback, None) };
+    let target = match incoming.as_ref() { Value::Block { rid, .. } => Some(*rid), _ => None };
+    (*rid, target)
+}
+
 #[derive(Clone, Debug)]
 pub struct Call {
     pub rid: u64,
@@ -142,23 +151,43 @@ pub struct Activation {
     pub(crate) identity: Rc<()>,
 }
 
+// The largest static iteration limit is 4096. Keep the observation
+// beside the counter so a fork still copies one word per instruction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Visit {
+    count: u16,
+    runtime_test: bool,
+}
+
 /// Per-instruction iteration counts. Forked paths share the current
 /// counters until one path executes another instruction or joins a path.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct VisitCounts(Option<Rc<Vec<u32>>>);
+pub struct VisitCounts(Option<Rc<Vec<Visit>>>);
 
 impl VisitCounts {
     pub(crate) fn count(&self, pc: usize) -> u32 {
-        self.0.as_ref().and_then(|counts| counts.get(pc)).copied().unwrap_or(0)
+        self.0.as_ref().and_then(|counts| counts.get(pc)).map_or(0, |v| v.count.into())
+    }
+
+    pub(crate) fn runtime_test(&self, pc: usize) -> bool {
+        self.0.as_ref().and_then(|counts| counts.get(pc)).is_some_and(|v| v.runtime_test)
+    }
+
+    pub(crate) fn observe_test(&mut self, pc: usize) {
+        if let Some(counts) = &mut self.0 {
+            if counts.get(pc).is_some_and(|v| !v.runtime_test) {
+                Rc::make_mut(counts)[pc].runtime_test = true;
+            }
+        }
     }
 
     pub(crate) fn increment(&mut self, pc: usize) -> u32 {
         let counts = Rc::make_mut(self.0.get_or_insert_with(Rc::default));
         if pc >= counts.len() {
-            counts.resize(pc + 1, 0);
+            counts.resize(pc + 1, Visit::default());
         }
-        counts[pc] += 1;
-        counts[pc]
+        counts[pc].count = counts[pc].count.saturating_add(1);
+        counts[pc].count.into()
     }
 
     pub(crate) fn merge_max(&mut self, other: &Self) {
@@ -168,22 +197,24 @@ impl VisitCounts {
             return;
         };
         if Rc::ptr_eq(current, incoming)
-            || incoming.iter().enumerate().all(|(pc, count)| current.get(pc).is_some_and(|value| value >= count))
+            || incoming.iter().enumerate().all(|(pc, count)| current.get(pc).is_some_and(|value|
+                value.count >= count.count && (!count.runtime_test || value.runtime_test)))
         {
             return;
         }
         let counts = Rc::make_mut(current);
         if incoming.len() > counts.len() {
-            counts.resize(incoming.len(), 0);
+            counts.resize(incoming.len(), Visit::default());
         }
         for (count, &visited) in counts.iter_mut().zip(incoming.iter()) {
-            *count = (*count).max(visited);
+            count.count = count.count.max(visited.count);
+            count.runtime_test |= visited.runtime_test;
         }
     }
 
     pub(crate) fn visited(&self) -> impl Iterator<Item = usize> + '_ {
         self.0.iter().flat_map(|counts| counts.iter().enumerate())
-            .filter_map(|(pc, &count)| (count != 0).then_some(pc))
+            .filter_map(|(pc, &count)| (count.count != 0).then_some(pc))
     }
 
     pub(crate) fn clear(&mut self) {
@@ -212,7 +243,10 @@ mod visit_count_tests {
         assert_eq!(right.count(2), 1);
         assert_eq!(left.count(40), 0);
 
+        right.observe_test(2);
+        assert!(!left.runtime_test(2));
         left.merge_max(&right);
+        assert!(left.runtime_test(2));
         assert_eq!(left.count(2), 2);
         assert_eq!(left.count(40), 1);
         assert_eq!(left.visited().collect::<Vec<_>>(), [2, 40]);
@@ -222,6 +256,7 @@ mod visit_count_tests {
         left.clear();
         assert_eq!(left.count(2), 0);
         assert!(left.is_empty());
+        assert!(!left.runtime_test(2));
     }
 }
 
@@ -283,7 +318,7 @@ pub struct Machine {
     pub(crate) native_admission: Rc<RefCell<crate::native_admission::Pass>>,
     pub(crate) projection_capture: Option<Rc<RefCell<crate::projection_reads::Capture>>>,
     pub(crate) discovered_native_methods: Rc<std::collections::BTreeSet<u64>>,
-    pub(crate) shared_saved_arrays: Rc<std::collections::BTreeMap<u64, Value>>,
+    pub(crate) shared_saved_collections: Rc<std::collections::BTreeMap<u64, Value>>,
     // True if unwinding an outlined iterator can resume in a suspended caller.
     pub(crate) suspended_unwind: bool,
     pub(crate) suspended_methods: Vec<(u64, String)>,
@@ -336,7 +371,7 @@ pub struct Machine {
     pub(crate) iterator_expression_start: Option<usize>,
     pub(crate) hash_callback: bool,
     pub(crate) array_hash_collector: bool,
-    pub(crate) iterator_blocks: Vec<u64>,
+    pub(crate) iterator_blocks: Vec<(u64, Option<u64>)>,
     pub(crate) iterator_hash_reads: crate::hash_read_facts::Facts,
     pub(crate) array_facts: crate::array_facts::Facts,
     pub(crate) nested_shared_arrays: bool,
@@ -523,7 +558,7 @@ impl Machine {
             native_admission: Default::default(),
             projection_capture: None,
             discovered_native_methods: Default::default(),
-            shared_saved_arrays: Default::default(),
+            shared_saved_collections: Default::default(),
             suspended_unwind: false,
             suspended_methods: vec![],
             suspended_loop: None,
@@ -932,6 +967,12 @@ impl Machine {
             if types.contains(crate::expr::Types::INSTANCE) {
                 if types.contains(crate::expr::Types::NIL) {
                     return Ok(Step::Refine { value: receiver, nil_test: true });
+                }
+                if *types != crate::expr::Types::INSTANCE {
+                    if types.contains(crate::expr::Types::ARRAY) {
+                        return Err("instance and Array share an indistinguishable runtime tag".into());
+                    }
+                    return Ok(crate::runtime_hashes::refine_as(self, &receiver, crate::expr::Types::INSTANCE));
                 }
                 return crate::arrays::objects::live::call(self, receiver, name, args, block, implicit, keywords, destination);
             }
@@ -2920,11 +2961,19 @@ impl Machine {
                     .ok_or("missing dynamic continuation".into());
             }
             Ok(None) => {}
+            // A joined textual value can still select different Ruby
+            // methods. Split only when the combined operation failed,
+            // then dispatch normally (including method_missing) per arm.
+            Err(Failure::Refusal(_)) if matches!(&receiver, Value::Dynamic { types, .. }
+                if *types == crate::expr::Types::BYTES.union(crate::expr::Types::SYMBOL)) =>
+            {
+                return Ok(crate::runtime_hashes::refine_as(self, &receiver, crate::expr::Types::SYMBOL));
+            }
             Err(Failure::Refusal(_))
                 if found.is_none()
                     && (matches!(&receiver, Value::Local(_) | Value::Saved(_))
                         || matches!(&receiver, Value::Dynamic {
-                            types: crate::expr::Types::BYTES | crate::expr::Types::INT, ..
+                            types: crate::expr::Types::BYTES | crate::expr::Types::INT | crate::expr::Types::SYMBOL, ..
                         }))
                     && !crate::reflection::presence(&self.world, &class, name)?.0 =>
             {
@@ -3298,17 +3347,17 @@ impl Machine {
         Ok(value)
     }
     pub fn resolve(&self, value: &Value) -> Value {
-        Self::resolve_change(&self.state, &self.shared_saved_arrays, value).unwrap_or_else(|| value.clone())
+        Self::resolve_change(&self.state, &self.shared_saved_collections, value).unwrap_or_else(|| value.clone())
     }
     fn resolve_change(
-        state: &State, saved_arrays: &std::collections::BTreeMap<u64, Value>, original: &Value,
+        state: &State, saved_collections: &std::collections::BTreeMap<u64, Value>, original: &Value,
     ) -> Option<Value> {
         let value = state.resolve_alias(original);
         if let Value::Saved(id) = value {
-            // A relink may also promote a formerly unshared array.
+            // A relink may also promote a formerly unshared collection.
             crate::load_hints::inputs::object(*id);
-            if let Some(array) = saved_arrays.get(id) {
-                return Some(array.clone());
+            if let Some(pointer) = saved_collections.get(id) {
+                return Some(pointer.clone());
             }
         }
         if let Value::Dynamic { types, .. } = value {
@@ -3424,7 +3473,7 @@ impl Machine {
     pub(crate) fn resolve_registers(&mut self) -> Result<(), Failure> {
         let frame = self.stack.last_mut().ok_or("empty activation stack")?;
         for value in &mut frame.registers {
-            if let Some(resolved) = Self::resolve_change(&self.state, &self.shared_saved_arrays, value) {
+            if let Some(resolved) = Self::resolve_change(&self.state, &self.shared_saved_collections, value) {
                 *value = resolved;
             }
         }
@@ -3449,7 +3498,7 @@ impl Machine {
         self.charge_instruction()?;
         if let Some(slot) = dirty {
             let frame = self.stack.last_mut().ok_or("empty activation stack")?;
-            if let Some(value) = Self::resolve_change(&self.state, &self.shared_saved_arrays, &frame.registers[slot]) {
+            if let Some(value) = Self::resolve_change(&self.state, &self.shared_saved_collections, &frame.registers[slot]) {
                 frame.registers[slot] = value;
             }
         }
@@ -3980,12 +4029,23 @@ impl Machine {
                 let index = usize::try_from(q[1]).map_err(|_| "capture coordinates")?;
                 let depth = usize::try_from(q[2]).map_err(|_| "capture coordinates")?;
                 if op == GetUpvar {
-                    Some(crate::capture::read(&self.state, *frame, depth, index)?)
+                    let v = crate::capture::read(&self.state, *frame, depth, index)?;
+                    if let Some((pointer, domain)) = crate::request_environment::shared(&v) {
+                        let (value, read) = crate::request_environment::read_cell(self, pointer.clone(), domain);
+                        effect = Some(read);
+                        Some(value)
+                    } else { Some(v) }
                 } else {
                     let (target, cell) = crate::capture::slot(&self.state, *frame, depth, index)?
                         .ok_or("capture write has no lexical slot")?;
                     let value = reg(dest)?;
-                    crate::capture::write(&mut self.state, &target, index, cell, value)?;
+                    let raw = crate::capture::read(&self.state, *frame, depth, index)?;
+                    if let Some((pointer, domain)) = crate::request_environment::shared(&raw) {
+                        effect = Some(crate::request_environment::write_cell(self, pointer.clone(), &value, domain,
+                            |_| "recursive capture changes its value domain".into())?);
+                    } else {
+                        crate::capture::write(&mut self.state, &target, index, cell, value)?;
+                    }
                     self.counts.heap_writes += 1;
                     None
                 }
@@ -4119,29 +4179,34 @@ impl Machine {
                 if crate::expr::types(&input).is_some_and(|types| types.contains(crate::expr::Types::ARRAY))
                     || matches!(&input, Value::Local(id) if self.state.runtime_arrays.contains_key(id))
                 {
-                    return Err("rest destructuring needs a known Array layout".into());
-                }
-                let represented_array = matches!(&input, Value::Local(_) if self.state.object(&input)
-                    .is_ok_and(|object| object.kind == "Array"))
-                    || matches!(&input, Value::Saved(id) if self.world.objects[id]["kind"] == "Array");
-                let items = if represented_array {
-                    crate::saved::activation_collection(
-                        &self.state, &self.world, &input, "Array", accepts_mutable_saved,
-                    )?.data.clone()
+                    let (rest, suffix, read) = crate::array_slices::rest_assignment(self, &input, pre, post)?;
+                    let frame = self.stack.last_mut().unwrap();
+                    frame.registers[dest + 1..dest + 1 + post].clone_from_slice(&suffix);
+                    effect = read;
+                    Some(rest)
                 } else {
-                    vec![input]
-                };
-                let front = pre.min(items.len());
-                let rest_end = items.len().saturating_sub(post).max(front);
-                let (rest, state) = self.state.allocate(
-                    "Array", "Array", IndexMap::new(), items[front..rest_end].to_vec(),
-                );
-                self.state = state;
-                for index in 0..post {
-                    *a.registers.get_mut(dest + index + 1).ok_or("rest assignment register overflow")? =
-                        items.get(rest_end + index).cloned().unwrap_or(Value::Nil);
+                    let represented_array = matches!(&input, Value::Local(_) if self.state.object(&input)
+                        .is_ok_and(|object| object.kind == "Array"))
+                        || matches!(&input, Value::Saved(id) if self.world.objects[id]["kind"] == "Array");
+                    let items = if represented_array {
+                        crate::saved::activation_collection(
+                            &self.state, &self.world, &input, "Array", accepts_mutable_saved,
+                        )?.data.clone()
+                    } else {
+                        vec![input]
+                    };
+                    let front = pre.min(items.len());
+                    let rest_end = items.len().saturating_sub(post).max(front);
+                    let (rest, state) = self.state.allocate(
+                        "Array", "Array", IndexMap::new(), items[front..rest_end].to_vec(),
+                    );
+                    self.state = state;
+                    for index in 0..post {
+                        *a.registers.get_mut(dest + index + 1).ok_or("rest assignment register overflow")? =
+                            items.get(rest_end + index).cloned().unwrap_or(Value::Nil);
+                    }
+                    Some(rest)
                 }
-                Some(rest)
             }
             TargetDef | SingletonDef => {
                 let [_, symbol, child] = q.as_ref() else { return Err("method definition operands".into()) };
@@ -4608,7 +4673,7 @@ impl Machine {
                         return Err(crate::exceptions::super_without_method());
                     }
                     let value = crate::capture::read(&self.state, *frame, level - 1, index)?;
-                    Ok(Self::resolve_change(&self.state, &self.shared_saved_arrays, &value).unwrap_or(value))
+                    Ok(Self::resolve_change(&self.state, &self.shared_saved_collections, &value).unwrap_or(value))
                 };
                 let mut values = (1..1 + first).map(argument).collect::<Result<Vec<_>, _>>()?;
                 if rest != 0 {

@@ -8,12 +8,18 @@ use super::*;
 use crate::arrays::objects::tree;
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Layout {
+pub enum Layout {
+    Empty,
+    Callback(Callback),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Callback {
     value: Types,
     rows: Option<(usize, tree::Schema)>,
 }
 
-impl Layout {
+impl Callback {
     fn observe(m: &Machine, value: &Value) -> Result<Self, Failure> {
         if let Some(ty) = type_with_symbol(value).filter(|ty| ty.subset(COPY_SCALAR_VALUES) || *ty == Types::SYMBOL) {
             return Ok(Self { value: ty, rows: None });
@@ -83,7 +89,7 @@ impl Layout {
         let (_, schema) = proposal.rows.as_mut().unwrap();
         for item in &object.data { schema.observe(m, &m.state, 0, item); }
         if proposal != *self {
-            return Err(Failure::NeedSharedSavedHash(owner, Box::new(proposal)));
+            return Err(Failure::NeedSharedSavedHash(owner, Box::new(Layout::Callback(proposal))));
         }
         let (event, array) = collection_slot(m, Types::ARRAY, Some(Types::INSTANCE));
         self.annotate(m, owner, &array)?;
@@ -175,13 +181,17 @@ pub(crate) fn send(m: &mut Machine, id: u64, name: &str, args: &[Value], implici
         let Some(lookup) = m.saved_symbol_entries(partition, &token) else { return Ok(None) };
         Some(lookup)
     } else { None };
-    let learned = m.native_admission.borrow().shared_saved_hashes.get(&id).cloned();
+    let learned = match m.native_admission.borrow().shared_saved_hashes.get(&id) {
+        Some(Layout::Callback(layout)) => Some(layout.clone()),
+        Some(Layout::Empty) => return Err("Hash default changed during replay".into()),
+        None => None,
+    };
     // saved_symbol_entries checked every initial key and value. Use
     // the same domain on *all* reads, including those before a default
     // block is first reached. A different first write discards the
     // provisional plan and supplies the usual independently checked layout.
     let inferred = learned.is_none() && seeded && records.is_none();
-    let layout = learned.or_else(|| seeded.then_some(Layout {
+    let layout = learned.or_else(|| seeded.then_some(Callback {
         value: if records.is_some() { Types::INSTANCE } else { Types::SYMBOL }, rows: None,
     }));
     let hash = m.expressions.borrow_mut().intern(Expr::SavedHash(partition), Types::HASH);
@@ -189,7 +199,7 @@ pub(crate) fn send(m: &mut Machine, id: u64, name: &str, args: &[Value], implici
     if let [_, value] = args {
         let value = m.resolve(value);
         let Some(layout) = layout.filter(|_| !inferred || type_with_symbol(&value) == Some(Types::SYMBOL)) else {
-            return Err(Failure::NeedSharedSavedHash(id, Box::new(Layout::observe(m, &value)?)));
+            return Err(Failure::NeedSharedSavedHash(id, Box::new(Layout::Callback(Callback::observe(m, &value)?))));
         };
         let mut allocations = vec![];
         let stored = if let (Some(records), Some(pool)) = (&records, &pool) {

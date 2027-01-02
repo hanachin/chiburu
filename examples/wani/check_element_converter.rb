@@ -142,4 +142,38 @@ compare(paths, published, <<~'APP')
   end
 APP
 
-puts "Matched CRuby on #{oracle.length} tag inputs (#{types.length} tags including #{tags.length} conversion methods), #{code.length} code samples, #{children.length} child sequences and #{published.length} published trees."
+# The original predicate walks a tree through recursive Procs. It
+# compares each row with the first and can return from an inner block.
+tables = (%w[a a,b div p,em code section a,br hr,code span,code 雪,猫] + ['']).to_h do |source|
+  root = Kramdown::Element.new(:root)
+  table = Kramdown::Element.new(:html_element, "table")
+  root.children << table
+  source.split(",").each do |tag|
+    row = Kramdown::Element.new(:html_element, "tr")
+    table.children << row
+    cell = Kramdown::Element.new(:html_element, "td")
+    row.children << cell
+    cell.children << Kramdown::Element.new(:html_element, tag)
+  end
+  [source, converter.new(root).is_simple_table?(table) ? "yes" : "no"]
+end
+compare(paths, tables, <<~'APP')
+  require 'kramdown'
+  require 'kramdown/parser/html'
+  require 'kramdown/utils/string_scanner'
+  Chiburu.export(:convert) do |source|
+    root = Kramdown::Element.new(:root)
+    table = Kramdown::Element.new(:html_element, "table")
+    root.children << table
+    source.split(",").each do |tag|
+      row = Kramdown::Element.new(:html_element, "tr")
+      table.children << row
+      cell = Kramdown::Element.new(:html_element, "td")
+      row.children << cell
+      cell.children << Kramdown::Element.new(:html_element, tag)
+    end
+    Kramdown::Parser::Html::ElementConverter.new(root).is_simple_table?(table) ? "yes" : "no"
+  end
+APP
+
+puts "Matched CRuby on #{oracle.length} tag inputs (#{types.length} tags including #{tags.length} conversion methods), #{code.length} code samples, #{children.length} child sequences, #{published.length} published trees and #{tables.length} recursive table scans."

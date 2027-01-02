@@ -102,7 +102,7 @@ mod tests {
         sibling.state.aliases.insert(Value::Saved(2), Value::text("changed"));
         assert!(!table_matches(&sibling, &table));
         assert!(table_matches(&m, &table));
-        Rc::make_mut(&mut m.shared_saved_arrays).insert(0, Value::Nil);
+        Rc::make_mut(&mut m.shared_saved_collections).insert(0, Value::Nil);
         assert!(!table_matches(&m, &table));
         sibling.state.aliases.clear();
         Rc::make_mut(&mut sibling.world.objects)[&2]["bytes"] = json!("21");
@@ -131,7 +131,7 @@ fn table_matches(m: &Machine, value: &Value) -> bool {
         return m.state.aliases.keys().all(|key| match key {
             Value::Saved(id) => unchanged(id),
             _ => true,
-        }) && m.shared_saved_arrays.keys().all(unchanged);
+        }) && m.shared_saved_collections.keys().all(unchanged);
     }
     let Some(table) = m.world.objects.get(id) else {
         return false;

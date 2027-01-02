@@ -200,6 +200,22 @@ fn runtime_test(arena: &Expressions, value: &Value) -> bool {
     matches!(value, Value::Dynamic { id, .. } if matches!(arena.nodes[id.0 as usize], Expr::StringFrozen { .. }))
 }
 
+fn deferred_copy(arena: &Expressions, value: &Value) -> bool {
+    let mut pending = vec![value];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(value) = pending.pop() {
+        let Value::Dynamic { id, .. } = value else { continue };
+        if !seen.insert(*id) { continue; }
+        match &arena.nodes[id.0 as usize] {
+            Expr::Copy { value: Value::Dynamic { .. } } => return true,
+            Expr::KnownBytes { value, .. } => pending.push(value),
+            Expr::Select { yes, no, .. } => pending.extend([yes, no]),
+            _ => {}
+        }
+    }
+    false
+}
+
 pub(crate) fn change(m: &mut Machine, receiver: &Value, mode: Encoding) -> Result<(Value, Option<Action>), Failure> {
     check_frozen(m, receiver)?;
     if crate::branch_facts::known(m, &crate::string_encoding::is_encoding(m, receiver, mode)) == Some(true) {
@@ -220,6 +236,14 @@ pub(crate) fn change(m: &mut Machine, receiver: &Value, mode: Encoding) -> Resul
             if let Some(trace) = &m.trace_log { trace.representation_demand(m, "shared string retag"); }
             return Err(Failure::NeedSharedStringRetags);
         }
+        // A stored field or parameter already names a single header.
+        // A deferred copy can instead allocate a new header at every
+        // use. Require a stable value only if the write can target one.
+        if !m.expressions.borrow().pin_string_copies
+            && deferred_copy(&m.expressions.borrow(), receiver)
+        {
+            return Err(Failure::NeedSharedStringRetags);
+        }
         m.expressions.borrow_mut().note_string_escape(receiver);
         crate::string_replace::invalidate(m);
         crate::string_encoding::assume_retag(m, receiver, mode);
@@ -238,22 +262,24 @@ pub(crate) fn freeze_snapshot(arena: &Expressions, before: &Value, after: &Value
         if matches!(&arena.nodes[id.0 as usize], Expr::Snapshot { value, frozen: true, .. } if value == before))
 }
 
-pub(crate) fn node_freezes(node: &crate::plan::Node) -> bool {
+pub(crate) fn visit_freezes(node: &crate::plan::Node, mut visit: impl FnMut(&Value, Option<u32>)) {
     use crate::plan::{EachNode, Node};
-    let freezes = |action: &Action| matches!(action, Action::FreezeString { .. });
+    let mut action = |a: &Action| {
+        if let Action::FreezeString { value, event } = a { visit(value, *event); }
+    };
     match node {
-        Node::IteratorHash { action, .. } => freezes(action),
-        Node::ArrayEach { iteration, .. } => {
-            let mut found = false;
-            iteration.walk_nodes(&mut |node| {
-                if let EachNode::Hash { action, .. } = node {
-                    found |= freezes(action);
-                }
-            });
-            found
-        }
-        _ => false,
+        Node::IteratorHash { action: a, .. } => action(a),
+        Node::ArrayEach { iteration, .. } => iteration.walk_nodes(&mut |node| {
+            if let EachNode::Hash { action: a, .. } = node { action(a); }
+        }),
+        _ => {}
     }
+}
+
+pub(crate) fn node_freezes(node: &crate::plan::Node) -> bool {
+    let mut found = false;
+    visit_freezes(node, |_, _| found = true);
+    found
 }
 
 // The first two bytes of a String header hold its kind and encoding.

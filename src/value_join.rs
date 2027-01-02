@@ -511,8 +511,33 @@ fn merge_columns(machines: &[&Machine], edges: &[&Machine], incoming: &[&[Value]
         let modes = (slot.shared_string && !arena.shared_string_retags).then(||
             slot.incoming.iter().fold(crate::heap_strings::Modes::EMPTY, |modes, v|
                 modes.union(crate::heap_strings::expression_modes(&arena, v, 32))));
+        // A shared pointer keeps its tag but not necessarily its bytes.
+        // Only frozen ASCII alternatives can be ignored even after a write
+        // through an alias. Keep the full modes for String#encoding.
+        let non_ascii = modes.filter(|domain| domain.singleton().is_none()).and_then(|_| {
+            let mut result = None;
+            for (edge, source) in edges.iter().zip(&slot.incoming) {
+                if source == &Value::Nil { continue; }
+                // Escaping changes reachability, not the immutable contents
+                // of the VM's nil/Boolean conversion singletons.
+                if arena.ordered_result(source).is_some_and(crate::runtime_hashes::singleton_text) { continue; }
+                if crate::string_mutability::definitely_frozen(&arena, source, &edge.state, 64)
+                    && arena.ascii_known(source) { continue; }
+                // A mutable input can acquire different contents after the
+                // merge. Only its unconditional tag or a prior join with
+                // the same lifetime guarantee survives that change.
+                let tag = match source {
+                    Value::Dynamic { id, .. } if matches!(arena.nodes[id.0 as usize],
+                        Expr::HandlerValue { non_ascii: Some(_), .. }) => arena.non_ascii_encoding(source)?,
+                    _ => arena.encoding(source)?,
+                };
+                if result.is_some_and(|prior| prior != tag) { return None; }
+                result = Some(tag);
+            }
+            result
+        });
         let raw = arena.fresh(Expr::HandlerValue {
-            event, field: field as u8, joined_string: slot.encoding.is_some() || slot.shared_string,
+            event, field: field as u8, non_ascii, joined_string: slot.encoding.is_some() || slot.shared_string,
             shared_heap_read: slot.regions.is_some() || slot.shared_string,
             encoding: slot.encoding.or_else(|| modes.and_then(crate::heap_strings::Modes::singleton)),
             modes, element: slot.element,

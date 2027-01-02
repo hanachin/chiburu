@@ -242,6 +242,8 @@ pub(super) fn join(first: &Pending, right: &Machine, test: &Test, entry: &State,
     if !a.same_control(&b) { return None; }
     handler_flow::common_predicates(&mut a.state, &right.state);
     handler_flow::common_predicates(&mut b.state, &left.state);
+    crate::symbolic::join::retain_keys(left, &mut a);
+    crate::symbolic::join::retain_keys(right, &mut b);
     let high = a.state.next_id.max(b.state.next_id);
     project(&mut a, entry, &gone_a, scan)?;
     project(&mut b, entry, &gone_b, scan)?;

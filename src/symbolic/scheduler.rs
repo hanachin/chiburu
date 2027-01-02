@@ -93,9 +93,19 @@ fn guard_continuation(m: &Machine, yes: usize, no: usize) -> bool {
     literal && arm.iter().any(|ins| reflective(&frame.record, ins))
 }
 
+// Both inline instructions and analyzed callees can suspend their
+// caller for the same store. Record the guard before unwinding either
+// boundary, while the selector still belongs to the caller.
+pub(super) fn remember_demand(m: &Machine, failure: &crate::builtins::Failure) {
+    use crate::builtins::Failure::*;
+    if matches!(failure, NeedHashPromotion(..) | NeedHashBatch(_) | NeedLoopInputs(_) | NeedTreePromotion(..)) {
+        remember_store(m);
+    }
+}
+
 // A guard may dispatch on each successive Symbol in a finite set. When a
 // store inside the call forced this loop to replay, give that alternative
-// the first turn at this guard. Never skip the other arm or carry a result.
+// the first turn at this guard. The hint carries no result or proof.
 pub(super) fn remember_store(m: &Machine) {
     let Some(stop) = &m.source_loop else { return };
     let Some(hint) = &stop.store_discovery else { return };
@@ -110,6 +120,15 @@ pub(super) fn remember_store(m: &Machine) {
             break;
         }
     }
+}
+
+pub(super) fn retry_edge(m: &Machine, yes: usize, no: usize, hint: &crate::source_while::Selector) -> Option<bool> {
+    let frame = m.stack.last()?;
+    if frame.record.id != hint.0 || !(yes..no).contains(&hint.1) || !guard_continuation(m, yes, no) {
+        return None;
+    }
+    let crate::value::Value::Symbol(arg) = frame.registers.get(1)? else { return None };
+    Some(arg == &hint.2)
 }
 
 fn retry_guard(m: &Machine, yes: usize, no: usize) -> bool {
@@ -314,6 +333,15 @@ impl Scheduler {
         let tail_first = guarded && !retry_guard(&m, yes_pc, no_pc);
         if guarded {
             self.protect(&m, plan, stop);
+            // A literal fallback and a reflective call can both return
+            // false to the same consumer. In a loop their continuation
+            // includes all later candidates. Keep the preferred arm first
+            // but wait for its sibling at the caller's result test.
+            if self.has_room() {
+                if let Some(cut) = Boundary::returning(&m, plan, self.base, &self.cuts, false) {
+                    self.open(cut);
+                }
+            }
         } else {
             self.fork(&m, plan, stop, site, profile);
         }
@@ -422,11 +450,15 @@ mod tests {
     fn caller() -> Machine { caller_with_selector("probe") }
 
     fn caller_with_selector(selector: &str) -> Machine {
+        caller_with_exit(selector, "RETURN")
+    }
+
+    fn caller_with_exit(selector: &str, op: &str) -> Machine {
         let mut m = Machine::new(World::new(json!({
             "classes": {}, "methods": {}, "objects": [],
             "ireps": [{"id": 1, "nregs": 3, "ilen": 2, "symbols": [selector], "instructions": [
                 {"pc": 0, "op": "SEND0", "args": [1, 0]},
-                {"pc": 1, "op": "RETURN", "args": [1]}
+                {"pc": 1, "op": op, "args": [1]}
             ]}]
         })).unwrap()).unwrap();
         m.enter(Call {
@@ -452,6 +484,27 @@ mod tests {
         assert!(!retry_guard(&replay, 0, 1));
         m.source_loop.as_mut().unwrap().store_discovery = Some(Default::default());
         assert!(!retry_guard(&m, 0, 1));
+    }
+
+    #[test]
+    fn discovery_only_samples_the_guard_that_suspended_the_loop() {
+        let mut m = caller_with_exit("send", "RETFALSE");
+        let mut stop = crate::source_while::Stop::with_latch(Value::Local(900), 1);
+        stop.store_discovery = Some(Default::default());
+        m.source_loop = Some(stop);
+        m.stack[0].registers[1] = Value::Symbol("left".into());
+        let selector = (1, 0, "right".into());
+        assert_eq!(retry_edge(&m, 0, 1, &selector), Some(false));
+        m.stack[0].registers[1] = Value::Symbol("right".into());
+        assert_eq!(retry_edge(&m, 0, 1, &selector), Some(true));
+        assert_eq!(retry_edge(&m, 0, 1, &(2, 0, "right".into())), None);
+        assert_eq!(retry_edge(&m, 0, 1, &(1, 1, "right".into())), None);
+        m.stack[0].registers[1] = Value::Nil;
+        assert_eq!(retry_edge(&m, 0, 1, &selector), None);
+        let mut computed = caller_with_selector("send");
+        computed.source_loop = m.source_loop;
+        computed.stack[0].registers[1] = Value::Symbol("left".into());
+        assert_eq!(retry_edge(&computed, 0, 1, &selector), None);
     }
 
     #[test]

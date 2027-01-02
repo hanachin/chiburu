@@ -959,8 +959,7 @@ impl<'a> Emitter<'a> {
 
     fn class_condition(&mut self, value: &Value, accepted: u16) -> R<Code> {
         let types = expr::types(value).unwrap_or(Types(0));
-        let possible = expr::CLASS_DOMAINS.iter().filter(|(domain, _, _)| types.contains(*domain))
-            .fold(0, |bits, (_, tag, _)| bits | tag);
+        let possible = types.tag_mask();
         let yes = possible & accepted;
         let no = possible & !accepted;
         let input = self.value(value)?;
@@ -3621,6 +3620,9 @@ impl<'a> Emitter<'a> {
                          {}", branch(root)
                     ));
                 }
+                let index = if iteration.indexed {
+                    format!("(global.set $each{p}_cursor (call $integer (i64.extend_i32_u (local.get $i))))")
+                } else { Code::new() };
                 if iteration.shared_array_input {
                     let guard = if iteration.reverse {
                         format!("(br_if $cfg{done} (i32.eqz (local.get $i)))
@@ -3628,16 +3630,13 @@ impl<'a> Emitter<'a> {
                     } else {
                         format!("(br_if $cfg{done} (i32.ge_u (local.get $i)(i32.load offset=4 (local.get $array))))")
                     };
-                    let index = if iteration.indexed {
-                        format!("(global.set $each{p}_cursor (call $integer (i64.extend_i32_u (local.get $i))))")
-                    } else { Code::new() };
                     return Ok(format!(
                         "{guard}{index}(local.set $p{p} (call $array_at (local.get $array)
                             (i64.extend_i32_u (local.get $i)))) {}", branch(root)
                     ));
                 }
                 return Ok(format!(
-                    "(br_if $cfg{done} (i32.eq (local.get $i)(local.get $length)))
+                    "(br_if $cfg{done} (i32.eq (local.get $i)(local.get $length))){index}
                      (local.set $p{p} (call $array_item (local.get $array)(local.get $i)))
                      {}", branch(root)
                 ));
@@ -4228,16 +4227,18 @@ fn lower_with_facts<'a>(
     for (id, address) in e.saved_arrays.clone() {
         writeln!(saved_collection_initializers, "(call $runtime_shared_array_init (i32.const {address}))").unwrap();
         let seeds = e.expressions().saved_array_seeds.get(&id).cloned();
-        if let Some(items) = seeds {
-            for item in items {
-                let pointer = e.constant(&item)?;
+        if let Some(seed) = seeds {
+            for item in seed.items() {
+                let pointer = e.constant(item)?;
                 let value = if matches!(item, Value::Bytes(_)) {
                     format!("(call $copy (i32.const {pointer}))")
                 } else { format!("(i32.const {pointer})") };
                 writeln!(saved_collection_initializers,
                     "(call $runtime_shared_array_push (i32.const {address}) {value})").unwrap();
             }
-            writeln!(saved_collection_initializers, "(call $freeze_collection (i32.const {address}))").unwrap();
+            if seed.frozen() {
+                writeln!(saved_collection_initializers, "(call $freeze_collection (i32.const {address}))").unwrap();
+            }
         }
     }
     // String payloads in this prefix are immutable compiler data. Finalize

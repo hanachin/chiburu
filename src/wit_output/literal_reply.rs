@@ -87,7 +87,7 @@ mod tests {
         let mut plan = Plan::default();
         let mut arena = Expressions::default();
         let test = arena.fresh(Expr::HandlerValue { event: 0, field: 0, encoding: None, modes: None, element: None,
-            joined_string: false, shared_heap_read: false }, Types::BOOL);
+            non_ascii: None, joined_string: false, shared_heap_read: false }, Types::BOOL);
         let Value::Dynamic { id, .. } = test else { unreachable!() };
         arena.return_choices.insert(id);
         let first = plan.push(Node::Response);

@@ -825,6 +825,456 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_iterator_carries_a_symbol_entry_without_promoting_the_entire_record
+    check(<<~'APP', 'convert', <<~'JS')
+      Chiburu.export(:convert) do |source|
+        options = { tag: :initial, values: ["keep"] }
+        copy = options
+        source.split(",").each { |word| copy[:tag] = word.to_sym }
+        options[:tag].to_s + "|" + options[:values][0]
+      end
+    APP
+      assert.equal(app.convert(""), "initial|keep");
+      assert.equal(app.convert("x,猫"), "猫|keep");
+      assert.equal(app.convert(""), "initial|keep");
+    JS
+  end
+
+  def test_iterator_carries_the_same_array_as_the_second_dictionary
+    check(<<~'APP', 'convert', <<~'JS')
+      DEFAULTS = ["initial"].freeze
+      Chiburu.export(:convert) do |source|
+        options = { names: DEFAULTS, flag: true, tag: :z }
+        changes = {}
+        inputs = {}
+        source.scan(/(\w+):([^;]+);?/).each { |k, v| inputs[k] = v }
+        inputs.select do |key, value|
+          if key == "names"
+            names = value.split(",")
+            options[:names] = names
+            changes[:names] = names
+          elsif key == "tag"
+            tag = value.to_sym
+            options[:tag] = tag
+            changes[:tag] = tag
+          else
+            options[:flag] = value == "1"
+            changes[:flag] = options[:flag]
+          end
+          true
+        end
+        updated = changes[:names]
+        updated << "!" if Array === updated
+        options[:names].join("-") + "|" + options[:tag].to_s + "|" + options[:flag].to_s
+      end
+    APP
+      assert.equal(app.convert(""), "initial|z|true");
+      assert.equal(app.convert("tag:x;flag:0"), "initial|x|false");
+      assert.equal(app.convert("names:a,猫;flag:0;tag:x"), "a-猫-!|x|false");
+      assert.equal(app.convert("tag:y;names:b,c"), "b-c-!|y|true");
+      assert.equal(app.convert(""), "initial|z|true");
+    JS
+  end
+
+  def test_nested_loops_preserve_the_mutable_initial_array_and_the_replacement
+    check(<<~'APP', 'convert', <<~'JS')
+      DEFAULTS = ["initial"]
+      Chiburu.export(:convert) do |source|
+        options = { names: DEFAULTS, tag: :start }
+        changes = {}
+        inputs = {}
+        source.scan(/(\w+):([^;]+);?/).each { |k, v| inputs[k] = v }
+        i = 0
+        while i < source.length
+          inputs.select do |key, value|
+            if key == "names"
+              names = value.split(",")
+              options[:names] = names
+              changes[:names] = names
+            else
+              options[:tag] = value.to_sym
+            end
+            true
+          end
+          i += 1
+        end
+        DEFAULTS << "tail"
+        options[:names].join("-") + "|" + options[:tag].to_s
+      end
+    APP
+      assert.equal(app.convert(""), "initial-tail|start");
+      assert.equal(app.convert("tag:猫"), "initial-tail|猫");
+      assert.equal(app.convert("names:a,猫;tag:z"), "a-猫|z");
+      assert.equal(app.convert(""), "initial-tail|start");
+    JS
+  end
+
+  def test_nested_iterator_keeps_the_child_header_of_a_fresh_hash
+    check(<<~'APP', 'convert', <<~'JS')
+      DEFAULTS = ["initial"]
+      Chiburu.export(:convert) do |source|
+        options = { names: DEFAULTS, tag: :start }
+        i = 0
+        while i < source.length
+          changes = {}
+          source.split(";").each do |value|
+            names = value.split(",")
+            options[:names] = names
+            changes[:names] = names
+            options[:tag] = value.to_sym
+          end
+          updated = changes[:names]
+          updated << "!" if Array === updated
+          i += 1
+        end
+        DEFAULTS << "tail"
+        options[:names].join("-") + "|" + options[:tag].to_s
+      end
+    APP
+      assert.equal(app.convert(""), "initial-tail|start");
+      assert.equal(app.convert("a,猫"), "a-猫-!|a,猫");
+      assert.equal(app.convert("a;b,猫"), "b-猫-!|b,猫");
+      assert.equal(app.convert(""), "initial-tail|start");
+    JS
+  end
+
+  def test_the_caller_stores_the_converted_value_under_its_original_symbol_key
+    check(<<~'APP', 'convert', <<~'JS')
+      class Settings
+        Field = Struct.new(:type, :validator)
+        FIELDS = {format: Field.new(Symbol), title: Field.new(String), style: Field.new(Symbol)}
+        def self.convert(name, value)
+          unless FIELDS[name].type === value
+            value = value.to_s
+            if FIELDS[name].type == Symbol
+              value = value.empty? ? nil : value.to_sym
+            end
+          end
+          rule = FIELDS[name].validator
+          rule ? rule[value] : value
+        end
+      end
+
+      Chiburu.export(:convert) do |source|
+        values = {format: :html, title: "new", style: nil}
+        fields = {}
+        source.scan(/(\w+):([^;]+)?;?/).each { |key, item| fields[key] = item }
+        fields.each do |name, item|
+          k = name.to_sym
+          if Settings::FIELDS.key?(k)
+            values[k] = Settings.convert(k, item)
+          end
+        end
+        format = values[:format]
+        (format.nil? ? "nil" : (format == :text ? "text" : "html")) + "|" + values[:title]
+      end
+    APP
+      assert.equal(app.convert(""), "html|new");
+      assert.equal(app.convert("format:;title:t"), "nil|t");
+      assert.equal(app.convert("title:t;format:"), "nil|t");
+      assert.equal(app.convert("title:;format:text"), "text|");
+      assert.equal(app.convert("format:text;style:blue;title:猫"), "text|猫");
+      assert.equal(app.convert("other:tag"), "html|new");
+    JS
+  end
+
+  def test_distinct_carried_arrays_keep_their_own_domains
+    check(<<~'APP', 'convert', <<~'JS')
+      DEFAULTS = [:first, :second]
+      LABELS = %w[one two]
+      Chiburu.export(:convert) do |source|
+        names = DEFAULTS
+        names.map! { |v| v.to_s == source ? nil : v.to_s.to_sym }
+        options = { names: names, labels: LABELS, tag: :initial }
+        changes = {}
+        inputs = {}
+        source.scan(/(\w+):([^;]+);?/).each { |k, v| inputs[k] = v }
+        inputs.select do |key, value|
+          if key == "reset"
+            options[:labels] = ["reset"]
+          elsif key == "labels"
+            options[:labels] = value.split(",")
+            changes[:labels] = options[:labels]
+          else
+            options[:names] = value.split(",").map { |s| s.to_sym }
+            changes[:names] = options[:names]
+          end
+          true
+        end
+        (options[:names].include?(:first) ? "first" : "-") + "|" + options[:labels].join(",")
+      end
+    APP
+      assert.equal(app.convert(""), "first|one,two");
+      assert.equal(app.convert("first"), "-|one,two");
+      assert.equal(app.convert("names:a,b"), "-|one,two");
+      assert.equal(app.convert("labels:a,b"), "first|a,b");
+      assert.equal(app.convert("names:a;labels:猫"), "-|猫");
+      assert.equal(app.convert("reset:x"), "first|reset");
+      assert.equal(app.convert("reset:x;names:y"), "-|reset");
+      assert.equal(app.convert("labels:a,b;reset:x"), "first|reset");
+      assert.equal(app.convert("reset:x;labels:a,b"), "first|a,b");
+    JS
+  end
+
+  def test_a_saved_array_changes_element_type_before_a_loop_replaces_one_reference
+    check(<<~'APP', 'convert', <<~'JS')
+      DEFAULTS = [:first, :second]
+      Chiburu.export(:convert) do |source|
+        names = DEFAULTS
+        names.map! { |v| v.to_s == source ? nil : v.to_s.to_sym }
+        options = { names: names, tag: :initial }
+        changes = {}
+        inputs = {}
+        source.scan(/(\w+):([^;]+);?/).each { |k, v| inputs[k] = v }
+        inputs.select do |key, value|
+          names = value.split(",").map { |s| s.to_sym }
+          options[:names] = names
+          changes[:names] = names
+          true
+        end
+        (options[:names].include?(:first) ? "first" : "-") +
+          (DEFAULTS.include?(nil) ? "|nil" : "|ok") +
+          (options[:names].include?(source.split(":")[0].to_s.to_sym) ? "|hit" : "|miss")
+      end
+    APP
+      assert.equal(app.convert(""), "first|ok|miss");
+      assert.equal(app.convert("first"), "-|nil|miss");
+      assert.equal(app.convert("names:a,猫"), "-|ok|miss");
+      assert.equal(app.convert("names:names,猫"), "-|ok|hit");
+      assert.equal(app.convert("names:first"), "first|ok|miss");
+      assert.equal(app.convert("second"), "first|nil|miss");
+      assert.equal(app.convert(""), "first|ok|miss");
+    JS
+  end
+
+  def test_recursive_calls_keep_the_saved_array_alias_and_independent_return_sites
+    check(<<~'APP', 'convert', <<~'JS')
+      class TagReader
+        INITIAL = [:first]
+        def self.read(text, names)
+          if text.empty?
+            return (names.include?(:first) ? "first" : "-") + (INITIAL.include?(nil) ? "?" : "!")
+          end
+          if text[0] == ">"
+            "(" + read(text[1..-1], names) + ")"
+          else
+            "[" + read(text[1..-1], names) + "]"
+          end
+        end
+      end
+      Chiburu.export(:convert) do |input|
+        tags = TagReader::INITIAL
+        tags.map! { |v| v.to_s == input ? nil : v.to_s.to_sym }
+        tags << nil if input == "?"
+        settings = {tags: tags, mode: :on}
+        edits = {}
+        inputs = {}
+        input.scan(/(\w+):([^;]+);?/).each { |k, v| inputs[k] = v }
+        inputs.select do |key, value|
+          names = value.split(",").map { |s| s.to_sym }
+          settings[:tags] = names
+          edits[:tags] = names
+          true
+        end
+        TagReader.read(input, tags) + (settings[:tags].include?(:first) ? "+" : "-")
+      end
+    APP
+      assert.equal(app.convert(""), "first!+");
+      assert.equal(app.convert("first"), "[[[[[-?]]]]]-");
+      assert.equal(app.convert("?"), "[first?]+");
+      assert.equal(app.convert(">>a"), "(([first!]))+");
+      assert.equal(app.convert("a:雪"), "[[[first!]]]-");
+      assert.equal(app.convert(">".repeat(80)), "(".repeat(80) + "first!" + ")".repeat(80) + "+");
+      assert.equal(app.convert(""), "first!+");
+    JS
+  end
+
+  def test_a_saved_array_cannot_alias_a_dictionary_child_requiring_other_writes
+    check(<<~'APP', 'convert', <<~'JS')
+      require 'strscan'
+      class Registry
+        def run(text)
+          scan = StringScanner.new(text)
+          table = {}
+          until scan.eos?
+            key = scan.getch
+            row = table[key] ||= {}
+            (row[:items] ||= []) << key
+            row["items"] = key
+          end
+          entry = table["a"]
+          return "-" unless entry
+          list = entry[:items]
+          list ? list.join + ":" + entry["items"].to_s : "?"
+        end
+      end
+      INITIAL = [:first]
+      Chiburu.export(:convert) do |input|
+        tags = INITIAL
+        tags.map! { |v| v.to_s == input ? nil : v.to_s.to_sym }
+        settings = {tags: tags, mode: :on}
+        edits = {}
+        inputs = {}
+        input.scan(/(\w+):([^;]+);?/).each { |k, v| inputs[k] = v }
+        inputs.select do |key, value|
+          names = value.split(",").map { |s| s.to_sym }
+          settings[:tags] = names
+          edits[:tags] = names
+          true
+        end
+        seen = ""
+        edits.select do |_key, value|
+          seen = value.class == Array && value.size == 1 && !value.empty? ? "A" : "?"
+          false
+        end
+        seen + Registry.new.run(input) + (settings[:tags].include?(:first) ? "+" : "-")
+      end
+    APP
+      assert.equal(app.convert(""), "-+");
+      assert.equal(app.convert("a"), "a:a+");
+      assert.equal(app.convert("aa雪a"), "aaa:a+");
+      assert.equal(app.convert("a:x"), "Aa:a-");
+      assert.equal(app.convert("a:x,y"), "?a:a-");
+      assert.equal(app.convert("b"), "-+");
+    JS
+  end
+
+  def test_saved_empty_hash_keys_and_values_observe_only_preceding_writes
+    check(<<~'APP', 'convert', <<~'JS')
+      require "json"
+      DEFAULT = {}
+      Chiburu.export(:convert) do |source|
+        options = { data: DEFAULT, tag: :original, other: ["keep"] }
+        original = options[:data]
+        keys = original.keys
+        values = original.values
+        original.keys.each { |key| original[key.to_sym] = original.delete(key) }
+        input = JSON.parse(source)
+        if Hash === input
+          input.each do |key, value|
+            if String === key && String === value
+              data = JSON.parse(value)
+              options[:data] = data if Hash === data
+            end
+          end
+        end
+        DEFAULT["title"] = "kept"
+        value = options[:data]["title"]
+        keys.length.to_s + values.length.to_s + original.keys.length.to_s + original.values.length.to_s + (String === value ? value : "none")
+      end
+    APP
+      assert.equal(app.convert('{}'), '0011kept');
+      assert.equal(app.convert(JSON.stringify({first: '{"title":"first"}'})), "0011first");
+      assert.equal(app.convert('{}'), '0011kept');
+    JS
+  end
+
+  def test_saved_hash_observation_and_insertion_in_each
+    check(<<~'APP', 'convert', <<~'JS')
+      TABLE = {}
+      Chiburu.export(:convert) do |source|
+        ref = TABLE
+        n = 0
+        source.scan(/a/).each do
+          n += ref.keys.length
+          TABLE["first"] = nil
+        end
+        n.to_s + ref.values.length.to_s
+      end
+    APP
+      assert.equal(app.convert(""), "00");
+      assert.equal(app.convert("aaa"), "21");
+      assert.equal(app.convert("a"), "01");
+    JS
+  end
+
+  def test_saved_hash_observation_and_insertion_in_while
+    check(<<~'APP', 'convert', <<~'JS')
+      TABLE = {}
+      Chiburu.export(:convert) do |source|
+        ref = TABLE
+        n = i = 0
+        while i < source.length
+          n += ref.keys.length
+          TABLE["first"] = nil
+          i += 1
+        end
+        n.to_s + ref.values.length.to_s
+      end
+    APP
+      assert.equal(app.convert(""), "00");
+      assert.equal(app.convert("aaa"), "21");
+      assert.equal(app.convert("a"), "01");
+    JS
+  end
+
+  def test_iterator_keeps_the_request_owned_empty_hash_and_its_replacement
+    check(<<~'APP', 'convert', <<~'JS')
+      require "json"
+      DEFAULT = {}
+      Chiburu.export(:convert) do |source|
+        options = { data: DEFAULT, tag: :original, other: ["keep"] }
+        history = {}
+        input = JSON.parse(source)
+        if Hash === input
+          input.each do |key, value|
+            if String === key && String === value
+              data = JSON.parse(value)
+              if Hash === data
+                options[:data] = data
+                history[key.to_sym] = data
+              end
+            end
+          end
+        end
+        copy = history[:last]
+        copy["title"] = "updated" if Hash === copy
+        value = options[:data]["title"]
+        String === value ? value : "none"
+      end
+    APP
+      assert.equal(app.convert('{}'), 'none');
+      assert.equal(app.convert(JSON.stringify({first: '{"title":"first"}'})), "first");
+      assert.equal(app.convert(JSON.stringify({last: '{"title":"last"}'})), "updated");
+      assert.equal(app.convert(JSON.stringify({last: '{}', next: '{"title":"next"}'})), "next");
+      assert.equal(app.convert('{}'), 'none');
+    JS
+  end
+
+  def test_iterator_keeps_an_alias_to_the_initial_local_dictionary
+    check(<<~'APP', 'convert', <<~'JS')
+      require "chiburu/yaml"
+      Chiburu.export(:convert) do |source|
+        initial = {}
+        options = { data: initial, tag: :original, other: ["keep"] }
+        history = {}
+        input = {}
+        source.scan(/(\w+)=([^;]+);?/).each { |k, v| input[k] = v }
+        input.select do |key, value|
+          begin
+            data = YAML.safe_load(value)
+          rescue StandardError
+            next false
+          end
+          if Hash === data
+            options[:data] = data
+            history[key.to_sym] = data
+          end
+          true
+        end
+        initial["title"] = "default"
+        value = options[:data]["title"]
+        String === value ? value : "none"
+      end
+    APP
+      assert.equal(app.convert(""), "default");
+      assert.equal(app.convert("key=invalid"), "default");
+      assert.equal(app.convert("a=title: first;b=title: 雪"), "雪");
+      assert.equal(app.convert("a=title: first;b=invalid"), "first");
+      assert.equal(app.convert("key=other: data"), "none");
+    JS
+  end
+
   def test_symbol_accumulator_accepts_distinct_scalar_array_shapes
     check(<<~'APP', 'count', <<~'JS')
       require 'json'
@@ -1824,11 +2274,13 @@ class StringExportTest < Minitest::Test
         until scan.eos?
           item = items.last
           if item && item.kind == :word
-            item.payload << "!"
+            item.payload << "猫"
           end
           ch = scan.getch || ""
           if ch == "-"
             items << Entry.new(:separator, :dash)
+          elsif ch == "+"
+            items << Entry.new(:binary, ch.b)
           else
             items << Entry.new(:word, ch)
           end
@@ -1839,8 +2291,10 @@ class StringExportTest < Minitest::Test
     APP
       assert.equal(app.pick(""), "-");
       assert.equal(app.pick("-a"), "-");
-      assert.equal(app.pick("a-"), "a!");
-      assert.equal(app.pick("雪猫"), "雪!");
+      assert.equal(app.pick("a-"), "a猫");
+      assert.equal(app.pick("雪猫"), "雪猫");
+      assert.equal(app.pick("+a"), "-");
+      assert.equal(app.pick("雪+"), "雪猫");
     JS
   end
 
@@ -2156,6 +2610,117 @@ class StringExportTest < Minitest::Test
       assert.equal(app.pick(""), "-");
       assert.equal(app.pick("a"), "");
       assert.equal(app.pick("a雪"), "!");
+    JS
+  end
+
+  def test_missing_method_on_a_runtime_symbol_raises_on_its_own_arm
+    check(<<~'APP', 'pick', <<~'JS')
+      Chiburu.export(:pick) do |text|
+        begin
+          text.to_sym.split(",").first
+        rescue NoMethodError => error
+          error.name.to_s
+        end
+      end
+    APP
+      assert.equal(app.pick("x,y"), "split");
+      assert.equal(app.pick("雪"), "split");
+    JS
+  end
+
+  def test_loop_reads_a_recursive_hash_default_before_any_store
+    check(<<~'APP', 'pick', <<~'JS')
+      require 'strscan'
+      class Word
+        attr_reader :name, :children
+        def initialize(name)
+          @name, @children = name, []
+        end
+      end
+      class Book
+        def initialize
+          @entries = {}
+          @entries.default_proc = ->(table, key) { key == "x" ? "unknown" : nil }
+        end
+        def describe(word)
+          note = @entries[word.name].to_s
+          child = word.children.last
+          child ? note + describe(child) : note
+        end
+        def run(text)
+          scan = StringScanner.new(text)
+          words = []
+          until scan.eos?
+            word = Word.new(scan.getch || "")
+            words << word
+            word.children << Word.new("x")
+          end
+          last = words.last
+          return "-" unless last
+          scan.reset
+          output = ""
+          until scan.eos?
+            scan.getch
+            output << describe(last)
+          end
+          output
+        end
+      end
+      Chiburu.export(:pick) { |text| Book.new.run(text) }
+    APP
+      assert.equal(app.pick(""), "-");
+      assert.equal(app.pick("ab"), "unknownunknown");
+      assert.equal(app.pick("x"), "unknownunknown");
+      assert.equal(app.pick("雪"), "unknown");
+    JS
+  end
+
+  def test_recursive_hash_default_shares_an_object_index_across_calls
+    check(<<~'APP', 'pick', <<~'JS')
+      require 'strscan'
+      class Word
+        attr_reader :name, :children
+        def initialize(name)
+          @name, @children = name, []
+        end
+      end
+      class Book
+        def initialize
+          @entries = {}
+          @entries.default_proc = ->(table, key) { nil }
+        end
+        def describe(word)
+          entry = @entries[word.name]
+          @entries[word.name] = word
+          note = entry ? entry.name : "-"
+          child = word.children.last
+          child ? note + describe(child) : note
+        end
+        def run(text)
+          scan = StringScanner.new(text)
+          words = []
+          until scan.eos?
+            word = Word.new(scan.getch || "")
+            words << word
+            word.children << Word.new("x")
+          end
+          last = words.last
+          return "-" unless last
+          scan.reset
+          output = ""
+          until scan.eos?
+            scan.getch
+            output << describe(last)
+          end
+          output
+        end
+      end
+      Chiburu.export(:pick) { |text| Book.new.run(text) }
+    APP
+      assert.equal(app.pick(""), "-");
+      assert.equal(app.pick("ab"), "--bx");
+      assert.equal(app.pick("xx"), "-xxx");
+      assert.equal(app.pick("雪"), "--");
     JS
   end
 
@@ -3432,6 +3997,43 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_collected_string_or_record_dispatches_on_the_stored_value
+    check(<<~'APP', 'read', <<~'JS')
+      class Item
+        Row = Struct.new(:value)
+        CACHE = Hash.new { |h, key| h[key] = Row.new(5) }
+        CACHE["x"] = Row.new(7)
+        attr_reader :record
+        def initialize(value)
+          @record = value
+        end
+      end
+      Chiburu.export(:read) do |text|
+        items = []
+        text.split(",").each do |word|
+          if word == "x"
+            items << Item.new(Item::CACHE[word])
+          else
+            items << Item.new(word)
+          end
+        end
+        first = items.first
+        next "empty" unless first
+        value = first.record
+        kind = String === value ? "text" : "row"
+        begin
+          kind + ":" + value.upcase
+        rescue NoMethodError => error
+          kind + ":" + error.name.to_s
+        end
+      end
+    APP
+      assert.equal(app.read(""), "empty");
+      assert.equal(app.read("a,x"), "text:A");
+      assert.equal(app.read("x,a"), "row:upcase");
+    JS
+  end
+
   def test_saved_hash_struct_identity_survives_storage_in_a_collected_object
     check(<<~'APP', 'read', <<~'JS')
       class Item
@@ -3491,6 +4093,7 @@ class StringExportTest < Minitest::Test
         def read(s)
           x = CACHE[s]
           y = CACHE["b"]
+          raise "wrong class" if x == s || x.eql?(:value) || x == nil
           before = x == y
           x.value = 8
           (before ? "same" : "different") + (x.eql?(y) ? ":same" : ":different")
@@ -3881,6 +4484,40 @@ class StringExportTest < Minitest::Test
       assert.equal(app.collect(""), "");
       assert.equal(app.collect("one two;猫;three  four"), "one/two/!|猫/!|three/four/!");
       assert.equal(app.collect(";a"), "!|a/!");
+    JS
+  end
+
+  def test_packed_array_elements_and_an_independent_split_keep_their_encodings
+    check(<<~'APP', 'render', <<~'JS')
+      require "strscan"
+      class Entry
+        attr_reader :words, :options
+        def initialize(char, fields)
+          @words = [char]
+          @options = { fields: fields }
+        end
+      end
+      Chiburu.export(:render) do |text|
+        rows = []
+        scanner = StringScanner.new(text)
+        until scanner.eos?
+          fields = scanner.pos.to_s.split(/,/)
+          entry = Entry.new(scanner.getch, fields)
+          rows << entry
+          entry.words.last << "猫"
+        end
+        last = rows.last
+        if last
+          fields = last.options[:fields]
+          fields.first.encoding == Encoding::US_ASCII ? last.words.last.to_s : "wrong encoding"
+        else
+          ""
+        end
+      end
+    APP
+      for (const text of ["a", "ab", "東京", "", "雪🐈", "x"]) {
+        assert.equal(app.render(text), text ? Array.from(text).at(-1) + "猫" : "");
+      }
     JS
   end
 
@@ -5411,6 +6048,70 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_recursive_projection_shares_the_updated_initial_array_with_the_outer_loop
+    check(<<~'APP', 'convert', <<~'JS')
+      require 'strscan'
+      class Branch
+        attr_reader :children
+        def initialize
+          @children = []
+        end
+      end
+
+      class Reader
+        INITIAL = [:first]
+        def initialize(source)
+          INITIAL.map! { |v| v.to_s == source ? nil : v.to_s.to_sym }
+          @settings = {tags: INITIAL, metadata: []}
+          changes = {}
+          inputs = {}
+          source.scan(/(\w+):([^;]+);?/).each { |k, v| inputs[k] = v }
+          inputs.select do |key, value|
+            names = value.split(",").map { |s| s.to_sym }
+            @settings[:tags] = names
+            changes[:tags] = names
+            true
+          end
+          @stack = []
+          @tree = @src = nil
+        end
+        def parse(parent, text)
+          @stack.push([@tree, @src])
+          @tree, @src = parent, StringScanner.new(text)
+          until @src.eos?
+            key = @src.getch
+            item = Branch.new
+            if key == ">"
+              parse(item, @src.rest)
+              @src.terminate
+            else
+              values = key.to_s.split(",")
+              values.map! { |v| v.to_sym }
+              @settings[:tags] = values
+              values << key.to_sym
+            end
+            @tree.children << item
+          end
+          @tree, @src = *@stack.pop
+          nil
+        end
+        def call(text)
+          settings = @settings
+          parse(Branch.new, text)
+          settings[:tags][0].to_s
+        end
+      end
+      Chiburu.export(:convert) { |text| Reader.new(text).call(text) }
+    APP
+      assert.equal(app.convert(""), "first");
+      assert.equal(app.convert(">"), "first");
+      assert.equal(app.convert("a>b>猫"), "猫");
+      assert.equal(app.convert("x>,"), ",");
+      assert.equal(app.convert(">".repeat(80) + "雪"), "雪");
+      assert.equal(app.convert(""), "first");
+    JS
+  end
+
   def test_recursive_symbol_writes_preserve_the_owner_and_sibling_keys
     check(<<~'APP', 'convert', <<~'JS')
       require 'strscan'
@@ -6093,6 +6794,53 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_recursive_reader_receives_only_the_payload_type_of_the_passed_node
+    check(<<~'APP', 'render', <<~'JS')
+      require 'strscan'
+      class Node
+        attr_reader :type, :value, :children
+        def initialize(type, value)
+          @type = type
+          @value = value
+          @children = []
+        end
+      end
+      class Reader
+        NAMES = {"a" => "A".freeze, "b" => "B".freeze}.freeze
+        def initialize
+          @src = @node = nil
+          @stack = []
+        end
+        def read(node, text = nil)
+          @stack.push([@node, @src])
+          @src = text ? StringScanner.new(text) : @src
+          @node = node
+          out = (NAMES[node.value] || "?").dup
+          until @src.eos?
+            ch = @src.getch
+            if ch == "."
+              @node.children << Node.new(:mark, :dot)
+            else
+              child = Node.new(:word, ch)
+              @node.children << child
+              out << read(child)
+            end
+          end
+          @node, @src = @stack.pop
+          out
+        end
+      end
+      Chiburu.export(:render) do |text|
+        Reader.new.read(Node.new(:word, "a"), text)
+      end
+    APP
+      assert.equal(app.render(""), "A");
+      assert.equal(app.render("a..b"), "AAB");
+      assert.equal(app.render(".."), "A");
+      assert.equal(app.render("b猫a"), "AB?A");
+    JS
+  end
+
   def test_recursive_row_append_keeps_string_aliases
     check(<<~'APP', 'grow', <<~'JS')
       require 'strscan'
@@ -6279,6 +7027,142 @@ class StringExportTest < Minitest::Test
       for (const [input, expected] of [
         ["", "ok"], ["abc", "abc!yes"], ["--", "ok"], ["🐈x y", "x!yes"]
       ]) assert.equal(app.describe(input), expected, input);
+    JS
+  end
+
+  def test_iterator_class_name_is_a_fact_even_on_the_exceptional_path
+    check(<<~'APP', 'convert', <<~'JS')
+      class Validator
+        def self.check(text)
+          fields = {}
+          text.split(",").each { |field| fields[field] = field.dup }
+          fields.each do |key, value|
+            raise ArgumentError, "invalid #{name}" if key == "!"
+          end
+          "ok"
+        rescue ArgumentError => e
+          e.message
+        end
+      end
+      Chiburu.export(:convert) { |text| Validator.check(text) }
+    APP
+      assert.equal(app.convert(""), "ok");
+      assert.equal(app.convert("x,雪"), "ok");
+      assert.equal(app.convert("x,!"), "invalid Validator");
+      assert.equal(app.convert("!"), "invalid Validator");
+      assert.equal(app.convert(""), "ok");
+    JS
+  end
+
+  def test_iterator_preserves_freeze_of_a_caller_string_on_only_one_arm
+    check(<<~'APP', 'convert', <<~'JS')
+      Chiburu.export(:convert) do |text|
+        target = text.dup
+        other = target
+        text.split(",").each do |part|
+          target.freeze if part == "!"
+        end
+        other.frozen? ? "frozen" : "mutable"
+      end
+    APP
+      assert.equal(app.convert(""), "mutable");
+      assert.equal(app.convert("x"), "mutable");
+      assert.equal(app.convert("x,!,y"), "frozen");
+      assert.equal(app.convert("!"), "frozen");
+      assert.equal(app.convert(""), "mutable");
+    JS
+  end
+
+  def test_freeze_is_visible_to_writes_and_not_to_distinct_strings
+    check(<<~'APP', 'convert', <<~'JS')
+      Chiburu.export(:convert) do |text|
+        target = text.dup
+        other = target
+        separate = target.dup
+        text.split(",").each do |part|
+          target.freeze if part == "!"
+        end
+        separate << "?"
+        begin
+          other << "+"
+          target
+        rescue FrozenError
+          separate
+        end
+      end
+    APP
+      assert.equal(app.convert(""), "+");
+      assert.equal(app.convert("a,b"), "a,b+");
+      assert.equal(app.convert("x,!,z"), "x,!,z?");
+      assert.equal(app.convert("!"), "!?");
+      assert.equal(app.convert(""), "+");
+    JS
+  end
+
+  def test_while_preserves_freeze_of_a_caller_string
+    check(<<~'APP', 'convert', <<~'JS')
+      require 'strscan'
+      Chiburu.export(:convert) do |text|
+        target = text.dup
+        other = target
+        scanner = StringScanner.new(text)
+        until scanner.eos?
+          part = scanner.getch
+          target.freeze if part == "!"
+        end
+        other.frozen? ? "frozen" : "mutable"
+      end
+    APP
+      assert.equal(app.convert(""), "mutable");
+      assert.equal(app.convert("xy"), "mutable");
+      assert.equal(app.convert("x!y"), "frozen");
+      assert.equal(app.convert("!"), "frozen");
+      assert.equal(app.convert(""), "mutable");
+    JS
+  end
+
+  def test_nested_loops_freeze_a_caller_string
+    check(<<~'APP', 'convert', <<~'JS')
+      Chiburu.export(:convert) do |text|
+        s = text.dup
+        copy = s
+        text.split(",").each do |line|
+          line.split(":").each do |part|
+            s.freeze if part == "!"
+          end
+        end
+        copy.frozen? ? "frozen" : "mutable"
+      end
+    APP
+      assert.equal(app.convert(""), "mutable");
+      assert.equal(app.convert("xx"), "mutable");
+      assert.equal(app.convert("x,t:!:y"), "frozen");
+      assert.equal(app.convert("!"), "frozen");
+      assert.equal(app.convert("xx"), "mutable");
+    JS
+  end
+  def test_caller_observes_freeze_before_an_exception
+    check(<<~'APP', 'convert', <<~'JS')
+      class Check
+        def self.call(text)
+          s = text.dup
+          begin
+            text.split(",").each do |part|
+              s.freeze if part == "!"
+              raise ArgumentError if part == "x"
+            end
+          rescue ArgumentError
+            return s.frozen? ? "frozen" : "mutable"
+          end
+          "ok"
+        end
+      end
+      Chiburu.export(:convert) { |text| Check.call(text) }
+    APP
+      assert.equal(app.convert(""), "ok");
+      assert.equal(app.convert("x,!"), "mutable");
+      assert.equal(app.convert("!,x"), "frozen");
+      assert.equal(app.convert("!"), "ok");
     JS
   end
 
@@ -6704,6 +7588,973 @@ class StringExportTest < Minitest::Test
     APP
       for (const [input, depth] of [["", ""], ["+", ">>."], ["+-", "."], ["-+", ">>."]]) {
         assert.equal(app.depth(input), depth);
+      }
+    JS
+  end
+
+  def test_recursive_proc_returns_to_its_lexical_method_through_an_iterator
+    check(<<~'APP', 'pick', <<~'JS')
+      require 'strscan'
+      class Word
+        attr_reader :name, :children
+        def initialize(name)
+          @name, @children = name, []
+        end
+        def acceptable?
+          ok = lambda do |node|
+            node.children.all? { |child| child.name != "x" && ok.call(child) }
+          end
+          good = proc do |node|
+            if node.name == "a"
+              return false unless ok.call(node)
+            end
+            node.children.each do |child|
+              good.call(child)
+            end
+          end
+          good.call(self)
+          true
+        end
+      end
+      Chiburu.export(:pick) do |text|
+        root = Word.new("")
+        scanner = StringScanner.new(text)
+        until scanner.eos?
+          entry = Word.new("a")
+          root.children << entry
+          entry.children << Word.new(scanner.getch)
+        end
+        root.acceptable? ? "yes" : "no"
+      end
+    APP
+      for (const text of ["a", "ab", "東京", "", "雪🐈", "x", "axb"]) {
+        assert.equal(app.pick(text), text.includes("x") ? "no" : "yes");
+      }
+    JS
+  end
+
+  def test_recursive_lambda_uses_the_current_binding_after_reassignment
+    check(<<~'APP', 'pick', <<~'JS')
+      require 'strscan'
+      class Word
+        attr_reader :name, :children
+        def initialize(name)
+          @name, @children = name, []
+        end
+      end
+      Chiburu.export(:pick) do |text|
+        root = Word.new("")
+        scanner = StringScanner.new(text)
+        until scanner.eos?
+          entry = Word.new("a")
+          root.children << entry
+          entry.children << Word.new(scanner.getch)
+        end
+        good = lambda do |node|
+          node.children.all? do |child|
+            child.name != "x" && good.call(child)
+          end
+        end
+        old = good
+        good = lambda { |node| node.children.empty? }
+        old.call(root) ? "yes" : "no"
+      end
+    APP
+      for (const text of ["a", "ab", "東京", "", "雪🐈", "x", "axb"]) {
+        assert.equal(app.pick(text), text.length !== 0 ? "no" : "yes");
+      }
+    JS
+  end
+
+  def test_recursive_lambda_updates_a_shared_integer_across_siblings
+    check(<<~'APP', 'pick', <<~'JS')
+      require 'strscan'
+      class Word
+        attr_reader :name, :children
+        def initialize(name)
+          @name, @children = name, []
+        end
+      end
+      Chiburu.export(:pick) do |text|
+        root = Word.new("")
+        scanner = StringScanner.new(text)
+        until scanner.eos?
+          entry = Word.new("a")
+          root.children << entry
+          entry.children << Word.new(scanner.getch)
+        end
+        n = 0
+        good = lambda do |node|
+          if node.name == "x"
+            n += 1
+          else
+            node.children.each { |c| good.call(c) }
+          end
+        end
+        good.call(root)
+        n.to_s
+      end
+    APP
+      for (const text of ["a", "ab", "東京", "", "雪🐈", "x", "axb", "xxx", "xzx🐈x"]) {
+        assert.equal(app.pick(text), String(text.split("x").length - 1));
+      }
+    JS
+  end
+
+  def test_recursive_lambda_can_stop_after_a_captured_count_changes
+    check(<<~'APP', 'pick', <<~'JS')
+      require 'strscan'
+      class Word
+        attr_reader :name, :children
+        def initialize(name)
+          @name, @children = name, []
+        end
+      end
+      Chiburu.export(:pick) do |text|
+        root = Word.new("")
+        scanner = StringScanner.new(text)
+        until scanner.eos?
+          entry = Word.new("a")
+          root.children << entry
+          entry.children << Word.new(scanner.getch)
+        end
+        n = 0
+        good = lambda do |node|
+          if node.name == "a"
+            count = node.children.count { |c| c.name == "x" }
+            if n != count
+              if n == 0
+                n = count
+              else
+                n = -1
+                break
+              end
+            end
+          else
+            node.children.each { |c| good.call(c) }
+          end
+        end
+        good.call(root)
+        n.to_s
+      end
+    APP
+      for (const text of ["a", "ab", "東京", "", "雪🐈", "x", "axb", "xxx", "xzx🐈x"]) {
+        assert.equal(app.pick(text), !text.includes("x") ? "0" : /x[^x]/u.test(text) ? "-1" : "1");
+      }
+    JS
+  end
+
+  def test_recursive_row_mappings_compare_symbols_and_strings_by_ruby_type
+    check(<<~'APP', 'pick', <<~'JS')
+      require 'strscan'
+      class Word
+        attr_reader :name, :children
+        def initialize(name)
+          @name, @children = name, []
+        end
+      end
+      Chiburu.export(:pick) do |text|
+        root = Word.new("")
+        scanner = StringScanner.new(text)
+        until scanner.eos?
+          root.children << Word.new(scanner.getch)
+        end
+        left = root.children.map { |child| child.name == "x" ? :x : child.name }
+        right = root.children.map { |child| child.name == "y" ? :x : child.name }
+        left != right ? "no" : "yes"
+      end
+    APP
+      for (const text of ["a", "ab", "東京", "", "雪🐈", "x", "axb", "xy", "y", "x1"]) {
+        assert.equal(app.pick(text), /[xy]/.test(text) ? "no" : "yes");
+      }
+    JS
+  end
+
+  def test_regexp_slice_bang_returns_the_original_match_and_updates_aliases
+    check(<<~'APP', 'pick', <<~'JS')
+      Chiburu.export(:pick) do |text|
+        s = text.dup
+        old = s
+        removed = s.slice!(/a(.?)/)
+        (removed || "miss") + "|" + old + "|" + ($1 || "-")
+      end
+    APP
+      for (const text of ["", "猫a", "abc", "東京", "猫a雪", "aaab", "a🐈"]) {
+        const m = /a(.?)/u.exec(text);
+        assert.equal(app.pick(text), [m?.[0] ?? "miss", text.replace(/a(.?)/u, ""), m?.[1] ?? "-"].join("|"));
+      }
+    JS
+  end
+
+  def test_recursive_alignment_survives_across_nested_rows
+    check(<<~'APP', 'pick', <<~'JS')
+      require 'strscan'
+      class Word
+        attr_reader :name, :children
+        def initialize(name)
+          @name, @children = name, []
+        end
+        def acceptable?
+          first = nil
+          good = proc do |node|
+            if node.name == "row"
+              current = node.children.map do |child|
+                return false if child.name == "!"
+                child.name == "z" ? :empty : child.name
+              end
+              first = current if first.nil?
+              return false if first != current
+            else
+              node.children.each { |child| good.call(child) }
+            end
+          end
+          good.call(self)
+          true
+        end
+      end
+      Chiburu.export(:pick) do |text|
+        root = Word.new("")
+        scanner = StringScanner.new(text)
+        until scanner.eos?
+          entry = Word.new("row")
+          root.children << entry
+          entry.children << Word.new(scanner.getch)
+        end
+        root.acceptable? ? "yes" : "no"
+      end
+    APP
+      for (const text of ["a", "ab", "東京", "", "雪🐈", "x", "axb", "aaa", "中中", "z", "zz", "zX", "!", "!!"]) {
+        assert.equal(app.pick(text), text.includes("!") || new Set(Array.from(text)).size > 1 ? "no" : "yes");
+      }
+    JS
+  end
+
+  def test_nested_predicates_distinguish_their_incoming_blocks
+    check(<<~'APP', 'pick', <<~'JS')
+      require 'strscan'
+      class Word
+        attr_reader :name, :children
+        def initialize(name)
+          @name, @children = name, []
+        end
+      end
+      Chiburu.export(:pick) do |text|
+        root = Word.new("")
+        scanner = StringScanner.new(text)
+        until scanner.eos?
+          entry = Word.new(scanner.getch)
+          root.children << entry
+          entry.children << Word.new(entry.name)
+        end
+        good = lambda do |node, banned|
+          node.children.all? do |child|
+            child.name != "x" && child.children.all? { |it| it.name != banned }
+          end
+        end
+        good.call(root, "y") ? "yes" : "no"
+      end
+    APP
+      for (const text of ["a", "ab", "東京", "", "雪🐈", "x", "axb", "y", "ay", "ya"]) {
+        assert.equal(app.pick(text), [...text].some(c => c === "x" || c === "y") ? "no" : "yes");
+      }
+    JS
+  end
+
+  def test_recursive_block_preserves_the_identity_of_an_outer_row
+    check(<<~'APP', 'pick', <<~'JS')
+      require 'strscan'
+      class Word
+        attr_reader :children
+        attr_accessor :name
+        def initialize(name)
+          @name, @children = name, []
+        end
+      end
+      Chiburu.export(:pick) do |text|
+        root = Word.new("")
+        scanner = StringScanner.new(text)
+        until scanner.eos?
+          entry = Word.new("a")
+          root.children << entry
+          entry.children << Word.new(scanner.getch)
+        end
+        result = +""
+        root.children.each do |row|
+          visit = lambda do |node|
+            if node.children.empty?
+              row.name = node.name
+            else
+              node.children.each { |child| visit.call(child) }
+            end
+          end
+          visit.call(row)
+          result << row.name
+        end
+        result
+      end
+    APP
+      for (const text of ["a", "ab", "東京", "", "雪🐈", "x", "axb"]) {
+        assert.equal(app.pick(text), text);
+      }
+    JS
+  end
+
+  def test_regexp_slice_bang_in_binary_subject_uses_byte_offsets
+    check(<<~'APP', 'pick', <<~'JS')
+      Chiburu.export(:pick) do |text|
+        bytes = text.b
+        removed = bytes.slice!(/a(.?)/)
+        group = $1
+        (removed ? removed.encoding.name + removed.bytesize.to_s : "miss") +
+          "|" + bytes.encoding.name + bytes.bytesize.to_s +
+          "|" + (group ? group.encoding.name + group.bytesize.to_s : "none")
+      end
+    APP
+      for (const text of ["", "猫a", "abc", "東京", "猫a雪", "aaab", "a🐈"]) {
+        const bytes = Buffer.from(text);
+        const match = /a(.?)/.exec(bytes.toString("latin1"));
+        assert.equal(app.pick(text), [match ? "ASCII-8BIT" + match[0].length : "miss",
+          "ASCII-8BIT" + (bytes.length - (match?.[0].length ?? 0)),
+          match ? "ASCII-8BIT" + match[1].length : "none"].join("|"));
+      }
+    JS
+  end
+
+  def test_regexp_slice_bang_on_a_shared_hash_value_preserves_the_match
+    check(<<~'APP', 'pick', <<~'JS')
+      Chiburu.export(:pick) do |text|
+        values = {}
+        text.split(",").each { |part| values["name"] = part.dup }
+        if values["name"]
+          values["name"].slice!(/(?:;\s*)?text-align:\s+(center|left|right)/)
+          ($1 || "-") + "/" + values["name"]
+        else
+          "none"
+        end
+      end
+    APP
+      assert.equal(app.pick(""), "none");
+      assert.equal(app.pick("雪;text-align: center!"), "center/雪!");
+      assert.equal(app.pick("x,text-align: left"), "left/");
+      assert.equal(app.pick("abc"), "-/abc");
+    JS
+  end
+
+  def test_mapping_captures_to_symbols_does_not_export_a_frozen_subject
+    check(<<~'APP', 'pick', <<~'JS')
+      class Item
+        attr_reader :values
+        def initialize(text)
+          @values = {"name" => text}
+        end
+      end
+      Chiburu.export(:pick) do |source|
+        items = []
+        source.split(",").each { |text| items << Item.new(text.dup) }
+        names = items.map do |it|
+          it.values["name"].slice!(/a(b|c)/)
+          $1 ? $1.to_sym : :missing
+        end
+        names.map { |s| s.to_s }.join(",")
+      end
+    APP
+      assert.equal(app.pick(""), "");
+      assert.equal(app.pick("猫ab,ac,a"), "b,c,missing");
+      assert.equal(app.pick("xx,acab"), "missing,c");
+    JS
+  end
+
+  def test_nested_maps_publish_a_symbol_array_through_a_lazy_record
+    check(<<~'APP', 'pick', <<~'JS')
+      class Item
+        attr_reader :values, :children
+        def initialize(text)
+          @values = {"name" => text}
+          @children = []
+          @options = nil
+        end
+        def options
+          @options ||= {}
+        end
+      end
+      Chiburu.export(:pick) do |source|
+        items = []
+        source.split(",").each { |text| items << Item.new(text.dup) }
+        items.each do |it|
+          it.children << Item.new((it.values["name"] || "").to_s.dup)
+        end
+        items.each do |row|
+          columns = row.children.map do |it|
+            if it.values["name"]
+              it.values["name"].slice!(/a(b|c)/)
+              it.values.delete("name") if it.values["name"].strip.empty?
+              $1 ? $1.to_sym : :missing
+            else
+              :missing
+            end
+          end
+          row.options[:columns] = columns
+          columns << :end
+        end
+        items.map { |row| row.options[:columns].map { |s| s.to_s }.join("/") }.join(",")
+      end
+    APP
+      assert.equal(app.pick(""), "");
+      assert.equal(app.pick("猫ab,ac,a"), "b/end,c/end,missing/end");
+      assert.equal(app.pick("xx,acab"), "missing/end,c/end");
+    JS
+  end
+
+  def test_a_recursive_match_invalidates_the_previous_capture
+    error = assert_raises(RackRelease::BuildFailed) do
+      build(<<~'APP') { flunk 'used a stale match across a recursive call' }
+        require 'strscan'
+        class Word
+          attr_reader :children
+          attr_accessor :name
+          def initialize(name)
+            @name, @children = name, []
+          end
+        end
+        Chiburu.export(:pick) do |text|
+          root = Word.new("")
+          scanner = StringScanner.new(text)
+          until scanner.eos?
+            entry = Word.new("a")
+            root.children << entry
+            entry.children << Word.new(scanner.getch)
+          end
+          result = +""
+          root.children.each do |row|
+            visit = lambda do |node|
+              if node.children.empty?
+                /(.)/ =~ node.name
+                row.name = $1 || ""
+              else
+                node.children.each { |child| visit.call(child) }
+              end
+            end
+            /(old)/ =~ "old"
+            result << ($1 || "")
+            visit.call(row)
+            result << ($1 || "")
+          end
+          result
+        end
+      APP
+    end
+    assert_match(/backref requires materialized MatchData|reading loop-carried \$~ needs MatchData storage/, error.message)
+  end
+
+  def test_recursive_mapper_uses_only_matches_from_this_invocation
+    check(<<~'APP', 'pick', <<~'JS')
+      class Item
+        attr_reader :values, :children, :kind
+        def initialize(text, kind)
+          @kind = kind
+          @values = {"name" => text}
+          @children = []
+          @options = nil
+        end
+        def options
+          @options ||= {}
+        end
+      end
+      Chiburu.export(:pick) do |source|
+        items = []
+        source.split(",").each do |text|
+          row = Item.new("r".dup, :root)
+          items << row
+          branch = Item.new("b".dup, :branch)
+          row.children << branch
+          branch.children << Item.new(text.dup, :cell)
+        end
+        items.each do |row|
+          visit = lambda do |node|
+            if node.kind == :branch
+              row.options[:columns] = node.children.map do |it|
+                if it.values["name"]
+                  it.values["name"].slice!(/a(b|c)/)
+                  it.values.delete("name") if it.values["name"].strip.empty?
+                  $1 ? $1.to_sym : :missing
+                else
+                  :missing
+                end
+              end
+            else
+              node.children.each { |child| visit.call(child) }
+            end
+          end
+          visit.call(row)
+        end
+        items.map { |row| row.options[:columns][0].to_s }.join(",")
+      end
+    APP
+      assert.equal(app.pick(""), "");
+      assert.equal(app.pick("猫ab,ac,a"), "b,c,missing");
+      assert.equal(app.pick("xx,acab"), "missing,c");
+    JS
+  end
+
+  def test_replacing_a_child_list_preserves_both_headers_and_repeated_row_identity
+    check(<<~'APP', 'pick', <<~'JS')
+      class Section
+        attr_accessor :children, :name
+        def initialize(name)
+          @name = name
+          @children = []
+        end
+      end
+      Chiburu.export(:pick) do |text|
+        roots = []
+        text.split(",").each do |word|
+          root = Section.new("root")
+          root.children << Section.new(word)
+          roots << root
+        end
+        roots.each do |row|
+          original = row.children
+          parent = Section.new("group")
+          parent.children = original
+          replacement = [parent, parent]
+          row.children = replacement
+          replacement << parent
+          original << Section.new("!")
+          parent.name = "g"
+        end
+        roots.map do |row|
+          row.children.map do |parent|
+            parent.name + parent.children.map { |cell| cell.name }.join("")
+          end.join("")
+        end.join(",")
+      end
+    APP
+      assert.equal(app.pick(""), "");
+      assert.equal(app.pick("x"), "gx!gx!gx!");
+      assert.equal(app.pick("猫,ab"), "g猫!g猫!g猫!,gab!gab!gab!");
+    JS
+  end
+
+  def test_recursive_block_shares_row_writes_across_projected_loop_calls
+    check(<<~'APP', 'visit', <<~'JS')
+      require 'strscan'
+      class Row
+        attr_reader :children
+        attr_accessor :label
+        def initialize(label)
+          @label = label
+          @children = []
+        end
+      end
+      class Visitor
+        def mark(node)
+          node.label = "!" + node.label
+          node.children.each { |child| mark(child) }
+          nil
+        end
+      end
+      class Walk
+        def initialize(cursor)
+          @cursor = cursor
+        end
+        def visit(node)
+          child = node.children.last
+          head = child ? visit(child) : ""
+          until @cursor.eos?
+            break if @cursor.getch == ":"
+            Visitor.new.mark(node)
+          end
+          head + node.label
+        end
+      end
+      Chiburu.export(:visit) do |input|
+        roots = []
+        input.split(",").each do |_part|
+          root = Row.new("R")
+          root.children << Row.new("L")
+          roots << root
+        end
+        cursor = StringScanner.new(input)
+        root = roots.last
+        root ? Walk.new(cursor).visit(root) + root.children.last.label : ""
+      end
+    APP
+      assert.equal(app.visit(""), "");
+      assert.equal(app.visit("ab"), "!!LR!!L");
+      assert.equal(app.visit("a:b"), "!L!R!!L");
+      assert.equal(app.visit("猫:雪🌸"), "!L!!R!!!L");
+      assert.equal(app.visit(":x"), "L!R!L");
+    JS
+  end
+
+  def test_native_loop_rejoins_a_guarded_send_after_both_false_results
+    check(<<~'APP', 'visit', <<~'JS')
+      require 'strscan'
+      class Row
+        attr_reader :children
+        def initialize
+          @children = []
+        end
+      end
+      class Reader
+        def initialize(text)
+          @cursor = StringScanner.new(text)
+        end
+        def take_pair
+          @cursor.scan(/aa/)
+        end
+        def take_one
+          @cursor.scan(/a/)
+        end
+        def visit(row)
+          child = row.children.last
+          out = child ? visit(child).dup : +""
+          until @cursor.eos?
+            break if @cursor.scan(/:/)
+            if [:take_pair, :take_one].any? { |name| @cursor.check(/a/) && send(name) }
+              out << "+"
+            else
+              out << @cursor.getch.to_s
+            end
+          end
+          out + "|"
+        end
+      end
+      Chiburu.export(:visit) do |text|
+        roots = []
+        text.split(",").each do |_|
+          node = Row.new
+          node.children << Row.new
+          roots << node
+        end
+        root = roots.last
+        root ? Reader.new(text).visit(root) : ""
+      end
+    APP
+      assert.equal(app.visit(""), "");
+      assert.equal(app.visit("a:aa"), "+|+|");
+      assert.equal(app.visit("aa:b"), "+|b|");
+      assert.equal(app.visit("猫:aaa"), "猫|++|");
+    JS
+  end
+
+  def test_loop_shifts_through_an_invariant_receiver
+    source = <<~'APP'
+      class Buffer
+        attr_reader :items
+        def initialize
+          @items = []
+        end
+      end
+      Chiburu.export(:drain) do |text|
+        buffer = Buffer.new
+        text.split(",").each { |part| buffer.items << part }
+        rows = ["pending"]
+        reset = lambda { rows = [] }
+        seen = false
+        while (word = buffer.items.shift)
+          next if word == "skip"
+          break if word == "stop"
+          seen = true
+        end
+        reset.call
+        return "bad" unless rows.empty?
+        (seen ? "+" : "-") + (buffer.items.first || "")
+      end
+    APP
+    check(source, 'drain', <<~'JS')
+      assert.equal(app.drain(""), "-");
+      assert.equal(app.drain("skip,stop,雪"), "-雪");
+      assert.equal(app.drain("skip,ok,stop,猫"), "+猫");
+      assert.equal(app.drain("ok"), "+");
+      assert.equal(app.drain("skip,".repeat(530)), "-");
+    JS
+    error = assert_raises(RackRelease::BuildFailed) do
+      build(source.sub('next if word == "skip"', 'if word == "skip"; reset.call; next; end')) do
+        flunk "accepted a changed capture as invariant"
+      end
+    end
+    assert_includes error.message, "loop rebinds a captured object"
+  end
+
+  def test_loop_pops_through_a_field_and_reads_an_alias_after_break
+    check(<<~'APP', 'drain', <<~'JS')
+      class Buffer
+        attr_reader :items
+        def initialize
+          @items = []
+        end
+      end
+      Chiburu.export(:drain) do |text|
+        buffer = Buffer.new
+        text.split(",").each { |part| buffer.items << part }
+        alias_items = buffer.items
+        seen = false
+        while (word = buffer.items.pop)
+          next if word == "skip"
+          break if word == "stop"
+          seen = true
+        end
+        (seen ? "+" : "-") + (alias_items.first || "")
+      end
+    APP
+      assert.equal(app.drain(""), "-");
+      assert.equal(app.drain("雪,stop,skip"), "-雪");
+      assert.equal(app.drain("猫,stop,ok,skip"), "+猫");
+      assert.equal(app.drain("ok"), "+");
+      assert.equal(app.drain("skip,".repeat(530)), "-");
+    JS
+  end
+
+  def test_indexed_split_yields_captures_and_text_with_consecutive_indices
+    check(<<~'APP', 'render', <<~'JS')
+      Chiburu.export(:render) do |text|
+        parts = []
+        text.split(/(<code>.*?<\/code>)/).each_with_index do |str, i|
+          if i.odd?
+            parts << "[#{str}]"
+          else
+            parts << "#{i}:#{str}"
+          end
+        end
+        parts.join("|")
+      end
+    APP
+      assert.equal(app.render("a<code>b</code>猫"), "0:a|[<code>b</code>]|2:猫");
+      assert.equal(app.render(""), "");
+    JS
+  end
+
+  def test_runtime_integer_parity_and_low_bits_include_negative_inputs
+    check(<<~'APP', 'bits', <<~'JS')
+      Chiburu.export(:bits) do |text|
+        n = text.bytesize - 3
+        (n.even? ? "E" : "O") + (n.odd? ? "O" : "E") + (n & 3).to_s
+      end
+    APP
+      assert.equal(app.bits(""), "OO1");
+      assert.equal(app.bits("a"), "EE2");
+      assert.equal(app.bits("雪"), "EE0");
+      assert.equal(app.bits("abcdef"), "OO3");
+    JS
+  end
+
+  def test_nested_map_raises_into_the_current_outer_iteration
+    check(<<~'APP', 'parse', <<~'JS')
+      Chiburu.export(:parse) do |input|
+        result = 0
+        input.split(";").each_with_index do |items, i|
+          begin
+            words = items.split(",").map do |item|
+              raise ArgumentError, "bad item" if item == "!"
+              item
+            end
+            result += words.length
+          rescue ArgumentError
+            result += 10
+          end
+        end
+        result.to_s
+      end
+    APP
+      assert.equal(app.parse("one,two;!,lost;雪"), "13");
+      assert.equal(app.parse("!;ok;no,!"), "21");
+      assert.equal(app.parse(""), "0");
+    JS
+  end
+
+  def test_multiple_assignment_pads_a_short_runtime_suffix
+    check(<<~'APP', 'parts', <<~'JS')
+      Chiburu.export(:parts) do |input|
+        head, *body, a, b = input.split(",")
+        "#{head}[#{body.join("|")}]#{a}:#{b}"
+      end
+    APP
+      assert.equal(app.parts(""), "[]:");
+      assert.equal(app.parts("x"), "x[]:");
+      assert.equal(app.parts("x,y"), "x[]y:");
+      assert.equal(app.parts("x,a,b"), "x[]a:b");
+      assert.equal(app.parts("x,α,猫,a,b"), "x[α|猫]a:b");
+    JS
+  end
+
+  def test_multiple_assignment_after_nested_substitutions
+    check(<<~'APP', 'parse', <<~'JS')
+      Chiburu.export(:parse) do |input|
+        result = []
+        input.split(";").each_with_index do |items, i|
+          head, *tail = items.split(",").map do |word|
+            raise ArgumentError, "bad" if word == "!"
+            word.gsub(/a/, "b")
+          end
+          result << "#{head}/#{tail.join("+")}"
+        end
+        result.join(";")
+      end
+    APP
+      assert.equal(app.parse("ab,c,d;雪"), "bb/c+d;雪/");
+      assert.equal(app.parse(""), "");
+    JS
+  end
+
+  def test_rest_destructuring_of_a_loop_collector
+    check(<<~'APP', 'parts', <<~'JS')
+      Chiburu.export(:parts) do |input|
+        items = []
+        input.split(",").each { |part| items << part }
+        first, *rest = items
+        "#{first}/#{rest.join("|")}"
+      end
+    APP
+      assert.equal(app.parts(""), "/");
+      assert.equal(app.parts("one"), "one/");
+      assert.equal(app.parts("one,二,🌸"), "one/二|🌸");
+    JS
+  end
+
+  def test_concat_keeps_an_initial_prefix_across_nested_iterators
+    check(<<~'APP', 'parse', <<~'JS')
+      Chiburu.export(:parse) do |input|
+        result = ["a"]
+        input.split(";").each_with_index do |items, i|
+          items.split(":").each do |row|
+            head, *tail = row.split(",").map { |word| word.gsub(/a/, "b") }
+            result << head
+            result.concat(tail)
+          end
+        end
+        result.join("+")
+      end
+    APP
+      assert.equal(app.parse("ab,c,d;雪:xy,猫"), "a+bb+c+d+雪+xy+猫");
+      assert.equal(app.parse(""), "a");
+    JS
+  end
+
+  def test_concat_populates_a_collector_before_the_next_iteration_edits_its_last_element
+    check(<<~'APP', 'parse', <<~'JS')
+      Chiburu.export(:parse) do |input|
+        result = []
+        input.split(";").each_with_index do |items, i|
+          items.split(":").each do |row|
+            head, *tail = row.split(/(?<!\\)\|/, -1).map { |word| word.gsub(/\\\|/, "|") }
+            (result.empty? ? result : result.last) << head
+            result.concat(tail)
+          end
+        end
+        result.join("+")
+      end
+    APP
+      assert.equal(app.parse("ab|c|d;雪:xy|猫"), "ab+c+d雪xy+猫");
+      assert.equal(app.parse(""), "");
+    JS
+  end
+
+  def test_extrema_on_a_dynamic_collection_keep_the_empty_case
+    check(<<~'APP', 'parse', <<~'JS')
+      Chiburu.export(:parse) do |input|
+        parts = input.scan(/[a-z]+/)
+        longest = parts.max
+        least = parts.min
+        "#{least}/#{longest}"
+      end
+    APP
+      assert.equal(app.parse("az apple x bcd"), "apple/x");
+      assert.equal(app.parse("xxx,xxx"), "xxx/xxx");
+      assert.equal(app.parse(""), "/");
+    JS
+  end
+
+  def test_extrema_keep_the_first_element_identity_on_ties
+    check(<<~'APP', 'parse', <<~'JS')
+      Chiburu.export(:parse) do |input|
+        parts = input.scan(/[a-z]+/)
+        best = parts.max
+        best << "!" if best
+        parts.join(":")
+      end
+    APP
+      assert.equal(app.parse("x abc x"), "x!:abc:x");
+      assert.equal(app.parse("abc x"), "abc:x!");
+      assert.equal(app.parse(""), "");
+    JS
+  end
+
+  def test_extrema_on_integer_collections_handle_an_empty_input
+    check(<<~'APP', 'parse', <<~'JS')
+      Chiburu.export(:parse) do |input|
+        parts = []
+        input.split(",").each { |part| parts << part.length }
+        "#{parts.min}/#{parts.max}"
+      end
+    APP
+      assert.equal(app.parse("AZ,apple,x,bcd"), "1/5");
+      assert.equal(app.parse(""), "/");
+    JS
+  end
+
+  def test_scan_selection_preserves_the_encoding_of_a_loop_carried_append
+    check(<<~'APP', 'parse', <<~'JS')
+      Chiburu.export(:parse) do |input|
+        result = []
+        input.split(";").each do |line|
+          mark = (line.scan(/#+/).max || "") + "#"
+          fragment = mark + line + mark
+          (result.empty? ? result : result.last) << fragment
+        end
+        result.join
+      end
+    APP
+      assert.equal(app.parse("x;雪"), "#x##雪#");
+      assert.equal(app.parse("abc##;#"), "###abc##########");
+      assert.equal(app.parse(""), "");
+    JS
+  end
+
+  def test_changing_the_selected_string_tag_reaches_its_original_array_slot
+    check(<<~'APP', 'parse', <<~'JS')
+      Chiburu.export(:parse) do |input|
+        parts = input.scan(/[^,]+/)
+        best = parts.max
+        best.force_encoding("ASCII-8BIT") if best
+        entry = parts.first
+        entry ? entry.length.to_s : ""
+      end
+    APP
+      assert.equal(app.parse("猫,abc"), "3");
+      assert.equal(app.parse("a猫,猫"), "2");
+      assert.equal(app.parse(""), "");
+    JS
+  end
+
+  def test_nested_row_predicates_read_the_current_child_array
+    check(<<~'APP', 'pick', <<~'JS')
+      require 'strscan'
+      class Word
+        attr_reader :name, :children
+        def initialize(name)
+          @name, @children = name, []
+        end
+      end
+      Chiburu.export(:pick) do |text|
+        root = Word.new("")
+        scanner = StringScanner.new(text)
+        until scanner.eos?
+          char = scanner.getch
+          entry = Word.new(char)
+          root.children << entry
+          entry.children << Word.new(char) unless char == "z"
+        end
+        good = lambda do |node|
+          node.children.all? do |child|
+            child.name != "x" && !child.children.any? { |it| it.name == "y" }
+          end
+        end
+        good.call(root) ? "yes" : "no"
+      end
+    APP
+      for (const text of ["a", "ab", "東京", "", "雪🐈", "x", "axb", "ayb", "zz"]) {
+        assert.equal(app.pick(text), /[xy]/.test(text) ? "no" : "yes");
       }
     JS
   end
@@ -7660,6 +9511,57 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_first_substitution_splices_a_capture_from_the_original_match
+    check(<<~'APP', 'extract', <<~'JS')
+      Chiburu.export(:extract) do |text|
+        text.sub(/\A(?:%\s*)?<!\[CDATA\[\n?(.*?)(?:\s%)?\]\]>\z/m, '\1')
+      end
+    APP
+      assert.equal(app.extract("plain"), "plain");
+      assert.equal(app.extract("<![CDATA[猫\n🐈]]>"), "猫\n🐈");
+      assert.equal(app.extract("% <![CDATA[\n雪 %]]>"), "雪");
+      assert.equal(app.extract("<![CDATA[]]>"), "");
+    JS
+  end
+
+  def test_first_substitution_distinguishes_unmatched_groups_and_misses
+    check(<<~'APP', 'token', <<~'JS')
+      Chiburu.export(:token) do |text|
+        copy = text.dup
+        changed = copy.sub!(/a(b)?/, '\1')
+        changed ? copy : "miss"
+      end
+    APP
+      assert.equal(app.token("猫"), "miss");
+      assert.equal(app.token("猫a"), "猫");
+      assert.equal(app.token("aba"), "ba");
+      assert.equal(app.token("a"), "");
+    JS
+  end
+
+  def test_first_substitution_accepts_a_named_capture
+    check(<<~'APP', 'unwrap', <<~'JS')
+      Chiburu.export(:unwrap) { |text| text.sub(/<(?<name>[^>]+)>/, '\k<name>') }
+    APP
+      assert.equal(app.unwrap("before<🐈><x>"), "before🐈<x>");
+      assert.equal(app.unwrap("no tags"), "no tags");
+    JS
+  end
+
+  def test_word_boundary_scan_keeps_the_result_shape_of_the_pattern
+    check(<<~'APP', 'token', <<~'JS')
+      Chiburu.export(:token) do |text|
+        whole = text.scan(/\btag-\S+/).first
+        groups = text.scan(/\btag-(\S+)/).first
+        (whole || "-") + ":" + (groups ? groups.first.to_s : "-")
+      end
+    APP
+      assert.equal(app.token(""), "-:-");
+      assert.equal(app.token("notag-skip"), "-:-");
+      assert.equal(app.token("tag-猫 tag-dog"), "tag-猫:猫");
+    JS
+  end
+
   def test_named_template_capture_and_unicode_word_boundary
     check(<<~'APP', 'edit', <<~'JS')
       Chiburu.export(:edit) do |source|
@@ -7778,6 +9680,21 @@ class StringExportTest < Minitest::Test
       assert.equal(app.rewrite(" \t\t猫"), "ASCII-8BIT:         猫");
       assert.equal(app.rewrite("x\t"), "ASCII-8BIT:x\t");
       assert.equal(app.rewrite("\t🌀"), "ASCII-8BIT:    🌀");
+    JS
+  end
+
+  def test_binary_regexp_substitution_uses_ascii_word_boundaries
+    check(<<~'APP', 'rewrite', <<~'JS')
+      Chiburu.export(:rewrite) do |input|
+        text = input.b
+        text.gsub!(/\bword-\w+\b|\Btag\B/, '')
+        text.force_encoding("UTF-8")
+      end
+    APP
+      assert.equal(app.rewrite("word-42"), "");
+      assert.equal(app.rewrite("aaword-1 word-2 xyz"), "aaword-1  xyz");
+      assert.equal(app.rewrite("猫word-X🌀"), "猫🌀");
+      assert.equal(app.rewrite("tag atagx 猫tag猫"), "tag ax 猫tag猫");
     JS
   end
 
@@ -8025,6 +9942,28 @@ class StringExportTest < Minitest::Test
     JS
   end
 
+  def test_loop_rechecks_a_saved_header_after_an_alias_changes_its_encoding
+    check(<<~'APP', 'sizes', <<~'JS')
+      require 'strscan'
+      Chiburu.export(:sizes) do |text|
+        saved = text.dup
+        cursor = StringScanner.new(saved)
+        ticks = StringScanner.new(text)
+        sizes = ""
+        until ticks.eos?
+          ticks.getch
+          sizes << saved.length.to_s
+          cursor.string.force_encoding("ASCII-8BIT")
+        end
+        sizes
+      end
+    APP
+      assert.equal(app.sizes(""), "");
+      assert.equal(app.sizes("猫a"), "24");
+      assert.equal(app.sizes("a猫🐈"), "388");
+    JS
+  end
+
   def test_an_observable_temporary_retag_reaches_the_other_alias
     check(<<~'APP', 'widths', <<~'JS')
       require 'strscan'
@@ -8104,6 +10043,27 @@ class StringExportTest < Minitest::Test
       assert.equal(app.widths(""), "");
       assert.equal(app.widths("a,雪だるま,🐈"), "2,8,2");
       assert.equal(app.widths("é,aaa"), "2,6");
+    JS
+  end
+
+  def test_optional_text_keeps_the_prefix_tag_across_append_and_rescan
+    check(<<~'APP', 'words', <<~'JS')
+      require 'strscan'
+      Chiburu.export(:words) do |text|
+        scanner = StringScanner.new(text)
+        out = +""
+        until scanner.eos?
+          scanner.scan(/([^,]*),?/)
+          word = scanner[1]
+          out << (word == "-" ? nil : word).to_s
+        end
+        result = StringScanner.new(out)
+        result.string.encoding.name + ":" + result.scan(/.*/).to_s
+      end
+    APP
+      assert.equal(app.words(""), "UTF-8:");
+      assert.equal(app.words("-,-"), "UTF-8:");
+      assert.equal(app.words("猫,-,🐈"), "UTF-8:猫🐈");
     JS
   end
 

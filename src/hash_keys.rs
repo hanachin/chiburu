@@ -289,7 +289,24 @@ pub(crate) fn send(
     let dispatch_default = name == "[]" && (object.class != "Hash" || object.site.contains_key(crate::class_objects::SINGLETON_SLOT))
         && m.world.lookup(owner, "default", true, true, true, None)?.is_some_and(|(rid, _, entry)|
             m.world.snapshot["core_methods"][entry].as_u64() != Some(rid));
-    if !track_growth && !dispatch_default && !special_key(key) && !custom(object) {
+    // A second store can raise before it publishes the Array. Publish at
+    // the first assignment to a carried slot, so both normal and exceptional
+    // successors observe the same reference, even through other aliases.
+    let carried = matches!((name, args), ("[]=" | "store", [_, Value::Dynamic { types: Types::ARRAY, .. }]))
+        && m.iterator_local_start.is_some_and(|start| matches!(receiver, Value::Local(id) if *id < start))
+        && crate::symbolic::join::field_table(object)
+        && crate::branch_facts::symbol(m, key).is_some_and(|name|
+            object.pairs.iter().any(|(k, v)| matches!(k, Value::Symbol(key) if key == &name)
+                && matches!(m.expressions.borrow().ordered_result(v), Some(expr::Expr::HandlerValue {
+                    shared_heap_read: true, element: Some(_), ..
+                }))));
+    // A small Hash has no index. Give a dynamic Symbol the same
+    // equality proof as an indexed lookup before dispatching the store.
+    let known_entry = matches!(name, "[]=" | "store")
+        && matches!(key, Value::Dynamic { types: Types::SYMBOL, .. })
+        && crate::branch_facts::symbol(m, key).is_some()
+        && crate::symbolic::join::field_table(object);
+    if !known_entry && !carried && !track_growth && !dispatch_default && !special_key(key) && !custom(object) {
         return Ok(None);
     }
     let literal = crate::branch_facts::checked_symbol(m, key)?.map(Value::Symbol);
@@ -316,6 +333,18 @@ pub(crate) fn send(
     }
     if set {
         let value = args[1].clone();
+        if carried {
+            if let Some((shared, allocation)) = crate::structured_lower::stored_split(m, &value)
+                .or_else(|| crate::structured_lower::mapped_items(m, &value)
+                    .map(|items| crate::structured_lower::share_map(m, value.clone(), items)))
+            {
+                insert(m, receiver, key, shared.clone())?;
+                returning(m, shared, destination)?;
+                return Ok(Some(Step::IteratorHash(crate::runtime_hashes::Action::Materialize {
+                    allocations: vec![allocation],
+                })));
+            }
+        }
         insert(m, receiver, key, value.clone())?;
         return returning(m, value, destination);
     }

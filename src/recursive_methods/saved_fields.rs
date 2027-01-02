@@ -211,8 +211,6 @@ impl Frame {
         candidates.next().is_none().then_some(candidate)
     }
 
-    pub(crate) fn raises_terminate(&self) -> bool { self.terminal_raise }
-
     // A nested loop can stop in the middle of a callee's save/pop
     // pair. Its comparison point is the enclosing activation, whose
     // own save may still be live, not the top-level formal receiver.

@@ -85,6 +85,32 @@ for (const [pattern, input, replacement, expected, offsets] of [
   }
 }
 
+// In binary mode every byte above ASCII is a non-word character.
+// Test both sides of every possible byte, including invalid UTF-8.
+for (const boundary of [String.raw`\b`, String.raw`\B`]) {
+  const source = Buffer.from(boundary);
+  const definitions = precompilePatterns({complete: true, patterns: [
+    {source_hex: source.toString("hex"), options: 0},
+  ]});
+  for (const service of [createRegexpService(), createPrecompiledRegexpService(definitions, {replaceRegexp, searchRegexpBytes})]) {
+    for (let byte = 0; byte <= 255; byte++) {
+      const input = Uint8Array.of(97, byte, 95);
+      const word = /[A-Za-z0-9_]/.test(String.fromCharCode(byte));
+      const match = boundary === String.raw`\b` ? !word : word;
+      const actual = service["search-bytes"](source, 0n, input, 1n).ok;
+      assert.equal(actual?.[0].start === 1n, match);
+      const result = service["replace-bytes"](source, 0n, input, Buffer.from("|"), false).ok;
+      const output = [...input];
+      if (match) output.splice(1, 1, 124, byte, 124);
+      if (boundary === String.raw`\b`) {
+        output.unshift(124);
+        output.push(124);
+      }
+      assert.deepEqual(result.output, Uint8Array.from(output));
+    }
+  }
+}
+
 const supplementary = String.raw`(?<name>[\u{10000}-\u{EFFFF}]+)`;
 assert.deepEqual(ops.metadata(supplementary, 0)[3], ['name']);
 assert.ok(ops.test(supplementary, 16, '猫🍧', 0));

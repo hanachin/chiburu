@@ -201,11 +201,12 @@ pub(crate) struct HeapWrites {
     pub(crate) arrays: bool,
     pub(crate) fields: bool,
     pub(crate) strings: bool,
+    pub(crate) string_tags: bool,
     freezes_strings: bool,
 }
 
 impl HeapWrites {
-    const UNKNOWN: Self = Self { hashes: true, arrays: true, fields: true, strings: true, freezes_strings: true };
+    const UNKNOWN: Self = Self { hashes: true, arrays: true, fields: true, strings: true, string_tags: true, freezes_strings: true };
 
     pub(crate) fn native(functions: &[crate::recursive_methods::Function], root: usize) -> Self {
         Self::default().callees(functions, vec![root])
@@ -263,7 +264,14 @@ impl HeapWrites {
         self.fields |= matches!(action, Action::StoreField { .. });
         match action {
             Action::NativeCall { function, .. } => calls.push(*function),
-            Action::ReplaceString { .. } | Action::RetagString { .. } => self.strings = true,
+            Action::ReplaceString { copy_encoding, .. } => {
+                self.strings = true;
+                self.string_tags |= *copy_encoding;
+            }
+            Action::RetagString { .. } => {
+                self.strings = true;
+                self.string_tags = true;
+            }
             Action::FreezeString { .. } => self.freezes_strings = true,
             _ => match writes(action) {
                 Some(Writes::Hash) => self.hashes = true,

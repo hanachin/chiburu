@@ -11,6 +11,7 @@ use crate::{
     opcode::Opcode,
     plan::{ArrayEach, EachNode, Node},
     runtime_hashes::Action,
+    symbolic::join::private_copy,
     value::Value,
 };
 use std::rc::Rc;
@@ -40,6 +41,7 @@ pub enum Input {
     SymbolCell { id: u64, record: u64, path: Vec<String> },
     FrozenInput(u64),
     DiscoverStores,
+    CallbackHash(u64),
     PartitionedDictionary(ExprId),
     ObjectIndex { id: u64, rows: ExprId },
     RowTable { root: Table, columns: Rc<[u16]>, rows: Option<ExprId> },
@@ -48,7 +50,7 @@ pub enum Input {
 impl Input {
     fn id(&self) -> Option<u64> {
         match self {
-            Self::Array(id) | Self::Cursor(id) | Self::NestedHash(id) | Self::Dictionary(id) => Some(*id),
+            Self::Array(id) | Self::CallbackHash(id) | Self::Cursor(id) | Self::NestedHash(id) | Self::Dictionary(id) => Some(*id),
             Self::ObjectIndex { id, .. } | Self::SymbolCell { id, .. } | Self::RowTable { root: Table::Local(id), .. } => Some(*id),
             Self::FrozenInput(_) | Self::PartitionedDictionary(_) | Self::RowTable { .. } | Self::DiscoverStores => None,
         }
@@ -57,8 +59,9 @@ impl Input {
 
 type Contracts = Rc<Vec<Rc<crate::arrays::objects::Layout>>>;
 
-// Local to one loop proof. A stale hint can only permute pending jobs.
-type RetryArm = Rc<std::cell::RefCell<Option<(u64, usize, Rc<str>)>>>;
+// Local to one loop proof. A speculative retry cannot publish a body.
+pub(crate) type Selector = (u64, usize, Rc<str>);
+type RetryArm = Rc<std::cell::RefCell<Option<Selector>>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Stop {
@@ -68,24 +71,29 @@ pub(crate) struct Stop {
     wait: Rc<[usize]>,
     resume: bool,
     slots: Vec<usize>,
+    fixed: Rc<[(usize, Value)]>,
     pub boundary: usize,
     pub(crate) first_local: u64,
     // If an unrepresented receiver blocks recursion, try producer
     // branches first once, without changing the input contract.
     pub(crate) store_discovery: Option<RetryArm>,
+    // The owning loop checks all pending stores before accepting a plan.
+    // Nested loops borrow the batch but cannot submit younger collectors.
+    pub(crate) tree_learning: Option<(usize, crate::arrays::objects::tree::Discovery)>,
     pub(crate) contracts: Contracts,
 }
 
 impl Stop {
     pub(crate) fn retain(&self, required: &mut num_bigint::BigUint) {
         for &slot in &self.slots { required.set_bit(slot as u64, true); }
+        for (slot, _) in self.fixed.iter() { required.set_bit(*slot as u64, true); }
     }
 
     #[cfg(test)]
     pub(crate) fn with_latch(frame: Value, latch: usize) -> Self {
         Self {
-            frame, header: 0, wait: Rc::from([]), latches: Rc::from([latch]), resume: true, slots: vec![],
-            boundary: 0, first_local: 0, store_discovery: None, contracts: Default::default(),
+            frame, header: 0, wait: Rc::from([]), latches: Rc::from([latch]), resume: true, slots: vec![], fixed: Rc::from([]),
+            boundary: 0, first_local: 0, store_discovery: None, tree_learning: None, contracts: Default::default(),
         }
     }
 
@@ -103,7 +111,7 @@ impl Stop {
             .or_else(|| self.resume.then_some(*self.latches.last().unwrap() + 1).filter(|&pc| pc >= frame.pc))
     }
 
-    pub fn result(&self, m: &Machine, initial: bool) -> Option<Value> {
+    pub fn result(&self, m: &Machine, initial: bool) -> Option<Result<Value, Failure>> {
         let frame = m.stack.last()?;
         if frame.frame != self.frame { return None; }
         if self.resume && frame.pc > *self.latches.last()? {
@@ -120,7 +128,7 @@ impl Stop {
                         values.push(m.resolve(value));
                     }
                 }
-                return Some(Value::Record("while resume".into(), values.into()));
+                return Some(Ok(Value::Record("while resume".into(), values.into())));
             }
             return None;
         }
@@ -128,7 +136,14 @@ impl Stop {
         // pending transfer actually reaches this header.
         let backedge = frame.pc == self.header && !initial
             || self.latches.binary_search(&frame.pc).is_ok() && direct_jump(frame, self.header);
-        backedge.then(|| Value::Record(
+        if !backedge { return None; }
+        // A captured local may be written by a block outside this loop.
+        // Every latch must prove that it still names the original object.
+        // The normal state projection checks all changes to its contents.
+        if self.fixed.iter().any(|(slot, value)| m.resolve(&frame.registers[*slot]) != *value) {
+            return Some(Err("loop rebinds a captured object without a runtime operand".into()));
+        }
+        Some(Ok(Value::Record(
             "while backedge".into(),
             self.slots.iter().map(|&slot| {
                 let mut value = m.resolve(&frame.registers[slot]);
@@ -154,7 +169,7 @@ impl Stop {
                     value
                 }
             }).collect::<Vec<_>>().into(),
-        ))
+        )))
     }
 }
 
@@ -168,12 +183,15 @@ struct Operand {
     array_items: Types,
     hash_items: Types,
     hash_keys: Types,
+    // For a lifted field all aliases keep the original header. Retain
+    // its write bounds independently of the union of readable values.
+    collection: Option<crate::heap_regions::Domains>,
     shape: Option<crate::arrays::objects::live::Shape>,
 }
 
 impl Operand {
     fn from_value(m: &Machine, value: &Value) -> Option<Self> {
-        let types = expr::types(value)?;
+        let types = crate::runtime_hashes::type_with_symbol(value)?;
         // A phi can retain the prior match position (Integer or nil)
         // on one edge and a boolean sentinel on another. The bound is a
         // property of the Integer arm only. Keep the full tag set below.
@@ -206,7 +224,7 @@ impl Operand {
             m.expressions.borrow().heap_regions(value).map_or(Types::OPTIONAL_BYTES,
                 |r| r.whole.levels[0].hash_key_types())
         };
-        Some(Self { types, modes, integer, array_items, hash_items, hash_keys, shape })
+        Some(Self { types, modes, integer, array_items, hash_items, hash_keys, collection: None, shape })
     }
 
     fn add(&mut self, value: Self) {
@@ -384,6 +402,11 @@ fn loop_guard(m: &Machine, frame: &crate::machine::Activation, header: usize, la
         }
     }
     match guard {
+        // A stable object can hide a changing input, such as an Array
+        // read through a getter. A split on this guard in the current
+        // activation warrants trying the ordinary backedge proof. It
+        // establishes neither the result nor the effects of another trip.
+        Guard::Static if frame.visits.runtime_test(header + end) => Guard::Dynamic,
         Guard::LiteralString if !reads_string || !index || other => Guard::Dynamic,
         _ => guard,
     }
@@ -434,7 +457,7 @@ fn promote_array(m: &mut Machine, id: u64, before: &mut Vec<Action>) -> Result<(
     if m.state.runtime_arrays.contains_key(&id) || m.state.frozen.contains(&id)
         || m.state.escaped_arrays.contains(&id) || !m.state.heap.get(&id).is_some_and(|o|
             o.class == "Array" && o.kind == "Array" && o.ivars.is_empty() && o.site.is_empty())
-    { return Err(Failure::NeedArrayPromotion(id)); }
+    { return Err(Failure::NeedArrayPromotion(id, Types(15))); }
     before.extend(crate::host_each::Changes::scalar_collector(id).prepare_collections(m)?);
     let array = &m.state.runtime_arrays[&id];
     let items = crate::runtime_hashes::array_domain(m, array);
@@ -480,6 +503,23 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
             })
         });
     }
+    // assigned_by_child conservatively covers the whole activation.
+    // For a non-scalar capture try identity as a loop invariant, with
+    // an explicit obligation on every backedge, including next.
+    let mut fixed = Vec::new();
+    if matches!(guard, Guard::Dynamic | Guard::Cursor) {
+        slots.retain(|&slot| {
+            if live.assigned_by_child.bit(slot as u64) {
+                let value = m.resolve(&frame.registers[slot]);
+                if matches!(value, Value::Local(_)) {
+                    fixed.push((slot, value));
+                    return false;
+                }
+            }
+            true
+        });
+    }
+    let fixed: Rc<[_]> = fixed.into();
     let ordinary = slots.len();
     let prefix = &frame.record.instructions[..header];
     let scalar = Types::INT.union(Types::BOOL).union(Types::NIL);
@@ -569,13 +609,17 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
     let mut header_fields = crate::arrays::objects::field_versions::Versions::default();
     let mut new_trees = std::collections::BTreeSet::new();
     let mut dictionaries = std::collections::BTreeMap::new();
+    let mut provisional = std::collections::BTreeSet::new();
     let mut contracts = m.source_loop.as_ref().map(|stop| stop.contracts.clone()).unwrap_or_default();
     let rid = frame.record.id;
     let mut cursors = if m.native_frame.is_some() {
         m.recursive_methods.borrow().loop_demands.cursors(m, rid, header)
     } else { None };
-    let mut store_discovery = None;
-    let mut rebind = m.native_frame.is_some();
+    let mut store_discovery: Option<RetryArm> = None;
+    // Inlined callers revisit the same loop during parent discovery
+    // just as outlined bodies do. Only rebind locations, never values.
+    let mut rebind = true;
+    let mut try_entry_tags = m.expressions.borrow().shared_string_retags;
     let mut try_entry_text = m.expressions.borrow().shared_string_writes
         && m.state.assumptions.iter().any(|(key, bytes)| crate::request_environment::is_text_fact(key)
             && matches!(bytes, Value::Bytes(s) if s.is_empty()));
@@ -594,19 +638,21 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
             m.recursive_methods.borrow().loop_demands.rebind(m, rid, header, &fields, initial.len())
         } else { None };
         let seeded = seed.is_some();
+        let probing = store_discovery.as_ref().is_some_and(|hint| hint.borrow().is_some());
         let outcome = if let Some(inputs) = cursors.take() {
             Err(Failure::NeedLoopInputs(inputs))
         } else if let Some((extra, changes)) = seed {
             Ok(Attempt::Discover(extra, changes, vec![]))
         } else {
-            iteration(m, contracts.clone(), store_discovery.clone(), header, latches.clone(), &slots, &mut assumed, &initial, &home, ordinary,
-                &fields, &patterns, &mut assumed_fields, &before, try_entry_text, remaining.saturating_sub(*visits), &mut effort)
+            iteration(m, contracts.clone(), store_discovery.clone(), header, latches.clone(), &slots, fixed.clone(), &mut assumed, &initial, &home, ordinary,
+                &fields, &patterns, &mut assumed_fields, &before, try_entry_text, try_entry_tags, remaining.saturating_sub(*visits), &mut effort)
         };
         m.expressions.borrow_mut().scope = scope;
         *visits += effort;
         if let Some(trace) = &m.trace_log {
             trace.source_loop(rid, || serde_json::json!({
                 "irep": rid, "header": header, "instruction_visits": effort, "total_visits": *visits,
+                "selector_retry": probing,
                 "discovery": match &outcome {
                     Ok(Attempt::Discover(extra, changes, escapes)) => Some(serde_json::json!({
                         "escaped_inputs": escapes.len(),
@@ -621,7 +667,7 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                     _ => format!("{error:?}"),
                 }),
                 "phase": match &outcome {
-                    Ok(Attempt::Discover(..) | Attempt::SavedStrings(_) | Attempt::ForgetEntryText) => "discover",
+                    Ok(Attempt::Discover(..) | Attempt::SavedStrings(_) | Attempt::FreezeInputs(_) | Attempt::ForgetEmptyTables | Attempt::ForgetEntryText | Attempt::ForgetEntryTags) => "discover",
                     Ok(Attempt::Complete(..)) => "verify",
                     Err(_) => "interrupted",
                 },
@@ -631,6 +677,13 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
         // during the discovery pass. Allocate the empty target once, then
         // replay the entire body, including reads before the first store.
         let outcome = match outcome {
+            Err(Failure::DiscoveryBranches(_)) if probing => {
+                // The selector no longer needs a new input. Verify all
+                // successors together before committing any assumptions.
+                store_discovery.as_ref().unwrap().take();
+                m.state = state.clone();
+                continue;
+            }
             Err(Failure::NeedHashCopyDomain(site))
                 if crate::symbolic::join::owns_copy(m, first_expression, site) =>
             {
@@ -723,11 +776,35 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                                 }
                             }
                         }
+                        Input::CallbackHash(id) => {
+                            if !crate::runtime_hashes::callback_collector(&m.state, id) || m.state.frozen.contains(&id) {
+                                return Err("default Hash requires a fresh collector".into());
+                            }
+                            // Only the header is fixed. Leave the entry type in
+                            // the loop contract until the first store is known.
+                            let (event, hash) = crate::runtime_hashes::collection_slot(m, Types::HASH, None);
+                            m.expressions.borrow_mut().set_heap_regions(&hash, crate::heap_regions::Regions::writable_hash(
+                                Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL)));
+                            m.state.runtime_hashes.insert(id, hash);
+                            provisional.insert(id);
+                            before.push(Action::Materialize { allocations: vec![crate::runtime_hashes::Allocation::Hash {
+                                event, pairs: vec![], types: Types::HASH, frozen: false,
+                            }] });
+                        }
                         Input::ObjectIndex { id, rows } => {
                             if rows.0 as usize >= first_expression || !m.expressions.borrow().object_rows.contains_key(&rows) {
                                 return Err("Hash index needs an object layout at loop entry".into());
                             }
-                            before.push(crate::runtime_hashes::object_index(m, id, rows)?);
+                            if provisional.remove(&id) {
+                                use crate::arrays::objects::live;
+                                let hash = &m.state.runtime_hashes[&id];
+                                let mut arena = m.expressions.borrow_mut();
+                                live::bind(&mut arena, hash, live::Shape { rows, member: 0 });
+                                arena.set_heap_regions(hash, crate::heap_regions::Regions::writable_hash(
+                                    Types::INSTANCE.union(Types::NIL)));
+                            } else {
+                                before.push(crate::runtime_hashes::object_index(m, id, rows)?);
+                            }
                         }
                         Input::RowTable { root, columns, rows } => {
                             use crate::{arrays::objects::live, heap_regions::Regions};
@@ -778,7 +855,7 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                 state = m.state.clone();
                 continue;
             }
-            Err(Failure::NeedArrayPromotion(id)) if state.heap.contains_key(&id) => {
+            Err(Failure::NeedArrayPromotion(id, _)) if state.heap.contains_key(&id) => {
                 m.state = state.clone();
                 promote_array(m, id, &mut before)?;
                 state = m.state.clone();
@@ -822,7 +899,8 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                 continue;
             }
             Err(Failure::NeedHashPromotion(id, None)) if (crate::runtime_hashes::empty_collector(&state, id)
-                || crate::runtime_hashes::callback_collector(&state, id)) && !state.frozen.contains(&id) =>
+                || crate::runtime_hashes::callback_collector(&state, id)) && !state.frozen.contains(&id)
+                && m.source_loop.as_ref().map(|s| s.first_local).or(m.suspended_loop).is_none_or(|first| id >= first) =>
             {
                 m.state = state.clone();
                 let changes = crate::host_each::Changes::empty_hash(id);
@@ -834,9 +912,25 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
         };
         let (mut result, mut incoming) = match outcome {
             Attempt::Complete(result, incoming) => (result, incoming),
+            Attempt::ForgetEmptyTables => {
+                m.iterator_hash_reads.forget_keys();
+                m.state = state.clone();
+                continue;
+            }
+            Attempt::ForgetEntryTags => {
+                try_entry_tags = false;
+                m.state = state.clone();
+                continue;
+            }
             Attempt::ForgetEntryText => {
                 try_entry_text = false;
                 m.state = state.clone();
+                continue;
+            }
+            Attempt::FreezeInputs(values) => {
+                m.state = state.clone();
+                before.extend(crate::symbolic::join::bind_freeze_inputs(m, values)?);
+                state = m.state.clone();
                 continue;
             }
             Attempt::SavedStrings(mut ids) => {
@@ -853,8 +947,8 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                 state = m.state.clone();
                 continue;
             }
-            Attempt::Discover(extra, changes, escapes) => {
-                if !seeded && m.native_frame.is_some() {
+            Attempt::Discover(extra, mut changes, escapes) => {
+                if !seeded {
                     m.recursive_methods.borrow_mut().loop_demands.observe(m, rid, header, &extra, &changes);
                 }
                 // Re-run with all newly observed locations at once, including
@@ -879,14 +973,23 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                         return Err("loop cannot bind a saved String at entry".into());
                     }
                 }
+                let mut proposed = std::mem::take(&mut changes.slots);
+                crate::saved::Headers::require(m, extra.iter().filter_map(|location| proposed.get(location)))?;
                 if changes.has_collections() {
                     new_trees.extend(changes.tree_ids());
                     before.extend(changes.prepare_collections(m)?);
                 }
-                state = m.state.clone();
+                let mut allocations = vec![];
                 for location in extra {
-                    let value = m.resolve(&location.read(&state)?);
+                    let mut value = m.resolve(&location.read(&m.state)?);
+                    let mut collection = None;
+                    if let Some(field) = proposed.get_mut(&location).filter(|f| f.domain.collection.is_some()) {
+                        field.prepare_initial(m, &location, &mut allocations)?;
+                        value = field.initial.clone();
+                        collection = field.domain.collection;
+                    }
                     let mut domain = Operand::from_value(m, &value).ok_or("loop location domain")?;
+                    domain.collection = collection;
                     if seeded {
                         // Start from a superset of this call's actual entry
                         // domain. Every backedge is still checked below.
@@ -896,6 +999,8 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
                     initial.push(value);
                     fields.push(location);
                 }
+                if !allocations.is_empty() { before.push(Action::Materialize { allocations }); }
+                state = m.state.clone();
                 continue;
             }
         };
@@ -907,7 +1012,7 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
         // read. Once assumed, they must hold on *every* later backedge,
         // even when the register types themselves are already stable.
         let registers_stable = incoming == types;
-        if !registers_stable && m.native_frame.is_some() {
+        if !registers_stable {
             m.recursive_methods.borrow_mut().loop_demands.widening(m, rid, header, &slots, &fields, &types, &incoming);
         }
         let mut fields_stable = true;
@@ -925,20 +1030,28 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
         }
         if registers_stable && fields_stable {
             let mut writes = false;
+            let mut retags = false;
             let mut cells_changed = false;
             let mut stored_fields = false;
+            let mut removes_elements = false;
             result.iteration.walk_nodes(&mut |node| {
                 if let EachNode::Hash { action, .. } = node {
                     writes |= crate::string_replace::effect_may_write(action);
+                    retags |= matches!(action.as_ref(), Action::ReplaceString { copy_encoding: true, .. }
+                        | Action::RetagString { .. } | Action::NativeCall { .. });
+                    removes_elements |= matches!(action.as_ref(), Action::PopArray { .. } | Action::ShiftArray { .. });
                     stored_fields |= matches!(action.as_ref(), Action::StoreField { .. } | Action::NativeCall { .. });
                     cells_changed |= matches!(action.as_ref(), Action::WriteBinding { .. } | Action::NativeCall { .. }
                         | Action::Write { .. } | Action::Delete { .. });
                 }
             });
-            if writes { crate::string_replace::invalidate(m); }
+            if writes { crate::string_replace::invalidate_write(m, retags); }
             crate::string_mutability::forget_runtime_frozen(m);
             crate::runtime_hashes::forget_frozen_checks(m);
             if cells_changed { m.iterator_hash_reads.clear(); }
+            // A removal through an alias changes both length and the
+            // mapping from indices to elements, including on early exits.
+            if removes_elements { m.array_facts.forget_elements(); }
             if stored_fields { m.array_facts.fields = Default::default(); }
             result.before = before;
             return Ok(Some(result));
@@ -950,7 +1063,10 @@ pub(crate) fn outline(m: &mut Machine, remaining: u64, visits: &mut u64) -> Resu
 
 enum Attempt {
     ForgetEntryText,
+    ForgetEntryTags,
+    ForgetEmptyTables,
     SavedStrings(Vec<u64>),
+    FreezeInputs(Vec<Value>),
     Discover(Vec<Location>, crate::host_each::Changes, Vec<Value>),
     Complete(EachStep, Vec<Operand>),
 }
@@ -964,10 +1080,12 @@ fn formal(arena: &mut expr::Expressions, event: u32, field: usize, domain: Opera
         .then_some(domain.modes);
     let encoding = modes.and_then(Modes::singleton);
     let read = arena.fresh(Expr::HandlerValue {
-        event, field: field as u8, joined_string: false, shared_heap_read: !buffer,
-        encoding, modes, element: None,
+        event, field: field as u8, non_ascii: None, joined_string: false, shared_heap_read: !buffer,
+        encoding, modes, element: domain.collection.and_then(|r| r.values(Types::ARRAY)).map(|items| (items, None)),
     }, domain.types);
-    if domain.array_items != Types(0) || domain.hash_items != Types(0) {
+    if let Some(bounds) = domain.collection {
+        arena.set_heap_regions(&read, crate::heap_regions::Regions::wide(bounds));
+    } else if domain.array_items != Types(0) || domain.hash_items != Types(0) {
         let mut region = crate::heap_regions::Regions::shared(domain.array_items, domain.hash_items);
         region.whole.levels[0].hash_keys = domain.hash_keys.0;
         arena.set_heap_regions(&read, region);
@@ -994,10 +1112,11 @@ fn empty_header(entry: &crate::state::State, state: &crate::state::State, value:
 }
 
 fn iteration(
-    m: &mut Machine, contracts: Contracts, store_discovery: Option<RetryArm>, header: usize, latches: Rc<[usize]>, slots: &[usize], types: &mut [Operand],
+    m: &mut Machine, contracts: Contracts, store_discovery: Option<RetryArm>, header: usize, latches: Rc<[usize]>,
+    slots: &[usize], fixed: Rc<[(usize, Value)]>, types: &mut [Operand],
     initial: &[Value], home: &Value, ordinary: usize, fields: &[Location], patterns: &[(usize, usize)],
     header_fields: &mut crate::arrays::objects::field_versions::Versions, before: &[Action],
-    try_entry_text: bool, remaining: u64, visits: &mut u64,
+    try_entry_text: bool, try_entry_tags: bool, remaining: u64, visits: &mut u64,
 ) -> Result<Attempt, Failure> {
     let mut child = m.clone();
     child.effects.clear();
@@ -1022,9 +1141,13 @@ fn iteration(
         || initial.is_empty() || !fields.is_empty() || ordinary != slots.len()
         || frame.flow.targets.iter().enumerate().skip(tail)
             .any(|(pc, target)| target.is_some_and(|to| to < pc));
+    let inherited = m.source_loop.as_ref().and_then(|s| s.tree_learning.clone());
+    let learning = (inherited.is_none() && store_discovery.is_some() && m.native_frame.is_none())
+        .then(crate::arrays::objects::tree::Discovery::default);
+    let tree_learning = inherited.or_else(|| learning.clone().map(|batch| (m.expressions.borrow().nodes.len(), batch)));
     child.source_loop = Some(Stop {
-        frame: home.clone(), header, latches, wait: Rc::from([]), resume, slots: slots.to_vec(), boundary: m.stack.len() - 1,
-        first_local: m.state.next_id, store_discovery, contracts,
+        frame: home.clone(), header, latches, wait: Rc::from([]), resume, slots: slots.to_vec(), fixed, boundary: m.stack.len() - 1,
+        first_local: m.state.next_id, store_discovery, tree_learning, contracts,
     });
     child.iterator_return = None;
     let lexical = m.state.object(home)?.ivars.get("backref_owner").ok_or("loop lexical scope")?.clone();
@@ -1080,7 +1203,11 @@ fn iteration(
         frame.registers[slots[i]] = Value::Record(PATTERN.into(),
             vec![operands[i].clone(), operands[flags].clone()].into());
     }
-    if child.expressions.borrow().shared_string_writes {
+    // A header policy that permits retags is not itself a write. Keep
+    // entry observations provisionally when no content edits are possible.
+    // Validate the assumption against the entire body before using it.
+    let check_writes = try_entry_tags && !child.expressions.borrow().shared_string_writes;
+    if !check_writes && child.expressions.borrow().mutates_strings() {
         crate::string_replace::invalidate(&mut child);
     }
     // Runtime frozen? answers are observations, not loop-carried values.
@@ -1090,6 +1217,19 @@ fn iteration(
     crate::runtime_hashes::forget_frozen_checks(&mut child);
     let entry = child.state.clone();
     let immutable_facts = entry.assumptions.clone();
+    // An encoding observation on a saved header is an induction
+    // hypothesis. Check it at every latch after processing aliases and
+    // nested calls. It never becomes a fact about the loop result.
+    let mut tags = Vec::new();
+    if try_entry_tags {
+        let arena = m.expressions.borrow();
+        for (test, truth) in m.state.assumptions.iter() {
+            if crate::string_replace::header_test(&arena, test) && !entry.assumptions.contains_key(test) {
+                tags.push((test, truth));
+                child.state.assumptions.insert(test.clone(), truth.clone());
+            }
+        }
+    }
     // A preheader fact may prove that the body never runs. It cannot
     // justify any later trip unless it also holds on the backedges.
     // Only try the one-shot proof, keeping the projected state general.
@@ -1102,16 +1242,33 @@ fn iteration(
     }
     crate::string_scanner::forget_matches(&mut child);
     // Read mutable objects afresh in each iteration.
-    child.iterator_hash_reads.clear();
+    let empty_tables = child.iterator_hash_reads.enter_iteration();
     child.forget_array_reads();
     child.array_facts.fields = header_fields.clone();
     child.array_facts.fields.inherit_invariant_tags(&m.expressions.borrow(), &m.array_facts.fields);
     child.flush()?;
     let mut frontier = Frontier::new(m, &child, &operands, types, header_fields, parameter, before);
     if let Some(split) = &frontier { child.source_loop.as_mut().unwrap().wait = split.stops(); }
-    let plan = crate::symbolic::analyze_loop(child, frontier.as_mut(), visits)?;
+    let result = crate::symbolic::analyze_loop(child, frontier.as_mut(), visits);
+    let result = if let Some(batch) = learning { batch.finish(result) } else { result };
+    let plan = result?;
     drop(frontier);
     m.expressions.borrow_mut().scope = outer_scope;
+    if check_writes && crate::string_replace::outlined_nodes_may_write(
+        &plan.nodes, &m.recursive_methods.borrow().functions,
+    ) && plan.nodes.iter().any(|node| matches!(node,
+        Node::Exit(exit) if matches!(&exit.completion, Completion::Return(Value::Record(tag, _))
+            if tag.as_ref() == "while backedge")))
+    {
+        return Ok(Attempt::ForgetEntryTags);
+    }
+    if !tags.is_empty() && plan.nodes.iter().any(|node| matches!(node,
+        Node::Exit(exit) if matches!(&exit.completion, Completion::Return(Value::Record(tag, _))
+            if tag.as_ref() == "while backedge")
+            && tags.iter().any(|(test, truth)| exit.state.assumptions.get(*test) != Some(*truth))))
+    {
+        return Ok(Attempt::ForgetEntryTags);
+    }
     if try_entry_text && plan.nodes.iter().any(|node| matches!(node,
         Node::Exit(exit) if matches!(&exit.completion, Completion::Return(Value::Record(tag, _))
             if tag.as_ref() == "while backedge")))
@@ -1119,6 +1276,11 @@ fn iteration(
         return Ok(Attempt::ForgetEntryText);
     }
     let mut changes = crate::host_each::Changes::default();
+    if empty_tables && !crate::symbolic::join::preserves_empty_tables(m, &plan, parameter.0 as usize) {
+        return Ok(Attempt::ForgetEmptyTables);
+    }
+    let freeze = crate::symbolic::join::freeze_inputs(&plan, parameter.0 as usize);
+    if !freeze.is_empty() { return Ok(Attempt::FreezeInputs(freeze)); }
     changes.observe(m, &entry, &plan, Some(parameter));
     let extra = changes.loop_locations(home.local()?).filter(|field| !fields.contains(field)).collect::<Vec<_>>();
     // Collect newly shared caller inputs at the same boundary as
@@ -1165,27 +1327,15 @@ fn iteration(
                     Completion::Return(value) => std::slice::from_ref(value),
                     _ => &[],
                 };
-                let mut sources = std::collections::HashSet::new();
-                let mut pending = returned.to_vec();
-                while let Some(value) = pending.pop() {
-                    if let Value::Dynamic { id, .. } = value {
-                        if sources.insert(id) {
-                            arena.nodes[id.0 as usize].visit_inputs(|value| pending.push(value.clone()));
-                        }
-                    }
-                }
-                // A lifted slot carries the resolved reference. Preserve
-                // its own escape and freeze facts, not the temporaries
-                // used to compute its contents (e.g. a sub! capture).
+                let mut sources = crate::symbolic::join::dependencies(&arena, returned);
+                // A carried field preserves its own identity, not every
+                // intermediate value used to calculate it.
                 for field in fields {
                     let value = field.read(&state)?;
                     if let Value::Dynamic { id, types } = state.resolve_alias(&value) {
                         if types.contains(Types::BYTES) { sources.insert(*id); }
                     }
                 }
-                state.frozen_bytes.retain(|value| entry.frozen_bytes.contains(value)
-                    || matches!(value, Value::Dynamic { id, .. } if sources.contains(id))
-                    || !private_copy(&arena, value, parameter));
                 state.escaped_bytes.retain(|value| {
                     let Value::Dynamic { id, .. } = value else { return true };
                     if entry.escaped_bytes.contains(value) { return true; }
@@ -1231,12 +1381,20 @@ fn iteration(
                 let mut field_values = Vec::with_capacity(fields.len());
                 let mut headers = std::collections::BTreeMap::new();
                 let mut allocations = Vec::new();
-                for location in fields {
+                for (location, domain) in fields.iter().zip(&types[slots.len()..]) {
                     let mut value = state.resolve_alias(&location.read(&state)?).clone();
                     let prior = location.read(&entry)?;
                     let lazy = matches!(location, Location::Ivar(..))
                         && expr::types(&prior).is_some_and(|t| t.subset(Types::NIL.union(Types::HASH)));
-                    if let Some(id) = empty_header(&entry, &state, &value).filter(|_| lazy) {
+                    if domain.collection.is_some() {
+                        let (pointer, _) = crate::symbolic::join::collection_operand(m, &state, &value)
+                            .filter(|(header, _)| expr::types(header) == Some(domain.types))
+                            .ok_or("loop field lost its shared collection reference")?;
+                        if domain.types == Types::ARRAY {
+                            crate::array_contents::publish(&mut m.expressions.borrow_mut(), &pointer);
+                        }
+                        value = pointer;
+                    } else if let Some(id) = empty_header(&entry, &state, &value).filter(|_| lazy) {
                         value = headers.entry(id).or_insert_with(|| {
                             let (event, hash) = crate::runtime_hashes::collection_slot(m, Types::HASH, Some(Types::OPTIONAL_BYTES));
                             m.expressions.borrow_mut().set_heap_regions(&hash,
@@ -1259,7 +1417,9 @@ fn iteration(
                         {
                             return Err("loop exposes a private String version".into());
                         }
-                    } else if !expr::types(&value).is_some_and(|t| t.subset(Types::INT.union(Types::OPTIONAL_BYTES).union(Types::BOOL))) {
+                    } else if !crate::runtime_hashes::type_with_symbol(&value).is_some_and(|t|
+                        t.subset(Types::INT.union(Types::OPTIONAL_BYTES).union(Types::BOOL))
+                        || t.union(domain.types).subset(Types::SYMBOL.union(Types::NIL))) {
                         // A callback may have borrowed the counter after
                         // this loop had already lifted it as an integer.
                         // Allocate the cell once on the owning preheader.
@@ -1270,7 +1430,7 @@ fn iteration(
                                 return Err(Failure::NeedLoopInputs(vec![Input::Cursor(*id)]));
                             }
                         }
-                        return Err("loop location requires a scalar".into());
+                        return Err(format!("loop location {location:?} needs a represented value ({value:?})").into());
                     } else if expr::types(&value).is_some_and(|ty| ty.contains(Types::BYTES)) {
                         // The slot carries the actual String reference. It must
                         // never alias a private buffer version across a latch.
@@ -1309,6 +1469,8 @@ fn iteration(
                             _ => true,
                         } }
                 });
+                crate::symbolic::join::project_freezes(&baseline, &mut projected, &m.expressions.borrow(),
+                    Some(parameter), Some(&sources));
                 let transfer = crate::symbolic::join::Transition::new(&baseline, &projected);
                 if !transfer.unchanged() {
                     let mut extra = Vec::new();
@@ -1395,6 +1557,11 @@ fn iteration(
                             })?;
                             if domain.shape.zip(operand.shape).is_some_and(|(a, b)| a != b) {
                                 return Err("loop changes the shape of an instance reference".into());
+                            }
+                            if let Some(bounds) = &mut domain.collection {
+                                let arena = m.expressions.borrow();
+                                let next = arena.heap_regions(value).ok_or("missing loop field storage bounds")?;
+                                *bounds = bounds.carried(next.whole);
                             }
                             domain.add(operand);
                         }
@@ -1547,26 +1714,6 @@ fn local_scalar_choice(arena: &expr::Expressions, first: ExprId, key: &Value, va
             expr::types(v).is_some_and(|t| t != Types(0) && t.subset(scalar))))
 }
 
-fn private_copy(arena: &expr::Expressions, value: &Value, scope: ExprId) -> bool {
-    let Value::Dynamic { id, .. } = value else { return false };
-    if arena.saved_strings.contains(id) { return false; }
-    // An interned encoding annotation has no scope of its own. The
-    // allocation that supplies its bytes must belong to this iteration.
-    if let Expr::Encoded { value, request_input: false, .. } = &arena.nodes[id.0 as usize] {
-        return private_copy(arena, value, scope);
-    }
-    if arena.scopes.get(id) != Some(&scope) { return false; }
-    match &arena.nodes[id.0 as usize] {
-        // Captures and repetition allocate a new String on every visit,
-        // including when the repetition count is one.
-        Expr::Copy { .. } | Expr::MatchCapture { .. }
-        | Expr::Apply { op: PureOp::StringRepeat, .. }
-        | Expr::HashReadSlot { owned_string: true, .. } => true,
-        Expr::Snapshot { value, .. } | Expr::KnownBytes { value, .. } => private_copy(arena, value, scope),
-        _ => false,
-    }
-}
-
 // Scanner operations act on the live Wasm cursor. The projection check
 // still verifies the Ruby fields and the source and cursor identities.
 fn replayable(m: &Machine, entry: &crate::state::State, action: &Action) -> bool {
@@ -1587,6 +1734,7 @@ fn replayable(m: &Machine, entry: &crate::state::State, action: &Action) -> bool
                 | crate::runtime_hashes::Allocation::Instance { .. })) => return true,
         Action::Write { hash: Value::Dynamic { id, .. }, .. }
             if matches!(m.expressions.borrow().nodes[id.0 as usize], Expr::SavedHash(_)) => return true,
+        Action::FreezeString { event: None, value } => return entry.escaped_bytes.contains(value),
         Action::StoreField { .. } | Action::ReplaceString { .. } | Action::ReadBinding { .. } => return true,
         // Retagging writes the same shared header as String#replace.
         // The loop invalidates string facts on exit for both operations.
@@ -1605,7 +1753,10 @@ fn replayable(m: &Machine, entry: &crate::state::State, action: &Action) -> bool
             return (allocations.is_empty() && args.iter().any(|arg| expr::types(arg) == Some(Types::INSTANCE)))
                 || m.recursive_methods.borrow().functions.get(*function)
                     .is_some_and(|f| f.projected_tree_inputs(args, allocations)),
-        Action::ClearArray { .. } | Action::ConcatArray { .. } => return true,
+        // The checked removal captures its result in an event before
+        // changing the live header. Never replay the read on its own.
+        Action::PopArray { .. } | Action::ShiftArray { .. }
+        | Action::ClearArray { .. } | Action::ConcatArray { .. } => return true,
         Action::PushArray { array, allocations, .. } if allocations.is_empty() =>
             return entry.runtime_arrays.values().any(|v| v == array)
                 || m.expressions.borrow().heap_regions(array).is_some_and(|region|
@@ -1685,7 +1836,7 @@ impl Export<'_> {
                 let shape = crate::arrays::objects::live::shape(&arena, value);
                 let regions = arena.heap_regions(value).cloned();
                 let result = arena.fresh(Expr::HandlerValue {
-                    event: self.event, field: self.values.len() as u8, joined_string: false,
+                    event: self.event, field: self.values.len() as u8, non_ascii: None, joined_string: false,
                     shared_heap_read: regions.is_some(), encoding, modes, element,
                 }, *types);
                 if let Some(shape) = shape { crate::arrays::objects::live::bind(&mut arena, &result, shape); }
@@ -1775,7 +1926,7 @@ mod tests {
     fn a_private_buffer_can_lose_tag_precision_without_changing_type() {
         let mut input = Operand {
             types: Types::BYTES, modes: Modes::one(expr::Encoding::Utf8), integer: None,
-            array_items: Types(0), hash_items: Types(0), hash_keys: Types(0), shape: None,
+            array_items: Types(0), hash_items: Types(0), hash_keys: Types(0), collection: None, shape: None,
         };
         let initial = input;
         input.add(initial);
@@ -1793,7 +1944,7 @@ mod tests {
         let mut arena = expr::Expressions::default();
         let mut domain = Operand {
             types: Types::NIL, modes: Modes::EMPTY, integer: None,
-            array_items: Types(0), hash_items: Types(0), hash_keys: Types(0), shape: None,
+            array_items: Types(0), hash_items: Types(0), hash_keys: Types(0), collection: None, shape: None,
         };
         let text = move |mode| Operand { types: Types::BYTES, modes: Modes::one(mode), ..domain };
         domain.add(text(Encoding::Utf8));
@@ -1821,7 +1972,7 @@ mod tests {
     #[test]
     fn join_every_latch_before_widening_both_integer_endpoints() {
         let range = |a, b| Operand {
-            types: Types::INT, modes: Modes::default(), integer: Some((a, b)), array_items: Types(0), hash_items: Types(0), hash_keys: Types(0), shape: None,
+            types: Types::INT, modes: Modes::default(), integer: Some((a, b)), array_items: Types(0), hash_items: Types(0), hash_keys: Types(0), collection: None, shape: None,
         };
         let start = range(0, 0);
         let mut joined = start;

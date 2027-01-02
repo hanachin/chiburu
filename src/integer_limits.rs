@@ -134,6 +134,9 @@ pub(crate) fn send(
             verify(m, "Integer", name, implicit)?;
             return native_to_s(m, receiver, args, destination).map(Some);
         }
+        ("odd?" | "even?", []) if matches!(receiver, Value::Dynamic { .. }) => {
+            return canonical_call(m, "Integer", receiver, name, args, &Value::Nil, implicit, destination);
+        }
         ("divmod", [Value::Integer(_)]) => {
             return canonical_call(m, "Numeric", receiver, name, args, &Value::Nil, implicit, destination);
         }
@@ -219,6 +222,7 @@ pub(crate) fn send(
         _ => {}
     }
     let zero;
+    let modulus;
     let (op, left, right) = match (name, args) {
         // A short unpack, a missing array index, etc. may yield nil.
         // Re-dispatch on each branch so Ruby coercion and rescue still apply.
@@ -237,6 +241,15 @@ pub(crate) fn send(
         ("^", [right]) if expr::types(right) == Some(Types::INT) => (PureOp::BitXor, receiver, right),
         ("/" | "div", [right @ Value::Integer(_)]) => (PureOp::Divide, receiver, right),
         ("%", [right @ Value::Integer(_)]) => (PureOp::Modulo, receiver, right),
+        // Masking the low k bits is Euclidean remainder modulo 2**k,
+        // including for negative receivers. Verify & at the call site.
+        ("&", [Value::Integer(mask)]) if matches!(receiver, Value::Dynamic { .. }) => {
+            let Some(divisor) = mask.to_u64().and_then(|n| n.checked_add(1))
+                .filter(|n| n.is_power_of_two() && i128::from(*n) <= MAXIMUM)
+            else { return Ok(None) };
+            modulus = Value::int(divisor as i64);
+            (PureOp::Modulo, receiver, &modulus)
+        }
         ("abs" | "-@", []) => {
             zero = Value::int(0);
             if name == "abs" {

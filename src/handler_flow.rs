@@ -450,6 +450,8 @@ fn share(first: &Arrival, other: &Arrival) -> Option<Machine> {
     }
     common_predicates(&mut shared.state, &right.state);
     common_predicates(&mut candidate.state, &left.state);
+    crate::symbolic::join::retain_keys(left, &mut shared);
+    crate::symbolic::join::retain_keys(right, &mut candidate);
     if shared.state != candidate.state {
         return None;
     }

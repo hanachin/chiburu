@@ -1,4 +1,4 @@
-//! A native body can reach the same source loop with different locals.
+//! The same source loop can be reached with different locals.
 //! Only reuse *where to look* for loop inputs. Locations are rebound at
 //! the current call. The usual ordered pass still checks every backedge,
 //! and discovers further writes if another path becomes reachable.

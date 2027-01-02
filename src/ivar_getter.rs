@@ -224,6 +224,7 @@ pub(crate) fn call_result(m: &mut Machine, method: u64, receiver: &Value, closur
                 (closure, m.ivar_readers.get(&method))
             {
                 let value = crate::capture::read(&m.state, *frame, *depth, *slot)?;
+                if crate::request_environment::shared(&value).is_some() { return Ok(None); }
                 return Ok(Some((m.resolve(&value), None)));
             }
         }

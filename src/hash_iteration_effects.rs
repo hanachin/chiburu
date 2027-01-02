@@ -478,7 +478,7 @@ mod tests {
         let (left, right, other) = (allocate(0), allocate(1), allocate(2));
         let phi = arena.fresh(Expr::HandlerValue {
             event: 3, field: 0, encoding: None, modes: None, element: None,
-            joined_string: false, shared_heap_read: true,
+            non_ascii: None, joined_string: false, shared_heap_read: true,
         }, Types::HASH);
         let action = |action: Action| Node::IteratorHash { action: action.into(), next: NodeId(0) };
         let mut nodes = vec![action(Action::FreshCollection {

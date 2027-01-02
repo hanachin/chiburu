@@ -270,6 +270,17 @@ impl Facts {
             .then_some(if contains { &Value::Bool(false) } else { &Value::Nil })
     }
 
+    /// On a refined Array arm, look through the tag test to the original
+    /// ordered read. Only a table that validates every child on insertion
+    /// can establish a lower bound on its write permissions.
+    pub(crate) fn partition_array(&self, arena: &Expressions, id: crate::ids::ExprId) -> bool {
+        self.reads.iter().any(|((source, _), read)| {
+            matches!(read.value, Some(Value::Dynamic { id: read, .. }) if read == id)
+                && arena.heap_regions(source).is_some_and(|parent|
+                    parent.partition().is_some() && arena.heap_regions(&crate::array_contents::pointer(id)) == Some(&parent.tail()))
+        })
+    }
+
     pub(crate) fn observe(&mut self, hash: Value, key: Key, contains: bool, result: Value) {
         let read = self.reads.entry((hash, key)).or_default();
         if contains {
@@ -365,6 +376,15 @@ impl Facts {
         }
     }
 
+    // An incoming lookup can only describe the first trip. An empty
+    // key domain, on the other hand, is inductive if no trip can insert
+    // a key. Give the body that hypothesis and validate it at the latch.
+    pub(crate) fn enter_iteration(&mut self) -> bool {
+        self.reads.clear();
+        self.possible_keys.retain(|_, keys| keys.is_empty());
+        !self.possible_keys.is_empty()
+    }
+
     pub(crate) fn clear(&mut self) {
         self.reads.clear();
         self.forget_keys();
@@ -457,7 +477,7 @@ impl Insertions {
         self
     }
 
-    fn reachable(self, functions: &[crate::recursive_methods::Function])
+    pub(crate) fn reachable(self, functions: &[crate::recursive_methods::Function])
         -> Option<std::collections::BTreeSet<native_postconditions::Key>> {
         let mut pending: Vec<_> = self.calls.into_iter().collect();
         let mut seen = std::collections::BTreeSet::new();

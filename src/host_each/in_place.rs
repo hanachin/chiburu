@@ -120,7 +120,15 @@ impl Stores {
         }
         let old_shape = input.contains(Types::INSTANCE).then(|| live::root_shape(&arena, array));
         drop(arena);
-        let complete = version(m, event, self.output, &self.rows)?;
+        // All exits of a completed map! contribute elements to ONE
+        // header. A scalar value from any of them fits its new layout.
+        // Joining different headers, or a possibly untouched suffix,
+        // must still intersect the permissions of the alternatives.
+        let mut output = self.output;
+        if output.scalar_array() {
+            output.levels[0].array_writes = output.levels[0].arrays;
+        }
+        let complete = version(m, event, output, &self.rows)?;
         let interrupted = if stops {
             self.rows.extend(old_shape);
             version(m, event, self.output.union(original), &self.rows)?
@@ -132,7 +140,15 @@ impl Stores {
 pub(crate) fn version(m: &Machine, event: u32, domain: Domains, rows: &[live::Shape]) -> R<Value> {
     let mut arena = m.expressions.borrow_mut();
     let values = domain.values(Types::ARRAY);
-    let array = arena.fresh(Expr::CollectionSlot { event, values }, Types::ARRAY);
+    let array = if let Expr::SavedArray(saved) = arena.nodes[event as usize] {
+        // A snapshot header lives at a request-owned address. Its expression
+        // index is not an allocation event in this function's local frame.
+        let view = arena.fresh(Expr::SavedArray(saved), Types::ARRAY);
+        crate::array_contents::record(&mut arena, &view, crate::ids::ExprId(event));
+        view
+    } else {
+        arena.fresh(Expr::CollectionSlot { event, values }, Types::ARRAY)
+    };
     arena.set_heap_regions(&array, Regions::wide(domain));
     Schema::bind_join(&mut arena, &array, rows)?;
     Ok(array)

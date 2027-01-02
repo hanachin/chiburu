@@ -213,7 +213,7 @@ fn try_merge(handler: usize, arrivals: &[&Machine]) -> Option<(Machine, Vec<Acti
             let mut choices = modes.iter();
             choices.next().filter(|_| choices.next().is_none())
         });
-        let result = arena.fresh(Expr::HandlerValue { event, field, joined_string: false, shared_heap_read: false, encoding, modes, element }, types);
+        let result = arena.fresh(Expr::HandlerValue { event, field, non_ascii: None, joined_string: false, shared_heap_read: false, encoding, modes, element }, types);
         field += 1;
         result
     };

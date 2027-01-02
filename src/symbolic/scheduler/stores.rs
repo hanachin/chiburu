@@ -13,18 +13,26 @@ use crate::{
 pub(crate) enum Stores {
     #[default]
     Empty,
+    Retag,
     Fields(Box<Demand>),
     Collector(std::collections::BTreeMap<u64, Box<Regions>>),
 }
 
 impl Stores {
+    // The receiver may only look like a String until a sibling store
+    // refines a collection. Request the global header policy only if
+    // no more local representation is going to invalidate this proof.
+    pub(crate) fn retag(&mut self) {
+        if matches!(self, Self::Empty) { *self = Self::Retag; }
+    }
+
     pub(crate) fn suspend(&mut self, demand: Demand) -> Result<(), Failure> {
         // A nested callback has already drained its siblings. Pass the
         // completed request back to its owner without exploring unrelated
         // alternatives in every enclosing queue.
         if demand.siblings.is_some() { return Err(Failure::NeedProjection(demand)); }
         let first = match self {
-            Self::Empty => { *self = Self::Fields(Box::new(demand)); return Ok(()) }
+            Self::Empty | Self::Retag => { *self = Self::Fields(Box::new(demand)); return Ok(()) }
             Self::Fields(first) => first,
             Self::Collector(..) => return Err(Failure::NeedProjection(demand)),
         };
@@ -45,7 +53,7 @@ impl Stores {
     }
 
     pub(crate) fn collector(&mut self, owner: u64, next: Box<Regions>) -> Result<(), Failure> {
-        if matches!(self, Self::Empty) { *self = Self::Collector(Default::default()); }
+        if matches!(self, Self::Empty | Self::Retag) { *self = Self::Collector(Default::default()); }
         let Self::Collector(owners) = self else {
             return Err(Failure::NeedHashPromotion(owner, Some(next)));
         };
@@ -69,7 +77,9 @@ impl Stores {
     pub(crate) fn finish(self, result: Result<(), Failure>) -> Result<(), Failure> {
         if matches!(result, Err(Failure::Budget(_))) { return result; }
         match self {
-            Self::Empty => result,
+            Self::Retag if matches!(result, Ok(()) | Err(Failure::Refusal(_))) =>
+                Err(Failure::NeedSharedStringRetags),
+            Self::Retag | Self::Empty => result,
             Self::Fields(mut first) => {
                 first.siblings.get_or_insert_with(Default::default);
                 Err(Failure::NeedProjection(*first))
@@ -88,6 +98,23 @@ mod tests {
     use super::*;
     use std::rc::Rc;
     use crate::request_environment::Domain;
+
+    #[test]
+    fn a_suspended_header_requires_replay_unless_a_store_already_invalidates_the_body() {
+        let mut single = Stores::default();
+        single.retag();
+        assert!(matches!(single.finish(Ok(())), Err(Failure::NeedSharedStringRetags)));
+        for before in [true, false] {
+            let mut batch = Stores::default();
+            if before { batch.retag(); }
+            batch.collector(3, Box::new(Regions::partitioned_dictionary())).unwrap();
+            if !before { batch.retag(); }
+            assert!(matches!(batch.finish(Ok(())), Err(Failure::NeedHashPromotion(3, Some(_)))));
+        }
+        let mut batch = Stores::default();
+        batch.retag();
+        assert!(matches!(batch.finish(Err(Failure::NeedLoopInputs(vec![]))), Err(Failure::NeedLoopInputs(_))));
+    }
 
     #[test]
     fn suspended_stores_share_only_a_live_projection_and_hash_owner() {

@@ -277,6 +277,23 @@ pub(crate) fn call(m: &mut Machine, receiver: Value, name: &str, args: Vec<Value
             })
         }
         ("==" | "eql?", [other]) if m.world.classes.get(owner).is_some_and(|c| c["struct_members"].is_array()) => {
+            // The core Struct methods compare classes before reading
+            // members. A primitive operand cannot be an instance of this
+            // Struct. Verify the class sends even on the short path.
+            let domain = match other {
+                Value::Symbol(_) => Some(Types::SYMBOL),
+                _ => expr::types(other),
+            };
+            let scalar = Types::OPTIONAL_BYTES.union(Types::INT).union(Types::BOOL).union(Types::SYMBOL);
+            if let Some(types) = domain.filter(|t| t.0 != 0 && t.subset(scalar)) {
+                verify(m, owner, "class", false)?;
+                for (kind, _, class) in expr::CLASS_DOMAINS {
+                    if types.contains(kind) { verify(m, class, "class", false)?; }
+                }
+                verify(m, "Class", "==", false)?;
+                return crate::arrays::returning(m, Value::Bool(false), destination)?
+                    .ok_or("missing Struct comparison continuation".into());
+            }
             // Struct equality observes the members. Identity remains a
             // pointer comparison, including for two rows with equal data.
             if m.pure_array_callback { return Err("Struct comparison needs an ordered read".into()); }
@@ -315,7 +332,7 @@ pub(crate) fn call(m: &mut Machine, receiver: Value, name: &str, args: Vec<Value
                 }, Types::BOOL)
             } else { Value::Bool(false) }
         }
-        _ => return Err(format!("unsupported runtime instance operation {owner}#{name}").into()),
+        _ => return crate::reflection::missing(m, receiver, owner, name, args, block, keywords, destination),
     };
     returning(m, result, destination)?.ok_or("missing instance continuation".into())
 }
@@ -383,17 +400,15 @@ pub(crate) fn field(m: &mut Machine, receiver: Value, name: &str, write: Option<
                 && !m.state.frozen.contains(&id) && !m.state.escaped_arrays.contains(&id)
                 && id >= first)
             {
-                if o.data.is_empty() && ty.contains(Types::ARRAY)
+                if ty.contains(Types::ARRAY)
                     && layout.array_fields.get(name).is_none_or(|kind| *kind == Types::INSTANCE)
+                    && (o.data.is_empty() || reference.collector(&m.expressions.borrow()).is_some()
+                        && o.data.iter().all(|item| {
+                            let item = m.resolve(item);
+                            matches!(item, Value::Local(_)) || expr::types(&item) == Some(Types::INSTANCE)
+                        }))
                 {
-                    // The replacement owns a fresh header even when the
-                    // previous list was also empty and is still aliased.
-                    let (event, array) = crate::runtime_hashes::collection_slot(m, Types::ARRAY, Some(Types::INSTANCE));
-                    tree::annotate(m, &array, reference, Types::ARRAY, name);
-                    m.state.runtime_arrays.insert(id, array.clone());
-                    m.array_facts.set_shape(&array, crate::array_facts::Shape::default());
-                    allocations.push(crate::runtime_hashes::Allocation::Array { event, items: vec![], frozen: false });
-                    value = array;
+                    value = tree::pack_children(m, id, reference, name, &mut allocations, first)?;
                 } else if (!o.data.is_empty() || layout.array_fields.get(name) == Some(&Types::OPTIONAL_BYTES))
                     && o.data.iter().all(|v| expr::types(&m.resolve(v)).is_some_and(|t| t.subset(Types::OPTIONAL_BYTES)))
                 {
@@ -408,15 +423,9 @@ pub(crate) fn field(m: &mut Machine, receiver: Value, name: &str, write: Option<
         // class name alone does not guarantee a compatible child layout.
         let mut child_list = false;
         if ty.contains(Types::ARRAY) && layout.array_fields.get(name).is_none_or(|kind| *kind == Types::INSTANCE) {
-            if let Some(array @ Value::Dynamic { id, .. }) = crate::runtime_hashes::shared_array(m, &value) {
-                let arena = m.expressions.borrow();
-                if let Some(source) = arena.instance_refs.get(&id).copied().filter(|_|
-                    arena.heap_regions(&array).is_some_and(|r| r.whole.writes(Types::ARRAY) == Types::INSTANCE))
-                {
-                    tree::Schema::connect(m, reference, source)?;
-                    child_list = true;
-                    value = array;
-                }
+            if let Some(array) = tree::shared_children(m, reference, &value)? {
+                child_list = true;
+                value = array;
             }
         }
         if !child_list && allocations.is_empty() && expr::types(&value).is_some_and(|t| t.contains(Types::ARRAY.union(Types::HASH)))
@@ -510,6 +519,11 @@ pub(crate) fn field(m: &mut Machine, receiver: Value, name: &str, write: Option<
                     }, vec![value], Types::INT)
                 } else { value };
                 return Ok((value, Some(action)));
+            }
+            // A total callback reads the field directly. Its expression
+            // has exactly the collection contract of an ordered snapshot.
+            if ty.contains(Types::ARRAY) {
+                tree::annotate(m, &item, reference, ty, name);
             }
             item
         }

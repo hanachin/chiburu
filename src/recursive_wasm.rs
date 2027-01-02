@@ -524,9 +524,9 @@ impl Emitter<'_> {
                     payload: Payload::Value(pointer.clone()),
                 }
             }
-            Completion::Control(Value::Transfer { kind, target, value }) if kind.as_ref() == "throw" => {
-                let Value::Symbol(tag) = target.as_ref() else { return Err("native throw needs a Symbol".into()); };
-                let status = function.summary.status_for_throw(tag)
+            Completion::Control(transfer @ Value::Transfer { value, .. }) => {
+                let tag = crate::native_transfers::exit(transfer).ok_or("unrepresented native transfer")?;
+                let status = function.summary.status_for_throw(&tag)
                     .ok_or("native throw missing from stable summary")?;
                 Terminal::value(status, value.as_ref().clone())
             }

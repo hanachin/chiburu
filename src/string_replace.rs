@@ -117,7 +117,10 @@ pub(crate) fn send(
         }
         let mode = crate::heap_strings::replacement_mode(m, receiver)?;
         let source_mode = crate::heap_strings::replacement_mode(m, source)?;
-        let preserves_mode = mode.is_some() && mode == source_mode
+        // Ruby retains the left tag for an ASCII suffix. Conditional
+        // encoding facts are sufficient even when the exact tag varies.
+        let preserves_mode = mode.is_some_and(|tag| source_mode == Some(tag)
+            || m.expressions.borrow().non_ascii_encoding(source) == Some(tag))
             || crate::branch_facts::ascii_content(m, source);
         if !preserves_mode {
             // A non-ASCII suffix can change the tag of an ASCII prefix.
@@ -242,7 +245,7 @@ fn write_shared(
     if !m.expressions.borrow().shared_string_writes {
         return Err(Failure::NeedSharedStringWrites);
     }
-    invalidate(m);
+    invalidate_write(m, copy_encoding);
     Ok(Action::ReplaceString { target: target.clone(), source: source.clone(), copy_encoding })
 }
 
@@ -668,6 +671,25 @@ pub(crate) fn invalidate(m: &mut Machine) {
 }
 
 pub(crate) fn invalidate_except_fresh(m: &mut Machine, fresh_from: Option<crate::ids::ExprId>) {
+    invalidate_observations(m, fresh_from, true);
+}
+
+// A saved header is a stable identity. Re-evaluating a lookup or a
+// conversion after a write can produce a different String, so observations
+// of those expressions cannot use this rule.
+pub(crate) fn header_test(arena: &expr::Expressions, test: &Value) -> bool {
+    use expr::Expr;
+    let Value::Dynamic { id, .. } = test else { return false };
+    let Expr::EncodingIs { value: Value::Dynamic { id, .. }, .. } = &arena.nodes[id.0 as usize] else { return false };
+    matches!(arena.nodes[id.0 as usize], Expr::Snapshot { .. } | Expr::Parameter { .. }
+        | Expr::HashReadSlot { .. } | Expr::HandlerValue { .. } | Expr::NativeValue { .. })
+}
+
+pub(crate) fn invalidate_write(m: &mut Machine, retags: bool) {
+    invalidate_observations(m, None, retags);
+}
+
+fn invalidate_observations(m: &mut Machine, fresh_from: Option<crate::ids::ExprId>, retags: bool) {
     if !m.expressions.borrow().mutates_strings() {
         return;
     }
@@ -691,6 +713,7 @@ pub(crate) fn invalidate_except_fresh(m: &mut Machine, fresh_from: Option<crate:
     let writes = m.expressions.borrow().shared_string_writes;
     m.state.assumptions.retain(|test, _| {
         if crate::request_environment::is_text_fact(test) { return !writes; }
+        if !retags && header_test(&m.expressions.borrow(), test) { return true; }
         !matches!(test, Value::Record(name, _) if matches!(name.as_ref(), "observed-ascii" | "observed-string-tag" | crate::branch_facts::MEMBERSHIP | crate::regexp::NORMALIZED | crate::arrays::VALID_FIELDS))
             && !sensitive(test)
     });

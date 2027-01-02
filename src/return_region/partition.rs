@@ -122,7 +122,7 @@ pub(super) fn wire_edges(plan: &mut Plan, arena: &mut Expressions, exits: Exits,
             if second.iter().all(immediate) && exits.iter().all(|(_, row)| row == first || row == second) {
                 let test = arena.fresh(Expr::HandlerValue {
                     event, field: 0, encoding: None, modes: None, element: None,
-                    joined_string: false, shared_heap_read: false,
+                    non_ascii: None, joined_string: false, shared_heap_read: false,
                 }, Types::BOOL);
                 if let Value::Dynamic { id, .. } = &test { arena.return_choices.insert(*id); }
                 let row = first.iter().zip(second).map(|(yes, no)|
@@ -156,7 +156,7 @@ pub(super) fn wire_edges(plan: &mut Plan, arena: &mut Expressions, exits: Exits,
         let types = incoming.iter().fold(Types(0), |t, v| t.union(expr::types(v).unwrap()));
         let raw = arena.fresh(Expr::HandlerValue {
             event, field: wires.len() as u8, encoding: None, modes: None, element: None,
-            joined_string: false, shared_heap_read: false,
+            non_ascii: None, joined_string: false, shared_heap_read: false,
         }, types);
         let range = incoming.iter().filter_map(|v| arena.integer_interval(v, 64))
             .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))

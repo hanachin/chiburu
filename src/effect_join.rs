@@ -1067,6 +1067,7 @@ impl Boundary {
                     }
                 },
             };
+            crate::symbolic::join::retain_keys(arm, &mut m);
             if matches!(projection, Projection::Continuation(..)) && self.extended_joins.is_some()
                 && m.at_entry()
             {
@@ -1525,6 +1526,7 @@ impl Boundary {
                 return None;
             }
         }
+        crate::symbolic::join::retain_keys(m, &mut projected);
         Some(projected)
     }
 
@@ -2300,6 +2302,43 @@ mod tests {
             let Node::IteratorHash { action, next } = plan.get(edge) else { panic!("missing edge assignment") };
             assert_eq!(next, target);
             assert!(matches!(action.as_ref(), Action::HandlerValues { values, .. } if values == &row));
+        }
+    }
+
+    #[test]
+    fn joined_non_ascii_tag_excludes_only_permanently_ascii_alternatives() {
+        use crate::expr::Encoding;
+        for frozen in [true, false] {
+            let (entry, _) = dispatch_caller();
+            let mut arms = [entry.clone(), entry.clone()];
+            let mut arena = entry.expressions.borrow_mut();
+            arena.shared_string_writes = true;
+            arms[0].stack[0].registers[1] = arena.fresh(Expr::HashReadSlot {
+                event: 0, types: Types::BYTES, encoding: Some(Encoding::Utf8),
+                environment_string: false, owned_string: false,
+            }, Types::BYTES);
+            arms[1].stack[0].registers[1] = if frozen {
+                arena.fresh(Expr::Apply {
+                    op: expr::PureOp::ToString, args: vec![Value::Nil],
+                }, Types::BYTES)
+            } else {
+                arena.fresh(Expr::Parameter {
+                    encoding: Some(Encoding::Ascii), valid: true, pair: None, private_pair: false,
+                }, Types::BYTES)
+            };
+            arena.note_string_escape(&arms[1].stack[0].registers[1]);
+            drop(arena);
+            let sources = [&arms[0], &arms[1]];
+            let (joined, _, _) = crate::value_join::merge(&sources, &sources, 0, false).unwrap();
+            let value = &joined.stack[0].registers[1];
+            let mut arena = entry.expressions.borrow_mut();
+            assert_eq!(arena.encoding(value), None);
+            let tags = crate::heap_strings::expression_modes(&arena, value, 32);
+            assert!(tags.contains(Encoding::Ascii) && tags.contains(Encoding::Utf8));
+            assert!(!tags.contains(Encoding::Binary));
+            assert_eq!(arena.non_ascii_encoding(value), frozen.then_some(Encoding::Utf8));
+            arena.shared_string_retags = true;
+            assert_eq!(arena.non_ascii_encoding(value), None);
         }
     }
 

@@ -7,7 +7,7 @@ use crate::{
     ids::ExprId, instance_projection::{slot_presence, slot_value},
     machine::Machine, plan::{Node, Plan}, state::{Instance, State}, value::Value,
 };
-use std::{collections::{BTreeMap, BTreeSet}, rc::Rc};
+use std::{collections::{BTreeMap, BTreeSet, HashSet}, rc::Rc};
 
 type R<T> = Result<T, Failure>;
 
@@ -87,6 +87,168 @@ impl<'a> Transition<'a> {
     }
 }
 
+/// An empty key set is a valid loop input only when the complete body,
+/// including nested callbacks and called functions, cannot grow it.
+/// Unresolved calls and writes through possible aliases invalidate it.
+pub(crate) fn preserves_empty_tables(m: &Machine, plan: &Plan, first: usize) -> bool {
+    crate::hash_read_facts::Insertions::from_body(plan, first)
+        .and_then(|writes| writes.reachable(&m.recursive_methods.borrow().functions))
+        .is_some_and(|keys| keys.is_empty())
+}
+
+/// A freeze of a pre-existing, private string needs one stable reference
+/// before the first iteration. Capture its identity, never a frozen flag:
+/// the actual freeze stays at the original program point, possibly on no trip.
+pub(crate) fn freeze_inputs(plan: &Plan, first: usize) -> Vec<Value> {
+    let mut inputs = indexmap::IndexSet::new();
+    let arena = plan.expressions.borrow();
+    for node in &plan.nodes {
+        crate::string_mutability::visit_freezes(node, |value, event| {
+            let Value::Dynamic { id, types: Types::BYTES } = value else { return };
+            if (id.0 as usize) < first {
+                if event.is_some() { inputs.insert(value.clone()); }
+                return;
+            }
+            // A nested loop may already have captured the same reference.
+            // Move the capture out once per enclosing loop, stopping at
+            // the loop which actually creates the String.
+            if let expr::Expr::Snapshot { value: source, frozen: false, .. } = &arena.nodes[id.0 as usize] {
+                if matches!(source, Value::Dynamic { id, types: Types::BYTES } if (id.0 as usize) < first)
+                    && plan.nodes.iter().any(|node| matches!(node, Node::Exit(exit)
+                        if exit.state.aliases.get(source) == Some(value) && exit.state.escaped_bytes.contains(value)))
+                {
+                    inputs.insert(source.clone());
+                }
+            }
+        });
+    }
+    inputs.into_iter().collect()
+}
+
+pub(crate) fn bind_freeze_inputs(m: &mut Machine, values: Vec<Value>) -> R<Vec<crate::runtime_hashes::Action>> {
+    let mut before = Vec::new();
+    for value in values {
+        if m.resolve(&value) != value || crate::string_mutability::shared(m, &value) {
+            return Err("loop freeze input no longer names its original String".into());
+        }
+        let (pointer, action) = crate::predicate_values::snapshot(m, value.clone())?;
+        m.expressions.borrow_mut().note_string_escape(&pointer);
+        m.state.escaped_bytes.insert(pointer.clone());
+        m.state.aliases.insert(value, pointer);
+        before.push(action);
+    }
+    Ok(before)
+}
+
+/// Expression dependencies that can keep an iteration-local allocation
+/// observable after a return, exception or backedge.
+pub(crate) fn dependencies(arena: &expr::Expressions, values: &[Value]) -> HashSet<ExprId> {
+    dependencies_until(arena, values, |_, _| false)
+}
+
+fn dependencies_until(arena: &expr::Expressions, values: &[Value],
+    stop: impl Fn(&expr::Expr, Types) -> bool,
+) -> HashSet<ExprId> {
+    let mut seen = HashSet::new();
+    let mut pending = values.to_vec();
+    while let Some(value) = pending.pop() {
+        if let Value::Dynamic { id, types } = value {
+            let node = &arena.nodes[id.0 as usize];
+            if seen.insert(id) && !stop(node, types) {
+                node.visit_inputs(|value| pending.push(value.clone()));
+            }
+        }
+    }
+    seen
+}
+
+pub(crate) fn project_callback_freezes(entry: &State, exit: &mut State,
+    arena: &expr::Expressions, scope: Option<ExprId>, result: &Value,
+) {
+    if entry.frozen_bytes.ptr_eq(&exit.frozen_bytes) { return; }
+    // Keep the result itself live. Neither an immediate nor a newly
+    // extracted capture can expose the String header that supplied its
+    // bytes, even if the result depends on a frozen MatchData subject.
+    let live = crate::runtime_hashes::type_with_symbol(result).map(|_| {
+        let immediate = Types::INT.union(Types::BOOL).union(Types::NIL).union(Types::SYMBOL);
+        dependencies_until(arena, std::slice::from_ref(result), |node, types|
+            types.0 != 0 && types.subset(immediate) || matches!(node, expr::Expr::MatchCapture { .. }))
+    });
+    project_freezes(entry, exit, arena, scope, live.as_ref());
+}
+
+/// Project evidence, never the freeze operation itself. Intrinsic freeze
+/// facts follow the expression on every path, including the zero-trip path.
+/// An allocated copy belongs to the iteration only if no outgoing operand
+/// depends on it. A missing set of roots means unknown, not empty.
+pub(crate) fn project_freezes(entry: &State, exit: &mut State, arena: &expr::Expressions,
+    scope: Option<ExprId>, live: Option<&HashSet<ExprId>>,
+) {
+    if entry.frozen_bytes.ptr_eq(&exit.frozen_bytes) { return; }
+    exit.frozen_bytes.retain(|value| {
+        if entry.frozen_bytes.contains(value) { return true; }
+        let Value::Dynamic { id, .. } = value else { return true };
+        // Materialized saved strings have a separate identity check.
+        if arena.saved_strings.contains(id) { return true; }
+        if matches!(arena.nodes[id.0 as usize], expr::Expr::ClassName { .. })
+            || arena.frozen_strings.contains(id) && matches!(arena.nodes[id.0 as usize],
+                expr::Expr::Encoded { value: Value::Bytes(_), .. } | expr::Expr::HandlerValue { .. })
+        {
+            return false;
+        }
+        !scope.zip(live).is_some_and(|(scope, live)| !live.contains(id) && private_copy(arena, value, scope))
+    });
+}
+
+pub(crate) fn private_copy(arena: &expr::Expressions, value: &Value, scope: ExprId) -> bool {
+    use expr::{Expr, PureOp};
+    let Value::Dynamic { id, .. } = value else { return false };
+    if arena.saved_strings.contains(id) { return false; }
+    // An interned encoding annotation has no scope of its own. The
+    // allocation that supplies its bytes must belong to this iteration.
+    if let Expr::Encoded { value, request_input: false, .. } = &arena.nodes[id.0 as usize] {
+        return private_copy(arena, value, scope);
+    }
+    if arena.scopes.get(id) != Some(&scope) { return false; }
+    match &arena.nodes[id.0 as usize] {
+        // Captures and repetition allocate a new String on every visit,
+        // including when the repetition count is one.
+        Expr::Copy { .. } | Expr::MatchCapture { .. }
+        | Expr::Apply { op: PureOp::StringRepeat, .. }
+        | Expr::HashReadSlot { owned_string: true, .. } => true,
+        Expr::Snapshot { value, .. } | Expr::KnownBytes { value, .. } => private_copy(arena, value, scope),
+        _ => false,
+    }
+}
+
+/// A live Symbol can select both the conversion and the destination of a
+/// later store. Keep its proven spelling in the projected state. Comparing
+/// those states partitions the exits by key until the last use. The key
+/// itself remains a runtime value, so its identity and lookup order survive.
+pub(crate) fn retain_keys(edge: &Machine, projected: &mut Machine) {
+    if edge.state.assumptions.is_empty() || edge.state.assumptions.ptr_eq(&projected.state.assumptions) { return; }
+    // The current frame has been pruned at the join. In a suspended
+    // caller, use the registers read after the pending send. Its result
+    // will replace the destination, so the old receiver is not an input.
+    let top = projected.stack.len().saturating_sub(1);
+    for (depth, frame) in projected.stack.iter().enumerate().rev() {
+        let mut live = None;
+        for (register, key) in frame.registers.iter().enumerate() {
+            if !matches!(key, Value::Dynamic { types: Types::SYMBOL, .. }) { continue; }
+            if depth != top {
+                if projected.stack[depth + 1].destination == Some(register) { continue; }
+                let mask = live.get_or_insert_with(|| edge.register_liveness(frame));
+                if mask.as_ref().and_then(|l| l.after.get(frame.pc)).is_some_and(|bits| !bits.bit(register as u64)) {
+                    continue;
+                }
+            }
+            let Some((test, truth, _)) = crate::branch_facts::symbol_proof(edge, key) else { continue };
+            if projected.state.assumptions.get(test) == Some(&Value::Bool(truth)) { continue; }
+            projected.state.assume(test.clone(), truth);
+        }
+    }
+}
+
 pub(crate) fn forward(first: &Machine, other: &Machine) -> bool {
     first.same_forward_continuation(other) && Transition::new(&first.state, &other.state).unchanged()
 }
@@ -153,6 +315,99 @@ pub(crate) struct Domain {
     pub(crate) types: Types,
     pub(crate) modes: Modes,
     pub(crate) shape: Option<live::Shape>,
+    pub(crate) collection: Option<crate::heap_regions::Domains>,
+}
+
+// Carry an existing header only. If another store already published a
+// dense value, all of its aliases must use that same header at the latch.
+// Element types grow by union, write permissions shrink by intersection.
+pub(crate) fn collection_operand(m: &Machine, state: &State, value: &Value)
+    -> Option<(Value, crate::heap_regions::Domains)>
+{
+    let pointer = match state.resolve_alias(value) {
+        Value::Local(id) => state.runtime_arrays.get(id).or_else(|| state.runtime_hashes.get(id))?,
+        Value::Saved(id) => m.shared_saved_collections.get(id)?,
+        other => other,
+    };
+    let ty = expr::types(pointer)?;
+    let optional = ty == Types::ARRAY.union(Types::NIL);
+    if !(matches!(ty, Types::ARRAY | Types::HASH) || optional && state.array_contents.is_empty())
+        || !crate::runtime_hashes::collection_origin(m, pointer) { return None; }
+    let arena = m.expressions.borrow();
+    let pointer = if ty == Types::ARRAY && !state.array_contents.is_empty() {
+        state.array_contents.check_read(&arena, pointer).ok()?;
+        state.array_contents.read(&arena, pointer)
+    } else { pointer };
+    let regions = arena.heap_regions(pointer)?;
+    if *regions != crate::heap_regions::Regions::wide(regions.whole)
+        || ty.contains(Types::ARRAY) && !regions.whole.scalar_array()
+        || optional && regions.whole.writes(Types::ARRAY) != Types(0)
+        || ty == Types::HASH && regions.whole.values(ty).is_none() { return None; }
+    Some((pointer.clone(), regions.whole))
+}
+
+/// A recursive body can borrow the current view of an initialized Array.
+/// Only its RubyState identity and read/write bounds cross the boundary.
+/// Reconstruct the view in each proof, never carry a caller's allocation
+/// event into another function. Other aliases still go through check_read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SavedArrays(BTreeMap<u64, Borrowed>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Borrowed {
+    domain: crate::heap_regions::Domains,
+    writes: Types,
+    // Number arguments by source binding, not by expression id. A formal
+    // can receive a saved Array, a separate allocation, or an unknown alias.
+    parameters: Vec<(usize, crate::array_contents::Relation)>,
+}
+
+impl SavedArrays {
+    pub(crate) fn capture(m: &Machine, args: &[Value]) -> Option<Self> {
+        let mut saved = BTreeMap::new();
+        for key in m.state.array_contents.headers() {
+            let arena = m.expressions.borrow();
+            let expr::Expr::SavedArray(id) = arena.nodes[key.0 as usize] else { return None };
+            let base = m.shared_saved_collections.get(&id)?;
+            if crate::array_contents::identity(&arena, base) != Some(key) { return None; }
+            let (_, domain) = collection_operand(m, &m.state, base)?;
+            let parameters = args.iter().enumerate().filter_map(|(i, arg)|
+                Some((i, m.state.array_contents.relation(&arena, key, arg)?))).collect();
+            let writes = m.state.array_contents.writes(&arena, key);
+            saved.insert(id, Borrowed { domain, writes, parameters });
+        }
+        Some(Self(saved))
+    }
+
+    pub(crate) fn bind(&self, m: &mut Machine, formals: &[ExprId]) -> R<()> {
+        for (&id, input) in &self.0 {
+            let base = m.shared_saved_collections.get(&id).ok_or("missing borrowed Array")?;
+            let header = crate::array_contents::Header::resolve(m, base, base)?;
+            let view = crate::host_each::in_place::version(m, header.event, input.domain, &[])?;
+            let mut parameters = BTreeMap::new();
+            for &(index, relation) in &input.parameters {
+                parameters.insert(*formals.get(index).ok_or("missing borrowed Array parameter")?, relation);
+            }
+            header.bind(&mut m.state, view, input.writes, parameters);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restored(&self, m: &Machine) -> bool {
+        let contents = &m.state.array_contents;
+        if contents.is_empty() { return self.is_empty(); }
+        let arena = m.expressions.borrow();
+        self.0.len() == contents.headers().count() && contents.headers().all(|key| {
+            let expr::Expr::SavedArray(id) = arena.nodes[key.0 as usize] else { return false };
+            let Some(input) = self.0.get(&id) else { return false };
+            let Some(base) = m.shared_saved_collections.get(&id) else { return false };
+            crate::array_contents::identity(&arena, base) == Some(key)
+                && contents.writes(&arena, key) == input.writes
+                && collection_operand(m, &m.state, base).is_some_and(|(_, domain)| domain == input.domain)
+        })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool { self.0.is_empty() }
 }
 
 // A virtual field has a stable owner, but neither its payload nor its
@@ -170,6 +425,9 @@ pub(crate) struct Changes {
     pub(crate) slots: BTreeMap<Location, Field>,
     pub(crate) collections: BTreeMap<u64, Types>,
     pub(crate) key_domains: BTreeMap<u64, Types>,
+    // Inner Array or Hash references need their own read and write bounds.
+    // A failed join is sticky so the last exit cannot determine the layout.
+    pub(crate) nested_collectors: Collectors,
     pub(crate) records: BTreeMap<u64, Option<BTreeMap<Vec<u8>, Types>>>,
     pub(crate) trees: BTreeMap<u64, crate::arrays::objects::tree::Schema>,
 }
@@ -308,7 +566,7 @@ impl Changes {
                         let field = self.slots.entry(Location::Buffer(*id)).or_insert_with(|| Field {
                             initial: key.clone(),
                             presence: None,
-                            domain: Domain { types: Types::BYTES, modes: expression_modes(&arena, key, 32), shape: None },
+                            domain: Domain { types: Types::BYTES, modes: expression_modes(&arena, key, 32), shape: None, collection: None },
                         });
                         field.domain.modes = field.domain.modes.union(
                             expression_modes(&arena, exit.state.resolve_alias(key), 32));
@@ -367,10 +625,16 @@ impl Changes {
                         // against this proposal, including intermediate ones.
                         if before.kind == "Hash" && before.pairs.is_empty() {
                             let domain = self.key_domains.entry(*id).or_insert(Types(0));
-                            for (key, _) in &after.pairs {
-                                if let Some(kind) = crate::runtime_hashes::type_with_symbol(key) {
-                                    *domain = domain.union(kind);
-                                }
+                            for (key, value) in &after.pairs {
+                                let Some(kind) = crate::runtime_hashes::type_with_symbol(key) else { continue };
+                                *domain = domain.union(kind);
+                                if kind != Types::SYMBOL { continue; }
+                                let Some(ty) = expr::types(value).filter(|t| t.contains(Types::ARRAY.union(Types::HASH))) else { continue };
+                                let shape = crate::runtime_hashes::collector_contract(m, kind, ty, value);
+                                self.nested_collectors.entry(*id).and_modify(|old| {
+                                    *old = old.as_ref().zip(shape.as_ref())
+                                        .and_then(|(a, b)| a.combine_collectors(b)).map(Box::new);
+                                }).or_insert_with(|| shape.map(Box::new));
                             }
                         } else if !before.pairs.is_empty() {
                             let record = self.records.entry(*id).or_insert_with(|| Some(BTreeMap::new()));
@@ -444,16 +708,32 @@ impl Changes {
             }
         }
         let new = slot_value(new);
-        if let (Some(a), Some(b)) = (expr::types(&initial), expr::types(new)) {
+        if let Some((next, incoming)) = collection_operand(m, exit, new) {
+            // A conditional binding also has to preserve its presence on zero trips.
+            let types = expr::types(&next).unwrap();
+            let (initial, collection) = match collection_operand(m, &m.state, &initial) {
+                Some((pointer, old)) if expr::types(&pointer) == Some(types) => (pointer, old.carried(incoming)),
+                None if initial == Value::Nil && types == Types::ARRAY.union(Types::NIL) => (initial, incoming),
+                None if matches!(initial, Value::Saved(_) | Value::Local(_)) => (initial, incoming),
+                _ => return,
+            };
+            let field = self.slots.entry(location).or_insert_with(|| Field {
+                domain: Domain { types, modes: Modes::EMPTY, shape: None, collection: Some(collection) },
+                initial, presence: (presence != Value::Bool(true)).then_some(presence),
+            });
+            if let Some(old) = field.domain.collection { field.domain.collection = Some(old.carried(collection)); }
+            return;
+        }
+        if let (Some(a), Some(b)) = (crate::runtime_hashes::type_with_symbol(&initial), crate::runtime_hashes::type_with_symbol(new)) {
             let domain = a.union(b);
-            if domain.subset(Types::OPTIONAL_BYTES.union(Types::BOOL).union(Types::INT))
+            if domain.subset(Types::SYMBOL.union(Types::NIL)) || domain.subset(Types::OPTIONAL_BYTES.union(Types::BOOL).union(Types::INT))
                 || domain.subset(Types::INSTANCE.union(Types::NIL))
             {
                 let arena = m.expressions.borrow();
                 let shape = live::shape(&arena, &initial).or_else(|| live::shape(&arena, new));
                 let field = self.slots.entry(location).or_insert_with(|| Field {
                     domain: Domain {
-                        types: a, shape, modes: expression_modes(&arena, &initial, 32),
+                        types: a, shape, collection: None, modes: expression_modes(&arena, &initial, 32),
                     },
                     initial,
                     presence: (presence != Value::Bool(true)).then_some(presence),
@@ -479,7 +759,9 @@ impl Changes {
                 _ => return None,
             }
             (field.presence.is_none()
-                && field.domain.types.subset(Types::INT.union(Types::BOOL).union(Types::OPTIONAL_BYTES)))
+                && (field.domain.types.subset(Types::INT.union(Types::BOOL).union(Types::OPTIONAL_BYTES))
+                    || field.domain.types.subset(Types::SYMBOL.union(Types::NIL))
+                    || field.domain.collection.is_some()))
                 .then(|| location.clone())
         })
     }
@@ -551,6 +833,124 @@ pub(crate) fn require_collector(known: &mut Collectors, id: u64, contract: Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn freeze_projection_preserves_inputs_and_only_discharges_unobservable_copies() {
+        let mut arena = expr::Expressions::default();
+        let caller = arena.fresh_copy(Value::text("caller"));
+        let scope = ExprId(1);
+        arena.scope = Some(scope);
+        let temporary = arena.fresh_copy(Value::text("private"));
+        let carried = arena.fresh_copy(Value::text("result"));
+        let result = arena.fresh_copy(carried.clone());
+        let name = arena.intern(expr::Expr::ClassName {
+            class: "Example".into(), display: "Example".into(),
+        }, Types::BYTES);
+        let mut entry = State::default();
+        entry.frozen_bytes.insert(Value::text("already frozen"));
+        let mut exit = entry.clone();
+        for value in [&name, &temporary, &carried, &caller] {
+            exit.frozen_bytes.insert(value.clone());
+        }
+        let mut projected = exit.clone();
+        project_callback_freezes(&entry, &mut projected, &arena, Some(scope), &result);
+        assert!(projected.frozen_bytes.contains(&caller));
+        assert!(projected.frozen_bytes.contains(&carried));
+        assert!(!projected.frozen_bytes.contains(&temporary));
+        assert!(!projected.frozen_bytes.contains(&name));
+        let mut literal = exit.clone();
+        project_callback_freezes(&entry, &mut literal, &arena, Some(scope), &Value::Symbol("done".into()));
+        assert!(!literal.frozen_bytes.contains(&temporary));
+        assert!(literal.frozen_bytes.contains(&caller));
+        assert_eq!(Transition::new(&entry, &projected).differences(), ["frozen strings"]);
+        projected.frozen_bytes.remove(&caller);
+        projected.frozen_bytes.remove(&carried);
+        assert!(Transition::new(&entry, &projected).unchanged());
+
+        let mut unknown = exit.clone();
+        project_freezes(&entry, &mut unknown, &arena, Some(scope), None);
+        assert!(unknown.frozen_bytes.contains(&temporary));
+        assert!(exit.frozen_bytes.contains(&name));
+    }
+
+    #[test]
+    fn recursive_inputs_rebind_saved_headers_by_identity_and_check_both_bounds() {
+        use crate::{array_contents::Header, expr::Expr, heap_regions::Regions};
+
+        let world = crate::world::World::new(serde_json::json!({
+            "classes": {}, "methods": {}, "ireps": [], "objects": []
+        })).unwrap();
+        let mut m = Machine::new(world).unwrap();
+        let base = m.expressions.borrow_mut().intern(Expr::SavedArray(7), Types::ARRAY);
+        Rc::make_mut(&mut m.shared_saved_collections).insert(7, base.clone());
+        let header = Header::resolve(&m, &base, &base).unwrap();
+        let mut domain = Regions::writable_array(Types::SYMBOL.union(Types::NIL)).whole;
+        let changed = crate::host_each::in_place::version(&m, header.event, domain, &[]).unwrap();
+        header.install(&mut m.state, changed.clone());
+        let inputs = SavedArrays::capture(&m, &[]).unwrap();
+        let mut child = m.clone();
+        child.state = State::default();
+        assert_ne!(SavedArrays::capture(&child, &[]).unwrap(), inputs);
+        inputs.bind(&mut child, &[]).unwrap();
+        let current = collection_operand(&child, &child.state, &Value::Saved(7)).unwrap();
+        assert_ne!(current.0, changed);
+        assert_eq!(current.1, domain);
+        assert_eq!(SavedArrays::capture(&child, &[]).unwrap(), inputs);
+
+        domain.levels[0].array_writes = 0;
+        let narrower = crate::host_each::in_place::version(&child, header.event, domain, &[]).unwrap();
+        header.install(&mut child.state, narrower);
+        assert_ne!(SavedArrays::capture(&child, &[]).unwrap(), inputs);
+        assert_eq!(SavedArrays::capture(&m, &[]).unwrap(), inputs);
+        Rc::make_mut(&mut child.shared_saved_collections).remove(&7);
+        assert!(SavedArrays::capture(&child, &[]).is_none());
+        assert!(inputs.bind(&mut child, &[]).is_err());
+    }
+
+    #[test]
+    fn recursive_array_bindings_distinguish_alias_separation_and_uncertainty() {
+        use crate::{array_contents::Header, expr::Expr, heap_regions::Regions};
+
+        let world = crate::world::World::new(serde_json::json!({
+            "classes": {}, "methods": {}, "ireps": [], "objects": []
+        })).unwrap();
+        let mut m = Machine::new(world).unwrap();
+        let make_parameter = || m.expressions.borrow_mut().fresh(Expr::HeapParameter { values: Types::INT }, Types::ARRAY);
+        let base = m.expressions.borrow_mut().intern(Expr::SavedArray(9), Types::ARRAY);
+        let fresh = {
+            let mut arena = m.expressions.borrow_mut();
+            let event = arena.nodes.len() as u32;
+            arena.fresh(Expr::CollectionSlot { event, values: Some(Types::INT) }, Types::ARRAY)
+        };
+        Rc::make_mut(&mut m.shared_saved_collections).insert(9, base.clone());
+        let header = Header::resolve(&m, &base, &base).unwrap();
+        let domain = Regions::writable_array(Types::SYMBOL).whole;
+        let current = crate::host_each::in_place::version(&m, header.event, domain, &[]).unwrap();
+        header.install(&mut m.state, current);
+        let args = [base.clone(), fresh.clone(), make_parameter()];
+        let inputs = SavedArrays::capture(&m, &args).unwrap();
+        let swapped = [fresh, base, args[2].clone()];
+        assert_ne!(SavedArrays::capture(&m, &swapped).unwrap(), inputs);
+
+        let formals = [make_parameter(), make_parameter(), make_parameter()];
+        let ids = formals.each_ref().map(|v| match v { Value::Dynamic { id, .. } => *id, _ => unreachable!() });
+        let mut child = m.clone();
+        child.state = State::default();
+        inputs.bind(&mut child, &ids).unwrap();
+        let arena = child.expressions.borrow();
+        let contents = &child.state.array_contents;
+        assert!(contents.check_read(&arena, &formals[0]).is_ok());
+        assert_eq!(arena.heap_regions(contents.read(&arena, &formals[0])).unwrap().whole, domain);
+        assert!(contents.check_read(&arena, &formals[1]).is_ok());
+        assert_eq!(contents.read(&arena, &formals[1]), &formals[1]);
+        assert!(contents.check_read(&arena, &formals[2]).is_err());
+        // Reading through the uncertain alias still fails. Writing a value
+        // accepted by the current header does not require a read.
+        assert!(crate::array_contents::check_append(&child, &formals[2], &[Value::Symbol("x".into())]).is_ok());
+        assert!(crate::array_contents::check_append(&child, &formals[2], &[Value::Nil]).is_err());
+        assert_eq!(SavedArrays::capture(&child, &formals).unwrap(), inputs);
+        assert!(inputs.restored(&child));
+    }
 
     #[test]
     fn fields_do_not_hide_identity_alias_or_presence_changes() {

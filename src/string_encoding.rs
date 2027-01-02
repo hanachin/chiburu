@@ -49,7 +49,12 @@ pub(crate) fn scoped_slice(
     if expr::types(receiver) != Some(Types::BYTES) || m.world.request_dispatch_changed
         || m.world.request_constants_changed || m.expressions.borrow().shared_string_retags
     { return Ok(None); }
-    let Some(original) = m.expressions.borrow().encoding(receiver) else { return Ok(None) };
+    let known = m.expressions.borrow().encoding(receiver);
+    let original = known.or_else(|| [Encoding::Utf8, Encoding::Ascii].into_iter().find(|&mode| {
+        let test = is_encoding(m, receiver, mode);
+        crate::branch_facts::known(m, &test) == Some(true)
+    }));
+    let Some(original) = original else { return Ok(None) };
     if original == Encoding::Binary { return Ok(None); }
     let literal = m.expressions.borrow().literal_bytes(target);
     if target_mode(m, target) != Some(Encoding::Binary)
@@ -560,7 +565,7 @@ mod tests {
             let mut arena = machine.expressions.borrow_mut();
             arena.shared_string_retags = true;
             arena.fresh(Expr::HandlerValue {
-                event: 0, field: 0, joined_string: false, shared_heap_read: true,
+                event: 0, field: 0, non_ascii: None, joined_string: false, shared_heap_read: true,
                 encoding: Some(Encoding::Utf8), modes: None, element: None,
             }, Types::BYTES)
         };

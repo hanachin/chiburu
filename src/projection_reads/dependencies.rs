@@ -37,7 +37,7 @@ pub(crate) fn stable_dispatch(m: &Machine) -> bool {
 // immutable evidence about its contents permits using it as an input again.
 pub(crate) fn available(m: &Machine, value: &Value) -> bool {
     !m.state.forbidden_saved_reads.contains(value)
-        && !matches!(value, Value::Saved(id) if m.shared_saved_arrays.contains_key(id))
+        && !matches!(value, Value::Saved(id) if m.shared_saved_collections.contains_key(id))
         && (!m.state.aliases.contains_key(value) || matches!(value, Value::Saved(id)
             if m.saved_unchanged(*id) && match m.resolve(value) {
                 Value::Local(local) => !m.state.runtime_arrays.contains_key(&local)

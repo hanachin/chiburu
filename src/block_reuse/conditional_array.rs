@@ -138,7 +138,7 @@ pub(crate) fn join(m: &mut Machine, test: &Value, stop: Option<usize>) -> Option
     let event = arena.nodes.len() as u32;
     let binding = arena.fresh(Expr::HandlerValue {
         event, field: 0, encoding, modes: None, element: Some(element),
-        joined_string: false, shared_heap_read: true,
+        non_ascii: None, joined_string: false, shared_heap_read: true,
     }, expr::types(&selected)?);
     drop(arena);
     probe.state = probe.state.update(&tuple, |object| object.data[index] = binding).ok()?;

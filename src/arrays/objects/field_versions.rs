@@ -32,6 +32,9 @@ impl Definition {
 pub(crate) struct Versions {
     rows: HashMap<(ExprId, FieldKey), Definition>,
     tags: HashMap<(ExprId, FieldKey), std::rc::Rc<str>>,
+    // Fresh Array header on exit from its producer, then the current
+    // element on entry to a checked iterator. Never key by class layout.
+    variants: HashMap<ExprId, std::rc::Rc<super::tree::Variants>>,
     // Entries here describe a particular header, not all the rows that
     // share its class layout. A possible edit kills these facts.
     members: HashMap<(ExprId, FieldKey), (ExprId, Value)>,
@@ -42,7 +45,7 @@ fn fresh(arena: &Expressions, id: ExprId) -> bool {
 }
 
 impl Versions {
-    pub(crate) fn is_empty(&self) -> bool { self.rows.is_empty() && self.tags.is_empty() && self.members.is_empty() }
+    pub(crate) fn is_empty(&self) -> bool { self.rows.is_empty() && self.tags.is_empty() && self.members.is_empty() && self.variants.is_empty() }
 
     pub(crate) fn tag(&self, row: &Value, class: &str, name: &str) -> Option<&str> {
         self.tags.get(&(row_id(row)?, FieldKey::ivar(class, name))).map(AsRef::as_ref)
@@ -78,6 +81,8 @@ impl Versions {
             *self = Self::default();
             return;
         };
+        // A store through an alias can affect the tag or its payload.
+        self.variants.clear();
         // A write to the parent cannot change a child made by a
         // different allocation instruction. Loaded aliases still kill it.
         self.members.retain(|(_, field), (producer, _)| {
@@ -153,6 +158,26 @@ impl Versions {
         row_id(row).is_some_and(|id| self.rows.get(&(id, key.clone())).is_some_and(|d| d.source == Some(source)))
     }
 
+    pub(super) fn constrain_payload(&mut self, row: &Value, key: &FieldKey, types: Types, modes: Modes) {
+        self.constrain(row, key, types);
+        if let Some(def) = row_id(row).and_then(|id| self.rows.get_mut(&(id, key.clone()))) {
+            if !def.types.contains(Types::BYTES) {
+                def.modes = Modes::EMPTY;
+            } else if def.types.subset(types) && modes.singleton().is_some() {
+                def.modes = modes;
+            }
+        }
+    }
+
+    pub(crate) fn constrain(&mut self, row: &Value, key: &FieldKey, types: Types) {
+        let Some(id) = row_id(row) else { return };
+        let def = self.rows.entry((id, key.clone())).or_insert(Definition {
+            source: None, types, modes: Modes::ALL,
+        });
+        let possible = Types(def.types.0 & types.0);
+        if possible.0 != 0 { def.types = possible; }
+    }
+
     pub(crate) fn remember_load(&mut self, row: &Value, key: &FieldKey, source: ExprId, types: Types) {
         let Some(id) = row_id(row) else { return };
         self.rows.insert((id, key.clone()), Definition {
@@ -192,6 +217,9 @@ impl Versions {
                 result.rows.insert((id, field.clone()), *def);
             }
         }
+        if let Some(cases) = self.header(arena, array).and_then(|header| self.variants.get(&header)) {
+            result.variants.insert(id, cases.clone());
+        }
         // A single producer filling a fresh array can establish a much
         // narrower payload than the union of all rows in the layout.
         // Transfer types, never the producer's per-iteration addresses.
@@ -224,7 +252,14 @@ impl Versions {
         }
     }
 
-    pub(crate) fn forget_members(&mut self) { self.members.clear(); }
+    pub(super) fn variants(&self, row: &Value) -> Option<&super::tree::Variants> {
+        self.variants.get(&row_id(row)?).map(AsRef::as_ref)
+    }
+
+    pub(crate) fn forget_members(&mut self) {
+        self.members.clear();
+        self.variants.clear();
+    }
 
     // One append instruction, executed at most once per trip, allocates
     // the row it stores. With an empty input, every visited element came
@@ -290,6 +325,7 @@ impl Versions {
     }
 
     pub(crate) fn install(&mut self, other: &Self) {
+        self.variants.extend(other.variants.iter().map(|(id, cases)| (*id, cases.clone())));
         self.members.extend(other.members.iter().map(|(key, tag)| (key.clone(), tag.clone())));
         self.tags.extend(other.tags.iter().map(|(key, tag)| (key.clone(), tag.clone())));
         self.rows.extend(other.rows.iter().map(|(key, def)| (key.clone(), *def)));
@@ -305,6 +341,9 @@ impl Versions {
     }
 
     pub(crate) fn intersect(&mut self, other: &Self) {
+        if !self.variants.ptr_eq(&other.variants) {
+            self.variants.retain(|id, cases| other.variants.get(id) == Some(cases));
+        }
         if !self.members.ptr_eq(&other.members) {
             self.members.retain(|key, symbol| other.members.get(key) == Some(symbol));
         }
@@ -514,6 +553,17 @@ pub(crate) fn summarize(
     }
     let mut exits = vec![Versions::default(); count];
     let mut latch = Versions::default();
+    // Only the exits can use a completed producer's tag/payload pairs.
+    // A caller-provided Array or a write through an alias would introduce
+    // other definitions. In those cases keep the wider storage contract.
+    if !exits.is_empty() {
+        for owner in columns.iter().map(|c| c.owner).collect::<std::collections::BTreeSet<_>>() {
+            if let Some(cases) = super::tree::Variants::produced(arena, owner, body) {
+                let cases = std::rc::Rc::new(cases);
+                for exit in &mut exits { exit.variants.insert(owner, cases.clone()); }
+            }
+        }
+    }
     for column in columns { column.summarize(arena, body, &mut latch, &mut exits); }
     (latch, exits)
 }

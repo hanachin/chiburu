@@ -23,10 +23,10 @@ fn empty_plain_array(world: &crate::world::World, id: u64) -> bool {
 // Array#freeze is shallow. A mutable String may be constructed at the
 // entry point only if that slot is the unique owner in the initial image.
 // The Array itself may have any number of references, including constants.
-fn array_seed(m: &Machine, id: u64) -> Option<(Vec<Value>, Types)> {
+fn array_seed(m: &Machine, id: u64) -> Option<(expr::ArraySeed, Types)> {
     let world = &m.world;
     let array = world.objects.get(&id)?;
-    if array["kind"] != "Array" || array["frozen"] != true || !array["singleton_class"].is_null()
+    if array["kind"] != "Array" || !array["frozen"].is_boolean() || !array["singleton_class"].is_null()
         || array.get("class").is_some_and(|s| s != "Array")
         || !array["ivars"].is_null() && !array["ivars"].as_object().is_some_and(|v| v.is_empty())
     { return None; }
@@ -62,32 +62,120 @@ fn array_seed(m: &Machine, id: u64) -> Option<(Vec<Value>, Types)> {
         || world.records.values().any(|v| records::reaches(v, &owned))
         || world.objects.iter().any(|(&other, v)| other != id && records::reaches(v, &owned)))
     { return None; }
-    Some((values, types))
+    let seed = if array["frozen"] == true {
+        expr::ArraySeed::Frozen(values)
+    } else {
+        expr::ArraySeed::Mutable { items: values }
+    };
+    Some((seed, types))
 }
 
 /// A native allocation of initialized storage would give aliases in other
 /// activations a different header. Restart with a request-owned header at
 /// every use of that snapshot ID, including uses before the first escape.
 pub(crate) fn require_shared_array(m: &Machine, value: &Value) -> Result<(), Failure> {
-    let Value::Local(id) = value else { return Ok(()) };
-    if m.state.heap.get(id).is_some_and(|object| object.kind == "Array") {
-        for (saved, alias) in m.state.aliases.iter() {
-            if alias != value { continue; }
-            let Value::Saved(id) = saved else { continue };
-            crate::load_hints::inputs::array_policy();
-            if m.native_admission.borrow().shared_saved_arrays_disabled { continue; }
-            // Discovery runs during Ruby execution. Only an unchanged
-            // graph may request a seed. Binding then rechecks ownership
-            // on the fresh image before the first Ruby call.
-            if empty_plain_array(&m.world, *id) || m.world.dispatch_unchanged() && array_seed(m, *id).is_some() {
-                return Err(Failure::NeedSharedSavedArray(*id));
-            }
+    require_array_header(m, value, false)
+}
+
+// A mutable prefix can already have a local header and a new element
+// contract after an in-place walk. Keep that representation until an
+// actual zero-trip input needs an address shared with the initial image.
+fn require_array_header(m: &Machine, value: &Value, initial: bool) -> Result<(), Failure> {
+    let saved = match value {
+        Value::Saved(id) if initial => *id,
+        Value::Local(id) if m.state.heap.get(id).is_some_and(|object| object.kind == "Array") => {
+            let Some(id) = m.state.aliases.iter().find_map(|(k, v)| match k {
+                Value::Saved(id) if v == value => Some(*id),
+                _ => None,
+            }) else { return Ok(()) };
+            id
         }
+        _ => return Ok(()),
+    };
+    crate::load_hints::inputs::array_policy();
+    if !m.native_admission.borrow().shared_saved_arrays_disabled
+        && (empty_plain_array(&m.world, saved)
+            || (initial || m.world.objects.get(&saved).is_some_and(|o| o["frozen"] == true))
+                && m.world.dispatch_unchanged() && array_seed(m, saved).is_some())
+    {
+        return Err(Failure::NeedSharedSavedArray(saved));
     }
     Ok(())
 }
 
-pub(crate) fn bind_shared_arrays(m: &mut Machine, ids: &BTreeSet<u64>) -> Result<(), Failure> {
+fn empty_plain_hash(world: &crate::world::World, id: u64) -> bool {
+    world.objects.get(&id).is_some_and(|o| {
+        o["kind"] == "Hash" && o["frozen"] == false && o["singleton_class"].is_null()
+            && o.get("class").is_none_or(|name| name == "Hash")
+            && o["default"].is_null() && o["default_proc"].is_null()
+            && o["compare_by_identity"] != true && o["ruby2_keywords_hash"] != true
+            && (o["ivars"].is_null() || o["ivars"].as_object().is_some_and(|v| v.is_empty()))
+            && o["entries"].as_array().is_some_and(Vec::is_empty)
+    })
+}
+
+pub(crate) fn require_initial_collection(m: &Machine, value: &Value, types: Types) -> Result<(), Failure> {
+    if types == Types::ARRAY {
+        return require_array_header(m, value, true);
+    }
+    let saved = match value {
+        Value::Saved(id) => Some(*id),
+        // A previous trip may have added entries. Initial emptiness is
+        // a property of the saved object, not of this local version.
+        Value::Local(id) if m.state.heap.get(id).is_some_and(|object| object.kind == "Hash")
+            && !m.state.frozen.contains(id) =>
+            m.state.aliases.iter().find_map(|(k, v)| match k {
+                Value::Saved(id) if v == value => Some(*id),
+                _ => None,
+            }),
+        _ => None,
+    };
+    if let Some(id) = saved.filter(|&id| empty_plain_hash(&m.world, id) && m.world.dispatch_unchanged()) {
+        return Err(Failure::NeedSharedSavedHash(id, Box::new(crate::runtime_hashes::snapshot::Layout::Empty)));
+    }
+    Ok(())
+}
+
+// All headers required by one join are known before allocating its
+// operands. Publish the complete demand in one restart. Each header
+// still goes through the ordinary snapshot and dispatch checks.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Headers {
+    arrays: BTreeSet<u64>,
+    hashes: BTreeSet<u64>,
+}
+
+impl Headers {
+    pub(crate) fn require<'a>(m: &Machine, fields: impl Iterator<Item = &'a crate::symbolic::join::Field>)
+        -> Result<(), Failure>
+    {
+        let mut headers = Self::default();
+        for field in fields.filter(|f| f.domain.collection.is_some()) {
+            match require_initial_collection(m, &field.initial, field.domain.types) {
+                Err(Failure::NeedSharedSavedArray(id)) => { headers.arrays.insert(id); }
+                Err(Failure::NeedSharedSavedHash(id, layout))
+                    if matches!(*layout, crate::runtime_hashes::snapshot::Layout::Empty) =>
+                { headers.hashes.insert(id); }
+                other => other?,
+            }
+        }
+        if headers.arrays.is_empty() && headers.hashes.is_empty() { return Ok(()); }
+        Err(Failure::NeedSharedSavedCollections(Box::new(headers)))
+    }
+
+    pub(crate) fn install(&self, pass: &mut crate::native_admission::Pass) -> bool {
+        let count = pass.shared_saved_arrays.len() + pass.shared_saved_hashes.len();
+        pass.shared_saved_arrays.extend(&self.arrays);
+        let hashes = pass.shared_saved_hashes.len();
+        for &id in &self.hashes {
+            pass.shared_saved_hashes.entry(id).or_insert(crate::runtime_hashes::snapshot::Layout::Empty);
+        }
+        if pass.shared_saved_hashes.len() != hashes { pass.revision += 1; }
+        pass.shared_saved_arrays.len() + pass.shared_saved_hashes.len() != count
+    }
+}
+
+pub(crate) fn bind_shared_collections(m: &mut Machine, ids: &BTreeSet<u64>) -> Result<(), Failure> {
     let mut bindings = std::collections::BTreeMap::new();
     for &id in ids {
         let array = m.expressions.borrow_mut().intern(expr::Expr::SavedArray(id), Types::ARRAY);
@@ -95,22 +183,35 @@ pub(crate) fn bind_shared_arrays(m: &mut Machine, ids: &BTreeSet<u64>) -> Result
             m.array_facts.set_shape(&array, crate::array_facts::Shape::default());
             crate::heap_regions::Regions::shared_scalar_array()
         } else {
-            if !m.expressions.borrow().shared_collection_freeze {
+            let (seed, types) = array_seed(m, id).ok_or("saved Array has an unrepresented initial alias")?;
+            let frozen = seed.frozen();
+            if frozen && !m.expressions.borrow().shared_collection_freeze {
                 return Err(Failure::NeedSharedCollectionFreeze);
             }
-            let (items, types) = array_seed(m, id).ok_or("saved Array has an unrepresented initial alias")?;
             if types.contains(Types::BYTES) {
                 crate::heap_strings::store_unfrozen(m, crate::heap_strings::Slot::Array, Some(Encoding::Utf8));
             }
-            m.expressions.borrow_mut().saved_array_seeds.insert(id, items);
+            m.expressions.borrow_mut().saved_array_seeds.insert(id, seed);
             let mut regions = crate::heap_regions::Regions::writable_array(types);
-            regions.whole.levels[0].array_writes = 0;
+            if frozen { regions.whole.levels[0].array_writes = 0; }
             regions
         };
         m.expressions.borrow_mut().set_heap_regions(&array, regions);
         bindings.insert(id, array);
     }
-    m.shared_saved_arrays = Rc::new(bindings);
+    // A snapshot object can appear under multiple constants or fields.
+    // Allocate one header per RubyState, including when a loop runs zero times.
+    for (&id, layout) in &m.native_admission.borrow().shared_saved_hashes {
+        if !matches!(layout, crate::runtime_hashes::snapshot::Layout::Empty) { continue; }
+        if !empty_plain_hash(&m.world, id) { return Err("saved Hash is no longer empty".into()); }
+        let hash = m.expressions.borrow_mut().intern(expr::Expr::SavedHash(expr::HashPartition::Whole(id)), Types::HASH);
+        m.expressions.borrow_mut().set_heap_regions(&hash, crate::heap_regions::Regions::writable_hash(Types::OPTIONAL_BYTES));
+        // This is a fact at RubyState creation, not a property of the
+        // shared header. Aliases and backedges can add keys later.
+        m.iterator_hash_reads.set_bound(hash.clone(), Default::default());
+        bindings.insert(id, hash);
+    }
+    m.shared_saved_collections = Rc::new(bindings);
     Ok(())
 }
 
@@ -441,7 +542,8 @@ impl Machine {
         // Check the key methods on all possible probes below.
         let scalar = Types::OPTIONAL_BYTES.union(Types::BOOL).union(Types::INT).union(Types::SYMBOL);
         let dynamic_table = matches!(probe, Value::Dynamic { types, .. }
-            if types.subset(Types::OPTIONAL_BYTES) || types.contains(Types::BYTES) && types.subset(scalar))
+            if types.subset(Types::OPTIONAL_BYTES)
+                || types.contains(Types::BYTES) && types.subset(scalar.union(Types::INSTANCE)))
             && (hash["default"].is_boolean() || hash["default"].is_null());
         if hash["kind"] != "Hash"
             || hash.get("class").is_some_and(|class| class != "Hash")
@@ -496,6 +598,21 @@ impl Machine {
                 (self.string_membership(&probe, keys, default), true, true)
             }
         };
+        // A represented row can share a field with a String. The
+        // String index rejects non-String tags before loading any bytes.
+        // It is safe to take that miss only for ordinary identity keys:
+        // a user-defined hash or equality method could have effects.
+        if dynamic_table && expr::types(&probe).is_some_and(|t| t.contains(Types::INSTANCE)) {
+            let Ok(owner) = crate::arrays::objects::live::class(self, &probe) else { return Ok(None) };
+            for selector in ["hash", "eql?"] {
+                if self.world.lookup(&owner, selector, false, true, false, None)?
+                    != self.world.lookup("Object", selector, false, true, false, None)?
+                    || self.contracts.as_mut().unwrap().intrinsic(&mut self.world, &owner, selector, false).is_err()
+                {
+                    return Ok(None);
+                }
+            }
+        }
         let contracts = self.contracts.as_mut().unwrap();
         if contracts.intrinsic(&mut self.world, "Hash", "[]", implicit).is_err()
             || miss && contracts.intrinsic(&mut self.world, "Hash", "default", false).is_err()
@@ -790,6 +907,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_empty_plain_hashes_can_share_a_whole_snapshot_header() {
+        use crate::runtime_hashes::snapshot::Layout;
+        let world = crate::world::World::new(serde_json::json!({
+            "classes": {}, "methods": {}, "ireps": [], "objects": [
+                {"id": 1, "kind": "Hash", "frozen": false, "entries": []},
+                {"id": 2, "kind": "Hash", "frozen": false, "entries": []},
+                {"id": 3, "kind": "Hash", "frozen": true, "entries": []},
+                {"id": 4, "kind": "Hash", "frozen": false, "entries": [[null, null]]},
+                {"id": 5, "kind": "Hash", "frozen": false, "entries": [], "default": true},
+                {"id": 6, "kind": "Hash", "frozen": false, "entries": [], "compare_by_identity": true},
+                {"id": 7, "kind": "Hash", "frozen": false, "entries": [], "default_proc": {"ref": 8}}
+            ]
+        })).unwrap();
+        let mut caller = Machine::new(world).unwrap();
+        caller.world.cache_analysis();
+        for id in 3..=7 {
+            assert!(!empty_plain_hash(&caller.world, id));
+        }
+        for id in [1, 2] {
+            let Err(Failure::NeedSharedSavedHash(owner, layout)) =
+                require_initial_collection(&caller, &Value::Saved(id), Types::HASH) else { panic!("missing header") };
+            assert_eq!(id, owner);
+            assert_eq!(*layout, Layout::Empty);
+        }
+        use crate::symbolic::join::{Domain, Field};
+        let fields = [1, 1, 2, 3].map(|id| Field {
+            initial: Value::Saved(id), presence: None,
+            domain: Domain { types: Types::HASH, modes: crate::heap_strings::Modes::EMPTY,
+                shape: None, collection: Some(Default::default()) },
+        });
+        let Err(Failure::NeedSharedSavedCollections(headers)) = Headers::require(&caller, fields.iter())
+            else { panic!("missing combined header demand") };
+        assert_eq!(headers.hashes, BTreeSet::from([1, 2]));
+        assert!(headers.install(&mut caller.native_admission.borrow_mut()));
+        assert!(!headers.install(&mut caller.native_admission.borrow_mut()));
+        bind_shared_collections(&mut caller, &BTreeSet::new()).unwrap();
+        let mut callee = caller.clone();
+        callee.state = Default::default();
+        let hash = caller.materialize(&Value::Saved(1)).unwrap();
+        assert_eq!(expr::types(&hash), Some(Types::HASH));
+        assert_eq!(hash, callee.materialize(&Value::Saved(1)).unwrap());
+        assert_ne!(hash, callee.materialize(&Value::Saved(2)).unwrap());
+    }
+
+    #[test]
     fn escaped_snapshot_array_has_one_header_across_activations() {
         let world = crate::world::World::new(serde_json::json!({
             "classes": {}, "methods": {}, "ireps": [], "objects": [
@@ -809,7 +971,7 @@ mod tests {
         }
 
         let mut caller = Machine::new(world).unwrap();
-        bind_shared_arrays(&mut caller, &BTreeSet::from([1, 2])).unwrap();
+        bind_shared_collections(&mut caller, &BTreeSet::from([1, 2])).unwrap();
         let mut callee = caller.clone();
         callee.state = Default::default();
         let caller_array = caller.materialize(&Value::Saved(1)).unwrap();
@@ -849,6 +1011,43 @@ mod tests {
     }
 
     #[test]
+    fn initial_elements_are_independent_of_array_freeze_and_write_bounds() {
+        let world = crate::world::World::new(serde_json::json!({
+            "classes": {"Array":{"id":1}}, "methods": {}, "ireps": [],
+            "objects":[
+                {"id":10,"kind":"Array","frozen":false,"elements":[true,false]},
+                {"id":11,"kind":"Array","frozen":true,"elements":[true,false]}
+            ]
+        })).unwrap();
+        let mut caller = Machine::new(world).unwrap();
+        caller.world.cache_analysis();
+        let initialized = Value::Saved(10);
+        let mut local_owner = caller.clone();
+        let local = local_owner.materialize(&initialized).unwrap();
+        assert!(require_shared_array(&local_owner, &local).is_ok());
+        assert!(matches!(require_initial_collection(&local_owner, &local, Types::ARRAY),
+            Err(Failure::NeedSharedSavedArray(10))));
+        assert!(matches!(require_initial_collection(&caller, &initialized, Types::ARRAY),
+            Err(Failure::NeedSharedSavedArray(10))));
+        bind_shared_collections(&mut caller, &BTreeSet::from([10])).unwrap();
+        let mutable = caller.resolve(&initialized);
+        caller.expressions.borrow_mut().shared_collection_freeze = true;
+        bind_shared_collections(&mut caller, &BTreeSet::from([10, 11])).unwrap();
+        let frozen = caller.resolve(&Value::Saved(11));
+        let arena = caller.expressions.borrow();
+        let seeds = &arena.saved_array_seeds;
+        assert_eq!(seeds[&10].items(), seeds[&11].items());
+        assert!(!seeds[&10].frozen());
+        assert!(seeds[&11].frozen());
+        assert_eq!(arena.heap_regions(&mutable).unwrap().whole.writes(Types::ARRAY), Types::BOOL);
+        assert_eq!(arena.heap_regions(&frozen).unwrap().whole.writes(Types::ARRAY), Types(0));
+        for seed in seeds.values() {
+            let encoded = serde_json::to_vec(seed).unwrap();
+            assert_eq!(&serde_json::from_slice::<expr::ArraySeed>(&encoded).unwrap(), seed);
+        }
+    }
+
+    #[test]
     fn frozen_array_seeds_preserve_the_identity_of_each_mutable_element() {
         let mut image = serde_json::json!({
             "classes": {"String":{"id":1},"Array":{"id":2}}, "methods": {}, "ireps": [],
@@ -866,13 +1065,14 @@ mod tests {
         assert!(matches!(require_shared_array(&first, &local), Err(Failure::NeedSharedSavedArray(10))));
         let mut caller = machine(image.clone());
         caller.expressions.borrow_mut().shared_collection_freeze = true;
-        bind_shared_arrays(&mut caller, &BTreeSet::from([10])).unwrap();
+        bind_shared_collections(&mut caller, &BTreeSet::from([10])).unwrap();
         let mut callee = caller.clone();
         callee.state = Default::default();
         let header = caller.resolve(&saved);
         assert_eq!(callee.resolve(&saved), header);
         let arena = caller.expressions.borrow();
-        assert_eq!(arena.saved_array_seeds[&10].len(), 2);
+        assert_eq!(arena.saved_array_seeds[&10].items().len(), 2);
+        assert!(arena.saved_array_seeds[&10].frozen());
         assert_eq!(arena.heap_regions(&header).unwrap().whole.writes(Types::ARRAY), Types(0));
         image["objects"][0]["elements"][1]["ref"] = 11.into();
         assert!(array_seed(&machine(image.clone()), 10).is_none());
@@ -923,6 +1123,31 @@ mod tests {
         assert!(!m.state.aliases.contains_key(&Value::Saved(10)));
         m.state.forbidden_saved_reads.insert(Value::Saved(11));
         assert_eq!(m.saved_hash_lookup(&Value::Saved(10), &key, false).unwrap(), None);
+    }
+
+    #[test]
+    fn a_string_index_only_rejects_rows_with_checked_key_methods() {
+        let world = crate::world::World::new(serde_json::json!({
+            "classes": {"String":{"id":1},"Hash":{"id":2},"Object":{"id":3},"Symbol":{"id":4},
+                "NilClass":{"id":5},"Item":{"id":6,"superclass":"Object"}},
+            "methods": {}, "ireps": [], "objects": [
+                {"id":10,"kind":"Hash","entries":[[{"ref":11},true]],"default":false},
+                {"id":11,"kind":"String","frozen":true,"bytes":"6162"}
+            ]
+        })).unwrap();
+        let mut m = Machine::new(world.clone()).unwrap();
+        m.contracts = Some(crate::admission::Contracts::new(world));
+        let types = Types::OPTIONAL_BYTES.union(Types::SYMBOL).union(Types::INSTANCE);
+        let key = m.expressions.borrow_mut().fresh(expr::Expr::HashReadSlot {
+            event: 0, types, encoding: None, environment_string: false, owned_string: false,
+        }, types);
+        let get = |m: &mut Machine| m.saved_hash_lookup(&Value::Saved(10), &key, false).unwrap();
+        assert_eq!(get(&mut m), None);
+        let rows = m.expressions.borrow_mut().fresh(expr::Expr::TextParameter(0), Types::ARRAY);
+        crate::arrays::objects::live::indexed_row(&m, &rows, &key, "Item", []);
+        assert_eq!(expr::types(&get(&mut m).unwrap()), Some(Types::BOOL));
+        m.state.forbidden_saved_reads.insert(Value::Saved(10));
+        assert_eq!(get(&mut m), None);
     }
 
     #[test]

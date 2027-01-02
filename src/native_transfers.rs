@@ -37,9 +37,17 @@ pub(crate) fn has_target(machine: &Machine, tag: &str) -> bool {
     )) || machine.native_frame.as_ref().is_some_and(|frame| frame.transfer_targets.tags.contains(tag))
 }
 
+// Lexical returns occupy a separate status, disjoint from every Ruby Symbol.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum Exit {
+    Tag(Rc<str>),
+    Home,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Throws {
-    tags: BTreeMap<Rc<str>, Payload>,
+    tags: BTreeMap<Exit, Payload>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,7 +62,7 @@ pub(crate) struct Payload {
 }
 
 impl Throws {
-    pub(crate) fn observe(&mut self, tag: Rc<str>, payload: Payload) {
+    pub(crate) fn observe(&mut self, tag: Exit, payload: Payload) {
         self.tags.entry(tag).and_modify(|old| {
             if payload.types.contains(Types::BYTES) {
                 if !old.types.contains(Types::BYTES) {
@@ -85,15 +93,20 @@ impl Throws {
         }).or_insert(payload);
     }
 
-    pub(crate) fn cases(&self) -> impl Iterator<Item = (&Rc<str>, &Payload)> {
+    pub(crate) fn cases(&self) -> impl Iterator<Item = (&Exit, &Payload)> {
         self.tags.iter()
     }
 }
 
+pub(crate) fn exit(transfer: &Value) -> Option<Exit> {
+    let Value::Transfer { kind, target, .. } = transfer else { return None };
+    match (kind.as_ref(), target.as_ref()) {
+        ("throw", Value::Symbol(tag)) => Some(Exit::Tag(tag.clone())),
+        ("lexical_return", Value::Nil) => Some(Exit::Home),
+        _ => None,
+    }
+}
+
 pub(crate) fn known_throw(transfer: &Value) -> bool {
-    matches!(
-        transfer,
-        Value::Transfer { kind, target, .. }
-            if kind.as_ref() == "throw" && matches!(target.as_ref(), Value::Symbol(_))
-    )
+    exit(transfer).is_some()
 }

@@ -7,12 +7,21 @@ use crate::{builtins::Failure, heap_regions::Regions, machine::Machine,
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Request {
     Hash(Box<Regions>),
+    ObjectIndex(crate::ids::ExprId),
     FrozenArray(u64),
 }
 
 pub(crate) fn request(m: &Machine, target: &Value, contract: &Regions) -> Option<Failure> {
-    let formal = &m.native_frame.as_ref()?.projection.as_ref()?.0;
     if !contract.symbol_collector() { return None; }
+    storage(m, target, Request::Hash(Box::new(contract.clone())))
+}
+
+pub(crate) fn object_index(m: &Machine, target: &Value, rows: crate::ids::ExprId) -> Option<Failure> {
+    storage(m, target, Request::ObjectIndex(rows))
+}
+
+fn storage(m: &Machine, target: &Value, request: Request) -> Option<Failure> {
+    let formal = &m.native_frame.as_ref()?.projection.as_ref()?.0;
     let path = if let Some(object) = formal.object(target) {
         if object.argument.is_some() || object.frozen || !object.exact_collection { return None; }
         object.path.clone()
@@ -29,7 +38,7 @@ pub(crate) fn request(m: &Machine, target: &Value, contract: &Regions) -> Option
     if path.is_empty() { return None; }
     Some(Failure::NeedProjection(Demand {
         record: formal.record, function: formal.function, argument: None, path, writable: true,
-        dictionary: false, storage: Some(Request::Hash(Box::new(contract.clone()))), domain: None,
+        dictionary: false, storage: Some(request), domain: None,
         token: formal.token.clone(), following: vec![], reader: None, siblings: Default::default(),
     }))
 }
@@ -39,6 +48,21 @@ pub(crate) fn prepare(m: &mut Machine, receiver: &Value, demand: Demand, pending
 {
     let contract = match demand.storage {
         Some(Request::Hash(contract)) => contract,
+        Some(Request::ObjectIndex(rows)) => {
+            // Rebase the path, never the callee's local object number.
+            let mut target = receiver;
+            for name in &demand.path {
+                target = field_value(m.state.object(target)?, name).ok_or("projected index owner is missing")?;
+            }
+            if let Some(outer) = object_index(m, target, rows) { return Err(outer); }
+            let id = target.local()?;
+            if m.source_loop.as_ref().map(|stop| stop.first_local).or(m.suspended_loop)
+                .is_some_and(|first| id < first)
+            {
+                return Err(Failure::NeedLoopInputs(vec![crate::source_while::Input::ObjectIndex { id, rows }]));
+            }
+            return Err("object index needs its allocating loop".into());
+        }
         Some(Request::FrozenArray(saved)) => {
             if !frozen.insert(saved) { return Err("unresolved frozen Array parameter".into()); }
             return Ok(());

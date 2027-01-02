@@ -129,7 +129,7 @@ impl Join<'_> {
 
         let mut arena = self.arrivals[0].expressions.borrow_mut();
         let mut slot = |field, types, encoding, modes, element| {
-            arena.fresh(Expr::HandlerValue { event: self.event, field, joined_string: false, shared_heap_read: false, encoding, modes, element }, types)
+            arena.fresh(Expr::HandlerValue { event: self.event, field, non_ascii: None, joined_string: false, shared_heap_read: false, encoding, modes, element }, types)
         };
         let status = slot(base, Types::INT, None, None, None);
         let trace = slot(base + 2, Types::ARRAY, None, None, Some((Types::BYTES, Some(Encoding::Utf8))));

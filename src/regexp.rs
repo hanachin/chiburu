@@ -314,7 +314,9 @@ pub(crate) fn native_test(
 // The byte and text matchers use the same reply shape. A captureless
 // proof is checked against the span count before Ruby can observe a match.
 fn captureless_pattern(bytes: &[u8], flags: i64, finite: bool, shape: Option<&crate::regexp_metadata::Metadata>) -> bool {
-    crate::regexp_binary_dotstar::profile(bytes, flags).is_some()
+    // Even when a pattern uses syntax outside the metadata reader,
+    // no capturing group can start without an opening parenthesis.
+    !bytes.contains(&b'(') || crate::regexp_binary_dotstar::profile(bytes, flags).is_some()
         || finite || bytes.is_ascii() && !bytes.contains(&b'#')
             && shape.and_then(|shape| shape.capture_bodies.as_ref()).is_some_and(|bodies| bodies.is_empty())
 }
@@ -1337,6 +1339,10 @@ pub(crate) fn match_capture(
             Value::Nil
         }
     } else {
+        // A non-nil span list came from a successful search. Group zero
+        // always participates, even for a zero-width match. Numbered
+        // subgroups can still be absent and local arrays were handled above.
+        let whole_match = indices.as_slice() == [0] && expr::types(&spans) == Some(Types::ARRAY);
         // The prefix capture scanner emits both spans on a successful
         // match. Keep that proof after the caller has ruled out a miss.
         let mandatory_prefix = matches!(&spans, Value::Dynamic { id, types: Types::ARRAY }
@@ -1351,7 +1357,7 @@ pub(crate) fn match_capture(
                 allow_whole_negative: name == "__group",
                 alphabet: alphabet.map(Into::into),
             },
-            if mandatory_prefix { Types::BYTES } else { Types::OPTIONAL_BYTES },
+            if whole_match || mandatory_prefix { Types::BYTES } else { Types::OPTIONAL_BYTES },
         )
     };
     if let Some((source, flags, check)) = metadata {
@@ -1364,7 +1370,7 @@ pub(crate) fn match_capture(
 enum SubstitutionOutput {
     Block(Value),
     Aggregate(Value),
-    Text { result: Value, spans: Value },
+    Text { result: Value, spans: Value, removed: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -1388,7 +1394,7 @@ impl HostSubstitution {
         (match &self.output {
             SubstitutionOutput::Block(_) => false,
             SubstitutionOutput::Aggregate(value) => matches!(value, Value::Record(tag, _) if tag.as_ref() == "substitution"),
-            SubstitutionOutput::Text { .. } => true,
+            SubstitutionOutput::Text { removed, .. } => !removed,
         })
             && (!self.bang || ignores_result(m, dest) && !self.writes_shared_text(m))
     }
@@ -1404,7 +1410,7 @@ impl HostSubstitution {
     }
 
     pub(crate) fn capture_error(&self, m: &mut Machine, error: &mut Value) -> Result<(), Failure> {
-        if self.first_match {
+        if self.first_match && !matches!(self.output, SubstitutionOutput::Text { removed: true, .. }) {
             capture_substitution_error(m, error, self.bang, false)
         } else {
             crate::backtrace_values::capture(m, error)
@@ -1467,7 +1473,7 @@ impl HostSubstitution {
                 return Ok(actions);
             }
             SubstitutionOutput::Aggregate(value) => value.clone(),
-            SubstitutionOutput::Text { result, spans } => {
+            SubstitutionOutput::Text { result, spans, removed } => {
                 let discard = self.bang && ignores_result(m, destination);
                 let missed = m.resolve(&self.test).nil_known() == Some(true);
                 let shared = !missed && self.writes_shared_text(m);
@@ -1496,7 +1502,14 @@ impl HostSubstitution {
                 };
                 m.reload()?;
                 let frame = m.stack.last_mut().ok_or("substitution continuation")?;
-                frame.registers[destination] = if discard { Value::Nil } else { value };
+                frame.registers[destination] = if discard { Value::Nil } else if *removed && !missed {
+                    // slice! returns its own string from the pre-edit subject,
+                    // including an empty string on a zero-width match.
+                    m.expressions.borrow_mut().fresh(Expr::MatchCapture {
+                        subject, spans: spans.clone(), indices: vec![0],
+                        allow_whole_negative: false, alphabet: None,
+                    }, Types::BYTES)
+                } else { value };
                 frame.pc += 1;
                 return Ok(actions);
             }
@@ -1987,12 +2000,15 @@ fn byte_compatible_pattern(mut pattern: &[u8], flags: i64) -> bool {
         match byte {
             b'\\' => {
                 let Some((&escape, tail)) = pattern.split_first() else { return false };
+                // Each high byte maps to a private-use, non-word character.
+                // With folding and Unicode properties excluded, \b and \B
+                // therefore see exactly the ASCII word transitions.
                 // One mapped character represents exactly one input byte.
                 // Backreferences compare those characters for equality.
                 // In a class a single octal digit still denotes ASCII.
                 // Longer escapes may instead spell a non-ASCII byte.
                 let digit = matches!(escape, b'1'..=b'9') && !tail.first().is_some_and(u8::is_ascii_digit);
-                if escape.is_ascii_alphanumeric() && !digit && !b"nrtfvdswDSWAZz".contains(&escape) {
+                if escape.is_ascii_alphanumeric() && !digit && !b"nrtfvdswDSWAZzbB".contains(&escape) {
                     return false;
                 }
                 pattern = tail;
@@ -2010,6 +2026,22 @@ fn byte_compatible_pattern(mut pattern: &[u8], flags: i64) -> bool {
     true
 }
 
+// A template consisting of a single capture needs no second search or
+// replacement parser. MatchData and the splice use the same checked spans.
+// Named groups disable numbered references in Ruby replacement strings.
+fn template_capture(text: &[u8], pattern: &Value, flags: &Value) -> Option<Vec<i64>> {
+    if matches!(text, br"\0" | br"\&") { return Some(vec![0]); }
+    let Value::Bytes(source) = pattern else { return None };
+    let mut shape = crate::regexp_metadata::parse(source, flags.small().ok()?)?;
+    if let [b'\\', digit @ b'1'..=b'9'] = text {
+        return Some(if shape.groups.is_empty() { vec![i64::from(*digit - b'0')] } else { vec![] });
+    }
+    let name = text.strip_prefix(br"\k<")?.strip_suffix(b">")?;
+    let mut indices = shape.groups.shift_remove(name)?;
+    indices.reverse();
+    Some(indices)
+}
+
 /// A single Host operation scans the original subject. Ruby owns the
 /// mutation, the nil result on a miss, and the lexical backreference.
 pub(crate) fn replace_text(
@@ -2017,15 +2049,23 @@ pub(crate) fn replace_text(
     implicit: bool, destination: usize,
 ) -> Result<Option<Step>, Failure> {
     let callback = matches!(block, Value::Block { .. }) && matches!(name, "sub" | "sub!") && args.len() == 1;
-    if !matches!(name, "gsub" | "gsub!" | "sub" | "sub!") || (*block != Value::Nil && !callback)
+    let removed = name == "slice!" && expr::types(receiver) == Some(Types::BYTES) && match args {
+        [regexp @ (Value::Local(_) | Value::Saved(_))] => m.world.owner(regexp, &m.state)? == "Regexp",
+        [regexp @ Value::Dynamic { types: Types::INSTANCE, .. }] =>
+            crate::arrays::objects::live::class(m, regexp).is_ok_and(|name| name == "Regexp"),
+        _ => false,
+    };
+    if !(removed || matches!(name, "gsub" | "gsub!" | "sub" | "sub!")) || (*block != Value::Nil && !callback)
         || expr::types(receiver) != Some(Types::BYTES)
     { return Ok(None); }
+    let empty = Value::text("");
     let (regexp, template) = match args {
+        [regexp] if removed => (regexp, Some(&empty)),
         [regexp] if callback => (regexp, None),
         [regexp, replacement] => (regexp, Some(replacement)),
         _ => return Ok(None),
     };
-    let first = matches!(name, "sub" | "sub!");
+    let first = removed || matches!(name, "sub" | "sub!");
     let encoding = if m.expressions.borrow().encoding(receiver) == Some(Encoding::Utf8)
         || crate::branch_facts::known(m, &crate::string_encoding::is_encoding(m, receiver, Encoding::Utf8)) == Some(true)
     {
@@ -2096,10 +2136,14 @@ pub(crate) fn replace_text(
         Err(_) if (first || encoding != Encoding::Utf8) && expr::types(&flags) == Some(Types::INT) => {}
         _ => return Ok(None),
     }
+    let mut capture = None;
     if let Some(replacement) = template {
         let Some((text, mode)) = m.expressions.borrow().literal_content(replacement) else { return Ok(None) };
         if !text.is_ascii() && (mode != Encoding::Utf8 || std::str::from_utf8(&text).is_err()) { return Ok(None); }
-        if first && encoding == Encoding::Utf8 && text.contains(&b'\\') { return Ok(None); }
+        if first && encoding == Encoding::Utf8 && text.contains(&b'\\') {
+            let Some(indices) = template_capture(&text, &pattern, &flags) else { return Ok(None) };
+            capture = Some(indices);
+        }
         // A bad name is a conditional IndexError (only raised on a hit).
         // Admit named templates only with a verified capture table.
         if text.windows(3).any(|token| token == br"\k<") {
@@ -2122,6 +2166,12 @@ pub(crate) fn replace_text(
         verify(m, "String", "__core_block_given", true)?;
     }
     verify_table_substitution(m, name, implicit)?;
+    if removed {
+        verify(m, "String", "[]", false)?;
+        verify(m, "String", "[]=", false)?;
+        verify(m, "String", "__core_string_mutable", true)?;
+        verify(m, "String", "__core_string_replace", true)?;
+    }
     let bang = name.ends_with('!');
     if bang && shared_receiver(m, receiver) {
         crate::string_mutability::check_for_content_change(m, receiver)?;
@@ -2131,7 +2181,7 @@ pub(crate) fn replace_text(
     if let Some(step) = crate::string_encoding::validate_bytes(m, receiver)? {
         return Ok(Some(step));
     }
-    if first && (encoding == Encoding::Utf8 || callback) {
+    if first && (encoding == Encoding::Utf8 || callback || removed) {
         // Search once and use the full capture vector for $~. The existing
         // first-substitution primitive splices bytes around capture zero.
         let search = if encoding == Encoding::Utf8 { "__wit_search" } else { "__wit_search_bytes" };
@@ -2156,8 +2206,21 @@ pub(crate) fn replace_text(
             value: call.result.clone(), captureless: false, capture_origin, capture_alphabets: None,
         }, Types::ARRAY.union(Types::NIL));
         let output = if let Some(replacement) = template {
-            let result = first_text(&mut arena, receiver, spans.clone(), replacement.clone(), encoding);
-            SubstitutionOutput::Text { result, spans: spans.clone() }
+            let replacement = match capture {
+                None => replacement.clone(),
+                Some(indices) if indices.is_empty() => Value::text(""),
+                Some(indices) => {
+                    let group = arena.fresh(Expr::MatchCapture {
+                        subject: receiver.clone(), spans: spans.clone(), indices,
+                        allow_whole_negative: false, alphabet: None,
+                    }, Types::OPTIONAL_BYTES);
+                    // Unmatched and out-of-range captures contribute zero bytes.
+                    let absent = arena.apply(PureOp::IsNil, vec![group.clone()], Types::BOOL);
+                    arena.select(absent, Value::text(""), group)?
+                }
+            };
+            let result = first_text(&mut arena, receiver, spans.clone(), replacement, encoding);
+            SubstitutionOutput::Text { result, spans: spans.clone(), removed }
         } else {
             SubstitutionOutput::Block(block.clone())
         };
@@ -2194,7 +2257,7 @@ pub(crate) fn replace_text(
     call.result = result.clone();
     call.substitution = Some(Box::new(HostSubstitution {
         test: spans.clone(), receiver: receiver.clone(), regexp: regexp.clone(), bang,
-        output: SubstitutionOutput::Text { result, spans },
+        output: SubstitutionOutput::Text { result, spans, removed: false },
         encoding, first_match: false,
     }));
     Ok(Some(Step::Host(call)))

@@ -2,7 +2,7 @@
 //! Callbacks can access represented collections and perform Host calls.
 use crate::{
     arrays::{
-        captured_array, iteration_formal, objects::live, project_caller, prune_private_frozen_copies,
+        captured_array, iteration_formal, objects::live, project_caller,
         returning,
     },
     builtins::Failure,
@@ -276,9 +276,15 @@ fn iterator_exception_fields(
                 let field = u8::try_from(captured.len()).map_err(|_| "iterator exception has too many arguments")?;
                 let encoding = arena.encoding(item);
                 let slot = arena.fresh(Expr::HandlerValue {
-                    event, field, encoding, modes: None, element: None, joined_string: false, shared_heap_read: false,
+                    event, field, encoding, modes: None, element: None, non_ascii: None, joined_string: false, shared_heap_read: false,
                 }, *types);
-                if source.frozen_bytes.contains(item) { state.frozen_bytes.insert(slot.clone()); }
+                // This fresh operand is assigned only on the exporting
+                // exception edge. Its frozen fact follows the operand
+                // and need not be carried by an enclosing iterator.
+                if source.frozen_bytes.contains(item) {
+                    if let Value::Dynamic { id, .. } = &slot { arena.frozen_strings.insert(*id); }
+                    state.frozen_bytes.insert(slot.clone());
+                }
                 if source.escaped_bytes.contains(item) { state.escaped_bytes.insert(slot.clone()); }
                 captured.push(item.clone());
                 Ok(slot)
@@ -555,6 +561,7 @@ enum Input {
     Shared,
     YieldPairs,
     Indexed,
+    IndexedLocal,
 }
 
 // Host producers return the successfully decoded prefix and a possible
@@ -709,6 +716,17 @@ pub(crate) fn indexed(
     let method = if mapping { "Array#map" } else { "Array#each" };
     analyze_loop_with_storage(m, array, block, None, types, None, false, result,
         method, destination, Input::Indexed, Default::default())
+}
+
+// A private scalar sequence uses a fixed length and packed elements.
+// Yield its index directly, keeping the same element facts as Array#each.
+pub(crate) fn indexed_local(
+    m: &mut Machine, array: Value, block: &Value, element: Types, encoding: Option<Encoding>,
+    valid: bool, destination: usize,
+) -> R<Step> {
+    verify(m, "Array", "each", false)?;
+    analyze_loop_with_storage(m, array.clone(), block, None, element, encoding, valid, array,
+        "Array#each", destination, Input::IndexedLocal, Default::default())
 }
 
 pub(crate) fn analyze_shared_array(
@@ -888,7 +906,8 @@ fn analyze_loop_with_storage(
     input: Input, mut carry: carry::Carry,
 ) -> R<Step> {
     let target = collector.as_ref().map(|(id, _)| *id);
-    let shared_array_input = input != Input::Local;
+    let shared_array_input = !matches!(input, Input::Local | Input::IndexedLocal);
+    let indexed = matches!(input, Input::Indexed | Input::IndexedLocal);
     let hash_input = matches!(method, "Hash#each" | "Hash#each_key" | "Hash#each_value");
     let reverse = shared_array_input && method == "Array#reverse_each";
     let map_in_place = matches!(method, "Array#map!" | "Array#collect!");
@@ -911,13 +930,13 @@ fn analyze_loop_with_storage(
     // A local sequence can have a fresh collector owned by this
     // invocation of the enclosing callback. Discover and verify its
     // loop-carried state separately just as for String block producers.
-    let local_each = input == Input::Local && method == "Array#each" && target.is_none();
+    let local_each = !shared_array_input && method == "Array#each" && target.is_none();
     let discover_collections = string_parts || local_each
         || input == Input::Shared && method == "Array#each" && input_type == Types::INSTANCE;
     let first_native_loop = m.array_callback_depth == 1
         && m.native_frame.as_ref().is_some_and(|frame| frame.environment || frame.value_producer);
     if m.array_callback_depth != 0 && !first_native_loop && !hash_input && !shared_array_input && !input_lines
-        && !(mapping && !block_map) && !discover_collections
+        && !(mapping && (!block_map || crate::array_edits::private_scalar(m, &array))) && !discover_collections
     {
         return Err("nested effectful Array iterator is not lowered".into());
     }
@@ -931,7 +950,7 @@ fn analyze_loop_with_storage(
         verify(m, owner, name, implicit)?;
     }
     let forwarded_input_block = input_lines && !matches!(block, Value::Block { .. });
-    let (rid, receiver) = if mapping && input != Input::Indexed {
+    let (rid, receiver) = if mapping && !indexed {
         let rid = m.world.snapshot["core_methods"][method].as_u64()
             .ok_or("canonical Method map iterator missing")?;
         (rid, array.clone())
@@ -956,14 +975,14 @@ fn analyze_loop_with_storage(
         Value::Block { frame, strict: false, .. }
             if hash_input || shared_array_input || input_type == Types::INSTANCE || method == "Array#each" => {
             m.state.object(&Value::Local(*frame))?.ivars.get("return_home")
-                .filter(|home| m.stack.iter().any(|frame| &frame.frame == *home))
+                .filter(|home| m.outer_homes.contains(home) || m.stack.iter().any(|frame| &frame.frame == *home))
                 .cloned()
         }
         _ => None,
     };
     // Nested map blocks share the core yield wrapper. Recursion is a
     // property of the user's block, not the wrapper's instruction sequence.
-    let body_id = match block { Value::Block { rid, .. } => *rid, _ => rid };
+    let body_id = crate::machine::iterator_body(block, rid);
     if m.iterator_blocks.contains(&body_id) && (!mapping || block_map) {
         return Err(format!("recursive {method} block {rid} needs a native call boundary").into());
     }
@@ -997,6 +1016,12 @@ fn analyze_loop_with_storage(
     for frame in &m.stack {
         if frame.entry.is_some() {
             child.suspended_methods.push((frame.record.id, m.world.owner(&frame.receiver, &m.state)?));
+        } else if matches!(frame.closure, Value::Block { .. }) {
+            // A Proc can also be the caller of a recursive traversal.
+            // Keep the existing inline path for unrepresented receivers.
+            if let Ok(owner) = m.world.owner(&frame.receiver, &m.state) {
+                child.suspended_methods.push((frame.record.id, owner));
+            }
         }
     }
     child.stack.clear();
@@ -1024,7 +1049,7 @@ fn analyze_loop_with_storage(
     child.iterator_return = None;
     child.capture_iterator_backtrace = true;
     child.iterator_append_target = target;
-    child.iterator_hash_reads.clear();
+    let mut empty_tables = child.iterator_hash_reads.enter_iteration();
     child.forget_array_reads();
     child.iterator_local_start = Some(child.state.next_id);
     child.hash_callback = hash_input;
@@ -1087,7 +1112,7 @@ fn analyze_loop_with_storage(
     if shared_array_input {
         let mut arena = m.expressions.borrow_mut();
         arena.inherit_heap_regions(&array, &argument);
-        heap_strings::annotate(&mut arena, &argument, Slot::Array);
+        heap_strings::annotate_element(&mut arena, &array, &argument);
     }
     child.iterator_hash_source = hash_input.then(|| (array.clone(), parameter));
     let contract = collector.as_ref().and_then(|(_, hint)| hint.as_deref());
@@ -1137,7 +1162,7 @@ fn analyze_loop_with_storage(
     if mapping && !block_map {
         if let Value::Dynamic { id, types } = &argument {
             if types.contains(Types::BYTES) {
-                heap_strings::annotate(&mut m.expressions.borrow_mut(), &argument, Slot::Array);
+                heap_strings::annotate_element(&mut m.expressions.borrow_mut(), &array, &argument);
                 m.expressions.borrow_mut().note_string_escape(&argument);
                 child.state.escaped_bytes.insert(argument.clone());
                 child.state.escaped_bytes.insert(Value::Dynamic { id: *id, types: Types::BYTES });
@@ -1164,11 +1189,11 @@ fn analyze_loop_with_storage(
             }
         }
         let snapshot = carry.enter(&mut child, &mut argument)?;
-        let wrapper = (mapping && input != Input::Indexed) || forwarded_input_block;
+        let wrapper = (mapping && !indexed) || forwarded_input_block;
         // A producer yielding k, v supplies two arguments even to a
         // single-argument block. Bind both reads at the start of the
         // iteration, as for destructuring a shared pair in Array#each.
-        let args = if input == Input::Indexed {
+        let args = if indexed {
             let index = m.expressions.borrow_mut().fresh(Expr::EachCursor { event: parameter, indexed: true }, Types::INT);
             vec![argument.clone(), index]
         } else if input == Input::YieldPairs {
@@ -1228,13 +1253,13 @@ fn analyze_loop_with_storage(
         // A shared array of scalars can still carry block-local writes.
         // In particular a nested iterator may publish its collector before
         // the first pass that discovers assignments to captured locals.
-        let retry = (carry.has_fields() || matches!(input_type, Types::INSTANCE | Types::ARRAY)
-            || discover_collections || input == Input::Shared && method == "Array#each")
-            .then(|| inputs.clone());
+        let replay_carry = carry.has_fields() || matches!(input_type, Types::INSTANCE | Types::ARRAY)
+            || discover_collections || input == Input::Shared && method == "Array#each";
+        let retry = (replay_carry || empty_tables).then(|| inputs.clone());
         let outer_scope = m.expressions.borrow_mut().scope.replace(parameter);
         let analysis = analyze(m, inputs.0, inputs.1, inputs.2, &carry);
         m.expressions.borrow_mut().scope = outer_scope;
-        let attempt = match analysis {
+        let mut attempt = match analysis {
             Err(Failure::NeedTreePromotion(root @ Value::Dynamic { id: owner, .. }, schema))
                 if !schema.linked() && carry.arrays.contains(&root)
                     && m.state.runtime_arrays.iter().any(|(id, rows)|
@@ -1252,6 +1277,23 @@ fn analyze_loop_with_storage(
                 inputs = retry.ok_or("collector widening requires replayable inputs")?;
                 continue;
             }
+            Err(Failure::NeedArrayPromotion(id, items))
+                if m.state.heap.get(&id).is_some_and(|object| object.kind == "Array"
+                    && object.class == "Array" && object.ivars.is_empty() && object.site.is_empty())
+                    && !m.state.runtime_arrays.contains_key(&id) && !m.state.frozen.contains(&id)
+                    && !m.state.escaped_arrays.contains(&id)
+                    && m.iterator_local_start.is_none_or(|start| id >= start)
+                    && m.source_loop.as_ref().is_none_or(|outer| id >= outer.first_local) =>
+            {
+                // A nested callback can discover the need for a header
+                // after some pushes. Lift the entry prefix at its owner,
+                // then replay all writes, including those before concat.
+                let mut changes = Changes::default();
+                changes.collections.insert(id, items);
+                carry.add_storage(changes.prepare(m)?);
+                return analyze_loop_with_storage(m, array, block, collector, input_type, encoding,
+                    valid, result, method, destination, input, carry);
+            }
             Err(Failure::NeedTreePromotion(Value::Local(id), schema))
                 if schema.linked() && m.state.heap.contains_key(&id)
                     && !m.state.runtime_arrays.contains_key(&id)
@@ -1267,6 +1309,20 @@ fn analyze_loop_with_storage(
             }
             result => result?,
         };
+        if empty_tables && !crate::symbolic::join::preserves_empty_tables(m, &attempt.0, first_expression) {
+            inputs = retry.ok_or("entry key bounds require replayable inputs")?;
+            inputs.0.iterator_hash_reads.forget_keys();
+            empty_tables = false;
+            continue;
+        }
+        let retry = retry.filter(|_| replay_carry);
+        let freeze = crate::symbolic::join::freeze_inputs(&attempt.0, first_expression);
+        if !freeze.is_empty() {
+            carry.add_inputs(crate::symbolic::join::bind_freeze_inputs(m, freeze)?);
+            return analyze_loop_with_storage(m, array, block, collector, input_type, encoding,
+                valid, result, method, destination, input, carry);
+        }
+        carry.publish_arrays(m, &attempt.1, &mut attempt.0, first_expression)?;
         // A lookup can succeed only after an earlier iteration inserts
         // the key. Recheck for additional collectors after installing
         // the primary Hash, even if the first trip could not reach them.
@@ -1356,6 +1412,7 @@ fn analyze_loop_with_storage(
         }
     }
     carry.check_integers(m, &entry, &plan)?;
+    carry.project_headers(m, &entry, &plan)?;
     let (hash_effects, array_effects) = crate::effect_properties::callback_writes(&plan.nodes);
     if (in_place.is_some() || filtered_copy || reverse) && array_effects {
         crate::effect_properties::check_array_writes(
@@ -1407,6 +1464,7 @@ fn analyze_loop_with_storage(
     let mut item_encoding = None;
     let mut item_pair: Option<PairShape> = None;
     let mut private_pairs = true;
+    let mut private_strings = true;
     let mut backref_changed = false;
     let writes_strings = m.expressions.borrow().mutates_strings()
         && crate::string_replace::nodes_may_write(&plan.nodes);
@@ -1470,16 +1528,13 @@ fn analyze_loop_with_storage(
                 if let Some(backref) = backref {
                     let old = entry.heap[&backref].ivars.get("backref");
                     let new = exit.state.heap[&backref].ivars.get("backref");
-                    // A previously unobservable $~ remains unknown after a match
-                    // in this lexical frame, even when MatchData was materialized.
-                    let unreadable = matches!(old, Some(Value::Record(tag, _))
-                        if tag.as_ref() == crate::regexp::BACKREF);
-                    let private_match = matches!(new, Some(Value::Local(id))
-                        if !entry.heap.contains_key(id) && exit.state.heap.get(id)
-                            .is_some_and(|object| object.class == "MatchData"));
-                    if old != new && (matches!(new, Some(Value::Record(tag, _)) if matches!(tag.as_ref(),
-                        crate::regexp::BACKREF | crate::regexp_split::PENDING)) ||
-                        unreadable && (private_match || new == Some(&Value::Nil) || new == Some(&crate::loop_backref::unknown())))
+                    // The callback was proved with an opaque incoming $~.
+                    // Every read must therefore follow a dominating write.
+                    // A changed binding becomes opaque again on exit, whether
+                    // it holds nil, a MatchData or a deferred match. Returned
+                    // values and all other aliases are still projected below.
+                    if old != new && matches!(old, Some(Value::Record(tag, _))
+                        if tag.as_ref() == crate::regexp::BACKREF)
                     {
                         let old = old.cloned().unwrap_or(Value::Nil);
                         exit.state = exit.state.write(&Value::Local(backref), "backref", old)?;
@@ -1545,32 +1600,10 @@ fn analyze_loop_with_storage(
                     Completion::Control(Value::Transfer { kind, value, .. })
                         if kind.as_ref() == "break"
                             && crate::return_region::frozen_result(&arena, value, &exit.state));
-                // Integer and nil port results cannot carry a String identity.
-                // Regexp captures may depend on a private frozen subject copy.
-                let identity_result = if block_map
-                    && expr::types(item_value).is_some_and(|types| types.subset(Types::INT.union(Types::NIL)))
-                {
-                    match &exit.completion {
-                        Completion::Return(_) => &Value::Nil,
-                        Completion::Raise(Value::Error { message, .. }) => message,
-                        _ => item_value,
-                    }
-                } else {
-                    item_value
+                let identity_result = match &exit.completion {
+                    Completion::Raise(Value::Error { message, .. }) if block_map => message.as_ref(),
+                    _ => item_value,
                 };
-                prune_private_frozen_copies(
-                    &mut exit.state,
-                    &entry,
-                    identity_result,
-                    &arena,
-                    Some(parameter),
-                );
-                if hash || hash_effects || array_effects {
-                    // Class names have one request-wide identity. The Hash
-                    // writer already rejects storing frozen String values.
-                    exit.state.frozen_bytes.retain(|value| entry.frozen_bytes.contains(value)
-                        || !matches!(value, Value::Dynamic { id, .. } if matches!(arena.nodes[id.0 as usize], Expr::ClassName { .. })));
-                }
                 // Only the callback can name these reads. Returned pointers
                 // retain their provenance in the expression arena.
                 if block_map || method == "Array#each" || string_parts {
@@ -1582,11 +1615,6 @@ fn analyze_loop_with_storage(
                                     || input_type == Types::ARRAY && matches!(arena.nodes[id.0 as usize],
                                         Expr::HandlerValue { shared_heap_read: true, .. }))));
                 }
-                // Intrinsic literals (e.g. defined? descriptions) are frozen
-                // independently of whether the loop executes.
-                exit.state.frozen_bytes.retain(|value| entry.frozen_bytes.contains(value)
-                    || !matches!(value, Value::Dynamic { id, .. } if arena.frozen_strings.contains(id)
-                        && matches!(arena.nodes[id.0 as usize], Expr::Encoded { value: Value::Bytes(_), .. })));
                 drop(arena);
                 crate::capture::discard_restored(&m.world, &entry, &mut exit.state)?;
                 let cursor = if let Some(position) = &input_position {
@@ -1625,6 +1653,11 @@ fn analyze_loop_with_storage(
                 if projected.heap != entry.heap {
                     discard_scratch(m, block, &entry, &mut projected)?;
                 }
+                // Keep the full exit for error arguments and returned references.
+                // Only compare what the caller can still observe.
+                crate::symbolic::join::project_callback_freezes(
+                    &entry, &mut projected, &m.expressions.borrow(), Some(parameter), identity_result,
+                );
                 let delta = crate::symbolic::join::Transition::new(&entry, &projected);
                 if !delta.unchanged() {
                     // A missing field and an existing field containing nil
@@ -1670,10 +1703,14 @@ fn analyze_loop_with_storage(
                     .into());
                 }
                 let append = if let Some(item) = item {
-                    let types = expr::types(&item).ok_or("effectful iterator item has no native representation")?;
+                    let types = crate::runtime_hashes::type_with_symbol(&item).ok_or("effectful iterator item has no native representation")?;
                     let arena = m.expressions.borrow();
                     let encoding = arena.encoding(&item);
                     let pair = arena.pair(&item);
+                    if types.contains(Types::BYTES) {
+                        private_strings &= private_string(&arena, &item, first_expression, &public, 0)
+                            && !crate::return_region::frozen_result(&arena, &item, &exit.state);
+                    }
                     private_pairs &= matches!(&item, Value::Dynamic { id, .. }
                         if matches!(&arena.nodes[id.0 as usize], Expr::ArrayLiteral { items }
                             if items.len() == 2 && items.iter().all(|item|
@@ -1815,7 +1852,7 @@ fn analyze_loop_with_storage(
                             // reads the exported pointer before adding its frames.
                             let event = arena.nodes.len() as u32;
                             let saved = arena.fresh(Expr::HandlerValue {
-                                event, field: 0, joined_string: false, shared_heap_read: false,
+                                event, field: 0, non_ascii: None, joined_string: false, shared_heap_read: false,
                                 encoding: None, modes: None, element: Some((Types::BYTES, None)),
                             }, Types::ARRAY);
                             exports.push(Action::HandlerValues {
@@ -2030,7 +2067,12 @@ fn analyze_loop_with_storage(
         root = crate::ids::NodeId((nodes.len() - 1) as u32);
     }
     let mut result = result;
-    let shared_output = filtered_copy || mapping && !block_map;
+    // A mapped array that can be stored into an outer cell needs one
+    // stable header, even when it is produced by an inline Ruby block.
+    let share_map = block_map && element.subset(Types(15).union(Types::SYMBOL))
+        && m.native_frame.as_ref().is_some_and(|frame|
+            m.recursive_methods.borrow().functions[frame.function].stores_captured_arrays());
+    let shared_output = filtered_copy || mapping && (!block_map || share_map);
     if mapping || filtered_copy || (target.is_some() && append_seen && !hash) {
         let mut arena = m.expressions.borrow_mut();
         let output = arena.fresh(
@@ -2041,9 +2083,13 @@ fn analyze_loop_with_storage(
                 encoding: item_encoding,
                 pair: item_pair,
                 private_pairs,
+                private_strings,
             },
             Types::ARRAY,
         );
+        if share_map {
+            arena.set_heap_regions(&output, crate::heap_regions::Regions::writable_array(element));
+        }
         if let Some([(first, _), (second, _)]) = item_pair {
             let fields = first.union(second);
             if element == Types::ARRAY && !fields.contains(crate::heap_regions::COLLECTIONS) {
@@ -2078,7 +2124,7 @@ fn analyze_loop_with_storage(
             shared_array_input,
             reverse,
             in_place,
-            indexed: input == Input::Indexed,
+            indexed,
             input_start: None,
             hash: initializer,
             collect: mapping || filtered_copy || hash || (target.is_some() && append_seen),

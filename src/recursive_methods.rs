@@ -25,6 +25,7 @@ pub(crate) mod restart;
 mod transitions;
 pub(crate) mod saved_fields;
 mod retry;
+mod lexical;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -32,7 +33,7 @@ pub(crate) enum Kind {
     // was analyzed. The row id alone cannot certify that body's reads.
     TreeCollection(Types, crate::arrays::objects::live::Shape, Option<Rc<crate::arrays::objects::Layout>>,
         Rc<crate::heap_regions::Regions>),
-    RuntimeInstance(crate::arrays::objects::live::Shape, Rc<crate::arrays::objects::Layout>),
+    RuntimeInstance(crate::arrays::objects::live::Shape, Rc<crate::arrays::objects::Layout>, Rc<[(crate::expr::FieldKey, Types)]>),
     Bytes { types: Types, encoding: Encoding },
     ProjectedBytes { types: Types, encoding: Encoding, valid: bool },
     LiteralBytes { encoding: Encoding, bytes: Rc<Vec<u8>> },
@@ -93,6 +94,7 @@ pub(crate) struct Summary {
     exact: crate::native_results::ResultFact,
     returns_receiver: bool,
     writes_receiver: bool,
+    writes_lexical_match: bool,
     hash_values: Option<Types>,
     hash_keys: Option<crate::hash_read_facts::Keys>,
     array_values: Option<Types>,
@@ -171,13 +173,13 @@ impl Summary {
         self.normal_causes.iter().position(|case| case == writes).map(|index| self.normal_status(index))
     }
 
-    fn throws(&self) -> impl Iterator<Item = (u32, &Rc<str>, &crate::native_transfers::Payload)> {
+    fn throws(&self) -> impl Iterator<Item = (u32, &crate::native_transfers::Exit, &crate::native_transfers::Payload)> {
         let first = self.last_error_status + self.normal_causes.len().saturating_sub(1) as u32 + 1;
         self.throws.cases().enumerate().map(move |(index, (tag, payload))| (first + index as u32, tag, payload))
     }
 
-    pub(crate) fn status_for_throw(&self, tag: &str) -> Option<u32> {
-        self.throws().find_map(|(status, known, _)| (known.as_ref() == tag).then_some(status))
+    pub(crate) fn status_for_throw(&self, tag: &crate::native_transfers::Exit) -> Option<u32> {
+        self.throws().find_map(|(status, known, _)| (known == tag).then_some(status))
     }
 }
 
@@ -202,7 +204,9 @@ pub(crate) struct Raised {
 pub(crate) struct Function {
     pub id: usize,
     incarnation: u64,
+    lexical: Option<lexical::Environment>,
     pub rid: u64,
+    saved_arrays: crate::symbolic::join::SavedArrays,
     pub receiver: Value,
     receiver_kind: Option<Kind>,
     projection: Option<Projection>,
@@ -337,6 +341,7 @@ struct BorrowedWriteSite {
     nested_arrays: bool,
     writes: bool,
     retags: bool,
+    pin_copies: bool,
     freeze: bool,
 }
 
@@ -345,7 +350,7 @@ impl BorrowedWriteSite {
         let arena = m.expressions.borrow();
         Self {
             record, owner: projection.class.clone(), arity, nested_arrays: m.nested_array_domain(),
-            writes: arena.shared_string_writes, retags: arena.shared_string_retags,
+            writes: arena.shared_string_writes, retags: arena.shared_string_retags, pin_copies: arena.pin_string_copies,
             freeze: arena.shared_collection_freeze,
         }
     }
@@ -379,9 +384,9 @@ impl RestartEntry {
         let registry = caller.recursive_methods.borrow();
         let [function] = registry.functions.as_slice() else { return None };
         let arena = caller.expressions.borrow();
-        if registry.solving || registry.visits != 0 || !caller.world.dispatch_unchanged()
+        if registry.solving || registry.visits != 0 || !caller.world.dispatch_unchanged() || !function.saved_arrays.is_empty()
             || arena.nodes.len() > MAX_RESTART_INPUT_EXPRESSIONS
-            || function.environment || function.projection.is_some()
+            || function.lexical.is_some() || function.environment || function.projection.is_some()
             || function.string_producer || function.value_producer || function.assignment.is_some()
             || function.receiver_kind.is_some() || function.active_exception.is_some()
             || !function.ambient_independent || function.kinds.iter().any(|kind| matches!(kind, Kind::Exception(_)))
@@ -425,10 +430,10 @@ impl RestartEntry {
             || function.rid != self.record
             || !matches!(function.receiver, Value::Saved(_) | Value::Class(_))
             || function.active_exception.is_some() || !function.ambient_independent
-            || function.environment || function.projection.is_some()
+            || function.lexical.is_some() || function.environment || function.projection.is_some()
             || function.string_producer || function.value_producer || function.assignment.is_some() || function.receiver_kind.is_some()
             || self.entry != function.entry || self.receiver != function.receiver
-            || self.kinds != function.kinds || self.excluded_objects != function.excluded_objects
+            || self.kinds != function.kinds || self.excluded_objects != function.excluded_objects || !function.saved_arrays.is_empty()
             || self.transfer_targets != function.transfer_targets
             || self.before != *caller.expressions.borrow()
         {
@@ -653,6 +658,7 @@ impl BodyConditions {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RejectedProjection {
     record: u64,
+    saved_arrays: crate::symbolic::join::SavedArrays,
     entry: Option<String>,
     projection: Option<Projection>,
     environment_receiver: Option<Value>,
@@ -703,6 +709,10 @@ impl Function {
 
     pub(crate) fn projected_object_inputs(&self) -> bool {
         self.environment && self.projection.as_ref().is_some_and(|p| p.object_inputs)
+    }
+
+    pub(crate) fn stores_captured_arrays(&self) -> bool {
+        self.lexical.as_ref().is_some_and(lexical::Environment::stores_arrays)
     }
 
     pub(crate) fn shares_receiver_fields(&self) -> bool {
@@ -846,6 +856,7 @@ impl Frame {
 }
 
 pub(crate) struct Invocation {
+    pub reload: Vec<(u64, usize, Value, request_environment::Domain)>,
     pub action: Option<Action>,
     pub result: Option<Value>,
     pub first_normal_status: Option<Value>,
@@ -1084,6 +1095,30 @@ fn direct_self_call(m: &Machine, call: &Call) -> bool {
     })
 }
 
+// An iterator splits the analysis stacks of the method and its block.
+// If a block calls the enclosing method on self, try the projected entry
+// on a represented row before visiting the other branches of the method.
+// The bytecode name is only a scheduling hint. Receiver reads, rewritten
+// calls, exceptions and writes still have to satisfy the normal proof.
+fn recursive_block_call(m: &Machine, call: &Call) -> bool {
+    use crate::opcode::Opcode;
+    // In a projected solve a complete native proof is already required.
+    // At an ordinary call site keep the inline traversal of exact inputs.
+    if call.closure != Value::Nil || m.native_frame.as_ref().is_none_or(|frame| frame.projection.is_none())
+        || m.source_loop.is_none()
+    {
+        return false;
+    }
+    let Some((_, name)) = call.entry.as_deref().and_then(|s| s.rsplit_once('#')) else { return false };
+    let Some(record) = m.records.get(&call.rid) else { return false };
+    record.instructions.iter().filter(|ins| ins.op == Opcode::Block).any(|ins| {
+        let Some(child) = ins.args.get(1).and_then(|&i| record.children.get(i as usize))
+            .and_then(|id| m.records.get(id)) else { return false };
+        child.instructions.iter().any(|ins| ins.op == Opcode::SendSelf
+            && ins.args.get(1).and_then(|&i| child.symbols.get(i as usize)).is_some_and(|s| s == name))
+    })
+}
+
 /// Detect a source cycle when its next call depends on a runtime value. Loop
 /// callbacks have separate analysis stacks, so their suspended callers also count.
 fn discover(m: &Machine, call: &Call) -> bool {
@@ -1174,7 +1209,9 @@ fn runtime_instance(m: &Machine, value: &Value) -> Option<Kind> {
     if expr::types(value) != Some(Types::INSTANCE) { return None; }
     let arena = m.expressions.borrow();
     let shape = crate::arrays::objects::live::shape(&arena, value)?;
-    Some(Kind::RuntimeInstance(shape, arena.object_rows.get(&shape.rows)?.clone()))
+    let layout = arena.object_rows.get(&shape.rows)?.clone();
+    let fields = crate::arrays::objects::tree::input_fields(m, value, shape, &layout);
+    Some(Kind::RuntimeInstance(shape, layout, fields))
 }
 
 fn argument(m: &mut Machine, value: &Value, projected_slot: Option<(u64, usize)>) -> Result<(Kind, Value, Vec<Allocation>), Failure> {
@@ -1219,33 +1256,24 @@ fn argument(m: &mut Machine, value: &Value, projected_slot: Option<(u64, usize)>
     let kind = if types == Types::QUERY_PARAMS {
         Kind::Params
     } else if types.subset(Types::OPTIONAL_BYTES) {
-        let (encoding, tracked, runtime_encoding, shared_heap_read) = {
-            let arena = m.expressions.borrow();
-            let runtime_encoding = arena.shared_string_retags.then(|| arena.known_valid(&value));
-            let shared_heap_read = matches!(&value, Value::Dynamic { id, .. } if matches!(
-                arena.nodes[id.0 as usize], Expr::HandlerValue { shared_heap_read: true, .. }
-            ));
-            (arena.encoding(&value), heap_strings::tracked(&arena, &value), runtime_encoding, shared_heap_read)
-        };
+        let arena = m.expressions.borrow();
         if types == Types::NIL {
             Kind::Bytes { types, encoding: Encoding::Utf8 }
-        } else if let Some(encoding) = encoding {
+        } else if let Some(encoding) = arena.encoding(&value) {
             Kind::Bytes { types, encoding }
-        } else if let Some(valid) = runtime_encoding {
-            Kind::BytesWithRuntimeEncoding { types, valid, non_binary: false }
-        } else if tracked && (shared_heap_read || matches!(&value, Value::Dynamic { id, .. }
-            if matches!(m.expressions.borrow().nodes[id.0 as usize], Expr::Parameter { .. }))) {
-            // Keep the String's encoding when passing a shared heap read
-            // to a native body that can inspect it.
-            if let Some(trace) = &m.trace_log { trace.representation_demand(m, "shared string argument"); }
-            return Err(Failure::NeedSharedStringRetags);
-        } else if tracked {
+        } else if !arena.shared_string_retags && heap_strings::tracked(&arena, &value)
+            && !matches!(&value, Value::Dynamic { id, .. } if matches!(
+                arena.nodes[id.0 as usize],
+                Expr::HandlerValue { shared_heap_read: true, .. } | Expr::Parameter { .. }
+            ))
+        {
+            drop(arena);
             return heap_argument(m, &value);
         } else {
-            // A joined String can carry its own encoding tag even when no
-            // single encoding describes all incoming values.
-            if let Some(trace) = &m.trace_log { trace.representation_demand(m, "joined string argument"); }
-            return Err(Failure::NeedSharedStringRetags);
+            // An unknown incoming encoding needs a runtime tag on this
+            // parameter. It is not evidence of a write to an escaped header.
+            // The first actual tag-changing operation requests replay.
+            Kind::BytesWithRuntimeEncoding { types, valid: arena.known_valid(&value), non_binary: false }
         }
     } else if types == Types::INT {
         let range = m
@@ -1284,6 +1312,13 @@ fn argument(m: &mut Machine, value: &Value, projected_slot: Option<(u64, usize)>
 }
 
 fn heap_argument(m: &mut Machine, value: &Value) -> Result<(Kind, Value, Vec<Allocation>), Failure> {
+    let actual;
+    let value = if !m.state.array_contents.is_empty() && expr::types(value) == Some(Types::ARRAY) {
+        let arena = m.expressions.borrow();
+        crate::array_contents::check_access(m, value)?;
+        actual = m.state.array_contents.read(&arena, value).clone();
+        &actual
+    } else { value };
     if let Value::Local(id) = value {
         if m.iterator_local_start.is_some_and(|start| *id < start)
             && m.iterator_append_target != Some(*id)
@@ -1342,6 +1377,11 @@ pub(crate) fn projected_field(m: &Machine, input: &Value) -> Option<(Kind, Value
         }
         _ => value,
     };
+    let value = if !m.state.array_contents.is_empty() && expr::types(&value) == Some(Types::ARRAY) {
+        let arena = m.expressions.borrow();
+        crate::array_contents::check_access(m, &value).ok()?;
+        m.state.array_contents.read(&arena, &value).clone()
+    } else { value };
     if let Value::Dynamic { id, types: Types::ARRAY } = &value {
         let arena = m.expressions.borrow();
         if let Some(shape) = arena.instance_refs.get(id) {
@@ -1449,7 +1489,7 @@ fn formal(m: &Machine, kind: &Kind) -> (ExprId, Value) {
         crate::arrays::objects::live::bind(&mut arena, &value, *shape);
         arena.set_heap_regions(&value, (**regions).clone());
     }
-    if let Kind::RuntimeInstance(shape, _) = kind {
+    if let Kind::RuntimeInstance(shape, ..) = kind {
         crate::arrays::objects::live::bind(&mut arena, &value, *shape);
     }
     if matches!(kind, Kind::RetaggableBytes(_) | Kind::BorrowedText(_)) {
@@ -2097,9 +2137,7 @@ fn queued_tree_call(m: &Machine, call: &Call) -> bool {
 }
 
 pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>, Failure> {
-    // An inlined call sees the current Array contracts. A separately
-    // specialized body would start from the older field schema.
-    if m.world.request_dispatch_changed || !m.state.array_contents.is_empty() {
+    if m.world.request_dispatch_changed {
         return Ok(None);
     }
     // A helper borrowing the recursive caller's projected arguments must
@@ -2113,6 +2151,10 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
     }
     if let Some(retry) = crate::arrays::objects::tree::Schema::recursive_input(m, call) {
         return Err(retry);
+    }
+    // Only recursive boundaries rebind changed Array contracts.
+    if !m.state.array_contents.is_empty() {
+        return invoke_recursive(m, call);
     }
     // Keep path provenance only long enough to see the actual argument of a
     // recursive call. The next pass receives source locations, never ExprIds.
@@ -2174,10 +2216,16 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
             return Ok(Some(invocation));
         }
     }
+    invoke_recursive(m, call)
+}
+
+fn invoke_recursive(m: &mut Machine, call: &Call) -> Result<Option<Invocation>, Failure> {
     // An instance-local recursive call can close over a checked projection
     // of the receiver. Require the same read and exit contract as for any
     // other projected body. Keep the inline outer call on its exact inputs.
-    let projected = call.block == Value::Nil && call.closure == Value::Nil
+    let closed = matches!(call.closure, Value::Block { .. })
+        && discover(m, call) && lexical::capture(m, call).is_some();
+    let projected = call.block == Value::Nil && (call.closure == Value::Nil || closed)
         && call.keywords.iter().all(|(name, _)| matches!(name, Value::Symbol(_)))
         && crate::control_context::active(&m.stack) == Value::Nil
         && m.state.object(&call.receiver).is_ok_and(|o| o.kind == "Instance");
@@ -2213,7 +2261,7 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
         }
     }
     if projected && (!reads.is_empty() || (call.args.iter().any(|value| expr::types(value) == Some(Types::INSTANCE))
-        && (discover(m, call) || queued_tree_call(m, call))))
+        && (discover(m, call) || queued_tree_call(m, call) || recursive_block_call(m, call))))
     {
         // A recursive group is solved after the calls creating its
         // specializations have returned. A read discovered on a local
@@ -2375,6 +2423,7 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
                 }
             }
             let ordinary = paths.iter().filter(|p| !p.first().is_some_and(|name| cursors.contains_key(name)));
+            let blocked = std::cell::Cell::new(None);
             let Some((mut graph, mut fields)) = crate::projection_reads::Graph::recursive(
                 &m.state, &call.receiver, ordinary, &call.args, &reads, |value| {
                     let actual = m.resolve(value);
@@ -2386,10 +2435,29 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
                             if o.kind != "Hash" || o.class != "Hash" || m.state.frozen.contains(&id)
                                 || !crate::hash_defaults::closed(m, &o.default, &call.receiver)
                             { return None; }
-                            projected_field(m, m.state.runtime_hashes.get(&id)?)
+                            if let Some(hash) = m.state.runtime_hashes.get(&id) {
+                                return projected_field(m, hash);
+                            }
+                            // Only the unrepresented leaf that stopped this
+                            // projection can propose storage. Do not promote
+                            // unrelated defaults on other receiver paths.
+                            let stop = m.source_loop.as_ref()?;
+                            if id < stop.first_local && m.native_frame.is_none()
+                                && crate::runtime_hashes::callback_collector(&m.state, id)
+                            {
+                                stop.store_discovery.as_ref()?;
+                                blocked.set(Some(id));
+                            }
+                            None
                         })
                 },
             ) else {
+                // Ask the allocating loop only for the missing header. A
+                // later write can still refine the contract to an object
+                // index, so the other arms need not run to guess the shape.
+                if let Some(id) = blocked.get() {
+                    return Err(Failure::NeedLoopInputs(vec![Input::CallbackHash(id)]));
+                }
                 // An earlier sibling may enter recursion before the first
                 // store that determines an empty collection's representation.
                 // Give other producers a turn once. The next attempt still
@@ -2482,6 +2550,11 @@ pub(crate) fn invoke(m: &mut Machine, call: &Call) -> Result<Option<Invocation>,
                 result => return result,
             }
         }
+    }
+    if closed && crate::control_context::active(&m.stack) == Value::Nil
+        && matches!(call.receiver, Value::Saved(_) | Value::Class(_))
+    {
+        return invoke_with(m, call, Target::Recursive);
     }
     if !independent(m, call)
         && !(independent_source(m, call)
@@ -2757,6 +2830,13 @@ fn invoke_with_encoding(
             &environment_inputs, active_exception, distinct_exception_roots,
             !exception_arguments || ambient_independent, &transfer_targets)?
     } else { None };
+    let lexical = if recursive && call.closure != Value::Nil {
+        let Some(environment) = lexical::capture(m, call) else { return Ok(None) };
+        Some(environment)
+    } else { None };
+    let reload = if let Some(env) = &lexical {
+        env.arguments(m, call, &mut kinds, &mut args, &mut allocations)?
+    } else { vec![] };
     let field_inputs = args.len()..args.len() + field_arguments.len();
     let mut incoming_cases = None;
     let mut shared_early_exception = false;
@@ -2825,6 +2905,9 @@ fn invoke_with_encoding(
     } else {
         None
     };
+    let Some(saved_arrays) = crate::symbolic::join::SavedArrays::capture(m, &args) else {
+        return Ok(None);
+    };
     let status_start = args.len();
     args.extend(statuses);
     let mut excluded_objects = im_rc::HashSet::new();
@@ -2859,7 +2942,7 @@ fn invoke_with_encoding(
         }
     }
     let compatible = |f: &Function| {
-        f.rid == call.rid
+        f.rid == call.rid && f.lexical == lexical && f.saved_arrays == saved_arrays
             && f.entry == call.entry
             && f.receiver_kind == receiver_kind
             && (f.projection == projection || projected_environment && f.body.is_some()
@@ -2901,10 +2984,10 @@ fn invoke_with_encoding(
         let found = found.or_else(|| {
             if !recursive_projection || kinds.iter().any(|k| matches!(k, Kind::TreeCollection(..))) { return None; }
             let mut rows = kinds.iter().enumerate().filter_map(|(i, kind)| match kind {
-                Kind::RuntimeInstance(shape, layout) => Some((i, shape, layout)),
+                Kind::RuntimeInstance(shape, layout, fields) => Some((i, shape, layout, fields)),
                 _ => None,
             });
-            let (slot, shape, layout) = rows.next()?;
+            let (slot, shape, layout, fields) = rows.next()?;
             if rows.next().is_some() { return None; }
             let arena = m.expressions.borrow();
             let collector = |row: ExprId| matches!(arena.nodes.get(row.0 as usize),
@@ -2912,8 +2995,8 @@ fn invoke_with_encoding(
             if !collector(shape.rows) { return None; }
             registry.functions.iter().find(|f| {
                 f.kinds.len() == kinds.len() && compatible(f) && accepts_snapshot(f)
-                    && matches!(&f.kinds[slot], Kind::RuntimeInstance(other, prior)
-                        if other.member == shape.member && prior == layout && collector(other.rows)
+                    && matches!(&f.kinds[slot], Kind::RuntimeInstance(other, prior, inputs)
+                        if inputs == fields && other.member == shape.member && prior == layout && collector(other.rows)
                             && arena.object_rows.get(&other.rows) == Some(prior)
                             && if registry.solving {
                                 // Both collectors must belong to the same
@@ -3003,6 +3086,7 @@ fn invoke_with_encoding(
         };
         if projection.is_some() || environment || string_producer || value_producer {
             let signature = RejectedProjection {
+                saved_arrays: saved_arrays.clone(),
                 record: call.rid, entry: call.entry.clone(), projection: projection.clone(),
                 environment_receiver: ((environment && projection.is_none())
                     || string_producer || value_producer).then(|| call.receiver.clone()),
@@ -3097,6 +3181,8 @@ fn invoke_with_encoding(
             .flat_map(|p| p.graph.integer_cells())
             .map(|slot| parameters[field_inputs.start + slot]));
         registry.functions.push(Function {
+            lexical,
+            saved_arrays,
             cell_demands,
             id,
             incarnation,
@@ -3144,7 +3230,7 @@ fn invoke_with_encoding(
     };
     if needs_build && !attempt.as_ref().is_some_and(|(_, start, _)| retry::restore(m, id, *start)) {
         if let Err(error) = build(m, id) {
-            if matches!(error, Failure::NeedTreePromotion(..) | Failure::NeedArrayPromotion(_) | Failure::NeedLoopInputs(_) | Failure::NeedHashPromotion(..) | Failure::NeedHashBatch(_) | Failure::NeedHashCopyDomain(_)) {
+            if matches!(error, Failure::NeedTreePromotion(..) | Failure::NeedArrayPromotion(..) | Failure::NeedLoopInputs(_) | Failure::NeedHashPromotion(..) | Failure::NeedHashBatch(_) | Failure::NeedHashCopyDomain(_)) {
                 // The enclosing loop may retry with a broader layout without
                 // restarting this pass. Discard the unfinished call graph.
                 m.recursive_methods.borrow_mut().functions.truncate(id);
@@ -3280,7 +3366,7 @@ fn invoke_with_encoding(
     };
     if let Some(value) = summary.constant.clone().filter(|_| direct_constant) {
         return Ok(Some(Invocation {
-            action: None, result: Some(value), errors: vec![], throws: vec![], normal_hash_writes: vec![], normal_binding_writes: vec![],
+            reload: vec![], action: None, result: Some(value), errors: vec![], throws: vec![], normal_hash_writes: vec![], normal_binding_writes: vec![],
             first_normal_status: None,
             binding: None, assignment: None,
             normal_causes: vec![],
@@ -3309,7 +3395,7 @@ fn invoke_with_encoding(
     }
     let writes = crate::effect_properties::HeapWrites::native(&m.recursive_methods.borrow().functions, id);
     if writes.strings {
-        crate::string_replace::invalidate(m);
+        crate::string_replace::invalidate_write(m, writes.string_tags);
     }
     if environment && m.recursive_methods.borrow().functions[id].projection.is_some() {
         crate::runtime_hashes::forget_frozen_checks(m);
@@ -3355,6 +3441,7 @@ fn invoke_with_encoding(
         .map(|error| (error.status, error)).collect();
     let cause_writes = raised_errors.iter().map(|(_, error)| bind_causes(&error.cause_writes))
         .collect::<Result<Vec<_>, _>>()?;
+    if summary.writes_lexical_match { lexical::invalidate_match(m, call)?; }
     let trace = crate::backtrace_values::call_trace(m)?;
     let mut arena = m.expressions.borrow_mut();
     let event = arena.nodes.len() as u32;
@@ -3403,6 +3490,7 @@ fn invoke_with_encoding(
         ));
         (test, writes)
     }).rev().collect();
+    let home = lexical::home(m, call);
     let throws = summary.throws().map(|(code, tag, payload)| {
         let test = arena.intern(Expr::NativeErrorIn { status: status.clone(), accepted: vec![code] }, Types::BOOL);
         let value = if payload.types == Types::NIL {
@@ -3423,8 +3511,12 @@ fn invoke_with_encoding(
             }
             result
         };
-        (test, Value::Transfer { kind: "throw".into(), target: Box::new(Value::Symbol(tag.clone())), value: Box::new(value) })
-    }).collect();
+        let (kind, target) = match tag {
+            crate::native_transfers::Exit::Tag(tag) => ("throw", Value::Symbol(tag.clone())),
+            crate::native_transfers::Exit::Home => ("nonlocal_return", home.clone().ok_or("missing lexical caller")?),
+        };
+        Ok((test, Value::Transfer { kind: kind.into(), target: Box::new(target), value: Box::new(value) }))
+    }).collect::<Result<Vec<_>, Failure>>()?;
     let mut errors = Vec::new();
     if !raised_errors.is_empty() {
         let backtrace = arena.fresh(
@@ -3531,6 +3623,7 @@ fn invoke_with_encoding(
         .map(|value| crate::native_results::restore_projection(&mut m.state, call, value))
         .transpose()?;
     Ok(Some(Invocation {
+        reload,
         action: Some(Action::NativeCall {
             function: id,
             event,
@@ -4076,6 +4169,7 @@ fn analyze_body(
     child.source_loop = None;
     child.iterator_local_start = None;
     child.state = Default::default();
+    f.saved_arrays.bind(&mut child, &f.parameters)?;
     // A literal specialization still receives the original Ruby object. Its
     // bytes are known at entry until an ordered effect can change them.
     for (kind, value) in f.kinds.iter().zip(&f.arguments) {
@@ -4114,6 +4208,15 @@ fn analyze_body(
     child.iterator_expression_start = None;
     child.iterator_hash_reads.clear();
     child.forget_array_reads();
+    // Rebind each entry fact to the formal. The normal field-store and
+    // alias rules apply from the first instruction of the callee.
+    for (argument, kind) in f.arguments.iter().zip(&f.kinds) {
+        if let Kind::RuntimeInstance(_, _, fields) = kind {
+            for (key, ty) in fields.iter() {
+                child.array_facts.fields.constrain(argument, key, *ty);
+            }
+        }
+    }
     child.region_materializations = Some(Default::default());
     let mut projection_formal = None;
     let projection_offset = f.arguments.len() - f.projection.as_ref()
@@ -4200,11 +4303,18 @@ fn analyze_body(
         let split = args.len().checked_sub(projection.keywords.len()).ok_or("native keyword arity")?;
         projection.keywords.iter().cloned().zip(args.drain(split..)).collect()
     } else { vec![] };
+    let closure = if let Some(env) = &f.lexical {
+        env.bind(&mut child, f.rid, &receiver, &mut args)?
+    } else { Value::Nil };
+    let match_owner = match &closure {
+        Value::Block { frame, .. } => Some(*frame),
+        _ => None,
+    };
     child.enter_for(Call {
         rid: f.rid,
         receiver,
         args,
-        closure: Value::Nil,
+        closure,
         block: Value::Nil,
         entry: f.entry.clone(),
         keywords,
@@ -4271,8 +4381,14 @@ fn analyze_body(
             && projection.graph.parameters.iter().enumerate().all(|(index, k)| projection.graph.cursor_parameter(index)
                 || projection.graph.symbol_cell(index)
                 || projection.graph.frozen_parameter(index)
-                || projection.graph.shared_default(index) && matches!(k, Kind::Heap(Types::HASH, Some(types))
-                    if types.subset(Types::OPTIONAL_BYTES.union(Types::BOOL).union(Types::INT)))
+                || projection.graph.shared_default(index) && match k {
+                    Kind::Heap(Types::HASH, Some(types)) =>
+                        types.subset(Types::OPTIONAL_BYTES.union(Types::BOOL).union(Types::INT)),
+                    Kind::FreshHeap(Types::HASH, region) =>
+                        *region == crate::heap_regions::Regions::writable_hash(
+                            Types::OPTIONAL_BYTES.union(Types::BOOL).union(Types::INT)),
+                    _ => false,
+                }
                 || matches!(k, Kind::TreeCollection(..) | Kind::RuntimeInstance(..) | Kind::ProjectedInt { .. } | Kind::Bool
                     | Kind::Heap(Types::HASH, Some(Types::INSTANCE))
                     | Kind::ProjectedBytes { .. } | Kind::BytesWithRuntimeEncoding { .. })
@@ -4327,6 +4443,10 @@ fn analyze_body(
         Kind::SavedArgument(id) if caller.world.objects[id]["kind"] == "Closure"));
     for (node_id, node) in plan.nodes.iter().enumerate() {
         if let Node::Exit(exit) = node {
+            if let Some(frame) = match_owner {
+                let after = exit.state.heap.get(&frame).and_then(|frame| frame.ivars.get("backref"));
+                summary.writes_lexical_match |= after != Some(&lexical::incoming_match());
+            }
             if uses_saved_closure {
                 // The outline has no outputs for restoring a caller's lexical cells.
                 crate::capture::discard_restored(
@@ -4470,13 +4590,12 @@ fn analyze_body(
                             return Err("recursive completion requires a represented exception".into());
                         };
                         // At a text export, an uncaught raise becomes
-                        // TextResult(None). The saved frame proves this
-                        // for the entire caller chain and distinguishes
-                        // specializations with an intervening handler.
+                        // TextResult(None). The call signature proves this
+                        // for the entire caller chain, including closures
+                        // without a projected receiver or saved frame.
                         if exit.state.object(identity).is_ok_and(|object|
                             object.site.contains_key(crate::exceptions::ITERATOR_FIELDS))
-                            && !f.projection.as_ref().and_then(|p| p.graph.saved.as_ref())
-                                .is_some_and(|saved| saved.raises_terminate())
+                            && !f.transfer_targets.terminal_raise
                         {
                             return Err("native exception result needs to preserve name and arguments".into());
                         }
@@ -4563,13 +4682,13 @@ fn analyze_body(
                         }
                     }
                 }
-                Completion::Control(transfer @ Value::Transfer { target, value, .. })
+                Completion::Control(transfer @ Value::Transfer { value, .. })
                     if crate::native_transfers::known_throw(transfer) =>
                 {
                     if !cause_writes.is_empty() {
                         return Err("native throw changes a caller exception cause".into());
                     }
-                    let Value::Symbol(tag) = target.as_ref() else { unreachable!() };
+                    let tag = crate::native_transfers::exit(transfer).unwrap();
                     let types = expr::types(value).ok_or("native throw payload needs a represented value")?;
                     let arena = caller.expressions.borrow();
                     let regions = arena.heap_regions(value).cloned();
@@ -4659,16 +4778,27 @@ pub(crate) fn finish(
     mut m: Machine,
     mut completion: Completion,
 ) -> Result<(), Failure> {
-    if !m.state.array_contents.is_empty() {
-        if !matches!(completion, Completion::Raise(_)) || !crate::native_transfers::raises_terminate(&m) {
+    let frame = m.native_frame.clone().ok_or("native frame missing")?;
+    // Local frame ids cannot leave a body. The call site rebinds the
+    // lexical destination to the actual active Ruby invocation.
+    if let Completion::Control(Value::Transfer { kind, target, .. }) = &mut completion {
+        if kind.as_ref() == "nonlocal_return" && m.outer_homes.first() == Some(target.as_ref())
+            && m.recursive_methods.borrow().functions[frame.function].lexical.is_some()
+        {
+            *kind = "lexical_return".into();
+            **target = Value::Nil;
+        }
+    }
+    {
+        let registry = m.recursive_methods.borrow();
+        let restored = registry.functions[frame.function].saved_arrays.restored(&m);
+        if !restored && !(matches!(completion, Completion::Raise(_)) && crate::native_transfers::raises_terminate(&m)) {
             return Err("native return exposes a changed Array element contract".into());
         }
-        m.state.array_contents = Default::default();
     }
     if !m.effects.is_empty() {
         return Err("recursive call has unrepresented effects".into());
     }
-    let frame = m.native_frame.clone().ok_or("native frame missing")?;
     for (array, error) in &frame.exception_arrays {
         let id = array.local()?;
         let object = m.state.object(array)?;
@@ -4944,6 +5074,9 @@ pub(crate) fn finish(
         &completion, &m.expressions.borrow(), &m.array_facts, &m.iterator_hash_reads, &allocations, frame.first_expression,
         &m.recursive_methods.borrow().functions[frame.function].parameters,
     );
+    // A split exception can still revisit finish on each arm. Keep the
+    // borrowed contracts until all checks on this exit are complete.
+    if !m.state.array_contents.is_empty() { m.state.array_contents = Default::default(); }
     let exit = Node::Exit(std::rc::Rc::new(crate::plan::Exit {
         completion,
         state: m.state,
@@ -4983,7 +5116,7 @@ mod tests {
         let message = native(2, Types::BYTES);
         let identity = crate::exceptions::native_identity(native(4, Types(0)), true);
         let left = arena.fresh(Expr::HandlerValue {
-            event: 2, field: 0, joined_string: false, shared_heap_read: false,
+            event: 2, field: 0, non_ascii: None, joined_string: false, shared_heap_read: false,
             encoding: None, modes: None, element: Some((Types::BYTES, None)),
         }, Types::ARRAY);
         let right = arena.fresh(Expr::BacktracePrefix {
@@ -5220,10 +5353,14 @@ mod tests {
         })).unwrap();
         let mut machine = Machine::new(world).unwrap();
         let value = machine.expressions.borrow_mut().fresh(Expr::HandlerValue {
-            event: 0, field: 0, joined_string: true, shared_heap_read: false,
+            event: 0, field: 0, non_ascii: None, joined_string: true, shared_heap_read: false,
             encoding: None, modes: None, element: None,
         }, Types::BYTES);
-        assert!(matches!(argument(&mut machine, &value, None), Err(Failure::NeedSharedStringRetags)));
+        let (kind, transported, allocations) = argument(&mut machine, &value, None).unwrap();
+        assert!(matches!(kind, Kind::BytesWithRuntimeEncoding { types: Types::BYTES, .. }));
+        assert_eq!(transported, value);
+        assert!(allocations.is_empty());
+        assert!(!machine.expressions.borrow().shared_string_retags);
         machine.expressions.borrow_mut().shared_string_retags = true;
         let (kind, transported, allocations) = argument(&mut machine, &value, None).unwrap();
         assert!(matches!(kind, Kind::BytesWithRuntimeEncoding { types: Types::BYTES, .. }));
@@ -5266,7 +5403,7 @@ mod tests {
         assert!(!alternate.returns_only_status_zero());
 
         let mut thrown = normal.clone();
-        thrown.throws.observe("done".into(), crate::native_transfers::Payload {
+        thrown.throws.observe(crate::native_transfers::Exit::Tag("done".into()), crate::native_transfers::Payload {
             types: Types::NIL, encoding: None, array_values: None, array_shape: None, hash_values: None,
             regions: None, unknown_regions: false,
         });
